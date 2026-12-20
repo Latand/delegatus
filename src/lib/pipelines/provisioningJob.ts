@@ -105,6 +105,12 @@ export function resumeProvisioningJobsAfterFenceWithdrawal(ownsWriterAuthority: 
   return true;
 }
 
+/** Wait for this state root's running provisioning jobs to finish, without revoking them. */
+export async function waitForProvisioningJobsForTests(): Promise<void> {
+  const pool = pools.get(stateDir());
+  if (pool) await Promise.all([...pool.handles.values()].map(handle => handle.finished));
+}
+
 /** Each fixture owns one isolated state root and its remaining helper leases. */
 export async function settleProvisioningJobsForTests(): Promise<void> {
   const root = stateDir();
@@ -364,7 +370,12 @@ export function advanceProvisioningJob(row: Pipeline, ports: ProvisionPorts, hoo
     return prior.finished;
   }
   const clock = clockFor(ports), current = row.provisioningJob;
-  const at = cleanup ? 0 : current?.admittedAdd ? 0 : current?.retryAt ?? due(row.provisioningWait?.retryAfter);
+  // An admitted add is recovered at once, unless the job itself booked a
+  // backoff for it (a held Git lock); its ordinary wait is only the rollback
+  // horizon and never delays recovery.
+  const at = cleanup ? 0
+    : current?.admittedAdd ? current.status === "waiting" && current.retryAt !== undefined ? current.retryAt : 0
+    : current?.retryAt ?? due(row.provisioningWait?.retryAfter);
   if (at > clock.wallMs()) {
     schedule(pool, at, clock, ports);
     return;

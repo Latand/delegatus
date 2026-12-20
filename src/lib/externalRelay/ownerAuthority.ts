@@ -5,8 +5,10 @@ import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { agentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
+import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
+import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
-import { custodyForConversation, changeRunAsync, ownerRelayStoreDeadline, externalRelayFile, runHoldsConversation, type PairedRelay, type RunLedger, type RelayStore, type RunRecord } from "./store";
+import { custodyForConversation, changeRunAsync, ownerRelayStoreDeadline, externalRelayFile, readLegatusHandoff, runHoldsConversation, type LegatusHandoffBinding, type PairedRelay, type RunLedger, type RelayStore, type RunRecord } from "./store";
 import type { OwnerForward } from "./ownerForward";
 import type { ExternalRelayCompletion } from "./protocol";
 import { isOwnerRequestTimeoutReply } from "./requestTimeout";
@@ -395,10 +397,50 @@ export function ownerRelayHandoffSpawnAuthorized(clientAttemptId: string | null 
   }
 }
 
+export const isLegatusHandoffKey = (key: string) => key.startsWith(seatMessageKeys.telegramLegatus);
+export const LEGATUS_HANDOFF_REVOKED = "owner_legatus_authority_changed";
+
+/** Return the pairing only while the original owner grant and destination agree. */
+function liveLegatusHandoff(binding: LegatusHandoffBinding) {
+  const store = readAuthorityStore();
+  const relay = store?.relays.find(item => item.id === binding.relayId);
+  const target = relay?.targets.find(item => item.id === binding.targetId);
+  if (!store || !relay || relay.paused !== false || relay.pairedAt !== binding.pairedAt
+    || relay.owner.id !== binding.ownerId || target?.enabled !== true) return null;
+  const project = canonicalRelayProject(binding.grantProject);
+  if (canonicalRelayProject(target.project) !== project) return null;
+  const grant = requesterEntries(relay, target).find(entry => entry.kind === "paired-owner"
+    && canonicalRelayProject(entry.project) === project);
+  if (!grant || grant.id !== binding.grantId || bindRequesterEntry(relay, grant, store.relays).tier !== "owner") return null;
+  const seat = currentLegatusSeat(binding.conversationId);
+  return seat?.state === "active" && seat.project === binding.seatProject && seat.seatEpoch === binding.seatEpoch ? relay : null;
+}
+
+export function ownerLegatusDispatchAuthorized(operationId: string, conversationId: string): boolean {
+  try {
+    const binding = readLegatusHandoff(operationId);
+    return !!binding && binding.conversationId === conversationId && Date.now() < binding.deadlineAt
+      && !!liveLegatusHandoff(binding);
+  } catch { return false; }
+}
+
+/** A receipt can be recovered in a fresh lease, while dispatch keeps its original deadline. */
+export function ownerLegatusCompletionAuthorized(relay: PairedRelay, targetId: string, requestId: string,
+  operationId: string, until: number): boolean {
+  try {
+    if (Date.now() >= until || !isLegatusHandoffKey(operationId)) return false;
+    const binding = readLegatusHandoff(operationId);
+    return !!binding && binding.relayId === relay.id && binding.targetId === targetId && binding.requestId === requestId
+      && liveLegatusHandoff(binding)?.credential === relay.credential;
+  } catch { return false; }
+}
+
 /** A queued continuation remains bound to its durable owner turn after the
  * request callback has returned. Check the operation and conversation at each
  * delivery boundary; the in-memory admission callback is only an early guard. */
-export function ownerRelayOperationAuthorized(operationId: string, conversationId: string): boolean {
+export function ownerRelayOperationAuthorized(operationId: string, conversationId: string, clientMessageId = operationId): boolean {
+  if (isLegatusHandoffKey(operationId) || isLegatusHandoffKey(clientMessageId))
+    return operationId === clientMessageId && ownerLegatusDispatchAuthorized(operationId, conversationId);
   if (!operationId.startsWith("relay-owner-")) return true;
   try {
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;

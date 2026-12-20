@@ -7,6 +7,9 @@ import { translate } from "@/lib/i18n";
 import { DISCONNECTED_BOT_STATUS, type TelegramBotChatView, type TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
 import { installActEnv } from "@/test-helpers/actEnv";
 
+import { chatAvatarColor, chatAvatarLetter } from "@/components/telegram/ChatAvatar";
+import { MEMBER_COLORS } from "@/lib/team/contract";
+
 import { SeatReportsBody, seatReportsReading, useProjectReports } from "./SeatReports";
 
 /* The orchestrator's Reports section (docs/design/orchestrator-reports.md
@@ -285,6 +288,70 @@ test("Off shows «log only» at once and a refusal brings the stored chat back w
   expect(q<HTMLButtonElement>(section, "[data-seat-reports-switch]")!.getAttribute("aria-checked")).toBe("true");
   expect(q(section, "[data-seat-reports-line]")!.textContent).toBe("Reports go to the log and to Team Reports.");
   expect(section.querySelector('[role="alert"]')!.textContent).toBe(translate("en", "seatReports.failed"));
+});
+
+/* Each group row's avatar: the chat's photo from the avatar route over the
+   lettered circle, which stays until the photo has loaded and returns when it
+   fails; the box keeps its size in every state. */
+async function avatarRows(section: HTMLElement) {
+  await click(q(section, "[data-seat-reports-switch]"));
+  const rows = [...section.querySelectorAll<HTMLElement>("[data-seat-reports-chat]")];
+  return rows.map((row) => ({ row, avatar: row.querySelector<HTMLElement>("[data-chat-avatar]")! }));
+}
+
+function readAvatar(avatar: HTMLElement) {
+  const img = avatar.querySelector("img");
+  return {
+    state: avatar.dataset.chatAvatar,
+    size: [avatar.style.width, avatar.style.height],
+    letter: avatar.querySelector<HTMLElement>("[data-member-avatar]")?.textContent ?? null,
+    img: img ? { src: img.getAttribute("src"), hidden: img.className.includes("opacity-0"), alt: img.getAttribute("alt") } : null,
+    hidden: avatar.getAttribute("aria-hidden"),
+  };
+}
+
+async function fire(img: Element, type: "load" | "error", naturalWidth = 0) {
+  Object.defineProperty(img, "naturalWidth", { configurable: true, value: naturalWidth });
+  await act(async () => { img.dispatchEvent(new dom.Event(type) as unknown as Event); });
+}
+
+test("each group row shows its chat's photo from the avatar route once it loads, beside the name", async () => {
+  const section = await mount("repo-alpha");
+  const [team, lounge] = await avatarRows(section);
+  expect(readAvatar(team!.avatar)).toEqual({ state: "loading", size: ["28px", "28px"], letter: "T", img: { src: "/api/telegram/bot/avatar?chat=team-reports", hidden: true, alt: "" }, hidden: "true" });
+  expect(readAvatar(lounge!.avatar).img?.src).toBe("/api/telegram/bot/avatar?chat=design-lounge");
+  /* The avatar sits between the radio mark and the name. */
+  const children = [...team!.row.children];
+  expect(children.indexOf(team!.avatar)).toBe(1);
+  expect(children[2]!.textContent).toContain("Team Reports");
+
+  await fire(team!.avatar.querySelector("img")!, "load", 160);
+  expect(readAvatar(team!.avatar)).toEqual({ state: "photo", size: ["28px", "28px"], letter: null, img: { src: "/api/telegram/bot/avatar?chat=team-reports", hidden: false, alt: "" }, hidden: "true" });
+  /* The other row still waits on its own image. */
+  expect(readAvatar(lounge!.avatar).state).toBe("loading");
+});
+
+test("a row whose photo fails keeps the first letter on its chat's colour and drops the image", async () => {
+  const section = await mount("repo-alpha");
+  const [team, lounge] = await avatarRows(section);
+  await fire(lounge!.avatar.querySelector("img")!, "error");
+  expect(readAvatar(lounge!.avatar)).toEqual({ state: "placeholder", size: ["28px", "28px"], letter: "D", img: null, hidden: "true" });
+  expect(lounge!.avatar.querySelector<HTMLElement>("[data-member-avatar]")!.dataset.memberAvatar).toBe(chatAvatarColor("design-lounge"));
+  /* A load that decodes nothing is the placeholder too. */
+  await fire(team!.avatar.querySelector("img")!, "load", 0);
+  expect(readAvatar(team!.avatar).state).toBe("placeholder");
+  expect(readAvatar(team!.avatar).letter).toBe("T");
+});
+
+test("the placeholder's colour is stable per chat key and its letter is the name's first", () => {
+  expect(chatAvatarColor("team-reports")).toBe(chatAvatarColor("team-reports"));
+  expect(MEMBER_COLORS).toContain(chatAvatarColor("team-reports"));
+  expect(new Set(["team-reports", "design-lounge", "release-notes", "-1000000000101", "700000202", "atlas"].map(chatAvatarColor)).size).toBeGreaterThan(1);
+  expect(chatAvatarLetter("Team Reports")).toBe("T");
+  expect(chatAvatarLetter("реліз команди")).toBe("Р");
+  expect(chatAvatarLetter("  #release")).toBe("R");
+  expect(chatAvatarLetter("🚀 Launch")).toBe("🚀");
+  expect(chatAvatarLetter("")).toBe("?");
 });
 
 test("the chip's value is the chosen chat's title, the alias only without one, and Log when nothing posts", () => {

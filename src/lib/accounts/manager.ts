@@ -15,6 +15,7 @@ import { afterAccountMutationAdmission, accountProbeSnapshot, accountProbeIdenti
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, allowedAccountIdsForProject, fallbackAccountIdsForProject, projectAccountRefusalDetail, hiddenAccountsSelectionRefusal, type AccountProjectBinding } from "./projectBindings";
 import { selectProjectAccount } from "./projectSelection";
+import { inactiveAccountIds, InactiveAccountChoiceError, setAccountInactive } from "./inactiveAccounts";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import { refreshStaleExhaustion, type LiveLimitsDeps } from "./liveLimits";
@@ -609,6 +610,7 @@ function selectAccountLocked(engine: "claude" | "codex", id: string, routing: Ro
         return codexAccount.loginPane !== null || managedCodexRuntime().peekLogin(codexAccount).attemptState === "pending";
       })();
   if (loginPending) throw new AccountLoginPendingError(engine, id);
+  if (inactiveAccountIds(engine).has(id)) throw new InactiveAccountChoiceError(engine, id);
   if (!account.authPresent) throw new AccountAuthenticationRequiredError(engine, id);
 
   const previousCatalogId = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
@@ -660,6 +662,15 @@ export async function selectAccount(engine: AccountEngineName, id: string, routi
     if (committed) return summary(engine, id);
   }
   throw new AccountAdmissionChangedError();
+}
+
+/** Hides an account from work («Сховати») or shows it again. The engine's
+    default — routed or catalogued — is refused: make another one default first. */
+export async function setEngineAccountInactive(engine: "claude" | "codex", id: string, inactive: boolean, routing: Pick<AgentRegistry, "engineRouting"> = agentRegistry()): Promise<void> {
+  await setAccountInactive(engine, id, inactive, () => [
+    routing.engineRouting(engine).activeAccountId ?? null,
+    engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId(),
+  ]);
 }
 
 /** Narrow boundary used by all launch paths. Filesystem account details remain behind it. */

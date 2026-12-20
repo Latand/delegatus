@@ -82,7 +82,10 @@ export type ProjectSpawnResolution =
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
   /** The selected account is exhausted. The caller reports the limit and stops. */
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
-  | { kind: "unavailable"; allowedAccountIds: string[] };
+  | { kind: "unavailable"; allowedAccountIds: string[] }
+  /** The launch named an account the operator hid («Сховати»). Never
+      substituted: the work parks until it is reassigned. */
+  | { kind: "inactive"; accountId: string; allowedAccountIds: string[] };
 
 export type ProjectSpawnRequest = {
   /** Project the work belongs to; null resolves exactly as an unbound one. */

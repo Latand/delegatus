@@ -507,6 +507,9 @@ const REVIEW_SPENT = SCENARIO === "issue1938" || FLAT;
    fixing, a reviewer that failed again after its last fix round, and an older
    review loop at its round limit — with the words at their longest. */
 const REVIEW_STOPS = SCENARIO === "review-stops";
+/* A stage pinned to an account the operator hid: the lane parks with the
+   status-first reason as its task note and waits to be reassigned. */
+const ACCOUNT_HIDDEN = SCENARIO === "account-hidden";
 /* #2187 §4.6, §6: a completed lane in each state of its automatic merge —
    waiting for checks, updating from main, merge stopped with its two answers,
    merged by Delegatus — and the project's merge setting in the board's ⋯,
@@ -519,6 +522,18 @@ const MERGE_STATES = SCENARIO === "merge-states" || AUTO_REFRESH;
    `passStage` turns the critic's attempt to `passed`, which the next files poll carries to the real planner and
    from there through the real cue player. */
 const SOUND_CAPTIONS = SCENARIO === "sound-captions";
+/* What a stage's model mark says after an engine override (`engine-next`): a
+   running lane whose Verify ran on Astra and whose Merge never ran, both still
+   configured for Astra until `engineNextFixture.override()` moves them to Opus
+   (and the passed Build to GPT-5.5, a model with no glyph, so the next mark's
+   engine-mark fallback is drawn once) the way override-stage does and tells
+   the board, which reads the change on
+   its next files poll with no reload; and a lane paused a day ago whose Build
+   attempt still says running over a transcript left on an open turn, with no
+   host behind it. A third lane has six stages, more than an open card's row
+   holds, so its chain genuinely wraps and the driver reads where each arrow
+   lands. */
+const ENGINE_NEXT = SCENARIO === "engine-next";
 /* #2187 §5.3, §6 (mockup D4): a lane marked as finishing its task, running;
    a task whose marked lane merged while a second lane still runs, so its move
    to Done waits; and a Done task its marked lane finished. */
@@ -721,6 +736,63 @@ if (SCENARIO === "true-activity") {
       agentActivity: { lastRecordAt: (now - age) * 1000, checking: state === "checking", check: state === "checking" ? "privacy-publication-gate-with-an-extremely-long-check-name".repeat(3) : null },
     })));
   }
+}
+
+
+const NEXT_ASTRA = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null });
+const NEXT_OPUS = (roleId: string) => ({ roleId, engine: "claude", model: "opus", effort: "high", access: "read-write", promptScaffold: null });
+/* A model with no glyph (docs/design/model-glyphs.md), so the next mark falls back to its engine's mark. */
+const NEXT_PLAIN = (roleId: string) => ({ roleId, engine: "codex", model: "gpt-5.5", effort: "high", access: "read-write", promptScaffold: null });
+const codexFile = (id: string, title: string, over: Record<string, unknown> = {}) =>
+  add(conversation(id, title, { engine: "codex", fmt: "codex", root: "codex-sessions", model: "gpt-6.3-astra", ...over }));
+const engineNextPipelines: Pipeline[] = [];
+if (ENGINE_NEXT) {
+  const build = codexFile("engine-build", L("Wait only for launches that are alive", "Чекати лише живих запусків"), { mtime: now - 50 * MIN });
+  const verify = codexFile("engine-verify", L("Rehearse the deploy with a dead launch", "Відрепетирувати деплой з мертвим запуском"), working({ mtime: now - 20 }));
+  /* The pause killed this host a day ago; the transcript still ends on an open turn. */
+  const paused = codexFile("engine-paused-build", L("Roll back through the queue", "Відкотити через чергу"), {
+    activity: "live", proc: null, pid: null, mtime: now - 20 * 60 * MIN,
+    lastTurn: { startedAt: (now - 21 * 60 * MIN) * 1_000, endedAt: null },
+  });
+  const longPlan = codexFile("engine-long-plan", L("Plan the release hand-over", "Спланувати передачу релізу"), { mtime: now - 55 * MIN });
+  const longBuild = codexFile("engine-long-build", L("Wait for the next host's answer", "Чекати відповіді наступного хоста"), { mtime: now - 32 * MIN });
+  const longCheck = codexFile("engine-long-check", L("Check the hand-over under load", "Перевірити передачу під навантаженням"), working({ mtime: now - 25 }));
+  engineNextPipelines.push(
+    pipeline("p-engine", L("Deploy does not wait for a dead launch", "Деплой не чекає мертвого запуску"), "t-engine", "running",
+      [stage("build", "builder", "verify", { effectiveRole: NEXT_ASTRA("builder") }), stage("verify", "verifier", "merge", { effectiveRole: NEXT_ASTRA("verifier") }), stage("merge", "cleaner", null, { effectiveRole: NEXT_ASTRA("cleaner") })],
+      [
+        { stageId: "build", attempts: [attempt(1, "passed", build, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(40 * MIN) })] },
+        { stageId: "verify", attempts: [attempt(1, "running", verify, { effectiveRole: NEXT_ASTRA("verifier"), startedAt: iso(35 * MIN), activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
+      ],
+      { stageId: "verify", state: "running", input: null, activatedBy: null }),
+    pipeline("p-engine-paused", L("Ready publication fix does not roll back through the queue", "Готове виправлення публікації не відкочується через чергу"), "t-engine-paused", "paused",
+      [stage("build", "builder", "review", { effectiveRole: NEXT_OPUS("builder") }), stage("review", "verifier", null, { effectiveRole: NEXT_OPUS("verifier") })],
+      [{ stageId: "build", attempts: [attempt(1, "running", paused, { effectiveRole: NEXT_ASTRA("builder"), startedAt: iso(21 * 60 * MIN) })] }],
+      { stageId: "build", state: "running", input: null, activatedBy: null },
+      { pausedAt: iso(20 * 60 * MIN), pausedState: "running" }),
+    pipeline("p-engine-long", L("Hand the release to the next host only after it answers", "Передати реліз наступному хосту лише після його відповіді"), "t-engine-long", "running",
+      [
+        stage("plan", "builder", "build", { effectiveRole: NEXT_ASTRA("builder") }), stage("build", "builder", "check", { effectiveRole: NEXT_ASTRA("builder") }),
+        stage("check", "verifier", "verify", { effectiveRole: NEXT_OPUS("verifier") }), stage("verify", "verifier", "audit", { effectiveRole: NEXT_OPUS("verifier") }),
+        stage("audit", "verifier", "merge", { effectiveRole: NEXT_OPUS("verifier") }), stage("merge", "cleaner", null, { effectiveRole: NEXT_OPUS("cleaner") }),
+      ],
+      [
+        { stageId: "plan", attempts: [attempt(1, "passed", longPlan, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(50 * MIN) })] },
+        { stageId: "build", attempts: [attempt(1, "passed", longBuild, { effectiveRole: NEXT_ASTRA("builder"), completedAt: iso(30 * MIN) })] },
+        { stageId: "check", attempts: [attempt(1, "running", longCheck, { effectiveRole: NEXT_ASTRA("verifier"), startedAt: iso(25 * MIN), activatedBy: { stageId: "build", attempt: 1, edge: "pass" } })] },
+      ],
+      { stageId: "check", state: "running", input: null, activatedBy: null }),
+  );
+  Object.assign(window, { engineNextFixture: {
+    /** Verify and Merge move to Opus, and Build to a model with no glyph, as accepted override-stage calls write them. */
+    override() {
+      for (const entry of engineNextPipelines[0]!.stages) {
+        const roleId = entry.role?.roleId ?? "builder";
+        entry.effectiveRole = (entry.id === "build" ? NEXT_PLAIN(roleId) : NEXT_OPUS(roleId)) as never;
+      }
+      window.dispatchEvent(new Event("llv:pipelines-changed"));
+    },
+  } });
 }
 
 
@@ -1365,6 +1437,12 @@ const reviewSpentPipelines: Pipeline[] = REVIEW_SPENT ? (() => {
     })];
 })() : [];
 
+const accountHiddenPipelines: Pipeline[] = ACCOUNT_HIDDEN ? [pipeline("p-account-hidden", L("Keep the filter after a reload", "Зберегти фільтр після перезавантаження"), "t-account-hidden", "needs_decision",
+  [stage("build", "builder", "review", { account: "account-b" }), stage("review", "reviewer", null)],
+  [{ stageId: "build", attempts: [attempt(1, "needs_decision", null, { startedAt: iso(14 * MIN), completedAt: iso(14 * MIN) })] }],
+  { stageId: "build", state: "needs_decision", input: null, activatedBy: null },
+  { stateDetail: "account hidden: claude account account-b is hidden by the operator; reassign the stage or show the account again" })] : [];
+
 const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
   const readOnly = { ...role("reviewer", "codex"), access: "read-only" };
   const reviewer = (next: string | null, onFail: Record<string, unknown> | null, over: Record<string, unknown> = {}) =>
@@ -1941,6 +2019,23 @@ const codexRefusalPipelines: Pipeline[] = CODEX_REFUSAL_MOVE ? [pipeline("lane-c
   { graphEdits: [{ seq: 1, at: iso(20 * MIN), actor: { kind: "agent", role: "pipeline-controller", conversationId: null }, action: "override-stage",
     stageId: "review", pipelineState: "running", effect: "pending-next-attempt", appliesFromAttempt: 3, cause: "codex-cybersecurity-refusal",
     summary: "moved stage review to Claude opus high after Codex refused it twice as a cybersecurity risk; applies from attempt 3" }] })] : [];
+/* `?scenario=lane-question` (#5088): the lane's builder stopped with a question for the operator. The
+   answer goes from the card itself over `resolve-decision`, with no orchestrator seat in the way. */
+const LANE_QUESTION = SCENARIO === "lane-question";
+const LANE_QUESTION_TEXT = L(
+  "Do you allow shipping the macOS installer unsigned in this release? I recommend yes: the certificate arrives next week, and an unsigned build only shows a warning on first launch. The other option is to hold the release until the certificate arrives.",
+  "Чи дозволяєте випустити інсталятор для macOS без підпису в цьому релізі? Рекомендую так: сертифікат прийде наступного тижня, а непідписана збірка лише покаже попередження під час першого запуску. Інший варіант — затримати реліз до сертифіката.",
+);
+const laneQuestionReport = { seq: 1, at: iso(12 * MIN), actor: { kind: "agent", role: "builder", conversationId: null }, verdict: { status: "needs_decision", findings: [] }, summary: LANE_QUESTION_TEXT, provenance: { state: "complete", outputs: [] }, calls: 1 };
+const laneQuestionPipelines: Pipeline[] = LANE_QUESTION ? [pipeline("lane-question", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "t-lane-question", "needs_decision",
+  [stage("implement", "builder", "verify"), stage("verify", "builder", null)],
+  [{ stageId: "implement", attempts: [attempt(1, "needs_decision", null, { startedAt: iso(40 * MIN), completedAt: iso(12 * MIN), verdict: { status: "needs_decision", findings: [] }, report: laneQuestionReport })] }],
+  { stageId: "implement", state: "needs_decision", input: null, activatedBy: null },
+  { stageReports: [{ seq: 1, at: iso(12 * MIN), actor: laneQuestionReport.actor, stageId: "implement", attempt: 1, status: "needs_decision", findings: 0, replaces: null, summary: LANE_QUESTION_TEXT }] })] : [];
+/* The scenario's record revision, as `GET /api/pipelines/:id` answers it: every accepted write moves it. */
+const laneRevisions = new Map<string, number>();
+const laneRevision = (id: string) => (laneRevisions.get(id) ?? 1).toString(16).padStart(64, "0");
+const bumpLaneRevision = (id: string) => laneRevisions.set(id, (laneRevisions.get(id) ?? 1) + 1);
 /* `?scenario=stageshapes` (redesign S2): one lane per graph shape the Stages window must draw, each on a task of
    its own, with invented stage ids and text (`stageShapes.fixture.ts`, which the phone's fixture reads too). */
 const STAGE_SHAPES = SCENARIO === "stageshapes";
@@ -1962,6 +2057,7 @@ const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
   ...codexRefusalPipelines,
+  ...laneQuestionPipelines,
   ...cloudChecksPipelines,
   ...wallPipelines,
   ...unstartedPipelines,
@@ -1969,8 +2065,10 @@ const pipelines: Pipeline[] = [
   ...flatPipelines,
   ...reviewSpentPipelines,
   ...reviewStopPipelines,
+  ...accountHiddenPipelines,
   ...mergeStatePipelines,
   ...soundCaptionPipelines,
+  ...engineNextPipelines,
   ...taskFinishPipelines,
   ...balancePipelines,
   ...arcPipelines,
@@ -2247,6 +2345,11 @@ const tasks: BoardTask[] = [
   ] : []),
   ...(STAGE_SHAPES ? shapeTasks() : []),
   ...(SOUND_CAPTIONS ? [task("t-captions", "assigned", L("Sound captions: say what each sound means", "Підписи до звуків: що означає кожен"), "", 3 * MIN)] : []),
+  ...(ENGINE_NEXT ? [
+    task("t-engine", "assigned", L("Deploy does not wait for a dead launch", "Деплой не чекає мертвого запуску"), "", 1 * MIN),
+    task("t-engine-paused", "assigned", L("Ready publication fix does not roll back through the queue", "Готове виправлення публікації не відкочується через чергу"), "", 2 * MIN),
+    task("t-engine-long", "assigned", L("Hand the release to the next host only after it answers", "Передати реліз наступному хосту лише після його відповіді"), "", 3 * MIN),
+  ] : []),
   ...(MANY ? [task("t-many", "assigned", "Kanban: say what each pipeline of a task does", "Five pipelines on one card: two running, three finished.", 5 * MIN)] : []),
   ...(MARKS ? [task("t-marks", "assigned", "Say who runs each stage, and how often an edge fired", "Two pipelines: one fail edge fired twice of three, one with its budget spent.", 4 * MIN)] : []),
   ...(GLYPHS ? [
@@ -2326,6 +2429,9 @@ const tasks: BoardTask[] = [
       ] as unknown as BoardTask["assignments"],
     } as Partial<BoardTask>),
   ] : []),
+  ...(ACCOUNT_HIDDEN ? [task("t-account-hidden", "assigned", L("Keep the filter after a reload", "Зберегти фільтр після перезавантаження"), "", 14 * MIN, [], { note: {
+    text: L("Account hidden — reassign the stage.", "Акаунт схований — перепризначте етап."), author: { kind: "orchestrator" }, updatedAt: iso(14 * MIN),
+  } })] : []),
   ...(REVIEW_STOPS ? [
     task("t-stop-fix", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), L("At 390 px the model and effort pills drift apart. The operator wants to look before the merge.", "На 390 px кнопки моделі й зусилля розʼїжджаються. Оператор хоче подивитися перед мерджем."), 12 * MIN),
     task("t-stop-park", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "", 6 * MIN),
@@ -2345,6 +2451,7 @@ const tasks: BoardTask[] = [
     task("t-finish-hold", "assigned", L("Merge when the review passes", "Мердж, коли ревʼю пройдено"), L("The setting, the runner, and its docs.", "Налаштування, мердж і документація."), 50 * MIN),
     task("t-finish-done", "done", L("Conversation: wider agent replies", "Ширші відповіді агентів"), "", 75 * MIN),
   ] : []),
+  ...(LANE_QUESTION ? [task("t-lane-question", "assigned", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "", 12 * MIN)] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
@@ -3408,6 +3515,8 @@ const evidence = {
   loseNextPipelineAnswer: false,
   /* Another client saves this stage's prompt after the board's read and before its write lands. */
   changeStageBeforeNextPatch: null as { pipelineId: string; stageId: string; prompt: string } | null,
+  /* #5088: another write lands on this lane between the card's read and its answer. */
+  touchLaneBeforeNextPatch: null as string | null,
   /* Another client acts first: the pipeline now waits on this stage. */
   moveCursor(pipelineId: string, stageId: string) {
     const index = pipelines.findIndex((entry) => entry.id === pipelineId);
@@ -5404,7 +5513,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (method === "GET") {
       evidence.pipelineReads.push(id);
       const read = pipelines[index]!;
-      return json({ ok: true, pipeline: read, stageDigests: Object.fromEntries(read.stages.map((stage) => [stage.id, fixtureStageDigest(stage)])), graphDigest: read.stages.map((stage) => `${stage.id}>${stage.next ?? ""}`).join(",") });
+      return json({ ok: true, pipeline: read, ...(LANE_QUESTION ? { revision: laneRevision(id) } : {}), stageDigests: Object.fromEntries(read.stages.map((stage) => [stage.id, fixtureStageDigest(stage)])), graphDigest: read.stages.map((stage) => `${stage.id}>${stage.next ?? ""}`).join(",") });
     }
     if (method === "PATCH") {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -5429,6 +5538,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const target = record.stages.find((entry) => entry.id === between.stageId);
         if (target) target.prompt = between.prompt;
         pipelines[index] = structuredClone(record);
+      }
+      if (evidence.touchLaneBeforeNextPatch === id) {
+        evidence.touchLaneBeforeNextPatch = null;
+        bumpLaneRevision(id);
       }
       if (evidence.refuseNextPipelinePatch) {
         const refusal = evidence.refuseNextPipelinePatch;
@@ -5490,6 +5603,21 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       } else if (body.action === "retry-stage" || body.action === "skip-stage") {
         if (record.state !== "needs_decision") return json({ error: "pipeline does not have a stage awaiting a decision" }, 409);
         record.state = "running";
+      } else if (body.action === "resolve-decision") {
+        /* The engine's fences (`resolveDecision`): the revision the card read, then the stage and attempt it showed. */
+        if (body.expectedRevision !== laneRevision(id)) return stageChanged("expectedRevision", "the pipeline changed since it was read; read it again before answering");
+        const waiting = record.state === "needs_decision" ? record.cursor?.stageId ?? null : null;
+        if (waiting !== body.expectedStageId) return stageChanged("expectedStageId", `the pipeline waits on ${waiting ?? "no stage"}, not ${String(body.expectedStageId)}`);
+        const run = runs.find((entry) => entry.stageId === waiting)!;
+        const asked = run.attempts.at(-1) as { n: number; report?: { summary?: string } };
+        if (asked.n !== body.expectedAttempt) return stageChanged("expectedAttempt", `${waiting} waits on attempt ${asked.n}`);
+        const at = new Date().toISOString();
+        record.decisionAnswers = [...(record.decisionAnswers ?? []), { clientRequestId: String(body.clientRequestId), expectedRevision: String(body.expectedRevision), stageId: waiting!, attempt: asked.n, nextAttempt: asked.n + 1, question: asked.report?.summary ?? "", answer: String(body.answer), actor: { kind: "operator" }, at }];
+        run.attempts.push(attempt(asked.n + 1, "pending", null, { startedAt: null, decisionAnswerId: String(body.clientRequestId) }));
+        record.cursor = { stageId: waiting!, state: "pending", input: null, activatedBy: null } as Pipeline["cursor"];
+        record.state = "running";
+        record.stateDetail = null;
+        bumpLaneRevision(id);
       } else if (body.action === "retry-merge") {
         if (record.state !== "completed" || record.merge?.state !== "blocked") return json({ error: "only a stopped merge can be tried again" }, 409);
         record.merge = { ...record.merge, state: "queued", attempts: record.merge.attempts + 1, reason: null, blockedAt: null };

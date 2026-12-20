@@ -272,6 +272,7 @@ describe("demo capture contract", () => {
     expect(env.LLV_CODEX_HOME).toBe(path.join(env.HOME!, ".codex"));
     expect(env.LLV_DEV_ORIGINS).toBe(DOCKER_BRIDGE_HOST);
     expect(env.LLV_ACCOUNT_CONTROLLER_DISABLED).toBe("1");
+    expect(env.LLV_ACCOUNT_QUOTA_DISABLED).toBe("1");
     expect(env.LLV_RESOURCES_FIXTURE).toBe(path.join(env.LLV_STATE_DIR!, "resources.json"));
     expect(env.LLV_TS_HOST).toBe(DOCKER_BRIDGE_HOST);
     expect(env.TZ).toBe("UTC");

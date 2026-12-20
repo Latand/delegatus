@@ -264,3 +264,34 @@ test("seat replacement requires subscription capacity even with approval to spen
   expect(selectHeadlessAccount([ACCOUNTS[0]!], [spent], RESERVED, [], NOW, null, paid, "seat-recovery"))
     .toEqual({ kind: "exhausted", resetsAt: reset });
 });
+
+/* Accounts the operator hid («Сховати»): never chosen for new work, whoever asks. */
+test.each(["claude", "codex"] as const)("a hidden %s account is never the preferred, the primary or the fallback choice", engine => {
+  const observations = [{ ...observation(RESERVED, 5), engine }, { ...observation(SPARE, 5), engine }];
+  const base = { project: ATLAS, engine, accounts: ACCOUNTS, observations, now: NOW };
+  /* Unbound: the routed account stands until it is hidden. */
+  expect(selectProjectAccount({ ...base, bindings: [], preferredId: RESERVED, inactiveIds: [] }))
+    .toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount({ ...base, bindings: [], preferredId: RESERVED, inactiveIds: [RESERVED] }))
+    .toEqual({ kind: "available", accountId: SPARE });
+  /* Bound: a hidden primary hands work to the fallback; a hidden fallback is never reached. */
+  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
+  expect(selectProjectAccount({ ...base, bindings, inactiveIds: [] })).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount({ ...base, bindings, inactiveIds: [RESERVED] })).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount({ ...base, bindings, inactiveIds: [RESERVED, SPARE] }))
+    .toEqual({ kind: "unavailable", allowedAccountIds: [] });
+  /* Every account hidden: nothing is available, and no hidden id is reported as consulted. */
+  expect(selectProjectAccount({ ...base, bindings: [], inactiveIds: [RESERVED, SPARE] }))
+    .toEqual({ kind: "unavailable", allowedAccountIds: [] });
+});
+
+test.each(["explicit", "fenced"] as const)("a %s choice naming a hidden account is refused as inactive, never substituted", requestedChoice => {
+  const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS, observations: [observation(RESERVED, 5), observation(SPARE, 5)], now: NOW };
+  expect(selectProjectAccount({ ...input, bindings: [], requestedId: SPARE, requestedChoice, inactiveIds: [SPARE] }))
+    .toEqual({ kind: "inactive", accountId: SPARE, allowedAccountIds: [] });
+  expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED), binding(SPARE)], requestedId: SPARE, requestedChoice, requireCapacity: true, inactiveIds: [SPARE] }))
+    .toEqual({ kind: "inactive", accountId: SPARE, allowedAccountIds: [RESERVED, SPARE] });
+  /* Shown again, the same choice is carried out. */
+  expect(selectProjectAccount({ ...input, bindings: [], requestedId: SPARE, requestedChoice, inactiveIds: [] }))
+    .toEqual({ kind: "available", accountId: SPARE });
+});

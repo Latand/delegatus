@@ -308,6 +308,8 @@ test("a read-only OOM uses memory retry, and positive verdict evidence still win
 test("an auto scope admission failure retries with a fresh launch before delivery", async () => {
   const h = harness();
   await create(h.ports);
+  // The provisioning tick also starts the first stage (#4460), so the
+  // failing launcher is in place before it.
   const baseSpawn = h.ports.spawnAgent;
   let spawnCalls = 0;
   const clientAttemptIds: string[] = [];
@@ -474,6 +476,8 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", engine, model: engine === "claude" ? "fable" : "gpt-5.6-sol",
     role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
+  // The provisioning tick below also starts the stage (#4460): every port the
+  // refusal reads is set before it.
   let available = false;
   const project = loadPipelines()[0]!.project;
   h.ports.allowedAccountIds = () => available ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT];
@@ -519,6 +523,7 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", engine, model: engine === "claude" ? "fable" : "gpt-5.6-sol",
     role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
+  // The provisioning tick below also starts the stage (#4460).
   const project = loadPipelines()[0]!.project;
   const accounts = [{ id: LIMITED_ACCOUNT, authPresent: true }, { id: SPARE_ACCOUNT, authPresent: true }];
   const observations: DurableQuotaObservation[] = [{ engine, accountId: LIMITED_ACCOUNT, authenticated: kind === "capacity",

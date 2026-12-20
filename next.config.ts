@@ -153,7 +153,13 @@ export default function configureNext(phase: string): NextConfig {
       },
       // Runtime gates use Next's freshly generated route/page validators in
       // the single full-project check. Ordinary/hosted builds keep their scope.
-      typescript: { tsconfigPath: process.env.LLV_GATE_FULL_TYPES === process.cwd() ? "tsconfig.json" : "tsconfig.production.json" },
+      typescript: {
+        tsconfigPath: process.env.LLV_GATE_FULL_TYPES === process.cwd() ? "tsconfig.json" : "tsconfig.production.json",
+        // A pull request's runtime build leaves types to its required
+        // `typecheck` check, which types the whole repository against
+        // `next typegen` output. Every other build keeps its own pass.
+        ...(process.env.LLV_NEXT_BUILD_TYPES === "off" ? { ignoreBuildErrors: true } : {}),
+      },
     };
   }
   return nextConfig;

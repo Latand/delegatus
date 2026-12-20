@@ -1161,6 +1161,21 @@ type ReceiptFile = {
 const FILE_RECEIPT_CAP = 500;
 const SQLITE_READ_RECEIPT_BYTE_CAP = 8 * 1024 * 1024;
 const SQLITE_BOUNDED_PENDING_TTL_MS = 60_000;
+/**
+ * How long a settled durable receipt keeps answering a repeat of its
+ * clientRequestId, counted from settlement. A repeat comes from a caller that
+ * lost an answer: the same turn retrying, or a conversation resumed after a
+ * restart or a deploy. Fourteen days is twice the registry's own replay window
+ * for a delivered send and equal to the delivery-progress terminal retention.
+ * Unsettled claims (claimed, dispatching, legacy pending) are never expired:
+ * interrupted-call recovery needs them for as long as they exist.
+ */
+export const MCP_SETTLED_RECEIPT_RETENTION_MS = 14 * 86_400_000;
+/** Rows one retention transaction may examine. */
+export const MCP_RECEIPT_RETENTION_BATCH = 500;
+/** The one-time VACUUM that switches an older file to incremental vacuum runs
+ * only when the live content is at most this size (16.5 s for 1.8 GB measured). */
+export const MCP_RECEIPTS_COMPACTION_MAX_BYTES = 2 * 1024 ** 3;
 const LOCK_WAIT_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
 type ReceiptLockOwner = { pid: number; startIdentity: string | null; token: string };
@@ -2107,6 +2122,10 @@ function assertReceiptsPrepared(db: BunDatabase): void {
  * durable mutations survive restarts without sharing a retention budget with
  * large read responses. The legacy JSON import is validated by the same parser
  * as the legacy adapter and committed atomically with its import marker.
+ *
+ * `claimed_at` holds the claim time while a row is unsettled and the
+ * settlement time once it is settled; settled durable rows expire
+ * {@link MCP_SETTLED_RECEIPT_RETENTION_MS} after it (`src/lib/mcp/receiptRetention.ts`).
  */
 export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
   private readonly db: BunDatabase;
@@ -2114,9 +2133,12 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
   private readonly readReceiptByteCap: number;
   private readonly boundedPendingTtlMs: number;
   private readonly now: () => number;
+  /** Opened by the owner that prepares the schema; only it may run retention. */
+  private readonly prepared: boolean;
 
   constructor(readonly filename: string, options: SqliteMcpReceiptStoreOptions = {}) {
     const prepare = mayRunStateStartupMutation(path.dirname(filename));
+    this.prepared = prepare;
     if (prepare) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
     if (!sqlite) throw new Error("SQLite MCP receipts require the Bun runtime");
@@ -2146,6 +2168,9 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
           db.exec("PRAGMA synchronous = FULL");
           return db;
         }
+        // Effective only before the first write, which the WAL switch below
+        // is; on an existing file it changes nothing (see compactOnce).
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         const walEnabled = () => db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal";
         if (!walEnabled()) {
           try { db.exec("PRAGMA journal_mode = WAL"); }
@@ -2157,7 +2182,6 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
         }
         db.exec("PRAGMA synchronous = FULL");
         db.exec("PRAGMA journal_size_limit = 67108864");
-        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         return db;
       } catch (error) {
         db.close();
@@ -2239,11 +2263,11 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       if (!receipt || receipt.digest !== digest) throw new Error("MCP receipt ownership changed");
       const effectiveRetention = receipt.retention === "durable" ? "durable" : retention;
       const storageBytes = this.storageBytes(key, digest, resultJson, receipt.binding_json);
-      this.db.query<unknown, [ReceiptRetention, string, number, string]>(`
+      this.db.query<unknown, [ReceiptRetention, string, number, number, string]>(`
         UPDATE mcp_receipts
-        SET retention = ?, result_json = ?, storage_bytes = ?, stage = 'settled'
+        SET retention = ?, result_json = ?, storage_bytes = ?, stage = 'settled', claimed_at = ?
         WHERE receipt_key = ?
-      `).run(effectiveRetention, resultJson, storageBytes, key);
+      `).run(effectiveRetention, resultJson, storageBytes, this.now(), key);
       this.pruneBoundedReceipts(this.now());
       this.db.exec("COMMIT");
     } catch (error) {
@@ -2319,11 +2343,11 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
         this.db.exec("COMMIT");
         return false;
       }
-      this.db.query<unknown, [string, number, string]>(`
+      this.db.query<unknown, [string, number, number, string]>(`
         UPDATE mcp_receipts
-        SET result_json = ?, storage_bytes = ?, stage = 'not-executed', retention = 'durable'
+        SET result_json = ?, storage_bytes = ?, stage = 'not-executed', retention = 'durable', claimed_at = ?
         WHERE receipt_key = ?
-      `).run(resultJson, this.storageBytes(key, digest, resultJson, receipt.binding_json), key);
+      `).run(resultJson, this.storageBytes(key, digest, resultJson, receipt.binding_json), this.now(), key);
       this.db.exec("COMMIT");
       return true;
     } catch (error) {
@@ -2348,12 +2372,12 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       if (settled.receipt !== receipt) {
         const resultJson = settled.receipt.result ? JSON.stringify(settled.receipt.result) : null;
         const recoveryJson = settled.receipt.recoveryResult ? JSON.stringify(settled.receipt.recoveryResult) : null;
-        this.db.query<unknown, [string | null, string | null, number, string | null, string]>(`
+        this.db.query<unknown, [string | null, string | null, number, string | null, number, string]>(`
           UPDATE mcp_receipts
-          SET result_json = ?, recovery_result_json = ?, storage_bytes = ?, stage = ?, retention = 'durable'
+          SET result_json = ?, recovery_result_json = ?, storage_bytes = ?, stage = ?, retention = 'durable', claimed_at = ?
           WHERE receipt_key = ?
         `).run(resultJson, recoveryJson,
-          this.storageBytes(key, digest, resultJson, row.binding_json, recoveryJson), settled.receipt.stage ?? null, key);
+          this.storageBytes(key, digest, resultJson, row.binding_json, recoveryJson), settled.receipt.stage ?? null, this.now(), key);
       }
       this.db.exec("COMMIT");
       return settled.result;
@@ -2393,6 +2417,111 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       binding,
       stage: isDispatchStage(receipt.stage) ? receipt.stage : receipt.result_json === null ? null : "settled",
     };
+  }
+
+  /**
+   * The first sequence whose row was claimed or settled at or after `cutoff`.
+   * Sequences grow with insertion and `claimed_at` holds the claim time until
+   * settlement writes the settlement time, so rows below the bound are old.
+   * A row settled long after its claim only moves the bound down, never up:
+   * the search is conservative, and each row is checked again when deleted.
+   * About twenty indexed probes; no scan of the payload-heavy table.
+   */
+  settledRetentionBound(cutoff: number): number {
+    this.assertMaintenance("MCP receipts retention");
+    const edge = this.db.query<{ lo: number | null; hi: number | null }, []>(
+      "SELECT MIN(sequence) AS lo, MAX(sequence) AS hi FROM mcp_receipts").get();
+    if (edge?.lo == null || edge.hi == null) return 0;
+    const probe = this.db.query<{ sequence: number; claimed_at: number }, [number]>(
+      "SELECT sequence, claimed_at FROM mcp_receipts WHERE sequence >= ? ORDER BY sequence LIMIT 1");
+    let lo = edge.lo;
+    let hi = edge.hi + 1;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      const row = probe.get(mid);
+      if (!row || row.sequence >= hi) hi = mid;
+      else if (row.claimed_at < cutoff) lo = row.sequence + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /**
+   * Deletes settled durable receipts older than `cutoff` among the next
+   * `limit` durable rows after sequence `after` and below `bound`, in one
+   * short write transaction. Claimed, dispatching and legacy pending rows stay
+   * whatever their age; bounded read receipts keep their own count and byte
+   * budgets. `last` is where the next batch continues.
+   */
+  expireSettledReceipts(cutoff: number, after: number, bound: number, limit = MCP_RECEIPT_RETENTION_BATCH): { scanned: number; deleted: number; last: number } {
+    this.assertMaintenance("MCP receipts retention");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const window = this.db.query<{ scanned: number; last: number | null }, [number, number, number]>(`
+        SELECT COUNT(*) AS scanned, MAX(sequence) AS last FROM (
+          SELECT sequence FROM mcp_receipts
+          WHERE retention = 'durable' AND sequence > ? AND sequence < ?
+          ORDER BY sequence LIMIT ?
+        )
+      `).get(after, bound, Math.max(1, Math.floor(limit)))!;
+      const deleted = window.last === null ? 0 : this.db.query<unknown, [number, number, number]>(`
+        DELETE FROM mcp_receipts
+        WHERE sequence > ? AND sequence <= ? AND retention = 'durable'
+          AND result_json IS NOT NULL
+          AND (stage IS NULL OR stage IN ('settled', 'not-executed'))
+          AND claimed_at < ?
+      `).run(after, window.last, cutoff).changes;
+      this.db.exec("COMMIT");
+      return { scanned: window.scanned, deleted, last: window.last ?? after };
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  }
+
+  /** Page accounting for the reclaim decisions below. */
+  storageReport(): { pageSize: number; pages: number; freePages: number; incremental: boolean } {
+    const pragma = (name: string) => Number(Object.values(this.db.query(`PRAGMA ${name}`).get() as Record<string, number>)[0]);
+    return { pageSize: pragma("page_size"), pages: pragma("page_count"), freePages: pragma("freelist_count"), incremental: pragma("auto_vacuum") === 2 };
+  }
+
+  /** Returns up to `maxPages` free pages to the filesystem. Works only on a
+   * file in incremental auto-vacuum mode; elsewhere freed pages are reused. */
+  reclaimFreePages(maxPages: number): number {
+    this.assertMaintenance("MCP receipts space reclaim");
+    const before = this.storageReport();
+    if (!before.incremental || before.freePages === 0) return 0;
+    this.db.exec(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(maxPages))})`);
+    return before.freePages - this.storageReport().freePages;
+  }
+
+  /**
+   * Switches a file created before incremental auto-vacuum to it, once, with a
+   * full VACUUM. That VACUUM holds the writer for its whole run and needs a
+   * temporary copy plus a WAL of the live content, so it runs only when the
+   * content is at most `maxBytes` and the filesystem has three times that free.
+   */
+  compactOnce(options: { maxBytes?: number; freeBytes?: (directory: string) => number } = {}): "compacted" | "not-needed" | "too-large" | "low-disk" {
+    this.assertMaintenance("MCP receipts compaction");
+    const report = this.storageReport();
+    if (report.incremental) return "not-needed";
+    const used = (report.pages - report.freePages) * report.pageSize;
+    if (used > (options.maxBytes ?? MCP_RECEIPTS_COMPACTION_MAX_BYTES)) return "too-large";
+    const freeBytes = options.freeBytes ?? ((directory: string) => {
+      const stats = fs.statfsSync(directory);
+      return stats.bavail * stats.bsize;
+    });
+    if (freeBytes(path.dirname(this.filename)) < used * 3) return "low-disk";
+    this.db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    this.db.exec("VACUUM");
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    this.secureFiles();
+    return "compacted";
+  }
+
+  private assertMaintenance(step: string): void {
+    if (!this.prepared) throw new Error(`${step} belongs to the process that prepares the receipts database`);
+    assertStateStartupMutation(path.dirname(this.filename), step);
   }
 
   close(): void {
@@ -4367,7 +4496,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`resend` says what is safe to do next: `not-needed` (it arrived), `safe` (the record proves it never executed and it is fenced, so the same instruction may be sent again), or `verify-first` (`duplicateRisk` is true — delivery began, or nothing proves it did not, so check the recipient before sending again).",
     "A resend is a NEW `send_message` under a NEW `clientRequestId`: the settled operation is fenced, so repeating the original `clientRequestId` replays that settled answer instead of delivering anything.",
     "`delivery: \"interrupt-then-turn-started\"` with `interruptedTurnId` means the recipient's engine cannot steer (Copilot), so your message interrupted its running turn and started the next one; it is present while that delivery is in flight and after it settles, and absent on every other send.",
-    "An open send's `progress` names its `waitReason` with a `detail`, `ageMs` since admission and `waitingForMs` in that reason; `awaiting-turn` means it starts the recipient's next turn.",
+    "`closedAs: { outcome: \"superseded-by-rotation\" }` means the send was never confirmed and its recipient was a seat conversation a rotation replaced a day or more earlier, so its alarm closed; the state stays unconfirmed, never delivered.",
+    "An open send's `progress` names its `waitReason` with a `detail`, `ageMs` since admission and `waitingForMs` in that reason; `awaiting-turn` means it starts the recipient's next turn, and its `detail` names a recipient turn the send cannot join and why.",
     "The `operationId` a `conversation_action` returned (interrupt, kill, compact, answer) answers here too, with `control: true`, its journal `status` and `reason`, and `state` `settled` or `in-flight`.",
   ].join(" "),
   create_task: [
@@ -4439,7 +4569,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Answer the lesson request after stage_report exactly once with rewrite {id, rule, why}, lesson {scope, role?, rule, why}, problem {statement, evidence}, or none (usual for a stage handed no findings; on a fix round, say why the class cannot recur).",
     "A new lesson must change what this role does on a different task and use the narrowest true level: own-role work here; every role in this project; or every role in every project on this machine. The curator alone widens role rules across projects.",
     "Rewrite an active rule this stage reads, keeping its id and level and a reversible version. A lesson is active immediately. Task narration belongs only in the stage report: a fixed identifier check refuses it and stores nothing.",
-    "Report a concrete project defect, inconsistency or documentation/specification mismatch with problem and evidence. It goes to the project's designated seat as a wake item; the seat decides whether to propose a task or issue and asks the operator. Agents create none from this answer. Concrete file paths and broken facts are steered to problem; machine rules must hold across projects.",
+    "Report a concrete project defect, inconsistency or documentation/specification mismatch with problem and evidence. It goes to the project's designated seat as a wake item; the seat decides whether to propose a task or issue and asks the operator. Agents create none from this answer. A statement of what is broken goes to problem; a way that works may name the script or file it uses. Machine rules must hold across projects.",
     "The server resolves the conversation's attempt. Clean roles and review gates leave only correction lessons. Every accepted closing answer consumes the request; refusals leave it open. Why stays on the record and out of startup instructions. Privacy detectors give hints; they do not refuse lessons.",
   ].join(" "),
   link_task_to_pipeline: "Compact acknowledgement by default with ids, revision and changedFields; full:true includes the complete record. Attach a board task to a conversation owned by a pipeline. A refusal raised before the link was admitted — the task store lock was never taken — does not consume the clientRequestId (#1766): repeat the identical call under the same id.",
@@ -4459,7 +4589,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   list_tasks: "Accepts a project key, display name or repository folder in any letter case; omission uses the caller's existing board scope. List durable board tasks, newest updatedAt first, compact by default: id, project, status, first line of text, updatedAt, revision, pipelineIds, assignmentCount, detailsLength. Filter by status set, openOnly, updatedSince, ids, query and placement. Pages stop at the row limit or 24 KB (one explicit full record can exceed it). Follow nextCursor with the same filters, including after an empty page with a continuation. Partial answers name deferred fields in omissions. full:true reads complete records; compact:false restores the previous truncated-details projection. get_task reads one complete record; never write a truncated value back.",
   get_task: "Read one durable board task, including the whole agent-facing `details`.",
   deployment_status: "Read Delegatus deployment or runtime operation status, or list recent deployments, newest first. `compact: true` answers each deployment as {deploymentId, phase, sha, terminal, startedAt, finishedAt, error}; without it, the full record. `kind: host-retirement` with project lets its designated seat and Delegatus-spawned workers read their own project. The server attributes your session; workers resolve their own spawn receipt automatically. Optional callerLaunchId selects an explicit receipt belonging to your session; a designated seat needs no receipt. This reads the latest durable sweep report, capped at 100 records and 100 examined subjects per page, at most 20 pages. Pass cursor unchanged with a fresh clientRequestId while hasMore. A changed report requires restarting pagination. Historical operation/PID identity and current ownership remain explicitly unknown where the authority does not record them; current registry identity is separate. `refusedByFlag` counts, across the whole sweep and every project, the flags behind each no-active-flags refusal, and a refused item names its own `flags`. No sweep or process control is triggered. Earlier individual refusals are not retained, so an absent target never proves completion.",
-  resources: "Read system memory, session count/memory totals and Delegatus's own processes. full:true or compact:false includes complete session rows. freshness reports requestedAt, the system block's capturedAt and ageMs, the session table's sessionsCapturedAt, sessionsAgeMs and sessionsStale, the cache source, and refreshSucceeded (fresh:true only). A process with no observation yet answers within a second: freshness.pending is true with reason \"collecting\", the system block is current and the session table is empty until a later call; fresh:true waits for the collection instead. When the session collector failed, the rows come from an earlier capture: sessionsStale is true and every row carries stale:true with its capturedAt, so read them as history of what ran then. viewer lists the web server, runtime host and workers with their memory; it is not actionable, since nothing in it is an agent to kill. Launched agents delegate this read to the Viewer, over either transport. A legacy stdio client without a launch capability measures locally and returns viewer:null with viewerUnavailable \"not-the-viewer\".",
+  resources: "Read system memory, session count/memory totals and Delegatus's own processes. full:true or compact:false includes complete session rows. freshness reports requestedAt, the system block's capturedAt and ageMs, the session table's sessionsCapturedAt, sessionsAgeMs and sessionsStale, the cache source, and refreshSucceeded (fresh:true only). A process with no observation yet answers within a second: freshness.pending is true with reason \"collecting\", the system block is current and the session table is empty until a later call; fresh:true waits for the collection instead. When the session collector failed, the rows come from an earlier capture: sessionsStale is true and every row carries stale:true with its capturedAt, so read them as history of what ran then. viewer lists the web server, runtime host and workers with their memory; it is not actionable, since nothing in it is an agent to kill. thermal holds this machine's thermal stop policy (sample, rolling-average, throttle and load1 stops, the critical temperature they derive from and the per-machine override) with one current reading; quote these numbers rather than your own. Launched agents delegate this read to the Viewer, over either transport. A legacy stdio client without a launch capability measures locally and returns viewer:null with viewerUnavailable \"not-the-viewer\".",
   conversation_migration: "After a usage limit, leave work stopped until the operator asks to continue. Use select-account for the named conversation and eligible account. You can also request a reseat, retry, roll back or cancel a switch, withdraw an unclaimed account switch, or send messages a failed switch held on the current account. Explicit selection uses the browser account picker's semantics and never substitutes another account.",
   agent_fleet: "Read the fleet summary first for counts by engine, model, effort and account, pipeline/seat/other placement, stalled and limit-wait counts, and account session/weekly use. Counts are [live, running]; default summary stays under 2 KB with folding. detail:true or an engine/model/effort/account/state/pipelineId/conversationId filter adds per-agent rows, cached memory where available, and a 24 KB page with nextCursor. No transcript bodies or paths. Account/model/effort come from durable host, generation and launch records; absent accounts are unknown. A seat, deputy or worker sees its own project; operator root sees all; unidentified callers must name project. Name accounts as account A / account B in public bridge reports. Some counts may be partial: read coverage.",
   agent_activity: "Use agent_fleet first for compact fleet counts and account usage. Read agent liveness, compact by default. liveOnly:true excludes gone lifecycles and dead hosts after verification; excludedGoneCount says how many were removed from the bounded observation. includeGone:true includes them. Recent unproven launches and verified live hosts remain visible; expired unproven launches are excluded. Compact answers stay within 24 KB; follow nextCursor with the same options for rows deferred by the byte budget. compact:false or full:true returns the full evidence: last transcript record, turn state, host state, provider-throttle retry time, and confirmed stalls. An unanswered Claude API request reports reason claude_api_request_stalled and apiRequestAt after the stall interval. `compact: true` answers each conversation as {conversationId, title, turnState, lifecycle, silentForMs, stalledForMs, pipeline}, plus reason and permission {tool, command, reason, since} for an unanswered tool permission (reason permission_request), or question {tool, toolUseId, questions, since} for an unanswered native question (reason question); answer it with conversation_action answer using toolUseId as requestId. Compact answers drop the transcript paths, host detail and the selection and timing reports. Every answer returns within a second and names what it could not confirm. catalog:\"pending\" means this process holds no completed conversation catalog yet: the rows are the hosts the registry names, and a later call lists the rest. catalog:\"stale\" means the rows come from an earlier catalog while a newer one is read; call again for conversations started since. evidence:\"pending\" with unverifiedCount means that many rows are projected without their transcript tail (evidenceSource \"projection\" in the full answer), and undescribedHostCount (undescribedTargetCount for a transcript the call named) counts those with no row yet; a later call returns them verified.",
@@ -4582,6 +4712,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "The file is sent directly after the server checks it; an owner confirmation is never requested. Office formulas and computed content do not require approval.",
     "`document.path` is absolute on the Viewer host and must resolve, symlinks followed, under a document root the operator set in the Telegram panel (by default `handoff/` in the Viewer host's home), so write reports there first. Hidden paths and the Delegatus state directory are refused.",
     "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx .mp4, non-empty, at most 20 MB. Text and Office files, captions, paths and send metadata are screened for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with its class, line and safe field or Office package-member location. Remove the credential before sending. Excel formulas, calculated text, conditional formatting, defined names, number formats and recalculation settings are supported. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
+    "`operatorOrder` {quote, via?} is only for a secret the operator explicitly ordered delivered to them: quote the order (without the secret) and set via to operator (default) or owner_relay. The caller must be the operator's own session or a project's current seat; `chat` must be the paired owner's private chat with the bot, never a group or another person. The file's content is then sent even when the secret scan matches; paths, filename and caption are still screened. An audit row records who ordered, who sent, the secret class, the time, the chat and the message, never the value. Refusals are secret_order_refused and secret_order_chat_refused. Without operatorOrder every chat and caller keeps the document_secret refusal.",
     "`document.filename` is the shown name (default the file's own name) and must keep the file's type class (for example, a .md may be shown as .txt). Office filenames keep their extension. `document.caption` accepts up to 1024 characters, as plain text or HTML according to `format`. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send: a completed send replays its receipt, an unconfirmed one answers send_uncertain instead of sending twice. Success includes sentBy; per-bot refusals and selection follow telegram_bot_send. The post appears in telegram_bot_messages with kind document and its filename.",
     telegramPlainFormat,
   ].join(" "),
@@ -5586,8 +5717,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     release: z.object({ enabled: z.boolean().optional(), askBeforePublish: z.boolean().optional(), minChanges: z.union([z.number(), z.string()]).nullable().optional(), minGapHours: z.union([z.number(), z.string()]).nullable().optional(), why: z.string().nullable().optional(), requestNow: z.boolean().optional(), taskId: z.string().optional(), hold: z.string().nullable().optional() }).optional()
       .describe("Automatic releases: off until enabled, 30 visible changes, 12-hour gap, six-hour production soak and screenshots every time. why is required from agents. requestNow skips amount/gap but keeps every blocker; hold names an incident, null clears it. Only the project seat or operator may turn askBeforePublish off, quoting the operator request. Read release status here."),
     problemId: z.string().trim().min(1).max(128).optional().describe("Read the full local problem report named by a wake, including after delivery. Undo or replacement returns null for the old identity."),
-    autoRotate: z.object({ enabled: z.boolean().optional(), thresholdPercent: z.union([z.number(), z.string(), z.null()]).optional(), why: z.string().nullable().optional() }).optional()
-      .describe("Automatic context rotation, off by default. thresholdPercent is 50–90 (default 50; null restores it). Every non-gateway change requires why, naming the request."),
+    autoRotate: z.object({ enabled: z.boolean().optional(), thresholdPercent: z.union([z.number(), z.string(), z.null()]).optional(), maxAgeHours: z.union([z.number(), z.string(), z.null()]).optional(), why: z.string().nullable().optional() }).optional()
+      .describe("Automatic seat rotation, off by default, always at an idle moment with a handoff. thresholdPercent is 50–90 (default 50; null restores it); once Claude has compacted a seat on its own, the seat rotates and the trigger moves under that compaction point. maxAgeHours rotates a seat conversation older than that, 0–168 (default 6; 0 off; null restores it). Every non-gateway change requires why, naming the request."),
     curation: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional() }).optional()
       .describe("Role memory curator: independent per-project timer, enabled by default, minimum gap 1–168 hours, default 6; null restores 6. Every trigger respects this gap. Needs no reason."),
     maintenance: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional(), window: z.object({ timeZone: z.string(), weekdays: z.array(z.number()), startHour: z.number(), endHour: z.number() }).nullable().optional() }).optional()
@@ -5705,6 +5836,10 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       filename: z.string().min(1).max(255).optional().describe("The name the chat shows; defaults to the file's own name. Must keep an allowed extension."),
       caption: z.string().max(1024).optional().describe("Caption, up to 1024 characters."),
     }).describe("The file to post as a document or streaming MP4 video."),
+    operatorOrder: z.object({
+      quote: z.string().trim().min(1).max(2000).describe("The operator's order, quoted; never the secret itself."),
+      via: z.enum(["operator", "owner_relay"]).optional().describe("How the order reached you; operator by default."),
+    }).optional().describe("Only for a secret the operator ordered sent to their own private chat with the bot."),
     format: z.enum(["plain", "html"]).optional().describe("Caption format; plain by default."),
     replyToMessageId: z.number().int().positive().optional(),
     topicId: z.number().int().positive().optional().describe("Forum topic (message_thread_id) to post into."),
@@ -5884,6 +6019,17 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
   // forwards content and retains structuredContent as metadata. Keep their
   // JSON text once; internal clients still consume the structured object.
   // No registered tool declares outputSchema, so text-only output is valid.
+  registerViewerMcpTools(server, service, tools, textOnly);
+  return server;
+}
+
+/**
+ * Register the Viewer MCP tools on a server: the one registry every surface
+ * serves, the agents' stdio and `/api/mcp` servers and the external OAuth
+ * endpoint (`src/lib/mcp/observer/http.ts`), so a tool added here appears on
+ * each of them.
+ */
+export function registerViewerMcpTools(server: McpServer, service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false): void {
   const response = (result: McpToolResult) => mcpToolResponse(result,
     textOnly || mcpTextResultClient(server.server.getClientVersion()?.name));
   for (const toolName of tools) {
@@ -5959,7 +6105,6 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
       }
     });
   }
-  return server;
 }
 
 /** The retired names exist only for a runtime-host-admitted update probe.
@@ -6001,11 +6146,14 @@ export const MCP_HTTP_CLIENT_ID = "llv-spawn-capability";
     for a request that did not come through it (every stdio call). */
 function mcpHttpCallerFromAuthInfo(authInfo: unknown): (McpHttpCaller & { cancelSignal: (requestId: unknown) => AbortSignal | null }) | null {
   if (!authInfo || typeof authInfo !== "object") return null;
-  const { clientId, token, extra } = authInfo as { clientId?: unknown; token?: unknown; extra?: { cancelSignal?: unknown; nativePeer?: McpHttpCaller["nativePeer"]; unidentified?: boolean; paginationIdentity?: unknown } };
+  const { clientId, token, extra } = authInfo as { clientId?: unknown; token?: unknown; extra?: { cancelSignal?: unknown; nativePeer?: McpHttpCaller["nativePeer"]; unidentified?: boolean; paginationIdentity?: unknown; oauthMember?: unknown } };
   if (clientId !== MCP_HTTP_CLIENT_ID || typeof token !== "string" || !token) return null;
   const lookup = typeof extra?.cancelSignal === "function" ? extra.cancelSignal as (requestId: unknown) => unknown : null;
+  const member = extra?.oauthMember as { memberId?: unknown; grantId?: unknown } | undefined;
   return {
-    ...(extra?.nativePeer ? { nativePeer: extra.nativePeer } : extra?.unidentified ? {
+    ...(member && typeof member.memberId === "string" && member.memberId && typeof member.grantId === "string" && member.grantId
+      ? { oauthMember: { memberId: member.memberId, grantId: member.grantId } }
+      : extra?.nativePeer ? { nativePeer: extra.nativePeer } : extra?.unidentified ? {
       ...(typeof extra.paginationIdentity === "string" && extra.paginationIdentity ? { paginationIdentity: extra.paginationIdentity } : {}),
     } : { capability: token }),
     cancelSignal: (requestId) => {

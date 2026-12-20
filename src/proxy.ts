@@ -7,6 +7,7 @@ import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
+import { isAlertRouteRequest } from "@/lib/telegram/bot/alertRoute";
 
 const AUTH_COOKIE = "llv_auth";
 const FRAME_PREFIX = "/api/artifact/frame/";
@@ -91,7 +92,9 @@ export function proxy(request: NextRequest): NextResponse {
   if (request.nextUrl.pathname.startsWith("/_next/static/") || request.nextUrl.pathname === "/favicon.ico") return NextResponse.next();
   const perimeter = perimeterCheck(request);
   if (perimeter.response) return perimeter.response;
-  if (isPeerRoute(request.nextUrl.pathname)) return handoffBlock(request) ?? NextResponse.next();
+  // The peer family and the host alert route carry their own guards, so the
+  // identity gate does not judge them; the restart handoff still does.
+  if (isPeerRoute(request.nextUrl.pathname) || isAlertRouteRequest(request)) return handoffBlock(request) ?? NextResponse.next();
   const gated = teamGate(request, { bearerAuthenticated: perimeter.bearer });
   if (gated) return gated;
   const held = handoffBlock(request);
@@ -125,6 +128,10 @@ function perimeterCheck(request: NextRequest): PerimeterResult {
     // and team cookies have no authority on this route family.
     return PASS;
   }
+  // A host's alert key is the whole credential of exactly this POST
+  // (src/lib/telegram/bot/alertRoute.ts); it opens no other path, and the
+  // access key or a member session opens nothing on this one.
+  if (isAlertRouteRequest(request)) return PASS;
   const token = process.env.LLV_TOKEN;
   if (!token) {
     return PASS;

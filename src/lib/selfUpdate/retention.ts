@@ -18,6 +18,8 @@ import { adoptLegacyTrash, isGatedTrashRow, quarantineTree, reopenGate, restoreG
 import type { LauncherRecord } from "./launcher";
 import { retentionErrorDetails } from "./retentionLog";
 import { SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathHold, SKIPPED_PROTECTED, skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 
 const DAY = 86_400_000;
 const TRASH_JOURNAL = /^(cache|package|release-output|release)-trash-.*\.json$/;
@@ -31,6 +33,8 @@ export type RetentionReport = {
   cursor?: { age: number; dir: string };
   recoveryCursor?: string;
   reclaimedCacheBytes: number; kept: { dir: string; reason: string; bytes: number }[]; errors: string[];
+  /** The deletion plan this pass recorded before deleting: its ledger and run. */
+  plan?: { pass: string; run: string };
 };
 /** The owner's state. `fenced` answers a claim: the owner refuses every new
  * serving, rollback or in-flight hold on the claimed release from before this
@@ -193,8 +197,14 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       return under(target, dir) || under(physical(target), dir);
     }) || proc.references?.some(entry => entry.includes(dir)));
   };
+  const plan = new DeletionPlan("release-retention", { mode: cleaner?.dryRun ? "dry-run" : "on", now, ...(cleaner ? { via: "disk-cleaner" } : {}) });
+  report.plan = { pass: plan.pass, run: plan.run };
   const protect = (candidate: Candidate, current: Awaited<ReturnType<typeof read>>, processes: ProcessScan, recovering = false): string | null => {
     if (cleaner && !cleaner.allowed()) return "cleaner ownership changed";
+    // The protected-path list, read again at every owner fence.
+    const protectedHold = protectedPathHold(candidate.dir);
+    if (protectedHold) return skippedProtectedReason(protectedHold);
+    if (!recovering && !plan.allows(candidate.dir)) return "absent from the recorded deletion plan";
     const { record: owner, inputs: state } = current;
     if (owner.releasesDir !== record.releasesDir || owner.checkout !== record.checkout || owner.releasePointer !== record.releasePointer)
       throw new Error("installation changed during retention");
@@ -314,6 +324,10 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     const rawKeep = Number((ports.env ?? process.env).LLV_SELF_UPDATE_KEEP_RELEASES?.trim() || 3);
     const configuredKeep = Number.isFinite(rawKeep) ? Math.max(1, Math.floor(rawKeep)) : 3;
     const keepCount = cleaner ? Math.max(15, configuredKeep) : configuredKeep;
+    // The plan: every release this pass may remove, or trim caches and build
+    // output inside, recorded before the first mutation. Interrupted removals
+    // replayed below are planned as their journals name them.
+    plan.admit(candidates.map(candidate => candidate.dir));
     // Validate every safety input before the first mutation.
     const protectedSet = new Map(candidates.map(candidate => {
       checkPressure();
@@ -377,7 +391,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
           const bytes = reason === "mount-boundary" ? 0 : await bytesOf(candidate.dir);
           report.kept.push({ dir: candidate.dir, reason, bytes });
           // Runtime caches and unfinished builds are kept. Only webpack is disposable.
-          if (cleaner || ["mount-boundary", "in-flight", "changed"].includes(reason) || !record.checkout
+          if (cleaner || ["mount-boundary", "in-flight", "changed"].includes(reason) || reason.startsWith(SKIPPED_PROTECTED) || !record.checkout
             || ((await read()).inputs.inFlight ?? []).some(dir => under(dir, candidate.dir))) continue;
           const head = await run(["rev-parse", "HEAD"], candidate.dir);
           if (head.code !== 0 || builtRevision(candidate.dir) !== head.stdout.trim()) continue;
@@ -600,6 +614,8 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       report.recoveryCursor = file;
       try {
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
+        // A replayed removal enters the plan, or the protected record, first.
+        if (typeof row?.directory === "string" && path.isAbsolute(row.directory)) plan.admit([row.directory]);
         const gated = isGatedTrashRow(row);
         const packageTrash = file.startsWith("package-");
         const outputTrash = file.startsWith("release-output-");

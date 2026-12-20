@@ -5,7 +5,7 @@ import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveCo
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
-import { ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
+import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import crypto from "node:crypto";
 import path from "node:path";
 
@@ -1160,6 +1160,11 @@ async function deliverHeldAttempt(
 ): Promise<HeldStructuredMessageOutcome> {
   const operationId = request.command?.operationId
     ?? registry.readOnlySnapshot().heldDeliveries[request.deliveryId]?.command.operationId ?? request.deliveryId;
+  const legatusHandoff = isLegatusHandoffKey(request.clientMessageId) || isLegatusHandoffKey(operationId);
+  const assertLegatusAuthority = () => {
+    if (!ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId))
+      throw new DeliveryAdmissionRefusedError(LEGATUS_HANDOFF_REVOKED);
+  };
   const seatAuthority = () => {
     const id = request.conversationId ?? reservationFor(registry, operationId)?.conversationId;
     if (!id) return { kind: "unknown" as const, reason: "orchestrator seat authority is unavailable" };
@@ -1201,11 +1206,12 @@ async function deliverHeldAttempt(
   const initialAuthority = await authorityFence();
   if (initialAuthority !== undefined) return initialAuthority;
   const refuseOwnerPrompt = async (): Promise<HeldStructuredMessageOutcome | undefined> => {
-    if (ownerFirstPromptAllowed(registry, operationId)) return undefined;
+    if (legatusHandoff ? ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId)
+      : ownerFirstPromptAllowed(registry, operationId)) return undefined;
     const delivery = reservationFor(registry, operationId);
     if (!delivery) return "failed";
     const ended = await registry.deliveryWrite({ label: "delivery.owner-cutoff", operationId },
-      () => registry.terminalizeHeldDelivery(delivery.id, "owner relay first prompt authorization revoked"));
+      () => registry.terminalizeHeldDelivery(delivery.id, legatusHandoff ? LEGATUS_HANDOFF_REVOKED : "owner relay first prompt authorization revoked"));
     return ended.acquired ? "failed" : heldForRetry("owner first prompt cancellation awaits the registry writer");
   };
   const refused = await refuseOwnerPrompt();
@@ -1276,6 +1282,7 @@ async function deliverHeldAttempt(
         origin: request.command?.origin,
         operationId: request.command?.operationId ?? request.deliveryId,
         authorityGuard: () => {
+          if (legatusHandoff) assertLegatusAuthority();
           if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
           if (!deputyDrainAuthorityCurrent(request, operationId, registry)) {
             throw new DeliveryAdmissionRefusedError("deputy-delivery-authority-changed");
@@ -1346,13 +1353,15 @@ async function deliverHeldAttempt(
       policy: "interrupt-active" as const,
     };
     progress.wait("dispatching");
-    if (!ownerFirstPromptAllowed(registry, operationId))
+    if (legatusHandoff ? !ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId)
+      : !ownerFirstPromptAllowed(registry, operationId))
       return await refuseOwnerPrompt() ?? heldForRetry("owner first prompt authorization changed");
     const fenced = await deputyDrainDispatchFence(request, operationId, registry, () => {
       const authorize = () => {
         if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
         if (!legatusDispatchAllowed(operationId, command.origin, request.conversationId, registry))
           throw new DeliveryAdmissionRefusedError(LEGATUS_ACCESS_CHANGED);
+        if (legatusHandoff) assertLegatusAuthority();
       };
       authorize();
       return client.command({
@@ -1388,6 +1397,10 @@ async function deliverHeldAttempt(
     if (latest.receipt.status === "failed" || latest.receipt.status === "rejected") return "failed";
     return "delivery-uncertain";
   } catch {
+    if (legatusHandoff) {
+      const ownerRefusal = await refuseOwnerPrompt();
+      if (ownerRefusal !== undefined) return ownerRefusal;
+    }
     const refused = await authorityFence();
     if (refused !== undefined) return refused;
     return "delivery-uncertain";
@@ -2261,6 +2274,16 @@ export async function enqueueStructuredMessage(
         return privacyChanged ? "role-memory-changed" as const
           : launchDeadlineExpired ? "staged-launch-deadline-expired" as const : "caller-revoked" as const;
       }
+      const legatusHandoff = isLegatusHandoffKey(idempotencyKey) || isLegatusHandoffKey(assigned.command.operationId);
+      const assertLegatusAuthority = () => {
+        if (!ownerRelayOperationAuthorized(assigned.command.operationId, assigned.runtimeConversationId, idempotencyKey))
+          throw new DeliveryAdmissionRefusedError(LEGATUS_HANDOFF_REVOKED);
+      };
+      if (legatusHandoff) assertLegatusAuthority();
+      const beforeWrite = legatusHandoff ? () => {
+        dependencies.authorizeBeforeWrite?.();
+        assertLegatusAuthority();
+      } : dependencies.authorizeBeforeWrite;
       commandResult = await client.command({
         kind: assigned.command.kind,
         operationId: assigned.command.operationId,
@@ -2281,7 +2304,7 @@ export async function enqueueStructuredMessage(
         ...(request.selectedContext ? { selectedContext: request.selectedContext } : {}),
         ...(request.origin ? { origin: request.origin } : {}),
         ...(request.roleMemoryRevision ? { roleMemoryRevision: request.roleMemoryRevision } : {}),
-      }, dependencies.authorizeBeforeWrite, dependencies.admissionDeadline);
+      }, beforeWrite, dependencies.admissionDeadline);
       return commandResult;
     }, dependencies.actuationLease ?? null);
     if (admitted === "caller-revoked") return { ok: false, structured: true, outcome: "failed", error: "autonomous first prompt authorization revoked", status: 403 };
@@ -2436,12 +2459,14 @@ export async function enqueueStructuredMessage(
     const handedOver = commandResult as RuntimeOperationResult | null;
     const claimedOperation = claimedOperationId as string | null;
     if (!handedOver) {
-      if ((error as { code?: string } | null)?.code === "STAGED_LAUNCH_DEADLINE" && claimedOperation) {
+      const code = (error as { code?: string } | null)?.code;
+      if ((code === "STAGED_LAUNCH_DEADLINE" || code === LEGATUS_HANDOFF_REVOKED) && claimedOperation) {
         let journalAbsent = false;
         try { journalAbsent = await client.operationStatus(claimedOperation) === null; }
         catch { /* Keep the claim uncertain when the journal cannot prove absence. */ }
         const reservation = reservationFor(registry, claimedOperation);
-        const ended = await registry.deliveryWrite({ label: "delivery.staged-launch-cutoff", operationId: claimedOperation }, () => {
+        const label = code === LEGATUS_HANDOFF_REVOKED ? "delivery.owner-cutoff" : "delivery.staged-launch-cutoff";
+        const ended = await registry.deliveryWrite({ label, operationId: claimedOperation }, () => {
           const current = registry.deliverySnapshotForOperation(claimedOperation).heldDeliveries[reservation?.id ?? ""];
           if (!journalAbsent || !reservation || current?.attempts !== 1
             || current.generationId !== reservation.generationId || current.state !== "delivery-uncertain") return false;
@@ -2449,7 +2474,8 @@ export async function enqueueStructuredMessage(
         });
         if (ended.acquired && ended.value) {
           settleRecord(progress, claimedOperation, "failed", failure.error);
-          return { ok: false, structured: true, outcome: "failed", error: failure.error, status: 408, operationId: claimedOperation };
+          return { ok: false, structured: true, outcome: "failed", error: failure.error,
+            status: code === LEGATUS_HANDOFF_REVOKED ? 403 : 408, operationId: claimedOperation };
         }
       }
       /* Thrown before the runtime answered, after the claim: the command may

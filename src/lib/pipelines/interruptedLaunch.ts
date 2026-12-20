@@ -73,7 +73,11 @@ export function unstartedStageLaunchRefusal(file: RegistryFile, receipt: SpawnRe
 }
 
 /** Absence of a receipt can also mean compaction. Cover the original admission
- * (or the time before it could have happened) in a contiguous retained tail. */
+ * (or the time before it could have happened) in a contiguous retained tail.
+ * A setup cut whose launch operation aged out of a compacted journal relies on
+ * the registry proof its callers check before and after this read: a first
+ * message needs a staged identity, and the receipt holds none. The retained
+ * tail must still show no session, turn or first-message evidence. */
 export async function prepublicationStageJournalProof(
   client: RuntimeHostClient, receipt: SpawnReceipt, failure: string, signal: AbortSignal,
 ): Promise<boolean> {
@@ -87,13 +91,17 @@ export async function prepublicationStageJournalProof(
   ]);
   const [launch, message, session] = await readTarget();
   if (signal.aborted || message !== null) return false;
+  // Setup custody follows runtime admission, so a missing launch operation is
+  // a contradiction unless compaction can have removed it (checked below).
+  const launchAged = cut === "setup" && launch === null;
   if (cut === "before-admission") {
     if (launch !== null || session !== null) return false;
-  } else if (!launch || launch.operationId !== id || launch.receipt.operationId !== id
+  } else if (launch && (launch.operationId !== id || launch.receipt.operationId !== id
     || launch.receipt.kind !== "spawn" || launch.receipt.conversationId !== receipt.conversationId
-    || !["failed", "rejected"].includes(launch.receipt.status)) return false;
-  if (cut === "setup" && (interruptedStageLaunch(launch?.receipt.reason ?? "") !== "setup"
-    || receipt.hostSetup?.phase === "executing" && !launch?.receipt.reason?.includes("bwrap: setting up uid map"))) return false;
+    || !["failed", "rejected"].includes(launch.receipt.status))) return false;
+  const setupReason = launch ? launch.receipt.reason ?? "" : failure;
+  if (cut === "setup" && (interruptedStageLaunch(setupReason) !== "setup"
+    || receipt.hostSetup?.phase === "executing" && !setupReason.includes("bwrap: setting up uid map"))) return false;
   // Runtime admission files its own placeholder before the native process
   // can provide a session identity. A real session or writer always wins.
   if (session && (session.sessionKey?.engine !== receipt.engine || session.sessionKey?.sessionId !== receipt.conversationId
@@ -101,6 +109,7 @@ export async function prepublicationStageJournalProof(
     || session.host !== "dead" || session.turn !== "idle")) return false;
 
   const snapshot = await readRuntimeSnapshot(client, "metadata");
+  if (launchAged && snapshot.retentionFloorSeq === 0) return false;
   let cursor = Math.max(snapshot.retentionFloorSeq, snapshot.snapshotSeq - 4_096);
   let beforeAdmission = cursor === 0;
   let admitted = false;
@@ -132,7 +141,7 @@ export async function prepublicationStageJournalProof(
     }
     if (cursor === previous) return false;
   }
-  if (signal.aborted || cursor !== snapshot.snapshotSeq || !(launch ? admitted : beforeAdmission)) return false;
+  if (signal.aborted || cursor !== snapshot.snapshotSeq || !(launch ? admitted : launchAged || beforeAdmission)) return false;
   // Replay may yield while a first message or native session is recorded past
   // its watermark. Recheck the original identities before returning proof.
   const [currentLaunch, currentMessage, currentSession] = await readTarget();

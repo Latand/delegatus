@@ -86,6 +86,7 @@ import {
   receiptHasAbsorbingOutcome,
   receiptEvidenceOrder,
   type ObservedRuntimeReceipt,
+  type OperationReadAnswer,
   type OperationReconciliation,
   readOperationShared,
   readOutbox,
@@ -105,6 +106,7 @@ import { publishMessageRowRecovery } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
 import {
   ComposerAdmissionTimeoutError,
+  COMPOSER_DISCARD_RETRY_DELAYS_MS,
   composerAdmissionTiming,
   reconcileComposerReceipt,
   withComposerAdmissionDeadline,
@@ -131,7 +133,9 @@ import {
   isRetryableReceipt,
   type DeliveryAttemptGroup,
   messageReceiptForAssistantTurn,
+  readAcknowledgedDeliveries,
   readDismissedReceipts,
+  rememberAcknowledgedDeliveries,
   visibleStandaloneReceipts,
   withDismissedReceipts,
   writeDismissedReceipts,
@@ -433,6 +437,7 @@ export function mergeRuntimeReceipts(
 }
 
 const NO_DISMISSED: ReadonlySet<string> = new Set();
+const NO_DISCARD_FAILURES: ReadonlyMap<string, string> = new Map();
 
 const INGRESS_STOP_COPY: Record<IngressStopReason, MessageKey> = {
   "command-invalid": "composer.ingressStop.command-invalid",
@@ -462,6 +467,8 @@ export function RuntimeComposerReceipts({
   receipts,
   actionsDisabled = false,
   dismissed = NO_DISMISSED,
+  acknowledged = NO_DISMISSED,
+  discardFailures = NO_DISCARD_FAILURES,
   nowMs,
   session = null,
   onRetry,
@@ -483,6 +490,14 @@ export function RuntimeComposerReceipts({
   /** Operation ids the user dismissed (issue #264 rule 3): settled problems in
       this set stay hidden; a still-moving attempt always renders. */
   dismissed?: ReadonlySet<string>;
+  /** Operations whose unconfirmed delivery the recipient seat or the
+      installation owner acknowledged, as the settlement record answered. While
+      their fate stays unknown they are owed no decision here, so they leave
+      the list and the chip's count. */
+  acknowledged?: ReadonlySet<string>;
+  /** Operations whose Discard did not take after its retries, with the
+      sentence the row shows in place of its usual detail. */
+  discardFailures?: ReadonlyMap<string, string>;
   /** Clock the delivery waits are measured against (issue #1213). Production
       omits it and the row ticks itself; a test pins the instant. */
   nowMs?: number;
@@ -537,7 +552,8 @@ export function RuntimeComposerReceipts({
   const [detailsOpen, setDetailsOpen] = useState(false);
   // Current original-operation evidence must survive text-based history folding.
   // Repeated snapshots share one row; a different operation cannot resolve it.
-  const currentReceipts = mergeRuntimeReceipts(receipts, []).filter((receipt) => !runtimeReceiptIsAutomaticRetirement(receipt));
+  const currentReceipts = mergeRuntimeReceipts(receipts, []).filter((receipt) => !runtimeReceiptIsAutomaticRetirement(receipt)
+    && !(acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt)));
   const unknownReceipts = currentReceipts.filter(receiptHasUnknownFate);
   const ordinaryReceipts = currentReceipts.filter((receipt) => !receiptHasUnknownFate(receipt));
   const attemptGroups = [
@@ -695,7 +711,8 @@ export function RuntimeComposerReceipts({
       status={unknownStatusText(receipt)}
       statusShown={chipNamesState || notice?.current.operationId !== receipt.operationId}
       actionsFirst={chipNamesState}
-      detail={unknownDetail(receipt)}
+      detail={discardFailures.get(receipt.operationId) ?? unknownDetail(receipt)}
+      detailFailed={discardFailures.has(receipt.operationId)}
       pending={!receiptIsTerminal(receipt.status)}
     >
       {uncertainControls(receipt)}
@@ -2304,6 +2321,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       else sessionStorage.removeItem(draftKey(cardId));
     },
     submit: (overrideText) => submitDraft(overrideText),
+    dictationScope: draftKey(cardId),
     imageCapability: structuredSession ? structuredImageCapability ?? null : null,
     /* #1224: this composer delivers a general file by writing it to the
        conversation's inbox and naming its path, so it takes any file. */
@@ -2530,6 +2548,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      rule 3). Persisted per conversation identity and adopted across id
      rotations alongside the draft. */
   const [dismissedReceiptIds, setDismissedReceiptIds] = useState<string[]>([]);
+  /* Operations whose unconfirmed delivery the settlement record reports as
+     acknowledged by the recipient seat or the installation owner, as this tab
+     has read them back (`applyOperationRead`). */
+  const [acknowledgedDeliveryIds, setAcknowledgedDeliveryIds] = useState<string[]>(() =>
+    typeof window !== "undefined" ? readAcknowledgedDeliveries(cardId) : []);
+  /* Discards that did not take after their retries, by operation: the row
+     keeps its controls and says so in place of its usual sentence. */
+  const [discardFailures, setDiscardFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
   /* One idempotency key per message draft: reused verbatim on a retry (never a
      second send) and re-minted after a successful delivery. Passed to the send
      so the runtime host can round-trip it once the structured plane is on; the
@@ -2690,7 +2716,22 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      composer in the tab (`readOperationShared`), and each share is released,
      and the request aborted, on unmount, on hide and when the composer goes
      inactive. */
-  const applyOperationRead = (item: OperationReconciliation, answer: RuntimeReceipt) => {
+  /* The settlement record acknowledges these operations: their stored rows of
+     unknown fate go, and the receipts the tail and the queue still carry for
+     them stop counting while their fate stays unknown. */
+  const acknowledgeDeliveries = (operationIds: readonly string[]) => {
+    if (!operationIds.length) return;
+    setAcknowledgedDeliveryIds(rememberAcknowledgedDeliveries(cardId, operationIds));
+    const acknowledged = new Set(operationIds);
+    const settled = (receipt: RuntimeReceipt) => acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt);
+    const stored = readRecoveryReceipts(cardId);
+    if (stored.some(settled)) writeRecoveryReceipts(cardId, stored.filter((receipt) => !settled(receipt)));
+    setImmediateRuntimeReceipts((current) => current.some(settled) ? current.filter((receipt) => !settled(receipt)) : current);
+    setDiscardFailures((current) => [...acknowledged].some((operationId) => current.has(operationId))
+      ? new Map([...current].filter(([operationId]) => !acknowledged.has(operationId))) : current);
+  };
+  const applyOperationRead = (item: OperationReconciliation, read: OperationReadAnswer) => {
+    const { acknowledgedAt, ...answer } = read;
     /* The operation id is the identity here: `readOperationShared` only answers
        for the id it read. A record projected from a compacted operation may
        carry an empty key or conversation, which is absence, not a mismatch. */
@@ -2711,6 +2752,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     if ((answer.conversationId && answer.conversationId !== cardId)
       || (answer.idempotencyKey && answer.idempotencyKey !== item.idempotencyKey
         && !retryLeafAnswer && !canonicalRetryAnswer)) return;
+    /* An arrival or a discard is its own settlement and is kept as one; an
+       acknowledgement settles an operation whose fate stays unknown, and a
+       known outcome that follows it is still taken below. */
+    if (acknowledgedAt && !receiptHasAbsorbingOutcome(answer) && answer.operationId === item.operationId) {
+      acknowledgeDeliveries([item.operationId]);
+      if (receiptHasUnknownFate(answer)) return;
+    }
+    if (!receiptIsTerminal(answer.status)) return;
     const original = canonicalRetryAnswer
       ? { ...item.original, conversationId: cardId, operationId: item.operationId, idempotencyKey: retryRow!.id }
       : { ...item.original, conversationId: cardId };
@@ -2761,6 +2810,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runtimeReceipts, cardId]);
   const liveTailRef = useRef(runtimeReceipts);
+  const acknowledgedDeliveryIdsRef = useRef(acknowledgedDeliveryIds);
+  useLayoutEffect(() => {
+    acknowledgedDeliveryIdsRef.current = acknowledgedDeliveryIds;
+  });
   const applyOperationReadRef = useRef(applyOperationRead);
   useLayoutEffect(() => {
     liveTailRef.current = runtimeReceipts;
@@ -2786,9 +2839,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const pass = () => {
       if (stopped || documentHidden()) return;
       const now = nowMs();
+      /* An acknowledged operation whose fate stays unknown is owed nothing
+         more; its record is not read again for this tab, whether a receipt,
+         a stored row, the queue or a retained copy holds it. The list is
+         read from storage on each pass, so a remount keeps it. The queue
+         entry itself stays: its bubble is the message, whose delivery is
+         still unconfirmed. */
+      const acknowledged = new Set([...readAcknowledgedDeliveries(cardId), ...acknowledgedDeliveryIdsRef.current]);
       for (const item of operationsToReconcile(readOutbox(cardId), displayedRuntimeReceiptsRef.current, liveTailRef.current,
-        (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now)) readOperationBackRef.current(item);
+        (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now, acknowledged)) readOperationBackRef.current(item);
       for (const item of payloadOperationReads.current) {
+        if (acknowledged.has(item.operationId) && receiptHasUnknownFate(item.original)) continue;
         if (!held.has(item.operationId) && operationReadDue(item.operationId, now)) void readOperationBackRef.current(item);
       }
     };
@@ -2964,11 +3025,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         if (!recorded?.refusal || recorded.operationId) return { outcome: "unknown" } as const;
       }
       if (!current()) return { outcome: "unknown" } as const;
+      // A receipt can land while the refusal is being persisted.
+      const latest = readOutbox(cardId).find(candidate => candidate.id === key);
+      if (latest?.state === "delivered" || latest?.operationId || latest?.deliveryReceipt
+        || latest?.dispatchedAt !== entry?.dispatchedAt) return { outcome: "unknown" } as const;
       receiptReconciliations.current.get(key)?.abort();
       receiptReconciliations.current.delete(key);
       setReconcilingSend(receiptReconciliations.current.size > 0);
       unconfirmedKeys.current.delete(key);
       updateOutbox(cardId, key, { state: "failed", deliveryReceipt: undefined, deliveryUncertain: undefined,
+        // A proven pre-admission refusal belongs to the local failure UI.
+        dispatchedAt: undefined,
+        ...(row?.envelope ? { originalOperationOnly: undefined } : {}),
         settledAt: nowMs(), error: notExecutedText(t, answer) });
       persistPendingDeliveries(pendingDeliveries.current.map(pending => pending.key === key ? releasePendingReconciliation(pending) : pending));
       setImmediateRuntimeReceipts(receipts => receipts.filter(candidate => candidate.operationId !== unconfirmedReceiptOperationId(key)));
@@ -3029,7 +3097,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const applyAdmissionAnswerRef = useRef(applyAdmissionAnswer);
   useLayoutEffect(() => { applyAdmissionAnswerRef.current = applyAdmissionAnswer; });
   const readAdmissionBack = (key: string, force = false): Promise<RuntimeAdmissionLookup> => {
-    if (!admissionReadActive.current || documentHidden()) return Promise.resolve({ outcome: "unknown" });
+    // A fast refusal must be recorded against the sealed attempt. Hydration
+    // triggers another pass once its saved copy is available.
+    if (!payloadHydrated || !admissionReadActive.current || documentHidden()) return Promise.resolve({ outcome: "unknown" });
     const held = admissionReads.current;
     const existing = held.get(key);
     if (existing) return existing.result;
@@ -3228,6 +3298,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     setSent(readSent(cardId));
     setImmediateRuntimeReceipts(readRecoveryReceipts(cardId));
     setDismissedReceiptIds(readDismissedReceipts(cardId));
+    setAcknowledgedDeliveryIds(readAcknowledgedDeliveries(cardId));
+    setDiscardFailures(new Map());
     for (const controller of receiptReconciliations.current.values()) controller.abort();
     receiptReconciliations.current.clear();
     const restoredPending = readPendingDeliveries(cardId);
@@ -3236,8 +3308,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        ownership before late receipts can settle text typed after remount. */
     outboxKeys.current = new Set(readOutbox(cardId).map((entry) => entry.id));
     for (const entry of restoredPending) {
-      if (entry.payloadComplete === false) updateOutbox(cardId, entry.key, { originalOperationOnly: true,
-        ...(readOutbox(cardId).find(item => item.id === entry.key)?.state === "delivering" ? { deliveryUncertain: true as const } : {}) });
+      if (entry.payloadComplete !== false) continue;
+      const row = readOutbox(cardId).find(item => item.id === entry.key);
+      // The session copy omits IndexedDB bytes even for unsent pictures.
+      // Keep the original queue position and one-use claim across remounts.
+      if (row?.state === "queued" && row.dispatchedAt === undefined && !row.deliveryReceipt && !row.operationId
+        && !entry.operationId && !entry.reconciling && entry.payloadConversationId === cardId
+        && composerSubmissionPayloads.hasUnconsumedAttempt({ conversationId: cardId, key: entry.key })) continue;
+      updateOutbox(cardId, entry.key, { originalOperationOnly: true,
+        ...(row?.state === "delivering" && !row.deliveryReceipt && !row.acceptedHeld ? { deliveryUncertain: true as const } : {}) });
     }
     setReplayGenerationAvailable(restoredPending.some((entry) => entry.payloadComplete !== false));
     runtimeSendSnapshots.current = new Map();
@@ -3475,7 +3554,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* Receipt-state progression for the outbox bubble (round-1 P1#4). The durable
      receipt stream is authoritative for a bubble's state: a `delivering` bubble
      advances to `delivered` when its delivery receipt lands (so it never sits
-     "delivering" forever and blocks the serial dispatcher), and a bubble
+     "delivering" forever), and a bubble
      prematurely marked `failed` by a possibly-accepted 5xx recovers to
      `delivering` once a receipt PROVES admission (queued/delivering) — the
      message was admitted after all. A `delivered` bubble is terminal-good and is
@@ -3733,7 +3812,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      * its final conversational position and its final form. A submission that
      * has durable preparation to do — attachment bytes to retain, an envelope
      * to seal, a wire claim to take — reserves its row `preparing`, which the
-     * serial dispatcher skips, so nothing reaches the wire before its envelope
+     * serial dispatcher waits behind, so nothing reaches the wire before its envelope
      * is durable and the one-wire-claim fence is exactly as it was. Before
      * this, such a message had no row at all until every one of those phases
      * had finished, which is precisely the wait the operator called slow.
@@ -3864,11 +3943,21 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         if (!await composerSubmissionPayloads.beginAttempt(ref)) throw new Error("Original attempt is already owned");
         if (bridge?.ackToken) rememberBridgeAcknowledgement(clientMessageId, bridge.ackToken);
         await refreshPayloads();
-        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) return;
         /* Durable: the row stops being held back and the dispatcher may take
            it. Nothing about the row itself changes — it has been in its final
            form, in its final position, since Send. */
         updateOutbox(cardId, clientMessageId, { preparing: undefined });
+        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) {
+          if (!preserveDraft) {
+            // The queue already owns the sealed submission. Draft storage
+            // failure must not withdraw it after the dispatcher can claim it.
+            try {
+              forgetDraftFiles(cardId, requestedFiles.map(file => file.id));
+              settleStoredParallelDraft(cardId, requestedText, requestedImages, chipsAtSubmit, chipProject);
+            } catch { /* The saved draft may remain visible. */ }
+          }
+          return;
+        }
         if (payloadOwner.current !== cardId && options?.idleParallelFallback) {
           // The original composer is gone. Dispatch its sealed normal-message
           // envelope once; its outbox/receipt remains with that conversation.
@@ -3990,11 +4079,24 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     if (rejectRetiredSend(outboxId)) return;
     const originalKey = deliveryAttemptKey(idempotencyKey.current, retry?.clientMessageId);
     const knownPayload = payloadRows.find(row => row.ref.key === originalKey);
+    /* The queued row itself says how many pictures and files the message has.
+       This mount's memory and its payload rows may know nothing of them: the
+       composer that prepared the row can have been remounted, or another mount
+       of the same conversation can take the row from the shared queue. Reading
+       only those sent the words alone under the message's own key and left the
+       pictures on a bubble that would never be delivered (incident 2026-12-19). */
+    const queuedRow = outboxId ? readOutbox(cardId).find((entry) => entry.id === outboxId) : undefined;
+    const recordedImages = queuedRow?.images ?? 0;
+    const recordedFiles = queuedRow?.files ?? 0;
     let durable: RestoredComposerSubmission | null = null;
-    if (knownPayload || (outboxId && ((outboxImages.current.get(outboxId)?.length ?? 0) + (outboxFiles.current.get(outboxId)?.length ?? 0) > 0))) {
+    if (knownPayload || recordedImages + recordedFiles > 0
+      || (outboxId && ((outboxImages.current.get(outboxId)?.length ?? 0) + (outboxFiles.current.get(outboxId)?.length ?? 0) > 0))) {
       try {
         durable = await composerSubmissionPayloads.restore(knownPayload?.ref ?? { conversationId: cardId, key: originalKey });
         if (!durable?.envelope) throw new Error("Original envelope unavailable");
+        if (durable.submission.images.length < recordedImages || durable.submission.files.length < recordedFiles) {
+          throw new Error("Original attachments unavailable");
+        }
       } catch {
         if (outboxId) updateOutbox(cardId, outboxId, { state: "failed", originalOperationOnly: true, error: t("composer.payloadCorrupt") });
         setStatus({ kind: "err", text: t("composer.payloadCorrupt") });
@@ -4902,18 +5004,58 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     }
     setBusy(true);
     setStatus(null);
+    const operationId = receipt.operationId;
+    const markFailed = (text: string | null) => setDiscardFailures((current) => {
+      if (text === null ? !current.has(operationId) : current.get(operationId) === text) return current;
+      const next = new Map(current);
+      if (text === null) next.delete(operationId);
+      else next.set(operationId, text);
+      return next;
+    });
+    markFailed(null);
+    /* A refusal the server could not record (a busy delivery writer, an
+       unreachable host) is repeated after a short wait: a repeated discard
+       converges on the one the journal already holds. One that still fails,
+       or any other refusal, stays on the row as its own sentence beside the
+       Discard that can be pressed again, never only in a passing status. */
+    const delays = admissionTiming.discardRetryDelaysMs ?? COMPOSER_DISCARD_RETRY_DELAYS_MS;
+    /* The composer can switch conversations while a discard waits. Its
+       answer then belongs to the conversation that asked: a taken discard is
+       stored there only, and a refusal neither retries nor marks the
+       conversation now shown. */
+    const epoch = legacyResponseEpoch.current;
+    const origin = cardId;
     try {
-      const response = await fetch(`/api/runtime/operations/${encodeURIComponent(receipt.operationId)}`, { method: "DELETE" });
-      const body = (await response.json().catch(() => ({}))) as { operationId?: string; receipt?: RuntimeReceipt; error?: string };
-      const accepted = body.receipt && rememberRuntimeReceipt(body.receipt, receipt, false, body.operationId);
-      if (!response.ok || !accepted) {
-        setStatus({ kind: "err", text: t(response.status === 409
-          ? "composer.deliveryDiscardBusy" : "composer.deliveryDiscardFailed") });
-        return;
+      for (let attempt = 0; ; attempt += 1) {
+        let failure: string;
+        let retryable: boolean;
+        try {
+          const response = await fetch(`/api/runtime/operations/${encodeURIComponent(operationId)}`, { method: "DELETE" });
+          const body = (await response.json().catch(() => ({}))) as { operationId?: string; receipt?: RuntimeReceipt; error?: string };
+          const accepted = body.receipt && rememberRuntimeReceipt(body.receipt, receipt, false, body.operationId);
+          if (response.ok && accepted) {
+            if (body.receipt?.reason === "delivery-discarded") {
+              if (epoch.active) dismissReceipts([operationId]);
+              else writeDismissedReceipts(origin, withDismissedReceipts(readDismissedReceipts(origin), [operationId]));
+            }
+            return;
+          }
+          if (!epoch.active) return;
+          failure = t(response.status === 409 ? "composer.deliveryDiscardBusy" : "composer.deliveryDiscardFailed");
+          retryable = response.status === 503 || response.status === 502 || response.status === 504;
+        } catch {
+          if (!epoch.active) return;
+          failure = t("common.serverUnavailable");
+          retryable = true;
+        }
+        if (!retryable || attempt >= delays.length) {
+          markFailed(failure);
+          setStatus({ kind: "err", text: failure });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        if (!epoch.active) return;
       }
-      if (body.receipt?.reason === "delivery-discarded") dismissReceipts([receipt.operationId]);
-    } catch {
-      setStatus({ kind: "err", text: t("common.serverUnavailable") });
     } finally {
       setBusy(false);
     }
@@ -6216,6 +6358,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
               }}
               actionsDisabled={busy || voiceSending || deadHostBlocksSend || Boolean(retiredOrchestrator)}
               dismissed={dismissedReceipts}
+              acknowledged={new Set(acknowledgedDeliveryIds)}
+              discardFailures={discardFailures}
               session={structuredSession
                 ? { host: structuredSession.session.host, turn: structuredSession.session.turn }
                 : null}

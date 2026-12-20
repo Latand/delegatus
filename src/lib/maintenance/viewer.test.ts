@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentRegistry } from "@/lib/agent/registry";
-import { maintenancePoll, scheduleMaintenance } from "./viewer";
+import { maintenancePoll, maintenanceWorkerRoles, scheduleMaintenance } from "./viewer";
 
 for (const paged of [true, false]) test("maintenance runs after startup and each completed minute, paged " + paged, async () => {
   const registry = { usesPagedInventory: () => paged,
@@ -32,4 +32,10 @@ for (const paged of [true, false]) test("maintenance runs after startup and each
     stop();
     expect(queue).toHaveLength(0);
   }
+});
+
+test("a harness that asks for no provider probes gets no limits sampler, and every other sidecar still runs", () => {
+  expect(maintenanceWorkerRoles({})).toEqual(["catalog", "reaper", "quota"]);
+  expect(maintenanceWorkerRoles({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" })).toEqual(["catalog", "reaper", "quota"]);
+  expect(maintenanceWorkerRoles({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1", LLV_ACCOUNT_QUOTA_DISABLED: "1" })).toEqual(["catalog", "reaper"]);
 });

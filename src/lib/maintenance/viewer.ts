@@ -285,6 +285,13 @@ function sampleLimits(registry: AgentRegistry) {
   };
 }
 
+/** The sidecars the Viewer starts. A capture, profiling or performance
+    harness that wants no provider probes sets LLV_ACCOUNT_QUOTA_DISABLED=1
+    and gets no limits sampler; every other sidecar still runs. */
+export function maintenanceWorkerRoles(env: Readonly<Record<string, string | undefined>> = process.env): AccountWorkerRole[] {
+  return env.LLV_ACCOUNT_QUOTA_DISABLED === "1" ? ["catalog", "reaper"] : ["catalog", "reaper", "quota"];
+}
+
 export async function startViewerMaintenance(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
@@ -297,7 +304,5 @@ export async function startViewerMaintenance(): Promise<void> {
   }
   await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
   startDeliveryRecovery(registry);
-  startAccountWorker("catalog");
-  startAccountWorker("reaper");
-  startAccountWorker("quota");
+  for (const worker of maintenanceWorkerRoles()) startAccountWorker(worker);
 }

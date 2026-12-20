@@ -63,7 +63,7 @@ const { readStateCollectionRevision, readStateCollectionRows } = await import("@
 const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
 const { emptySeatTickState } = await import("@/lib/monitor/types");
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
-import type { SeatTickRunRecord } from "@/lib/monitor/types";
+import type { SeatTickProjectState, SeatTickRunRecord } from "@/lib/monitor/types";
 
 const PROJECT = "viewer";
 /** A 43-character capability is the only shape the resolver is asked about. */
@@ -595,6 +595,45 @@ test("the actual state is the tick's own record and the journal, with the dispat
   expect(body.lastRun).toMatchObject({ at: "2026-09-18T09:00:00.000Z", verdict: "quiet", detail: "nothing owed" });
   expect(body.lastDelivery).toEqual({ at: "2026-09-18T08:00:00.000Z", outcome: "landed" });
   expect(JSON.stringify(body)).not.toContain("DISPATCH-TOKEN-SENTINEL");
+});
+
+test("only the matching queued operation has a confirmation window on the panel, switch and compact seat poll", async () => {
+  const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+  const { DEFAULT_SEAT_TICK_POLICY } = await import("@/lib/monitor/seatTick");
+  const preparedAt = "2026-09-18T09:00:00.000Z";
+  setSystemTime(new Date("2026-09-18T09:00:27.000Z"));
+  const queued = record(preparedAt, "wake", "queued");
+  const wake = {
+    clientMessageId: queued.delivery!.clientMessageId, conversationId: SEAT_CONVERSATION, seatEpoch: 7,
+    operationId: "operation-sentinel", preparedAt, dispatch: { token: "dispatch-sentinel", state: "returned" as const },
+    commit: { proposal: false, reasons: ["interval" as const], fingerprint: "fp", eventsThrough: 3, children: [] },
+  };
+  const row = { ...emptySeatTickState(), seatEpoch: 7, lastCheckAt: preparedAt, outstandingWake: wake };
+  writeSeatTickState(PROJECT, row);
+  appendSeatTickRecord(queued);
+  const actor = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+  const compact = seatTickSettingsAnswer(PROJECT, false, actor, { summary: true, skipJournal: true });
+  expect(compact.lastRun).toBeNull();
+  expect(compact.lastDelivery).toBeNull();
+  for (const value of [compact, await (await get(`?project=${PROJECT}`)).json(), await (await get(`?project=${PROJECT}&view=summary`)).json()]) {
+    expect(value.state.outstandingWake).toEqual({ preparedAt, dispatch: "returned", confirmingUntil: "2026-09-18T09:05:00.000Z" });
+    expect(JSON.stringify(value)).not.toContain("sentinel");
+    expect(JSON.stringify(value)).not.toContain(wake.clientMessageId);
+  }
+  const deadline = (state: SeatTickProjectState = row, records = [queued], policy: typeof DEFAULT_SEAT_TICK_POLICY | null = DEFAULT_SEAT_TICK_POLICY) =>
+    seatTickSettingsAnswer(PROJECT, false, actor, { summary: true, readState: () => state, records: () => records, policy: () => policy })
+      .state?.outstandingWake?.confirmingUntil;
+  expect(deadline(row, [])).toBeUndefined();
+  expect(deadline(row, [{ ...queued, delivery: { clientMessageId: "other", outcome: "queued" } }])).toBeUndefined();
+  expect(deadline(row, [queued, record(preparedAt, "uncertain", "uncertain")])).toBeUndefined();
+  expect(deadline(row, [record(preparedAt, "uncertain", "uncertain"), queued])).toBeUndefined();
+  expect(deadline(row, [record(preparedAt, "wake", "failed")])).toBeUndefined();
+  expect(deadline({ ...row, outstandingWake: { ...wake, dispatch: { ...wake.dispatch, uncertain: true } } })).toBeUndefined();
+  expect(deadline(row, [queued], null)).toBeUndefined();
+  expect(deadline(row, [queued], { ...DEFAULT_SEAT_TICK_POLICY, checkIntervalMs: 60_000 })).toBe("2026-09-18T09:01:00.000Z");
+  expect(deadline({ ...row, wakeDecidedSince: "2026-09-18T08:46:00.000Z" })).toBe("2026-09-18T09:01:00.000Z");
+  setSystemTime(new Date("2026-09-18T09:05:00.000Z"));
+  expect(deadline()).toBeUndefined();
 });
 
 test("the answer agrees with the seat_tick_settings tool over the same record", async () => {

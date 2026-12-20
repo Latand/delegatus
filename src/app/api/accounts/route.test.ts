@@ -672,6 +672,49 @@ test("accounts GET keeps the active account selected when a peer resets sooner",
   expect(body.claude.accounts.find(row => row.id === next.id)?.nextChosen).toBe(false);
 });
 
+test("Hide moves an account out of the list into the inactive rows, never as the next choice, and Show brings it back", async () => {
+  const { PATCH: setInactive } = await import("./inactive/route");
+  const { OPERATOR_COOKIE, soloBrowserSession } = await import("@/lib/agent/operatorSession");
+  const operator = { host: "localhost", "content-type": "application/json", cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
+  const visibility = (body: Record<string, unknown>, headers: HeadersInit = operator) =>
+    setInactive(new NextRequest("http://localhost/api/accounts/inactive", { method: "PATCH", headers, body: JSON.stringify(body) }));
+  const active = createManagedClaudeAccount("Account A");
+  const roomy = createManagedClaudeAccount("Account B");
+  authenticateClaude(active);
+  authenticateClaude(roomy);
+  setActiveClaudeAccount(active.id);
+  bindAccountToProject("claude", roomy.id, "project-atlas");
+  const observedAt = new Date().toISOString();
+  const nowS = Math.floor(Date.now() / 1000);
+  const sample = (accountId: string, usedPercent: number) => ({ engine: "claude" as const, accountId, authenticated: true, authCheckedAt: observedAt, observedAt, bootId: "route-test",
+    provenance: { source: "live" as const, reason: null, staleSince: null }, limits: { session: null, weekly: { usedPercent, resetsAt: nowS + 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS } });
+  agentRegistry().recordQuotaEvaluation({ engine: "claude", observations: [sample(active.id, 80), sample(roomy.id, 5)], signature: null, bootId: "route-test", now: observedAt, minimumGapMs: 60_000 });
+  type Body = { claude: { accounts: { id: string; nextChosen?: boolean }[]; inactive: { id: string; nextChosen?: boolean; projects?: { project: string }[] }[] } };
+  expect(((await (await GET()).json()) as Body).claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { ...operator, host: "evil.example", origin: "https://evil.example" })).status).toBe(403);
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { host: "localhost", "content-type": "application/json" })).status).toBe(403);
+  expect((await visibility({ engine: "claude", accountId: roomy.id })).status).toBe(400);
+  expect((await visibility({ engine: "claude", accountId: "missing", inactive: true })).status).toBe(404);
+  const refused = await visibility({ engine: "claude", accountId: active.id, inactive: true });
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as { code: string }).code).toBe("default_account");
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true })).status).toBe(200);
+  const hidden = (await (await GET()).json()) as Body;
+  expect(hidden.claude.accounts.map(row => row.id)).not.toContain(roomy.id);
+  expect(hidden.claude.inactive.map(row => row.id)).toEqual([roomy.id]);
+  /* Its bindings ride along untouched; the next choice moves to a visible account. */
+  expect(hidden.claude.inactive[0]!.projects?.map(row => row.project)).toEqual(["project-atlas"]);
+  expect(hidden.claude.inactive[0]!.nextChosen).not.toBe(true);
+  expect(hidden.claude.accounts.find(row => row.id === active.id)?.nextChosen).toBe(true);
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: false })).status).toBe(200);
+  const shown = (await (await GET()).json()) as Body;
+  expect(shown.claude.inactive).toEqual([]);
+  expect(shown.claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+});
+
 test("Copilot accounts with unknown auth stay selectable until known signed out", async () => {
   const copilot = createManagedCopilotAccount("Auth state unknown");
   const body = await (await GET()).json() as { copilot: { accounts: Array<{ id: string; authPresent: boolean }> } };
