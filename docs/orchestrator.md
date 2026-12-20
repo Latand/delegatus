@@ -94,23 +94,23 @@ contract is in [docs/pipelines.md](pipelines.md) and the review rounds in
 [docs/review-loop.md](review-loop.md). The seat keeps no more workers running
 than the worker limit.
 
-**The merge bar.** A pull request is ready when the reviews passed its final
-head, the required checks are green and its body is read. When a terminal
-reviewer (`next: null`) spends its budget, a passing last fix is not enough:
-the resulting head needs a passing re-check of that reviewer before it is
-ready. Only a nonterminal review gate may advance on its budget's last passing
-fix, because a later stage still reviews that head. The project's **Merge when the review passes** setting, on the
+**The merge bar.** Read the PR body and verify green required checks on
+its current head. A completed lane can qualify through a passed review,
+a passed producer when the graph has no review stage, or a passed final
+fix after the review budget is spent. The project's **Merge when the review passes** setting, on the
 **Merging and syncing** page of the board's ⋯ menu, decides who merges it. Off
 (the default), the seat reports "PR ready" and merges only when you ask. On,
 Delegatus merges completed lanes itself once their checks are settled green;
 the seat leaves those alone and acts on a merge that stopped. A red check holds
-the merge either way. When two or more ready pull requests are authorized to
-merge, the seat sends one `merger` stage their `N@reviewedHead` pairs and
-excludes every pull request whose live `merge.state` Delegatus holds. The
-merger builds clean reviewed patches onto current main and lands when the
-required GitHub checks finish green on the batch tip. Local batch checks are
-opt-in. `needs-review` sends a conflict resolution to an independent review
-before a later batch, and `culprit` returns to its lane as a finding.
+the merge either way. For authorized batch work launch one `merger` to discover compatible
+PRs, including drafts. Current-head human approval is an alternative to
+lane evidence. Supply pairs only to restrict scope. Exclude live merge and
+refresh work. Verify one heavy validation per membership
+and the required checks on the batch PR. Route main conflicts to the owner
+or a successor for integration on the same branch and independent review.
+Send isolated failures back for lane fixes or create board tasks for unowned
+PRs. Return verified lane or task IDs to the merger before it validates the
+survivors together and lands them.
 See [the merger procedure](merge-batch.md).
 
 **Merge wakes.** A recorded lane merge wakes the project's designated
@@ -160,7 +160,16 @@ nothing (`src/lib/orchestrator/health.ts`).
 Two things rotate a seat without you. **Auto-rotation** in the seat tick panel,
 off by default and set between 50 and 90 percent, hands over to a fresh seat at
 the next idle point once the context reaches the percentage
-(`src/lib/monitor/seatAutoRotation.ts`). An expired login moves the seat to
+(`src/lib/monitor/seatAutoRotation.ts`). Claude Code compacts a seat at its own
+auto-compact window, which can sit well below the model's window (an Opus seat
+with a 1,000,000-token window compacts at about 367,000 tokens), and each
+compaction resets the measured context. So a seat Claude has already compacted
+on its own is due at its next idle point, and the point it compacted at is kept:
+on the next seat with that model the trigger moves to 90 percent of it whenever
+that is below the percentage, and the panel says so in one line
+(`src/lib/orchestrator/compactionScan.ts`). With auto-rotation on, a seat
+conversation older than the age limit (6 hours by default, 0 turns it off) also
+rotates at its next idle point, through the same rotation, cooldown and notices. An expired login moves the seat to
 another allowed account, or pauses its wakes when none has room
 (`src/lib/monitor/seatAuthRecovery.ts`).
 

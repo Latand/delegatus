@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -21,8 +22,18 @@ export interface CloneMethodInput {
 /** Legacy text producers keep their existing required fields. */
 export interface CloneSendInput extends CloneMethodInput { text: string; parse_mode: "HTML" | null }
 export type CloneSendResult = { kind: "sent"; messageId: number; messageIds?: number[]; messageKey: string; sentAt: number; replayed: boolean }
-  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; destinationRefused?: true; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported" }
-  | { kind: "uncertain"; cause?: "send_uncertain" | "idempotency_conflict" };
+  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; destinationRefused?: true; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported";
+    /** HTTP status of a Relay answer whose `key_state` was `unused`: Relay's own proof that nothing was delivered under this key. */
+    unusedKeyStatus?: number;
+    /** An HTTP 413 without Relay's error envelope: whatever stands in front
+        of Relay refused the body, so this request was not processed. */
+    frontEndRefused?: true;
+    /** This request was answered before Relay could have admitted its key:
+        Relay claims a key only after parsing the whole multipart body. Like
+        `unusedKeyStatus`, it says nothing about an earlier request under the
+        same key. */
+    keyUnreached?: true }
+  | { kind: "uncertain"; cause?: "send_uncertain" | "idempotency_conflict" | "send_in_progress" };
 const receipt = z.object({ message_id: z.number().int().positive(), message_key: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   message_ids: z.array(z.number().int().positive()).min(1).max(10).optional(),
   sent_at: z.string().datetime({ offset: true }), replayed: z.boolean() });
@@ -32,7 +43,14 @@ export function clonePayloadSupported(input: CloneSendInput): boolean {
 }
 const unused: Record<number, TelegramBotErrorCode> = { 400: "bad_request", 401: "chat_not_allowed", 403: "chat_not_allowed",
   404: "bot_not_in_chat", 413: "bad_request", 422: "bad_request", 426: "telegram_failed", 503: "telegram_failed" };
-const relayKeyState = (error: ExternalRelayError) => (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state;
+const relayKeyState = (error: ExternalRelayError) => {
+  const envelope = (error.payload as { error?: { key_state?: unknown } | { key_state?: unknown }[] } | undefined)?.error;
+  // The legacy 429 envelope is an array. Do not extend unused-key fallback
+  // to other statuses or accept contradictory entries as a refusal.
+  if (Array.isArray(envelope))
+    return error.status !== 429 ? undefined : envelope.length === 1 ? envelope[0]?.key_state : "unknown";
+  return envelope?.key_state;
+};
 /** Only a documented unused-key response permits a second transport. */
 export function classifyCloneFailure(error: unknown, methods = false): CloneSendResult | null {
   if (error instanceof ExternalRelayError) {
@@ -40,7 +58,8 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
     if (error.status === 409 && error.code === "send_uncertain") return { kind: "uncertain", cause: "send_uncertain" };
     if (error.status === 409 && error.code === "idempotency_conflict") return { kind: "uncertain", cause: "idempotency_conflict" };
     if (state === "uncertain" || state === "taken") return { kind: "uncertain", cause: state === "taken" ? "idempotency_conflict" : "send_uncertain" };
-    if (state === "pending") return { kind: "uncertain" };
+    if (state === "pending") return { kind: "uncertain", cause: "send_in_progress" };
+    if (error.status === 429 && error.code !== "rate_limited") return null;
     if (state === "unused") {
       const code: TelegramBotErrorCode = error.code === "not_enough_rights" ? "not_enough_rights"
         : error.code === "unsupported_media_type" ? "document_type" : error.code === "too_large" ? "document_too_large"
@@ -49,6 +68,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
         : error.code === "clone_inactive" || error.code === "clone_not_in_chat" ? "bot_not_in_chat" : unused[error.status] ?? "telegram_failed";
       return { kind: "refused", code, fallback: code !== "rate_limited",
         ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
+        unusedKeyStatus: error.status, ...(error.beforeBodyEnd ? { keyUnreached: true as const } : {}),
         ...(code === "rate_limited" ? { retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) } : {}),
         ...(["clone_inactive", "clone_not_in_chat", "not_enough_rights"].includes(error.code) ? { invalidate: "stale" as const } : {}) };
     }
@@ -61,6 +81,17 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
       return { kind: "refused", code: "bot_not_in_chat", fallback: true, invalidate: "stale" };
     if (error.status === 409 && error.code === "not_enough_rights")
       return { kind: "refused", code: "not_enough_rights", fallback: true, invalidate: "stale" };
+    // Relay puts `key_state` on every error its send route answers, so a 413
+    // without one came from whatever stands in front of Relay (its proxy
+    // checks the declared length before forwarding anything). HTTP 413 means
+    // the content was refused unprocessed: the key never reached Relay.
+    if (error.status === 413) return { kind: "refused", code: "document_too_large", fallback: true, frontEndRefused: true, keyUnreached: true };
+    // Any other refusal given before the upload body ended was answered
+    // without the whole multipart, and Relay claims a key only after parsing
+    // all of it. Rate limits and conflicts keep their documented meanings;
+    // server errors and redirects stay unproven.
+    if (error.beforeBodyEnd && error.status >= 400 && error.status < 500 && error.status !== 429 && error.status !== 409)
+      return { kind: "refused", code: unused[error.status] ?? "telegram_failed", fallback: true, keyUnreached: true };
   }
   if (methods) return null;
   if (!(error instanceof ExternalRelayError)) {
@@ -68,6 +99,15 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
       ? { kind: "uncertain" } : null;
   }
   return null;
+}
+/** One upload attempt allows Relay's 120 s file claim plus the body at
+    700 kB/s; a file send gets two attempts. Text gets 20 s within 25 s.
+    The MCP file-tool budget (`cloneToolBudget.ts`) must cover both attempts
+    of the largest upload, so callers learn the outcome inside the call. */
+export function cloneUploadTiming(uploadBytes: number | null): { attemptMs: number; totalMs: number } {
+  if (uploadBytes === null) return { attemptMs: 20000, totalMs: 25000 };
+  const attemptMs = 125000 + Math.ceil(uploadBytes / 700000) * 1000;
+  return { attemptMs, totalMs: attemptMs * 2 };
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
@@ -84,8 +124,8 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
   const now = options.now ?? Date.now;
   const start = now(), callerDeadline = options.deadline ?? Infinity;
   const timing = (from: number) => {
-    const attemptMs = upload ? 125000 + Math.ceil(upload.byteLength / 700000) * 1000 : 20000;
-    return { attemptMs, deadline: Math.min(callerDeadline, from + (upload ? attemptMs * 2 : 25000)) };
+    const { attemptMs, totalMs } = cloneUploadTiming(upload?.byteLength ?? null);
+    return { attemptMs, deadline: Math.min(callerDeadline, from + totalMs) };
   };
   let { attemptMs, deadline } = timing(start);
   if (!options.payload && !clonePayloadSupported(legacyInput)) return { kind: "refused", code: "text_too_long", fallback: true };
@@ -94,6 +134,8 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
     let unresolvedAttempt = false;
     try {
       while (now() < deadline && !options.signal?.aborted) {
+        // A previous 429 proves nothing about the attempt we are about to make.
+        outcome = { kind: "uncertain" };
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), Math.min(attemptMs, deadline - now()));
         const abort = () => controller.abort();
@@ -143,18 +185,29 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
             await options.onPublicationRefused?.(input);
             continue;
           }
-          if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
-          unresolvedAttempt = true;
-          if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
-            delay = Math.max(100, Math.ceil((error.retryAfterSeconds ?? 1) * 1000));
-          // Unknown 4xx responses have no unused-key guarantee.
-          else if (error instanceof ExternalRelayError && error.status >= 300 && error.status < 500) break;
+          if (classified) {
+            outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified;
+            // Hold the caller's part cursor here. The next iteration rechecks
+            // authority and submits the identical body under the same key.
+            if (outcome.kind !== "refused" || outcome.code !== "rate_limited"
+              || !(error instanceof ExternalRelayError) || error.status !== 429) break;
+            delay = (outcome.retryAfterSeconds ?? 1) * 1000;
+          } else {
+            unresolvedAttempt = true;
+            if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
+              delay = Math.max(100, Math.ceil((error.retryAfterSeconds ?? 1) * 1000));
+            // Unknown 4xx responses have no unused-key guarantee.
+            else if (error instanceof ExternalRelayError && error.status >= 300 && error.status < 500) break;
+          }
         } finally {
           clearTimeout(timer);
           options.signal?.removeEventListener("abort", abort);
         }
         if (now() + delay >= deadline || options.signal?.aborted) break;
-        await (options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(delay);
+        if (options.sleep) await options.sleep(delay);
+        else await sleep(delay, undefined, { signal: options.signal }).catch(error => {
+          if (!options.signal?.aborted) throw error;
+        });
       }
       return outcome;
     } finally {

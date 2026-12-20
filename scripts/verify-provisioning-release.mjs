@@ -310,8 +310,17 @@ export async function serveProvisioningFixture({ root, bun, standalone = false, 
     child.once("close", resolve);
     child.once("error", resolve);
   });
-  let log = "";
-  for (const output of [child.stdout, child.stderr]) output.on("data", chunk => { log = (log + String(chunk)).slice(-128_000); });
+  // Ready frames are kept apart from the bounded window: held-reply lanes print
+  // a scheduler frame every few milliseconds, enough to push an earlier lane's
+  // ready frame out of 128 KB before it is checked.
+  let log = "", partial = "";
+  const readyFrames = [];
+  for (const output of [child.stdout, child.stderr]) output.on("data", chunk => {
+    log = (log + String(chunk)).slice(-128_000);
+    const parts = (partial + String(chunk)).split("\n");
+    partial = parts.pop().slice(-128_000);
+    for (const part of parts) if (part.includes('"phase":"toolchain-ready"')) { readyFrames.push(part.slice(0, 4_096)); if (readyFrames.length > 64) readyFrames.shift(); }
+  });
   try {
     const deadline = Date.now() + 25_000;
     let ready = false;
@@ -325,7 +334,7 @@ export async function serveProvisioningFixture({ root, bun, standalone = false, 
     }
     if (!ready) throw new Error("the disposable Viewer did not become ready");
     const evidence = await verifyProvisioningRelease(origin, sandbox, env);
-    if (!log.split("\n").some(line => line.includes(`"pipelineId":"${evidence.lane}"`) && line.includes('"phase":"toolchain-ready"'))) {
+    if (![...readyFrames, ...log.split("\n")].some(line => line.includes(`"pipelineId":"${evidence.lane}"`) && line.includes('"phase":"toolchain-ready"'))) {
       throw new Error("the release did not record the provisioning worker ready frame");
     }
     return { ...evidence, runtime: path.basename(bun), readyFrame: true };

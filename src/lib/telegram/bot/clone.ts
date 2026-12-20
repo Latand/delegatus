@@ -4,7 +4,7 @@ import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication"
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
 import { adaptTelegramLinks } from "./plainText";
-import type { BotTransport } from "./transport";
+import type { BotTransport, CloneOutcomeReason } from "./transport";
 import { cloneHasFileMethod, cloneMethodAdmission, cloneMethodPayload, cloneMultipartFits } from "@/lib/externalRelay/cloneMethods";
 
 export interface ClonePostingPort {
@@ -57,11 +57,36 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   const input = cloneInput(route, caller, key, params, part);
   if (method === "sendMessage" && !route.send && route.verifiedNoFileMethods && clonePayloadSupported(input)) return null;
   if (!route.methodsFeature && method === "sendMessage" && clonePayloadSupported(input)) return null;
+  if (method === "sendVideo" && (!route.methodsFeature || !route.send?.limits.methods.includes(method))) {
+    return "does not advertise sendVideo for MP4 uploads";
+  }
   if (!route.methodsFeature || !route.send) return route.verifiedNoFileMethods
     ? "covers this chat but cannot send files yet" : "has no verified current relay file capabilities";
   const admission = cloneMethodAdmission(method, params, input, route.send.limits, route.send.rights, route.privateChat);
   if (!("reason" in admission)) return null;
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
+}
+/** Whether a clone refusal may hand the send to a Bot API sender. A private
+    chat falls back only on Relay's destination refusal, or, for an MP4 sent as
+    sendVideo, on Relay's 400 whose key state proves the key unused. An MP4 or
+    a document also falls back on a refusal answered before the key could
+    reach Relay (a front-end 413, or any 4xx given before the body ended). */
+function cloneRefusalFallback(route: CloneRoute, method: string, result: CloneSendResult): boolean {
+  if (result.kind !== "refused") return false;
+  if (!route.privateChat) return result.fallback;
+  return result.destinationRefused === true
+    || (method === "sendVideo" && result.fallback && result.code === "bad_request" && result.unusedKeyStatus === 400)
+    || ((method === "sendVideo" || method === "sendDocument") && result.fallback && result.keyUnreached === true);
+}
+/** The trusted classification of a clone result without a receipt. */
+function cloneClassified(route: CloneRoute, method: string, result: Exclude<CloneSendResult, { kind: "sent" }>) {
+  if (result.kind === "uncertain") {
+    const reason: CloneOutcomeReason | undefined = result.cause === "send_in_progress" ? "key_pending"
+      : result.cause === "send_uncertain" ? "key_uncertain" : result.cause === "idempotency_conflict" ? "key_taken" : undefined;
+    return { code: "send_uncertain" as const, fallback: false, ...(reason ? { reason } : {}) };
+  }
+  return { code: result.code, fallback: cloneRefusalFallback(route, method, result),
+    ...(result.frontEndRefused ? { reason: "front_end_too_large" as const } : {}) };
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
   persistKey?: (input: CloneMethodInput, part: number, publicationFallback?: boolean) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
@@ -182,8 +207,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           if (receipt.kind === "refused" && receipt.invalidate) port.invalidate(route, receipt.invalidate);
           return { ok: false as const, kind: receipt.kind === "uncertain" ? "network_failed" as const : "http" as const,
             status: null, description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
-            classified: { code: receipt.kind === "uncertain" ? "send_uncertain" as const : receipt.code,
-              fallback: receipt.kind === "refused" && (route.privateChat ? receipt.destinationRefused === true : receipt.fallback) } };
+            classified: cloneClassified(route, method, receipt) };
         }
         messages.push({ message_id: receipt.messageId, date: receipt.sentAt, chat: { id: input.chat_id },
           ...(input.message_thread_id ? { message_thread_id: input.message_thread_id } : {}) });
@@ -210,7 +234,6 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
     return { ok: false as const, kind: result.kind === "uncertain" ? "network_failed" as const : "http" as const,
       status: null, description: null, migrateToChatId: null,
       retryAfterSeconds: result.kind === "refused" ? result.retryAfterSeconds ?? null : null,
-      classified: { code: result.kind === "uncertain" ? "send_uncertain" as const : result.code,
-        fallback: result.kind === "refused" && (route.privateChat ? result.destinationRefused === true : result.fallback) } };
+      classified: cloneClassified(route, method, result) };
   } };
 }

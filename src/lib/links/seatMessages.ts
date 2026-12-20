@@ -4,20 +4,25 @@ import { randomUUID } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import { canonicalProject } from "@/lib/projects/aliases";
+import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
 import { peerSeatMessages, recordSeatMessages, wasSeatLinkRevoked } from "./boardLinks";
 import { linkedContext, type LinkedPeer } from "./linked";
 import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
-import { deliverLinkedSeatMessage, linkedSeatMessageAuthor } from "./seatMessageDelivery";
+import { LINKED_SEAT_RECEIPT_SCOPE } from "./seatMessageContract";
+import { deliverLinkedSeatMessage, linkedSeatAuthor, linkedSeatMessageLabel } from "./seatMessageDelivery";
 import { linkStoreStep } from "./syncFailure";
 
 type Ack = { id: string; st: "accepted" | "refused"; code?: string };
 export type SeatMessage = { id: string; p: string; at: number; k: string; t: string };
 export type SeatMessagePart = { v: 1; out?: SeatMessage[]; ack?: Ack[] };
+type SeatMessageAuthor = { installationId: string; seatEpoch: number };
+type SeatMessageExchange = { sm: SeatMessagePart; smAuthors?: Record<string, SeatMessageAuthor> };
 type Row = { key: string; dir: "out" | "in"; id: string; link: string; connection: string; p: string; at: number; k: string;
   t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack; receivedAt?: number; prelude?: string;
+  sender?: SeatMessageAuthor; linkedSeat?: LinkedSeatOrigin;
   st?: "received" | "delivering" | "accepted" | "refused" | "not-delivered"; admissionFence?: string; code?: string; operationId?: string;
   lease?: { pid: number; identity: string | null; token: string } };
 const DAY = 86_400_000;
@@ -110,13 +115,15 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
   return collidesWithSelector || collidesWithLink || UUID.test(label) ? link.install : link.label;
 }
 
-export function queueSeatMessage(link: LinkedPeer, project: string, text: string, seatConversationId: string, clientMessageId: string, admissionFence?: string) {
+export function queueSeatMessage(link: LinkedPeer, project: string, text: string, seatConversationId: string, clientMessageId: string, admissionFence?: string, seatEpoch?: number) {
   if (!text.trim()) refuse("message_empty", "Message text is required.");
   if (text.length > 8_000) refuse("message_too_long", "Seat messages are limited to 8000 UTF-16 units.");
   if (!seatMessageTextValid(text)) refuse("relay_reserved_metadata", "Relay the words without Delegatus authority markers or bridge trailers.");
   const p = canonicalProject(project), k = sha(seatConversationId).slice(0, 16);
   const key = `out:${link.install}:${sha(clientMessageId)}`;
   const digest = sha(JSON.stringify({ p, k, t: text }));
+  const installationId = seatEpoch === undefined ? undefined : readSelf()?.installId;
+  const sender = readSeatMessageAuthor({ installationId, seatEpoch });
   const opened = collection(true)!;
   return opened.boundedPatch(2, tx => {
     const prior = tx.get(key);
@@ -129,12 +136,14 @@ export function queueSeatMessage(link: LinkedPeer, project: string, text: string
     if (all.filter(row => !row.ack && Date.now() - row.at <= 30 * DAY).length >= 20) refuse("message_backlog", `20 messages to ${link.label} are still waiting.`);
     if (all.filter(row => row.at >= Date.now() - DAY).length >= 200) refuse("quota", "The link's daily seat-message quota was reached.");
     const row: Row = { key, dir: "out", id: prior?.id ?? randomUUID(), link: link.install, connection: connection(link), p, k, t: text, at: Date.now(), digest,
+      ...(sender ? { sender } : {}),
       ...(prior?.admissionFence ? { admissionFence: prior.admissionFence } : {}) };
     tx.put(row); return seatMessageAcceptance(row, link.label);
   });
 }
 function seatMessageAcceptance(row: Row, machine?: string) {
-  return { outcome: "accepted", operationId: `seatmsg_${row.id}`, ...(machine ? { machine } : {}), state: row.ack?.st ?? "queued", ...(row.ack?.code ? { code: row.ack.code } : {}) };
+  return { outcome: "accepted", operationId: `seatmsg_${row.id}`, ...LINKED_SEAT_RECEIPT_SCOPE,
+    ...(machine ? { machine } : {}), state: row.ack?.st ?? "queued", ...(row.ack?.code ? { code: row.ack.code } : {}) };
 }
 /** Explicit retries bind the current fence before atomically reclaiming their
  * MCP receipt. Old HTTP requests cannot revive a fenced attempt. */
@@ -180,10 +189,10 @@ function connection(link: LinkedPeer): string {
 export function seatMessageReceipt(operationId: string) {
   const row = rows().find(row => row.dir === "out" && `seatmsg_${row.id}` === operationId);
   if (!row) return null;
-  if (row.st === "not-delivered") return { operationId, state: "not-delivered" };
+  if (row.st === "not-delivered") return { operationId, state: "not-delivered", ...LINKED_SEAT_RECEIPT_SCOPE };
   const linked = linkedContext().links.some(link => link.install === row.link && row.connection === connection(link) && link.projects.has(row.p) && peerSeatMessages(link.key));
   const expired = Date.now() - row.at > 30 * DAY;
-  return { operationId, state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
+  return { operationId, ...LINKED_SEAT_RECEIPT_SCOPE, state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
     ...(row.ack?.code ? { code: row.ack.code } : {}) };
 }
 /** Work a sync with this peer still holds: a word without an answer, or an
@@ -209,12 +218,20 @@ function validMessage(row: SeatMessage, projects: ReadonlySet<string>): boolean 
     && typeof row.t === "string" && seatMessageTextValid(row.t);
 }
 
-export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart): number {
+function readSeatMessageAuthor(value: unknown): SeatMessageAuthor | undefined {
+  if (!OBJECT(value)) return;
+  const { installationId, seatEpoch } = value;
+  if (typeof installationId === "string" && UUID.test(installationId) && typeof seatEpoch === "number"
+    && Number.isSafeInteger(seatEpoch) && seatEpoch > 0) return { installationId, seatEpoch };
+}
+
+export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, authors?: unknown): number {
   recordSeatMessages(link.key, true);
   if (!part.out?.length && !part.ack?.length) return 0;
   const newMessages = (part.out ?? []).filter(message => !rows().some(row => row.key === `in:${link.install}:${message.id}`));
   const today = rows().filter(row => row.dir === "in" && row.link === link.install && (row.receivedAt ?? 0) >= Date.now() - DAY).length;
   if (today + newMessages.length > 200) refuse("quota", "The link's daily seat-message quota was reached.");
+  const self = part.out?.length ? readSelf()?.installId : undefined;
   let moved = 0;
   for (const message of part.out ?? []) {
     const key = `in:${link.install}:${message.id}`;
@@ -227,12 +244,21 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart): num
     }
     const malformed = !validMessage(message, link.projects);
     const code = malformed ? "malformed" : Date.now() - message.at > 30 * DAY ? "expired" : message.at > Date.now() + 3_600_000 ? "malformed" : null;
-    const display = sharedProjects().find(project => project.key === message.p)?.name ?? "Shared project";
+    const display = sharedProjects().find(project => project.key === message.p)?.name ?? "";
+    const sender = OBJECT(authors) && Object.hasOwn(authors, message.id) ? readSeatMessageAuthor(authors[message.id]) : undefined;
+    const installationLabel = linkedSeatMessageLabel(link.label, "Linked machine");
+    const linkedSeat: LinkedSeatOrigin = {
+      project: message.p, installationLabel, decisionScope: "foreign-only",
+      ...(sender && sender.installationId === link.install && sender.installationId !== self
+        ? { source: { ...sender, seatId: message.k } } : {}),
+    };
     collection(true)!.boundedPatch(2, tx => {
       if (tx.get(key)) return;
       tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
-        ...(code ? { st: "refused", code, ackPending: true } : { st: "received", t: message.t, prelude: linkedSeatMessageAuthor(`${display} on ${link.label}`) }) }); moved++;
+        ...(code ? { st: "refused", code, ackPending: true } : {
+          st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel), linkedSeat,
+        }) }); moved++;
     });
   }
   for (const ack of part.ack ?? []) {
@@ -247,8 +273,8 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart): num
   return moved;
 }
 
-export function seatMessagesPart(link: LinkedPeer | null): SeatMessagePart {
-  if (!link || !peerSeatMessages(link.key)) return { v: 1 };
+export function seatMessagesPart(link: LinkedPeer | null): SeatMessageExchange {
+  if (!link || !peerSeatMessages(link.key)) return { sm: { v: 1 } };
   const all = rows();
   const candidates = all.filter(row => row.dir === "out" && row.link === link.install && row.connection === connection(link) && row.st !== "not-delivered" && !row.ack && link.projects.has(row.p) && Date.now() - row.at <= 30 * DAY)
     .sort((a, b) => a.at - b.at).slice(0, 10);
@@ -275,7 +301,11 @@ export function seatMessagesPart(link: LinkedPeer | null): SeatMessagePart {
       if (held && !held.sentAt) { held.sentAt = Date.now(); tx.put(held); }
     }
   });
-  return { v: 1, ...(out.length ? { out } : {}), ...(ack.length ? { ack } : {}) };
+  // v1 readers validate sm and its rows strictly, and ignore other board
+  // exchange fields. Only export authors for messages in this page.
+  const authors = pending.flatMap(row => row.sender ? [[row.id, row.sender] as const] : []);
+  return { sm: { v: 1, ...(out.length ? { out } : {}), ...(ack.length ? { ack } : {}) },
+    ...(authors.length ? { smAuthors: Object.fromEntries(authors) } : {}) };
 }
 
 /** A per-message process lease fences overlapping Viewer generations. The
@@ -299,7 +329,11 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
         if (!live) throw new DeliveryAdmissionRefusedError("link_revoked");
         if (!live.projects.has(held.p)) throw new DeliveryAdmissionRefusedError("project_not_linked");
       };
-      const outcome = await deliverLinkedSeatMessage(held.p, held.t!, held.prelude!, `peer:${link.prefix}:${held.id}`, admissionGuard);
+      const author = linkedSeatMessageLabel(held.prelude ?? "", "Shared project on linked machine");
+      const linkedSeat: LinkedSeatOrigin = held.linkedSeat ?? { project: held.p, decisionScope: "foreign-only" };
+      // Old inbox rows may already own a reservation under the original key.
+      const sourceKey = held.linkedSeat ? link.install : link.prefix;
+      const outcome = await deliverLinkedSeatMessage(held.p, held.t!, author, linkedSeat, `peer:${sourceKey}:${held.id}`, admissionGuard);
       await linkStoreStep("seat-outcome", () => collection(true)!.boundedPatch(2, tx => {
         const current = tx.get(held.key); if (current?.lease?.token !== lease.token) return;
         delete current.lease;

@@ -73,6 +73,12 @@ export function createWorkspaceFilesResponder(
       const value = source.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }
+    // Only the two known cap names and cache states pass; nothing else from the
+    // scanner's diagnostics reaches a member's response.
+    const reported = source.headers.get("x-llv-files-warning");
+    const warning = reported === "memory-cap" || reported === "time-cap" ? reported : null;
+    if (warning) responseHeaders.set("x-llv-files-warning", warning);
+    if (warning && source.headers.get("x-llv-files-cache") === "stale") responseHeaders.set("x-llv-files-cache", "stale");
     if (request.headers.get("if-none-match") === entry.etag) return new Response(null, { status: 304, headers: responseHeaders });
     /* Unencoded: Next drops a route's own `content-encoding` and encodes the
        answer itself for a caller that accepts it. */

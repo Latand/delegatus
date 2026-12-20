@@ -260,7 +260,7 @@
     const body = `<div class="field-block pad"><label class="field-label" for="profile-name">${ui.t("choose.name")}</label><input id="profile-name" class="field" value="${esc(ui.t("profile.name"))}"></div>`
       + radios(ui.t("choose.title"), choice(ui, "storage", "local", { label: ui.t("choose.local"), text: ui.t("choose.localHint"), selected: storage, defining: true })
         + choice(ui, "storage", "remote", { label: ui.t("choose.remote"), text: ui.t("choose.remoteHint"), selected: storage, defining: true })
-        + (remote ? `<div class="indent">${address(ui, "profile-url", ui.t("choose.address"), D.otherHostUrl, { placeholder: ui.t("choose.placeholder") })}</div>` : ""), "gap");
+        + (remote ? `<div class="indent">${address(ui, "profile-url", ui.t("choose.address"), D.privateUrl, { placeholder: ui.t("choose.placeholder") })}</div>` : ""), "gap");
     return { page: { back: { label: ui.t("back.newProfile"), go: "profile:none" }, title: ui.t("choose.title"), explain: explain(ui.t("choose.text")), body,
       foot: { note: remote ? ui.t("choose.note") : "", primary: btn(ui.t(remote ? "choose.check" : "choose.create"), { go: remote ? "profile:checking" : "profile:creating" }) } } };
   }
@@ -527,12 +527,12 @@
       "choose-storage": (ui) => chooseStorage(ui, "local"),
       "choose-storage-remote": (ui) => chooseStorage(ui, "remote"),
       checking: (ui) => ({ page: { back: { label: ui.t("back.storageChoice"), go: "profile:choose-storage-remote" }, title: ui.t("checking.title"),
-        explain: explain(url(D.otherHostUrl)),
+        explain: explain(url(D.privateUrl)),
         body: `<div class="rows">${stepRow(ui, { id: "check-anonymous", tone: "ok", name: ui.t("checking.anonymous"), word: ui.t("checking.anonymousDone"), note: ui.t("checking.anonymousDone") })}`
           + `${stepRow(ui, { id: "check-server", tone: "off", name: ui.t("checking.server"), word: ui.t("checking.serverNow"), note: ui.t("checking.serverNow") })}</div>`
           + `<div class="block pad">${textAction(ui.t("checking.stop"), 'data-go="profile:choose-storage-remote"')}</div>`, foot: null } }),
       "other-host": (ui) => ({ page: { back: { label: ui.t("back.storageChoice"), go: "profile:choose-storage-remote" }, title: ui.t("host.title"), explain: explain(ui.t("host.text")),
-        body: details(ui, [[ui.t("d.address"), url(D.otherHostUrl)], [ui.t("host.anonymous"), ui.t("host.anonymousValue")], [ui.t("host.server"), ui.t("host.serverValue")]]),
+        body: details(ui, [[ui.t("d.address"), url(D.privateUrl)], [ui.t("host.anonymous"), ui.t("host.anonymousValue")], [ui.t("host.server"), ui.t("host.serverValue")]]),
         foot: { note: ui.t("host.note"), primary: btn(ui.t("host.confirm"), { go: "profile:syncing", defining: true }) } } }),
       creating: (ui) => progress(ui, ui.t("creating.title"), `<span data-defining>${ui.t("creating.count")}</span>`, { label: ui.t("back.newProfile"), go: "profile:none" }),
       local: (ui) => panel(ui, "local"),

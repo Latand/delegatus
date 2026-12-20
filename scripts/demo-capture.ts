@@ -430,6 +430,7 @@ export function buildDemoEnvironment(
     LLV_CODEX_HOME: path.join(home, ".codex"),
     LLV_DEV_ORIGINS: DOCKER_BRIDGE_HOST,
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     LLV_RESOURCES_FIXTURE: path.join(config, "agent-log-viewer", "state", "resources.json"),
     LLV_TS_HOST: DOCKER_BRIDGE_HOST,

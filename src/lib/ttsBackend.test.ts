@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { configFilePath } from "./configDir";
-import { isTtsBackend, readFishAudioApiKey, writeFishAudioModel, readOpenAiApiKey, resolveTtsBackend, TTS_BACKENDS, ttsBackendInfo, writeTtsBackend, writeTtsVoice, isTtsVoiceId } from "./ttsBackend";
+import { isTtsBackend, readOpenAiApiKey, resolveTtsBackend, TTS_BACKENDS, ttsBackendInfo, writeTtsBackend, writeTtsVoice, isTtsVoiceId } from "./ttsBackend";
 
 const originalConfigHome = process.env.XDG_CONFIG_HOME;
 const originalBackend = process.env.LLV_TTS_BACKEND;
@@ -63,7 +63,7 @@ describe("soniox as a TTS backend (#1020)", () => {
   }
 
   test("is selectable beside the existing providers, by file and by env lock", () => {
-    expect(TTS_BACKENDS).toEqual(["openai", "elevenlabs", "soniox", "fishaudio"]);
+    expect(TTS_BACKENDS).toEqual(["openai", "elevenlabs", "soniox"]);
     expect(isTtsBackend("soniox")).toBe(true);
 
     configHome();
@@ -110,50 +110,46 @@ describe("soniox as a TTS backend (#1020)", () => {
 
   test("adding it leaves the OpenAI and ElevenLabs options in place", () => {
     configHome();
-    expect(ttsBackendInfo().options.map((option) => option.id)).toEqual(["openai", "elevenlabs", "soniox", "fishaudio"]);
+    expect(ttsBackendInfo().options.map((option) => option.id)).toEqual(["openai", "elevenlabs", "soniox"]);
   });
 });
 
 
-describe("Fish Audio configuration", () => {
-  const names = ["FISH_AUDIO_API_KEY", "LLV_TTS_FISHAUDIO_MODEL", "LLV_TTS_FISHAUDIO_VOICE"];
-  const original = names.map((name) => process.env[name]);
-  afterEach(() => names.forEach((name, index) => setEnv(name, original[index])));
-  const fish = (now?: number) => ttsBackendInfo(now).options.find((option) => option.id === "fishaudio")!;
+describe("a retired Fish Audio choice", () => {
+  const keyVariable = ["FISH", "AUDIO", "API", "KEY"].join("_");
+  const originalKey = process.env[keyVariable];
+  afterEach(() => setEnv(keyVariable, originalKey));
 
-  test("file and env selection, key precedence and safe model defaults", () => {
-    configHome();
-    const dir = path.dirname(configFilePath("fishaudio-api-key"));
+  test("is not offered, and a saved choice reads as the default provider", () => {
+    const dir = configHome();
     fs.mkdirSync(dir, { recursive: true });
-    names.forEach((name) => setEnv(name, undefined));
     delete process.env.LLV_TTS_BACKEND;
-    writeTtsBackend("fishaudio");
-    expect(resolveTtsBackend()).toBe("fishaudio");
-    expect(fish()).toMatchObject({ available: false, model: "s2.1-pro-free", voice: "default", keyPath: path.join(dir, "fishaudio-api-key") });
+    setEnv(keyVariable, "env-fixture");
+    fs.writeFileSync(path.join(dir, "tts-backend"), "fishaudio\n");
     fs.writeFileSync(path.join(dir, "fishaudio-api-key"), "file-fixture\n");
-    expect(readFishAudioApiKey()).toBe("file-fixture");
-    setEnv(names[0]!, "env-fixture");
-    expect(readFishAudioApiKey()).toBe("env-fixture");
-    writeFishAudioModel("s2.1-pro");
-    expect(fish()).toMatchObject({ available: true, model: "s2.1-pro", modelLockedByEnv: false });
-    setEnv(names[1]!, "s2.1-pro-free");
-    setEnv(names[2]!, "configured-voice");
-    expect(fish()).toMatchObject({ model: "s2.1-pro-free", modelLockedByEnv: true, voice: "configured-voice" });
-    setEnv(names[1]!, "typo-paid-model");
-    expect(fish().model).toBe("s2.1-pro-free");
-    setEnv(names[1]!, undefined);
-    fs.writeFileSync(path.join(dir, "tts-model-fishaudio"), "typo");
-    expect(fish().model).toBe("s2.1-pro-free");
-    process.env.LLV_TTS_BACKEND = "fishaudio";
-    writeTtsBackend("soniox");
-    expect(ttsBackendInfo()).toMatchObject({ backend: "fishaudio", lockedByEnv: true });
-    expect(JSON.stringify(ttsBackendInfo())).not.toContain("env-fixture");
+    fs.writeFileSync(path.join(dir, "tts-model-fishaudio"), "s2.1-pro\n");
+
+    expect(isTtsBackend("fishaudio")).toBe(false);
+    expect(resolveTtsBackend()).toBe("openai");
+    const info = ttsBackendInfo();
+    expect(info).toMatchObject({ backend: "openai", lockedByEnv: false });
+    expect(info.options.map((option) => option.id)).not.toContain("fishaudio");
+    expect(JSON.stringify(info)).not.toContain("fishaudio");
+    expect(JSON.stringify(info)).not.toContain("fixture");
+
+    /* The saved choice and the key stay exactly as the operator left them. */
+    expect(fs.readFileSync(path.join(dir, "tts-backend"), "utf8")).toBe("fishaudio\n");
+    expect(fs.readFileSync(path.join(dir, "fishaudio-api-key"), "utf8")).toBe("file-fixture\n");
+    expect(fs.readFileSync(path.join(dir, "tts-model-fishaudio"), "utf8")).toBe("s2.1-pro\n");
   });
 
-  test("free expiry has a fixed UTC boundary even when the paid model is saved", () => {
+  test("an environment that still names it neither locks the picker nor selects it", () => {
     configHome();
-    expect(fish(Date.parse("2026-11-30T23:59:59Z"))).toMatchObject({ freeUntil: "2026-11-30", freeEnded: false });
-    expect(fish(Date.parse("2026-12-01T00:00:00Z"))).toMatchObject({ freeEnded: true });
+    process.env.LLV_TTS_BACKEND = "fishaudio";
+    expect(resolveTtsBackend()).toBe("openai");
+    expect(ttsBackendInfo()).toMatchObject({ backend: "openai", lockedByEnv: false });
+    writeTtsBackend("soniox");
+    expect(resolveTtsBackend()).toBe("soniox");
   });
 });
 
@@ -168,7 +164,7 @@ describe("voice persistence", () => {
     for (const backend of TTS_BACKENDS) { writeTtsVoice(backend, backend === "openai" ? "echo" : `${backend} voice`); writeTtsBackend(backend); }
     const restartPath = "./ttsBackend.ts?restart=voices";
     const fresh: typeof import("./ttsBackend") = await import(restartPath);
-    expect(fresh.resolveTtsBackend()).toBe("fishaudio");
+    expect(fresh.resolveTtsBackend()).toBe("soniox");
     for (const option of fresh.ttsBackendInfo().options) expect(option).toMatchObject({ voice: option.id === "openai" ? "echo" : `${option.id} voice`, voiceList: option.id !== "openai", voiceLockedByEnv: false });
     process.env.LLV_TTS_ELEVENLABS_VOICE = "env voice";
     expect(fresh.ttsBackendInfo().options[1]).toMatchObject({ voice: "env voice", voiceLockedByEnv: true });

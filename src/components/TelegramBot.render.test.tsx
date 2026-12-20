@@ -5,6 +5,8 @@ import type { TelegramBotState } from "@/hooks/useTelegramBot";
 import type { TelegramConnectionState } from "@/hooks/useTelegramConnection";
 import { DISCONNECTED_BOT_STATUS, type TelegramBotChatView, type TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
 
+import { uk } from "@/lib/i18n/uk";
+
 import type { SettingsSub } from "./settings/openSettings";
 import { TelegramSectionView } from "./settings/TelegramSection";
 import { TelegramPanel } from "./TelegramConnect";
@@ -135,6 +137,9 @@ test("a chat's page: its switch, the alias only where posting is on, a visibilit
   expect(html).toContain('role="switch" aria-checked="true" aria-label="Agents may post"');
   expect(html).toContain('value="team-reports"');
   expect(html).not.toContain("Set an alias to allow posting");
+  /* The name row is optional and says who uses it. */
+  expect(html).toContain('aria-label="Chat name for agents (optional): Team Reports"');
+  expect(html).toContain("Only agents use it to address the chat; nobody in Telegram sees it.");
   expect(html).toContain("Weekly report writer");
   expect(html).toContain("Sees all messages: admin here");
   expect(html.match(/Sees all messages/g)).toHaveLength(1);
@@ -199,12 +204,18 @@ test("a rejected token shows the key row with an amber dot in place of a field",
   expect(html).not.toMatch(/<input[^>]*type="password"/);
 });
 
-test("a chat whose title suggests no alias shows the field while off and says it needs one", () => {
+test("the Ukrainian name row is labelled optional and says only agents use it", () => {
+  expect(uk["telegram.bot.aliasLabel"]).toBe("Назва чату для агентів (необовʼязково)");
+  expect(uk["telegram.bot.aliasHint"]).toBe("Нею лише агенти звертаються до чату; у Telegram її ніхто не бачить.");
+});
+
+test("a chat whose title suggests no alias has a switch that works on its own and no name row or hint while off", () => {
   const html = chatPage(connected({ chats: [chat({ chatId: "-1000000000505", title: "Реліз", type: "group" })] }), "-1000000000505");
-  expect(html).toContain('aria-label="Alias agents use: Реліз"');
-  expect(html).toContain("Set an alias to allow posting");
+  expect(html).not.toContain("Chat name for agents");
+  expect(html).not.toContain("Set an alias to allow posting");
+  expect(html).not.toContain("Only agents use it");
   expect(html).toMatch(/<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*aria-label="Agents may post"[^>]*>/);
-  expect(html.match(/<button[^>]*data-telegram-chat-switch[^>]*>/)?.[0] ?? "").toContain('disabled=""');
+  expect(html.match(/<button[^>]*data-telegram-chat-switch[^>]*>/)?.[0] ?? "").not.toContain('disabled=""');
 });
 
 test("with privacy mode off, a group that still needs the bot re-added says so, and the rest say nothing", () => {
@@ -223,7 +234,7 @@ test("an empty chat list explains how a chat appears", () => {
 
 test("a failed read renders its sentence where it happened", () => {
   expect(render(DISCONNECTED_BOT_STATUS, { code: "invalid_token" })).toContain("That is not a bot token");
-  expect(render(connected(), { code: "alias_taken" })).toContain("Another chat already uses that alias");
+  expect(render(connected(), { code: "alias_taken" })).toContain("Another chat already uses that name");
 });
 
 test("the panel renders one row for the bot below the personal account, and its read-only note moved with it", () => {

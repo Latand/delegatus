@@ -1,5 +1,6 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
+import { answerOwnerLegatus, type OwnerLegatusPorts } from "./ownerLegatus";
 import { answerProjectFollowUp, openProjectQuestion } from "./ownerProjectQuestion";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
@@ -28,7 +29,7 @@ import { ownerHandoffEvidence, ownerRelayAuthorized, liveOwnerRelayRequest, owne
 import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
-import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
+import { prototypeFormHeader, routePrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
@@ -244,6 +245,7 @@ export { completeRelayRequest } from "./relayCompletion";
 const OWNER_INTENT_TIMEOUT_MS = 15_000;
 type RelayRuntime = HeadlessReviewRuntime & ToolLoopRuntime & {
   timeoutMs?: number; ownerPorts?: OwnerRunPorts; cloudTransport?: CloudTransport; ownerIntentCommand?: string;
+  ownerLegatusPorts?: OwnerLegatusPorts;
   onUnknownFeature?: () => Promise<unknown>; onLeaseReady?: () => void; leaseWorker?: boolean; ownerRecovery?: RunRecord;
 };
 export async function runClaimedRequest(
@@ -371,8 +373,11 @@ export async function runClaimedRequest(
   // Its ignore settles quietly and is never queued for late delivery.
   let ownerNoticeWithheld = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
-  let answerRoute: "owner-handoff" | "owner-project" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
+  let answerRoute: "owner-handoff" | "owner-project" | "owner-legatus" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
+  // Keep the failing check in the local journal. Never include event payloads,
+  // page addresses or agent text in the diagnostic or the wire completion.
+  let profileViolation: string | undefined;
   const outcomeLabel = (value: ExternalRelayCompletion) => value.outcome !== "answered" ? `${value.outcome}:${value.reason}`
     : failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
   // One journal line per request this process finished: fields only, no text.
@@ -383,6 +388,7 @@ export async function runClaimedRequest(
     console.info("External relay request finished", JSON.stringify({ event: "relay_request_finished", requestId, relayId: relay.id,
       targetId: typeof targetId === "string" ? targetId : null, owner: ownerExecution, outcome: journal.outcome, delivery: journal.delivery,
       ownerIntent, answerRoute, answerEngine, diagnosticSource: diagnostic?.source ?? null,
+      ...(journal.outcome === "failed:profile_violation" ? { profileViolation } : {}),
       durationMs: Date.now() - deadline.receivedAt, promptBytes: chain?.promptBytes ?? null }));
   };
   let leaseUnavailable = false;
@@ -435,11 +441,16 @@ export async function runClaimedRequest(
   };
   let executionScope = false;
   const loopRecord = () => ({ ...(loop ? { rounds, toolCalls: loop.records } : ownerTools?.records.length ? { toolCalls: ownerTools.records } : {}), ...(chain ? { chain } : {}) });
-  const finish = (body: ExternalRelayCompletion): Promise<ExternalRelayCompletion | null> => {
+  const finish = (body: ExternalRelayCompletion, authorizeFixedHandoff?: () => boolean,
+    receiptOperationId?: string): Promise<ExternalRelayCompletion | null> => {
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
     const actionAnswer = !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
+    // The service already announced every outcome in the chat, so an owner
+    // turn settles this ignore quietly: past the window it has nothing to
+    // deliver late and must not become a late answer.
+    const announcedQuietly = ownerExecution && !!actionAnswer && actionAnswer.action === "ignore";
     if (actionAnswer) {
       stagedAttachments = [];
       body = { lease_id: leaseId, outcome: "answered", answer: actionAnswer, duration_ms: Date.now() - deadline.receivedAt };
@@ -450,14 +461,22 @@ export async function runClaimedRequest(
         else await pendingBeat;
       }
       if (caps?.rich && leaseUnavailable && !ownerExecution) return null;
+      // Custody keeps the cause of an explained expired handoff, so a late
+      // delivery after a restart still settles the record as a failure notice.
+      let handoffCause: OwnerTurnDiagnostic | null = null;
+      const withHandoffCause = (turn: NonNullable<RunRecord["ownerTurn"]>) =>
+        handoffCause && !turn.diagnostic ? { ...turn, diagnostic: handoffCause } : turn;
       const explainExpiredHandoff = (): Extract<ExternalRelayCompletion, { outcome: "answered" }> | null => {
         if (!ownerPastWindow() || !owner || !request || body.outcome !== "declined" || body.reason !== "handoff") return null;
         // The service can no longer accept a handoff. Keep an explanation in
         // the same durable delivery path as every other late owner answer.
         stagedAttachments = [];
-        const answer = ownerFailureAnswer(request, owner, ownerTurnDiagnostic("observation",
-          "The service window closed before the handoff could be requested", ownerCredentials), ownerCredentials);
-        return answer ? { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt } : null;
+        const cause = ownerTurnDiagnostic("observation", "The service window closed before the handoff could be requested", ownerCredentials);
+        const answer = ownerFailureAnswer(request, owner, cause, ownerCredentials);
+        if (!answer) return null;
+        handoffCause = cause;
+        recordDiagnostic(cause);
+        return { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt };
       };
       const expiredHandoff = explainExpiredHandoff();
       if (expiredHandoff) { body = expiredHandoff; failureNotice = true; }
@@ -477,7 +496,8 @@ export async function runClaimedRequest(
       }
       // Persist the local decision before any delivery wait: a restart must
       // leave the generated answer and early declines inspectable.
-      if (body.outcome === "answered" && allowOwnerReply && !allowOwnerReply()) body = failed(body.lease_id, "cancelled");
+      if (body.outcome === "answered" && (allowOwnerReply && !allowOwnerReply() || authorizeFixedHandoff && !authorizeFixedHandoff()))
+        body = failed(body.lease_id, "cancelled");
       // The lease's verified trigger owns the destination. Neither native
       // answer tools nor structured Cloud output can redirect this reply.
       if (owner?.entry?.tier === "requester" && body.outcome === "answered" && body.answer.action === "reply")
@@ -490,7 +510,7 @@ export async function runClaimedRequest(
       journal.delivery = "unconfirmed";
       const finishQuietly = (quotaResultStaysLocal && !failureReply
         && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff"))
-        || (ownerNoticeWithheld && body.outcome === "answered" && body.answer.action === "ignore");
+        || ((ownerNoticeWithheld || announcedQuietly) && body.outcome === "answered" && body.answer.action === "ignore");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
@@ -536,7 +556,8 @@ export async function runClaimedRequest(
       journal.outcome = outcomeLabel(body);
       const deliveryStart = Date.now();
       const until = releaseRequested ? deliveryStart : deadline.at;
-      if (body.outcome === "answered" && allowOwnerReply && !allowOwnerReply()) body = failed(body.lease_id, "cancelled");
+      if (body.outcome === "answered" && (allowOwnerReply && !allowOwnerReply() || authorizeFixedHandoff && !authorizeFixedHandoff()))
+        body = failed(body.lease_id, "cancelled");
       if (finishQuietly && body.outcome === "answered" && ownerPastWindow()) {
         claimTerminal = true;
         journal.delivery = null;
@@ -545,9 +566,11 @@ export async function runClaimedRequest(
       if (ownerPastWindow() && body.outcome === "answered") {
         // Persist before sending: a restart can replay this idempotent delivery.
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       const initiallyLate = ownerPastWindow();
+      const completionAllowed = allowOwnerReply || authorizeFixedHandoff
+        ? () => (!allowOwnerReply || allowOwnerReply()) && (!authorizeFixedHandoff || authorizeFixedHandoff()) : undefined;
       if (!initiallyLate && allowOwnerReply && recorded && body.outcome === "answered") {
         await changeRunAsync(requestId, row => ({ ...row,
           ownerTurn: { ...row.ownerTurn!, completionAttempt: { body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
@@ -558,8 +581,9 @@ export async function runClaimedRequest(
         sent = initiallyLate && body.outcome === "answered"
           ? await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!)
           : transport
-          ? await transport.complete(body, until, caps?.plainMax ?? 4000, ownerStatusReply ? "status" : failureReply ? "failure" : !!allowOwnerReply)
-          : await completeRelayRequest(relay, requestId, body, () => until, allowOwnerReply, runtime?.onUnknownFeature, caps?.plainMax,
+          ? await transport.complete(body, until, caps?.plainMax ?? 4000, ownerStatusReply ? "status" : failureReply ? "failure" : !!allowOwnerReply,
+            receiptOperationId)
+          : await completeRelayRequest(relay, requestId, body, () => until, completionAllowed, runtime?.onUnknownFeature, caps?.plainMax,
             recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; });
       } catch {
         if (allowOwnerReply && body.outcome === "answered") {
@@ -567,7 +591,7 @@ export async function runClaimedRequest(
           sent = { body, delivery: "unconfirmed" };
         } else {
           console.error("External relay helper completion unavailable; using Viewer transport");
-          sent = await completeRelayRequest(relay, requestId, body, () => until, allowOwnerReply, runtime?.onUnknownFeature, caps?.plainMax,
+          sent = await completeRelayRequest(relay, requestId, body, () => until, completionAllowed, runtime?.onUnknownFeature, caps?.plainMax,
             recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; });
         }
       } finally { completionInFlight = false; }
@@ -583,7 +607,7 @@ export async function runClaimedRequest(
         && (ownerPastWindow() || sent.refusalCode === "lease_lost")
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...row.ownerTurn!, completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
         sent = await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!);
       }
       if (!initiallyLate && allowOwnerReply && recorded && sent.delivery !== "unconfirmed") {
@@ -612,7 +636,7 @@ export async function runClaimedRequest(
       }
       if (initiallyLate && body.outcome === "answered" && sent.delivery !== "accepted") {
         await changeRunAsync(requestId, row => ({ ...row, ...(!ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}),
-          ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       if (allowOwnerReply && recorded && sent.delivery === "unconfirmed") {
         await changeRunAsync(requestId, row => ({ ...row,
@@ -819,21 +843,29 @@ export async function runClaimedRequest(
     const requester = request.input.requester;
     // Non-owner guest delivery stays in the closed, request-local answer profile.
     const ownerMessage = ownerTierFor({ ownerTier: true }, request);
-    let prototypeMatch: Promise<ReturnType<typeof matchPrototypeAnswer>> | undefined;
-    const ownerPrototype = () => prototypeMatch ??= (async () => {
-      if (!ownerMessage) return null;
+    // The form a message addresses: its reply parent (inline or recovered from
+    // the local publication record) and its own tag must name the same form.
+    const routeForm = async (message: OwnerInstruction): Promise<ReturnType<typeof routePrototypeAnswer>> => {
       const previousAnswer = readAnswerRecord(relay.id, target.id, requestId);
       const replayReviewId = previousAnswer?.profile?.owner && previousAnswer.requester?.key === requester?.key
         && previousAnswer.chatKey === (request.chat?.key ?? null) ? previousAnswer.profile.prototype : undefined;
-      const trigger = request.input.conversation.find(message => message.id === ownerMessage.messageId);
-      const parent = request.input.conversation.find(message => message.id === trigger?.reply_to && message.author.self);
-      const match = matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
-      if (match || !trigger?.reply_to) return match;
-      const context = await resolveOwnerOutboundContext(request, ownerMessage, relay).catch(() => null);
+      const trigger = request.input.conversation.find(item => item.id === message.messageId);
+      const inline = request.input.conversation.find(item => item.id === trigger?.reply_to && item.author.self)?.text;
+      // A parent that is missing or has lost its header cannot prove which
+      // form is addressed; a pasted tag must not outrank the stored parent.
+      if (!trigger?.reply_to || (inline !== undefined && prototypeFormHeader(inline)))
+        return routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, inline);
+      const context = await resolveOwnerOutboundContext(request, message, relay).catch(() => null);
       const localParent = context?.resolution === "explicit_parent" && context.origins[trigger.reply_to] === "review"
-        ? context.conversation.find(message => message.id === trigger.reply_to)?.text : undefined;
-      return localParent ? matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, localParent) : null;
-    })();
+        ? context.conversation.find(item => item.id === trigger.reply_to)?.text : undefined;
+      return localParent === undefined ? routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, inline)
+        : routePrototypeAnswer(message.text, undefined, replayReviewId, undefined, localParent) ?? "unavailable";
+    };
+    let prototypeMatch: Promise<ReturnType<typeof routePrototypeAnswer>> | undefined;
+    const ownerPrototype = () => prototypeMatch ??= ownerMessage ? routeForm(ownerMessage) : Promise.resolve(null);
+    // A guest-delivered owner may not decide a form here, yet its reply to one
+    // is never a project name or a request to hand over.
+    const guestFormMessage = request.delivery === "guest" ? ownerTierFor({ ownerTier: true }, request, { guestHandoff: true }) : null;
     const elevationSettings = () => target.ownerTier || target.requesters || recovery ? readRelayStore() : null;
     const matchingElevation = (current: ReturnType<typeof elevationSettings>) => {
       if (!current) return null;
@@ -894,7 +926,27 @@ export async function runClaimedRequest(
         answer: { action: "reply", text: reply.text, reply_to: reply.message,
           ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
     }
-    if (dmTrigger) {
+    // Both task commands and an open project question can consume a private
+    // reply. Resolve its form first, including a locally recovered parent.
+    const prototype = await ownerPrototype();
+    if (guestFormMessage && !recovery && !prototype && await routeForm(guestFormMessage)) {
+      const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
+      if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+      return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+        answer: { action: "reply", text: "Відповіді на форми приймаються лише в приватному чаті з ботом. Відкрийте форму там або в Delegatus.",
+          reply_to: guestFormMessage.messageId, ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
+    }
+    if (!recovery && !prototype) {
+      const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
+      const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts);
+      if (legatus) {
+        answerRoute = "owner-legatus";
+        if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+        return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+          answer: legatus.answer }, legatus.authorized, legatus.receiptOperationId);
+      }
+    }
+    if (!prototype && dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
       const answer = await answerDmTask(relay, request, dmTrigger, caps!, deadline.at, leaseHeld);
@@ -903,7 +955,7 @@ export async function runClaimedRequest(
     }
     // The owner's reply to «which project?» hands the earlier request over
     // itself, before any agent or intent probe reads the message.
-    if (!recovery && openProjectQuestion(relay, request)) {
+    if (!prototype && !recovery && openProjectQuestion(relay, request)) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       const answer = leaseHeld() ? await answerProjectFollowUp(relay, request, caps!, leaseHeld) : null;
       if (answer) {
@@ -926,7 +978,6 @@ export async function runClaimedRequest(
     const earlyMemberDecline = memberDecline();
     if (earlyMemberDecline) return await finish(earlyMemberDecline);
     const profile = answerProfileFor(requester);
-    const prototype = await ownerPrototype();
     const prototypeGrant = prototype && requesterEntries(relay, target).find(entry => entry.kind === "paired-owner"
       && entry.source === "earlier-switch" && canonicalRelayProject(entry.project) === canonicalRelayProject(target.project));
     // Settings can change while the transport starts and waits for a heartbeat.
@@ -1297,6 +1348,8 @@ export async function runClaimedRequest(
         if (!await lease.ack()) return null;
         await inbound?.dispose();
         inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
+          // An owner Codex session reads a video by its path (Video Understanding or its own digest).
+          ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
           authorize: () => { if (leaseUnavailable || releaseRequested || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409); } });
         callAbort.signal.throwIfAborted();
@@ -1395,7 +1448,7 @@ export async function runClaimedRequest(
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
         }
-        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock);
+        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock, profile.pageRead);
         const persistentPrompt = preparedOwner?.prompt ?? (conversation ? rounds === 1 ? turn!.prompt
           : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame, clock) : roundPrompt);
         if (conversation) {
@@ -1410,7 +1463,7 @@ export async function runClaimedRequest(
         const turnInbound = !conversation || rounds === 1 ? inbound : null;
         const agentPrompt = persistentPrompt + (!owner && turnInbound?.prompt ? "\n" + turnInbound.prompt : "");
         const roundDirectory = loop ? path.join(runDir, `round-${rounds}`) : runDir;
-        const inputFiles = [...(turnInbound?.files ?? []), ...(toolMedia?.files ?? [])];
+        const inputFiles = [...(turnInbound?.files ?? []), ...(turnInbound?.videoFrames ?? []), ...(toolMedia?.files ?? [])];
         let inputFile: string | undefined;
         if (!owner && target.engine === "claude" && inputFiles.length) {
           await fs.promises.mkdir(roundDirectory, { recursive: true, mode: 0o700 });
@@ -1494,6 +1547,7 @@ export async function runClaimedRequest(
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
             onEvent: (event) => {
+              if (event.type === "violation") profileViolation ??= event.detail;
               if (event.type === "note" && progressNote && progressNoteText === null) progressNoteText = event.text;
               if (event.type === "provider_open" && !event.open.search) providerOpened = true;
               if (event.type === "note" && providerOpened && !owner) return;
@@ -1584,7 +1638,7 @@ export async function runClaimedRequest(
       if (!launchedRun) throw new Error("external relay launch unavailable");
       // Record launched children and authenticated owner controls. The profile
       // identifies prototype decisions that used no agent or account capacity.
-      if ((launchedRun.pid || owner || usingCloud) && !recorder?.begun) recorder?.begin(usingCloud ? "codex-cloud" : target.engine, target.model, owner ? { ...profile, owner: true, ...(prototype ? { prototype: prototype.round.id } : {}) } : profile);
+      if ((launchedRun.pid || owner || usingCloud) && !recorder?.begun) recorder?.begin(usingCloud ? "codex-cloud" : target.engine, target.model, owner ? { ...profile, owner: true, ...(prototype && prototype !== "unavailable" ? { prototype: prototype.round.id } : {}) } : profile);
       await changeRunAsync(requestId, (current) => ({
         ...current,
         childPid: launchedRun.pid,
@@ -1616,6 +1670,8 @@ export async function runClaimedRequest(
         }) : null;
       try { result = await (expired ? Promise.race([launchedRun.done, expired]) : launchedRun.done); }
       finally { if (requestTimer) clearTimeout(requestTimer); }
+      if (result.status === "violation")
+        profileViolation ??= answerEngine === "claude" ? "missing Claude init" : "provider open";
       if (owner && !prototype && (cloud || requesterTier || result.status === "timeout") && Date.now() >= executionDeadline)
         return await finishOwnerTimeout(started);
       if (!usingCloud || cloudFailed || result.status !== "done") ownerParts?.close();
@@ -1643,6 +1699,7 @@ export async function runClaimedRequest(
               code: refusal.refusal?.class ?? refusal.code ?? null, audience: null, truncated: false, replayed: false, withheld: false, local: true });
           }
           if (loop && !conversation && !final) continue;
+          profileViolation = refusal.refusal?.class === "unverifiable_open" ? "unverifiable provider open" : "provider URL check";
           conversationBroken = !!conversation;
         }
       }

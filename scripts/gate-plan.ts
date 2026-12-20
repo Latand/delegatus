@@ -78,10 +78,13 @@ export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvir
   const touched = new Set(env.privacySelfTests);
   if (changedFiles.some(file => ["scripts/gate-cache.ts", "scripts/local-gate.fixture.ts", "scripts/gateTest.fixture.ts", "scripts/publicationHook.fixture.ts"].includes(file))) {
     for (const test of env.tests) if (checkpointTest.test(test)
-      || /^scripts\/(?:local-gate(?:\.(?:receipts|hooks|publication|transport(?:\.[^.]+)?|git|lint|native|binding|runtime|execution|groups|invalidation)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
+      || /^scripts\/(?:local-gate(?:\.(?:receipts|hooks|publication|(?:transport|lint|binding|native)(?:\.[^.]+)?|git|runtime|execution|groups|invalidation)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
   }
   if (changedFiles.some(file => ["scripts/owned-runner.integration.fixture.ts", "scripts/owned-runner.cleanup.ts"].includes(file))) {
     for (const test of env.tests) if (/^scripts\/owned-runner(?:\.[^.]+)+\.test\.ts$/.test(test)) touched.add(test);
+  }
+  if (changedFiles.includes("scripts/local-gate.binding.fixture.ts")) {
+    for (const test of env.tests) if (/^scripts\/local-gate\.binding(?:\.[^.]+)?\.test\.ts$/.test(test)) touched.add(test);
   }
   if (changedFiles.includes("scripts/compiler-admission.fixture.ts")) {
     for (const test of env.tests) if (/^scripts\/compiler-admission(?:\.[^.]+)?\.test\.ts$/.test(test)) touched.add(test);
@@ -176,7 +179,9 @@ export function discover(root: string, base: string, files: readonly string[], m
   }
   const platform = Bun.YAML.parse(closures.platformText ?? readFileSync(path.join(root, platformWorkflow), "utf8")) as Workflow;
   const bun = Bun.YAML.parse(closures.runtimeText ?? readFileSync(path.join(root, runtimeWorkflow), "utf8")) as Workflow;
-  const runtimeEntries = workflowEntries(jobSource(bun.jobs["bun-runtime"]!));
+  // The hosted runtime verdict is split between a job that needs no build and
+  // the build job; the local gate runs the tests of both.
+  const runtimeEntries = workflowEntries(["runtime-controls", "bun-runtime"].flatMap(name => bun.jobs[name] ? [jobSource(bun.jobs[name])] : []).join("\n"));
   const runtimeChanged = files.some(file => file === "Dockerfile" || file.startsWith("src/runtime-host/") || file.startsWith("bin/"));
   return {
     base, existing, tests, privacySelfTests,
