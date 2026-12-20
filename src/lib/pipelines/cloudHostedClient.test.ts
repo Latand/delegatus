@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -511,22 +511,30 @@ test.each(["progressing", "stalled"])("the export deadline restarts with each re
   const stepMs = 2_000;
   const f = fixture({ exportStepMs: stepMs });
   const patch = noisy(3_000), packed = gzipSync(patch), sha256 = createHash("sha256").update(patch).digest("hex");
+  const chunks = Math.ceil(packed.length / DIFF_CHUNK_BYTES);
   let commands = 0;
-  f.respond((frame, socket) => {
-    if (frame.method !== "command/exec") return f.original(frame, socket);
-    const answer = commands++ === 0 ? JSON.stringify({ bytes: patch.length, packed: packed.length, sha256 })
-      : packed.subarray((commands - 2) * DIFF_CHUNK_BYTES, (commands - 1) * DIFF_CHUNK_BYTES).toString("base64");
-    if (transfer === "stalled" && commands === 3) return undefined;
-    setTimeout(() => socket.receive({ id: frame.id, result: { exitCode: 0, stderr: "", stdout: answer } }), 200);
-    return undefined;
-  });
-  const started = performance.now();
-  if (transfer === "stalled") await expect(f.client.readDiff(f.access)).rejects.toMatchObject({ category: "unavailable" });
-  else {
-    expect(await f.client.readDiff(f.access)).toBe(patch.toString());
-    // Longer than one step in total.
-    expect(performance.now() - started).toBeGreaterThan(stepMs);
-  }
+  const openBeforeDeadline: boolean[] = [];
+  jest.useFakeTimers();
+  try {
+    f.respond((frame, socket) => {
+      if (frame.method !== "command/exec") return f.original(frame, socket);
+      const index = commands++;
+      // Every answer uses all but one millisecond of its own budget.
+      // Missing even one renewal expires the socket before the next answer.
+      jest.advanceTimersByTime(stepMs - 1);
+      openBeforeDeadline.push(socket.readyState === 1);
+      if (transfer === "stalled" && index === chunks) {
+        jest.advanceTimersByTime(1);
+        return undefined;
+      }
+      const stdout = index === 0 ? JSON.stringify({ bytes: patch.length, packed: packed.length, sha256 })
+        : packed.subarray((index - 1) * DIFF_CHUNK_BYTES, index * DIFF_CHUNK_BYTES).toString("base64");
+      return { exitCode: 0, stderr: "", stdout };
+    });
+    if (transfer === "stalled") await expect(f.client.readDiff(f.access)).rejects.toMatchObject({ category: "unavailable" });
+    else expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+    expect(openBeforeDeadline).toEqual(Array(chunks + 1).fill(true));
+  } finally { jest.useRealTimers(); }
 });
 
 test("unsupported models and source-version configuration IDs are refused", async () => {
