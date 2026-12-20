@@ -121,7 +121,7 @@ export interface OAuthToken {
 
 export type OAuthAuditEvent =
   | "client_registered" | "client_fetched" | "code_issued" | "consent_denied" | "token_issued" | "token_refused" | "token_refreshed"
-  | "code_reused" | "refresh_reused" | "grant_revoked" | "token_revoked" | "call" | "rate_limited";
+  | "code_reused" | "refresh_reused" | "grant_revoked" | "token_revoked" | "call" | "mutation" | "rate_limited";
 
 export interface OAuthAuditRow {
   id: number;
