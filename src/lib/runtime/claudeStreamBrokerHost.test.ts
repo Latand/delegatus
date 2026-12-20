@@ -273,11 +273,17 @@ class RecordingDeliveryLedger implements ClaudeDeliveryLedger {
   }
 }
 
+/* The fake Claude child's pid, one no machine hands out: above Linux's
+   PID_MAX_LIMIT (4,194,304) and macOS's 99,999. The host and the registry read
+   the real process table for this pid, so a small number such as 5150 made
+   these tests depend on whichever process happened to hold it on the runner. */
+const FAKE_CLAUDE_PID = 2_000_005_150;
+
 class FakeClaude extends EventEmitter {
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
-  readonly pid = 5150;
+  readonly pid = FAKE_CLAUDE_PID;
   readonly signals: NodeJS.Signals[] = [];
   readonly inputs: Array<Record<string, unknown>> = [];
   readonly userFrameWritten: Promise<Record<string, unknown>>;
@@ -1545,7 +1551,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "earlier-input", text: "fixture earlier input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       const resultUuid = crypto.randomUUID();
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
       await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
@@ -1694,7 +1700,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "older-input", text: "fixture older input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       const olderResult = crypto.randomUUID();
       const newerResult = crypto.randomUUID();
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
@@ -1744,7 +1750,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "owner-input", text: "fixture owner input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       const earlierResult = crypto.randomUUID();
       const ownResult = crypto.randomUUID();
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
@@ -1935,7 +1941,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "held-input", text: "fixture held input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
       await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
         contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
@@ -2027,7 +2033,7 @@ describe("ClaudeStreamBrokerHost", () => {
   async function seedConfirmedResult(deliveries: FileClaudeDeliveryLedger, sessionId: string, entryId: string) {
     const entry = { id: entryId, text: "fixture earlier input" };
     const native = { version: 1 as const, sessionId, writerId: fixtureUuid(1),
-      process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: fixtureUuid(2), intent: "may-have-written" as const };
+      process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }, inputUuid: fixtureUuid(2), intent: "may-have-written" as const };
     const resultUuid = fixtureUuid(3);
     await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
     await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
@@ -3333,12 +3339,12 @@ describe("ClaudeStreamBrokerHost", () => {
     ])("a refused release keeps held text and its dispatch fence, then completes the live turn whole ($refusal)", async ({ pending }) => {
       let unresolved = !pending;
       let admit: (recorded: boolean) => void = () => {};
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" };
       const clock = pending ? holdClock(30) : null;
       const fixture = await heldFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.live));
         frames.emitJson(streamText(ids.sessionId, "world"));
-      }, { heldStreamMs: clock?.heldStreamMs ?? 60_000, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [5151] : [] }) }, true);
+      }, { heldStreamMs: clock?.heldStreamMs ?? 60_000, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [FAKE_CLAUDE_PID + 1] : [] }) }, true);
       try {
         const { child, host, home, sessionId, ids } = fixture;
         host.setTerminationCapture(() => pending ? new Promise<boolean>(resolve => { admit = resolve; }) : Promise.resolve(true));
@@ -3399,14 +3405,14 @@ describe("ClaudeStreamBrokerHost", () => {
     test.each([0, 45])("a release that succeeds after a refusal respects the original deadline (elapsed %i ms)", async elapsed => {
       const clock = holdClock(30);
       let unresolved = true;
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" };
       let fixture: Awaited<ReturnType<typeof heldFixture>> | undefined;
       try {
         fixture = await heldFixture((frames, ids) => {
           frames.emitJson(streamStart(ids.sessionId, ids.live));
           frames.emitJson(streamText(ids.sessionId, "world"));
           frames.emitJson(noteFrame(ids.sessionId, "held-note-1"));
-        }, { heldStreamMs: clock.heldStreamMs, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [5151] : [] }) }, true);
+        }, { heldStreamMs: clock.heldStreamMs, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [FAKE_CLAUDE_PID + 1] : [] }) }, true);
         const { host, home, sessionId } = fixture;
         host.setTerminationCapture(async () => true);
         const refusal = host.release();
@@ -3655,7 +3661,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const permissionFrame = (ids: ProofIds) => ({ type: "control_request", request_id: ids.permission, request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "true" } } });
 
     type ProofFixture = Awaited<ReturnType<typeof proofFixture>>;
-    const captureFixtureTree = () => ({ identities: [{ pid: 5150, startIdentity: "5150:fixture" }], unresolved: [] });
+    const captureFixtureTree = () => ({ identities: [{ pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }], unresolved: [] });
     /** Every durable record after the seeded prefix in ledger order, user echoes and resolved requests included; adjacent deltas of one owner read as one. */
     const chronicle = (fixture: ProofFixture) => reread(fixture.home, fixture.sessionId).slice(3).flatMap(event => {
       if (event.kind === "turn-started") return ["start"];
@@ -3906,7 +3912,7 @@ describe("ClaudeStreamBrokerHost", () => {
     /** A stream and its closing frame held while a stop is admitted, followed by a replay of its message and an unrelated turn. */
     const pendingStop = async (record = false) => {
       let admit: (recorded: boolean) => void = () => {};
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" };
       const fixture = await proofFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.messageM));
         frames.emitJson(streamText(ids.sessionId, "old"));
@@ -4040,7 +4046,7 @@ describe("ClaudeStreamBrokerHost", () => {
     test("a deadline that passes while a stop is admitted is applied at the refusal without another frame", async () => {
       const clock = holdClock(40);
       let admit: (recorded: boolean) => void = () => {};
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" };
       let fixture: ProofFixture | undefined;
       try {
         fixture = await proofFixture((frames, ids) => {
@@ -4603,7 +4609,7 @@ describe("ClaudeStreamBrokerHost", () => {
       let admit: (recorded: boolean) => void = () => {};
       const attempts: Promise<void>[] = [];
       const settled: Array<Error | null> = [];
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" };
       const fixture = await proofFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.messageB));
         frames.emitJson(streamText(ids.sessionId, "world"));
@@ -4653,7 +4659,7 @@ describe("ClaudeStreamBrokerHost", () => {
       let admit: (recorded: boolean) => void = () => {};
       const attempts: Promise<void>[] = [];
       const settled: Array<Error | null> = [];
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" };
       const fixture = await proofFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.messageB));
         frames.emitJson(streamText(ids.sessionId, "world"));
@@ -5036,7 +5042,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "held-newer-input", text: "fixture held newer input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
       await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
         contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
@@ -7176,7 +7182,7 @@ describe("ClaudeStreamBrokerHost", () => {
       claimEpoch: 3,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
+        endpoint: `stdio:${FAKE_CLAUDE_PID}`,
         eventCursor: 5,
         protocolVersion: "2.1.197",
         writerClaimEpoch: 3,
@@ -7227,7 +7233,7 @@ describe("ClaudeStreamBrokerHost", () => {
       claimEpoch: 4,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
+        endpoint: `stdio:${FAKE_CLAUDE_PID}`,
         writerClaimEpoch: 4,
       },
     });
@@ -7417,8 +7423,8 @@ describe("ClaudeStreamBrokerHost", () => {
       status: "idle",
       claimOwner: expect.any(String),
       structuredHost: {
-        endpoint: "stdio:5150",
-        process: { pid: 5150 },
+        endpoint: `stdio:${FAKE_CLAUDE_PID}`,
+        process: { pid: FAKE_CLAUDE_PID },
         writerClaimEpoch: 3,
       },
     });
@@ -8251,7 +8257,7 @@ describe("ClaudeStreamBrokerHost", () => {
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
         readTranscript: () => [], spawnProcess: fakeSpawn(child, {}),
         processIdentity: () => identity, signalProcess: (_pid, signal) => { child.kill(signal); },
-        captureProcessTree: () => ({ identities: extraDescendant ? [root, { pid: 5151, startIdentity: "5151:new" }] : [root], unresolved: [] }),
+        captureProcessTree: () => ({ identities: extraDescendant ? [root, { pid: FAKE_CLAUDE_PID + 1, startIdentity: "5151:new" }] : [root], unresolved: [] }),
       });
       let enter!: () => void, finish!: (ok: boolean) => void;
       const entered = new Promise<void>(resolve => { enter = resolve; });
@@ -8334,8 +8340,8 @@ describe("ClaudeStreamBrokerHost", () => {
       host: null,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
-        process: { pid: 5150, startIdentity: null },
+        endpoint: `stdio:${FAKE_CLAUDE_PID}`,
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: null },
         eventCursor: 1,
         protocolVersion: null,
         writerClaimEpoch: 1,
@@ -8355,7 +8361,7 @@ describe("ClaudeStreamBrokerHost", () => {
       event: { type: "content_block_delta", delta: { text: "fails append" } },
     });
     await Bun.sleep(0);
-    expect(await host.health()).toMatchObject({ status: "dead", pid: 5150 });
+    expect(await host.health()).toMatchObject({ status: "dead", pid: FAKE_CLAUDE_PID });
     await expect(host.release()).rejects.toThrow("Claude child could not be reaped");
 
     child.emit("close", 0, "SIGKILL");
@@ -8409,8 +8415,8 @@ describe("ClaudeStreamBrokerHost", () => {
       host: null,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
-        process: { pid: 5150, startIdentity: null },
+        endpoint: `stdio:${FAKE_CLAUDE_PID}`,
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: null },
         eventCursor: 1,
         protocolVersion: null,
         writerClaimEpoch: 1,
@@ -8479,8 +8485,8 @@ describe("ClaudeStreamBrokerHost", () => {
       host: null,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
-        process: { pid: 5150, startIdentity: null },
+        endpoint: `stdio:${FAKE_CLAUDE_PID}`,
+        process: { pid: FAKE_CLAUDE_PID, startIdentity: null },
         eventCursor: 1,
         protocolVersion: null,
         writerClaimEpoch: 1,
@@ -9793,7 +9799,7 @@ describe("native evidence with admission contained", () => {
       });
       try {
         if (seam.startsWith("load-")) {
-          const native = { version: 1 as const, sessionId, writerId: resultUuid(60), process: { pid: 5150, startIdentity: "5150:fixture" },
+          const native = { version: 1 as const, sessionId, writerId: resultUuid(60), process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" },
             inputUuid: resultUuid(61), intent: "may-have-written" as const };
           const previous = { id: "previous", text: "fixture previous input" };
           await ledger.recordNativeIntent(sessionId, previous, "turn-started", native);
@@ -9958,7 +9964,7 @@ describe("native evidence with admission contained", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-validation-"));
     const ledger = new FileClaudeDeliveryLedger(directory);
     const entry = { id: "incumbent", text: "fixture validated echo" };
-    const native = { version: 1 as const, sessionId, writerId: resultUuid(90), process: { pid: 5150, startIdentity: "5150:fixture" },
+    const native = { version: 1 as const, sessionId, writerId: resultUuid(90), process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" },
       inputUuid: resultUuid(91), intent: "may-have-written" as const };
     let grants = 0;
     const grant = () => { grants++; };
@@ -10091,7 +10097,7 @@ describe("native evidence with admission contained", () => {
       expect(fs.existsSync(nativeFile())).toBe(false);
       const ledger = new FileClaudeDeliveryLedger();
       const entry = { id: "incumbent", text: "fixture historical input" };
-      const native = { version: 1 as const, sessionId, writerId: resultUuid(80), process: { pid: 5150, startIdentity: "5150:fixture" },
+      const native = { version: 1 as const, sessionId, writerId: resultUuid(80), process: { pid: FAKE_CLAUDE_PID, startIdentity: "5150:fixture" },
         inputUuid: resultUuid(81), intent: "may-have-written" as const };
       let host: ClaudeStreamBrokerHost | undefined;
       try {
