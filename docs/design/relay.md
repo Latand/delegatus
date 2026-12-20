@@ -1597,7 +1597,12 @@ For guest delivery, the service supplies the chat's context in
 `input.conversation`, including applicable Business history. `answerPrompt`
 adds that conversation and any supplied `input.short_term_memory` to the
 guest turn for either requester. An absent or null memory field adds no
-memory section. The same guest media policy applies to each requester.
+memory section. An owner guest turn also carries a bounded `chat_context`
+section: the message the owner's request replies to, with its author (its
+quoted part when the message is outside the supplied rows), and the last eight
+rows before the request, oldest first, each cut to 600 code points. It is
+built from the supplied conversation only; the install stores no Business
+history. The same guest media policy applies to each requester.
 The install returns `relay_guest_answers` and `requester_context` on every
 claim, including when the service descriptor omits them. Non-owner guest
 execution is ready on the same guest path as owner guest execution, with the

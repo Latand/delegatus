@@ -349,3 +349,31 @@ test.each(["malformed", "directory"])("MCP preserves an unusable %s receipts pat
     expect(fs.readdirSync(f.directory)).toEqual(["mcp-receipts.sqlite"]);
   } finally { f.sandbox.release(); }
 }, 60_000);
+
+test("receipt retention against operator state runs in the Viewer and is refused to an MCP process", async () => {
+  const f = fixture();
+  try {
+    await run(f, "viewer", viewerStartup);
+    const old = Date.now() - 15 * 86_400_000;
+    await run(f, "viewer", `
+      const { SqliteMcpReceiptStore } = await import('./src/lib/mcp/server');
+      const store = new SqliteMcpReceiptStore(process.env.LLV_STATE_DIR + '/mcp-receipts.sqlite', { now: () => ${old} });
+      store.claim('update_task:expired', 'a'.repeat(64), 'durable');
+      store.complete('update_task:expired', 'a'.repeat(64), { ok: true, toolName: 'update_task', clientRequestId: 'expired', replayed: false }, 'durable');
+      store.close();
+    `);
+    const before = fs.readFileSync(f.filename);
+    const refused = await run(f, "mcp", `
+      const { runMcpReceiptRetention } = await import('./src/lib/mcp/receiptRetention');
+      try { await runMcpReceiptRetention(process.env.LLV_STATE_DIR + '/mcp-receipts.sqlite', { maxBatches: 1 }); console.log('ran'); }
+      catch (error) { console.log(error.message); }
+    `);
+    expect(refused).toContain("belongs to the process that prepares the receipts database");
+    expect(fs.readFileSync(f.filename).equals(before)).toBe(true);
+    const ran = await run(f, "viewer", `
+      const { runMcpReceiptRetention } = await import('./src/lib/mcp/receiptRetention');
+      console.log(JSON.stringify(await runMcpReceiptRetention(process.env.LLV_STATE_DIR + '/mcp-receipts.sqlite', { maxBatches: 1 })));
+    `);
+    expect(JSON.parse(ran)).toMatchObject({ deleted: 1, complete: true });
+  } finally { f.sandbox.release(); }
+}, 60_000);
