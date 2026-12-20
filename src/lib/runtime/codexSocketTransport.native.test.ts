@@ -84,7 +84,11 @@ test.skipIf(process.platform !== "linux")("a replacement Viewer receives native 
 }, 25_000);
 
 for (const mode of ["exit", "wrapped", "large", "boundary", "secret", "signal", "wrappedsignal", "missing", "timeout", "ownership", "success", "chatty", "managedexit", "shimexit", "managedsecret", "throwkey", "throwclipped", "observedexit", "observedsignal", "observedreclaimed", "observedmemory"] as const) {
-  test.skipIf(process.platform !== "linux")(`callback startup ${mode} preserves a bounded redacted cause on repeated launches`, async () => {
+  // The throw modes refuse inside the signal launcher, which a root process
+  // never starts ("managed signal domains require a non-root user"); the test
+  // machine's container runs as root, and the hosted runs cover them.
+  const launcherUnreachable = mode.startsWith("throw") && process.getuid?.() === 0;
+  test.skipIf(process.platform !== "linux" || launcherUnreachable)(`callback startup ${mode} preserves a bounded redacted cause on repeated launches`, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-"));
     try {
       for (let attempt = 0; attempt < 2; attempt++) {

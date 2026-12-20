@@ -309,7 +309,6 @@ describe("shared memory settings", () => {
         return Response.json({ enabled, reasons: enabled ? [] : ["projectOff"], keySource: "file", capUsd: 1, spentUsd: .002, month: "2026-10",
           counts: { decisions: 2, delivered: 1, prepared: 1, noCandidates: 0, noMatches: 1, skipped: 3, failed: 0 } });
       },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
     });
     const launched = await chromium.launchServer({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -425,7 +424,6 @@ describe("shared memory settings", () => {
       server = await serveEvidenceFixture(out, "src/components/memory/memoryEvidence.fixture.tsx", {
         "/api/fixture/memory-turn": { lines, memoryOffers, messages: { "fixture-opening": { origin: "operator" }, "fixture-relay": { origin: "agent" }, "fixture-current": { origin: "operator" } } },
         "/api/memory/settings": () => GET(new NextRequest(`http://localhost/api/memory/settings?project=${project}`)),
-        "/api/asks-you/key": { present: true, source: "env" },
         "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       });
       launched = await chromium.launchServer({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -478,10 +476,9 @@ describe("shared memory settings", () => {
     const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
     const { setSharedMemoryEnabled } = await import("@/lib/memory/settings");
     const { memoryIndex } = await import("@/lib/memory/service");
-    const { writeAsksYouSettings } = await import("@/lib/asks/settings");
+    const { setMemorySpendCapForTests } = await import("@/lib/memory/spendCap.fixture");
     const { mutateOperatorAsks } = await import("@/lib/asks/store");
     const { spoilOperatorAsksForTests } = await import("@/lib/asks/storeFixture");
-    const { asksYouSettingView } = await import("@/lib/asks/view");
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-memory-browser-"));
     const previous = { ...process.env };
     process.env.LLV_STATE_DIR = path.join(root, "state");
@@ -500,7 +497,6 @@ describe("shared memory settings", () => {
       "/api/keys/openrouter": (request: Request) => failKeyWrite
         ? Response.json({ error: "the key could not be saved", code: "write_failed" }, { status: 500 })
         : keyWrite.PUT(new NextRequest(request), { params: Promise.resolve({ id: "openrouter" }) }),
-      "/api/asks-you": () => Response.json(asksYouSettingView()),
     });
     // Record the owned browser PID and close precisely this launch through its server.
     let launched: Awaited<ReturnType<typeof chromium.launchServer>> | undefined;
@@ -514,7 +510,7 @@ describe("shared memory settings", () => {
       browser = await chromium.connect(launched.wsEndpoint());
       for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
         setSharedMemoryEnabled("atlas", true);
-        writeAsksYouSettings({ capUsd: 1 });
+        setMemorySpendCapForTests(1);
         delete process.env.OPENROUTER_API_KEY;
         process.env.PORT = "9876";
         fs.mkdirSync(process.env.LLV_STATE_DIR!, { recursive: true });
@@ -639,7 +635,7 @@ describe("shared memory settings", () => {
             expect(await page.locator("[data-keys-page] form, [data-keys-page] input, [data-keys-add], [data-keys-open-import]").count()).toBe(0);
             await measure(`staging-${source}`);
           }
-          const { openRouterKeyPath } = await import("@/lib/asks/settings");
+          const { openRouterKeyPath } = await import("@/lib/keys/openRouter");
           fs.rmSync(openRouterKeyPath(), { force: true });
           await page.reload();
           await openPage("memory");
@@ -696,7 +692,7 @@ describe("shared memory settings", () => {
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
         // The next language/viewport starts with no file key.
-        const { openRouterKeyPath } = await import("@/lib/asks/settings");
+        const { openRouterKeyPath } = await import("@/lib/keys/openRouter");
         fs.rmSync(openRouterKeyPath(), { force: true });
         mutateOperatorAsks(file => { file.spend.usd = 0; });
       }
@@ -731,7 +727,6 @@ describe("shared memory settings", () => {
       },
       "/api/memory/settings": { enabled: true, reasons: [], keySource: "file", capUsd: 1, spentUsd: 0, month: "2026-10",
         counts: { decisions: 0, delivered: 0, prepared: 0, noCandidates: 0, noMatches: 0, skipped: 0, failed: 0 } },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
     });
     const launched = await chromium.launchServer({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -6785,140 +6780,6 @@ browserTest("permission row refusal: the row leaves on the press, comes back wit
 }, 600_000);
 
 /*
- * "Asks you" (docs/research/attention-classifier.md §7) on the phone at
- * 390 × 844, en and uk, on the fixture's `?asks=1` scene: a task whose agent
- * ended its turn asking the operator carries the «asks you» badge and the
- * sentence that asks; the seat's report log carries the ask by time among the
- * reports, «‹agent› asks you: ‹the sentence›», and the agent's name opens its
- * conversation; the ⋯ sheet carries the "Asks you" switch with this month's
- * spend.
- *
- *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=google-chrome-stable ASKS_YOU_PNG_DIR=… \
- *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Asks you"
- *
- * PNGs go to `ASKS_YOU_PNG_DIR` (default `.artifacts/asks-you`, not
- * committed); readings to `evidence/asks-you/phone.json`.
- */
-browserTest("Asks you: the card, the report-log line and the ⋯ switch on the phone at 390, en and uk", async () => {
-  const out = path.resolve(process.env.ASKS_YOU_PNG_DIR ?? ".artifacts/asks-you");
-  const evidence = path.resolve("evidence/asks-you");
-  fs.mkdirSync(out, { recursive: true });
-  fs.mkdirSync(evidence, { recursive: true });
-  const { base: fixtureBase, stop } = await serveFixture();
-  const browser = await launchChromium();
-  const results: unknown[] = [];
-  const failures: string[] = [];
-  const viewport = { width: 390, height: 844 };
-  try {
-    for (const lang of ["en", "uk"] as const) {
-      const t = (name: string, params?: Record<string, string | number>) => translate(lang, name as never, params);
-      const key = `390-${lang}-light`;
-      const fail = (text: string) => failures.push(`${key}: ${text}`);
-      const context = await browser.newContext({ viewport, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: "light" });
-      await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
-      try {
-        const page = await context.newPage();
-        const pageErrors: string[] = [];
-        page.on("pageerror", (error) => pageErrors.push(error.message));
-        await page.goto(`${fixtureBase}/?kanban=1&asks=1#p=atlas`);
-        await page.waitForSelector("[data-phone-kanban] [data-phone-card]", { timeout: 20_000 });
-        await pause(page, 800);
-
-        /* The card: the badge names the reason, the line under it the ask. */
-        await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        await page.waitForFunction(() => document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") === "assigned");
-        await pagerAtRest(page);
-        const askCard = page.locator('[data-phone-card="task:t-cache"]');
-        await askCard.scrollIntoViewIfNeeded();
-        await pause(page, 400);
-        await page.screenshot({ path: path.join(out, `phone-board-${key}.png`) });
-        await askCard.screenshot({ path: path.join(out, `phone-card-${key}.png`) });
-        const cardReading = await page.evaluate(() => {
-          const element = document.querySelector('[data-phone-card="task:t-cache"]')!;
-          const ask = element.querySelector("[data-phone-card-ask]");
-          return {
-            badge: element.querySelector("[data-phone-card-badge]")?.textContent?.trim() ?? null,
-            ask: ask?.textContent?.trim() ?? null,
-            sideways: document.documentElement.scrollWidth - innerWidth,
-          };
-        });
-        if (cardReading.badge !== t("needs.ask")) fail(`the card's badge reads ${cardReading.badge}`);
-        if (!cardReading.ask?.includes("Evict by size or by age?")) fail(`the card's ask line reads ${cardReading.ask}`);
-        if (cardReading.sideways > 0) fail(`the page scrolls sideways by ${cardReading.sideways}px`);
-
-        /* The seat's report log: the ask lines, by time, their agents links. */
-        await page.locator("[data-mobile2-seat-open]").click();
-        await page.waitForSelector('[data-mobile2-open="reports"]', { timeout: 10_000 });
-        await page.locator('[data-mobile2-open="reports"]').click();
-        await page.waitForSelector("[data-report-log] [data-report-ask]", { timeout: 10_000 });
-        await page.locator("[data-report-log] [data-report-ask]").first().scrollIntoViewIfNeeded();
-        await page.mouse.move(0, 0);
-        await pause(page, 500);
-        await page.screenshot({ path: path.join(out, `phone-log-${key}.png`) });
-        const log = await page.evaluate(() => {
-          const rows = [...document.querySelectorAll("[data-report-log-entries] > li")];
-          const times = rows.map((row) => Date.parse(row.querySelector("time")?.getAttribute("datetime") ?? ""));
-          return {
-            asks: rows.filter((row) => row.hasAttribute("data-report-ask")).map((row) => ({
-              text: row.querySelector("p")?.textContent ?? "",
-              link: row.querySelector("a[data-report-link=conversation]")?.getAttribute("href") ?? null,
-              linkHeight: Math.round(row.querySelector("a[data-report-link=conversation]")?.getBoundingClientRect().height ?? 0),
-            })),
-            ordered: times.every((time, index) => index === 0 || time <= times[index - 1]!),
-            sideways: document.documentElement.scrollWidth - innerWidth,
-          };
-        });
-        if (log.asks.length !== 2) fail(`${log.asks.length} ask lines`);
-        if (!log.asks[0]?.text.endsWith(t("reportLog.askLine", { gist: "Evict by size or by age? Say which and I finish the migration." }))) fail(`the first ask line reads ${log.asks[0]?.text}`);
-        if (!log.asks[0]?.link?.startsWith("#c=conversation_kanban-")) fail(`the first ask links to ${log.asks[0]?.link}`);
-        if (!log.ordered || log.sideways > 0) fail(`order ${log.ordered}, sideways ${log.sideways}`);
-
-        /* The ⋯ sheet: the Asks you switch, on, with the month's spend. */
-        await page.locator('[data-mobile2-open="menu"]').first().click();
-        await page.locator('[data-mobile2-menu-row="rules"]').click();
-        await page.waitForSelector('[data-mobile2-sheet="menu"] [data-asks-you]', { timeout: 10_000 });
-        await page.locator('[data-mobile2-sheet="menu"] [data-asks-you]').scrollIntoViewIfNeeded();
-        await pause(page, 500);
-        await page.screenshot({ path: path.join(out, `phone-menu-${key}.png`) });
-        const row = await page.evaluate(() => {
-          const element = document.querySelector('[data-mobile2-sheet="menu"] [data-asks-you]')!;
-          const toggle = element.querySelector<HTMLElement>("[data-asks-you-switch]")!;
-          const box = toggle.getBoundingClientRect();
-          return {
-            state: element.getAttribute("data-asks-you"),
-            hint: element.querySelector('[role="status"]')?.textContent?.trim() ?? "",
-            switchSize: [Math.round(box.width), Math.round(box.height)],
-            inside: box.right <= innerWidth,
-          };
-        });
-        if (row.state !== "on" || !row.hint.includes("Jev") || row.switchSize[0]! < 44 || row.switchSize[1]! < 44 || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
-        await page.locator('[data-mobile2-sheet="menu"] [data-mobile2-close]').click();
-        await page.waitForFunction(() => !document.querySelector('[data-mobile2-sheet="menu"]'), undefined, { timeout: 10_000 });
-
-        /* The agent's name opens its conversation. */
-        const target = log.asks[0]?.link ?? "";
-        await page.locator("[data-report-log] [data-report-ask] a[data-report-link=conversation]").first().click();
-        await page.waitForFunction((hash) => location.hash === hash, target, { timeout: 10_000 }).catch(() => fail(`the link left the hash at ${page.url()}`));
-        await pause(page, 1_000);
-        await page.screenshot({ path: path.join(out, `phone-opened-${key}.png`) });
-        const opened = await page.evaluate(() => ({ screen: document.querySelector("[data-mobile2-screen]")?.getAttribute("data-mobile2-screen") ?? null, hash: location.hash }));
-        if (opened.screen !== "chat") fail(`the link opened ${JSON.stringify(opened)}`);
-        results.push({ key, card: cardReading, log, row, opened });
-        if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
-        await page.close();
-      } finally {
-        await context.close();
-      }
-    }
-  } finally {
-    await browser.close();
-    stop();
-  }
-  fs.writeFileSync(path.join(evidence, "phone.json"), `${JSON.stringify({ results, failures }, null, 2)}\n`);
-  if (failures.length) throw new Error(failures.join("\n"));
-}, 600_000);
-
-/*
  * Each orchestrator sets its own project's reports (orchestrator-reports
  * §5.6.1) over a post-only bot (`?bot=postonly`: another program owns its
  * updates through a webhook). On the desktop the seat row's Reports chip opens
@@ -7129,6 +6990,147 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
     stop();
   }
   fs.writeFileSync(path.join(BOT_EVIDENCE, "per-orchestrator.json"), `${JSON.stringify({ results, failures }, null, 2)}\n`);
+  if (failures.length) throw new Error(failures.join("\n"));
+}, 600_000);
+
+/*
+ * Each group row in the seat's Reports picker carries its chat's Telegram
+ * photo (`ChatAvatar` over `GET /api/telegram/bot/avatar`), and a chat without
+ * one its first letter on a colour its key picks. The fixture server answers
+ * the avatar route itself, after a delay so the loading state is measured:
+ * `team-reports` with a synthetic image, `atlas-design-release` with the
+ * placeholder signal. At 1440 and 390 (touch), light and dark, en and uk.
+ * Gated: the photo decodes and fills a round box, the placeholder shows its
+ * letter with no image element left, both boxes are the row's fixed size
+ * (28 px, 32 px on the phone) and centred on the row, the avatar sits between
+ * the radio mark and the name, and no row moves while the photo lands.
+ *
+ *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+ *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram chat avatars"
+ *
+ * Frames go to `$LLV_TELEGRAM_AVATARS_OUT` (default
+ * `.artifacts/telegram-chat-avatars`), readings to
+ * `evidence/telegram-bot/chat-avatars.json`.
+ */
+browserTest("telegram chat avatars: the report picker's rows show the chat photo or its letter", async () => {
+  const sharp = (await import("sharp")).default;
+  const out = path.resolve(process.env.LLV_TELEGRAM_AVATARS_OUT ?? ".artifacts/telegram-chat-avatars");
+  fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
+  /* A synthetic picture: a gradient disc and two shapes, nothing taken from a real chat. */
+  const photo = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f766e"/><stop offset="1" stop-color="#6d28d9"/></linearGradient></defs>
+    <rect width="160" height="160" fill="url(#g)"/><circle cx="58" cy="62" r="26" fill="#fde68a"/><rect x="72" y="84" width="56" height="44" rx="10" fill="#f8fafc" opacity="0.9"/></svg>`)).jpeg({ quality: 90 }).toBuffer();
+  const avatarRequests: string[] = [];
+  const { base, stop } = await serveFixture({
+    "/api/telegram/bot/avatar": async (request: Request) => {
+      const chat = new URL(request.url).searchParams.get("chat") ?? "";
+      avatarRequests.push(chat);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      return chat === "team-reports"
+        ? new Response(new Uint8Array(photo), { headers: { "content-type": "image/jpeg", "cache-control": "no-store", "x-delegatus-avatar": "photo" } })
+        : Response.json({ avatar: "placeholder", reason: "none" }, { status: 404, headers: { "cache-control": "no-store", "x-delegatus-avatar": "placeholder" } });
+    },
+  });
+  const browser = await launchChromium();
+  const results: unknown[] = [];
+  const failures: string[] = [];
+  const cases = [false, true].flatMap((phone) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({ phone, scheme, lang }))));
+  const readRows = (page: Page, body: string) => page.evaluate((body) => [...document.querySelectorAll<HTMLElement>(`${body} [data-seat-reports-chat]`)].map((row) => {
+    const avatar = row.querySelector<HTMLElement>("[data-chat-avatar]");
+    const rowRect = row.getBoundingClientRect();
+    const rect = avatar?.getBoundingClientRect();
+    const img = avatar?.querySelector("img") ?? null;
+    const radio = row.children[0]?.getBoundingClientRect();
+    const name = row.children[2]?.getBoundingClientRect();
+    const letter = avatar?.querySelector<HTMLElement>("[data-member-avatar]") ?? null;
+    return {
+      chat: row.dataset.seatReportsChat,
+      state: avatar?.dataset.chatAvatar ?? null,
+      row: { top: Math.round(rowRect.top * 10) / 10, height: Math.round(rowRect.height * 10) / 10, width: Math.round(rowRect.width) },
+      avatar: rect ? { width: rect.width, height: rect.height, radius: getComputedStyle(avatar!).borderRadius, centreOffset: Math.round(((rect.top + rect.height / 2) - (rowRect.top + rowRect.height / 2)) * 10) / 10 } : null,
+      order: radio && rect && name ? radio.right <= rect.left && rect.right <= name.left : false,
+      img: img ? { complete: img.complete, naturalWidth: img.naturalWidth, opacity: getComputedStyle(img).opacity, fit: getComputedStyle(img).objectFit } : null,
+      letter: letter ? { text: letter.textContent, background: getComputedStyle(letter).backgroundColor, ink: getComputedStyle(letter).color } : null,
+      name: (row.children[2] as HTMLElement | undefined)?.innerText ?? null,
+    };
+  }), body);
+  try {
+    for (const { phone, scheme, lang } of cases) {
+      const key = `${phone ? "phone-390" : "desktop-1440"}-${scheme}-${lang}`;
+      const viewport = phone ? { width: 390, height: 844 } : { width: 1_440, height: 900 };
+      const size = phone ? 32 : 28;
+      const context = await browser.newContext({ viewport, colorScheme: scheme, deviceScaleFactor: 2, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+      let page: Page | null = null;
+      try {
+        await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
+        page = await context.newPage();
+        const pageErrors: string[] = [];
+        page.on("pageerror", (error) => pageErrors.push(error.message));
+        await page.goto(`${base}/?kanban=1&bot=postonly`);
+        const body = phone ? "[data-testid=mobile-seat-reports-sheet] [data-seat-reports-body]" : "[data-seat-reports-popover]";
+        if (phone) {
+          await page.locator("[data-mobile2-seat-controls]").first().click({ timeout: 15_000 });
+          await page.waitForSelector('[data-mobile2-open="seat-reports"]', { timeout: 10_000 });
+          await pause(page, 600);
+          await page.locator('[data-mobile2-open="seat-reports"]').click({ timeout: 10_000 });
+        } else {
+          await page.waitForSelector("[data-seat-reports-chip]", { timeout: 15_000 });
+          await pause(page, 1_500);
+          for (let round = 0; round < 5 && await page.locator("[data-attention-toast-dismiss]").count(); round += 1) {
+            await page.locator("[data-attention-toast-dismiss]").first().click().catch(() => {});
+            await pause(page, 400);
+          }
+          await page.locator("[data-seat-reports-chip]").first().click({ timeout: 15_000 });
+        }
+        await page.waitForSelector(`${body} [data-seat-reports-switch]`, { timeout: 10_000 });
+        await page.locator(`${body} [data-seat-reports-switch]`).click();
+        await page.waitForSelector(`${body} [data-seat-reports-chat="team-reports"] [data-chat-avatar]`, { timeout: 10_000 });
+        const loading = await readRows(page, body);
+        await page.waitForSelector(`${body} [data-seat-reports-chat="team-reports"] [data-chat-avatar="photo"]`, { timeout: 10_000 });
+        await page.waitForSelector(`${body} [data-seat-reports-chat="atlas-design-release"] [data-chat-avatar="placeholder"]`, { timeout: 10_000 });
+        await pause(page, 300);
+        const settled = await readRows(page, body);
+        const surface = await page.locator(body).boundingBox();
+        if (phone || !surface) await page.screenshot({ path: path.join(out, `${key}.png`) });
+        else await page.screenshot({ path: path.join(out, `${key}.png`), clip: { x: Math.max(0, surface.x - 12), y: Math.max(0, surface.y - 12), width: surface.width + 24, height: surface.height + 24 } });
+        const own: string[] = [];
+        if (loading.length !== 2 || settled.length !== 2) own.push(`expected two group rows, read ${loading.length} then ${settled.length}`);
+        for (const row of loading) {
+          if (row.state === "loading" && !row.letter) own.push(`${row.chat}: no letter while the photo loads`);
+          if (row.state === "loading" && row.img && row.img.opacity !== "0") own.push(`${row.chat}: the unloaded image is visible`);
+        }
+        const team = settled.find((row) => row.chat === "team-reports");
+        const release = settled.find((row) => row.chat === "atlas-design-release");
+        if (!team?.img || team.img.naturalWidth <= 0 || !team.img.complete || team.img.opacity !== "1" || team.img.fit !== "cover") own.push(`the photo did not land: ${JSON.stringify(team?.img)}`);
+        if (team?.letter) own.push("the photo row still draws its letter");
+        if (!release || release.img || release.letter?.text !== "R") own.push(`the placeholder row reads ${JSON.stringify(release)}`);
+        for (const row of settled) {
+          if (!row.avatar || Math.abs(row.avatar.width - size) > 0.5 || Math.abs(row.avatar.height - size) > 0.5) own.push(`${row.chat}: avatar is ${JSON.stringify(row.avatar)}, expected ${size} px`);
+          if (row.avatar && row.avatar.radius !== "9999px" && row.avatar.radius !== "50%" && parseFloat(row.avatar.radius) < size / 2) own.push(`${row.chat}: avatar is not round (${row.avatar.radius})`);
+          if (row.avatar && Math.abs(row.avatar.centreOffset) > 1) own.push(`${row.chat}: avatar sits ${row.avatar.centreOffset} px off the row's centre`);
+          if (!row.order) own.push(`${row.chat}: avatar is not between the radio mark and the name`);
+          if (phone && row.row.height < 43.5) own.push(`${row.chat}: row is ${row.row.height} px tall on the phone`);
+          const before = loading.find((entry) => entry.chat === row.chat);
+          if (before && (before.row.top !== row.row.top || before.row.height !== row.row.height)) own.push(`${row.chat}: row moved while the photo landed ${JSON.stringify(before.row)} → ${JSON.stringify(row.row)}`);
+        }
+        if (pageErrors.length) own.push(`page errors ${pageErrors.join(" | ")}`);
+        failures.push(...own.map((label) => `${key}: ${label}`));
+        results.push({ key, viewport, scheme, lang, size, loading, settled });
+      } catch (error) {
+        failures.push(`${key}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        await page?.screenshot({ path: path.join(out, `${key}-failed.png`) }).catch(() => {});
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+    stop();
+  }
+  const requested = [...new Set(avatarRequests)].sort();
+  if (JSON.stringify(requested) !== JSON.stringify(["atlas-design-release", "team-reports"])) failures.push(`avatar requests named ${JSON.stringify(requested)}`);
+  fs.writeFileSync(path.join(BOT_EVIDENCE, "chat-avatars.json"), `${JSON.stringify({ results, requested, failures }, null, 2)}\n`);
   if (failures.length) throw new Error(failures.join("\n"));
 }, 600_000);
 
@@ -7624,12 +7626,6 @@ describe("fast TTS header", () => {
     const browser = await launchChromium();
     try { await captureReadAloudVoiceMenu(browser, true); } finally { await browser.close(); }
   }, 600_000);
-
-  browserTest("Fish Audio read-aloud menu models in both locales and free, paid and ended states", async () => {
-    const { captureFishAudioMenu } = await import("@/components/kanban/issue1695BrowserHarness");
-    const browser = await launchChromium();
-    try { await captureFishAudioMenu(browser, true); } finally { await browser.close(); }
-  }, 180_000);
 
   browserTest("phone header renders idle, loading and playing and shares row Stop", async () => {
     const { captureFastTtsHeaders } = await import("@/components/kanban/issue1695BrowserHarness");
@@ -8965,6 +8961,108 @@ describe("Legatus screen on the phone", () => {
   }, 1_800_000);
 });
 
+describe("Legatus «Answered for you» on the phone", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 8, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&answered=<read>`
+   * at 390, 475 and 560 px, uk and en, light and dark: the list under the
+   * Legatus card, with one «Why» open, «Change» open under its row, «Change»
+   * gone to Legatus's chat, «It's mine» saved, and the empty, owner-only and
+   * failed reads. Readings: the state's defining text is whole on screen once
+   * scrolled to, every line is whole inside the column, and «Why», «It's mine»
+   * and «Change» are 44 px tall. Frames go to
+   * `$LLV_EVIDENCE_DIR/legatus-screen/answered/phone/` with `readings-phone.json`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Answered for you"
+   */
+  browserTest("«Answered for you» under the Legatus card, every state", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "answered", "phone");
+    const bundle = path.resolve(".artifacts/legatus-answered-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const first = "pr_00000000000000000000000000000006";
+    const second = "pr_00000000000000000000000000000005";
+    const states = [["list", "list"], ["why", "list"], ["change", "list"], ["change-other", "list"], ["change-other-comment", "list"], ["change-saved", "list"], ["chat", "list"], ["mine", "list"], ["empty", "empty"], ["owner-only", "owner-only"], ["failed", "failed"]] as const;
+    try {
+      for (const [state, read] of states) for (const width of [390, 475, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-answered-${state}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-GB" });
+        try {
+          const page = await context.newPage();
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.goto(`${server.base}?lang=${lang}&legatus=normal&answered=${read}&scenario=forms&forms=2`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector('[data-legatus-screen] [data-legatus-column] [data-decision-tab="answered"]', { timeout: 20_000 });
+          await page.locator('[data-legatus-column] [data-decision-tab="answered"]').evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.click('[data-legatus-column] [data-decision-tab="answered"]');
+          await page.waitForSelector("[data-decision-answered] [data-answered-list], [data-decision-answered] [data-answered-state]:not([data-answered-state=loading])", { timeout: 20_000 });
+          const row = (id: string, part: string) => `[data-answered-row="${id}"] ${part}`;
+          /* The list outgrows a screen: its newest row is what the plain list state shows. */
+          let defining = `[data-answered-row="${first}"]`;
+          let expected: string | null = null;
+          if (state === "why") { await page.click(row(second, "[data-answered-why-toggle]")); defining = row(second, "[data-answered-why]"); }
+          if (state === "change") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); defining = row(first, "[data-answered-amend-save]"); }
+          if (state === "change-other") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-other="q"]')); defining = row(first, "[data-answered-amend-hint]"); expected = translate(lang, "proto.q.otherNeedsComment"); }
+          if (state === "change-other-comment") {
+            await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-other="q"]'));
+            await page.fill(row(first, "[data-answered-amend-comment]"), lang === "uk" ? "Чекаємо вікно підтримки: ввечері команда вже поза зв'язком." : "We wait for the support window: the team is offline tonight.");
+            await page.waitForSelector(`${row(first, "[data-answered-amend-save]")}:not([disabled])`);
+            defining = row(first, "[data-answered-amend-comment]");
+          }
+          if (state === "change-saved") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-option="q:1"]')); await page.click(row(first, "[data-answered-amend-save]")); await page.waitForSelector(row(first, "[data-answered-current]")); defining = row(first, "[data-answered-current]"); }
+          if (state === "chat") { await page.click(row(second, "[data-answered-change]")); await page.waitForSelector(row(second, "[data-answered-note]")); defining = row(second, "[data-answered-note]"); expected = translate(lang, "decisions.answered.changeInChat"); }
+          if (state === "mine") { await page.click(row(first, "[data-answered-mine]")); await page.waitForSelector(row(first, "[data-answered-mine-saved]")); defining = row(first, "[data-answered-mine-saved]"); }
+          if (state === "empty") { defining = "[data-decision-answered-empty]"; expected = translate(lang, "decisions.answeredEmpty"); }
+          if (state === "owner-only") { defining = '[data-answered-state="owner-only"]'; expected = translate(lang, "decisions.answered.ownerOnly"); }
+          if (state === "failed") { defining = '[data-answered-state="failed"] p'; expected = translate(lang, "decisions.answered.failed"); }
+          await page.locator(`[data-decision-answered] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const region = document.querySelector<HTMLElement>("[data-decision-answered]")!;
+            const frame = region.getBoundingClientRect();
+            const target = region.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            const cut = [...region.querySelectorAll<HTMLElement>("p, span, time, button")].filter((node) => node.children.length === 0 && node.textContent?.trim())
+              .filter((node) => !(node.hasAttribute("data-answered-where") && node.getAttribute("title") === node.textContent))
+              .filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5))
+              .map((node) => node.textContent ?? "");
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= (bar?.bottom ?? 0) && box.bottom <= innerHeight),
+              rows: region.querySelectorAll("[data-answered-row]").length,
+              actions: [...region.querySelectorAll<HTMLElement>("[data-answered-why-toggle], [data-answered-mine], [data-answered-change]")].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut,
+            };
+          }, defining);
+          readings[name] = reading;
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on screen`);
+          if (expected !== null && reading.text !== expected) fail(`«${reading.text}», not «${expected}»`);
+          if (reading.actions.some((height) => height < 44)) fail(`a row action under 44 px ${JSON.stringify(reading.actions)}`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
 describe("agent memory isolation", () => {
   browserTest("memory Needs-you row names the stage and limit in en and uk", async () => {
     const out = path.resolve(".artifacts/agent-memory-phone");
@@ -9271,7 +9369,7 @@ describe("attention cues stay off the main thread beside the composer", () => {
  * slice 1) on the phone, over the needs-you fixture's `scenario=forms` on the
  * Overview, where the ⚠ badge counts every project: 631 unaccepted finished
  * items, seats that answer their workers' and lanes' waits, and N forms.
- * Normal is 9, empty is 0 (the badge is not drawn), busy is 27. At 560, 390
+ * Normal is 9, empty is 0 (the badge is not drawn), two is 2, busy is 27. At 560, 390
  * and one width between, in uk and en, light and dark: the badge, its name,
  * and the sheet with form rows only, no «Dismiss» and no «Готово», scrolled to
  * its last row; then the project board, whose ⚠ badge and seat card chip,
@@ -9284,7 +9382,7 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(path.join(out, "bundle-root"), "src/components/attention/needsYouPanel.fixture.tsx");
     const browser = await launchChromium();
-    const STATES = [["normal", 9], ["empty", 0], ["busy", 27]] as const;
+    const STATES = [["normal", 9], ["empty", 0], ["two", 2], ["busy", 27]] as const;
     const WIDTHS = [560, 475, 390] as const;
     const readings: Record<string, unknown>[] = [];
     const failures: string[] = [];
@@ -9393,7 +9491,17 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
               const visible = rows.filter((row) => { const box = row.getBoundingClientRect(); return box.bottom > bodyBox.top && box.top < bodyBox.bottom; });
               const whole = (row: HTMLElement | undefined) => { if (!row) return null; const box = row.getBoundingClientRect(); return box.top >= bodyBox.top - 0.5 && box.bottom <= bodyBox.bottom + 0.5 && box.left >= 0 && box.right <= innerWidth; };
               const origins = rows.map((row) => row.querySelector("[data-decision-origin]")?.getAttribute("data-decision-origin") ?? null);
+              /* One name per surface: the sheet's head does not repeat its tab, and a row's line above its title does not repeat the title. */
+              const head = root.querySelector<HTMLElement>("[data-mobile2-sheet-header] h2");
+              const said = (node: Element | null) => (node?.textContent ?? "").replace(/\s+/g, " ").trim();
+              const repeated = [...list.querySelectorAll<HTMLElement>("[data-decision-row]")].filter((row) => {
+                const origin = said(row.querySelector("[data-decision-origin]"));
+                const title = said(row.querySelector("[data-decision-origin]")?.parentElement?.lastElementChild ?? null);
+                return Boolean(origin && title && origin.includes(title));
+              }).length;
               return {
+                headShown: Boolean(head && head.getBoundingClientRect().width > 1),
+                repeated,
                 listed: Number(list.getAttribute("data-decision-list") ?? "-1"),
                 rows: rows.length,
                 otherRows: list.querySelectorAll("[data-legatus-wait]").length,
@@ -9412,6 +9520,8 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
             check(opened.done === 0, "«Готово» in the sheet");
             check(opened.firstWhole !== false, "the first row is whole");
             check(opened.right <= width + 0.5, `the sheet reaches ${opened.right}`);
+            check(!opened.headShown, "the sheet's head repeats «Needs you» over its tab");
+            check(opened.repeated === 0, `${opened.repeated} rows repeat their title in the line above it`);
             await page.screenshot({ path: path.join(out, `${frame}-sheet.png`) });
             let end: unknown = null;
             if (opened.scrolls) {
@@ -11098,7 +11208,6 @@ describe("role memory curation: reversible window", () => {
     const server = await serveEvidenceFixture(path.join(root, "bundle"), undefined, {
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/team": { mode: "solo", me: null, members: [], methods: {} },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/role-memory": (request: Request) => request.method === "POST" ? route.POST(new NextRequest(asOperator(request))) : route.GET(new NextRequest(request)),
       "/api/role-memory/lessons": { lessons: [] },
     });
@@ -11294,7 +11403,6 @@ describe("role memory: rules window and the rule line", () => {
     const server = await serveEvidenceFixture(path.join(root, "bundle-root"), undefined, {
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/team": { mode: "solo", me: null, members: [], methods: {} },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/memory/settings": (request: Request) => request.method === "PUT" ? memory.PUT(new NextRequest(request)) : memory.GET(new NextRequest(request)),
       "/api/role-memory": (request: Request) => request.method === "POST" ? rolesRoute.POST(new NextRequest(asOperator(request))) : rolesRoute.GET(new NextRequest(request)),
       "/api/role-memory/lessons": (request: Request) => lessonsRoute.GET(new NextRequest(request)),
@@ -14173,7 +14281,6 @@ describe("keys settings", () => {
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/memory/settings": { enabled: true, reasons: [], keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/team": { mode: "solo" },
     });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -14469,7 +14576,7 @@ describe("keys settings", () => {
  * throw-away config and state directory, at 1440 and 390 px (the Keys list also
  * at 820), light and dark, en and uk. Seeded states frame the list and the
  * eighteen feature pages; in every context the real sequence then runs once:
- * open Dictation, pick OpenAI, go back, «⋯ → Remove → Remove», let «Asks you»
+ * open Dictation, pick OpenAI, go back, «⋯ → Remove → Remove», let memory
  * go by pressing OpenRouter on its held page, save a key in the field, each
  * step asserted on visible text. Every frame is read from text ranges before
  * its screenshot.
@@ -14486,7 +14593,6 @@ describe("openai key services", () => {
     const stt = await import("@/app/api/transcribe/backend/route");
     const tts = await import("@/app/api/tts/backend/route");
     const voice = await import("@/app/api/voice-companion/settings/route");
-    const asksYou = await import("@/app/api/asks-you/route");
     const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
     const { configFilePath } = await import("@/lib/configDir");
     const { chooseService, resolveService } = await import("@/lib/openaiServices/policy");
@@ -14516,8 +14622,8 @@ describe("openai key services", () => {
       telegram: `${"7".repeat(9)}:${"6".repeat(31)}Qm4x`,
     };
     const put = (name: string, text: string) => { const file = configFilePath(name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o600 }); };
-    type Feature = "asks" | "memory" | "rules" | "dictation" | "read" | "voice";
-    const FEATURES: Feature[] = ["asks", "memory", "rules", "dictation", "read", "voice"];
+    type Feature = "memory" | "rules" | "dictation" | "read" | "voice";
+    const FEATURES: Feature[] = ["memory", "rules", "dictation", "read", "voice"];
     const OPENAI_ID = (feature: Feature) => feature === "voice" ? "api" : "openai";
     /* The invented installation: OpenRouter, ElevenLabs, Soniox and Telegram saved, Fish Audio absent; dictation on Soniox, read aloud on ElevenLabs, voice on Codex V3. */
     const seed = async (scene: { key: boolean; chosen?: Feature[]; legacyRead?: boolean; locked?: boolean }) => {
@@ -14544,7 +14650,6 @@ describe("openai key services", () => {
       "/api/transcribe/backend": (request) => request.method === "POST" ? stt.POST(new NextRequest(request)) : stt.GET(),
       "/api/tts/backend": (request) => request.method === "POST" ? tts.POST(new NextRequest(request)) : tts.GET(),
       "/api/voice-companion/settings": (request) => request.method === "PUT" ? voice.PUT(new NextRequest(request)) : voice.GET(new NextRequest(request)),
-      "/api/asks-you": (request) => request.method === "PUT" ? asksYou.PUT(new NextRequest(request)) : asksYou.GET(),
     };
     for (const id of KEY_IDS) routes[`/api/keys/${id}`] = (request) => request.method === "DELETE" ? write.DELETE(new NextRequest(request), params(id)) : write.PUT(new NextRequest(request), params(id));
     const server = await serveEvidenceFixture(path.join(FRAMES, "bundle-root"), undefined, {
@@ -14553,7 +14658,6 @@ describe("openai key services", () => {
       /* Memory's month is invented; the provider it names is the one the policy resolves now. */
       "/api/memory/settings": () => Response.json({ enabled: true, reasons: [], provider: resolveService("memory").effective, keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } }),
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/team": { mode: "solo" },
     });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -14563,7 +14667,7 @@ describe("openai key services", () => {
     type Defining = { selector: string; words: string }[];
     type Seeded = { name: string; scene: Parameters<typeof seed>[0]; page: Feature | null; defining: (lang: "en" | "uk") => Defining; check?: (page: Page) => Promise<string | null> };
     const say = (lang: "en" | "uk", key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(lang, key, params).replace(/\s+/g, " ");
-    const PREVIOUS: Record<Feature, string> = { asks: "OpenRouter", memory: "OpenRouter", rules: "OpenAI", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" };
+    const PREVIOUS: Record<Feature, string> = { memory: "OpenRouter", rules: "OpenAI", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" };
     /* The selected choice says what serves a feature: Voice calls its API choice by what it does. */
     const servedBy = (lang: "en" | "uk", feature: Feature, name: string) => feature === "voice" && name === "OpenAI" ? say(lang, "voiceCompanion.settings.backend.api") : name;
     const nowRow = (feature: Feature, words: string) => ({ selector: `[data-openai-service="${feature}"] [data-openai-service-now]`, words });
@@ -14571,7 +14675,7 @@ describe("openai key services", () => {
     const SEEDED: Seeded[] = [
       { name: "keys-none", scene: { key: false }, page: null, defining: (lang) => [{ selector: "[data-openai-services] > p", words: say(lang, "openaiServices.group") }, { selector: '[data-keys-row="openai"]', words: say(lang, "keys.state.missing") }] },
       { name: "keys-saved", scene: { key: true }, page: null, defining: (lang) => [{ selector: "[data-openai-services-codex]", words: say(lang, "openaiServices.codex") }] },
-      { name: "keys-switched", scene: { key: true, chosen: ["asks", "dictation", "voice"] }, page: null, defining: () => (["asks", "dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI")) },
+      { name: "keys-switched", scene: { key: true, chosen: ["memory", "dictation", "voice"] }, page: null, defining: () => (["memory", "dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI")) },
       { name: "keys-all", scene: { key: true, chosen: FEATURES }, page: null, defining: () => FEATURES.map((feature) => nowRow(feature, "OpenAI")) },
       ...FEATURES.flatMap((feature): Seeded[] => [
         { name: `${feature}-none`, scene: { key: false }, page: feature, defining: (lang) => [{ selector: `[data-openai-option="${OPENAI_ID(feature)}"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }, { selector: `[data-openai-option="${OPENAI_ID(feature)}"] [data-openai-add-key]`, words: say(lang, "openaiServices.addKey") }] },
@@ -14804,10 +14908,10 @@ describe("openai key services", () => {
               await page.screenshot({ path: path.join(FRAMES, `failed-openai-${state.name}-${lang}-${theme}-${width}.png`) }).catch(() => {});
             }
           }
-          /* «Asks you» and memory on OpenAI: each one's own explanation, on the memory page and beside the «Asks you» switch, names OpenAI. */
+          /* Memory on OpenAI: its own explanation, on the memory page, names OpenAI. */
           if (width !== 820 && wanted(`explains-${lang}-${theme}-${width}`)) try {
             last = null;
-            await seed({ key: true, chosen: ["asks", "memory"] });
+            await seed({ key: true, chosen: ["memory"] });
             await page.goto(base);
             await tap(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]");
             await tap(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]");
@@ -14816,56 +14920,14 @@ describe("openai key services", () => {
             await page.locator(`${surface} [data-memory-setting]`).filter({ hasText: memoryHint }).first().waitFor();
             await frame("memory-openai", [{ selector: "[data-memory-setting]", words: memoryHint }],
               (await page.locator(`${surface} [data-memory-page]`).innerText()).match(/OpenRouter|Jev/) ? "the memory page names OpenRouter" : null);
-            /* «Asks you» sits on the board menu's «Orchestrator» page on the desktop and under «Rules» in the phone's ⋯ sheet. */
-            await page.goto(base);
-            const asksMenu = phone ? "[data-mobile2-sheet='menu']" : "[data-bar-more-menu]";
-            const toastDismiss = page.locator("[data-attention-toast] [data-attention-toast-dismiss]:visible");
-            const asksHint = say(lang, "asksYou.openai.off");
-            if (phone) {
-              await tap('[data-mobile2-open="menu"]');
-              await tap('[data-mobile2-menu-row="rules"]');
-              await page.locator(`${asksMenu} [data-asks-you]`).filter({ hasText: asksHint }).first().waitFor();
-              /* The phone sheet scrolls; the desktop menu is drawn whole and redraws its row when the setting is read. */
-              await page.locator(`${asksMenu} [data-asks-you]`).first().scrollIntoViewIfNeeded();
-            } else {
-              /* The fixture's «needs you» toast can arrive while the board loads, over the menu's rows: it is put away
-                 first, as the operator would, which also closes an open menu, and the menu opened again. The ⋯ is pressed
-                 again while the first paint redraws the bar and drops the menu, and the «Orchestrator» row only where it
-                 is the element under its own centre. */
-              const head = page.locator('[data-bar-menu-head="seat"]');
-              const seat = page.locator('[data-bar-more-menu][data-bar-menu-view="seat"]');
-              const settled = async () => await seat.isVisible() && !(await toastDismiss.count())
-                && await page.locator(`${asksMenu} [data-asks-you]`).filter({ hasText: asksHint }).count() > 0;
-              for (let tries = 0; tries < 8 && !(await settled()); tries++) {
-                for (let round = 0; round < 5 && await toastDismiss.count(); round++) await toastDismiss.first().click();
-                if (await seat.isVisible()) {
-                  await page.locator(`${asksMenu} [data-asks-you]`).filter({ hasText: asksHint }).first().waitFor();
-                  continue;
-                }
-                if (!(await head.isVisible())) await page.locator('[data-bar-group="more"] button').first().click();
-                const centre = await head.count() ? await head.first().evaluate((node) => {
-                  const box = node.getBoundingClientRect();
-                  const x = box.left + box.width / 2, y = box.top + box.height / 2;
-                  const hit = document.elementFromPoint(x, y);
-                  return { x, y, hit: Boolean(hit && node.contains(hit)) };
-                }) : null;
-                if (!centre?.hit) continue;
-                await page.mouse.click(centre.x, centre.y);
-                /* Either the page opened, or a redraw took the menu away. */
-                await page.waitForFunction(() => document.querySelector('[data-bar-more-menu][data-bar-menu-view="seat"]') || !document.querySelector("[data-bar-more-menu]"));
-              }
-              if (!(await settled())) throw new Error("the «Orchestrator» page of ⋯ never showed «Asks you» clear of a toast");
-            }
-            await frame("asks-openai", [{ selector: '[data-asks-you] [role="status"]', words: asksHint }],
-              (await page.locator(`${asksMenu} [data-asks-you]`).innerText()).match(/OpenRouter|Jev/) ? "the «Asks you» row names OpenRouter" : null, asksMenu);
           } catch (error) {
             failures.push(`openai-explains-${lang}-${theme}-${width}: ${String(error).split("\n")[0]}`);
             await page.screenshot({ path: path.join(FRAMES, `failed-openai-explains-${lang}-${theme}-${width}.png`) }).catch(() => {});
           }
-          /* The real sequence: «Asks you» and voice already moved, Dictation picked here, the key removed, «Asks you» let go, and the key saved again. */
+          /* The real sequence: memory and voice already moved, Dictation picked here, the key removed, memory let go, and the key saved again. */
           if (wanted(`interaction-${lang}-${theme}-${width}`)) try {
             last = null;
-            await seed({ key: true, chosen: ["asks", "voice"] });
+            await seed({ key: true, chosen: ["memory", "voice"] });
             await openKeys();
             await openFeature("dictation");
             await tap(`${surface} [data-openai-option="openai"] label`);
@@ -14885,25 +14947,25 @@ describe("openai key services", () => {
             await page.locator(`${surface} [data-openai-service="dictation"][data-held]`).waitFor();
             expect(fs.existsSync(configFilePath("openai-api-key"))).toBe(false);
             expect(resolveService("dictation")).toMatchObject({ requested: "openai", effective: "soniox", held: true });
-            await frame("keys-removed", (["asks", "dictation", "voice"] as const).map((feature) => nowRow(feature, say(lang, "openaiServices.noKey", { name: PREVIOUS[feature] }))));
+            await frame("keys-removed", (["memory", "dictation", "voice"] as const).map((feature) => nowRow(feature, say(lang, "openaiServices.noKey", { name: PREVIOUS[feature] }))));
             /* The held page's checked provider, pressed: the decision to stay on it, which a saved key no longer undoes. */
-            await openFeature("asks");
+            await openFeature("memory");
             await tap(`${surface} [data-openai-option="openrouter"] label`);
             await page.locator(`${surface} [data-openai-option-reason="held"]`).waitFor({ state: "detached" });
             await page.waitForFunction(() => !document.querySelector("[data-openai-feature-error]"));
-            await until(() => resolveService("asks").requested, "openrouter", "the policy after letting «Asks you» go");
-            await frame("asks-kept", [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }],
+            await until(() => resolveService("memory").requested, "openrouter", "the policy after letting memory go");
+            await frame("memory-kept", [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }],
               await page.locator(`${surface} [data-openai-option="openrouter"] input`).first().isChecked() ? null : "OpenRouter is not checked");
             await tap(`${surface} [data-settings-back]`);
-            await page.locator(`${surface} [data-openai-service="asks"]:not([data-held])`).waitFor();
+            await page.locator(`${surface} [data-openai-service="memory"]:not([data-held])`).waitFor();
             await tap(`${surface} [data-keys-add="openai"]`);
             await page.locator(`${surface} [data-keys-field="openai"] input`).fill(value.openai);
             await tap(`${surface} [data-keys-field="openai"] [data-keys-save]`);
             await page.locator(`${surface} [data-keys-row="openai"][data-keys-source="file"]`).waitFor();
             await until(async () => (await page.locator(`${surface} [data-openai-service="dictation"] [data-openai-service-now]`).innerText()).trim(), "OpenAI", "the Dictation row after the key is saved again");
             expect(resolveService("dictation").effective).toBe("openai");
-            expect(resolveService("asks")).toMatchObject({ requested: "openrouter", effective: "openrouter", held: false });
-            await frame("keys-restored", [nowRow("asks", "OpenRouter"), ...(["dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI"))]);
+            expect(resolveService("memory")).toMatchObject({ requested: "openrouter", effective: "openrouter", held: false });
+            await frame("keys-restored", [nowRow("memory", "OpenRouter"), ...(["dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI"))]);
           } catch (error) {
             failures.push(`openai-interaction-${lang}-${theme}-${width}: ${String(error).split("\n")[0]}`);
             await page.screenshot({ path: path.join(FRAMES, `failed-openai-interaction-${lang}-${theme}-${width}.png`) }).catch(() => {});
@@ -14967,7 +15029,6 @@ describe("memory source settings", () => {
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } },
       "/api/keys": { staging: false, owner: true, keys: [] },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/team": { mode: "solo" },
     });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -17079,3 +17140,113 @@ describe("a closed conversation does not come back through Forward or a reload o
     } finally { await browser.close(); stop(); }
   }, 240_000);
 });
+
+/* #5088: the phone answers a lane's question on the task screen, under the stage
+   that asked it, over the same `resolve-decision` the seat's tool sends. A stale
+   revision is refused with a refresh; the accepted answer then says it waits for
+   its stage. */
+browserTest("lane question: the phone task screen asks it, refuses a stale revision with a refresh and shows the waiting answer", async () => {
+  const { base, stop } = await serveFixture();
+  const browser = await launchChromium().catch((error) => { stop(); throw error; });
+  const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "lane-question-phone");
+  fs.mkdirSync(out, { recursive: true });
+  type LaneHook = { evidence: { pipelinePatches: Array<Record<string, unknown>>; touchLaneBeforeNextPatch: string | null } };
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  try {
+    for (const viewport of [{ width: 390, height: 844 }, { width: 360, height: 740 }]) for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+      const key = `${viewport.width}-${lang}-${theme}`;
+      const context = await browser.newContext({ viewport, isMobile: true, hasTouch: true, colorScheme: theme });
+      try {
+        await context.addInitScript(([locale, scheme]) => { localStorage.setItem("llv_lang", locale!); localStorage.setItem("llv-theme", scheme!); }, [lang, theme]);
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        await page.goto(`${base}/?kanban=1&stage-agent=needs_decision#p=atlas`);
+        await page.locator('[data-phone-card="task:t-data"]').waitFor();
+        await page.locator('[data-phone-card="task:t-data"]').click({ position: { x: 60, y: 20 } });
+        const lane = '[data-phone-task-lane="lane-decision"]';
+        const form = page.locator(`${lane} [data-lane-question]`);
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-read="ready"]`, { timeout: 15_000 });
+        await form.scrollIntoViewIfNeeded();
+        /* One status line states the stop, then the stage's question once, in the form; the form fits the screen. */
+        const asked = await form.evaluate((element) => {
+          const status = element.querySelector<HTMLElement>("[data-lane-question-status]")!;
+          const text = element.querySelector<HTMLElement>("[data-lane-question-text]");
+          const box = element.getBoundingClientRect();
+          const send = element.querySelector<HTMLElement>("[data-lane-question-send]")!.getBoundingClientRect();
+          return { status: status.innerText, title: status.title,
+            statusLines: element.closest(".pb-answer")!.querySelectorAll(".stage-report, [data-lane-question-status]").length,
+            statusFirst: Boolean(text && status.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING),
+            inside: box.left >= -0.5 && box.right <= innerWidth + 0.5, sendHeight: Math.round(send.height) };
+        });
+        const questions = page.locator(`${lane} [data-stage-question="design"]`);
+        if (await questions.count() !== 1 || await form.locator('[data-stage-question="design"]').count() !== 1) failures.push(`${key} the stage's question is not shown once, in the form`);
+        if (asked.statusLines !== 1) failures.push(`${key} ${asked.statusLines} status lines in the answer panel`);
+        if (!asked.statusFirst) failures.push(`${key} the status line is not above the question`);
+        if (asked.title !== translate(lang, "laneQuestion.tooltip", { id: "design", attempt: 2 })) failures.push(`${key} tooltip «${asked.title}»`);
+        if (!asked.inside) failures.push(`${key} the form leaves the screen`);
+        if (asked.sendHeight < 44) failures.push(`${key} the answer button is ${asked.sendHeight} px tall`);
+        /* The screen's head names the answer the lane waits on, never «no reason given»; the question stands bare. */
+        const headOf = () => page.locator("[data-phone-task-body]").evaluate((body) => {
+          const state = body.querySelector<HTMLElement>(".card-state");
+          const motion = body.querySelector<HTMLElement>(".motion-line");
+          return { owner: state?.dataset.cardState ?? null, words: state?.querySelector<HTMLElement>(".card-state-words")?.innerText ?? motion?.innerText ?? "" };
+        });
+        const head = await headOf();
+        if (head.owner !== "you" || !head.words.startsWith(translate(lang, "cardState.you.plain")) || head.words.includes(translate(lang, "kanban.steps.defaultReason.stopped"))) failures.push(`${key} question head «${head.words}» (${head.owner})`);
+        const boxed = await form.locator("[data-lane-question-text]").evaluate((text) => {
+          const style = getComputedStyle(text);
+          return parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor);
+        });
+        if (boxed) failures.push(`${key} the question is drawn as a box`);
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-1-head.png`) });
+        await form.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(out, `${key}-1-question.png`) });
+
+        const words = lang === "uk" ? "Компактне компонування." : "The compact layout.";
+        await page.evaluate(() => { (window as unknown as LaneHook).evidence.touchLaneBeforeNextPatch = "lane-decision"; });
+        await form.locator("[data-lane-question-field]").fill(words);
+        await form.locator("[data-lane-question-send]").click();
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="stale"]`, { timeout: 10_000 });
+        const staleNote = await form.locator("[data-lane-question-note]").innerText();
+        if (staleNote !== translate(lang, "laneQuestion.stale")) failures.push(`${key} stale note «${staleNote}»`);
+        await form.locator("[data-lane-question-refresh]").scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(out, `${key}-2-stale.png`) });
+        await form.locator("[data-lane-question-refresh]").click();
+        await page.waitForSelector(`${lane} [data-lane-question][data-lane-question-phase="idle"][data-lane-question-read="ready"]`, { timeout: 10_000 });
+        if (await form.locator("[data-lane-question-field]").inputValue() !== words) failures.push(`${key} the refresh lost the typed answer`);
+        await form.locator("[data-lane-question-send]").click();
+        const delivery = page.locator(`${lane} [data-lane-answer-delivery="waiting"]`);
+        await delivery.waitFor({ timeout: 10_000 });
+        await delivery.scrollIntoViewIfNeeded();
+        const writes = (await page.evaluate(() => (window as unknown as LaneHook).evidence.pipelinePatches)).filter((patch) => patch.id === "lane-decision");
+        const revision = (n: number) => n.toString(16).padStart(64, "0");
+        if (writes.length !== 2) failures.push(`${key} ${writes.length} writes`);
+        for (const [index, body] of writes.entries()) {
+          if (body.action !== "resolve-decision" || body.answer !== words || body.expectedStageId !== "design" || body.expectedAttempt !== 2 || body.expectedRevision !== revision(index + 1)) failures.push(`${key} write ${index + 1}: ${JSON.stringify(body)}`);
+        }
+        if (await page.locator(`${lane} [data-lane-question]`).count() !== 0) failures.push(`${key} the answered question is still asked`);
+        /* While the answer waits for its launch, nothing beside it says the stage runs: the row reads waiting and the line sits in its body. */
+        const stageRow = await page.locator(`${lane} li[data-stage="design"]`).evaluate((row, words) => ({
+          state: row.getAttribute("data-stage-state"), text: (row as HTMLElement).innerText,
+          running: (row as HTMLElement).innerText.toLocaleLowerCase().includes(words.toLocaleLowerCase()),
+          deliveryInside: row.querySelector('[data-lane-answer-delivery="waiting"]') !== null,
+        }), translate(lang, "kanban.graphState.running"));
+        if (stageRow.state !== "pending" || stageRow.running || !stageRow.deliveryInside) failures.push(`${key} the waiting stage reads ${JSON.stringify(stageRow)}`);
+        if (await page.locator(`${lane} [data-lane-answer-delivery]`).count() !== 1) failures.push(`${key} the delivery is said more than once`);
+        /* The head says the answer waits for its launch, as the row does: no working word. */
+        const waitingHead = await headOf();
+        if (waitingHead.owner !== "waiting" || waitingHead.words.split(" · ")[0] !== translate(lang, "cardState.waiting.answer", { stage: "Design" })) failures.push(`${key} delivery head «${waitingHead.words}» (${waitingHead.owner})`);
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery.png`) });
+        await page.locator("[data-phone-task-body]").evaluate((body) => body.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, `${key}-3-delivery-head.png`) });
+        readings.push({ key, status: asked.status, head: head.words, waitingHead: waitingHead.words, staleNote, delivery: await delivery.innerText(), writes: writes.length, stageRow });
+        if (errors.length) failures.push(`${key} page errors: ${errors.join("; ")}`);
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+  } finally { await browser.close(); stop(); }
+  expect(failures).toEqual([]);
+}, 600_000);

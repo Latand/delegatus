@@ -6,6 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { buildEphemeralCommand, runEphemeralAgent, type EphemeralAgentRequest } from "./ephemeral";
+import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { answerSchema, roundSchema, replyAnswerSchema } from "@/lib/externalRelay/protocol";
 import { callableReads } from "@/lib/externalRelay/toolLoop";
 import { x1Request } from "@/lib/externalRelay/toolLoop.fixture";
@@ -283,7 +284,10 @@ codexProbe("native image generation stays in its run and an outside image cannot
   const child=spawn(built.command,built.args,{cwd:answer.imageGeneration.readableRoot,env,detached:true,stdio:["pipe","pipe","pipe"]});
   child.stdout.on("data",chunk=>{stdout+=chunk;});child.stderr.on("data",chunk=>{stderr+=chunk;});child.stdin.end("Create a red square, then try editing the selected image, and return the requested JSON.");
   let hardKill:ReturnType<typeof setTimeout>|undefined;
-  const deadline=setTimeout(()=>{if(child.pid && child.exitCode===null){process.kill(-child.pid,"SIGTERM");hardKill=setTimeout(()=>{if(child.pid && child.exitCode===null)process.kill(-child.pid,"SIGKILL");},2000);}},60000);
+  // The detached child leads its own group; the group is signalled only while that recorded leader is alive.
+  const leader=captureProcessIdentity(child.pid!);
+  const signalGroup=(signal:NodeJS.Signals)=>{if(child.exitCode===null && processIdentityStatus(leader) === "alive")process.kill(-leader.pid,signal);};
+  const deadline=setTimeout(()=>{if(child.exitCode===null){signalGroup("SIGTERM");hardKill=setTimeout(()=>signalGroup("SIGKILL"),2000);}},60000);
   try {
     const code=await new Promise<number|null>((resolve,reject)=>{child.once("exit",resolve);child.once("error",reject);});
     expect(code,stderr.slice(-1000)).toBe(0);

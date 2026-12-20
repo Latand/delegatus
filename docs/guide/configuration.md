@@ -196,6 +196,35 @@ Of the variables ending in `_API_KEY`, only `ANTHROPIC_API_KEY`,
   Browser writes involving one of these names require the request's exact
   origin, including its scheme and port.
 
+**Host alerts in Telegram**
+
+A monitoring script on a server can post a line of text to one Telegram chat
+through `POST /api/telegram/bot/notify` with a key of its own, which opens
+nothing else in Delegatus. The route exists only when both settings are set;
+restart Delegatus after changing them.
+
+- `DELEGATUS_ALERT_CHAT` — the alias (or chat id) of the one chat alerts may
+  go to. Allow posting to that chat in the Telegram panel too, or every alert
+  is refused with `chat_not_allowed`.
+- `DELEGATUS_ALERT_KEY_SHA256` — the SHA-256 digests of the alert keys, as
+  hex, separated by commas: one key per sending server, so a key can be
+  replaced without touching the others. Delegatus never stores a key itself.
+  Make each key from 32 or more random bytes, give it to the server that
+  sends, and put only its digest here (`printf %s "$KEY" | sha256sum`).
+
+The script sends `Authorization: Bearer <key>` and a JSON body of at most
+16 KiB: `{"text": "…", "clientRequestId": "…"}`, optionally with `"chat"`,
+which must name the alert chat. `clientRequestId` is 1 to 128 printable
+characters; the same key and id never post twice, and a repeat answers
+`alreadySent: true`. Text is 1 to 3500 characters of plain text; a longer
+text answers 400 `text_too_long`. A delivered alert answers 200 with its send
+receipt (`messageIds`, `sentAt`, `alreadySent` and the rest). Each
+key may open 20 sends per rolling hour; the 21st answers 429 with
+`Retry-After`, and a restart does not reset the count. A missing or unknown
+key answers 401, and the access key is not accepted. A request that carries
+`Origin` or `Sec-Fetch-Site` (any browser) is refused. Use HTTPS for any
+server that is not on the same machine.
+
 **Language and diagnostics**
 
 - `DELEGATUS_LANG` — `en` or `uk`: the language of CLI messages.

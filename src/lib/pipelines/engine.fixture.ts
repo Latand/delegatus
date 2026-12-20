@@ -35,6 +35,24 @@ import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-engine-"));
 seedForgeCommitAccount();
+/* A stage launch asks the Codex CLI which MCP servers its account configures
+   (`codex mcp list --json`). These fixtures give every account an empty
+   private home, where the real CLI answers `[]`; answer the same from a pinned
+   fake, so the suite runs where no Codex CLI is installed (the dedicated test
+   runner, hosted CI). Any other invocation fails loudly instead of passing. */
+const priorCodexBinary = process.env.LLV_CODEX_BINARY;
+export const FIXTURE_CODEX_BINARY = path.join(process.env.LLV_STATE_DIR!, "fixture-bin", "codex");
+fs.mkdirSync(path.dirname(FIXTURE_CODEX_BINARY), { recursive: true });
+fs.writeFileSync(FIXTURE_CODEX_BINARY, [
+  "#!/bin/sh",
+  "case \" $* \" in",
+  "  *\" mcp list --json \"*) printf '[]\\n' ;;",
+  "  *\" --version \"*) printf 'codex-cli 0.0.0-engine-fixture\\n' ;;",
+  "  *) printf 'engine fixture codex: unsupported invocation: %s\\n' \"$*\" >&2; exit 64 ;;",
+  "esac",
+  "",
+].join("\n"), { mode: 0o700 });
+if (priorCodexBinary === undefined) process.env.LLV_CODEX_BINARY = FIXTURE_CODEX_BINARY;
 const engineModule = await import("./engine");
 // Native Git and reserved-host fixtures model their forge separately;
 // PR delivery regressions use a GitHub target and execute the real helper.
@@ -75,6 +93,10 @@ type HostState = import("@/lib/runtime/engineHost").HostState;
 registerPipelineTick(async () => {});
 
 afterAll(async () => {
+  if (process.env.LLV_CODEX_BINARY === FIXTURE_CODEX_BINARY) {
+    if (priorCodexBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = priorCodexBinary;
+  }
   await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
   closeAgentRegistryForTests();
   fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true });
@@ -172,6 +194,16 @@ function harness() {
           .filter(sha => /^[0-9a-f]{40}$/.test(sha))
           .map(sha => `${sha}\0${identity.GIT_AUTHOR_NAME}\0${identity.GIT_AUTHOR_EMAIL}\0${identity.GIT_COMMITTER_NAME}\0${identity.GIT_COMMITTER_EMAIL}`)
           .join("\n") + "\n", stderr: "" };
+      }
+      // Git creates the checkout it registers; model that so the first stage
+      // can start in the provisioning tick (#4460).
+      if (args[0] === "worktree" && args[1] === "add") {
+        const target = args[2] === "-b" ? args[4] : args[2];
+        // Only inside this suite's own roots: the default fixture repository
+        // is a virtual /repo whose checkout no stage ever enters.
+        const inside = (root: string | undefined) => !!root && !!target && !path.relative(root, target).startsWith("..") && !path.isAbsolute(path.relative(root, target));
+        if (target && (inside(process.env.LLV_STATE_DIR) || inside(os.tmpdir()))) fs.mkdirSync(target, { recursive: true });
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (args[0] === "write-tree") return { code: 0, stdout: `${"8".repeat(40)}\n`, stderr: "" };
       if (args[0] === "symbolic-ref") return { code: 0, stdout: `refs/heads/${loadPipelines()[0]?.branch ?? "pipeline/test"}\n`, stderr: "" };
@@ -530,14 +562,23 @@ function slowRemote(h: ReturnType<typeof harness>, options: { held?: boolean } =
    process holds for a moment (#2115), and a checkout the load killed at its
    bound (#2176): each is retried by the controller on a bounded backoff
    instead of parking the lane on its first sighting. */
-function provisionRetryClock(h: ReturnType<typeof harness>): { scheduled: number[]; advance: (ms: number) => void } {
+/** Provisioning arms its retries on the job clock (#4460). `scheduled` keeps
+    each armed delay; `advance` moves the wall clock and fires what is due. */
+function provisionRetryClock(h: ReturnType<typeof harness>): { scheduled: number[]; advance: (ms: number) => void; retryDelay: () => number | undefined } {
   const scheduled: number[] = [];
   let clock = Date.parse("2026-09-25T15:20:00.000Z");
   Object.assign(h.ports, {
     scheduleTick: (delayMs: number) => { scheduled.push(delayMs); },
     now: () => new Date(clock).toISOString(),
   });
-  return { scheduled, advance: (ms) => { clock += ms; } };
+  /* Since the bounded provisioning job (#4460) a lane's backoff is booked on
+     its record and woken by the job's own timer, never through scheduleTick:
+     read the booked delay from the record. */
+  const retryDelay = () => {
+    const job = loadPipelines()[0]?.provisioningJob;
+    return job?.status === "waiting" && job.retryAt !== undefined ? job.retryAt - clock : undefined;
+  };
+  return { scheduled, advance: (ms) => { clock += ms; }, retryDelay };
 }
 
 const DNS_FAILURE = "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\nfatal: Could not read from remote repository.";
@@ -972,8 +1013,7 @@ const CYCLE_STAGES = [
 
 /* A spent review budget (#1868): N configured rounds mean N reviews and N+1
    builds. The last round's findings go to the fix stage once more, and that
-   fix's pass follows the reviewer's own pass edge. A terminal reviewer then
-   checks that final fix once (#3037). */
+   fix's pass follows the reviewer's own pass edge or completes the lane. */
 const BUDGET_STAGES = (onFail: Record<string, unknown>, critiqueNext: string | null = "ship") => [
   { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}} from {{prev.output}}", next: "critique" },
   { id: "critique", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Critique {{prev.output}}", next: critiqueNext, onFail },
@@ -1008,8 +1048,8 @@ async function failEveryCritique(h: ReturnType<typeof harness>, reviews: number,
 /* A spent review budget whose last fix wrote a NEW head, on an edge that asked
    for `stop-after-fix` (#1938, #2187): the lane ends in needs_review, never
    completed, and never takes the reviewer's pass edge for a head nobody
-   reviewed. The operator can accept that head explicitly. Under the default the lane completes
-   only after a terminal re-check (below). */
+   reviewed. The operator can accept that head explicitly. Under advance,
+   the lane instead follows the gate's pass edge or completes. */
 const STOP_AFTER_FIX = { onExhausted: "stop-after-fix" } as const;
 const REVIEW_HEADS = ["1".repeat(40), "2".repeat(40), "3".repeat(40), "4".repeat(40), "5".repeat(40), "6".repeat(40)];
 
@@ -1101,9 +1141,8 @@ async function driveWithController(
   throw new Error(`the controller left the lane ${loadPipelines()[0]!.state}`);
 }
 
-/** Reconstruct a legacy terminal cursor when absent. The current advance
-    policy creates it directly; recovery tests can use that durable cursor. */
-function seedLegacyTerminalRecheck(): void {
+/** Reconstruct the durable terminal re-check cursor written by older controllers. */
+function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptNumber?: number } = {}): void {
   const lane = loadPipelines()[0]!;
   if (lane.cursor?.activatedBy?.budgetRecheck) return;
   expect(lane.state).toBe("completed");
@@ -1117,6 +1156,20 @@ function seedLegacyTerminalRecheck(): void {
   if (lane.delivery) { lane.delivery.active = true; lane.delivery.publish = "enabled"; }
   lane.cursor = { stageId: gateId!, state: "pending", input: fix!.output,
     activatedBy: { stageId: fixRun!.stageId, attempt: fix!.n, edge: "pass", budgetRecheck: true } };
+  if (options.alreadyStarted) {
+    const reviewRun = lane.runs.find(run => run.stageId === gateId)!;
+    const prior = reviewRun.attempts.at(-1)!;
+    const attempt = structuredClone(prior);
+    attempt.n = options.attemptNumber ?? prior.n + 1;
+    attempt.state = "running";
+    attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
+    attempt.verdict = null;
+    attempt.completedAt = null;
+    attempt.report = undefined;
+    if (attempt.agentPath) attempt.agentPath = `${attempt.agentPath}.legacy-terminal-recheck`;
+    reviewRun.attempts.push(attempt);
+    lane.cursor.state = "running";
+  }
   savePipelines([lane]);
 }
 

@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activity";
+import { openClaudeApiRequest } from "@/lib/runtime/claudeApiRequest";
 import { globalCache } from "@/lib/scanner/caches";
 import { describe } from "@/lib/scanner/describe";
 import { scanRootEntries } from "@/lib/scanner/roots";
@@ -33,6 +34,7 @@ export interface LivenessTranscriptEvidence {
   /** The same native tail and identity, retained for current-writer reconciliation. */
   nativeTail?: StableTailRead;
   identity?: string;
+  claudeApiRequest?: ReturnType<typeof openClaudeApiRequest>;
   /**
    * Epoch milliseconds of the NEWEST durable record in the tail — tool calls,
    * tool results and every other row included, not just assistant prose.
@@ -164,6 +166,7 @@ export async function readLivenessTranscriptEvidence(
   }
   return {
     nativeTail: read, identity,
+    ...(engine === "claude" ? { claudeApiRequest: openClaudeApiRequest(read) } : {}),
     activityFacts,
     turn: turn.state === "terminal" ? "idle" : turn.state === "busy" ? "busy" : "unknown",
     lastRecordTs: newestRecordTimestamp(read.records),

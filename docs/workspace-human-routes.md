@@ -69,6 +69,18 @@ snapshots load one ownership resolver for the whole batch.
 - **capability**: MCP keeps its verified caller contract for slice (c). Opaque HTML
   frames use a signed, expiring directory grant minted by the gated artifact route.
 - **peer**: authenticated linked-install transport; its existing peer grant applies.
+- **oauth-bearer**: the external MCP endpoint. Only an OAuth access token this
+  install issued, on the configured public origin, reaches it. A
+  `delegatus.read` grant serves the ten read-only observer tools; a
+  `delegatus.manage` grant also serves every Delegatus MCP tool, acting as the
+  member who consented. That member, the grant and its scope are read again on
+  every request and before every Delegatus tool call. The owner acts with
+  installation reach; any other member is held by the MCP workspace fence to
+  the projects where `canAct` holds, cannot launch agents or designate seats
+  through it, and binds a pipeline they create to themselves, as the pipelines
+  route does for a member (docs/design/observer-mcp-oauth.md). A member cookie,
+  the access key and agent capabilities open nothing here, and the token opens
+  no other route.
 
 ## Pages and assets
 
@@ -79,6 +91,8 @@ snapshots load one ownership resolver for the whole batch.
 | `/team` | Any signed-in member, including one with no workspace. |
 | `/team/workspaces/[id]` | Owner or member of that workspace. |
 | `/sign-in`, `/join/[code]` | Existing read-only sign-in pages; their action endpoints retain their own checks. |
+| `/oauth/authorize` | The external MCP endpoint's OAuth consent page, on the public origin only: the handler reads the member's session itself and sends a signed-out person to sign in. |
+| `/oauth/register`, `/oauth/token`, `/oauth/revoke`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/api/observer/mcp` | Public OAuth endpoints on the public origin only; each checks its own input and none accepts a cookie. |
 | `/_next/static/*`, `/brand/*`, icons and manifest | Existing static assets; Host checks remain. |
 
 ## API route inventory
@@ -119,8 +133,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/agent/snapshot` | POST | owner |
 | `/api/artifact` | GET | project |
 | `/api/artifact/frame/[...rest]` | GET | capability |
-| `/api/asks-you` | GET, PUT | owner |
-| `/api/asks-you/key` | GET, PUT | owner |
 | `/api/attach-command` | GET | project |
 | `/api/attention` | GET, POST | owner |
 | `/api/attention/[id]` | POST | owner |
@@ -176,6 +188,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/logs` | POST | project |
 | `/api/logs/stream` | GET | project |
 | `/api/mcp` | DELETE, GET, POST | capability |
+| `/api/observer/mcp` | DELETE, GET, OPTIONS, POST | oauth-bearer |
 | `/api/memory/history-rows` | GET, PUT | owner |
 | `/api/memory/inject` | POST | owner |
 | `/api/memory/settings` | GET, PUT | owner |
@@ -283,6 +296,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/team/join-requests/[id]` | POST | team |
 | `/api/team/join/[code]` | GET, POST | team |
 | `/api/team/members/[id]` | PATCH | team |
+| `/api/team/oauth-grants` | DELETE, GET | team |
 | `/api/team/passkeys` | DELETE, GET, POST | team |
 | `/api/team/public` | GET | team |
 | `/api/team/session/approval` | POST | team |

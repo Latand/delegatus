@@ -3,10 +3,12 @@ import { readHostExit, type HostExitRecord } from "@/lib/runtime/hostExit";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { hostTurnRecordIdentity, readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { engineRecordSince, processLaunchedAt } from "@/lib/runtime/liveness";
+import { turnSilenceProgress } from "@/lib/runtime/turnSilence";
 import { withoutExitBookkeeping } from "@/lib/pipelines/durableEvidence";
 import { isTaskNotificationRecord } from "@/lib/pipelines/backgroundTasks";
 import { recordValue, recordsValue } from "@/lib/scanner/json";
 import { livenessProbe, receiptIsLive, receiptProcessEvidence, type LivenessProbe } from "@/lib/agent/accountLiveness";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import { agentRegistry, conversationIdsResolvingTo, resolveConversationAlias, structuredClaimIdentity } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryHasPathIndex, registryLivenessRows, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
@@ -73,6 +75,8 @@ export type AgentLivenessReason =
   | "pipeline_stage_settled"
   /** A live host whose transcript has been silent past the stall threshold. */
   | "host_alive_transcript_silent"
+  /** The native Claude transcript ends at an unanswered API request. */
+  | "claude_api_request_stalled"
   /** A live host reported that its engine is retrying a provider error inside
       this turn, and nothing the provider produced has superseded it (#2215). */
   | "provider_throttled"
@@ -137,9 +141,11 @@ export interface AgentLivenessRecord {
   question?: PendingQuestionRequest | null;
   /** Measured milliseconds since `lastRecordAt`; null without tail evidence. */
   silentForMs: number | null;
-  /** Milliseconds this conversation has been silent while in the `stalled` or
-      `gone` lifecycle; null when it is not stalled. */
+  /** Time since the open API request, or transcript silence for other
+      stalled and gone rows. */
   stalledForMs: number | null;
+  /** Native request timestamp on a confirmed Claude API stall. */
+  apiRequestAt?: string;
   pipeline: AgentLivenessPipelineRef | null;
   /**
    * Where this row's turn state came from (#860). The three states an operator
@@ -642,6 +648,7 @@ export function evaluateLiveness(input: {
   silentForMs: number | null;
   stallAfterMs: number;
   turnVerified?: boolean;
+  apiRequestAgeMs?: number | null;
   launchAgeMs?: number | null;
   startingGraceMs?: number;
   providerRetryAt?: string | null;
@@ -673,6 +680,9 @@ export function evaluateLiveness(input: {
     if (input.host.state === "gone") return { lifecycle: "gone", reason: "host_gone_turn_unverified" };
     if (input.host.state === "alive") return { lifecycle: "running", reason: "evidence_unverified" };
     return { lifecycle: (input.launchAgeMs ?? 0) < (input.startingGraceMs ?? STARTING_GRACE_MS) ? "starting" : "gone", reason: "launch_unproven" };
+  }
+  if (input.apiRequestAgeMs != null && input.apiRequestAgeMs >= input.stallAfterMs) {
+    return { lifecycle: "stalled", reason: "claude_api_request_stalled" };
   }
   const silent = input.silentForMs !== null && input.silentForMs >= input.stallAfterMs;
   if (input.host.state === "gone") {
@@ -715,12 +725,17 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
      no longer be answered (#3740). Past the stall window that row stays a
      stall, with its silence, so the board and the seat wake keep naming it. */
   const goneOverOpenCall = input.host.state === "gone" && input.turnState === "busy" && !!input.activityFacts?.openCall;
+  // The request itself proves a provider wait even when its prompt is outside
+  // the tail. Known tool work and unresolved ownership still take precedence.
+  const requestVisible = input.host.state === "alive" && input.apiRequestAgeMs != null && !input.activityFacts?.openCall
+    && !input.activityFacts?.background?.length && !input.unresolvedActivityOwnership && activity?.state !== "checking";
   const verified = input.turnVerified !== false
-    && !(input.host.state === "alive" && input.turnState !== "idle" && input.activityFacts?.backgroundVerified === false
+    && !(input.host.state === "alive" && input.turnState !== "idle" && input.activityFacts?.backgroundVerified === false && !requestVisible
       && activity?.state !== "checking" && silent)
-    && !((input.activityFacts?.turnBoundaryVerified === false && !goneOverOpenCall || input.unresolvedActivityOwnership)
+    && !((input.activityFacts?.turnBoundaryVerified === false && !goneOverOpenCall && !requestVisible || input.unresolvedActivityOwnership)
       && activity?.state !== "checking" && silent);
   const verdict = evaluateLiveness({ ...input, turnVerified: verified,
+    apiRequestAgeMs: requestVisible ? input.apiRequestAgeMs : null,
     settledStage: input.settledStage && activity?.state !== "checking" && !input.activityFacts?.openCall,
     silentForMs: activity?.state === "checking" ? null : input.silentForMs });
   return { ...verdict, verified,
@@ -1287,7 +1302,36 @@ async function livenessSnapshotWithin(
           ?? sources.transcriptEvidence(entry.engine as "claude" | "codex", entry.path, { signal: readSignal });
         const evidence = await answer.within(read);
         if (evidence === ANSWER_SPENT && identity !== null && !carried) carryEvidence(entry.path, identity, read);
-        if (evidence === ANSWER_SPENT || request.reconcileStructuredIdle !== true) return evidence;
+        if (evidence === ANSWER_SPENT) return evidence;
+        const open = evidence?.claudeApiRequest;
+        if (open && evidence?.nativeTail && now - open.at >= stallAfterMs) {
+          const row = entryAtPath(entry.path);
+          const host = row?.structuredHost;
+          if (row?.key.engine === "claude" && row.status === "idle" && row.claimOwner && row.pendingAction === null
+            && host?.kind === "claude-broker" && host.writerClaimEpoch === row.claimEpoch
+            && host.activeTurnRef === null && host.pendingAttention.length === 0
+            && host.process?.startIdentity && sources.probe.pidAlive(host.process.pid)
+            && sources.probe.processIdentity(host.process.pid) === host.process.startIdentity) {
+            const tail = evidence.nativeTail;
+            const terminal = await answer.within(import("@/lib/runtime/claudeStreamBrokerHost")
+              .then(({ claudeApiRequestHasTerminalReceipt }) => claudeApiRequestHasTerminalReceipt(row.key.sessionId, host.process, null, tail, open))
+              .catch(() => false));
+            if (terminal === true && await answer.within(identityOf(entry.path)) === evidence.identity) {
+              const id = conversationForPath(entry.path);
+              const latest = (id ? sources.registrySnapshotForConversation?.(id) : null) ?? sources.registrySnapshot();
+              const current = latest.entries[sessionKeyId(row.key)];
+              const writer = current?.structuredHost;
+              if (current?.artifactPath === entry.path && current.claimOwner === row.claimOwner
+                && current.claimEpoch === row.claimEpoch && current.pendingAction === null && current.status === "idle"
+                && writer?.kind === "claude-broker" && writer.writerClaimEpoch === host.writerClaimEpoch
+                && writer.eventCursor === host.eventCursor && writer.activeTurnRef === null
+                && writer.process?.pid === host.process.pid && writer.process.startIdentity === host.process.startIdentity) {
+                return { ...evidence, claudeApiRequest: null, turn: "idle" };
+              }
+            }
+          }
+        }
+        if (request.reconcileStructuredIdle !== true) return evidence;
         const reconciled = await answer.within(reconcileWriterIdle(evidence, entry.path, registry, sources));
         return reconciled === ANSWER_SPENT ? evidence : reconciled;
       } catch (error) {
@@ -1587,7 +1631,6 @@ async function livenessSnapshotWithin(
     const evidence = read === ANSWER_SPENT ? null : read ?? null;
     if (attempted) answered += 1;
     if (attempted && evidence === null) unreadable += 1;
-    const turnState = turnStateFromEvidence(evidence, entry);
     /* Freshness is the newest RECORD, tool traffic included. Reading it off the
        last assistant prose message reports a live agent in a long tool stretch
        as stalled — the exact question this surface exists to answer. */
@@ -1602,6 +1645,19 @@ async function livenessSnapshotWithin(
     // A current replacement host wins over the previous reviewer's death.
     const host = registeredHost.state === "alive" ? registeredHost : receiptHost?.state === "alive" ? receiptHost
       : reviewerHost ?? receiptHost ?? registeredHost;
+    const requestAt = evidence?.claudeApiRequest?.at;
+    const hostStartedAt = requestAt !== undefined && host.state === "alive"
+      ? processLaunchedAt(registryEntry?.structuredHost?.process?.startIdentity ?? null) : null;
+    const requestAgeMs = requestAt !== undefined && requestAt <= now
+      && (hostStartedAt === null || requestAt >= hostStartedAt) ? now - requestAt : null;
+    const activeTurn = registryEntry?.structuredHost?.activeTurnRef;
+    const streamingAt = requestAgeMs !== null && requestAgeMs >= stallAfterMs && registeredHost.state === "alive"
+      && registryEntry?.key.engine === "claude" && activeTurn
+      ? turnSilenceProgress("claude", registryEntry.key.sessionId, activeTurn) : undefined;
+    const streamingAgeMs = requestAt !== undefined && streamingAt !== undefined && streamingAt > requestAt && streamingAt <= now
+      ? now - streamingAt : null;
+    const apiRequestAgeMs = streamingAgeMs === null ? requestAgeMs : null;
+    const turnState = requestAgeMs !== null && host.state === "alive" ? "busy" : turnStateFromEvidence(evidence, entry);
     const providerThrottle = turnState === "busy" && host.state === "alive"
       ? hostProviderRetry(registryEntry, now)
       : { retryAt: null, throttledAt: null };
@@ -1624,15 +1680,18 @@ async function livenessSnapshotWithin(
       && (!stageConversationId || !registry.heldDeliveries || !registryRowsMatching(registry as RegistryFile,
         "heldDeliveries", "conversationId", conversationIdsResolvingTo(registry as RegistryFile,
           canonicalConversationId(registry, stageConversationId) as `conversation_${string}`)).some(delivery => delivery.state !== "delivered"));
+    const workProcesses = evidence !== null && lastRecordMs !== null && host.state === "alive" && turnState !== "idle" && host.pid !== null
+      ? processes(host.pid) : [];
     const verdict = evaluateActivityLiveness({
       host,
       turnState,
-      silentForMs,
+      silentForMs: streamingAgeMs === null ? silentForMs : Math.min(silentForMs ?? Infinity, streamingAgeMs),
       stallAfterMs,
+      apiRequestAgeMs,
       now,
       turnVerified: evidence !== null && lastRecordMs !== null,
       activityFacts: evidence?.activityFacts,
-      workProcesses: evidence !== null && lastRecordMs !== null && host.state === "alive" && turnState !== "idle" && host.pid !== null ? processes(host.pid) : [],
+      workProcesses,
       unresolvedActivityOwnership: unresolvedCurrentWriters.has(conversationId ?? entry.path),
       launchAgeMs: now - entry.mtimeMs,
       // A recorded PID with an unreadable identity is held until proof of
@@ -1649,7 +1708,8 @@ async function livenessSnapshotWithin(
       ...verdict,
       entry,
       conversationId,
-      turnState,
+      turnState: verdict.reason === "claude_api_request_stalled" ? "busy" as const : turnState,
+      apiRequestAgeMs,
       lastRecordMs,
       silentForMs: verdict.verified ? silentForMs : null,
       host,
@@ -1683,7 +1743,10 @@ async function livenessSnapshotWithin(
     ...(row.permission ? { permission: row.permission } : {}),
     ...(row.question ? { question: row.question } : {}),
     silentForMs: row.silentForMs,
-    stalledForMs: row.lifecycle === "stalled" || row.lifecycle === "gone" ? row.silentForMs : null,
+    stalledForMs: row.reason === "claude_api_request_stalled" ? row.apiRequestAgeMs
+      : row.lifecycle === "stalled" || row.lifecycle === "gone" ? row.silentForMs : null,
+    ...(row.reason === "claude_api_request_stalled" && row.apiRequestAgeMs !== null
+      ? { apiRequestAt: new Date(now - row.apiRequestAgeMs).toISOString() } : {}),
     pipeline: row.pipeline,
     evidenceSource: row.evidenceSource,
   })));

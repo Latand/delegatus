@@ -78,7 +78,8 @@ import { viewerRepositoryProjects } from "@/lib/projects/viewerRepository";
 import viewerPackageManifest from "../../../package.json";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
 import { orchestratorMandateCarriesTickContract } from "@/lib/orchestrator/prompt";
-import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSeatFor, orchestratorSeatRevocationSource } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSeatFor, orchestratorSeatRevocationSource, rotationRecordOrUnknown } from "@/lib/orchestrator/seats";
+import type { RotationRecord } from "@/lib/orchestrator/authority";
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
 import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
@@ -147,6 +148,7 @@ import {
   type SeatTickPullRequestInput,
   type SeatTickSeatInput,
   type SeatTickSignalInput,
+  type SeatTickTelegramFailureShown,
   type SeatTickSourceGap,
   type SeatTickTaskInput,
   type SeatTickTranscriptGap,
@@ -563,7 +565,10 @@ export interface SeatTickSources {
   seatTurnOutcome?: (conversationId: string) => Promise<SeatTurnOutcome | null>;
   /** `rotate` is the seat command's rotation, supplied by the tick controller
       so the quota module never imports the seat command graph itself. */
-  recoverQuota?: (project: string, rotate: typeof import("@/lib/orchestrator/seatCommand").executeOrchestratorRotation) => Promise<boolean>;
+  recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
+    reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
+    ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -576,6 +581,9 @@ export interface SeatTickSources {
   attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
+  /** The rotation record the seat's rotated-out predecessors are read from,
+      to close their day-old unconfirmed deliveries. Absent: nothing closes. */
+  rotationRecord?: (resolve: (conversationId: string) => string) => RotationRecord | null;
   /** Whether an orchestrator ever held the project (#2170). Absent: assumed,
       so a missing seat is reported as it always was. */
   seatEverHeld?: (project: string) => boolean;
@@ -833,6 +841,7 @@ export function defaultSeatTickSources(): SeatTickSources {
       await reconcileOperatorLaunchAgenda(admission.registry(), limit);
     },
     acknowledgeAgenda: acknowledgeSeatAgenda,
+    rotationRecord: rotationRecordOrUnknown,
     prepareMemoryProblems,
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {
       await loadPipelinesForListAsync();
@@ -1695,8 +1704,13 @@ export function readRetirementJournalWindow(filename: string, sinceMs: number): 
   return { covered: false, sweeps };
 }
 
-function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project]): SeatTickSignalInput[] {
-  const found: SeatTickSignalInput[] = [...sendFailureSignals(seat?.conversationId), ...telegramPostSignals(project, sources.tasks(), loadSeatRounds(project)), ...postMergeSeatSignals(sources.pipelines(), project, seatProjectResolver()), ...issueDeliverySeatSignals(sources.pipelines(), project, seatProjectResolver())];
+function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
+  telegramFailuresShown: readonly SeatTickTelegramFailureShown[] = []): SeatTickSignalInput[] {
+  /* A Telegram failure a landed wake showed is not raised again, also not to
+     a successor seat after rotation, and is recorded on its round. */
+  const telegramDelivery = { landed: telegramFailuresShown, ...(seat?.conversationId ? { shown, versionOf: (signal: SeatTickSignalInput) => seatTickSignalVersion(signal, seat),
+    recipient: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch } } : {}) };
+  const found: SeatTickSignalInput[] = [...sendFailureSignals(seat?.conversationId), ...telegramPostSignals(project, sources.tasks(), loadSeatRounds(project), telegramDelivery), ...postMergeSeatSignals(sources.pipelines(), project, seatProjectResolver()), ...issueDeliverySeatSignals(sources.pipelines(), project, seatProjectResolver())];
   if (seat) {
     try {
       const warning = curationNoAccountWarning(projectKeys);
@@ -2426,6 +2440,9 @@ const CHILD_LEDGER_BYTES = 16 * 1024 * 1024;
     discovery and ready outcomes. Cold tickets retain reserved visits while
     running transitions and new terminal children receive priority. */
 export const POLL_VISITS = 40;
+const PROJECTION_LIMIT = 60;
+const READY_PAGE = 20;
+const POLL_PROJECTION_LIMIT = PROJECTION_LIMIT - READY_PAGE;
 /** Lineage edges one discovery page reads. */
 const DISCOVERY_PAGE = 20;
 
@@ -2686,7 +2703,7 @@ async function childWork(
     const [owner, , limit, keys] = args;
     const cached = keys?.length === 1 ? pages.get(`${owner}/${keys[0]}`) : null;
     if (cached) return cached;
-    if (projectedRows + limit > 60) { gaps.add("ledger-pending"); return null; }
+    if (projectedRows + limit > PROJECTION_LIMIT) { gaps.add("ledger-pending"); return null; }
     const page = registry.pageSeatChildren(...args);
     projectedRows += page?.keys.length ?? 0;
     for (const id of page?.keys ?? []) pages.set(`${owner}/${id}`, page!);
@@ -2728,14 +2745,17 @@ async function childWork(
     return true;
   };
 
+  // Discovery predates the loop's yield. A newly hosted child must not get
+  // a failure receipt or an unknown-turn completion from that old snapshot.
+  const needsRefresh = (child: ProjectedChild | null) => child && !child.hosted
+    && (child.input.status === "unknown" || child.input.transcript === "unresolvable");
+
   /** One child's poll, from a page already read: re-projected, its ledger
       read from its cursor within what is left of the check's budget, and its
       ticket re-queued. A settled child whose read the budget cut is an
       outcome owed and not yet known, and the check says so. */
   const poll = async (child: AccountingChild, page: SeatChildrenPage, projected: ProjectedChild | null): Promise<void> => {
-    // Discovery predates the loop's yield. A newly hosted child must not get
-    // a failure receipt or an unknown-turn completion from that old snapshot.
-    if (projected && !projected.hosted && (projected.input.status === "unknown" || projected.input.transcript === "unresolvable")) {
+    if (needsRefresh(projected)) {
       pages.delete(`${child.owner}/${child.rowKey}`);
       const fresh = seatChildren(child.owner, null, 1, [child.rowKey]);
       if (!fresh) { await seatTickMutation("promote", () => accounting.promote(child)); return; }
@@ -2896,11 +2916,13 @@ async function childWork(
       const observedChild = child;
       child = await seatTickMutation("adoptPoll", () => accounting.adoptPoll(observedChild, ticket.key));
       if (child.pollKey !== ticket.key) { await seatTickMutation("drop", () => accounting.drop(ticket)); continue; }
-      // Keep twenty uncached projections available for ready outcomes.
-      if (projectedRows >= 40 && !pages.has(`${child.owner}/${child.rowKey}`)) break;
+      // Reserve one uncached projection per ready outcome. If the required
+      // refresh would spend that reserve, leave this ticket in place.
+      if (projectedRows >= POLL_PROJECTION_LIMIT && !pages.has(`${child.owner}/${child.rowKey}`)) break;
       const page = seatChildren(child.owner, null, 1, [child.rowKey]);
       if (!page) break;
       const projected = classify(page, child.rowKey);
+      if (projectedRows >= POLL_PROJECTION_LIMIT && needsRefresh(projected)) break;
       await poll(child, page, projected);
       // A cold child re-instructed since its last poll contributes immediately.
       if (child.input.status === "running" && !observedRunning.has(child.key)) {
@@ -2924,7 +2946,7 @@ async function childWork(
     // the snapshot gathered by this check; deliveries acknowledge its exact ids.
     const ready = async function* () {
       if (!catchingUp) {
-        yield* await seatTickMutation("ready", () => accounting.ready(20)); return;
+        yield* await seatTickMutation("ready", () => accounting.ready(READY_PAGE)); return;
       }
       let after: string | undefined;
       const cutoff = accounting.row()!.sequence;
@@ -2944,7 +2966,7 @@ async function childWork(
     };
     for await (const outcome of ready()) {
       await yieldToRuntime();
-      if (catchingUp && projectedRows >= 40) {
+      if (catchingUp && projectedRows >= POLL_PROJECTION_LIMIT) {
         await new Promise<void>(resolve => setTimeout(resolve, 0));
         pages.clear();
         projectedRows = 0;
@@ -3747,7 +3769,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical)), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,

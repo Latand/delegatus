@@ -82,6 +82,37 @@ test("real MCP binding checks the live pass before dispatch and receipt replay",
   expect(replay.ok).toBe(false); expect(replay).toHaveProperty("details.code", "CURATE_CALLER");
 });
 
+test("curate_rules rewrites a working script-naming rule, refuses a file statement, and reads back the active text", async () => {
+  const project = "mcp-script-curation", scope = `project:${project}`;
+  const original = "Run every heavy check through scripts/gate-slot.sh.";
+  const id = roleMemoryCollection(true)!.boundedPatch(8, tx => {
+    const id = newRuleId(tx), stamp = new Date().toISOString();
+    tx.put({ kind: "rule", id, scope, rule: original, why: "A direct run exceeded the available memory.", state: "active", hints: [], source: { project, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" }, createdAt: stamp, changedAt: stamp });
+    tx.put({ kind: "scope", scope, revision: 1, active: [id], history: [] });
+    return id;
+  });
+  const pass = claimPass({ project, repoDir: root, now: Date.now() })!;
+  const caller = "conversation_script-curator" as const;
+  const snapshot = structuredClone(new AgentRegistry(path.join(root, "script-registry.json")).readOnlySnapshot());
+  snapshot.conversations[caller] = { id: caller, agentRole: "curator", projectOwnership: { project }, generations: [], continuityPaths: [] } as never;
+  snapshot.receipts.fixture = { conversationId: caller, agentRole: "curator", clientAttemptId: pass.id, explicitProject: project, state: "completed", launchId: "fixture", artifactPath: null } as never;
+  const dependencies: ViewerMcpDomainDependencies = { ...productionDomainDependencies, registrySnapshot: () => snapshot, curatorSnapshot: () => snapshot,
+    curatorAdmission: async () => {}, callerAttribution: () => ({ kind: "agent", conversationId: caller, role: "curator" }), attentionAuthority: () => ({ kind: "worker", conversationId: caller, role: "curator" } as never) };
+  const service = createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(dependencies, false, () => ({ registrySnapshot: () => snapshot } as never)));
+  const call = (args: Record<string, unknown>) => service.callTool("curate_rules", args);
+  let readCount = 0;
+  const read = () => call({ clientRequestId: `script-read-${++readCount}`, action: "read", scope });
+  const refused = await call({ clientRequestId: "script-file-statement", action: "apply", scopes: [{ scope, revision: 1, order: [id] }],
+    rewrite: [{ id, rule: "scripts/gate-slot.sh gives each check its own memory scope.", note: "This describes the script itself." }] });
+  expect(refused).toMatchObject({ ok: false, details: { code: "LESSON_IS_PROBLEM" } });
+  expect(await read()).toMatchObject({ ok: true, revision: 1, rules: [{ id, rule: original }] });
+
+  const rewritten = "Run every heavy check, including builds, through scripts/gate-slot.sh.";
+  expect(await call({ clientRequestId: "script-working-rewrite", action: "apply", scopes: [{ scope, revision: 1, order: [id] }],
+    rewrite: [{ id, rule: rewritten, note: "Keep the executable procedure as a working rule." }] })).toMatchObject({ ok: true, counts: { rewritten: 1 } });
+  expect(await read()).toMatchObject({ ok: true, revision: 2, rules: [{ id, rule: rewritten }] });
+});
+
 test("MCP schema keeps read and apply fields separate and requires widening notes at apply", () => {
   const schema = TOOL_INPUT_SCHEMAS.curate_rules;
   expect(schema.safeParse({ clientRequestId: "fixture", action: "read" }).success).toBe(true);

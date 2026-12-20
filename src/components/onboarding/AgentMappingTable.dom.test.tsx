@@ -179,30 +179,93 @@ test("the phone card keeps the engine names on its segments and the same action 
   expect(asked).toEqual(["antigravity"]);
 });
 
-test("with Antigravity alone the banner offers the rule's move: every row but the visual critic and the orchestrator, off both engines, with a way to connect each", async () => {
+test("with Antigravity alone the banner offers no move: a role never lands on Gemini from the accounts, and the way to connect each engine stays on its rows", async () => {
   routeRoles();
   const asked: RoleEngine[] = [];
   const out: EngineStatus = { connected: false, account: null };
   const host = await mount({ claude: out, codex: out, antigravity: ready }, "table", (engine) => asked.push(engine));
-  const rows = Array.from(host.querySelectorAll("[data-mapping-group]:not([data-mapping-group=rare]) [data-mapping-row]")).length;
-  expect(rows).toBeGreaterThan(0);
-  /* An engine is signed in, so the table does not say to connect one first. */
+  /* An engine is signed in, so the table does not say to connect one first, and it offers nothing to move. */
   expect(host.textContent).not.toContain("Connect an engine first.");
-  const roles = catalog("claude");
-  /* The curator and Legatus are roles of the catalogue that the mapping does not list: each has its own setting. */
-  const all = roles.flatMap((role) => [role.id as string, ...Object.keys(role.variants ?? {}).map((variant) => `${role.id}:${variant}`)]).filter((id) => id !== "curator" && id !== "legatus");
-  const moving = all.filter((id) => id !== "visual-critic" && id !== "orchestrator");
-  const banner = host.querySelector("[data-mapping-banner]")!;
-  expect(banner.querySelector("p")!.textContent).toBe(`${moving.length} roles run on Claude and Codex, which are not connected. A stage on one of them will be refused at launch.`);
-  expect(Array.from(banner.querySelectorAll("button")).map((button) => button.textContent)).toEqual(["Move them to Antigravity", "Connect Claude", "Connect Codex", "Leave as is"]);
-  await act(async () => { (banner.querySelector("[data-mapping-banner-connect=codex]") as HTMLElement).click(); });
-  expect(asked).toEqual(["codex"]);
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.querySelector("[data-mapping-move]")).toBeNull();
+  const claudeAction = host.querySelector<HTMLButtonElement>("[data-mapping-connect=claude]")!;
+  await act(async () => { claudeAction.click(); });
+  expect(asked).toEqual(["claude"]);
+  expect(dom.calls.filter((call) => call.method === "PUT")).toEqual([]);
+});
 
+test("the banner's move between Claude and Codex writes at once, with no confirmation and no Antigravity row", async () => {
+  routeRoles();
+  const host = await mount({ claude: ready, codex: absent, antigravity: ready });
+  const banner = host.querySelector("[data-mapping-banner]")!;
+  expect(banner.querySelector("[data-mapping-move]")!.textContent).toBe("Move them to Claude");
   await act(async () => { (banner.querySelector("[data-mapping-move]") as HTMLElement).click(); await settle(); });
-  const write = dom.calls.find((call) => call.method === "PUT")!.body as { overrides: Record<string, { config?: { engine: string }; variants?: Record<string, { engine: string }> }> };
-  const written = Object.entries(write.overrides).flatMap(([id, entry]) => [...("config" in entry ? [[id, entry.config!] as const] : []), ...Object.entries(entry.variants ?? {}).map(([variant, config]) => [`${id}:${variant}`, config] as const)]);
-  expect(written.map(([id]) => id).sort()).toEqual([...moving].sort());
-  expect(written.every(([, config]) => config.engine === "antigravity")).toBe(true);
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
+  const write = dom.calls.find((call) => call.method === "PUT")!.body as { confirmAntigravity?: unknown; overrides: Record<string, { config?: { engine: string }; variants?: Record<string, { engine: string }> }> };
+  expect(write.confirmAntigravity).toBeUndefined();
+  const engines = Object.values(write.overrides).flatMap((entry) => [...(entry.config ? [entry.config.engine] : []), ...Object.values(entry.variants ?? {}).map((config) => config.engine)]);
+  expect(engines.length).toBeGreaterThan(0);
+  expect(engines.every((engine) => engine === "claude")).toBe(true);
+});
+
+/* The operator's incident (2026-12-09): a builder row became Antigravity with nobody asking for it. */
+test("a stale quota reading on an engine the move leaves or lands on withholds the banner; a current one offers it", async () => {
+  routeRoles();
+  for (const [name, statuses, offered] of [
+    ["current", { claude: ready, codex: absent }, true],
+    ["landing engine stale", { claude: { connected: true, stale: true, account: null }, codex: absent }, false],
+    ["leaving engine stale", { claude: ready, codex: { connected: false, stale: true, account: null } }, false],
+  ] as const) {
+    const host = await mount(statuses);
+    expect(`${name}: ${host.querySelector("[data-mapping-banner]") !== null}`).toBe(`${name}: ${offered}`);
+    expect(host.querySelector("[data-mapping-move]") !== null).toBe(offered);
+    await act(async () => mounted!.root.unmount());
+    mounted!.host.remove();
+    mounted = null;
+  }
+});
+
+test("choosing Antigravity for a row asks first, naming the row and Gemini, and writes nothing until the person confirms", async () => {
+  routeRoles();
+  const host = await mount({ claude: ready, codex: ready, antigravity: ready });
+  await act(async () => { segment(host, "builder", "antigravity").click(); await settle(); });
+  const confirm = host.querySelector("[data-mapping-agy-confirm]")!;
+  expect(confirm.getAttribute("role")).toBe("alertdialog");
+  expect(confirm.textContent).toContain("Antigravity (Gemini)");
+  expect(confirm.querySelector("[data-mapping-agy-rows]")!.textContent).toStartWith("Roles: ");
+  expect(Array.from(confirm.querySelectorAll("button")).map((button) => button.textContent)).toEqual(["Move to Gemini", "Keep as is"]);
+  /* Keep as is takes the focus, so a stray Enter confirms nothing. */
+  expect(document.activeElement).toBe(confirm.querySelector("[data-mapping-agy-no]"));
+  expect(dom.calls.filter((call) => call.method === "PUT")).toEqual([]);
+
+  await act(async () => { (confirm.querySelector("[data-mapping-agy-no]") as HTMLElement).click(); await settle(); });
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
+  expect(dom.calls.filter((call) => call.method === "PUT")).toEqual([]);
+  expect(segment(host, "builder", "antigravity").getAttribute("aria-checked")).toBe("false");
+
+  await act(async () => { segment(host, "builder", "antigravity").click(); await settle(); });
+  await act(async () => { (host.querySelector("[data-mapping-agy-yes]") as HTMLElement).click(); await settle(); });
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
+  const puts = dom.calls.filter((call) => call.method === "PUT");
+  expect(puts).toHaveLength(1);
+  expect(puts[0]!.body).toMatchObject({ confirmAntigravity: ["builder"], overrides: { builder: { config: { engine: "antigravity" } } } });
+});
+
+test("an effort change on a row already on Antigravity, and leaving it, need no confirmation", async () => {
+  builderEngine = "antigravity";
+  routeRoles();
+  const host = await mount({ claude: ready, codex: ready, antigravity: ready });
+  /* The row is on Antigravity already: its effort writes at once, with nothing to confirm. */
+  const effort = host.querySelectorAll<HTMLSelectElement>("[data-mapping-row='builder'] select")[1]!;
+  const next = Array.from(effort.options).map((option) => option.value).find((value) => value !== effort.value)!;
+  await act(async () => { effort.value = next; effort.dispatchEvent(new Event("change", { bubbles: true })); await settle(); });
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  expect((dom.calls.find((call) => call.method === "PUT")!.body as { confirmAntigravity?: unknown }).confirmAntigravity).toBeUndefined();
+  /* Leaving Antigravity needs nothing either. */
+  await act(async () => { segment(host, "builder", "claude").click(); await settle(); });
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(2);
 });
 
 test("with no engine signed in the table offers no move and says to connect one first", async () => {

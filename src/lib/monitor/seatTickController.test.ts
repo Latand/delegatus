@@ -1424,7 +1424,8 @@ describe("seat authentication recovery through production seams", () => {
       const beforeFailure = new Date(AUTH_TS - MINUTE);
       fs.utimesSync(credentials, beforeFailure, beforeFailure);
     }
-    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT })) };
+    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT,
+      ...(account.id === b.id ? { fallback: true } : {}) })) };
     seedAccountSource(BINDINGS_SOURCE, binding);
     // The current account migration tombstones the legacy JSON path. Both
     // that directory and the durable binding rows must remain untouched.
@@ -1455,8 +1456,8 @@ describe("seat authentication recovery through production seams", () => {
       registry.recordQuotaObservation({ engine, accountId, authenticated: true,
         authCheckedAt: new Date(now).toISOString(), observedAt: new Date(now).toISOString(), bootId: "auth-fixture",
         limits: engine === "claude"
-          ? { session: { usedPercent, resetsAt: Math.floor(now / 1000) + 3600 }, weekly: null, plan: "max", capturedAt: Math.floor(now / 1000) }
-          : { session: { usedPercent, resetsAt: Math.floor(now / 1000) + 3600, windowMinutes: 300 }, weekly: null, plan: "pro", capturedAt: Math.floor(now / 1000) },
+          ? { session: { usedPercent, resetsAt: Math.floor(now / 1000) + 3600 }, weekly: { usedPercent, resetsAt: Math.floor(now / 1000) + 7200 }, plan: "max", capturedAt: Math.floor(now / 1000) }
+          : { session: { usedPercent, resetsAt: Math.floor(now / 1000) + 3600, windowMinutes: 300 }, weekly: { usedPercent, resetsAt: Math.floor(now / 1000) + 7200 }, plan: "pro", capturedAt: Math.floor(now / 1000) },
         provenance: { source: "live", reason: null, staleSince: null } });
     };
     capacity(a.id, 5); capacity(b.id, 20);
@@ -1475,7 +1476,15 @@ describe("seat authentication recovery through production seams", () => {
       spawn: async (body) => {
         spawns.push(body);
         expect(body.accountId).toBe(b.id);
-        return { status: 200, body: { ok: true, conversationId: successor.id, path: successorPath } };
+        const begun = registry.beginSpawnRequest({ engine, cwd: dir, transport: "structured", accountId: b.id,
+          explicitProject: PROJECT, role: "orchestrator", clientAttemptId: String(body.clientAttemptId),
+          conversationId: successor.id, launchProfile: emptyLaunchProfile({ cwd: dir, model: engine === "claude" ? "opus" : "gpt-6-astra", title: "Authentication successor" }) });
+        if (begun.kind !== "created") throw new Error("expected an admitted auth-rotation receipt");
+        const launchId = begun.receipt.launchId;
+        registry.settleSpawn(launchId, { key: { engine, sessionId: `auth-successor-${spawns.length}` }, artifactPath: successorPath,
+          cwd: dir, accountId: b.id, launchProfile: begun.receipt.launchProfile, status: "live", host: null,
+          claimEpoch: 0, claimOwner: null, pendingAction: null });
+        return { status: 200, body: { ok: true, conversationId: successor.id, path: successorPath, launchId } };
       },
       deliver: async () => ({ ok: true, outcome: "delivered" }),
       conversationTarget: productionSeatCommandDependencies.conversationTarget,
@@ -2279,6 +2288,18 @@ describe("seat authentication recovery through production seams", () => {
     });
   });
 
+  test("authentication recovery activates an allowed fallback at 97% usage", async () => {
+    await authFixture(true, async f => {
+      f.capacity(f.b.id, 97);
+      await f.check();
+      expect(f.row().authIncident?.rotation.state).toBe("rotated");
+      expect(f.seat().seatEpoch).toBe(f.original.seatEpoch + 1);
+      expect(f.registry.spawnReceiptForClientAttempt(f.seat().intent.clientRequestId)?.accountId).toBe(f.b.id);
+      expect(f.reports().map(report => report.class)).toEqual(["status"]);
+      expect(f.cards().every(card => card.status === "done")).toBe(true);
+    });
+  });
+
   test("none allowed parks once, names the outside account and resumes after re-login without stale reopening", async () => {
     await authFixture(false, async (f) => {
       expect((await f.check())?.delivery?.outcome).toBe("seat-auth-failed");
@@ -2476,9 +2497,14 @@ describe("seat authentication recovery through production seams", () => {
 
   test("an allowed alternative without capacity parks without widening the binding", async () => {
     await authFixture(true, async (f) => {
-      f.capacity(f.b.id, 100); await f.check(); await f.check();
+      f.capacity(f.b.id, 100);
+      const checked = await f.check();
+      await f.check();
       expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
       expect(f.spawns).toHaveLength(0); expect(f.rig.sent).toHaveLength(0);
+      expect(f.seat().conversationId).toBe(f.original.conversationId);
+      expect(checked?.detail).toContain("no other allowed account has capacity");
+      expect(f.cards()[0]?.text).toContain("вільним лімітом немає");
       expect(f.reports()).toHaveLength(1); f.unchangedBinding();
     });
   });
@@ -2968,7 +2994,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.cards()[0]?.status).toBe("inbox");
       expect((await f.restartAuthentication()).authIncident?.conversationId).toBe(f.original.conversationId!);
       f.command.launchSettlement = () => ({ kind: "failed", error: "fixture asynchronous launch failure" });
-      expect(reconcileActiveOrchestratorSeat(PROJECT, f.command)?.restored?.conversationId).toBe(f.original.conversationId);
+      expect((await reconcileActiveOrchestratorSeat(PROJECT, f.command))?.restored?.conversationId).toBe(f.original.conversationId);
       expect(f.seat().seatEpoch).not.toBe(f.original.seatEpoch);
       await f.check(); await f.check();
       expect(f.rig.sent).toHaveLength(0);
@@ -3000,7 +3026,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(lost).toBe(true); expect(f.row().authIncident?.rotation.state).toBe("pending");
       f.command.launchSettlement = () => ({ kind: "failed", error: "fixture asynchronous launch failure" });
-      expect(reconcileActiveOrchestratorSeat(PROJECT, f.command)?.restored?.conversationId).toBe(f.original.conversationId);
+      expect((await reconcileActiveOrchestratorSeat(PROJECT, f.command))?.restored?.conversationId).toBe(f.original.conversationId);
       if (trimHistory) {
         const { beginOrchestratorSeatIntent, failOrchestratorSeatIntent, ORCHESTRATOR_SEAT_HISTORY_CAP } = await import("@/lib/orchestrator/seats");
         for (let index = 0; index < ORCHESTRATOR_SEAT_HISTORY_CAP; index++) {
@@ -3027,7 +3053,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(f.row().authIncident?.rotation.state).toBe("rotated"); expect(f.cards()[0]?.status).toBe("inbox");
       f.command.resolvedConversation = resolved;
-      reconcileActiveOrchestratorSeat(PROJECT, f.command);
+      await reconcileActiveOrchestratorSeat(PROJECT, f.command);
       await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.cards()[0]?.status).toBe("done");
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
