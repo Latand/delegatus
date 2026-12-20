@@ -829,6 +829,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
     return read(key);
   });
   const client = { operationStatus: async (id: string) => journal.operationResult(id),
+    launchDispatchEvidence: async (id: string, launch: string, message: string) => journal.launchDispatchEvidence(id, launch, message),
     snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
   } as import("@/lib/runtime/client").RuntimeHostClient;
   const durable = defaultPipelinePorts({ spawnRecoveryClient: () => client,
@@ -890,6 +891,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
       const journal = new RuntimeJournal(process.env.LLV_TEST_RETRY_JOURNAL, { structuredHosts: true });
       setAgentRegistryForTests(registry); registerPipelineTick(async () => {});
       const client = { operationStatus: async id => journal.operationResult(id),
+        launchDispatchEvidence: async (id, launch, message) => journal.launchDispatchEvidence(id, launch, message),
         snapshot: async () => journal.snapshot(), events: async after => journal.replay(after) };
       const result = await patchPipeline(loadPipelines()[0].id, { action: "retry-stage" }, {
         ...defaultPipelinePorts({ spawnRecoveryClient: () => client }),
@@ -969,6 +971,7 @@ test.each(["pre-host", "fenced-first-message"].flatMap(mode => [false, true].map
     : DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR;
   const client = {
     operationStatus: async (id: string) => journal.operationResult(id),
+    launchDispatchEvidence: async (id: string, launch: string, message: string) => journal.launchDispatchEvidence(id, launch, message),
     snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
   } as import("@/lib/runtime/client").RuntimeHostClient;
   try {
@@ -1064,6 +1067,7 @@ async function retainedClaimedPark(mode: "prepublication" | "first-message", cou
     }
     savePipelines([f.lane]);
     const client = { operationStatus: async (id: string) => journal.operationResult(id),
+      launchDispatchEvidence: async (id: string, launch: string, message: string) => journal.launchDispatchEvidence(id, launch, message),
       snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
     } as import("@/lib/runtime/client").RuntimeHostClient;
     const ports = defaultPipelinePorts({ spawnRecoveryClient: () => client });
