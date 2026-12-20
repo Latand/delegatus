@@ -338,7 +338,7 @@ test("an owner run that settles between binding and HTTP admission queues nothin
     dropRun("owner-settles");
     const response = await orchestratorPOST(routeRequest(undefined, body, headers));
     refusal = { status: response.status, ...(await response.json()) };
-    throw new Error(String(refusal.error));
+    throw new Error(String(refusal?.error));
   });
   expect(await tools.service.callTool("send_message_to_orchestrator", linkArgs("owner-settles"))).toMatchObject({ ok: false });
   expect(tools.bodies).toHaveLength(1);
