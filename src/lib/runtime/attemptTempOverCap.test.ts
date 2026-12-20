@@ -145,7 +145,7 @@ test("over the cap, every existing proof still keeps its root", async () => {
   const directories = {} as Record<typeof cases[number], string>;
   for (const name of cases) directories[name] = f.make(name, f.lane(`lane-${name}`, 5, name === "open" ? "paused" : "completed"));
   f.processes.push({ pid: 41, namespace: null, stamped: false, cwd: directories.live, paths: [directories.live] });
-  f.processes.push({ pid: 42, namespace: null, stamped: false, paths: [f.repo], references: [`--input=${directories.argv}/payload`] });
+  f.processes.push({ pid: 42, namespace: null, stamped: false, cwd: f.repo, paths: [f.repo], references: [`--input=${directories.argv}/payload`] });
   plantKeepMarker(path.join(directories.keep, ".delegatus-keep"));
   const git = path.join(directories.git, "export", ".git");
   fs.mkdirSync(path.join(git, "objects"), { recursive: true }); fs.mkdirSync(path.join(git, "refs"));

@@ -1,4 +1,4 @@
-import { expect, jest, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, mock, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { accountManager } from "@/lib/accounts/manager";
 import { procBackend } from "@/lib/proc";
@@ -11,13 +11,31 @@ import { setRelaySwitch } from "./switches";
 import { assertStructuredTextEnvelope, MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import type { OwnerRunPorts } from "./ownerRun";
 
+// A test that times out never reaches its own `finally`; a fake clock or spy
+// left behind would stall every later deadline in this file.
+afterEach(() => { mock.restore(); jest.useRealTimers(); setSystemTime(); });
+
 // Hold the real ledger lock under a live owner. Only the request clock and
 // timer scheduler advance; contention does not depend on machine speed.
-function holdLedger() {
+// Only contention with that hold counts: the runner's own concurrent async
+// writes also meet each other at the lock, before the fixture holds it.
+// The runner's own write can be between awaits inside the lock, so the hold
+// waits for it without timers.
+let fixtureHolds = false;
+async function holdLedger() {
   const lock = `${externalRelayFile("runs")}.lock`;
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, identity: procBackend.processIdentity(process.pid) }), { flag: "wx" });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, identity: procBackend.processIdentity(process.pid) }), { flag: "wx" });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 5000) throw error;
+      await fs.promises.stat(process.cwd());
+    }
+  }
+  fixtureHolds = true;
   let released = false;
-  const release = () => { if (!released) { released = true; fs.unlinkSync(lock); } };
+  const release = () => { if (!released) { released = true; fixtureHolds = false; fs.unlinkSync(lock); } };
   return release;
 }
 
@@ -27,7 +45,7 @@ function requestClock() {
   const open = fs.openSync;
   const probe = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
     try { return open(...args); }
-    catch (error) { if (args[0] === `${externalRelayFile("runs")}.lock`) contended = true; throw error; }
+    catch (error) { if (fixtureHolds && args[0] === `${externalRelayFile("runs")}.lock`) contended = true; throw error; }
   });
   jest.useFakeTimers();
   setSystemTime(now);
@@ -74,14 +92,14 @@ for (const phase of ["renewal", "stop", "answer"] as const) test(`owner retains 
   const clock = requestClock();
   let settled = false;
   const pending = runClaimedRequest(relay, request, undefined, { leaseWorker: false, ownerPorts: {
-      launch: async () => { launches++; if (phase === "renewal") release = holdLedger();
+      launch: async () => { launches++; if (phase === "renewal") release = await holdLedger();
         return { status: 202, body: { conversationId: `conversation_contention_${phase}`, initialMessage: "delivered" } }; },
       observe: async () => {
         if (phase === "stop") return { state: "failed", turnError: "RelayStoreBusy: relay store is busy" };
-        if (phase === "answer") release = holdLedger();
+        if (phase === "answer") release = await holdLedger();
         return { state: "ended", finalText: relayReply("Готова відповідь") };
       },
-      stop: async () => { stops++; if (!release) release = holdLedger(); }, stopRetryMs: 1,
+      stop: async () => { stops++; if (!release) release = await holdLedger(); }, stopRetryMs: 1,
     } }).then(value => { settled = true; return { value }; }, error => { settled = true; return { error }; });
   try {
     await clock.drive(clock.contended);
@@ -107,7 +125,7 @@ for (const phase of ["renewal", "stop", "answer"] as const) test(`owner retains 
   }
 }, 60000);
 
-test("a reply below a long bot answer resumes the same owner conversation with only the new message", async () => {
+test("a reply below a long bot answer resumes the same owner conversation and replays its recent window", async () => {
   let launches = 0, continuations = 0;
   const delivered: string[] = [];
   const service = await startTestRelay((req, body) => {
@@ -139,14 +157,19 @@ test("a reply below a long bot answer resumes the same owner conversation with o
     continue: async (turn, prompt) => {
       continuations++; expect(turn.conversationId).toBe("conversation_bounded_chain");
       assertStructuredTextEnvelope(prompt);
-      expect(JSON.parse(prompt.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)![1]!))
-        .toEqual([{ ...next, sent_at_local: expect.any(String), text: undefined, text_reference: "owner_request.text" }]);
+      // A continuation replays the recent window and reply chain even when the
+      // conversation already saw those rows; the trigger's text travels once.
+      expect(JSON.parse(prompt.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)![1]!)).toEqual([
+        { ...root, sent_at_local: expect.any(String) }, { ...parent, sent_at_local: expect.any(String) },
+        { ...next, sent_at_local: expect.any(String), text: undefined, text_reference: "owner_request.text" }]);
       expect(JSON.parse(prompt.match(/<owner_request>\n([\s\S]*?)\n<\/owner_request>/)![1]!))
         .toEqual({ message_id: next.id, text: next.text, request_text: followup.input.request_text });
       expect(JSON.parse(prompt.match(/<owner_instructions>\n([\s\S]*?)\n<\/owner_instructions>/)![1]!))
         .toBe(followup.input.owner_instructions);
-      return { ok: true, structured: true, target: turn.conversationId!, outcome: "delivered", operationId: "bounded-chain-reply",
-        receipt: { operationId: "bounded-chain-reply", idempotencyKey: "bounded-chain-reply", conversationId: turn.conversationId!,
+      // The receipt answers this turn's own continuation operation.
+      const operationId = turn.continuation!.operationId;
+      return { ok: true, structured: true, target: turn.conversationId!, outcome: "delivered", operationId,
+        receipt: { operationId, idempotencyKey: operationId, conversationId: turn.conversationId!,
           kind: "send", status: "delivered", at: "2026-11-04T00:00:00Z", revision: 1 } };
     },
     observe: async () => ({ state: "ended" as const, finalText: relayReply(continuations ? "Висновок пояснено" : parent.text) }),

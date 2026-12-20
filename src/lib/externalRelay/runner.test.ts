@@ -1426,6 +1426,7 @@ for (const engine of ["codex", "claude"] as const)
     const script = stub(engine === "codex"
       ? `await Bun.stdin.text();console.log(JSON.stringify({type:'item.started',item:{type:'command_execution',command:'false'}}));await Bun.sleep(5000);`
       : `await Bun.stdin.text();console.log(JSON.stringify({type:'system',subtype:'init',tools:['StructuredOutput','Bash'],mcp_servers:[]}));await Bun.sleep(5000);`);
+    const journal = spyOn(console, "info").mockImplementation(() => {});
     const start = Date.now();
     try {
       const paired = relay(`${server.origin}/v1`);
@@ -1434,11 +1435,16 @@ for (const engine of ["codex", "claude"] as const)
         ...sampleRequest, request_id: `rq_violation_${engine}`,
       }, undefined, { command: script });
       expect(outcome).toMatchObject({ outcome: "failed", reason: "profile_violation" });
+      const finished = journal.mock.calls.find(([label]) => label === "External relay request finished");
+      expect(JSON.parse(String(finished?.[1]))).toMatchObject({
+        profileViolation: engine === "codex" ? "unexpected Codex item" : "unexpected Claude tools",
+      });
       expect(completions).toHaveLength(1);
       expect(Date.now() - start).toBeLessThan(4000);
       expect(readRunLedger().runs).toEqual([]);
       expect(runningCount(paired.id, "target_1")).toBe(0);
     } finally {
+      journal.mockRestore();
       await server.close();
     }
   });
@@ -5708,6 +5714,58 @@ for (const scenario of ["public", "loopback-dns", "private-redirect"] as const) 
     expect(readAnswerRecord(paired.id, "target_1", `page_${engine}_${scenario}`)?.profile).toMatchObject({ pageRead: true });
     expect(readAnswerRecord(paired.id, "target_1", `page_${engine}_${scenario}`)?.toolCalls?.[0]).toMatchObject({ local: true, status: scenario === "public" ? "ok" : "denied" });
   } finally { await service.close(); page.closeAllConnections(); await new Promise<void>(resolve => page.close(() => resolve())); }
+});
+
+test.each(["codex", "claude"] as const)("%s answers a large chained group request using the advertised local reader", async engine => {
+  setRelaySwitch("chain_conversations", true);
+  const completions: unknown[] = [], reads: string[] = [];
+  const service = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: completions.length ? "accepted" : "ok" } };
+  });
+  const paired = relay(`${service.origin}/v1`);
+  paired.targets[0]!.engine = engine;
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  const request = { ...sampleRequest, request_id: `group_page_${engine}`, chat: { key: "group-page-fixture", type: "group" },
+    input: { ...sampleRequest.input, requester: { ...contextRequest.input.requester, is_admin: false, can_restrict_members: false },
+      documents: Array.from({ length: 5 }, (_, i) => ({ title: String(i), text: "x".repeat(13600) })) } };
+  // Select a reader from the structured catalogue and the actual CLI schema.
+  // Without a matching reader the native open cannot prove its URL.
+  const script = stub(`
+    const p = await Bun.stdin.text(), args = process.argv;
+    const arg = name => args[args.indexOf(name) + 1];
+    const codex = args.includes('--output-schema');
+    const emit = event => console.log(JSON.stringify(event));
+    if (!codex) emit({type:'system',subtype:'init',session_id:arg(args.includes('--resume')?'--resume':'--session-id'),
+      tools:['StructuredOutput','WebSearch'],mcp_servers:[]});
+    const schema = codex ? await Bun.file(arg('--output-schema')).json() : JSON.parse(arg('--json-schema'));
+    const section = name => JSON.parse(p.split('<'+name+'>\\n')[1]?.split('\\n</'+name+'>')[0] ?? '[]');
+    const [page] = section('tool_results');
+    let answer = {action:'reply',text:page?.output ?? 'unchecked',reply_to:null,calls:[]};
+    if (!page) {
+      const reader = section('tools').find(t => t.mode==='direct' && t.effect==='read' &&
+        t.parameters?.properties?.url && schema.properties.calls.items.properties.tool.enum.includes(t.name));
+      if (reader) answer = {action:'call',text:'',reply_to:null,calls:[
+        {tool:reader.name,arguments:JSON.stringify({url:'https://example.org/page'}),cursor:null}]};
+      else if (codex) emit({type:'item.completed',item:{type:'web_search',action:{type:'open_page'}}});
+      else emit({type:'assistant',message:{content:[{type:'tool_use',name:'WebFetch'}]}});
+    }
+    if (codex) await Bun.write(arg('--output-last-message'),JSON.stringify(answer));
+    else emit({type:'result',subtype:'success',structured_output:answer});
+  `);
+  try {
+    const completion = await runClaimedRequest(paired, request, undefined, { command: script,
+      pageReader: { ...createPageReader(), async readPublicPage(url) {
+        reads.push(url);
+        return { status: "ok", output: "Checked", truncated: false };
+      } } });
+    expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Checked" } });
+    expect(completions).toHaveLength(1);
+    expect(reads).toEqual(["https://example.org/page"]);
+    const record = readAnswerRecord(paired.id, request.target_id, request.request_id);
+    expect(record?.chain?.promptBytes).toBeGreaterThan(68000);
+    expect(record?.toolCalls).toMatchObject([{ tool: "read_page", local: true, status: "ok" }]);
+  } finally { setRelaySwitch("chain_conversations", false); await service.close(); }
 });
 
 for (const engine of ["codex", "codex-cloud"] as const)

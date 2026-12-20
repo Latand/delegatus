@@ -1,16 +1,20 @@
 /* Real controller fallback + RuntimeJournal, with the production liveness reader. */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError, setAgentRegistryForTests, type StructuredSetupCleanupEvidence } from "@/lib/agent/registry";
 import { registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
-import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { agentLivenessSnapshot, productionLivenessSources, livenessRecordIsLive } from "@/lib/lifecycle/liveness";
 import { bindStructuredDeliveryQueue, settleHostlessSessionProjections } from "@/lib/runtime/structuredDeliveryController";
 import { FakeEngineHost } from "@/lib/runtime/fixtures/fakeEngineHost";
+import { spawnManagedEngine } from "@/lib/runtime/agentSignalSandbox";
+import { CodexSocketTransport } from "@/lib/runtime/codexSocketTransport";
+import { withStructuredSetupCustody } from "@/lib/runtime/structuredSetupCustody";
+import { captureStructuredSetupCleanupTree, mergeStructuredSetupCleanupEvidence } from "@/lib/runtime/structuredSpawn";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { RuntimeEventInput, RuntimeHostAxis, RuntimeSession, RuntimeTurnAxis } from "@/lib/runtime/contracts";
 import type { Pipeline, PipelineCursorState } from "@/lib/pipelines/types";
@@ -19,6 +23,7 @@ import { RuntimeJournal } from "../../runtime-host/journal";
 import type { SessionHostMetadata } from "../../runtime-host/journalSessionMetadata";
 import { ownerCensusReader, productionDeps } from "./instance";
 import { probeQuiet, type QuietPorts } from "./quiet";
+import { launchSetupRefusal } from "./service";
 import type { Snapshot } from "./types";
 
 const snapshot = { busy: null, processes: { web: { state: "healthy" }, runtimeHost: { state: "healthy" } } } as Snapshot;
@@ -108,14 +113,19 @@ test.each(["live", "unverified", "unrecorded", "cancelled", "missing-boot-epoch"
   f.registry.beginStructuredHostSetup(launchId, admissionOwner!, Date.now());
   const helper = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
   try {
+    let cleanup: StructuredSetupCleanupEvidence | undefined;
     if (kind === "cancelled") f.registry.recordStructuredHostSetupWaiter(launchId, admissionOwner!, captureProcessIdentity(helper.pid));
     else {
       const identity = captureProcessIdentity(helper.pid, undefined, kind === "unverified" ? null : undefined);
       if (kind === "missing-boot-epoch") delete identity.bootEpoch;
       if (kind === "other-pid-namespace") identity.bootEpoch = identity.bootEpoch!.replace(/:pidns:.+$/, ":pidns:other");
       f.registry.recordStructuredHostSetup(launchId, admissionOwner!, kind === "unrecorded" ? undefined : identity);
+      if (kind === "live" || kind === "unverified") cleanup = captureStructuredSetupCleanupTree([identity]);
     }
-    f.registry.failStructuredSpawn(launchId, kind === "cancelled" ? "stage activation cancelled before dispatch" : "launch setup interrupted", { announce: false });
+    f.registry.failStructuredSpawn(launchId, kind === "cancelled" ? "stage activation cancelled before dispatch" : "launch setup interrupted", {
+      announce: false,
+      ...(cleanup ? { releaseSetupOwner: admissionOwner!, setupCleanupEvidence: cleanup } : {}),
+    });
     const p = ports(f.journal);
     p.pipelines = () => [stage({ launchId, conversationId }, "needs_decision", "spawning")];
     await p.reconcileLaunchSetup!(Date.now() + 1_000);
@@ -127,7 +137,7 @@ test.each(["live", "unverified", "unrecorded", "cancelled", "missing-boot-epoch"
     helper.kill("SIGKILL");
     await helper.exited;
     await p.reconcileLaunchSetup!(Date.now() + 1_000);
-    const unconfirmed = ["unrecorded", "missing-boot-epoch", "other-pid-namespace"].includes(kind);
+    const unconfirmed = ["unverified", "unrecorded", "missing-boot-epoch", "other-pid-namespace"].includes(kind);
     expect(p.launchSetupBlocker!()).toBe(unconfirmed ? launchId : null);
     expect(f.registry.spawnReceipt(launchId)!.hostSetup!.cleanupConfirmed).toBe(unconfirmed ? undefined : true);
     expect(await probeQuiet(snapshot, p, Date.now(), true, "live")).toMatchObject({ quiet: !unconfirmed });
@@ -180,6 +190,10 @@ test("a dead detached waiter cannot confirm cleanup while exec evidence is missi
     await p.reconcileLaunchSetup!(Date.now() + 1_000);
     expect(engine.exitCode).toBeNull();
     expect(p.launchSetupBlocker!()).toBe(launchId);
+    const refusal = launchSetupRefusal(launchId, p);
+    expect(refusal).toContain(`launch ${launchId}, owned by spawn`);
+    expect(refusal).toContain("Check the original spawn result for this launch ID.");
+    expect(refusal).toContain("Retry the deploy after setup settles.");
     expect(registry.spawnReceipt(launchId)!.hostSetup!.cleanupConfirmed).toBeUndefined();
     expect(registry.confirmStructuredHostSetupCleanup(launchId, admissionOwner!)).toBe(false);
     expect(registry.spawnReceipt(launchId)!.hostSetup!.cleanupConfirmed).toBeUndefined();
@@ -203,6 +217,168 @@ test("a dead detached waiter cannot confirm cleanup while exec evidence is missi
     registry.close();
   }
 });
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0).each([
+  ["verified", "stdio"], ["verified", "socket"], ["surviving", "socket"],
+] as const)(
+  "a guarded fallback refuses custody before exec acknowledgement with a %s setup tree (%s)", async (kind, transport) => {
+    const at = Date.parse("2026-01-01T00:00:00Z");
+    const filename = join(f.dir, "fallback-registry.json");
+    const options = { sqliteMode: "sqlite", now: () => at } as const;
+    let registry = new AgentRegistry(filename, undefined, undefined, options);
+    const ownerProcess = Bun.spawn(["sleep", "60"]);
+    const owner = captureProcessIdentity(ownerProcess.pid);
+    const holder = registryLockHolder(join(f.dir, "fallback-registry.sqlite"));
+    const survivorFile = join(f.dir, "survivor");
+    let survivor: ProcessIdentity | undefined;
+    try {
+      const pipeline = { id: "fixture-lane", stageId: "review" };
+      const { receipt: { launchId } } = beginLegacySpawnFixture(registry, {
+        engine: "codex", cwd: f.dir, transport: "structured", clientAttemptId: "guarded-fallback-custody",
+        memberships: [{ kind: "pipeline", containerId: pipeline.id, stageId: pipeline.stageId, stageOrder: 1,
+          role: "reviewer", slot: "review:2", round: 2, parentConversationId: null }],
+      });
+      registry.agentStateWrite(file => { file.receipts[launchId]!.admissionOwner = owner; });
+      registry.beginStructuredHostSetup(launchId, owner, at);
+
+      const bin = join(f.dir, "bin");
+      mkdirSync(bin);
+      const python = Bun.which("python3")!;
+      // Omitting bubblewrap from PATH makes the real launcher take its guarded
+      // fallback. The companion leaves one identifiable detached setup child.
+      writeFileSync(join(bin, "python3"), `#!${python}
+import os, subprocess, sys
+${kind === "surviving" ? `child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+with open(${JSON.stringify(survivorFile)}, "w") as marker:
+    marker.write(str(child.pid))` : ""}
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+`, { mode: 0o700 });
+      const env: NodeJS.ProcessEnv = { ...process.env, PATH: bin, TMPDIR: f.dir };
+      delete env.LLV_GATE_SLOT_LEASE;
+      delete env.LLV_SIGNAL_SANDBOX;
+      const engineMarker = join(f.dir, "engine-ran");
+      const evidence: StructuredSetupCleanupEvidence = { cleanupIncomplete: true };
+      let waiter: ProcessIdentity | undefined;
+      let launcher: ProcessIdentity | undefined;
+      const args = ["-c", 'printf ran > "$1"', "sh", engineMarker];
+      const assertCurrent = () => {};
+      const start = async () => {
+        if (transport === "stdio") return spawnManagedEngine("/bin/sh", args, { env, detached: true },
+          null, undefined, env, undefined, assertCurrent);
+        // Keep the socket address short without moving the isolated fixture.
+        const directory = openSync(f.dir, "r");
+        const home = process.env.HOME;
+        process.env.HOME = `/proc/${process.pid}/fd/${directory}`;
+        try {
+          return await CodexSocketTransport.launch("/bin/sh", args, { env, detached: true }, undefined,
+            (command, argv, options, base) => spawnManagedEngine(command, argv, options, null, undefined, env, base, assertCurrent));
+        } finally {
+          if (home === undefined) delete process.env.HOME;
+          else process.env.HOME = home;
+          closeSync(directory);
+        }
+      };
+      const error = await withStructuredSetupCustody({
+        beforeExec: () => registry.recordStructuredHostSetup(launchId, owner),
+        record: native => registry.recordStructuredHostSetup(launchId, owner, native),
+        recordWaiterOffLoop: async native => {
+          waiter = native;
+          registry.recordStructuredHostSetupWaiter(launchId, owner, native);
+        },
+        recordOffLoop: async native => {
+          launcher = native;
+          if (kind === "surviving") survivor = captureProcessIdentity(Number(readFileSync(survivorFile, "utf8")));
+          const scratch = readdirSync(f.dir, { withFileTypes: true })
+            .find(entry => entry.isDirectory() && entry.name.startsWith("delegatus-signal-"));
+          expect(scratch).toBeDefined();
+          const directory = join(f.dir, scratch!.name);
+          expect(JSON.parse(readFileSync(join(directory, "ready.json"), "utf8"))).toMatchObject({ boundary: "off", execAck: true });
+          await holder.hold();
+          try {
+            expect(existsSync(join(directory, "exec.json"))).toBe(false);
+            expect(registry.spawnReceipt(launchId)!.hostSetup).toMatchObject({
+              execPermitGranted: true, processes: [waiter!],
+            });
+            registry.recordStructuredHostSetup(launchId, owner, native);
+          } catch (failure) {
+            expect(existsSync(join(directory, "exec.json"))).toBe(false);
+            evidence.refused = [{ identity: native, engine: true }];
+            throw failure;
+          } finally { await holder.release(); }
+        },
+        execAckWithheld: roots => { evidence.execAckWithheld = [...roots]; },
+      }, start).then(() => null, failure => failure as Error);
+      expect(error).toBeInstanceOf(Error);
+      const cause = transport === "socket" ? error!.cause : error;
+      expect(cause).toBeInstanceOf(RegistryWriterBusyError);
+      expect(cause).toMatchObject({ label: "spawn.setup-custody" });
+      for (let failure: unknown = error; failure instanceof Error; failure = failure.cause) {
+        const cleanup = (failure as Error & { structuredSetupCleanupEvidence?: StructuredSetupCleanupEvidence }).structuredSetupCleanupEvidence;
+        if (cleanup) mergeStructuredSetupCleanupEvidence(evidence, cleanup);
+      }
+      expect(existsSync(engineMarker)).toBe(false);
+      expect(processIdentityStatus(waiter!)).toBe("dead");
+      expect(processIdentityStatus(launcher!)).toBe("dead");
+      if (kind === "verified") {
+        expect(evidence.execAckWithheld).toEqual([waiter!, launcher!]);
+      } else {
+        expect(processIdentityStatus(survivor!)).toBe("alive");
+        expect(evidence.execAckWithheld).toBeUndefined();
+        mergeStructuredSetupCleanupEvidence(evidence, captureStructuredSetupCleanupTree([waiter!, launcher!]));
+      }
+
+      // A terminal write can persist proof with an incomplete enclosing
+      // cleanup. Only reconciliation of the reopened receipt may clear it.
+      if (transport === "stdio") {
+        await registry.retainDeferredSetupFailure(registry.spawnReceipt(launchId)!, owner, error!.message, evidence);
+        registry.close();
+        registry = new AgentRegistry(filename, undefined, undefined, options);
+        expect(await registry.reconcileDeferredSetupFailures(1, () => {}))
+          .toEqual({ examined: 1, terminalized: [launchId] });
+      } else {
+        expect((await registry.failStructuredSpawnOffLoop(launchId, error!.message, {
+          announce: false, releaseSetupOwner: owner, setupCleanupEvidence: evidence,
+        })).claimed).toBe(true);
+      }
+      registry.close();
+      registry = new AgentRegistry(filename, undefined, undefined, options);
+      expect(registry.launchSetupBlocker()).toBe(launchId);
+      const refusal = launchSetupRefusal(launchId, { launchSetupPipeline: id => registry.launchSetupPipeline(id) });
+      expect(refusal).toContain(`launch ${launchId}, owned by pipeline ${pipeline.id}, stage ${pipeline.stageId}`);
+      expect(refusal).toContain("Look up this launch ID in the pipeline's stage attempts.");
+      expect(refusal).toContain("Retry the deploy after setup settles.");
+      expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", key: null, admissionOwner: owner });
+      const pendingSetup = registry.spawnReceipt(launchId)!.hostSetup!;
+      expect(pendingSetup.cleanupConfirmed).toBeUndefined();
+      if (kind === "verified") {
+        expect(pendingSetup.execProcessRecorded).toBeUndefined();
+        expect(pendingSetup.execAckWithheld).toEqual([waiter!, launcher!]);
+      } else {
+        expect(pendingSetup.cleanupTreeUnverified).toBe(true);
+      }
+      await registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
+      expect(registry.launchSetupBlocker()).toBe(launchId);
+
+      ownerProcess.kill("SIGKILL");
+      await ownerProcess.exited;
+      expect(processIdentityStatus(owner)).toBe("dead");
+      registry.close();
+      registry = new AgentRegistry(filename, undefined, undefined, options);
+      await registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
+      registry.close();
+      registry = new AgentRegistry(filename, undefined, undefined, options);
+      expect(registry.spawnReceipt(launchId)!.hostSetup!.cleanupConfirmed).toBe(kind === "verified" ? true : undefined);
+      expect(registry.launchSetupBlocker()).toBe(kind === "verified" ? null : launchId);
+      if (survivor) expect(processIdentityStatus(survivor)).toBe("alive");
+    } finally {
+      if (survivor && processIdentityStatus(survivor) === "alive") process.kill(survivor.pid, "SIGKILL");
+      if (ownerProcess.exitCode === null && ownerProcess.signalCode === null) ownerProcess.kill("SIGKILL");
+      await ownerProcess.exited;
+      await holder.close();
+      registry.close();
+    }
+  });
 
 test("the deploy census inspects its bounded lookahead and ignores inert preparations", async () => {
   const registry = new AgentRegistry(join(f.dir, "bounded-launch-registry.json"), undefined, undefined,
@@ -283,7 +459,12 @@ test.each(["unchanged", "legacy", "new-process", "published"] as const)("a faile
           receipt.admissionOwner = expectedOwner;
         }
       });
-      registry.failStructuredSpawn(launchId, "registry writer busy at spawn.setup-custody", { announce: false });
+      const cleanup = change === "legacy" ? undefined
+        : captureStructuredSetupCleanupTree(registry.spawnReceipt(launchId)!.hostSetup!.processes);
+      registry.failStructuredSpawn(launchId, "registry writer busy at spawn.setup-custody", {
+        announce: false,
+        ...(cleanup ? { releaseSetupOwner: expectedOwner, setupCleanupEvidence: cleanup } : {}),
+      });
       child.kill();
       helper.kill();
       await Promise.all([child.exited, helper.exited]);
@@ -323,7 +504,7 @@ test.each(["unchanged", "legacy", "new-process", "published"] as const)("a faile
         const current = writer.spawnReceipt(launchId)!;
         expect(current.state).toBe(change === "published" ? "completed" : "failed");
         expect(current.hostSetup!.cleanupConfirmed).toBe(change === "unchanged" || change === "legacy" ? true : undefined);
-        if (change === "unchanged") expect(current.admissionOwner?.pid).toBe(process.pid);
+        if (change === "unchanged") expect(current.admissionOwner).toBeNull();
       } finally {
         if (late) { late.kill(); await late.exited; }
         writer.close();

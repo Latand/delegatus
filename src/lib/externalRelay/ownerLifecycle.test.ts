@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { expect, jest, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test";
 import type { EphemeralAgentResult } from "@/lib/agent/ephemeral";
 import { accountManager } from "@/lib/accounts/manager";
 import { updateOperatorSettings } from "@/lib/operator/settings";
@@ -11,11 +11,39 @@ import { updateRelayStore, type PairedRelay, type RunRecord } from "./store";
 import { setRelaySwitch } from "./switches";
 import { RELAY_SERVICE_STATUS, type ExternalRelayAnswer, type ExternalRelayCompletion } from "./protocol";
 import { ownerRelayAuthorized, ownerRelayStatusReplyAuthorized } from "./ownerAuthority";
+import { OWNER_REQUEST_TIMEOUT_DETAIL } from "./requestTimeout";
 
 import { startTestRelay } from "./testRelay";
 import { cloneReceipt } from "./clone.fixture";
+import { createOwnerRunDirectory } from "./runDirectory";
 const delivery = { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: 12 };
+/** The reply an owner failure regenerates from its verified request. Saved
+ * diagnostics stay in custody and never reach the chat. */
 const publicFailureText = "Your request could not be completed. Please try again.";
+/** Relay's documented proof that it refused a send without using the key.
+ * Without it a refusal is unproven, and the clone send retries it in-call. */
+const unusedKey = (code: string) => ({ error: { code, key_state: "unused" } });
+/** Answer records expire 30 days after they end. Fixtures that run on a fixed
+ * past epoch read their records on that epoch, never on the wall clock. */
+async function answerRecordAt(at: number, relayId: string, targetId: string, requestId: string) {
+  const { readAnswerRecord } = await import("./answers");
+  const clock = spyOn(Date, "now").mockReturnValue(at);
+  try { return readAnswerRecord(relayId, targetId, requestId); } finally { clock.mockRestore(); }
+}
+
+/** An owner request a recovered run can verify: its raw copy matches the run's
+ * request, lease and target, and its requester is the owner. */
+function ownerProofRequest(requestId: string, epoch: number, ownerDelivery: typeof delivery | null = delivery) {
+  return { ...contextRequest, request_id: requestId, claimed_at: new Date(epoch - 1000).toISOString(),
+    deadline_at: new Date(epoch + 2000).toISOString(), ...(ownerDelivery ? { owner_delivery: ownerDelivery } : {}),
+    answer: { max_chars: 4000, progress: "none" as const },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+}
+
+// A test that times out never reaches its own `finally`; a frozen Date.now or
+// another spy left behind would stall every later deadline in this file.
+afterEach(() => { mock.restore(); jest.useRealTimers(); });
+
 const flush = () => { jest.advanceTimersByTime(1); return fs.promises.stat(process.cwd()).then(() => {}); };
 
 function setupRelay(id = "owner_lifecycle"): PairedRelay {
@@ -131,7 +159,8 @@ for (const legacy of [false, true]) test(`restart retries once from ${legacy ? "
       targetName: "Target", claimedAt: request.claimed_at, chatKey: null, requester: request.input.requester ?? null,
       input: request.input })?.begin("codex", "auto", { owner: true, webSearch: true });
   }
-  const dir = await fs.promises.mkdtemp(`${process.env.TMPDIR}/llv-external-relay-`);
+  // Recovery resumes an owner run only from its own root under HOME.
+  const dir = await createOwnerRunDirectory();
   reserveRun({ requestId: request.request_id, leaseId: request.lease_id, relayId: relay.id, targetId: request.target_id,
     ownerPid: 2147483647, ownerIdentity: "gone", childPid: null, childIdentity: null, runDir: dir,
     startedAt: new Date(Date.now() - 20000).toISOString(), conversationId: "conversation_old",
@@ -146,7 +175,7 @@ for (const legacy of [false, true]) test(`restart retries once from ${legacy ? "
     observe: async () => { await gate; return { state: "ended" as const, finalText: relayReply("Done") }; }, stop: async (id: string) => { stops.push(id); } };
   try {
     await sweepExternalRelayOrphans(ports);
-    for (let i = 0; i < 2000 && !launches.length; i++) await fs.promises.stat(dir);
+    for (let i = 0; i < 2000 && !launches.length; i++) await fs.promises.stat(process.cwd());
     expect(launches).toEqual([`relay-owner-${request.request_id}-retry`]);
     expect(readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn?.restartRetries).toBe(1);
     await sweepExternalRelayOrphans(ports);
@@ -398,7 +427,7 @@ test("a refused restart-budget write leaves the next sweep able to retry", async
   const relay = setupRelay();
   const raw = { ...contextRequest, request_id: "retry_write_refused", owner_delivery: delivery,
     input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
-  const dir = await fs.promises.mkdtemp(`${process.env.TMPDIR}/llv-external-relay-`);
+  const dir = await createOwnerRunDirectory();
   store.reserveRun({ requestId: raw.request_id, leaseId: raw.lease_id, relayId: relay.id, targetId: raw.target_id,
     ownerPid: 2147483647, ownerIdentity: "gone", childPid: null, childIdentity: null, runDir: dir,
     startedAt: "2026-10-24T15:00:00Z", conversationId: "conversation_write_refused",
@@ -421,11 +450,14 @@ test("a refused restart-budget write leaves the next sweep able to retry", async
     await expect(sweepExternalRelayOrphans(ports)).rejects.toThrow("fixture restart-budget write refused");
     expect(launches).toBe(0);
     await sweepExternalRelayOrphans(ports);
-    for (let i = 0; i < 2000 && !launches; i++) await fs.promises.stat(dir);
+    for (let i = 0; i < 2000 && !launches; i++) await fs.promises.stat(process.cwd());
     for (let i = 0; i < 2000 && relayRequestInFlight(raw.request_id); i++) await fs.promises.stat(process.cwd());
     expect(launches).toBe(1);
     expect(store.readRunLedger().runs.find(row => row.requestId === raw.request_id)).toBeUndefined();
-  } finally { writer.mockRestore(); selected.mockRestore(); wire.mockRestore(); store.dropRun(raw.request_id); }
+  } finally {
+    writer.mockRestore(); selected.mockRestore(); wire.mockRestore(); store.dropRun(raw.request_id);
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
 });
 
 /** Restart the real recovery entry point against the same isolated ledger. */
@@ -901,6 +933,7 @@ for (const timing of ["before", "after", "refusal"] as const) test(`owner handof
     clock.mockReturnValue(epoch + (timing === "before" ? 1000 : 121000));
     if (timing === "after") {
       const saved = readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn?.lateAnswer;
+      // The closed window is the diagnostic; the chat gets the public failure text.
       expect(saved?.body).toMatchObject({ outcome: "answered", answer: { action: "reply", text: publicFailureText } });
       expect(saved?.status).toBe("retry");
       expect(completions).toEqual([]); expect(sends).toHaveLength(1); expect(visible.size).toBe(0);
@@ -943,7 +976,6 @@ for (const timing of ["before", "after", "refusal"] as const) test(`owner handof
 for (const phase of ["cap-recover", "cap-unresponsive", "cap-stalled"] as const)
 test(`owner first-message hold in a child process: ${phase}`, async () => {
   const { readRunLedger, dropRun } = await import("./store");
-  const { readAnswerRecord } = await import("./answers");
   const relay = setupRelay(); relay.targets[0]!.hardCapMinutes = 5000 / 60000;
   relay.features = ["progress_steps"];
   const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/cap-process-`);
@@ -992,13 +1024,17 @@ test(`owner first-message hold in a child process: ${phase}`, async () => {
       expect(await completion).toBe(0); await reading;
       expect(beats[0]?.progress?.label).toBe("accepted");
       expect(beats.some(beat => beat.progress?.label === "queued")).toBe(true);
-      const record = readAnswerRecord(relay.id, "target_1", request.request_id);
+      const record = await answerRecordAt(epoch, relay.id, "target_1", request.request_id);
       expect(record).toMatchObject({ outcome: phase === "cap-recover" ? "answered" : "failure_notice", delivery: "accepted", answer: { action: "reply" } });
       if (phase === "cap-recover") {
         expect(record?.answer?.text).toBe("Done"); expect(output).not.toContain("fixture-stop:");
       } else {
-        expect(record?.diagnostic).toMatchObject({ source: "hard-cap", executionLimitMs: 5000 });
-        expect(record?.answer?.text).toMatch(/execution time limit/);
+        // An owner turn's admission deadline is its execution cap. A first
+        // message still held there is cut by that deadline, which stays in the
+        // diagnostic, and the owner gets the fixed request-timeout notice.
+        expect(record?.diagnostic).toMatchObject({ source: "admission-deadline",
+          message: "Owner turn admission deadline expired before the first message was delivered" });
+        expect(record?.answer?.text).toBe(OWNER_REQUEST_TIMEOUT_DETAIL);
         expect(output.match(/fixture-stop:kill/g)).toHaveLength(1);
       }
       expect(readRunLedger().runs.find(row => row.requestId === request.request_id)).toBeUndefined();
@@ -1024,11 +1060,10 @@ test(`recovered failure completion ${response} survives restart and deadline wit
   const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/orphan-completion-`);
   const runDir = await fs.promises.mkdtemp(`${process.env.TMPDIR}/llv-external-relay-`);
   const epoch = Date.parse("2026-10-24T15:00:00Z");
-  const request = { ...contextRequest, request_id: `orphan_completion_${response}`,
-    claimed_at: new Date(epoch - 1000).toISOString(), deadline_at: new Date(epoch + 2000).toISOString(),
-    owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
-    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+  // Recovery regenerates the failure reply from the verified owner request;
+  // without that proof it may only report the restart.
   const hasRequestProof = response !== "no-request-proof";
+  const request = ownerProofRequest(`orphan_completion_${response}`, epoch);
   const diagnostic = { source: "launch" as const, message: "Fixture launch refused" };
   const answer = { action: "reply" as const, text: publicFailureText, reply_to: request.input.respond_to };
   const expectedCompletion: ExternalRelayCompletion = hasRequestProof
@@ -1169,7 +1204,8 @@ test(`released ${state} execution retains an unsent failure across process resta
   const { reserveRun, readRunLedger, dropRun } = await import("./store");
   const relay = setupRelay();
   const epoch = Date.parse("2026-10-28T12:00:00Z");
-  const request = { ...contextRequest, request_id: `released_failure_${state}_${expired}` };
+  // No delivery context: an expired reply can only wait for one.
+  const request = ownerProofRequest(`released_failure_${state}_${expired}`, epoch, null);
   const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/released-failure-`);
   const clockFile = `${directory}/clock`;
   await fs.promises.writeFile(clockFile, String(epoch));
@@ -1177,31 +1213,32 @@ test(`released ${state} execution retains an unsent failure across process resta
   const service = await startTestRelay((req, body) => { routes.push(req.url!); bodies.push(body); return { body: { status: "ok" } }; });
   relay.origin = service.origin; relay.api_base = `${service.origin}/api/relay/v1`;
   updateRelayStore(store => ({ ...store, relays: [relay] }));
-  const answer = { action: "reply" as const, text: "Saved failure", reply_to: "m1" };
+  const saved = { action: "reply" as const, text: "Saved failure", reply_to: "m1" };
+  const answer = { ...saved, text: publicFailureText };
   reserveRun({ requestId: request.request_id, leaseId: request.lease_id, relayId: relay.id, targetId: "target_1",
     ownerPid: 2147483647, ownerIdentity: "gone", childPid: null, childIdentity: null, runDir: directory,
     startedAt: new Date(epoch - 1000).toISOString(), capacityReleased: true,
-    ownerTurn: { clientAttemptId: `relay-owner-${request.request_id}`, cancel: "kill", admissionComplete: true,
+    ownerTurn: { clientAttemptId: `relay-owner-${request.request_id}`, cancel: "kill", admissionComplete: true, rawRequest: request,
       ...(state === "confirmed" ? { confirmed: true } : { quarantinedAt: new Date(epoch).toISOString() }),
       released: { at: new Date(epoch).toISOString(), reason: state === "confirmed" ? "no_execution" : "stop_unconfirmed" },
       diagnostic: { source: "launch", message: "Fixture launch refused" },
-      failureReply: { answer, until: new Date(epoch + (expired ? -1 : 60000)).toISOString() } } }, 1);
+      failureReply: { answer: saved, until: new Date(epoch + (expired ? -1 : 60000)).toISOString() } } }, 1);
   try {
     for (let restart = 0; restart < 2; restart++) {
       const output = await deliveryProcess(directory, { relay, request, epoch, clockFile, phase: "finish" });
       expect(output).not.toContain("fixture-launch:");
       expect(output).not.toContain("fixture-stop:");
     }
-    const saved = readRunLedger().runs.find(row => row.requestId === request.request_id)!;
-    expect(saved.capacityReleased).toBe(true);
-    expect(saved.ownerTurn?.failureReply?.answer).toEqual(answer);
+    const row = readRunLedger().runs.find(row => row.requestId === request.request_id)!;
+    expect(row.capacityReleased).toBe(true);
+    expect(row.ownerTurn?.failureReply?.answer).toEqual(saved);
     if (expired) {
       expect(routes).toEqual([]);
-      expect(saved.ownerTurn?.lateAnswer).toMatchObject({ body: { answer }, status: "pending-delivery-context" });
+      expect(row.ownerTurn?.lateAnswer).toMatchObject({ body: { answer }, status: "pending-delivery-context" });
     } else {
       expect(routes).toEqual([`/api/relay/v1/requests/${request.request_id}/complete`]);
       expect(bodies).toEqual([{ lease_id: request.lease_id, outcome: "answered", answer, duration_ms: 1000 }]);
-      expect(saved.completionAccepted).toBe(true);
+      expect(row.completionAccepted).toBe(true);
     }
   } finally { dropRun(request.request_id); await service.close(); await fs.promises.rm(directory, { recursive: true, force: true }); }
 });
@@ -1214,8 +1251,9 @@ test(`orphan failure completion preserves custody at ${seam}`, async () => {
   const requestId = `orphan_custody_${seam}`;
   const epoch = Date.parse("2026-10-24T15:00:00Z");
   const runDir = await fs.promises.mkdtemp(`${process.env.TMPDIR}/llv-external-relay-`);
-  const body = { lease_id: "fixture", outcome: "answered" as const, duration_ms: 1000,
-    answer: { action: "reply" as const, text: "Saved failure", reply_to: "m1" } };
+  const request = ownerProofRequest(requestId, epoch);
+  const body = { lease_id: request.lease_id, outcome: "answered" as const, duration_ms: 1000,
+    answer: { action: "reply" as const, text: publicFailureText, reply_to: "m1" } };
   const posts: unknown[] = [], routes: string[] = [];
   const service = await startTestRelay((req, payload) => {
     posts.push(payload); routes.push(req.url!);
@@ -1223,12 +1261,12 @@ test(`orphan failure completion preserves custody at ${seam}`, async () => {
   });
   relay.origin = service.origin; relay.api_base = `${service.origin}/api/relay/v1`;
   updateRelayStore(state => ({ ...state, relays: [relay] }));
-  store.reserveRun({ requestId, leaseId: "fixture", relayId: relay.id, targetId: "target_1",
+  store.reserveRun({ requestId, leaseId: request.lease_id, relayId: relay.id, targetId: "target_1",
     ownerPid: 2147483647, ownerIdentity: "gone", childPid: null, childIdentity: null, runDir,
     startedAt: new Date(epoch - 1000).toISOString(), ownerTurn: { clientAttemptId: `relay-owner-${requestId}`,
-      cancel: "kill", confirmed: true, admissionComplete: true, delivery,
+      cancel: "kill", confirmed: true, admissionComplete: true, delivery, rawRequest: request,
       diagnostic: { source: "launch", message: "Fixture launch refused" },
-      failureReply: { answer: body.answer, until: new Date(epoch + 60000).toISOString() } } }, 1);
+      failureReply: { answer: { ...body.answer, text: "Saved failure" }, until: new Date(epoch + 60000).toISOString() } } }, 1);
   const clock = spyOn(Date, "now").mockReturnValue(epoch);
   const write = store.changeRunAsync;
   let intercepted = false;
@@ -1272,7 +1310,7 @@ test(`orphan failure completion preserves custody at ${seam}`, async () => {
       expect(store.readRunLedger().runs.find(row => row.requestId === requestId)).toBeUndefined();
     } else {
       await sweepExternalRelayOrphans();
-      expect(posts).toEqual([{ lease_id: "fixture", outcome: "failed", reason: "install_restarted", detail: null }]);
+      expect(posts).toEqual([{ lease_id: request.lease_id, outcome: "failed", reason: "install_restarted", detail: null }]);
     }
   } finally {
     writer.mockRestore(); clock.mockRestore(); store.dropRun(requestId); await service.close();
@@ -1338,7 +1376,7 @@ test("permanent late-text refusal stays fenced after process restart", async () 
   const epoch = Date.parse("2026-10-24T15:00:00Z");
   const request = { request_id: "permanent_process" };
   let calls = 0;
-  const service = await startTestRelay(() => { calls++; return { status: 400, body: { error: { code: "text_too_long" } } }; });
+  const service = await startTestRelay(() => { calls++; return { status: 400, body: unusedKey("text_too_long") }; });
   relay.origin = service.origin; relay.api_base = `${service.origin}/api/relay/v1`;
   updateRelayStore(store => ({ ...store, relays: [relay] }));
   reserveRun({ requestId: request.request_id, leaseId: "fixture", relayId: relay.id, targetId: "target_1",
