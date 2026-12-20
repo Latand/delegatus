@@ -95,6 +95,17 @@ class Active {
   }
 }
 
+function marathon(w: Window, start: number, ms: number) {
+  if (ms < 300_000) return null;
+  const end = start + ms;
+  // Only the winning turn needs offsets. A repeated wall hour can reverse
+  // the apparent order of its endpoints even on the same local date.
+  const zone = new Intl.DateTimeFormat("en-GB", { timeZone: w.tz, timeZoneName: "longOffset" });
+  const offset = (at: number) => zone.formatToParts(at).find(p => p.type === "timeZoneName")!.value.replace(/^GMT/, "UTC");
+  const from = offset(start), to = offset(end);
+  return { ms, from: w.clock(start), to: w.clock(end), offsets: from === to ? null : { from, to } };
+}
+
 async function fleet(w: Window, host: Host) {
   const { days, store, now } = w;
   const first = days[0]!.start;
@@ -159,7 +170,7 @@ async function fleet(w: Window, host: Host) {
   return {
     partial, total, night, monthly, peaks, daily,
     streak: streak >= 3 ? { length: streak, start: runStart } : null,
-    marathon: longest >= 300_000 ? { ms: longest, from: w.clock(startAt), to: w.clock(startAt + longest) } : null,
+    marathon: marathon(w, startAt, longest),
     busiest: dates >= 3 ? busiest : null,
     peak: peak >= 2 ? { agents: peak, at: w.clock(peakAt) } : null,
   };

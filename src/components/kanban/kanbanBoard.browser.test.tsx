@@ -56644,7 +56644,7 @@ describe("Year in Delegatus", () => {
   browserTest("owner Help, one local snapshot, every step and the downloadable year", async () => {
     const { ActivityStore } = await import("@/lib/activity/store");
     const { readYear } = await import("@/lib/activity/year");
-    const { HOUR, DAY, commitUsage } = await import("@/lib/activity/tokenStore");
+    const { HOUR, DAY, commitUsage, maintainUsage, usageMeta } = await import("@/lib/activity/tokenStore");
     const { usageCounts, claudeUsage } = await import("@/lib/activity/tokenUsage.fixture");
     const { ingestTranscripts } = await import("@/lib/activity/ingest");
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "year");
@@ -56725,7 +56725,45 @@ describe("Year in Delegatus", () => {
         else process.env.LLV_STATE_DIR = previous;
       }
     }
-    const years = { ...await snapshots(), ...await tokenSnapshots() };
+    async function recorded(tz: string, end: string, begin?: string) {
+      const root = fs.mkdtempSync(path.join(scratch, "recorded-"));
+      process.env.LLV_STATE_DIR = root;
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(root, "activity/settings.json"), JSON.stringify({ v: 1, tz }));
+        const file = path.join(root, "activity.jsonl");
+        const rows = begin ? [{ type: "user", timestamp: begin, uuid: "turn", promptId: "prompt", sessionId: "session",
+          entrypoint: "cli", promptSource: "typed", message: { role: "user", content: "start" } }] : [];
+        fs.writeFileSync(file, [...rows, claudeUsage("done", end)].map(row => JSON.stringify(row) + "\n").join(""));
+        const { size, mtimeMs } = fs.statSync(file);
+        const at = Date.parse(end) + HOUR;
+        const pass = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+          store, listedAt: at, now: () => at, complete: true,
+          resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one" }),
+        });
+        expect(pass.failures).toEqual([]);
+        for (let i = 0; i < 20 && usageMeta(store.db)?.target_zone; i++)
+          store.transaction(() => maintainUsage(store.db, at, tz));
+        expect(usageMeta(store.db)).toMatchObject({ zone: tz, target_zone: null, rebuild_phase: null });
+        if (!begin) {
+          expect(usageMeta(store.db)?.zone_since).toBe("2026-09-20");
+          expect(store.db.query("SELECT day, requests FROM usage_summaries WHERE zone=? AND dimension='all'").all(tz))
+            .toEqual([{ day: "2026-12-19", requests: 1 }]);
+        }
+        return await readYear(new AbortController().signal, at);
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    const excluded = await recorded("UTC", "2026-12-19T23:30:00Z");
+    expect(excluded).toMatchObject({ partial: true, usage: null, fleet: { total: 0 } });
+    const years = { ...await snapshots(), ...await tokenSnapshots(), excluded,
+      spring: await recorded("Europe/Kyiv", "2026-03-29T01:15:00Z", "2026-03-29T00:45:00Z"),
+      fall: await recorded("Europe/Kyiv", "2026-10-25T01:15:00Z", "2026-10-25T00:45:00Z"),
+      midnight: await recorded("America/Santiago", "2026-09-06T04:15:00Z", "2026-09-06T03:45:00Z"),
+    };
     let reads = 0;
     let mode: keyof typeof years | "failed" = "full";
     let release: (() => void) | undefined;
@@ -56864,13 +56902,25 @@ describe("Year in Delegatus", () => {
             await page.getByRole("button", { name: translate(lang, "activity.retry") }).waitFor();
             await frame("portrait", "17-retry");
             const warning = translate(lang, "year.partial");
-            for (mode of ["empty", "small", "counted"] as const) {
+            for (mode of ["empty", "small", "counted", "excluded"] as const) {
               await page.goto(server.base + "year");
-              await frame("empty", { empty: "18-empty", small: "19-small", counted: "20-counted" }[mode]);
+              await frame("empty", { empty: "18-empty", small: "19-small", counted: "20-counted", excluded: "27-excluded" }[mode]);
               expect(await page.locator("h1").textContent()).toBe(translate(lang, mode === "empty" ? "activity.tokens.coverage.none" : "year.small"));
               expect(await download.count()).toBe(0);
               expect(await next.count()).toBe(0);
               expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(mode !== "empty");
+            }
+            for (mode of ["spring", "fall", "midnight"] as const) {
+              await page.goto(server.base + "year");
+              await frame("marathon", { spring: "28-spring", fall: "29-fall", midnight: "30-midnight" }[mode]);
+              const date = (d: number) => new Date(Date.UTC(2026, 8, d)).toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
+              const caption = {
+                spring: "02:45:00 UTC+02:00 – 04:15:00 UTC+03:00",
+                fall: "03:45:00 UTC+03:00 – 03:15:00 UTC+02:00",
+                midnight: date(5) + " 23:45:00 UTC-04:00 – " + date(6) + " 01:15:00 UTC-03:00",
+              }[mode];
+              expect((await page.locator("figcaption").innerText()).replaceAll("\u00a0", " ")).toBe(caption);
+              expect(await page.locator("article strong").innerText()).toBe(lang === "uk" ? "30 хв" : "30 min");
             }
             mode = "tokens";
             await page.goto(server.base + "year");

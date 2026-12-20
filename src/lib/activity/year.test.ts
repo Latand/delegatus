@@ -33,7 +33,7 @@ function zone(tz: string) {
   store.db.query("UPDATE usage_meta SET zone=?").run(tz);
 }
 const read = (at = now) => readYear(new AbortController().signal, at);
-const deck = (data: Year) => yearStory(data, "en", (key, params) => translate("en", key, params));
+const deck = (data: Year, locale: "en" | "uk" = "en") => yearStory(data, locale, (key, params) => translate(locale, key, params));
 const owner: TurnOwner = { conversation: "one", engine: "claude", role: "builder", pipelineId: null, stageId: null, project: null };
 function transcript(rows: unknown[]) {
   const file = path.join(dir, "activity.jsonl");
@@ -81,7 +81,7 @@ test("clips open turns, unions generations and touching endpoints, breaks ties a
   expect(f.daily).toHaveLength(366);
   expect(f.total).toBe(4 * HOUR + 100);
   expect(f.peak).toBeNull();
-  expect(f.marathon).toEqual({ ms: 2 * HOUR, from: "2024-01-01T00:00:00", to: "2024-01-01T02:00:00" });
+  expect(f.marathon).toEqual({ ms: 2 * HOUR, from: "2024-01-01T00:00:00", to: "2024-01-01T02:00:00", offsets: null });
   expect(f.monthly[1]).toBe(0);
   expect(f.partial).toBe(true);
   for (const id of ["one", "two"]) for (const i of [59, 60, 61, 70, 71, 72]) turn(id, first + i * DAY, first + (i + 1) * DAY);
@@ -131,6 +131,26 @@ test("night ends at local seven on both DST changes, award uses unrounded millis
   expect(deck(await read(first + DAY)).portrait.award).toHaveLength(0);
 });
 
+for (const [tz, date, from, to] of [
+  ["Europe/Kyiv", "2026-03-29", "02:45:00 UTC+02:00", "04:15:00 UTC+03:00"],
+  ["Europe/Kyiv", "2026-10-25", "03:45:00 UTC+03:00", "03:15:00 UTC+02:00"],
+  ["Europe/Berlin", "2026-03-29", "01:45:00 UTC+01:00", "03:15:00 UTC+02:00"],
+  ["Europe/Berlin", "2026-10-25", "02:45:00 UTC+02:00", "02:15:00 UTC+01:00"],
+] as const) {
+  test(`marathon retains elapsed time and both offsets in ${tz} on ${date}`, async () => {
+    zone(tz);
+    const at = Date.parse(date + "T12:00:00Z");
+    await transcript([prompt(date + "T00:45:00Z"), claudeUsage("done", date + "T01:15:00Z")])(at);
+    const data = await read(at);
+    expect(data.fleet?.marathon?.ms).toBe(HOUR / 2);
+    for (const locale of ["uk", "en"] as const) {
+      const card = deck(data, locale).cards.find(c => c.kind === "marathon");
+      expect(card?.hero).toBe(locale === "uk" ? "30 хв" : "30 min");
+      expect(card?.caption?.replaceAll("\u00a0", " ")).toBe(from + " – " + to);
+    }
+  });
+}
+
 test("the hour before Santiago skips midnight belongs entirely to the previous evening", async () => {
   zone("America/Santiago");
   const ingest = transcript([prompt("2026-09-06T03:00:00Z"), claudeUsage("done", "2026-09-06T04:00:00Z")]);
@@ -140,6 +160,8 @@ test("the hour before Santiago skips midnight belongs entirely to the previous e
   expect(data.fleet?.total).toBe(HOUR);
   expect(data.fleet?.daily.slice(247)).toEqual([HOUR, 0]);
   expect(data.fleet?.night).toBe(0);
+  expect(deck(data).cards.find(c => c.kind === "marathon")?.caption?.replaceAll("\u00a0", " "))
+    .toBe("Sep 5 23:00:00 UTC-04:00 – Sep 6 01:00:00 UTC-03:00");
   expect(deck(data).cards.some(c => c.kind === "night")).toBe(false);
   expect(deck(data).portrait.award).toEqual([]);
 });

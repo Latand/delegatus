@@ -57,12 +57,15 @@ export function yearStory(year: Year, locale: Locale, t: TFunction) {
   }
   if (f && f.night >= HOUR) add("night", t("year.shift", hours(f.night)), hours(f.night).hours, { kind: "ring", fraction: f.night / f.total });
   if (f?.marathon) {
-    const { ms, from, to } = f.marathon;
+    const { ms, from, to, offsets } = f.marathon;
     const minutes = Math.floor(ms / 60000);
     const unit = (value: number, unit: string) => value.toLocaleString(locale, { style: "unit", unit, unitDisplay: "short" });
     const duration = [minutes >= 60 && unit(Math.floor(minutes / 60), "hour"), minutes % 60 && unit(minutes % 60, "minute")].filter(Boolean).join(" ");
-    const stamp = (d: string) => (from.slice(0, 10) === to.slice(0, 10) ? "" : date(d.slice(0, 10)) + " ") + time(d);
-    add("marathon", t("year.turn", { duration }), duration, { kind: "ruler" }, { caption: stamp(from) + " – " + stamp(to) });
+    const crossesDate = from.slice(0, 10) !== to.slice(0, 10);
+    const stamp = (d: string, offset?: string) => (crossesDate ? date(d.slice(0, 10)) + " " : "")
+      + time(d) + (offset ? "\u00a0" + offset : "");
+    const caption = stamp(from, offsets?.from) + " – " + stamp(to, offsets?.to);
+    add("marathon", t("year.turn", { duration }), duration, { kind: "ruler" }, { caption });
   }
   if (u?.derby) {
     const [claudePct, codexPct] = shares(u.derby.claude, u.total, locale);
