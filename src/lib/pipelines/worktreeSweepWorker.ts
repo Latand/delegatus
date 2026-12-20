@@ -209,7 +209,7 @@ export class WorktreeSweepWorker {
           void this.deferred(pending.request.kind, "busy", 0).then(pending.resolve, pending.reject);
         } else {
           pending.reject(pending.failure ?? (endedByKernel(code, signal)
-            ? new SweepMemoryCapExceeded(pending.label, pending.memory?.peak() ?? cap, cap)
+            ? new SweepMemoryCapExceeded(pending.label, pending.memory?.peak() ?? 0, cap, signal === "SIGKILL" ? "SIGKILL" : "exit-137")
             : new Error(`worktree sweep worker exited with ${code ?? signal}`)));
         }
       }
@@ -422,7 +422,7 @@ const shared = globalThis as typeof globalThis & {
 };
 function worker() { return shared.__delegatusWorktreeSweepWorker ??= new WorktreeSweepWorker(); }
 
-type Tally = Pick<PassResult, "removed" | "errors">;
+type Tally = Pick<PassResult, "removed" | "errors" | "deferred" | "termination">;
 /**
  * The scheduled sweeps. A job waiting out its back-off is not started; a pass
  * that removed nothing and failed, or was ended at a cap, starts the next
@@ -458,8 +458,9 @@ export async function scheduledSweep<T>(kind: MaintenancePassKind, run: () => Pr
       if (error.reason !== "backoff") recordWaiting(kind, error.reason, new Date(now()).toISOString());
     } else if ((ports.ownsRelease ?? viewerReleaseOwnsTraffic)()
       && !(error instanceof Error && /already running|worker stopped/.test(error.message))) {
-      record({ removed: 0, errors: 1 }, error instanceof SweepMemoryCapExceeded ? "memory-cap"
-        : error instanceof SweepTimeCapExceeded ? "time-cap" : "failed");
+      if (error instanceof SweepMemoryCapExceeded) {
+        record({ removed: 0, errors: 1, termination: error.termination }, error.termination === "rss" ? "memory-cap" : "failed");
+      } else record({ removed: 0, errors: 1 }, error instanceof SweepTimeCapExceeded ? "time-cap" : "failed");
     }
     throw error;
   }
@@ -478,8 +479,10 @@ const deferral = () => worker().lastDeferral;
 /** A sweep pass spans slices; its tally is complete when no further slice follows. */
 export function worktreePassTally(report: WorktreeSweepReport): Tally | null {
   const pass = shared.__delegatusWorktreePass ??= { removed: 0, errors: 0, startedAt: Date.now() };
-  pass.removed += report.removed.length + (report.trimmed?.length ?? 0);
-  pass.errors += report.errors.length;
+  const saved = report.progress?.pass;
+  pass.removed = report.mode === "dry-run" ? 0
+    : saved?.removedCount ?? (pass.removed + report.removed.length + (report.trimmed?.length ?? 0));
+  pass.errors = saved?.errorCount ?? (pass.errors + report.errors.length);
   if (report.progress?.complete === false && (report.progress.visited > 0 || report.progress.paused)) return null;
   shared.__delegatusWorktreePass = undefined;
   return { removed: pass.removed, errors: pass.errors };
@@ -491,7 +494,7 @@ export function runWorktreeSweepOffThread(mode: WorktreeSweepMode) {
 }
 export function runTempSweepOffThread(env: NodeJS.ProcessEnv) {
   return scheduledSweep("temp", () => worker().temp(env), { peak, walked,
-    tally: report => report ? { removed: report.removed.length, errors: report.errors.length } : null,
+    tally: report => report ? { removed: report.mode === "dry-run" ? 0 : report.removed.length, errors: report.errors.length } : null,
     waiting: () => { throw new SweepWalkDeferred("backoff"); } });
 }
 export function runAttemptTempSweepOffThread() {
@@ -506,7 +509,11 @@ export function attemptTempTally(report: SweepResult): Tally | null {
 }
 export function runTemporaryDataMaintenanceOffThread() {
   return scheduledSweep("temporary-data", () => worker().maintenance(), { peak, walked, deferral, waiting: () => null,
-    tally: report => report ? { removed: (report as { removed: number }).removed, errors: (report as { errors?: number }).errors ?? 0 } : null });
+    tally: report => {
+      if (!report) return null;
+      const tick = report as { removed: number; errors?: number; deferred?: number };
+      return { removed: tick.removed, errors: tick.errors ?? 0, deferred: tick.deferred ?? 0 };
+    } });
 }
 export function runDiskCleanerOffThread(sweep: CleanerSweepRequest) { return worker().diskCleaner(sweep); }
 export function readDiskPressureOffThread() { return worker().diskPressure(); }

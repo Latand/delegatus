@@ -11,6 +11,7 @@ afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: tr
 function hookFixture(realLint = false, controlledClock = false) {
   return createHookFixture(root, roots, realLint, controlledClock);
 }
+// Pending merges and their published baseline: local-gate.lint.merge.test.ts.
 for (const mode of ["pre-commit", "pre-push"] as const) test(`${mode} allows KanbanBoard baseline errors and rejects one added error by file/line`, () => {
   const f = hookFixture(true);
   const file = "src/components/kanban/KanbanBoard.tsx";
@@ -36,49 +37,35 @@ for (const mode of ["pre-commit", "pre-push"] as const) test(`${mode} allows Kan
   writeFileSync(path.join(f.dir, file), `// Harmless line shift\n${source}`);
   f.git("add", file);
 }, 120000);
-test.each([false, true])("a pending merge admits published main lint errors and still blocks a new error (main advanced=%s)", advanced => {
-  const f = hookFixture(true);
-  const base = f.git("rev-parse", "HEAD").toString().trim();
-  f.git("checkout", "-q", "-b", "lane");
-  writeFileSync(path.join(f.dir, "lane.ts"), "export const lane = 1;\n");
-  f.git("add", "lane.ts"); f.git("commit", "-m", "lane work");
-  f.git("checkout", "-q", "main");
-  writeFileSync(path.join(f.dir, "example.ts"), "export const value: any = 1;\n");
-  f.git("add", "example.ts"); f.git("commit", "-m", "published baseline");
-  const incoming = f.git("rev-parse", "HEAD").toString().trim();
-  if (advanced) {
-    writeFileSync(path.join(f.dir, "example.ts"), "export const value = 1;\n");
-    f.git("add", "example.ts"); f.git("commit", "-m", "later main cleanup");
-  }
-  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  f.git("checkout", "-q", "lane");
-  f.git("merge", "--no-ff", "--no-commit", incoming);
-  const merged = spawnSync("git", ["commit", "-m", "merge published main"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(merged.status, merged.stdout + merged.stderr).toBe(0);
-  expect(merged.stdout + merged.stderr).toContain("0 errors introduced by this change");
-  expect(f.git("rev-parse", "HEAD^2").toString().trim()).toBe(incoming);
-  expect(f.git("merge-base", "HEAD^1", incoming).toString().trim()).toBe(base);
-  const accepted = f.git("rev-parse", "HEAD").toString().trim();
-  writeFileSync(path.join(f.dir, "example.ts"), "export const value: any = 1;\nexport const added: any = 2;\n");
-  f.git("add", "example.ts");
-  const refused = spawnSync("git", ["commit", "-m", "new lint error"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(refused.status).not.toBe(0);
-  expect(refused.stdout + refused.stderr).toContain("errors introduced by this change");
-  expect(f.git("rev-parse", "HEAD").toString().trim()).toBe(accepted);
-}, 120_000);
 
-test("a pending merge never treats an unpublished incoming lint error as a baseline", () => {
-  const f = hookFixture(true);
-  f.git("checkout", "-q", "-b", "incoming");
-  writeFileSync(path.join(f.dir, "example.ts"), "export const added: any = 1;\n");
-  f.git("add", "example.ts"); f.git("commit", "-m", "unpublished error");
-  f.git("checkout", "-q", "main");
-  writeFileSync(path.join(f.dir, "lane.ts"), "export const lane = 1;\n");
-  f.git("add", "lane.ts"); f.git("commit", "-m", "local work");
-  const before = f.git("rev-parse", "HEAD").toString().trim();
-  f.git("merge", "--no-ff", "--no-commit", "incoming");
-  const refused = spawnSync("git", ["commit", "-m", "merge unpublished error"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(refused.status).not.toBe(0);
-  expect(refused.stdout + refused.stderr).toContain("1 errors introduced by this change");
-  expect(f.git("rev-parse", "HEAD").toString().trim()).toBe(before);
+// remote-gate-runner.md §8.16: with dg-run configured the commit hook sends
+// its lint to the test machine through the pre-push route and never lints
+// here; without a remote verdict the commit is not made.
+test("pre-commit eslint takes the test machine route when dg-run is configured and never runs here", () => {
+  const f = hookFixture();
+  const dgRunLog = path.join(f.tempRoot, "dg-run.log"), config = path.join(f.tempRoot, "gate-runner.json");
+  writeFileSync(path.join(f.dir, "shims", "dg-run"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(dgRunLog)}\necho "dg-run: connection refused" >&2\nexit 125\n`, { mode: 0o755 });
+  writeFileSync(path.join(f.dir, "example.ts"), "export const value = 2;\n");
+  f.git("add", "example.ts");
+  // A test run, and an explicit LLV_GATE_RUNNER=off, never route; this one
+  // stands for an agent's commit.
+  const env: Record<string, string | undefined> = { ...f.env, LLV_GATE_RUNNER_CONFIG: config, LLV_GATE_RUNNER_CACHE: path.join(f.tempRoot, "runner-cache"), TMPDIR: f.tempRoot };
+  delete env.NODE_ENV;
+  delete env.LLV_GATE_RUNNER;
+  const run = () => spawnSync("bash", [".githooks/pre-commit"], { cwd: f.dir, env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 110_000 });
+  const linted = () => f.calls().filter(call => call.args[0] === "scripts/eslint-changes.ts").length;
+  writeFileSync(config, JSON.stringify({ ssh: "runner-alias", dgRun: { project: "fixture-gate" } }));
+  const routed = run();
+  const output = routed.stdout + routed.stderr;
+  expect(output).toContain("pre-commit: eslint: runs on the test machine through dg-run (no local fallback)");
+  // Nothing was judged: the hook names the step and exits for a retry.
+  expect(routed.status, output).toBe(75);
+  expect(output).toContain('gate-runner: no verdict: remote-runner-unavailable: "eslint"');
+  expect(linted()).toBe(0);
+  // Without the dg-run key the same commit lints here, as before.
+  writeFileSync(config, JSON.stringify({ ssh: "runner-alias" }));
+  const local = run();
+  expect(local.status, local.stdout + local.stderr).toBe(0);
+  expect(local.stdout + local.stderr).not.toContain("test machine");
+  expect(linted()).toBe(1);
 }, 120_000);

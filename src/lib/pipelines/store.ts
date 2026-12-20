@@ -29,7 +29,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -914,6 +914,23 @@ function archiveStore(): SqliteStateCollection<Pipeline> {
   return stores().archive;
 }
 
+/** One worktree slice rechecks current owners before every action. Keep only
+ * its projection, and only while the database, aliases and revision match. */
+export function worktreeOwnerReader<R>(project: (row: Pipeline) => R) {
+  let cached: { key: string; owners: R[] } | undefined;
+  return () => {
+    const active = pipelineStore();
+    const key = () => JSON.stringify([evidenceFileIdentity(stateDatabaseFile()), active.signature(), projectAliasSnapshot()]);
+    const before = key();
+    if (cached?.key === before) return cached.owners;
+    cached = undefined;
+    const owners = active.projectOwners(project);
+    if (before !== key()) throw new StateSnapshotChangedError();
+    cached = { key: before, owners };
+    return owners;
+  };
+}
+
 /** SQLite revisions, database identity and project aliases validate the shared
     read cache. The exported reader decides whether to copy its records. */
 function cachedPipelines(): readonly Pipeline[] {
@@ -1572,6 +1589,64 @@ export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: read
     if (lane && !lanes.has(lane.id)) lanes.set(lane.id, lane);
   }
   return [...lanes.values()];
+}
+
+/** The facts filesystem retention reads from one active lane: its state, the
+ * directories it works in, whether its close or delivery is still settling,
+ * whether its checkout was established, and (with `texts`) its brief. A field
+ * the record does not have reads as `null`. */
+export type LaneRetentionFacts = {
+  id: string;
+  state: Pipeline["state"];
+  pausedState: Pipeline["pausedState"];
+  worktreeDir: string | null;
+  repoDir: string | null;
+  closeTeardown: Pipeline["closeTeardown"] | null;
+  closeReport: Pipeline["closeReport"] | null;
+  activationCloseRequested: boolean | null;
+  delivery: { active: boolean | null; operation: { state: string | null } | null } | null;
+  checkoutVerified: boolean | null;
+  lastPassedCommit: string | null;
+  provisioningJob: { step: import("./provisioningRecord").ProvisionStep | null } | null;
+  runs: { attempts: { historical: boolean | null; launchId: string | null; retiredLaunches: readonly unknown[] | null }[] }[];
+  task?: string | null;
+  spec?: string | null;
+  inputContext?: unknown;
+  stages?: { prompt: string | null }[];
+};
+
+const nullable = <T>(value: T | undefined): T | null => value === undefined ? null : value;
+
+/** Retention facts of a fully loaded lane, for installations whose lanes are
+ * not in SQLite yet; the SQLite reader answers the same shape. */
+export function laneRetentionFactsOf(lane: Pipeline, texts = false): LaneRetentionFacts {
+  return {
+    id: lane.id, state: lane.state, pausedState: nullable(lane.pausedState),
+    worktreeDir: nullable(lane.worktreeDir), repoDir: nullable(lane.repoDir),
+    closeTeardown: nullable(lane.closeTeardown), closeReport: nullable(lane.closeReport),
+    activationCloseRequested: nullable(lane.activationCloseRequested),
+    delivery: lane.delivery ? { active: nullable(lane.delivery.active), operation: { state: nullable(lane.delivery.operation?.state) } } : null,
+    checkoutVerified: nullable(lane.checkoutVerified), lastPassedCommit: nullable(lane.lastPassedCommit),
+    provisioningJob: lane.provisioningJob ? { step: nullable(lane.provisioningJob.step) } : null,
+    runs: lane.runs.map(run => ({ attempts: run.attempts.map(attempt => ({ historical: nullable(attempt.historical),
+      launchId: nullable(attempt.launchId), retiredLaunches: nullable(attempt.retiredLaunches) })) })),
+    ...(texts ? { task: nullable(lane.task), spec: nullable(lane.spec), inputContext: nullable(lane.inputContext),
+      stages: lane.stages.map(stage => ({ prompt: nullable(stage.prompt) })) } : {}),
+  };
+}
+
+/** Every active lane's retention facts, read in the helper that runs the
+ * cleanup sweeps. The full list load keeps every lane's whole record in the
+ * process: about 380 MiB for 437 lanes on a production install, which with a
+ * walk on top exceeded the helper's 768 MiB cap. These facts are cut out
+ * inside SQLite and keep no cache. A record the full loader would reject still
+ * answers its directories here, so retention protects at least what it did. */
+export function laneRetentionFacts(options: { texts?: boolean } = {}): LaneRetentionFacts[] {
+  const filename = stateDatabaseFile();
+  const rows = stateCollectionsInitialized(filename, pipelineStateCollectionSeeds())
+    ? readPipelineRetentionFacts(filename, options.texts === true) : null;
+  if (rows === null) return loadPipelinesForList().map(lane => laneRetentionFactsOf(lane, options.texts === true));
+  return rows as LaneRetentionFacts[];
 }
 
 /** Bounded feed for consumers that need task membership changes without loading
