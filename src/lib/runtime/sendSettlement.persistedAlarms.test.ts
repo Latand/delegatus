@@ -461,7 +461,11 @@ test(`persisted automatic ${state} sender alarm is retired after process restart
     const deliberate = acceptSend(active, { clientMessageId: `mcp_send_legacy_${state}_${recovery}`, origin });
     recordSendFailureNotice(active.registry, deliberate.operationId, "uncertain", "confirmation unavailable");
     const automatic = acceptSend(active, { text: "completion report", clientMessageId: spawnNoticeMessageId(child.conversationId, `legacy-turn-${state}`), origin });
-    const recorded = readSendFailureNotice(deliberate.operationId)!;
+    // Rows from earlier releases carry no provenance field.
+    const recorded = { ...readSendFailureNotice(deliberate.operationId)! };
+    expect(recorded.provenance).toBe("deliberate");
+    delete recorded.provenance;
+    expect(decodeSendFailureNotice({ ...recorded, provenance: "automatic" })).toBeNull();
     const legacy = { ...recorded, operationId: automatic.operationId,
       text: recorded.text.replaceAll(deliberate.operationId, automatic.operationId),
       clientMessageId: `send_failure_${crypto.createHash("sha256").update(automatic.operationId).digest("hex")}`, state,

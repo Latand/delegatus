@@ -375,6 +375,9 @@ export async function runClaimedRequest(
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
   let answerRoute: "owner-handoff" | "owner-project" | "owner-legatus" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
+  // Keep the failing check in the local journal. Never include event payloads,
+  // page addresses or agent text in the diagnostic or the wire completion.
+  let profileViolation: string | undefined;
   const outcomeLabel = (value: ExternalRelayCompletion) => value.outcome !== "answered" ? `${value.outcome}:${value.reason}`
     : failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
   // One journal line per request this process finished: fields only, no text.
@@ -385,6 +388,7 @@ export async function runClaimedRequest(
     console.info("External relay request finished", JSON.stringify({ event: "relay_request_finished", requestId, relayId: relay.id,
       targetId: typeof targetId === "string" ? targetId : null, owner: ownerExecution, outcome: journal.outcome, delivery: journal.delivery,
       ownerIntent, answerRoute, answerEngine, diagnosticSource: diagnostic?.source ?? null,
+      ...(journal.outcome === "failed:profile_violation" ? { profileViolation } : {}),
       durationMs: Date.now() - deadline.receivedAt, promptBytes: chain?.promptBytes ?? null }));
   };
   let leaseUnavailable = false;
@@ -457,14 +461,22 @@ export async function runClaimedRequest(
         else await pendingBeat;
       }
       if (caps?.rich && leaseUnavailable && !ownerExecution) return null;
+      // Custody keeps the cause of an explained expired handoff, so a late
+      // delivery after a restart still settles the record as a failure notice.
+      let handoffCause: OwnerTurnDiagnostic | null = null;
+      const withHandoffCause = (turn: NonNullable<RunRecord["ownerTurn"]>) =>
+        handoffCause && !turn.diagnostic ? { ...turn, diagnostic: handoffCause } : turn;
       const explainExpiredHandoff = (): Extract<ExternalRelayCompletion, { outcome: "answered" }> | null => {
         if (!ownerPastWindow() || !owner || !request || body.outcome !== "declined" || body.reason !== "handoff") return null;
         // The service can no longer accept a handoff. Keep an explanation in
         // the same durable delivery path as every other late owner answer.
         stagedAttachments = [];
-        const answer = ownerFailureAnswer(request, owner, ownerTurnDiagnostic("observation",
-          "The service window closed before the handoff could be requested", ownerCredentials), ownerCredentials);
-        return answer ? { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt } : null;
+        const cause = ownerTurnDiagnostic("observation", "The service window closed before the handoff could be requested", ownerCredentials);
+        const answer = ownerFailureAnswer(request, owner, cause, ownerCredentials);
+        if (!answer) return null;
+        handoffCause = cause;
+        recordDiagnostic(cause);
+        return { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt };
       };
       const expiredHandoff = explainExpiredHandoff();
       if (expiredHandoff) { body = expiredHandoff; failureNotice = true; }
@@ -554,7 +566,7 @@ export async function runClaimedRequest(
       if (ownerPastWindow() && body.outcome === "answered") {
         // Persist before sending: a restart can replay this idempotent delivery.
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       const initiallyLate = ownerPastWindow();
       const completionAllowed = allowOwnerReply || authorizeFixedHandoff
@@ -595,7 +607,7 @@ export async function runClaimedRequest(
         && (ownerPastWindow() || sent.refusalCode === "lease_lost")
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...row.ownerTurn!, completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
         sent = await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!);
       }
       if (!initiallyLate && allowOwnerReply && recorded && sent.delivery !== "unconfirmed") {
@@ -624,7 +636,7 @@ export async function runClaimedRequest(
       }
       if (initiallyLate && body.outcome === "answered" && sent.delivery !== "accepted") {
         await changeRunAsync(requestId, row => ({ ...row, ...(!ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}),
-          ownerTurn: { ...row.ownerTurn!, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
       if (allowOwnerReply && recorded && sent.delivery === "unconfirmed") {
         await changeRunAsync(requestId, row => ({ ...row,
@@ -1436,7 +1448,7 @@ export async function runClaimedRequest(
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
         }
-        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock);
+        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock, profile.pageRead);
         const persistentPrompt = preparedOwner?.prompt ?? (conversation ? rounds === 1 ? turn!.prompt
           : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame, clock) : roundPrompt);
         if (conversation) {
@@ -1535,6 +1547,7 @@ export async function runClaimedRequest(
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
             onEvent: (event) => {
+              if (event.type === "violation") profileViolation ??= event.detail;
               if (event.type === "note" && progressNote && progressNoteText === null) progressNoteText = event.text;
               if (event.type === "provider_open" && !event.open.search) providerOpened = true;
               if (event.type === "note" && providerOpened && !owner) return;
@@ -1657,6 +1670,8 @@ export async function runClaimedRequest(
         }) : null;
       try { result = await (expired ? Promise.race([launchedRun.done, expired]) : launchedRun.done); }
       finally { if (requestTimer) clearTimeout(requestTimer); }
+      if (result.status === "violation")
+        profileViolation ??= answerEngine === "claude" ? "missing Claude init" : "provider open";
       if (owner && !prototype && (cloud || requesterTier || result.status === "timeout") && Date.now() >= executionDeadline)
         return await finishOwnerTimeout(started);
       if (!usingCloud || cloudFailed || result.status !== "done") ownerParts?.close();
@@ -1684,6 +1699,7 @@ export async function runClaimedRequest(
               code: refusal.refusal?.class ?? refusal.code ?? null, audience: null, truncated: false, replayed: false, withheld: false, local: true });
           }
           if (loop && !conversation && !final) continue;
+          profileViolation = refusal.refusal?.class === "unverifiable_open" ? "unverifiable provider open" : "provider URL check";
           conversationBroken = !!conversation;
         }
       }
