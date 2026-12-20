@@ -89,12 +89,12 @@ test("retry-stage replaces a timed-out repair on an idle resident host without r
   } finally { f.close(); }
 });
 
-test("retry-stage starts a fresh producer after a privacy repair identifies unpublished commit metadata", async () => {
-  const f = await refusedFixture("privacy", true);
+test.each(["amend", "legacy", "changed tree", "missing receipt"] as const)("retry-stage repairs unpublished commit metadata after a refused first push (%s)", async mode => {
+  const f = await refusedFixture("privacy", "accepted");
   try {
     const now = Date.parse(f.h.ports.now()) + 1_000;
     f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: {
-      text: JSON.stringify({ status: "fail", blocked: true, blockedReason: "This privacy refusal requires replacing unpublished commit metadata in a fresh attempt." }), ts: now,
+      text: '```json\n{"status":"fail","blocked":true,"blockedReason":"This privacy refusal requires replacing unpublished commit metadata in a fresh attempt."}\n```', ts: now,
     }, lastRecordAt: now });
     f.h.setConversationActive(false);
     await tickPipelines([], f.h.ports);
@@ -106,20 +106,40 @@ test("retry-stage starts a fresh producer after a privacy repair identifies unpu
     expect(result.error).toBeUndefined();
     expect(current().runs[0]!.attempts).toHaveLength(2);
     expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
-    const publishedSha = current().publishedCommit;
-    if (!publishedSha) throw new Error("expected the refused commit to remain published");
+    // The first push was refused. The accepted head is still local.
+    expect(current().publishedCommit).toBeNull();
+    const publishedSha = await f.git(f.remote, "rev-parse", "main");
     expect(current().runs[0]!.attempts[1]!.publicationMetadataRewrite).toEqual({
       stageId: "build", attempt: 1, round: 1, publishedSha,
     });
     expect(current().cursor!.input).toContain("pre-push: privacy");
     expect(current().lastPassedCommit).toBe(f.accepted);
     await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    if (mode === "legacy") {
+      const row = current();
+      row.runs[0]!.attempts[1]!.publicationMetadataRewrite!.publishedSha = f.accepted;
+      savePipelines([row]);
+    }
+    if (mode === "changed tree") {
+      fs.writeFileSync(path.join(f.lane(), "file.txt"), "unreviewed work\n");
+      await f.git(f.lane(), "add", "file.txt");
+    }
     await f.git(f.lane(), "commit", "--amend", "-m", "corrected metadata");
     const corrected = await f.git(f.lane(), "rev-parse", "HEAD");
     expect(corrected).not.toBe(f.accepted);
+    if (mode === "missing receipt") {
+      const launch = current().runs[0]!.attempts[1]!.launchId!;
+      fs.unlinkSync(path.join(stageGitReceiptDirectory(launch), "commits", corrected));
+    }
     fs.writeFileSync(path.join(f.hooks, "pre-push"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     await f.finish(2);
-    expect(current()).toMatchObject({ state: "completed", lastPassedCommit: corrected, publishedCommit: corrected });
+    if (mode === "changed tree" || mode === "missing receipt") {
+      expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.accepted, publishedCommit: null });
+      expect(current().stateDetail).toContain(mode === "changed tree" ? "preserve the accepted tree and parents" : "no producer creation receipt");
+      expect(await f.git(f.remote, "branch", "--list", current().branch)).toBe("");
+      return;
+    }
+    expect(current(), current().stateDetail ?? "").toMatchObject({ state: "completed", lastPassedCommit: corrected, publishedCommit: corrected });
     expect(await f.git(f.remote, "rev-parse", current().delivery!.target.branch)).toBe(corrected);
     expect(await f.git(f.lane(), "show", "-s", "--format=%s", corrected)).toBe("corrected metadata");
   } finally { f.close(); }
@@ -142,12 +162,17 @@ fi
 exit 1
 `, { mode: 0o700 });
     await f.commit("first implementation"); await f.finish();
-    const typeFix = await f.commit("types fixed"); clock += 1_000;
+    // The passed attempt's Git guard has retired. The controller commits
+    // the repair output when the continuation finishes.
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "types fixed\n");
+    clock += 1_000;
     f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: { text: "type repair completed", ts: clock }, lastRecordAt: clock });
     for (let n = 0; n < 3; n++) await tickPipelines([], f.h.ports);
     expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome).toEqual({ status: "accepted" });
     expect(current().runs[0]!.attempts).toHaveLength(2);
     expect(current().runs[0]!.attempts[1]!.input).toContain("remaining publication assertion");
+    const typeFix = await f.git(f.lane(), "rev-parse", "HEAD");
+    expect(await f.git(f.lane(), "show", "HEAD:file.txt")).toBe("types fixed");
     expect(current().lastPassedCommit).toBe(typeFix);
     expect(f.h.spawnInputs).toHaveLength(2);
     const final = await f.commit("all fixed"); await f.finish(2);

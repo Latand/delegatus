@@ -3,6 +3,7 @@ import {
   pipelineIdentity, boardTask, loadTasks, saveTasks, harness, create, publishHarness, PUBLISH_STAGES, REMOTE_BRANCH,
   tickPipelines, frozenWallClock,
 } from "./engine.fixture";
+import { withControllerAuditState } from "./fixtures/ownedStageControl";
 import { spyOn } from "bun:test";
 import * as stateStore from "@/lib/state/sqliteStateStore";
 import * as pipelineStore from "./store";
@@ -1030,7 +1031,7 @@ test("a fresh preparation advances the original published pass exactly once", as
   } finally { await settlePipelineControllerJobs(); fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
-test("pausing and resuming a published build admits review once", async () => {
+test("pausing and resuming a published build admits review once", () => withControllerAuditState(async () => {
   const h = harness();
   const git = publishHarness(h);
   const { id } = await create(h.ports, PUBLISH_STAGES as never, REMOTE_BRANCH);
@@ -1134,7 +1135,7 @@ test("pausing and resuming a published build admits review once", async () => {
     await settlement();
     read.mockRestore();
   }
-});
+}));
 
 test("a foreign head after a preparation failure cannot replace the verified publication", async () => {
   const box = await passedStagePublication();
