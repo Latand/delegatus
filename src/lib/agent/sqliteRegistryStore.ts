@@ -7783,9 +7783,13 @@ export class SqliteAgentRegistryStore {
               }
             }
           } finally { statement.finalize(); }
-          // A bounded cache can contain stale keys even when smaller than the collection.
+          /* Every stored row is cached by now, so a larger cache holds rows
+             this complete read proved gone. Without this a deleted row's parsed
+             JSON stayed in the process for its lifetime. A bounded cache can
+             also keep a few stale keys; they stay within its limit, a hit needs
+             the identical stored JSON, and the next whole reload prunes them. */
           const parsedRows = useRowCache ? this.rowCache.get(collection) : undefined;
-          if (parsedRows && storedKeys) {
+          if (parsedRows && storedKeys && parsedRows.size > storedKeys.size) {
             for (const key of parsedRows.keys()) if (!storedKeys.has(key)) parsedRows.delete(key);
           }
           const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
