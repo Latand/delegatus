@@ -54,7 +54,8 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
   const actionsList: MessageMenuAction[] = [];
   if (delivery.state === "unknown") actionsList.push({ id: "check", label: t("outbox.action.checkStatus"), icon: RefreshCw,
     attrs: { "data-outbox-check": key }, onSelect: () => {
-      if (entry && !canonical) actions?.onCheck?.(entry);
+      // A projection refresh alone cannot settle the composer's sealed attempt.
+      if (!readOnly && !canonical && entry?.deliveryUncertain) actions?.onCheck?.(entry);
       check();
     } });
   if (waiting && queueHead && !readOnly && actions?.onInterruptQueue && !actions.sendBlockedReason) actionsList.push({

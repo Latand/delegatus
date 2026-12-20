@@ -141,6 +141,46 @@ test("#1213 a message parked at a turn boundary says which wait it is in, and it
   }
 });
 
+test("unconfirmed rows stop spinning and copy the original words without sending", async () => {
+  const { OperatorMessageRow } = await import("./OperatorMessageRow");
+  const local = entry({ deliveryUncertain: true, text: "keep  both spaces" });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const checks: string[] = [];
+  const sends: string[] = [];
+  const actions = {
+    onCheck: (row: Entry) => { checks.push(row.id); },
+    onCancel() {},
+    onRetry: (id: string) => { sends.push(id); },
+  };
+  const clipboard = navigator.clipboard;
+  const previous = clipboard.writeText;
+  const copied: string[] = [];
+  clipboard.writeText = async text => { copied.push(text); };
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({ operatorMessages: [] })) as unknown as typeof fetch;
+  try {
+    for (const projected of [false, true]) {
+      await act(async () => root.render(projected
+        ? <OperatorMessageRow conversationId="conversation_copy" entry={local} submissionId={local.id} actions={actions} />
+        : <OutboxBubblesView entries={[local]} nowMs={SUBMITTED_AT} t={translator("en")} {...actions} />));
+      expect(host.querySelector(".animate-spin, [data-outbox-retry]")).toBeNull();
+      // The projected row keeps Copy in the delivery menu beside Check status.
+      await act(async () => host.querySelector<HTMLButtonElement>(projected ? "[data-message-copy]" : "button[aria-label]")!.click());
+      expect(copied.at(-1)).toBe(local.text);
+      if (!projected) await disclosed(host);
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-check]")!.click());
+    }
+    expect(copied).toEqual([local.text, local.text]);
+    expect(checks).toEqual([local.id, local.id]);
+    expect(sends).toEqual([]);
+  } finally {
+    await act(async () => root.unmount());
+    clipboard.writeText = previous;
+    globalThis.fetch = original;
+  }
+});
+
 test("past the bound the message stays unconfirmed — never 'not sent' — and offers Check status", async () => {
   for (const locale of ["en", "uk"] as const) {
     const host = await bubble({ awaitingTurn: true }, SUBMITTED_AT + PAST_BOUND_MS, locale);
