@@ -78,7 +78,7 @@ test("only a pull request's build leaves its type pass to the required typecheck
   const typecheck = (Bun.YAML.parse(fs.readFileSync(path.join(repositoryRoot, ".github/workflows/memory-selection.yml"), "utf8")) as
     { jobs: Record<string, WorkflowJob> }).jobs.typecheck!.steps;
   const generate = typecheck.findIndex(step => step.run === "bunx next typegen");
-  expect(generate).toBeGreaterThan(typecheck.findIndex(step => step.run === "bun install --frozen-lockfile"));
+  expect(generate).toBeGreaterThan(typecheck.findIndex(step => step.run === "node scripts/ci-install.mjs"));
   expect(typecheck.findIndex(step => step.run === "bunx tsc --noEmit")).toBeGreaterThan(generate);
 });
 

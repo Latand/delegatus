@@ -8,6 +8,13 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Removed
+
+- **Fish Audio is no longer a read-aloud provider.** Its free model ended on
+  30 November 2026, so the provider is gone from the read-aloud menu, the
+  services settings and the speech API. A saved Fish Audio choice falls back
+  to the default provider, and the saved key is left as it is in Settings → Keys.
+
 ### Fixed
 
 - **Opening a document from an evidence folder says why it fails.** The preview

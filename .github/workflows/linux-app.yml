@@ -59,7 +59,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: bun install --frozen-lockfile
+      - name: Read the installer from the workflow revision for older releases
+        if: inputs.tag && needs.scope.outputs.revision != github.workflow_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .github/workflow-source
+          sparse-checkout: scripts/ci-install.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: node ${{ inputs.tag && needs.scope.outputs.revision != github.workflow_sha && '.github/workflow-source/' || '' }}scripts/ci-install.mjs
       - name: Check manifest and Debian assembly
         env:
           HOME: ${{ runner.temp }}/linux-check/home
@@ -112,7 +121,16 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.0'
-      - run: bun install --frozen-lockfile
+      - name: Read the installer from the workflow revision for older releases
+        if: inputs.tag && needs.scope.outputs.revision != github.workflow_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .github/workflow-source
+          sparse-checkout: scripts/ci-install.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: node ${{ inputs.tag && needs.scope.outputs.revision != github.workflow_sha && '.github/workflow-source/' || '' }}scripts/ci-install.mjs
       - uses: actions/download-artifact@v4
         if: inputs.mode != 'release'
         with:
