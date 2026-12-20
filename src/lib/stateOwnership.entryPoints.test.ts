@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
@@ -121,6 +122,35 @@ for (const appDir of APP_DIRS) describe(`an entry point that owns the operator's
     fs.mkdirSync(STATE_DIRECTORY, { recursive: true });
   });
 
+  test("launch setup dry run resolves the operator registry without creating state", () => {
+    const env = operatorEnvironment();
+    env.LLV_AGENT_REGISTRY_SQLITE = "off";
+    const result = runEntryPoint(["scripts/reconcile-launch-setup.ts"], env);
+    expectNoRefusal(result);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.readdirSync(STATE_DIRECTORY)).toEqual([]);
+    expect(fs.existsSync(OTHER_APP_DIR)).toBe(false);
+  });
+
+  test("archive retirement dry run claims tool ownership before resolving state and installs no schema", () => {
+    const db = new Database(path.join(STATE_DIRECTORY,"agent-registry.sqlite"));
+    db.exec(`CREATE TABLE registry_rows(collection TEXT,row_key TEXT,value_json TEXT,row_order INTEGER);
+      CREATE TABLE registry_archive(id INTEGER PRIMARY KEY,collection TEXT,row_key TEXT,value_json TEXT,row_order INTEGER);
+      CREATE TABLE registry_cold(collection TEXT,row_key TEXT,archive_id INTEGER);
+      CREATE VIEW registry_hot_rows AS SELECT * FROM registry_rows;
+      CREATE VIEW registry_records AS SELECT * FROM registry_rows;`);
+    db.close();
+    const env = operatorEnvironment(); env.LLV_AGENT_REGISTRY_SQLITE = "sqlite";
+    const result = runEntryPoint(["scripts/registry-archive-retirement.ts","--dry-run"],env);
+    expectNoRefusal(result);
+    expect(result.status,result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ category: "A",approved: false,collections: [] });
+    const verify = new Database(path.join(STATE_DIRECTORY,"agent-registry.sqlite"),{ readonly: true });
+    try { expect(verify.query("SELECT name FROM sqlite_master WHERE name='registry_archive_retirements'").get()).toBeNull(); }
+    finally { verify.close(); }
+    expect(fs.existsSync(OTHER_APP_DIR)).toBe(false);
+  });
+
   test("the standalone App token command records its mint in the installation's state", () => {
     const root = temporaryRoot();
     const credential = path.join(root, "credential.json");
@@ -199,7 +229,8 @@ for (const appDir of APP_DIRS) describe(`an entry point that owns the operator's
     ["scripts/bootstrap-runtime-host.ts", ["--not-a-mode"], "unsupported option --not-a-mode"],
     ["scripts/export-human-input.ts", [], "--host is required"],
     ["scripts/rebuild-http.ts", [], "Deployment HTTP request failed"],
-    ["scripts/codex-update.ts", [], "Usage: codex-update.ts rollback"],
+    ["scripts/codex-update.ts", [], "Usage: codex-update.ts check <loopback check URL> | rollback <absolute CLI link>"],
+    ["scripts/attempt-temp-approved.ts", [], "usage: bun scripts/attempt-temp-approved.ts"],
   ] as const) {
     test(`${script} reaches its own body`, () => {
       const result = runEntryPoint([script, ...argv]);

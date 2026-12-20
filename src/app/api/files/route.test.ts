@@ -1,5 +1,5 @@
 import { readAttentionDismissals } from "@/lib/attention/dismissals";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
@@ -11,7 +11,7 @@ import { StateDiskFullError, noteStateDiskFull, noteStateCommit, setStateFreeByt
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
-import { agentRegistry, AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { agentRegistry, AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 import { recordBridgeDirectiveAnswer, recordManagerReport } from "@/lib/bridge/service";
 import { createManualProject, setProjectCrown } from "@/lib/projects/curation";
@@ -40,7 +40,7 @@ import {
 } from "@/lib/scanner/scanCache";
 import { filesResponseWorkerPoolDiagnostics, setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import { deepFreeze } from "@/lib/deepFreeze";
-import { gunzipSync } from "node:zlib";
+import { createFilesProjectionQueue, type FilesProjectionQueue } from "./projectionQueue";
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
@@ -58,7 +58,6 @@ let scanGates: Promise<void>[] = [];
 let scanAborts = 0;
 let hydrateScannedFiles: (files: FileEntry[], options: unknown) => FileEntry[] = (files) => files;
 let registryRoot = "";
-let tmuxHealth: unknown = { status: "healthy" };
 let stateDir = "";
 let previousState: string | undefined;
 
@@ -108,7 +107,6 @@ beforeEach(() => {
   scanGates = [];
   scanAborts = 0;
   hydrateScannedFiles = (files) => files;
-  tmuxHealth = { status: "healthy" };
   flowsStore = () => [];
   pipelinesStore = () => [];
   archivedOwnershipStore = () => [];
@@ -125,7 +123,6 @@ beforeEach(() => {
     loadTasks: () => deepFreeze(boardTasksStore()) as never,
     loadWorkflows: () => [],
     filterWorkflowsForFileScan: () => [],
-    tmuxEndpointHealth: () => tmuxHealth as never,
   });
   replaceConversationCatalog([]);
   resetPresenceForTest();
@@ -202,11 +199,16 @@ const { fileScanCoordinatorStatus } = await import("@/lib/scanner/scanCoordinato
 const { postSnapshot } = await import("@/app/api/agent/snapshot/handler");
 const { resetPresenceForTest, upsertPresence } = await import("@/lib/view/presenceStore");
 const { controllerFileScan } = await import("@/lib/pipelines/controller");
-const { allowedKillTarget, buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readResourceFileSnapshot } = await import("@/lib/resources");
+const { buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readResourceFileSnapshot } = await import("@/lib/resources");
 // The HTTP adapter supplies Next after(); these direct handler tests own its
 // completion scheduler. Compiled HTTP and browser replays exercise the adapter.
-const { GET, prepareBoardSummary } = await import("./operatorProjection");
+const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
+  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS } = await import("./operatorProjection");
+const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
+const { GET: attentionGET } = await import("@/app/api/attention/route");
+const { raiseAttentionRequest } = await import("@/lib/attention/service");
+const { NextRequest } = await import("next/server");
 
 test.each([
   { launchModel: "sonnet-4-5[1m]", runtimeWindow: null, beta: null, tokens: 120_000, window: 1_000_000, percent: 12, source: "registry", advice: "none" },
@@ -503,7 +505,7 @@ test("repeated files reads reuse the pure read snapshot and retain ETag behavior
   expect(first.status).toBe(200);
   expect(await first.json()).toMatchObject({
     files: [], projectCatalog: [], flows: [], pipelines: [], workflows: [], tasks: [],
-    systemHealth: { tmux: { status: "healthy" }, registry: { backendMode: expect.any(String) } },
+    systemHealth: { registry: { backendMode: expect.any(String) } },
     conversationAliases: {},
   });
   expect(second.status).toBe(304);
@@ -532,6 +534,28 @@ test("repeated files reads reuse the pure read snapshot and retain ETag behavior
   expect(first.headers.get("server-timing")).toMatch(/files-flow-restore;dur=\d+(?:\.\d+)?/);
   expect(first.headers.get("server-timing")).toMatch(/files-task-store;dur=\d+(?:\.\d+)?/);
   expect(first.headers.get("server-timing")).toMatch(/files-role-titles;dur=\d+(?:\.\d+)?/);
+});
+
+/* The first read of a fresh state directory imports the absent session-title
+   file as an empty collection. Nothing the body shows changed, so the
+   identical read after it is a hit; it used to miss once and hit only on the
+   third read. */
+test("a collection the first read creates empty keeps the identical next read a hit", async () => {
+  scannedFiles = [];
+  const database = path.join(stateDir, "state.sqlite");
+  expect(readStateCollectionRevision(database, "session_titles")).toBeNull();
+  expect(fs.existsSync(path.join(stateDir, "session-titles.json"))).toBe(false);
+  const first = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(first.status).toBe(200);
+  expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+  expect(readStateCollectionRevision(database, "session_titles")).toBe(0);
+  const second = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(second.headers.get("x-llv-files-projection-cache")).toBe("hit");
+  expect(second.headers.get("etag")).toBe(first.headers.get("etag"));
+  /* A real change to the same collection still rebuilds. */
+  writeSessionTitle(["uuid:codex:created-empty"], "uuid:codex:created-empty", "A title that moves the revision", undefined, "2026-07-12T00:00:00.000Z");
+  const third = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(third.headers.get("x-llv-files-projection-cache")).not.toBe("hit");
 });
 
 test("cached files responses avoid scan copies and keep inline enrichment out of the scan cache", async () => {
@@ -753,6 +777,297 @@ test("registry heartbeat writes do not invalidate the completed files projection
   expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
   expect(second.status).toBe(304);
   expect(second.headers.get("x-llv-files-projection-cache")).toBe("stale");
+});
+
+describe("registry-only advances coalesce under a rebuild floor", () => {
+  let clock = 0;
+  let visible = false;
+  beforeEach(() => {
+    clock = 1_000_000;
+    visible = false;
+    setFilesProjectionCoalescingForTests({ now: () => clock, viewVisible: () => visible });
+    /* The installed registry is SQLite, whose journal names the collections a
+       write touched; the suite's JSON fixture has no journal and never
+       coalesces. */
+    setAgentRegistryForTests(withLegacySpawnFixtureTitles(new AgentRegistry(path.join(registryRoot, "coalescing-registry.json"),
+      undefined, undefined, { sqliteMode: "sqlite" })));
+  });
+  afterEach(() => {
+    setFilesProjectionCoalescingForTests(undefined);
+    closeAgentRegistryForTests();
+  });
+
+  const entry = () => ({
+    key: { engine: "codex" as const, sessionId: "coalescing-heartbeat" },
+    artifactPath: path.join(registryRoot, "coalescing-heartbeat.jsonl"),
+    cwd: registryRoot,
+    accountId: null,
+    launchProfile: emptyLaunchProfile({ cwd: registryRoot }),
+    status: "live" as const,
+    host: null,
+    claimEpoch: 0,
+    claimOwner: null,
+    pendingAction: null,
+  });
+  const heartbeat = () => { agentRegistry().upsert(entry()); };
+  const settled = async () => {
+    const store = globalThis as typeof globalThis & { __llvFilesProjectionInflight?: Map<string, Promise<unknown>> };
+    for (let attempt = 0; attempt < 200 && store.__llvFilesProjectionInflight?.size; attempt += 1) {
+      await Promise.allSettled([...store.__llvFilesProjectionInflight.values()]);
+    }
+  };
+  const read = async (url = "http://127.0.0.1/api/files") => {
+    const response = await GET(new Request(url));
+    const body = await response.json() as { systemHealth: { registry: { transactionCount: number } } };
+    return {
+      status: response.headers.get("x-llv-files-projection-cache"),
+      sequence: parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER))!.sequence,
+      transactions: body.systemHealth.registry.transactionCount,
+    };
+  };
+  /* Reads a scope until it answers from its cache. The first read of a fresh
+     state directory initializes stores, which moves their signatures once. */
+  const warm = async (url = "http://127.0.0.1/api/files") => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await read(url);
+      await settled();
+      const answer = await read(url);
+      if (answer.status === "hit") return answer;
+    }
+    throw new Error(`${url} never answered from its cache`);
+  };
+
+  test("registry writes inside the idle floor cause no build, and one build follows the floor", async () => {
+    heartbeat();
+    const first = await warm();
+    const start = clock;
+    for (let write = 1; write <= 10; write++) {
+      heartbeat();
+      clock = start + write * 2_500;
+      const coalesced = await read();
+      expect(coalesced).toEqual({ status: "coalesced", sequence: first.sequence, transactions: first.transactions });
+    }
+    const latest = agentRegistry().storageDiagnostics().transactionCount;
+    expect(latest).toBeGreaterThan(first.transactions);
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+    await read();
+    await settled();
+    const rebuilt = await read();
+    expect(rebuilt).toEqual({ status: "hit", sequence: first.sequence + 1, transactions: latest });
+  });
+
+  test("a visible board view takes the short floor", async () => {
+    visible = true;
+    const first = await warm();
+    const start = clock;
+    heartbeat();
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS - 1;
+    expect((await read()).status).toBe("coalesced");
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS;
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    const rebuilt = await read();
+    expect(rebuilt.sequence).toBe(first.sequence + 1);
+    expect(rebuilt.transactions).toBe(agentRegistry().storageDiagnostics().transactionCount);
+  });
+
+  test("internal readers keep the idle floor while a board view is visible", async () => {
+    visible = true;
+    await warm("http://127.0.0.1/api/files?view=summary");
+    const first = await operatorBoardRepresentation() as unknown as { systemHealth: { registry: { transactionCount: number } } };
+    const start = clock;
+    heartbeat();
+    clock = start + 5_000;
+    const internal = await operatorBoardRepresentation() as unknown as typeof first;
+    expect(internal.systemHealth.registry.transactionCount).toBe(first.systemHealth.registry.transactionCount);
+    /* The same scope read by a request past the short floor rebuilds it. */
+    await read("http://127.0.0.1/api/files?view=summary");
+    await settled();
+    const refreshed = await operatorBoardRepresentation() as unknown as typeof first;
+    expect(refreshed.systemHealth.registry.transactionCount).toBe(agentRegistry().storageDiagnostics().transactionCount);
+  });
+
+  test("a store change inside the floor rebuilds at once", async () => {
+    const first = await warm();
+    heartbeat();
+    clock += 1_000;
+    fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    expect((await read()).sequence).toBe(first.sequence + 1);
+  });
+
+  test("without a coalescing clock every registry write rebuilds, as before", async () => {
+    setFilesProjectionCoalescingForTests(null);
+    const first = await warm();
+    heartbeat();
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    expect((await read()).sequence).toBe(first.sequence + 1);
+  });
+
+  /* What the operator expects at once never waits for the floor, hidden or
+     visible: a message that turns not-confirmed, a new message, a decision
+     form, an attention request. Each case first leaves churn pending behind
+     the floor, then shows the change built and served with the clock still
+     inside it; the churn rides along in the same build. */
+  for (const view of ["hidden", "visible"] as const) {
+    describe(`with the board view ${view}`, () => {
+      beforeEach(() => { visible = view === "visible"; });
+
+      const filesOf = async () => {
+        const response = await GET(new Request("http://127.0.0.1/api/files"));
+        return {
+          sequence: parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER))!.sequence,
+          files: (await response.json() as { files: FileEntry[] }).files,
+        };
+      };
+      /* Builds once, then leaves an ordinary registry write held behind the
+         floor, and returns the sequence of the build being served. */
+      const churnPending = async () => {
+        const built = await warm();
+        heartbeat();
+        clock += 500;
+        expect(await read()).toEqual({ ...built, status: "coalesced" });
+        return built.sequence;
+      };
+      const arrivesAtOnce = async (sequence: number) => {
+        const started = clock;
+        expect((await read()).status).not.toBe("coalesced");
+        await settled();
+        const served = await filesOf();
+        /* A store touched for the first time can move its signature once
+           more, so the count of builds is not fixed; what holds is a newer
+           build, served with the clock still inside the floor. */
+        expect(served.sequence).toBeGreaterThan(sequence);
+        expect(clock).toBe(started);
+        expect((await read()).transactions).toBe(agentRegistry().storageDiagnostics().transactionCount);
+        return served.files;
+      };
+
+      test("ordinary churn still coalesces", async () => {
+        const sequence = await churnPending();
+        for (let write = 0; write < 5; write++) {
+          heartbeat();
+          clock += 100;
+          expect((await read()).sequence).toBe(sequence);
+          expect((await read()).status).toBe("coalesced");
+        }
+      });
+
+      test("a message that turns not-confirmed reaches its card without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `not-confirmed-${view}.jsonl`);
+        fs.writeFileSync(transcriptPath, "\n");
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        const sequence = await churnPending();
+
+        const held = registry.holdDelivery(conversation.id, "did this arrive?", `message-${view}`, "text", [], null,
+          { operationId: `operation-${view}`, kind: "send", policy: "queue" });
+        expect(registry.beginDeliveryAttempt(held.id, held.generationId!)?.state).toBe("delivery-uncertain");
+
+        const files = await arrivesAtOnce(sequence);
+        expect(files.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toMatchObject({
+          since: held.createdAt,
+          state: "delivery-uncertain",
+        });
+      });
+
+      /* A controller that rewrites hundreds of rows at once sends the next
+         registry read through a replay in slices; a message held behind
+         that burst still reaches its card at once, and confirming it clears
+         the banner at once. */
+      test("a not-confirmed message behind a burst of churn reaches its card, and its banner clears, without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `burst-${view}.jsonl`);
+        fs.writeFileSync(transcriptPath, "\n");
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        let sequence = await churnPending();
+
+        for (let row = 0; row < 300; row++) {
+          registry.upsert({ ...entry(), key: { engine: "codex" as const, sessionId: `burst-${view}-${row}` },
+            artifactPath: path.join(registryRoot, `burst-${view}-${row}.jsonl`) });
+        }
+        clock += 100;
+        expect((await read()).status).toBe("coalesced");
+        const held = registry.holdDelivery(conversation.id, "still there?", `burst-message-${view}`, "text", [], null,
+          { operationId: `burst-operation-${view}`, kind: "send", policy: "queue" });
+        expect(registry.beginDeliveryAttempt(held.id, held.generationId!)?.state).toBe("delivery-uncertain");
+        const stuck = await arrivesAtOnce(sequence);
+        expect(stuck.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toMatchObject({ state: "delivery-uncertain" });
+
+        heartbeat();
+        clock += 100;
+        sequence = (await read()).sequence;
+        expect((await read()).status).toBe("coalesced");
+        registry.discardDelivery(held.id);
+        const cleared = await arrivesAtOnce(sequence);
+        expect(cleared.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toBeUndefined();
+      });
+
+      test("a new conversation message reaches the board without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `messages-${view}.jsonl`);
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        let sequence = await churnPending();
+
+        /* The agent writes a reply: the transcript scan advances. */
+        scannedFiles = [{ ...file(transcriptPath), mtime: 2, size: 2 }];
+        await currentFileScan({ fresh: true });
+        const replied = await arrivesAtOnce(sequence);
+        expect(replied.find((entry) => entry.path === transcriptPath)).toMatchObject({ mtime: 2, size: 2 });
+
+        /* The operator sends one: the queued message is a registry delivery. */
+        heartbeat();
+        clock += 500;
+        sequence = (await read()).sequence;
+        expect((await read()).status).toBe("coalesced");
+        registry.holdDelivery(conversation.id, "next step", `next-${view}`, "text", [], null,
+          { operationId: `next-operation-${view}`, kind: "send", policy: "queue" });
+        await arrivesAtOnce(sequence);
+      });
+
+      test("a decision form reaches its seat card without the floor", async () => {
+        const seatPath = `/sessions/decision-seat-${view}.jsonl`;
+        const seat = agentRegistry().ensureConversation("codex", seatPath, null);
+        scannedFiles = [file(seatPath)];
+        const sequence = await churnPending();
+
+        recordManagerReport({
+          key: `which-branch-${view}`,
+          class: "question",
+          at: new Date().toISOString(),
+          project: "repo",
+          targetSeatConversationId: seat.id,
+          body: "which branch?",
+        });
+
+        const files = await arrivesAtOnce(sequence);
+        expect(files.find((entry) => entry.path === seatPath)?.bridgeAsk?.id).toBe(`which-branch-${view}`);
+      });
+
+      test("an attention request is served on its own route without the floor", async () => {
+        await churnPending();
+        const started = clock;
+        const raised = raiseAttentionRequest({
+          origin: "root-agent",
+          target: { kind: "conversation", path: `/sessions/attention-${view}.jsonl` },
+          frameAtCreation: { project: "repo", rect: { x: 0, y: 0, w: 600, h: 780 }, boardRevision: 1 },
+          intent: "show",
+          reason: "The reviewer finished with request-changes.",
+        });
+
+        const response = await attentionGET(new NextRequest(`http://127.0.0.1/api/attention?deviceId=device-${view}`));
+        expect(response.status).toBe(200);
+        const body = await response.json() as { live: Array<{ request: { id: string } }> };
+        expect(body.live.map((entry) => entry.request.id)).toContain(raised.request.id);
+        expect(clock).toBe(started);
+      });
+    });
+  }
 });
 
 test("a stable scope serves its prior conditional representation while projection inputs advance", async () => {
@@ -1111,7 +1426,7 @@ test("a restart serves the persisted completed snapshot while revalidating", asy
   };
   fs.writeFileSync(path.join(stateDir, "files-scan-snapshot.json"), JSON.stringify({
     version: 1,
-    schemaVersion: 12,
+    schemaVersion: 13,
     snapshot: persistedSnapshot,
   }));
   resetFilesRouteCacheForTests();
@@ -1131,7 +1446,7 @@ test("a restart serves the persisted completed snapshot while revalidating", asy
 test("the pipeline controller warm-starts from the persisted completed snapshot while revalidating", async () => {
   fs.writeFileSync(path.join(stateDir, "files-scan-snapshot.json"), JSON.stringify({
     version: 1,
-    schemaVersion: 12,
+    schemaVersion: 13,
     snapshot: {
       files: [file("/sessions/persisted-controller.jsonl")],
       projectCatalog: [],
@@ -1158,7 +1473,7 @@ test("the pipeline controller warm-starts from the persisted completed snapshot 
 test("a current scan joins restart revalidation before publishing transcript metadata", async () => {
   fs.writeFileSync(path.join(stateDir, "files-scan-snapshot.json"), JSON.stringify({
     version: 1,
-    schemaVersion: 12,
+    schemaVersion: 13,
     snapshot: {
       files: [file("/sessions/persisted-resource.jsonl")],
       projectCatalog: [],
@@ -1415,7 +1730,7 @@ test("concurrent fresh callers share one pending generation through failure and 
   expect(scans).toBe(scansAfterRecovery);
 });
 
-test("a fresh resource snapshot fences a pre-kill refresh before host election", async () => {
+test("a fresh resource snapshot fences a pre-kill refresh before reading hosts", async () => {
   const now = Date.now();
   const before = { ...file("/sessions/resource-before.jsonl"), title: "Before kill", activity: "idle" as const };
   const after = { ...file("/sessions/resource-after.jsonl"), title: "After kill", activity: "recent" as const, mtime: 2 };
@@ -1432,51 +1747,26 @@ test("a fresh resource snapshot fences a pre-kill refresh before host election",
   scannedFiles = [after];
 
   let filesFresh: boolean | undefined;
-  let hostEntries: Array<{ path: string }> = [];
   let resourceSettled = false;
-  const resourceRef = {
-    tmuxServerPid: 900,
-    tmuxServerStartIdentity: "900:one",
-    panePid: 100,
-    paneStartIdentity: "100:one",
-    paneId: "%1",
-  };
   const payloadPromise = buildResourceSnapshot(true, {
     readFiles: async (fresh) => {
       filesFresh = fresh;
       return readResourceFileSnapshot(fresh);
     },
-    readHosts: async (_fresh, entries) => {
-      hostEntries = entries;
-      const selected = entries[0]!;
-      const target = selected.path === after.path ? "agents:after" : "agents:before";
-      const host = {
-        tmuxServerPid: 900,
-        paneId: "%1",
-        panePid: 100,
-        agentPid: 200,
-        display: target,
-        engine: "codex" as const,
-        cwd: "/repo",
-        agentArgv: ["codex", "resume", selected.path],
-        agentIdentity: "200:one",
-        launchId: null,
-        claimedPaths: [selected.path],
-        primaryPath: selected.path,
-      };
-      return {
-        hosts: [host],
-        observation: "available" as const,
-        conflicts: [],
-        canonicalFor: (pathname: string) => pathname === selected.path ? host : null,
-      };
-    },
+    readStructuredHosts: async () => [{
+      id: "codex:resource-after", engine: "codex" as const, sessionId: "resource-after", pid: 100, startIdentity: "100:one",
+      bootEpoch: "boot-one", cwd: "/repo", path: after.path, conversationId: null, title: null, role: null, model: null,
+      stage: null, seat: false, turnBusy: false, owned: true,
+    }],
+    processIdentity: (pid) => `${pid}:one`,
+    bootEpoch: () => "boot-one",
+    directoryExists: () => true,
+    listAgentProcesses: () => [],
     proc: {
       systemMemory: () => null,
       ppidMap: () => new Map([[200, 100]]),
       processMemory: () => new Map([[100, { rssBytes: 10, swapBytes: 0 }], [200, { rssBytes: 20, swapBytes: 0 }]]),
     },
-    captureAttachReferences: () => new Map([[resourceRef.paneId, resourceRef]]),
   }).then((payload) => {
     resourceSettled = true;
     return payload;
@@ -1488,140 +1778,21 @@ test("a fresh resource snapshot fences a pre-kill refresh before host election",
   const payload = await payloadPromise;
   expect(resourceSettled).toBeTrue();
   expect(scans).toBe(2);
-  expect(hostEntries.map((entry) => entry.path)).toEqual([after.path]);
   expect(payload.sessions).toEqual([expect.objectContaining({
-    target: "agents:after",
+    target: "structured:codex:resource-after",
     path: after.path,
     title: "After kill",
     activity: "recent",
     lastActiveAt: "1970-01-01T00:00:02.000Z",
   })]);
-  expect(lastResourceTargetRefs()).toEqual([{ target: "agents:after", ref: resourceRef }]);
-  expect(allowedKillTarget("agents:after")).toBeNull();
-  expect(allowedKillTarget("agents:before")).toBeNull();
+  expect(lastResourceTargetRefs()).toMatchObject([{ target: "structured:codex:resource-after", ref: { kind: "structured", pid: 100 } }]);
   releasePreKillRefresh();
-});
-
-test("a fresh resource snapshot replaces stale process and pane observations before host reconciliation", async () => {
-  const sessionId = "199e8e95-0e87-\x34b4f-84bf-f62b3c0993a3";
-  const pathname = `/home/user/.claude/projects/-repo/${sessionId}.jsonl`;
-  const transcript = {
-    ...file(pathname),
-    root: "claude-projects" as const,
-    engine: "claude" as const,
-    fmt: "claude" as const,
-    title: "Plain Claude CLI",
-    activity: "live" as const,
-    mtime: 2,
-  };
-  const oldCli = { agentPid: 200, panePid: 100, paneId: "%1", target: "agents:old" };
-  const newCli = { agentPid: 201, panePid: 101, paneId: "%2", target: "agents:new" };
-  let processMemo = oldCli;
-  let paneMemo = oldCli;
-  const liveProcess = newCli;
-  const livePane = newCli;
-  scannedFiles = [transcript];
-  hydrateScannedFiles = (files, options) => {
-    if ((options as { fresh?: boolean }).fresh === true) {
-      processMemo = liveProcess;
-      paneMemo = livePane;
-    }
-    const owner = processMemo.agentPid === paneMemo.agentPid && processMemo.panePid === paneMemo.panePid
-      ? processMemo
-      : null;
-    return files.map((entry) => ({
-      ...entry,
-      pid: owner?.agentPid ?? null,
-      proc: owner ? "running" as const : null,
-    }));
-  };
-
-  const registry = agentRegistry();
-  const key = { engine: "claude" as const, sessionId };
-  registry.upsert({
-    key,
-    artifactPath: pathname,
-    cwd: "/repo",
-    accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: "/repo" }),
-    status: "live",
-    host: null,
-    claimEpoch: 0,
-    claimOwner: null,
-    pendingAction: null,
-  });
-
-  const resourceRef = {
-    tmuxServerPid: 900,
-    tmuxServerStartIdentity: "900:one",
-    panePid: newCli.panePid,
-    paneStartIdentity: `${newCli.panePid}:one`,
-    paneId: newCli.paneId,
-  };
-  const payload = await buildResourceSnapshot(true, {
-    readFiles: async (fresh) => (await currentFileScan({ fresh })).snapshot.files,
-    readHosts: async (fresh, entries) => {
-      if (fresh) {
-        processMemo = liveProcess;
-        paneMemo = livePane;
-      }
-      const primaryPath = entries.find((entry) => entry.pid === processMemo.agentPid)?.path ?? null;
-      const host = {
-        tmuxServerPid: 900,
-        paneId: paneMemo.paneId,
-        panePid: paneMemo.panePid,
-        agentPid: processMemo.agentPid,
-        display: paneMemo.target,
-        engine: "claude" as const,
-        cwd: "/repo",
-        agentArgv: ["claude"],
-        agentIdentity: `${processMemo.agentPid}:one`,
-        launchId: null,
-        claimedPaths: primaryPath ? [primaryPath] : [],
-        primaryPath,
-      };
-      if (primaryPath) {
-        const current = registry.snapshot().entries[`claude:${sessionId}`]!;
-        registry.upsert({ ...current, artifactPath: primaryPath, status: "live" });
-      } else {
-        registry.markUnhosted(key);
-      }
-      return {
-        hosts: [host],
-        observation: "available" as const,
-        conflicts: [],
-        canonicalFor: (candidate: string) => candidate === primaryPath ? host : null,
-      };
-    },
-    proc: {
-      systemMemory: () => null,
-      ppidMap: () => new Map([[newCli.agentPid, newCli.panePid]]),
-      processMemory: () => new Map([
-        [newCli.panePid, { rssBytes: 10, swapBytes: 0 }],
-        [newCli.agentPid, { rssBytes: 20, swapBytes: 0 }],
-      ]),
-    },
-    captureAttachReferences: () => new Map([[resourceRef.paneId, resourceRef]]),
-  });
-
-  expect(scans).toBe(1);
-  expect(payload.sessions).toEqual([expect.objectContaining({
-    target: newCli.target,
-    path: pathname,
-    title: "Plain Claude CLI",
-    activity: "live",
-    lastActiveAt: "1970-01-01T00:00:02.000Z",
-  })]);
-  expect(registry.snapshot().entries[`claude:${sessionId}`]).toMatchObject({
-    artifactPath: pathname,
-    status: "live",
-  });
 });
 
 test("a client automatically converges from a persisted restart snapshot to its completed generation", async () => {
   fs.writeFileSync(path.join(stateDir, "files-scan-snapshot.json"), JSON.stringify({
     version: 1,
-    schemaVersion: 12,
+    schemaVersion: 13,
     snapshot: {
       files: [file("/sessions/persisted-client.jsonl")],
       projectCatalog: [],
@@ -1658,7 +1829,7 @@ test("a restart hydrates a persisted 7700-row snapshot without scanning", async 
   const files = Array.from({ length: 7_700 }, (_, index) => file(`/sessions/persisted-${index}.jsonl`));
   fs.writeFileSync(path.join(stateDir, "files-scan-snapshot.json"), JSON.stringify({
     version: 1,
-    schemaVersion: 12,
+    schemaVersion: 13,
     snapshot: { files, projectCatalog: [], complete: true },
   }));
   resetFilesRouteCacheForTests();
@@ -1684,7 +1855,7 @@ test("a corrupt completed snapshot falls back to a cold scan and repairs persist
   expect(scans).toBe(1);
   const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, "files-scan-snapshot.json"), "utf8"));
   expect(persisted.version).toBe(1);
-  expect(persisted.schemaVersion).toBe(12);
+  expect(persisted.schemaVersion).toBe(13);
 });
 
 test("repeated first-ever incomplete scans stay unpublished until recovery", async () => {
@@ -1749,7 +1920,7 @@ test("snapshot publication failures preserve the canonical file, clean temps, st
   const snapshotPath = path.join(stateDir, "files-scan-snapshot.json");
   const canonical = JSON.stringify({
     version: 1,
-    schemaVersion: 12,
+    schemaVersion: 13,
     snapshot: {
       files: [file("/sessions/canonical.jsonl")],
       projectCatalog: [],
@@ -1996,7 +2167,6 @@ test("a warm snapshot returns the completed projection while an independent refr
     body: JSON.stringify({ schemaVersion: 1, text: { include: false } }),
   }) as never, {
     completedFileScan,
-    resolveSiblings: async () => ({ selfResolution: "omitted", agents: [] }),
     registrySnapshot: () => ({ conversations: {}, entries: {}, lineageEdges: {}, memberships: {}, conversationAliases: {}, receipts: {} }) as never,
     snapshotDeadlineMs: 1_000,
     scheduler: { setTimeout: () => { deadlinesArmed += 1; return deadlinesArmed; }, clearTimeout: () => {} },
@@ -4130,12 +4300,11 @@ test.each([1, 4, 8])("board v2 shares a changed poll across %s tabs with exact f
   for (const answer of answers) {
     expect(answer.headers.get("x-llv-files-delta-base")).toBe(base);
     expect(answer.headers.get("etag")).toBe(tag);
-    expect(answer.headers.get("content-encoding")).toBe("gzip");
+    expect(answer.headers.get("content-encoding")).toBeNull();
     const bytes = new Uint8Array(await answer.arrayBuffer());
     if (compressed) expect(bytes).toEqual(compressed);
     compressed = bytes;
-    const { gunzipSync } = await import("node:zlib");
-    const envelope = JSON.parse(gunzipSync(bytes).toString());
+    const envelope = JSON.parse(Buffer.from(bytes).toString());
     let state = raw;
     for (const delta of envelope.deltas) state = applyBoardDelta(state, delta);
     expect(state).toEqual(expected);
@@ -4149,14 +4318,17 @@ test.each([1, 4, 8])("board v2 shares a changed poll across %s tabs with exact f
   expect(await reset.json()).toEqual(expected);
 });
 
-test("#1994: board bodies are gzip-encoded for a caller that accepts gzip", async () => {
+/* Next drops a route response's own `content-encoding` and encodes the answer
+   itself (its compression layer, which skips a response that already names an
+   encoding). A route that gzips its body is therefore encoded twice behind one
+   label, and the browser reads gzip bytes where it expects JSON. Every board
+   answer leaves the route unencoded, whatever the caller accepts. */
+test("board bodies leave the route unencoded for a caller that accepts gzip", async () => {
   scannedFiles = retainedHistory(500);
   const plain = await (await GET(new Request("http://127.0.0.1/api/files?view=summary"))).text();
   const response = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "accept-encoding": "gzip, deflate, br" } }));
-  expect(response.headers.get("content-encoding")).toBe("gzip");
-  const compressed = new Uint8Array(await response.arrayBuffer());
-  expect(compressed.length).toBeLessThan(plain.length / 5);
-  expect(Buffer.from(Bun.gunzipSync(compressed)).toString("utf8")).toBe(plain);
+  expect(response.headers.get("content-encoding")).toBeNull();
+  expect(await response.text()).toBe(plain);
 });
 
 test("#1994: deltas are negotiated only within the exact summary scope that certified the base", async () => {
@@ -4541,7 +4713,7 @@ test("worker ENOSPC fallback retains input A until input B rebuilds after an unr
 
 test("disk-full alert overlays a persisted representation from before write health existed", async () => {
   scannedFiles = [];
-  const body = JSON.stringify({ files: [], systemHealth: { tmux: { status: "healthy" } } });
+  const body = JSON.stringify({ files: [], systemHealth: {} });
   const digest = createHash("sha1").update(body).digest("hex");
   const bodyFile = `files-response-cache-${digest}.json`;
   fs.writeFileSync(path.join(stateDir, bodyFile), body);
@@ -4699,7 +4871,7 @@ test("passive preparation reads saved bytes without starting a scan or a project
   expect(scans).toBe(priorScans);
 });
 
-test("bootstrap gzip is the same full representation even with an old conditional base", async () => {
+test("bootstrap is the same full representation even with an old conditional base", async () => {
   const saved = await seedSummaryBootstrap();
   let release!: () => void;
   scanGates = [new Promise<void>(resolve => { release = resolve; })];
@@ -4708,8 +4880,8 @@ test("bootstrap gzip is the same full representation even with an old conditiona
       "accept-encoding": "gzip", "if-none-match": '"old"', "x-llv-files-delta": "1",
     } }));
     expect(response.status).toBe(200);
-    expect(response.headers.get("content-encoding")).toBe("gzip");
-    expect(gunzipSync(await response.arrayBuffer()).toString()).toBe(saved);
+    expect(response.headers.get("content-encoding")).toBeNull();
+    expect(await response.text()).toBe(saved);
   } finally { release(); }
   await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "x-llv-files-generation": "1" } }));
 });
@@ -4790,7 +4962,312 @@ test("a failed bootstrap refinement leaves saved bytes available for a later ret
   expect(await retry.text()).toBe(saved);
   expect(work).toHaveLength(1);
   setFileScanRunnerForTests(filesRouteScanRunner);
-  await work.shift()!();
-  const refined = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
-  expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 30_000);
+  try {
+    await work.shift()!();
+    const refined = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
+    expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
+  } finally { clock.mockRestore(); }
+});
+
+/* A refused cold scope: the projection queue holds one build that has not
+   finished, so the next scope waits past its bound or finds the queue full.
+   The queue runs on a clock and a deadline timer the test owns: a request waits
+   until the queue has taken its build (the timer is armed then), and a deadline
+   passes when the test advances the clock, never after a real delay. */
+describe("a cold scope the projection queue refuses", () => {
+  const HELD_QUEUE_WAIT_MS = 30_000;
+  let held: (() => void) | undefined;
+  let heldRun: Promise<unknown> | undefined;
+  let pending: Promise<unknown>[] = [];
+  let clock = 0;
+  let armed: Array<{ callback: () => void; cancelled: boolean }> = [];
+  let armWaiters: Array<{ count: number; resolve: () => void }> = [];
+  let joined = 0;
+  let joinWaiters: Array<{ count: number; resolve: () => void }> = [];
+  const store = globalThis as typeof globalThis & {
+    __llvFilesProjectionQueue?: FilesProjectionQueue;
+    __llvFilesProjectionInflight?: Map<string, Promise<unknown>>;
+  };
+  const pinnedUrl = (target: string) => `http://127.0.0.1/api/files?view=summary&path=${encodeURIComponent(target)}`;
+  const realWorker = () => setFilesResponseWorkerRuntimeForTests({
+    launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+    env: { ...process.env, NODE_ENV: "production", LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off", LLV_FILES_RESPONSE_WORKER: "1",
+      HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+    timeoutMs: 30_000,
+  });
+  const reached = (waiters: Array<{ count: number; resolve: () => void }>, count: number, now: number) =>
+    now >= count ? Promise.resolve() : new Promise<void>((resolve) => { waiters.push({ count, resolve }); });
+  const notify = (waiters: Array<{ count: number; resolve: () => void }>, now: number) => {
+    for (const waiter of waiters) if (now >= waiter.count) waiter.resolve();
+  };
+  /** Resolves once the queue has taken this many builds (the one it holds counts). */
+  const queued = (count: number) => reached(armWaiters, count, armed.length);
+  /** Resolves once this many callers have joined the build already in flight for their scope. */
+  const joinedCallers = (count: number) => reached(joinWaiters, count, joined);
+  /** Runs a request the test finishes, or settles in `afterEach` when it does not. */
+  const request = <T>(work: Promise<T>): Promise<T> => {
+    pending.push(work.catch(() => undefined));
+    return work;
+  };
+  /** The deadline of every build still waiting passes. */
+  const expireWaiting = () => {
+    clock += HELD_QUEUE_WAIT_MS + 1;
+    for (const entry of armed.filter((candidate) => !candidate.cancelled)) {
+      entry.cancelled = true;
+      entry.callback();
+    }
+  };
+  const holdQueue = (options: { maxDepth: number }) => {
+    const queue = createFilesProjectionQueue({
+      maxDepth: options.maxDepth,
+      maxWaitMs: HELD_QUEUE_WAIT_MS,
+      now: () => clock,
+      timer: (callback) => {
+        const entry = { callback, cancelled: false };
+        armed.push(entry);
+        notify(armWaiters, armed.length);
+        return { cancel: () => { entry.cancelled = true; } };
+      },
+    });
+    store.__llvFilesProjectionQueue = queue;
+    const inflight = new Map<string, Promise<unknown>>();
+    const lookup = inflight.get.bind(inflight);
+    inflight.get = (key: string) => {
+      const current = lookup(key);
+      if (current) { joined += 1; notify(joinWaiters, joined); }
+      return current;
+    };
+    store.__llvFilesProjectionInflight = inflight;
+    heldRun = queue.run(() => new Promise<{ timing: string }>((resolve) => { held = () => resolve({ timing: "" }); }));
+    return queue;
+  };
+  const releaseQueue = async () => {
+    held?.();
+    await heldRun;
+    held = undefined;
+    heldRun = undefined;
+  };
+  beforeEach(() => {
+    scannedFiles = [file("/sessions/cold-one.jsonl"), file("/sessions/cold-two.jsonl")];
+    clock = 0;
+    armed = [];
+    armWaiters = [];
+    joined = 0;
+    joinWaiters = [];
+    pending = [];
+    realWorker();
+  });
+  afterEach(async () => {
+    await releaseQueue();
+    await Promise.all(pending);
+    store.__llvFilesProjectionQueue = undefined;
+    store.__llvFilesProjectionInflight = undefined;
+    setFilesResponseWorkerRuntimeForTests(null);
+    await stopTestWorker();
+  });
+
+  test("expires into a controlled 503 with no rows", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    holdQueue({ maxDepth: 4 });
+    try {
+      const reply = request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+      await queued(2);
+      expireWaiting();
+      const response = await reply;
+      expect(response.status).toBe(503);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("x-llv-files-projection-cache")).toBe("unavailable");
+      expect(response.headers.get("etag")).toBeNull();
+      expect(response.headers.get("server-timing")).toContain("files-worker-queue");
+      const body = await response.json() as Record<string, unknown>;
+      expect(body).toEqual({ error: "files projection unavailable", code: "files_projection_unavailable", reason: "expired" });
+      const line = warn.mock.calls.map((call) => String(call[0])).find((text) => text.startsWith("[files projection]"));
+      expect(line).toContain("expired for a scope with nothing to serve");
+      expect(line).toContain("pinned yes, summary yes, agent no");
+      expect(line).not.toContain("cold-one");
+    } finally { warn.mockRestore(); }
+  });
+
+  test("a full queue refuses a second distinct scope at once, whatever the scanner's delay", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const queue = holdQueue({ maxDepth: 1 });
+    /* The first scope's scan is held, so its build cannot reach the queue until the test lets the scan go. */
+    let releaseScan!: () => void;
+    scanGates.push(new Promise<void>((resolve) => { releaseScan = resolve; }));
+    try {
+      const waiting = request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+      expect(armed.length).toBe(1);
+      releaseScan();
+      await queued(2);
+      expect(queue.diagnostics().waiting).toBe(1);
+      const refused = await request(GET(new Request(pinnedUrl("/sessions/cold-two.jsonl"))));
+      expect(refused.status).toBe(503);
+      expect((await refused.json() as { reason: string }).reason).toBe("full");
+      expect(queue.diagnostics().refused).toBe(1);
+      await releaseQueue();
+      expect((await waiting).status).toBe(200);
+    } finally { releaseScan(); warn.mockRestore(); }
+  });
+
+  test("callers joined on one scope all get the 503 and one build was queued", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const queue = holdQueue({ maxDepth: 4 });
+    try {
+      const replies = [1, 2].map(() => request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")))));
+      await queued(2);
+      await joinedCallers(1);
+      expireWaiting();
+      expect((await Promise.all(replies)).map((response) => response.status)).toEqual([503, 503]);
+      expect(queue.diagnostics().expired).toBe(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("a warm scope keeps serving its last body", async () => {
+    const first = await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")));
+    expect(first.status).toBe(200);
+    const warmBody = await first.text();
+    scannedFiles = [file("/sessions/cold-one.jsonl"), file("/sessions/cold-two.jsonl"), file("/sessions/cold-three.jsonl")];
+    await currentFileScan({ fresh: true });
+    holdQueue({ maxDepth: 4 });
+    const reply = request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+    await queued(2);
+    expireWaiting();
+    const second = await reply;
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe(warmBody);
+  });
+
+  test("the same scope answers once the queue frees", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    holdQueue({ maxDepth: 4 });
+    try {
+      const refused = request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+      await queued(2);
+      expireWaiting();
+      expect((await refused).status).toBe(503);
+      await releaseQueue();
+      const recovered = await request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+      expect(recovered.status).toBe(200);
+      const body = await recovered.json() as { files: FileEntry[] };
+      expect(body.files.some((entry) => entry.path === "/sessions/cold-one.jsonl")).toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("board preparation still sees the refusal as a throw", async () => {
+    holdQueue({ maxDepth: 4 });
+    const preparing = request(prepareBoardSummary(true));
+    await queued(2);
+    expireWaiting();
+    await expect(preparing).rejects.toMatchObject({ name: "FilesProjectionQueueError", reason: "expired" });
+  });
+});
+
+/* A cold scope whose build the files worker cannot finish in time. In
+   production the Viewer's own cap timer retires the silent worker and raises
+   the deadline. Most cases here use the answer path instead (a worker that
+   answers with the deadline code), so they wait for no clock; one case drives
+   the real cap timer with a worker that never answers. The installed Viewer
+   answered `500` here for the finished-audit links, and the client never
+   reached the transcript. */
+describe("a cold scope the files worker cannot finish in time", () => {
+  const pinnedUrl = (target: string) => `http://127.0.0.1/api/files?view=summary&path=${encodeURIComponent(target)}`;
+  const realWorker = () => setFilesResponseWorkerRuntimeForTests({
+    launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+    env: { ...process.env, NODE_ENV: "production", LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off", LLV_FILES_RESPONSE_WORKER: "1",
+      HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+    timeoutMs: 30_000,
+  });
+  const deadlineWorker = () => {
+    const script = path.join(stateDir, "deadline-worker.mjs");
+    fs.writeFileSync(script, `import readline from 'node:readline';
+readline.createInterface({input:process.stdin}).on('line', line => {const {id}=JSON.parse(line);process.stdout.write(JSON.stringify({id,ok:false,error:'files response worker timed out',errorCode:'DEADLINE_EXCEEDED',rssBytes:1})+'\\n');});`);
+    setFilesResponseWorkerRuntimeForTests({ launch: { executable: process.execPath, workerPath: script }, timeoutMs: 2000 });
+  };
+  /* A worker that names its trouble on stderr and then never answers: only the
+     Viewer's cap timer ends the wait, retires it and raises the deadline. */
+  const silentWorker = () => {
+    const script = path.join(stateDir, "silent-worker.mjs");
+    fs.writeFileSync(script, `import readline from 'node:readline';
+readline.createInterface({input:process.stdin}).on('line', () => {process.stderr.write('PROBE-DETAIL blocking-wait\\n');});
+setInterval(() => undefined, 1000);`);
+    setFilesResponseWorkerRuntimeForTests({ launch: { executable: process.execPath, workerPath: script }, timeoutMs: 1500 });
+  };
+  beforeEach(() => { scannedFiles = [file("/sessions/cold-one.jsonl"), file("/sessions/cold-two.jsonl")]; realWorker(); });
+  afterEach(async () => { setFilesResponseWorkerRuntimeForTests(null); await stopTestWorker(); });
+
+  test("the cap timer's 503 keeps the worker's stderr reason in the journal", async () => {
+    /* retire() clears the pool and kills the child without awaiting its exit,
+       so the afterEach cleanup finds nothing to wait for. The retirement line
+       is logged while the worker is still in the pool: take its child there
+       and wait for its exit before the test ends. */
+    let capped: ChildProcess | undefined;
+    const warn = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      if (String(args[0]).includes("retired: timed out")) {
+        capped = (globalThis as typeof globalThis & { __llvFilesResponseWorker?: { child: ChildProcess } | null })
+          .__llvFilesResponseWorker?.child;
+      }
+    });
+    silentWorker();
+    try {
+      const response = await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: "files_projection_unavailable", reason: "build-timeout" });
+      const lines = warn.mock.calls.map((call) => String(call[0]));
+      expect(lines.some((text) => text.includes("PROBE-DETAIL"))).toBe(true);
+      const summary = lines.find((text) => text.includes("build-timeout for a scope with nothing to serve"));
+      expect(summary).toBeDefined();
+      expect(summary).not.toContain("PROBE-DETAIL");
+      expect(summary).not.toContain("cold-one");
+      expect(capped, "the retirement line named the cap-killed worker").toBeDefined();
+      await stopFixtureProcess(capped!);
+      expect(capped!.exitCode !== null || capped!.signalCode !== null, "the cap-killed worker was reaped").toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("answers a controlled 503 with no rows instead of a 500", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    deadlineWorker();
+    try {
+      const response = await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")));
+      expect(response.status).toBe(503);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("x-llv-files-projection-cache")).toBe("unavailable");
+      expect(response.headers.get("etag")).toBeNull();
+      expect(await response.json()).toEqual({ error: "files projection unavailable", code: "files_projection_unavailable", reason: "build-timeout" });
+      const line = warn.mock.calls.map((call) => String(call[0])).find((text) => text.startsWith("[files projection] build-timeout"));
+      expect(line).toContain("build-timeout for a scope with nothing to serve");
+      expect(line).not.toContain("cold-one");
+    } finally { warn.mockRestore(); }
+  });
+
+  test("a warm scope keeps serving its last body", async () => {
+    const first = await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")));
+    expect(first.status).toBe(200);
+    const warmBody = await first.text();
+    scannedFiles = [file("/sessions/cold-one.jsonl"), file("/sessions/cold-two.jsonl"), file("/sessions/cold-three.jsonl")];
+    await currentFileScan({ fresh: true });
+    deadlineWorker();
+    const second = await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")));
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe(warmBody);
+  });
+
+  test("the same scope answers once the worker finishes", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    deadlineWorker();
+    try {
+      expect((await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")))).status).toBe(503);
+      realWorker();
+      const recovered = await GET(new Request(pinnedUrl("/sessions/cold-one.jsonl")));
+      expect(recovered.status).toBe(200);
+      const body = await recovered.json() as { files: FileEntry[] };
+      expect(body.files.some((entry) => entry.path === "/sessions/cold-one.jsonl")).toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("board preparation still sees the deadline as a throw", async () => {
+    deadlineWorker();
+    await expect(prepareBoardSummary(true)).rejects.toMatchObject({ name: "DeadlineExceededError" });
+  });
 });

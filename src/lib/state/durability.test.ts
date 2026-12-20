@@ -15,9 +15,12 @@ import { loadTasks } from "@/lib/tasks/store";
 import { checkStateDatabasesBeforeStores } from "@/lib/viewerInstrumentation";
 
 import {
+  backupsDue,
   backupDatabase,
   SchemaRecoveryError,
+  checkDatabaseAtActivation,
   checkStateDatabasesAtActivation,
+  checkpointHotStateRollbackMirrorsInWorker,
   pruneBackups,
   raiseStorageIncidentCard,
   readStorageIncidents,
@@ -31,6 +34,8 @@ import {
   type StorageIncident,
 } from "./durability";
 import { readJsonCache, writeJsonDurably } from "./durableJson";
+import { HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "./hotStateAuthority";
+import { legacyRollbackMirrorBudget } from "./checkpointRollbackMirrors";
 
 /* #1870 slice 10 (docs/design/state-sqlite-migration.md §7). Every case runs in
    an mkdtemp state directory; the damaged database is a copy made here, never
@@ -55,6 +60,78 @@ function sandbox(): string {
   process.env.LLV_STATE_DIR = directory;
   return directory;
 }
+
+test.each(["missing", "stale"] as const)("checkpoint worker refuses a %s fence before opening SQLite", (fault) => {
+  const directory = sandbox();
+  const revision = "6".repeat(40);
+  const targetFile = path.join(directory, "viewer-release.json");
+  writeJsonDurably(targetFile, { revision, endpoint: "http://127.0.0.1:1" });
+  const { epoch } = publishHotStateAuthority(directory, "fencing", revision);
+  publishHotStateAuthority(directory, "fencing", revision);
+  const child = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../stateBackup.worker.ts")], {
+    env: { ...process.env, LLV_VIEWER_DEPLOY_TARGET: targetFile, [HOT_STATE_RELEASE_REVISION_ENV]: revision },
+    stdin: Buffer.from(JSON.stringify({
+      stateDirectory: directory, operation: "checkpoint", lastRevisions: [],
+      ...(fault === "stale" ? { fence: { epoch, releaseRevision: revision } } : {}),
+    })),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toEqual({
+    outcomes: [],
+    checkpointFailure: fault === "stale" ? "hot-state fence changed during rollback checkpoint"
+      : "rollback checkpoint worker requires a hot-state fence",
+  });
+  expect(fs.existsSync(path.join(directory, "state.sqlite"))).toBe(false);
+});
+
+test("the legacy allowance counts nested mirrors and grows with the SQLite source", async () => {
+  const directory = sandbox();
+  const mib = 1024 ** 2;
+  const file = (name: string, size: number) => {
+    const filename = path.join(directory, name);
+    fs.writeFileSync(filename, "");
+    fs.truncateSync(filename, size);
+  };
+  file("pipelines-archive.json", 138 * mib);
+  file("board.json", 18 * mib);
+  file("lifecycle-journal.json", 14 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 32 * mib, timeoutMs: 34_000 });
+  const nested = path.join(directory, "bridge-channels", "channel.json");
+  fs.mkdirSync(path.dirname(nested));
+  fs.writeFileSync(nested, "");
+  fs.truncateSync(nested, 128 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 160 * mib, timeoutMs: 50_000 });
+  file("state.sqlite", 48 * mib);
+  file("state.sqlite-wal", 8 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 160 * mib, timeoutMs: 50_000 });
+});
+
+test.each(["legacy", "core", "absolute deadline"] as const)("the checkpoint worker obeys its %s copy allowance", async mode => {
+  const directory = sandbox();
+  const request = publishHotStateAuthority(directory, "fencing", "6".repeat(40));
+  const workerPath = path.join(directory, "fixture-checkpoint.ts");
+  const step = mode === "core" ? "pipelines_archive" : "legacy-mirrors";
+  fs.writeFileSync(workerPath, `
+    await Bun.stdin.text();
+    process.stderr.write("[checkpoint-step] ${step}\\n");
+    await Bun.sleep(2300);
+    console.log(JSON.stringify({ outcomes: [], checkpoint: { flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 } }));
+  `);
+  const checkpoint = checkpointHotStateRollbackMirrorsInWorker(directory, request, {
+    timeoutMs: 2_000,
+    workerDeadline: performance.now() + (mode === "absolute deadline" ? 2_100 : 8_000),
+    mirrorSizes: { pipelines_archive: 138 * 1024 ** 2 },
+    legacy: { priorBytes: 32 * 1024 ** 2, timeoutMs: 5_000 },
+    launch: { executable: process.execPath, workerPath },
+  });
+  if (mode === "legacy") {
+    expect(await checkpoint).toEqual({ flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 });
+  } else {
+    await expect(checkpoint).rejects.toThrow(new RegExp(`collection=${step} elapsed=\\d+ms prior-bytes=${mode === "core" ? 138 * 1024 ** 2 : 32 * 1024 ** 2} outcome=timeout`));
+  }
+}, 15_000);
 
 /** Write tasks through the production store in a child, which exits and
     leaves no connection behind in this process. */
@@ -104,14 +181,14 @@ test("a corrupted state database is restored from the newest good backup and rai
   const first = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T10:00:00Z") });
   expect(first.state).toBe("taken");
   seedTasks(directory, ["older", "newer"]);
-  const second = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T10:10:00Z") });
+  const second = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T11:00:00Z") });
   expect(second.state).toBe("taken");
   seedTasks(directory, ["older", "newer", "lost"]);
   checkpoint(database.filename);
   /* The newest backup is itself damaged: the fallback skips it. */
   if (second.state !== "taken") throw new Error("unreachable");
   overwrite(second.file, 0, Buffer.alloc(100, 0x41));
-  const third = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T10:20:00Z") });
+  const third = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T12:00:00Z") });
   expect(third.state).toBe("taken");
   if (third.state !== "taken") throw new Error("unreachable");
   overwrite(third.file, 0, Buffer.alloc(100, 0x41));
@@ -119,7 +196,7 @@ test("a corrupted state database is restored from the newest good backup and rai
   const size = fs.statSync(database.filename).size;
   overwrite(database.filename, 4096, Buffer.alloc(Math.min(8192, size - 4096), 0xff));
 
-  const incidents = checkStateDatabasesAtActivation(directory, { now: new Date("2026-09-19T10:30:00Z") });
+  const incidents = checkStateDatabasesAtActivation(directory, { now: new Date("2026-09-19T12:30:00Z") });
 
   expect(incidents).toHaveLength(1);
   const [incident] = incidents;
@@ -136,7 +213,7 @@ test("a corrupted state database is restored from the newest good backup and rai
   /* The store serves the backup's rows. */
   expect(readTaskIds(directory)).toEqual(["older"]);
   /* The incident is durable, for the files route in another process. */
-  expect(readStorageIncidents(directory, { now: new Date("2026-09-19T10:31:00Z") })).toEqual([incident!]);
+  expect(readStorageIncidents(directory, { now: new Date("2026-09-19T12:31:00Z") })).toEqual([incident!]);
 });
 
 test("a database whose header is not SQLite and has no readable backup starts fresh and serves an empty store", () => {
@@ -167,6 +244,68 @@ test("a healthy or absent database is left alone", () => {
   expect(readTaskIds(directory)).toEqual(["kept"]);
 });
 
+test("agent registry quick_check leaves logical index damage for backup integrity validation", () => {
+  const directory = sandbox();
+  const registry = stateDatabases(directory).find((database) => database.name === "agent-registry.sqlite");
+  if (!registry) throw new Error("agent-registry.sqlite is not a durable database");
+  expect(registry.check).toBe("integrity_check");
+  expect(registry.activationCheck).toBe("quick_check");
+
+  const healthy = new Database(registry.filename, { create: true });
+  healthy.exec("CREATE TABLE registry_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE retained(value TEXT); CREATE INDEX retained_value ON retained(value)");
+  healthy.query("INSERT INTO registry_meta VALUES (?, ?)").run("revision", "1");
+  healthy.query("INSERT INTO retained VALUES (?)").run("indexed-key");
+  const page = Number(healthy.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name = ?").get("retained_value")?.rootpage);
+  const pageSize = Number(healthy.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size);
+  healthy.close();
+
+  const pageStart = (page - 1) * pageSize;
+  const bytes = fs.readFileSync(registry.filename);
+  const keyOffset = bytes.indexOf(Buffer.from("indexed-key"), pageStart);
+  if (keyOffset < pageStart || keyOffset >= pageStart + pageSize) throw new Error("indexed key was not found on its index page");
+  overwrite(registry.filename, keyOffset, Buffer.from("jndexed-key"));
+
+  const damaged = new Database(registry.filename, { readonly: true });
+  try {
+    expect(damaged.query("PRAGMA quick_check").all()).toEqual([{ quick_check: "ok" }]);
+    expect(damaged.query("PRAGMA integrity_check").all()).toContainEqual({ integrity_check: "row 1 missing from index retained_value" });
+  } finally { damaged.close(); }
+
+  expect(checkDatabaseAtActivation(registry, { stateDirectory: directory })).toEqual({ state: "ok" });
+  expect(fs.existsSync(registry.filename)).toBe(true);
+
+  const backup = backupDatabase(registry, {
+    backupDirectory: backupDirectory(directory),
+    now: new Date("2026-09-19T12:30:00Z"),
+  });
+  expect(backup.state).toBe("failed");
+  if (backup.state === "failed") expect(backup.detail).toContain("row 1 missing from index retained_value");
+  expect(fs.readdirSync(backupDirectory(directory))).toEqual([]);
+});
+
+test("agent registry schema repair rechecks with its activation pragma", () => {
+  const directory = sandbox();
+  const registry = stateDatabases(directory).find((database) => database.name === "agent-registry.sqlite");
+  if (!registry) throw new Error("agent-registry.sqlite is not a durable database");
+  fs.writeFileSync(registry.filename, "private fixture");
+  const checks: string[] = [];
+  const outcome = checkDatabaseAtActivation({ ...registry, rebuiltTriggers: ["retained_rebuild_trigger"] }, {
+    stateDirectory: directory,
+    now: new Date("2026-09-19T12:30:00Z"),
+    testHooks: {
+      inspect: (_filename, pragma) => {
+        checks.push(pragma);
+        return checks.length === 1
+          ? { verdict: "incompatible", detail: "schema syntax is unsupported", object: "retained_rebuild_trigger", reason: "syntax error" }
+          : { verdict: "ok" };
+      },
+      dropRebuiltTriggers: () => [],
+    },
+  });
+  expect(outcome.state).toBe("repaired");
+  expect(checks).toEqual(["quick_check", "quick_check"]);
+});
+
 test("a backup is skipped when nothing changed or it is not due, and taken after a change", () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
@@ -180,10 +319,15 @@ test("a backup is skipped when nothing changed or it is not due, and taken after
   const copy = new Database(taken.file, { readonly: true });
   try { expect(copy.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" }); } finally { copy.close(); }
 
-  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:05:00Z"), lastRevision: taken.revision }).state).toBe("not-due");
-  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:20:00Z"), lastRevision: taken.revision }).state).toBe("unchanged");
+  /* Twenty minutes after the last copy the database is not due, changed or not. */
+  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:20:00Z"), lastRevision: taken.revision }).state).toBe("not-due");
+  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T11:00:00Z"), lastRevision: taken.revision }).state).toBe("unchanged");
   seedTasks(directory, ["a", "b"]);
-  const next = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:20:00Z"), lastRevision: taken.revision });
+  const revisions = new Map([["state.sqlite", taken.revision]]);
+  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:20:00Z"), lastRevision: taken.revision }).state).toBe("not-due");
+  expect(backupsDue(directory, revisions, new Date("2026-09-19T10:20:00Z"))).toEqual([]);
+  expect(backupsDue(directory, revisions, new Date("2026-09-19T11:00:00Z"))).toEqual(["state.sqlite"]);
+  const next = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T11:00:00Z"), lastRevision: taken.revision });
   expect(next.state).toBe("taken");
   expect(fs.readdirSync(backups).filter((name) => name.endsWith(".sqlite"))).toHaveLength(2);
 });
@@ -211,20 +355,27 @@ function fakeBackup(directory: string, database: string, at: Date, bytes: number
   return path.basename(file);
 }
 
-test("retention keeps the newest six, one per four hours for a day and one per day for three days", () => {
+test("retention keeps the newest three, one per four hours for a day and one per day for three days", () => {
   const directory = sandbox();
   const backups = backupDirectory(directory);
   const now = new Date("2026-09-19T12:00:00Z");
   const names: string[] = [];
-  /* A generation every 10 minutes for five days. */
-  for (let minutes = 0; minutes <= 5 * 24 * 60; minutes += 10) {
-    names.push(fakeBackup(backups, "state.sqlite", new Date(now.getTime() - minutes * 60_000), 10));
+  /* A generation every hour for five days. */
+  for (let hours = 0; hours <= 5 * 24; hours += 1) {
+    names.push(fakeBackup(backups, "state.sqlite", new Date(now.getTime() - hours * HOUR), 10));
   }
   const databases = stateDatabases(directory);
   pruneBackups(backups, databases, { now, budgetBytes: 2 * 1024 ** 3 });
   const kept = fs.readdirSync(backups).sort().reverse();
-  expect(kept).toHaveLength(15);
-  expect(kept.slice(0, 6)).toEqual(names.slice(0, 6));
+  /* Three newest, five four-hour windows the newest three leave open, three days. */
+  expect(kept).toHaveLength(11);
+  expect(kept.slice(0, 3)).toEqual(names.slice(0, 3));
+  /* The four-hour tier starts outside the hours the newest three cover:
+     12:00, 11:00 and 10:00 are kept, so the next kept copy is 07:00. */
+  expect(kept[3]).toBe(names[5]!);
+  /* The eight copies of the last day span seven four-hour windows: only 11:00 and 10:00 share one. */
+  const windows = kept.slice(0, 8).map((name) => Math.floor((now.getTime() - names.indexOf(name) * HOUR) / (4 * HOUR)));
+  expect(new Set(windows).size).toBe(7);
 });
 
 test("the size budget evicts the oldest generations first and never the newest three", () => {
@@ -581,13 +732,42 @@ test("activation checks a retained-size database off-thread and awaits its verdi
     return child;
   });
   progress.arm(() => { fs.writeFileSync(go, "release"); });
+  const completed: Array<[number, number]> = [];
   try {
-    await progress.run(() => checkStateDatabasesBeforeStores(directory));
+    await progress.run(() => checkStateDatabasesBeforeStores(directory, (done: number, total: number) => {
+      completed.push([done, total]);
+    }));
+    const databaseCount = stateDatabases(directory).length;
+    expect(completed).toEqual(Array.from({ length: databaseCount }, (_, index) => [index + 1, databaseCount]));
     expect(started).toBe(true);
     expect(readStorageIncidents(directory)).toEqual([]);
     expect(fs.existsSync(database.filename)).toBe(true);
   } finally { launch.mockRestore(); }
 }, 60_000);
+
+test.if(process.platform === "linux" && fs.existsSync("/usr/bin/nice") && os.getPriority() < 19)(
+  "the activation worker inherits Viewer priority and the backup worker yields CPU", async () => {
+    const directory = sandbox();
+    const observation = path.join(directory, "worker-priority");
+    const workerPath = path.join(directory, "priority-worker.ts");
+    fs.writeFileSync(workerPath, `import { writeFileSync } from "node:fs";
+      import { getPriority } from "node:os";
+      writeFileSync(${JSON.stringify(observation)}, String(getPriority()));
+      await import(${JSON.stringify(path.resolve("src/lib/stateBackup.worker.ts"))});
+    `);
+    const helper = await import("@/lib/helperLease");
+    const spawn = helper.spawnLeasedHelper;
+    const launch = spyOn(helper, "spawnLeasedHelper").mockImplementation((name, spec, ...rest) =>
+      spawn(name, { ...spec, args: [...spec.args.slice(0, -1), workerPath] }, ...rest));
+    try {
+      const viewerPriority = os.getPriority();
+      await checkStateDatabasesBeforeStores(directory);
+      expect(Number(fs.readFileSync(observation, "utf8"))).toBe(viewerPriority);
+      await runBackupPassInWorker(directory, new Map());
+      expect(Number(fs.readFileSync(observation, "utf8"))).toBe(Math.min(viewerPriority + 10, 19));
+    } finally { launch.mockRestore(); }
+  },
+);
 
 test("activation leaves a busy healthy database intact while the Viewer timers progress", async () => {
   const directory = sandbox();

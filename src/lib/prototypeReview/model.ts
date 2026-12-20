@@ -3,6 +3,7 @@ import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssocia
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { PrototypeDecision, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeReviewRound, PrototypeReviewSummary, PrototypeReviewNotice, PrototypeRoundView, PrototypeMedia, PrototypeReviewReplica } from "./types";
+import { safeTelegramPost } from "./telegramPostFailure";
 
 /** How long a decision's message may keep failing to reach the seat before it
     asks for the operator's attention. A deploy or a seat's rotation passes
@@ -11,6 +12,7 @@ export const PROTOTYPE_DELIVERY_ATTENTION_MS = 5 * 60_000;
 /** The review's quiet word for a saved decision's message. */
 export function prototypeDeliveryPhase(delivery: PrototypeDecision["delivery"], now: number): PrototypeDeliveryPhase {
   if (delivery.state === "sent") return "delivered";
+  if (delivery.state === "acknowledged" || delivery.settlement) return "retired";
   if (delivery.exhaustedAt || (delivery.attempts ?? 0) >= PROTOTYPE_DELIVERY_MAX_ATTEMPTS || delivery.failingSince && now - Date.parse(delivery.failingSince) >= PROTOTYPE_DELIVERY_ATTENTION_MS) return "attention";
   if (!delivery.conversationId) return "waiting-seat";
   return delivery.state === "pending" && !delivery.dispatchedAt && !delivery.operationId ? "saved" : "delivering";
@@ -21,7 +23,7 @@ export function prototypeRoundMetadata(round: PrototypeReviewRound): PrototypeRo
   const { publicationKey: _key, inputDigest: _digest, critic: _critic, nativeAssociation: _association, decision, variants, ...publicRound } = round;
   void _critic; void _association;
   const media = (item: PrototypeMedia) => ({ ...item, available: false, url: null });
-  return { ...publicRound, ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
+  return { ...publicRound, ...(publicRound.telegramPost ? { telegramPost: safeTelegramPost(publicRound.telegramPost) } : {}), ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
     frames: v.frames.map(({ image, original, ...frame }) => ({ ...frame, image: media(image), ...(original ? { original: media(original) } : {}) })),
     videos: v.videos.map(video => ({ ...video, media: media(video.media) })) })),
     ...(decision ? { decision: { chosen: decision.chosen, ...(decision.originalReply !== undefined ? { originalReply: decision.originalReply } : {}),
@@ -38,7 +40,7 @@ export function prototypeReviewReplica(task: BoardTask): PrototypeReviewReplica 
 }
 
 /** What the summary reads of a round: a stored round and its public view both carry it. */
-type SummaryRound = Pick<PrototypeReviewRound, "id" | "title" | "createdAt" | "questions"> & { variants: ReadonlyArray<{ number: number; name: string }>;
+type SummaryRound = Pick<PrototypeReviewRound, "id" | "title" | "createdAt" | "questions" | "source"> & { variants: ReadonlyArray<{ number: number; name: string }>;
   decision?: Pick<PrototypeDecision, "chosen" | "comment" | "at" | "rejected" | "originalReply"> & { delivery: { state: PrototypeDeliveryState } } };
 /** Pure selectors: at most one waiting round per task, and only the newest.
     A newer round replaces every undecided round before it, and a decision
@@ -71,10 +73,10 @@ export function prototypeRoundsSuperseded(rounds: ReadonlyArray<{ id: string; de
 }
 /** A seat's own unanswered question as a notice: no task to land on, so it
     opens in the seat's «Рішення» column (docs/design/operator-decision-forms.md §2.2). */
-export function seatRoundNotice(round: Pick<PrototypeReviewRound, "id" | "project" | "title" | "createdAt" | "questions">): PrototypeReviewNotice {
+export function seatRoundNotice(round: Pick<PrototypeReviewRound, "id" | "project" | "title" | "createdAt" | "questions" | "source">): PrototypeReviewNotice {
   return { id: `prototype:${round.id}`, project: round.project, taskId: null, reviewId: round.id, title: round.title,
     ...(round.questions?.length ? { asks: "questions" as const } : {}), createdAt: round.createdAt,
-    target: { kind: "seat-decision", project: round.project, reviewId: round.id } };
+    source: round.source, target: { kind: "seat-decision", project: round.project, reviewId: round.id } };
 }
 /** Every round waiting on the operator: one per task, then each open seat
     question the page's read carried beside the tasks. */
@@ -91,12 +93,15 @@ export function prototypeReviewNotices(tasks: readonly BoardTask[], seatOrNow: r
     const failures: PrototypeReviewNotice[] = undelivered.map(round => ({ id: `prototype-delivery:${round.reviewId}`, project: task.project,
       taskId: task.id, reviewId: round.reviewId, title: firstLineTitle(task.text), roundTitle: round.title,
       undelivered: true, createdAt: round.at, target: { kind: "prototype-review", taskId: task.id, reviewId: round.reviewId } }));
-    if (!summary || !reviewId || !prototypeWaitsOnOperator(summary, task)) return failures;
+    /* A round another installation answers is a form there, never here: the
+       decisions read (`operatorDecisions`) leaves it out, so no count may hold it. */
+    if (!summary || !reviewId || summary.elsewhere || !prototypeWaitsOnOperator(summary, task)) return failures;
     /* The notice names the task the jump lands on; the waiting round's own title, which may be older than the latest, rides second. */
     const waiting = (task.prototypeReviews ?? task.prototypeReviewReplica?.rounds ?? []).find(round => round.id === reviewId);
     const roundTitle = waiting?.title ?? (reviewId === summary.latestReviewId ? summary.title : undefined);
     return [...failures, { id: `prototype:${reviewId}`, project: task.project, taskId: task.id, reviewId, title: firstLineTitle(task.text), ...(roundTitle ? { roundTitle } : {}),
       ...(waiting?.questions?.length || summary.asks === "questions" ? { asks: "questions" as const } : {}),
+      ...(waiting?.source ? { source: waiting.source } : {}),
       createdAt: summary.createdAt, target: { kind: "prototype-review" as const, taskId: task.id, reviewId } }];
   }), ...seat];
 }

@@ -8,6 +8,7 @@ import { resetProjectDirectoryCacheForTests } from "@/lib/scanner/projectDirecto
 
 import { createManualProject, resetProjectCurationForTests } from "./curation";
 import { anchorForProjectRoot, defaultProjectsParent, SUGGESTION_ROOT_LIMIT, suggestionRoots } from "./suggestionRoots";
+import { setWslContextForTests } from "./wslEnvironment";
 
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-suggestion-roots-"));
 const STATE = path.join(SANDBOX, "state");
@@ -154,5 +155,32 @@ test("a default parent that is also an anchor costs no slot", () => {
     expect(roots.slice(-2)).toEqual([parent, HOME]);
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("under WSL the mounted, readable Windows drives trail the roots past the anchor cap, and off WSL there are none", () => {
+  catalogOfAnchors(SUGGESTION_ROOT_LIMIT + 4);
+  const mountRoot = path.join(SANDBOX, "win") + "/";
+  const readable = mountRoot + "c";
+  const unreadable = mountRoot + "d";
+  fs.mkdirSync(readable, { recursive: true });
+  fs.mkdirSync(unreadable, { recursive: true });
+  fs.chmodSync(unreadable, 0o000);
+  const mountsFile = path.join(SANDBOX, "mounts");
+  fs.writeFileSync(mountsFile, `C:\\134 ${readable} 9p rw 0 0\nD:\\134 ${unreadable} 9p rw 0 0\n`);
+  try {
+    setWslContextForTests(null);
+    const native = suggestionRoots();
+    expect(native.some((root) => root.startsWith(mountRoot))).toBe(false);
+    setWslContextForTests({ mountRoot, distro: "Ubuntu", mountsFile });
+    const roots = suggestionRoots();
+    expect(roots).toEqual([...native, readable]);
+    expect(roots).not.toContain(unreadable);
+    const inside = path.join(readable, "checkout");
+    fs.mkdirSync(inside, { recursive: true });
+    expect(createManualProject("On C", inside, new Set(), { allowedRoots: roots }).ok).toBe(true);
+  } finally {
+    setWslContextForTests(undefined);
+    fs.chmodSync(unreadable, 0o755);
   }
 });

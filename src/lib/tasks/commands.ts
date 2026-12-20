@@ -1,12 +1,19 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { taskDeclaration, acceptTaskSchema, retainAccountingHold } from "./accounting";
+import { textLengthError } from "@/lib/textLimits";
 import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
 import { readFindingKey } from "./finding";
 import { canonicalProject } from "@/lib/projects/aliases";
 
-import { readTaskHold, storedTaskHold } from "./hold";
+import { holdParks, validateTaskHoldInput, readTaskHold, storedTaskHold } from "./hold";
+import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
+import { resolvedPrototypeSummary } from "@/lib/prototypeReview/read";
 import { isTaskAttachment } from "./attachments";
 import { taskRevision } from "./revision";
+import { taskMutationView } from "./mutationView";
 import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
+import { readDueStep, TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_FORMS, TASK_DUE_STEP_MOVE, type TaskDueStep } from "./dueStep";
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
 import { withTaskCompletion } from "./completion";
 import { countBoardTasks, taskShowsOnBoard } from "./boardVisibility";
@@ -46,6 +53,7 @@ export const BOARD_TASKS_PER_PROJECT_LIMIT = 300;
 export const RECENT_CREATES_CAP = 100;
 
 export type TaskRefusal = { ok: false; error: string; status: number; code?: string; field?: string };
+const WAITING_OPERATOR_NOTE = 'Waiting is for operator actions. Use hold kind "operator" and name the action the operator needs to take.';
 
 export type TaskCommandResult =
   /* `notes` says what a write normalized instead of refusing. */
@@ -65,6 +73,8 @@ export type CreateTaskResult =
   | TaskRefusal;
 
 export interface CreateTaskInput {
+  status?: unknown;
+  accounting?: unknown;
   /** Integer estimate from 0 to 100; null leaves it absent. */
   progress?: unknown;
   findingKey?: unknown;
@@ -99,10 +109,14 @@ export interface CreateTaskInput {
 }
 
 export interface PatchTaskInput {
+  /** Explicit acceptance against the criteria frozen at creation. */
+  accept?: unknown;
   summary?: unknown;
   /** Integer estimate from 0 to 100; null clears, omitted preserves it. */
   progress?: unknown;
   dueReason?: unknown;
+  /** The concrete step a late move of the date commits to (`dueStep.ts`). */
+  dueStep?: unknown;
   findingKey?: unknown;
   /** Dashboard undo only, accepted with operator authority and both fences. */
   restoreHold?: unknown;
@@ -184,10 +198,15 @@ export interface PatchTaskOptions {
   seatHolding?: (task: BoardTask) => SeatHolding;
   /** For attachLinks/detachLinks; without it a bare number cannot be resolved. */
   workLinks?: (task: BoardTask) => TaskWorkLinkContext;
+  /** The lane a `dueStep` names, when the transport can read lanes; null when
+      there is no such lane. Without it the step's shape alone is checked. */
+  dueStepLane?: (pipelineId: string) => { project: string; state: string; taskIds: readonly string[] } | null;
   /** See {@link TaskCommandDeps.explicit}: a text written without it is private. */
   explicit?: boolean;
   /** Internal system cards that must remain visible may occupy an overflow band. */
   allowBoardOverflow?: boolean;
+  /** Internal keyed admission; transports never populate this callback. */
+  boardTaskCount?: (project: string, now: number) => number;
   /** Trusted transport attribution of a status change, never read from the
       request body. Without it a changed status records no writer. */
   statusActor?: PauseResumeActor;
@@ -221,6 +240,8 @@ export interface TaskCommandDeps {
   explicit?: boolean;
   /** Internal system cards that must remain visible may occupy an overflow band. */
   allowBoardOverflow?: boolean;
+  /** Internal keyed admission; transports never populate this callback. */
+  boardTaskCount?: (project: string, now: number) => number;
   /** Trusted transport attribution of the create; see {@link PatchTaskOptions.statusActor}. */
   statusActor?: PauseResumeActor;
 }
@@ -307,6 +328,36 @@ function normalizeDue(dueAt: unknown, dueTz: unknown): DueResult {
   return { ok: true, dueAt: new Date(parsed).toISOString(), dueTz };
 }
 
+/**
+ * The bounds on a later date (`dueStep.ts`), for an agent writing to a task that
+ * stays open: from the third move a concrete step, from the fifth no move at
+ * all. A write that finishes the task is its fate and is never held back.
+ * `counted` says the move is held to those bounds before the date has passed,
+ * so it has to count towards them.
+ */
+function admitDueMove(task: BoardTask, input: PatchTaskInput, options: PatchTaskOptions, postponed: boolean, move: number):
+  { ok: true; step?: TaskDueStep; counted: boolean } | TaskRefusal {
+  const given = input.dueStep === undefined || input.dueStep === null ? null : readDueStep(input.dueStep);
+  if (given && !given.ok) return { ok: false, status: 400, code: "TASK_DUE_STEP_REQUIRED", field: "dueStep", error: given.error };
+  const step = given?.step;
+  const free = { ok: true as const, counted: false, ...(step ? { step } : {}) };
+  if (options.actor !== "agent" || !postponed || (input.status ?? task.status) === "done") return free;
+  if (move >= TASK_DUE_LIMIT_MOVE) {
+    return { ok: false, status: 409, code: "TASK_DUE_LIMIT", field: "dueAt", error: `This task's date has already moved ${move - 1} times, so it cannot move again. Decide its fate: finish the work and mark it done, or close it (status done, with a note saying what was dropped). Only the operator can move its date now.` };
+  }
+  if (move < TASK_DUE_STEP_MOVE) return free;
+  if (!step) {
+    return { ok: false, status: 400, code: "TASK_DUE_STEP_REQUIRED", field: "dueStep", error: `This would be move ${move} of this task's date. From move ${TASK_DUE_STEP_MOVE} a move must name a concrete step: ${TASK_DUE_STEP_FORMS}. From move ${TASK_DUE_LIMIT_MOVE} the date no longer moves.` };
+  }
+  if (step.pipelineId && options.dueStepLane) {
+    const lane = options.dueStepLane(step.pipelineId);
+    const refuse = (why: string) => ({ ok: false as const, status: 400, code: "TASK_DUE_STEP_REQUIRED", field: "dueStep", error: why });
+    if (!lane || canonicalProject(lane.project) !== canonicalProject(task.project) && !lane.taskIds.includes(task.id)) return refuse(`No pipeline ${step.pipelineId} belongs to this task's project; name the lane the step is about.`);
+    if (lane.state === "closed" || step.action === "launch" && lane.state === "completed") return refuse(`Pipeline ${step.pipelineId} is ${lane.state}, so it is no ${step.action} step; name a live one.`);
+  }
+  return { ok: true, step, counted: true };
+}
+
 /** Pure date admission, shared by pre-receipt MCP admission and the locked write. */
 export function taskDuePatch(task: BoardTask, input: PatchTaskInput, now: string, options: PatchTaskOptions = {}):
   { ok: true; patch: Partial<BoardTask> } | TaskRefusal {
@@ -332,15 +383,18 @@ export function taskDuePatch(task: BoardTask, input: PatchTaskInput, now: string
       const reason = typeof input.dueReason === "string" ? input.dueReason.trim() : undefined;
       const slip = !!task.dueAt && Date.parse(task.dueAt) <= Date.parse(now) && next > Date.parse(task.dueAt);
       if (slip && options.actor === "agent" && (!reason || reason.length > 200)) {
-        return { ok: false, status: 400, code: "TASK_DUE_REASON_REQUIRED", field: "dueReason", error: "A slip needs a dueReason of 1 to 200 characters" };
+        return { ok: false, status: 400, code: "TASK_DUE_REASON_REQUIRED", field: "dueReason", error: typeof input.dueReason === "string" ? textLengthError("dueReason", reason?.length ?? 0, 200, "UTF-16 code units", 1) : "A slip needs a dueReason string of 1–200 UTF-16 code units after trimming" };
       }
       if (input.dueReason !== undefined && (typeof input.dueReason !== "string" || (reason?.length ?? 0) > 200)) {
-        return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "dueReason", error: "dueReason must be at most 200 characters" };
+        return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "dueReason", error: typeof input.dueReason === "string" ? textLengthError("dueReason", reason?.length ?? 0, 200, "UTF-16 code units") : "dueReason must be a string" };
       }
       const history = storedDueHistory(task.dueHistory) ?? { firstAt: task.dueAt ?? patch.dueAt, slips: 0 };
-      patch.dueHistory = slip ? { ...history, slips: history.slips + 1, last: {
+      const admitted = admitDueMove(task, input, options, !!task.dueAt && next > Date.parse(task.dueAt), history.slips + 1);
+      if (!admitted.ok) return admitted;
+      patch.dueHistory = slip || admitted.counted ? { ...history, slips: history.slips + 1, last: {
         at: now, from: task.dueAt!, to: patch.dueAt, by: options.actor ?? "operator",
         ...(reason ? { reason } : {}), ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+        ...(admitted.step ? { step: admitted.step } : {}),
       } } : history;
     } else patch.dueHistory = undefined;
   }
@@ -381,8 +435,8 @@ function normalizeSource(value: unknown): TaskSource | undefined | null {
   };
 }
 
-function textLimitError(): { ok: false; error: string; status: number } {
-  return { ok: false, error: `Task text must be no longer than ${TASK_TEXT_LIMIT} characters`, status: 400 };
+function textLimitError(actual: number): { ok: false; error: string; status: number } {
+  return { ok: false, error: textLengthError("text", actual, TASK_TEXT_LIMIT, "UTF-16 code units"), status: 400 };
 }
 
 type DetailsResult = { ok: true; details?: string } | TaskRefusal;
@@ -397,7 +451,7 @@ function normalizeDetails(value: unknown): DetailsResult {
   const details = value.trim();
   if (!details) return { ok: true };
   if (details.length > TASK_DETAILS_LIMIT) {
-    return { ok: false, error: `Task details must be no longer than ${TASK_DETAILS_LIMIT} characters`, status: 400, code: "TASK_INVALID_FIELD", field: "details" };
+    return { ok: false, error: textLengthError("details", details.length, TASK_DETAILS_LIMIT, "UTF-16 code units"), status: 400, code: "TASK_INVALID_FIELD", field: "details" };
   }
   return { ok: true, details };
 }
@@ -408,11 +462,39 @@ export function createTask(
   recentCreates: RecentCreate[] = [],
   deps: TaskCommandDeps = {},
 ): CreateTaskResult {
+  const view = taskMutationView(existing);
+  if (view) {
+    const rows = new Map<string, BoardTask>();
+    const request = typeof input.clientRequestId === "string" ? input.clientRequestId.trim() : null;
+    const receipt = request ? recentCreates.find(row => row.clientRequestId === request) : undefined;
+    const replay = receipt ? view.get(receipt.taskId) : null;
+    if (replay) rows.set(replay.id, replay);
+    if (!replay && typeof input.project === "string") {
+      const key = readFindingKey(input.findingKey);
+      const matched = key.ok && key.key !== undefined ? view.finding(input.project.trim(), key.key) : [];
+      for (const row of matched) rows.set(row.id, row);
+      if (!matched.length) {
+        if (key.ok && key.key !== undefined) for (const row of view.completedFinding(input.project.trim(), key.key)) rows.set(row.id, row);
+        if (input.accounting && typeof input.accounting === "object") {
+          for (const id of [Reflect.get(input.accounting, "originalTaskId"), Reflect.get(input.accounting, "correctsTaskId")]) {
+            const row = typeof id === "string" ? view.get(id) : null;
+            if (row) rows.set(row.id, row);
+          }
+        }
+      }
+    }
+    const result = createTask([...rows.values()], input, recentCreates, { ...deps,
+      boardTaskCount: (project, now) => view.boardCount(project, now, deps.hasBoardMembers, deps.seatHolding),
+    });
+    if (result.ok && !result.replay && !result.matched && view.get(result.task.id)) throw new Error("duplicate persisted task id");
+    return result.ok ? { ...result, tasks: result.replay ? existing : view.replace(result.task) } : result;
+  }
   let project = normalizeProject(input.project);
   if (!project) return { ok: false, error: "project is required", status: 400 };
+  if (isLegatusProject(project)) return { ok: false, error: "the service project has no board", status: 400 };
   const text = normalizeText(input.text);
   if (!text) return { ok: false, error: "task text is required", status: 400 };
-  if (text.length > TASK_TEXT_LIMIT) return textLimitError();
+  if (text.length > TASK_TEXT_LIMIT) return textLimitError(text.length);
   const details = normalizeDetails(input.details);
   if (!details.ok) return details;
   const now = deps.now?.() ?? isoNow();
@@ -497,23 +579,31 @@ export function createTask(
      against it: a task created off the board joins the history, which has no
      cap, and no durable identity is ever refused to keep a display small.
      The getter consults seats only if the shared rule reaches an expired row. */
-  if (!deps.allowBoardOverflow && board !== "hidden" && countBoardTasks(existing, project, deps.hasBoardMembers ?? (() => false), (task) => ({ now: Date.parse(now), get holdsSeat() { return deps.seatHolding?.(task) === "holds"; } })) >= BOARD_TASKS_PER_PROJECT_LIMIT) {
+  if (!deps.allowBoardOverflow && board !== "hidden" && (deps.boardTaskCount?.(project, Date.parse(now)) ?? countBoardTasks(existing, project, deps.hasBoardMembers ?? (() => false), (task) => ({ now: Date.parse(now), get holdsSeat() { return deps.seatHolding?.(task) === "holds"; } }))) >= BOARD_TASKS_PER_PROJECT_LIMIT) {
     return boardFullError("project");
   }
 
-  const hold = readTaskHold(input.hold, now, deps.actor ?? "operator", undefined, deps.conversationId, notes);
+  const holdError = validateTaskHoldInput(input.hold, "hold", (steps.steps ?? []).map(step => step.id));
+  if (holdError) return holdError;
+  const hold = readTaskHold(input.hold ?? (input.status === "blocked" ? { kind: "unstated" } : undefined),
+    now, deps.actor ?? "operator", undefined, deps.conversationId, notes);
+  const parks = hold && holdParks(hold);
+  if (input.status === "blocked" && !parks && deps.actor === "agent") notes.push(WAITING_OPERATOR_NOTE);
+  const declaration = taskDeclaration(input.accounting, project, now, hold, existing, canonicalProject);
+  if (!declaration.ok) return declaration;
   const id = deps.id?.() ?? crypto.randomUUID();
   const previous = key === undefined ? undefined : existing
     .filter(row => row.project === project && row.findingKey === key && row.status === "done")
     .sort((a, b) => (b.finding?.lastSeenAt ?? b.updatedAt).localeCompare(a.finding?.lastSeenAt ?? a.updatedAt))[0];
   let task: BoardTask = {
+    accounting: declaration.accounting,
     id,
     project,
     ...(key !== undefined ? { findingKey: key, finding: {
       count: 1, lastSeenAt: now,
       ...(previous ? { previousTaskId: previous.id } : {}),
     } } : {}),
-    status: hold ? "blocked" : "inbox",
+    status: parks ? "blocked" : "inbox",
     ...(progress.progress ? { progress: progress.progress } : {}),
     ...(deps.statusActor ? { statusBy: { actor: structuredClone(deps.statusActor), from: null, at: now } } : {}),
     ...(hold ? { hold } : {}),
@@ -587,6 +677,20 @@ function taskProgressActor(options: Pick<PatchTaskOptions, "actor" | "conversati
 }
 
 export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInput, now = isoNow(), options: PatchTaskOptions = {}): TaskCommandResult {
+  const view = taskMutationView(existing);
+  if (view) {
+    const task = view.get(id);
+    const rows = new Map<string, BoardTask>();
+    if (task) {
+      rows.set(id, task);
+      const key = Object.hasOwn(input, "findingKey") ? input.findingKey : task.findingKey;
+      if (typeof key === "string") for (const row of view.finding(task.project, key)) rows.set(row.id, row);
+    }
+    const result = patchTask([...rows.values()], id, input, now, { ...options,
+      boardTaskCount: (project, now) => view.boardCount(project, now, options.hasBoardMembers, options.seatHolding),
+    });
+    return result.ok ? { ...result, tasks: view.replace(result.task) } : result;
+  }
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
@@ -597,7 +701,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   /* A group hide is fenced on both surfaces: it is decided against the group
      the caller saw, and a group that changed since is the caller's to re-read. */
   const guardRequired = (options.requirePlacementGuards && (Object.hasOwn(input, "pos") || Object.hasOwn(input, "placement")))
-    || Object.hasOwn(input, "hide") || Object.hasOwn(input, "restoreHold");
+    || Object.hasOwn(input, "hide") || Object.hasOwn(input, "restoreHold") || Object.hasOwn(input, "accept");
   if (guardRequired || Object.hasOwn(input, "expectedProject") || Object.hasOwn(input, "expectedRevision")) {
     for (const field of ["expectedProject", "expectedRevision"] as const) {
       if (typeof input[field] !== "string" || !input[field].trim()) {
@@ -613,6 +717,14 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   }
   const notes: string[] = [];
   const patch: Partial<BoardTask> = {};
+  if (Object.hasOwn(input, "accounting")) return { ok: false, status: 400, field: "accounting", error: "task accounting declaration is immutable" };
+  if (Object.hasOwn(input, "accept")) {
+    const acceptance = acceptTaskSchema.safeParse(input.accept);
+    if (!acceptance.success || !task.accounting?.criteria || !task.accounting.readyAt)
+      return { ok: false, status: 400, field: "accept", error: "acceptance requires creation criteria, ready time and evidence" };
+    if (!task.accounting.accepted) patch.accounting = { ...task.accounting,
+      accepted: { at: now, evidence: acceptance.data.evidence, by: options.actor ?? "operator" } };
+  }
   if (Object.hasOwn(input, "summary")) {
     const author = options.noteAuthor ?? (options.actor === "agent" ? { kind: "agent" as const, conversationId: null } : { kind: "operator" as const });
     const summary = readTaskSummaryInput(input.summary, now, author);
@@ -636,7 +748,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     }
     const text = typeof input.note === "string" ? input.note.replace(/\s+/g, " ").trim() : "";
     if (text.length > TASK_NOTE_LIMIT) {
-      return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "note", error: `note must be at most ${TASK_NOTE_LIMIT} characters` };
+      return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "note", error: textLengthError("note", text.length, TASK_NOTE_LIMIT, "UTF-16 code units") };
     }
     const author = options.noteAuthor ?? (options.actor === "agent" ? { kind: "agent" as const, conversationId: null } : { kind: "operator" as const });
     patch.note = text ? { text, author, updatedAt: now } : undefined;
@@ -645,7 +757,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   if (Object.hasOwn(input, "text")) {
     const text = normalizeText(input.text);
     if (!text) return { ok: false, error: "task text is required", status: 400 };
-    if (text.length > TASK_TEXT_LIMIT) return textLimitError();
+    if (text.length > TASK_TEXT_LIMIT) return textLimitError(text.length);
     patch.text = text;
     patch.chosen = options.explicit ? true : undefined;
     /* An operator's edit names a placeholder for good: a later agent
@@ -673,7 +785,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     /* Stored as edited: trimming the whole field, as a whole-field write does,
        would strip the indent of the line an edit uncovers at the top. */
     if (edited.value !== null && edited.value.length > TASK_DETAILS_LIMIT) {
-      return { ok: false, error: `Task details must be no longer than ${TASK_DETAILS_LIMIT} characters`, status: 400, code: "TASK_INVALID_FIELD", field: "details" };
+      return { ok: false, error: textLengthError("details", edited.value.length, TASK_DETAILS_LIMIT, "UTF-16 code units"), status: 400, code: "TASK_INVALID_FIELD", field: "details" };
     }
     patch.details = edited.value ?? undefined;
   }
@@ -682,27 +794,57 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     if (!status) return { ok: false, error: "invalid task status", status: 400 };
     patch.status = status;
   }
-  if (Object.hasOwn(input, "restoreHold")) {
-    if (options.actor !== "operator" || Object.hasOwn(input, "hold")) return { ok: false, status: 400, error: "restoreHold is reserved for fenced operator undo" };
-    patch.hold = storedTaskHold(input.restoreHold, notes);
-    if (input.restoreHold !== null && !patch.hold) return { ok: false, status: 400, error: "invalid hold snapshot" };
-  }
-  if (Object.hasOwn(input, "hold")) {
-    patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes);
-    if (patch.hold) patch.status = "blocked";
-    else if (!Object.hasOwn(input, "status") && task.status === "blocked") {
-      patch.status = task.assignments.some(a => ["delivered", "spawning", "handoff", "linked"].includes(a.state)) ? "assigned" : "inbox";
-    }
-  } else if (patch.status === "blocked" && !task.hold && !Object.hasOwn(input, "restoreHold")) {
-    patch.hold = readTaskHold({ kind: "unstated" }, now, options.actor ?? "operator", undefined, options.conversationId);
-  }
   if (Object.hasOwn(input, "steps")) {
     const steps = readTaskSteps(input.steps, now, options.actor ?? "operator", options.conversationId, task.steps, notes);
     if (!steps.ok) return steps;
     patch.steps = steps.steps;
   }
-  // A move away from Waiting clears the old reason.
-  if (patch.status && patch.status !== "blocked") patch.hold = undefined;
+  const restoringHold = Object.hasOwn(input, "restoreHold");
+  const writingHold = Object.hasOwn(input, "hold");
+  const ownerColumn = (): TaskStatus => task.assignments.some(a => ["delivered", "spawning", "handoff", "linked"].includes(a.state)) ? "assigned" : "inbox";
+  const hasCurrentDecision = (writingHold || patch.status === "blocked")
+    && (task.prototypeReviews?.length || task.prototypeReviewReplica || task.prototypeReview)
+    && prototypeWaitsOnOperator(resolvedPrototypeSummary(task), task);
+  if (restoringHold) {
+    if (options.actor !== "operator" || Object.hasOwn(input, "hold")) return { ok: false, status: 400, error: "restoreHold is reserved for fenced operator undo" };
+    patch.hold = storedTaskHold(input.restoreHold, notes);
+    if (input.restoreHold !== null && !patch.hold) return { ok: false, status: 400, error: "invalid hold snapshot" };
+    // Undo restores provenance and hold data; it cannot restore a Waiting
+    // placement for work whose next action belongs to the seat or an agent.
+    if (patch.status === "blocked" && (!patch.hold || !(holdParks(patch.hold) || hasCurrentDecision))) patch.status = ownerColumn();
+  }
+  if (writingHold) {
+    const resultingSteps = Object.hasOwn(patch, "steps") ? patch.steps : task.steps;
+    const holdError = validateTaskHoldInput(input.hold, "hold", (resultingSteps ?? []).map(step => step.id));
+    if (holdError) return holdError;
+    patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes);
+    // A new operator action must not inherit the age of a form already answered.
+    if (patch.hold?.kind === "operator" && (task.hold?.kind !== "operator" || patch.hold.note !== task.hold.note)) {
+      patch.hold.since = now;
+    }
+    if (patch.hold?.kind === "operator" && !patch.hold.note.trim() && !hasCurrentDecision
+      && (patch.status === "blocked" || !patch.status && task.status === "blocked")) {
+      patch.status = ownerColumn();
+      notes.push(WAITING_OPERATOR_NOTE);
+    }
+  } else if (patch.status === "blocked" && !restoringHold) {
+    const hold = task.hold;
+    if (hold && (holdParks(hold) || options.actor === "agent")) patch.hold = hold;
+    else patch.hold = readTaskHold(hold ?? { kind: "unstated" }, now, options.actor ?? "operator", hold, options.conversationId);
+  }
+  if (!restoringHold && patch.status !== "done") {
+    const parks = patch.hold && (holdParks(patch.hold) || patch.hold.kind === "operator" && hasCurrentDecision);
+    if (patch.status === "blocked" && !parks) {
+      patch.status = ownerColumn();
+      if (options.actor === "agent") notes.push(WAITING_OPERATOR_NOTE);
+    } else if (writingHold && parks) {
+      patch.status = "blocked";
+    } else if (writingHold && !patch.status && task.status === "blocked") {
+      patch.status = ownerColumn();
+    }
+  }
+  if ((patch.status ?? task.status) === "done" ||
+    (patch.status && patch.status !== "blocked" && !Object.hasOwn(patch, "hold"))) patch.hold = undefined;
   if (Object.hasOwn(input, "pos")) {
     const pos = normalizePos(input.pos);
     if (!pos) return positionError(input.pos);
@@ -729,7 +871,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     const candidate = withTaskCompletion({ ...task, ...patch, board, updatedAt: now }, task);
     if (!options.allowBoardOverflow && board === "shown" && taskShowsOnBoard(candidate, hasMembers(candidate), visibility)
       && !taskShowsOnBoard(task, hasMembers(task), visibility)
-      && countBoardTasks(existing, task.project, hasMembers, (row) => ({ now: Date.parse(now), get holdsSeat() { return options.seatHolding?.(row) === "holds"; } })) >= BOARD_TASKS_PER_PROJECT_LIMIT) {
+      && (options.boardTaskCount?.(task.project, Date.parse(now)) ?? countBoardTasks(existing, task.project, hasMembers, (row) => ({ now: Date.parse(now), get holdsSeat() { return options.seatHolding?.(row) === "holds"; } }))) >= BOARD_TASKS_PER_PROJECT_LIMIT) {
       return boardFullError("board");
     }
     patch.board = board;
@@ -798,7 +940,11 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
      hide records its own instant in `groupHidden.at`. */
   const presentationOnly = Object.keys(input).every((key) => PRESENTATION_KEYS.has(key) || key === "expectedProject" || key === "expectedRevision")
     && Object.keys(input).some((key) => PRESENTATION_KEYS.has(key));
+  if (task.accounting && !task.accounting.readyAt && (patch.status === "inbox" || patch.status === "assigned"))
+    patch.accounting = { ...task.accounting, ...patch.accounting, readyAt: now };
   const updated: BoardTask = withTaskCompletion({ ...task, ...patch, updatedAt: presentationOnly ? task.updatedAt : now }, task);
+  if (updated.accounting) updated.accounting = structuredClone(updated.accounting);
+  retainAccountingHold(updated);
   if (Object.hasOwn(patch, "board")) {
     delete updated.boardAutoHidden;
     updated.boardChoice = true;

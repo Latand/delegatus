@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -41,14 +41,13 @@ Object.assign(globalThis, {
 });
 
 const { SeatTickChip } = await import("./SeatTickChip");
-const { resetSeatTickSettingsCacheForTests } = await import("./useSeatTickSettings");
+const { resetSeatTickSettingsCacheForTests, seedSeatTickSettings } = await import("./useSeatTickSettings");
+const { fetchOrchestratorSeat } = await import("./useOrchestratorSeat");
 const { resetMaintainerRoleCacheForTests } = await import("./useMaintainerRole");
-const { setLocale } = await import("@/lib/i18n");
+const { setLocale, translate } = await import("@/lib/i18n");
 
 const PROJECT = "viewer";
-/* Every instant in a fixture is relative to the clock the component reads:
-   the reading ages against `Date.now()`, so a pinned calendar date would
-   drift by whatever the real date is. */
+/* Keep fixtures relative to the clock the component reads. */
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 function record(overrides: Partial<SeatTickSettingsAnswer> = {}): SeatTickSettingsAnswer {
@@ -94,6 +93,10 @@ interface Recorded { url: string; method: string; body: Record<string, unknown> 
 
 const realFetch = globalThis.fetch;
 const requests: Recorded[] = [];
+/** When set, a settings GET waits on it: the test releases the read. */
+let getGate: Promise<void> | null = null;
+/** What `/api/orchestrator/seat` answers. */
+let seatBody: unknown = {};
 /** What the next GET answers. */
 let getAnswer: SeatTickSettingsAnswer;
 /** How the GET fails, when it does: `500` is a refusal, `malformed` is a 200
@@ -117,6 +120,11 @@ const LAUNCH_CHOICES = [
     { id: "gpt-6-luna", label: "GPT-6-Luna", shortLabel: "6-Luna", use: "general", efforts: effortsOf("low", "medium", "high", "xhigh", "max") },
   ] },
 ];
+/** Engines a test adds to the catalogue the server offers (Antigravity, for the confirmation cases). */
+let extraChoices: typeof LAUNCH_CHOICES = [];
+const ANTIGRAVITY_CHOICE = { engine: "antigravity", models: [
+  { id: "gemini-4-neon", label: "Gemini 4 Neon", shortLabel: "Neon", use: "general", efforts: effortsOf("low", "medium", "high") },
+] };
 let maintainerConfig: { engine: string; model: string; effort: string; agentMemoryMaxBytes?: number | null };
 let rolesRevision: number;
 /** How `/api/roles` PUT answers; the default applies the config. */
@@ -125,7 +133,7 @@ let rolesGetFails = false;
 const rolesCatalogue = () => ({
   revision: `rev-${rolesRevision}`,
   health: "ok",
-  launchChoices: LAUNCH_CHOICES,
+  launchChoices: [...LAUNCH_CHOICES, ...extraChoices],
   roles: [{ id: "maintainer", name: "Maintainer", config: maintainerConfig }],
 });
 
@@ -146,6 +154,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return rolesGetFails ? json({ error: "unreadable" }, 500) : json(rolesCatalogue());
   }
+  if (url.startsWith("/api/orchestrator/seat")) return json(seatBody);
   if (!url.startsWith("/api/monitor/seat-tick/settings")) return json({});
   if (method === "PUT" && putHandler) {
     const answered = putHandler(body);
@@ -156,12 +165,17 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (next === "throw") throw new Error("network dropped");
     return json(next.body, next.status);
   }
+  if (getGate) await getGate;
   if (getFails === 500) return json({ error: "seat tick settings are unreadable" }, 500);
   if (getFails === "malformed") return json({ ok: true });
   return json(getAnswer);
 }) as typeof fetch;
 
 const roots = new Set<Root>();
+let previousTimeZone: string | undefined;
+let previousEffectiveTimeZone: string;
+let maintenanceClockPinned = false;
+let maintenanceTimeZoneChanged = false;
 
 /** Unmount and deregister, so a root is torn down exactly once and never
     after the DOM under it has been cleared. */
@@ -171,19 +185,33 @@ function unmount(root: Root): void {
 }
 
 beforeEach(() => {
+  previousTimeZone = process.env.TZ;
+  previousEffectiveTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  maintenanceClockPinned = false;
+  maintenanceTimeZoneChanged = false;
   resetSeatTickSettingsCacheForTests();
   resetMaintainerRoleCacheForTests();
   maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium" };
+  extraChoices = [];
   rolesRevision = 1;
   rolesPut = null;
   rolesGetFails = false;
   requests.length = 0;
   getAnswer = record();
+  getGate = null;
+  seatBody = {};
   getFails = false;
   putAnswers = [{ status: 200, body: record() }];
   putHandler = null;
 });
 afterEach(() => {
+  if (maintenanceClockPinned) {
+    setSystemTime();
+    if (maintenanceTimeZoneChanged) {
+      if (previousTimeZone === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTimeZone;
+    }
+  }
   for (const root of [...roots]) unmount(root);
   dom.document.body.replaceChildren();
 });
@@ -464,6 +492,105 @@ test("a read that does not answer claims nothing about the tick, and neither doe
   expect(chip().textContent).toContain("—");
 });
 
+/* The first frame. The settings read is held on a promise the test releases, so
+   what is asserted before it answers is what the card paints with the data it
+   already has. */
+function summaryOf(answer: SeatTickSettingsAnswer): SeatTickSettingsAnswer {
+  return { ...answer, view: "summary", journalError: "not read", lastRun: null, lastDelivery: null };
+}
+
+test("a seat answer's tick summary paints the toggle's state in the first frame, and the read only refreshes it", async () => {
+  let release!: () => void;
+  getGate = new Promise<void>((resolve) => { release = resolve; });
+  getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 15 }, effective: { ...configured().effective, wakeIntervalMinutes: 15 } });
+  seatBody = { seat: null, pending: null, exists: true, tick: summaryOf(configured()) };
+  await fetchOrchestratorSeat(PROJECT);
+
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  flushSync(() => root.render(view()));
+  /* Nothing has answered yet but the seat: the toggle already names its stop. */
+  expect(gets().length).toBe(1);
+  expect(chip().getAttribute("data-seat-tick-chip")).toBe("healthy");
+  expect(chip().textContent).toContain("30 min");
+  expect(chip().textContent).not.toContain("…");
+  expect(chip().getAttribute("aria-valuetext")).toContain("30 min");
+
+  release();
+  await settle(root);
+  /* The separate read replaced the seed with what the route holds now. */
+  expect(chip().textContent).toContain("15 min");
+});
+
+test("a seeded toggle accepts a move before its own read has answered", async () => {
+  let release!: () => void;
+  getGate = new Promise<void>((resolve) => { release = resolve; });
+  seedSeatTickSettings(PROJECT, summaryOf(configured()));
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  flushSync(() => root.render(view()));
+  /* The seeded reading is the record a write is built from. */
+  chip().focus();
+  for (const key of ["ArrowRight", "Enter"]) flushSync(() => chip().dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never));
+  release();
+  await settle(root, 6);
+  expect(puts().length).toBeGreaterThan(0);
+});
+
+test("a seeded tick whose last checks failed paints blocked in the first frame, while the read is held", async () => {
+  let release!: () => void;
+  getGate = new Promise<void>((resolve) => { release = resolve; });
+  getFails = 500;
+  seedSeatTickSettings(PROJECT, summaryOf(configured({ checkErrorAlarm: { since: ago(3), detail: "the last 3 checks failed" } })));
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  flushSync(() => root.render(view()));
+  expect(gets().length).toBe(1);
+  expect(chip().getAttribute("data-seat-tick-chip")).toBe("blocked");
+  release();
+  await settle(root);
+  /* A failed read keeps the seed, so the alarm is still shown, not a healthy tick. */
+  expect(chip().getAttribute("data-seat-tick-chip")).toBe("blocked");
+});
+
+test("without a seed the toggle keeps its placeholder until the read answers", async () => {
+  let release!: () => void;
+  getGate = new Promise<void>((resolve) => { release = resolve; });
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  flushSync(() => root.render(view()));
+  expect(chip().getAttribute("data-seat-tick-chip")).toBe("unknown");
+  expect(chip().textContent).toContain("…");
+  release();
+  await settle(root);
+  expect(chip().getAttribute("data-seat-tick-chip")).toBe("healthy");
+});
+
+test("a seed never replaces a reading the tab already holds, and a body that is not a summary is ignored", async () => {
+  seedSeatTickSettings(PROJECT, summaryOf(configured()));
+  seedSeatTickSettings(PROJECT, summaryOf(record()));
+  getFails = 500;
+  const { root } = await mount();
+  /* The first seed stands; the failed read keeps the last read-back. */
+  expect(chip().textContent).toContain("30 min");
+  unmount(root);
+
+  resetSeatTickSettingsCacheForTests();
+  seedSeatTickSettings(PROJECT, configured());
+  seedSeatTickSettings(PROJECT, { ok: true });
+  seedSeatTickSettings(PROJECT, undefined);
+  await mount();
+  expect(chip().getAttribute("data-seat-tick-chip")).toBe("unknown");
+});
+
 test("an unreadable store is reported in the section and quoted only inside Details", async () => {
   /* A filesystem error names the path it failed to open. Invented here rather
      than lifted from a real run, and assembled so the literal never sits in
@@ -591,9 +718,19 @@ function choose(element: HTMLSelectElement, value: string): void {
   });
 }
 
-type MaintenanceBlock = SeatTickSettingsAnswer["maintenance"];
+type MaintenanceBlock = NonNullable<SeatTickSettingsAnswer["maintenance"]>;
+function pinMaintenanceClock(): void {
+  // These cases expect times for runs that start and end on the same local day.
+  if (previousEffectiveTimeZone !== "UTC") {
+    process.env.TZ = "UTC";
+    maintenanceTimeZoneChanged = true;
+  }
+  setSystemTime(new Date("2026-11-12T12:00:00Z"));
+  maintenanceClockPinned = true;
+}
+
 function withMaintenance(overrides: Partial<MaintenanceBlock>, base: SeatTickSettingsAnswer = record()): SeatTickSettingsAnswer {
-  return { ...base, maintenance: { ...base.maintenance, ...overrides } };
+  return { ...base, maintenance: { ...base.maintenance!, ...overrides } };
 }
 const endedRun = (overrides: Partial<NonNullable<MaintenanceBlock["lastRun"]>> = {}): NonNullable<MaintenanceBlock["lastRun"]> => ({
   runId: "run-1", taskId: "card-from-the-last-run", conversationId: "conv-1", state: "succeeded",
@@ -602,7 +739,7 @@ const endedRun = (overrides: Partial<NonNullable<MaintenanceBlock["lastRun"]>> =
   ...overrides,
 });
 
-test("maintenance: off by default, the group follows the wakes with the agent line, the clause and no interval", async () => {
+test("maintenance: turned off, the group follows the wakes with the agent line, the clause and no interval", async () => {
   const { root } = await mount();
   await open(root);
   const group = mGroup()!;
@@ -611,7 +748,7 @@ test("maintenance: off by default, the group follows the wakes with the agent li
   expect(mSummary()).toBe("Maintenance off");
   expect(mSwitch().getAttribute("aria-checked")).toBe("false");
   /* What the switch starts, on which agent, and the clause about the wakes. */
-  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, medium) tidies task statuses and texts.");
+  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, medium) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
   expect(group.textContent).toContain("starts from tick checks and pauses while wakes are off");
   /* The interval belongs to a maintenance that is on. */
   expect(mInterval()).toBeNull();
@@ -622,6 +759,7 @@ test("maintenance: off by default, the group follows the wakes with the agent li
 });
 
 test("maintenance: turning it on shows the interval, and the one Save sends only the maintenance change", async () => {
+  pinMaintenanceClock();
   const { root } = await mount();
   await open(root);
   press(mSwitch());
@@ -715,6 +853,7 @@ test("a refusal shows beside the Save in the server's words, and keeps what was 
 });
 
 test("maintenance: a run in progress is named with its start and its card", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "live-run",
     live: { ...endedRun({ state: "running", endedAt: null, taskId: "live-card" }), counts: endedRun().counts },
@@ -728,6 +867,7 @@ test("maintenance: a run in progress is named with its start and its card", asyn
 });
 
 test("maintenance: a succeeded run shows its time and count, and N need you opens the run's card from the status and the group", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({ enabled: true, waitingOn: "interval", lastRun: endedRun(), nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString() });
   const { root } = await mount();
   await open(root);
@@ -766,6 +906,7 @@ test("maintenance: a succeeded run shows its time and count, and N need you open
 });
 
 test("maintenance: a failed run is a warning with its reason by kind, no engine detail, and the Accounts remedy for a missing account", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "interval", nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
     lastRun: endedRun({ state: "failed", failure: { kind: "no-account", detail: "ENGINE_NOT_CONNECTED at /srv/engine/state.json" } }),
@@ -803,6 +944,7 @@ test("maintenance: a failed run is a warning with its reason by kind, no engine 
 });
 
 test("maintenance: a no-account run on Claude names Claude and its Accounts link opens the Claude accounts", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "interval", nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
     lastRun: endedRun({ state: "failed", failure: { kind: "no-account", detail: "", engine: "claude" } }),
@@ -928,7 +1070,7 @@ test("choosing a model and an effort writes the maintainer row once, with the re
   /* The ladder follows the model: Luna has no `ultra`. */
   expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max"]);
   choose(effortSelect(), "high");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6-Luna, high) tidies task statuses and texts.");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6-Luna, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
   press(save());
   await settle(root);
 
@@ -958,6 +1100,87 @@ test("an effort the new model lacks lands on the nearest tier it has, and an eng
   const sent = (rolePuts()[0]!.body.overrides as { maintainer: { config: { engine: string; model: string; effort: string } } }).maintainer.config;
   expect(sent.engine).toBe("claude");
   expect(LAUNCH_CHOICES.find((choice) => choice.engine === "claude")!.models.map((model) => model.id)).toContain(sent.model);
+});
+
+/* A role never lands on Antigravity (Gemini) without the operator's yes to that move, named. */
+const agyDialog = () => body().querySelector("[data-mapping-agy-confirm]") as HTMLElement | null;
+const agyYes = () => body().querySelector("[data-mapping-agy-yes]") as HTMLButtonElement | null;
+const agyNo = () => body().querySelector("[data-mapping-agy-no]") as HTMLButtonElement | null;
+
+for (const locale of ["en", "uk"] as const) {
+  test(`choosing Antigravity for the maintainer asks first, naming the row and Gemini, in ${locale}; Keep as is writes nothing`, async () => {
+    setLocale(locale);
+    try {
+      extraChoices = [ANTIGRAVITY_CHOICE];
+      const { root } = await mount();
+      await open(root);
+      choose(engineSelect(), "antigravity");
+      press(save());
+      await settle(root);
+      expect(rolePuts()).toHaveLength(0);
+      const dialog = agyDialog()!;
+      expect(dialog).not.toBeNull();
+      expect(dialog.textContent).toContain(translate(locale, "onboarding.agents.role.maintainer"));
+      expect(dialog.textContent).toContain("Gemini");
+      expect(agyYes()!.textContent).toBe(translate(locale, "onboarding.agents.agyConfirmYes"));
+      expect(agyNo()!.textContent).toBe(translate(locale, "onboarding.agents.agyConfirmNo"));
+      press(agyNo());
+      await settle(root);
+      expect(rolePuts()).toHaveLength(0);
+      expect(agyDialog()).toBeNull();
+      expect(engineSelect().value).toBe("codex");
+      expect(save()).toBeNull();
+      expect(maintainerConfig.engine).toBe("codex");
+    } finally { setLocale("en"); }
+  });
+}
+
+test("confirming the move sends exactly one write, naming the maintainer row", async () => {
+  extraChoices = [ANTIGRAVITY_CHOICE];
+  const { root } = await mount();
+  await open(root);
+  choose(engineSelect(), "antigravity");
+  press(save());
+  await settle(root);
+  expect(rolePuts()).toHaveLength(0);
+  press(agyYes());
+  await settle(root);
+  expect(rolePuts()).toHaveLength(1);
+  expect(rolePuts()[0]!.body).toEqual({
+    expectedRevision: "rev-1",
+    overrides: { maintainer: { config: { engine: "antigravity", model: "gemini-4-neon", effort: "medium" } } },
+    confirmAntigravity: ["maintainer"],
+  });
+  expect(agyDialog()).toBeNull();
+  expect(engineSelect().value).toBe("antigravity");
+});
+
+test("a move to a Claude model is written without the question and without a confirmation field", async () => {
+  extraChoices = [ANTIGRAVITY_CHOICE];
+  const { root } = await mount();
+  await open(root);
+  choose(engineSelect(), "claude");
+  press(save());
+  await settle(root);
+  expect(agyDialog()).toBeNull();
+  expect(rolePuts()).toHaveLength(1);
+  expect(rolePuts()[0]!.body).not.toHaveProperty("confirmAntigravity");
+});
+
+test("a 428 from the server asks the operator in their language instead of showing the server's English", async () => {
+  setLocale("uk");
+  try {
+    rolesPut = { status: 428, body: { error: "Moving maintainer onto Antigravity (Gemini) needs the operator's explicit confirmation. Nothing was written.", code: "antigravity_unconfirmed", rows: ["maintainer"] } };
+    const { root } = await mount();
+    await open(root);
+    choose(engineSelect(), "claude");
+    press(save());
+    await settle(root);
+    expect(rolePuts()).toHaveLength(1);
+    expect(body().querySelector("[data-seat-tick-agent-error]")).toBeNull();
+    expect(body().textContent).not.toContain("explicit confirmation");
+    expect(agyDialog()!.textContent).toContain(translate("uk", "onboarding.agents.role.maintainer"));
+  } finally { setLocale("en"); }
 });
 
 test("#3054: the maintainer's saved memory cap survives a model change and an engine change", async () => {
@@ -1020,7 +1243,7 @@ test("a held agent write shows the runtime as stored at once, leaves nothing to 
     await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync(() => root.render(view()));
     expect(effortSelect().value).toBe("high");
-    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, high) tidies task statuses and texts.");
+    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
     expect(save()).toBeNull();
     expect(rolePuts()).toHaveLength(1);
     refuse();
@@ -1053,7 +1276,7 @@ test("when the agent mapping cannot be read, the picker is not offered and Setti
   await open(root);
   expect(body().querySelector("[data-seat-tick-agent]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-agent-unreadable]")?.textContent).toContain("Settings → agent mapping");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One agent tidies task statuses and texts.");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One agent tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
 });
 
 test("the board's tick notice opens this project's panel and no other", async () => {
@@ -1374,3 +1597,321 @@ test("a removal refused because the seat rewrote its note stores nothing, keeps 
   expect(moved.instructionLines!.map(line => line.text)).toEqual(["a release afternoon", "Seat note, revised."]);
   expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon, edited");
 });
+
+
+test("a closed switch reads only the summary and stays visible while the opened panel is held", async () => {
+  getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 10 }, effective: { ...configured().effective, wakeIntervalMinutes: 10 } });
+  const served = globalThis.fetch;
+  let release!: (response: Response) => void;
+  let enter!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<Response>(resolve => { release = resolve; });
+  const urls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/monitor/seat-tick/settings") && (!init?.method || init.method === "GET")) {
+      urls.push(url);
+      if (!url.includes("view=summary")) { enter(); return held; }
+      return json({ ...getAnswer, view: "summary", maintenance: undefined, curation: undefined });
+    }
+    return served(input, init);
+  }) as typeof fetch;
+  try {
+    const { root } = await mount();
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain("view=summary");
+    const word = chip().textContent;
+    expect(word).toContain("10 min");
+    press(chip() as HTMLButtonElement);
+    await entered;
+    await settle(root);
+    expect(popover()).not.toBeNull();
+    expect(chip().textContent).toBe(word);
+    expect(body().querySelector("[data-seat-tick-interval]")).toBeNull();
+    release(json(getAnswer));
+    await settle(root);
+    expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("10");
+    expect(urls).toHaveLength(2);
+  } finally { release?.(json(getAnswer)); globalThis.fetch = served; }
+});
+
+
+test("summary overlays retain visible and spoken autonomy and paid Turbo, and expire at their boundary", async () => {
+  setSystemTime(new Date("2026-11-12T10:00:00Z"));
+  getAnswer = { ...configured(), view: "summary", switchState: {
+    autonomy: { active: true, until: "2099-01-01T12:00:00Z" }, turbo: { active: true, until: "2099-01-01T12:00:00Z", paid: true },
+  } };
+  await mount();
+  expect(chip().getAttribute("data-seat-tick-autonomy")).toBe("on");
+  expect(chip().querySelector('[data-seat-tick-turbo-mark="credits"]')).not.toBeNull();
+  expect(chip().getAttribute("aria-valuetext")).toContain("Turbo");
+  for (const root of [...roots]) unmount(root);
+  resetSeatTickSettingsCacheForTests();
+  getAnswer = { ...getAnswer, switchState: {
+    autonomy: { active: true, until: "2000-01-01T12:00:00Z" }, turbo: { active: true, until: "2000-01-01T12:00:00Z", paid: true },
+  } };
+  await mount();
+  expect(chip().getAttribute("data-seat-tick-autonomy")).toBe("off");
+  expect(chip().querySelector("[data-seat-tick-turbo-mark]")).toBeNull();
+});
+
+
+test("a refused summary write keeps its reason through a held panel read and clears on the panel receipt", async () => {
+  getAnswer = configured();
+  putAnswers = [{ status: 400, body: { error: "Fixture cadence held" } }];
+  const served = globalThis.fetch;
+  let release!: (response: Response) => void;
+  let enter!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<Response>(resolve => { release = resolve; });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/monitor/seat-tick/settings") && (!init?.method || init.method === "GET")) {
+      if (!url.includes("view=summary")) { enter(); return held; }
+      return json({ ...getAnswer, view: "summary", maintenance: undefined, curation: undefined });
+    }
+    return served(input, init);
+  }) as typeof fetch;
+  try {
+    const { root } = await mount();
+    for (const key of ["ArrowRight", "Enter"]) flushSync(() => chip().dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never));
+    await entered;
+    await settle(root);
+    expect(popover()!.querySelector("[data-seat-tick-error]")?.textContent).toBe("Fixture cadence held");
+    expect(body().querySelector("[data-seat-tick-interval]")).toBeNull();
+    release(json(getAnswer));
+    await settle(root);
+    expect(popover()!.querySelector("[data-seat-tick-error]")?.textContent).toBe("Fixture cadence held");
+    putAnswers = [{ status: 200, body: record() }];
+    press(restore());
+    await settle(root);
+    expect(popover()!.querySelector("[data-seat-tick-error]")).toBeNull();
+    expect(chip().textContent).toContain("1 h");
+  } finally { release?.(json(getAnswer)); globalThis.fetch = served; }
+});
+
+test("reopening the panel with the read held never shows a panel record older than the closed switch reading", async () => {
+  getAnswer = configured();
+  const served = globalThis.fetch;
+  let hold = false;
+  let release!: (response: Response) => void;
+  let enter!: () => void;
+  let entered = new Promise<void>(resolve => { enter = resolve; });
+  const urls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/monitor/seat-tick/settings") && (!init?.method || init.method === "GET")) {
+      urls.push(url);
+      if (url.includes("view=summary")) return json({ ...getAnswer, view: "summary", maintenance: undefined, curation: undefined });
+      if (hold) { enter(); return new Promise<Response>(resolve => { release = resolve; }); }
+      return json(getAnswer);
+    }
+    return served(input, init);
+  }) as typeof fetch;
+  try {
+    // 1. Card mounts, operator opens the panel once: it loads 30 min, then closes.
+    let { root } = await mount();
+    expect(chip().textContent).toContain("30 min");
+    await open(root);
+    expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
+    flushSync(() => dom.document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never));
+    await settle(root);
+    expect(popover()).toBeNull();
+    // 2. Another writer (MCP tool, another tab) moves the cadence to 10 min.
+    //    The closed chip's summary read (poll / remount) shows it.
+    const ten = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 10, updatedAt: ago(1) }, effective: { ...configured().effective, wakeIntervalMinutes: 10, updatedAt: ago(1) } });
+    getAnswer = ten;
+    for (const r of [...roots]) unmount(r);
+    ({ root } = await mount());
+    const fresh = chip().textContent;
+    expect(fresh).toContain("10 min");
+    // 3. Operator opens the panel again; the live panel read is slow (0.6–6 s on the running release).
+    hold = true;
+    entered = new Promise<void>(resolve => { enter = resolve; });
+    chip().focus();
+    flushSync(() => chip().click());
+    await entered;
+    await settle(root);
+    const faceWhileOpening = chip().textContent;
+    const formWhileOpening = field<HTMLInputElement>("[data-seat-tick-interval]")?.value ?? null;
+    expect(faceWhileOpening).toContain("10 min");
+    expect(formWhileOpening === null || formWhileOpening === "10").toBe(true);
+  } finally { release?.(json(getAnswer)); globalThis.fetch = served; }
+});
+
+
+test("reopening the panel after another writer moved the cadence, a failed panel read leaves the newer reading on the face", async () => {
+  getAnswer = configured();
+  const served = globalThis.fetch;
+  let failPanel = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/monitor/seat-tick/settings") && (!init?.method || init.method === "GET")) {
+      if (url.includes("view=summary")) return json({ ...getAnswer, view: "summary", maintenance: undefined, curation: undefined });
+      if (failPanel) return json({ error: "curation panel read timed out" }, 500);
+      return json(getAnswer);
+    }
+    return served(input, init);
+  }) as typeof fetch;
+  try {
+    let { root } = await mount();
+    await open(root);
+    expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
+    flushSync(() => dom.document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never));
+    await settle(root);
+    getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 10, updatedAt: ago(1) }, effective: { ...configured().effective, wakeIntervalMinutes: 10, updatedAt: ago(1) } });
+    for (const r of [...roots]) unmount(r);
+    ({ root } = await mount());
+    expect(chip().textContent).toContain("10 min");
+    failPanel = true;
+    await open(root);
+    await settle(root);
+    const face = chip().textContent;
+    const form = field<HTMLInputElement>("[data-seat-tick-interval]")?.value ?? null;
+    expect(face).toContain("10 min");
+    expect(form === null || form === "10").toBe(true);
+  } finally { globalThis.fetch = served; }
+});
+
+
+test("a seat's own note write seen first by the summary poll keeps the open panel form and the operator's draft", async () => {
+  getAnswer = configured();
+  const served = globalThis.fetch;
+  const panelGets: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/monitor/seat-tick/settings") && (!init?.method || init.method === "GET")) {
+      if (url.includes("view=summary")) return json({ ...getAnswer, at: new Date().toISOString(), view: "summary", maintenance: undefined, curation: undefined });
+      panelGets.push(url);
+      return json({ ...getAnswer, at: new Date().toISOString() });
+    }
+    return served(input, init);
+  }) as typeof fetch;
+  const realSetInterval = globalThis.setInterval;
+  const polls: Array<() => void> = [];
+  globalThis.setInterval = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms === 60_000) polls.push(fn);
+    return realSetInterval(fn as never, ms, ...(rest as []));
+  }) as typeof setInterval;
+  try {
+    const { root } = await mount();
+    const closedPolls = polls.length;
+    await open(root);
+    expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
+    type(field<HTMLInputElement>("[data-seat-tick-interval]"), "45");
+    expect(save()).not.toBeNull();
+    const panelGetsBefore = panelGets.length;
+    // The seat appends a line to its own monitor note: the schedule is unchanged, updatedAt moves.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const at = new Date().toISOString();
+    getAnswer = configured({ settings: { ...configured().settings, monitorPrompt: "lane ledger line", updatedAt: at }, effective: { ...configured().effective, updatedAt: at }, monitorPromptLength: 16 });
+    // The closed control's summary poll (registered at mount) answers before the panel's own poll.
+    for (const poll of polls.slice(0, closedPolls)) poll();
+    await settle(root);
+    const interval = field<HTMLInputElement>("[data-seat-tick-interval]")?.value ?? null;
+    expect(interval).toBe("45");
+    expect(save()).not.toBeNull();
+  } finally { globalThis.setInterval = realSetInterval; globalThis.fetch = served; }
+});
+
+test("a chip given its summary by the screen's own read makes no request of its own, shows a save at once, and yields to a newer read", async () => {
+  const carriedAt = (minutes: number, at: string) => summaryOf(configured({
+    at,
+    settings: { ...configured().settings, wakeIntervalMinutes: minutes },
+    effective: { ...configured().effective, wakeIntervalMinutes: minutes },
+  }));
+  const element = (carried: SeatTickSettingsAnswer) => <SeatTickChip project={PROJECT} projectName="Viewer" carried={carried} />;
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const rerender = async (carried: SeatTickSettingsAnswer) => {
+    for (let round = 0; round < 4; round += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync(() => root.render(element(carried)));
+    }
+  };
+  const first = carriedAt(30, ago(1));
+  await rerender(first);
+  /* The first frame is the carried reading, and no read was made for it. */
+  expect(chip().textContent).toContain("30 min");
+  expect(gets()).toHaveLength(0);
+
+  /* A move on the closed control saves through the route and shows what it read back, though the carried reading is older. */
+  putAnswers = [{ status: 200, body: configured({ settings: { ...configured().settings, wakeIntervalMinutes: 15 }, effective: { ...configured().effective, wakeIntervalMinutes: 15 } }) }];
+  chip().focus();
+  for (const key of ["ArrowRight", "Enter"]) flushSync(() => chip().dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never));
+  await rerender(first);
+  expect(puts()).toHaveLength(1);
+  expect(chip().textContent).toContain("15 min");
+  expect(gets()).toHaveLength(0);
+
+  /* A screen read made after the save carries the record as it now stands, and takes over. */
+  await rerender(carriedAt(5, new Date(Date.now() + 1_000).toISOString()));
+  expect(chip().textContent).toContain("5 min");
+  expect(gets()).toHaveLength(0);
+
+  /* Opening the panel is one read of its own; the closed face still polls nothing. */
+  getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 5 }, effective: { ...configured().effective, wakeIntervalMinutes: 5 } });
+  chip().focus();
+  flushSync(() => chip().click());
+  await rerender(first);
+  expect(popover()).not.toBeNull();
+  expect(gets().map((entry) => entry.url)).toEqual([`/api/monitor/seat-tick/settings?project=${PROJECT}`]);
+});
+
+test("the open and close of a chip's popover is told to the list that holds its order", async () => {
+  const seen: boolean[] = [];
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const onOpenChange = (open: boolean) => { seen.push(open); };
+  flushSync(() => root.render(<SeatTickChip project={PROJECT} projectName="Viewer" carried={summaryOf(configured())} onOpenChange={onOpenChange} />));
+  await settle(root);
+  seen.length = 0;
+  chip().focus();
+  flushSync(() => chip().click());
+  for (let round = 0; round < 4; round += 1) { await new Promise((resolve) => setTimeout(resolve, 0)); flushSync(() => root.render(<SeatTickChip project={PROJECT} projectName="Viewer" carried={summaryOf(configured())} onOpenChange={onOpenChange} />)); }
+  expect(seen).toEqual([true]);
+  flushSync(() => chip().click());
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(seen.at(-1)).toBe(false);
+});
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the Legatus seat's tick panel names Legatus and no orchestrator, in ${locale}`, async () => {
+    setLocale(locale);
+    try {
+      const legatus = "legatus:install-1";
+      const base = record();
+      getAnswer = record({
+        project: legatus,
+        settings: { ...base.settings, project: legatus, reason: "watch the seats", instructionLines: [{ text: "watch the seats", author: { kind: "manager", conversationId: "conversation_legatus", project: legatus, seatEpoch: 1 }, at: ago(5) }] },
+        effective: { ...base.effective, reason: "watch the seats", isDefault: false, configured: true },
+      });
+      const host = dom.document.createElement("div");
+      dom.document.body.append(host);
+      const root = createRoot(host as unknown as HTMLElement);
+      roots.add(root);
+      const node = () => <SeatTickChip project={legatus} projectName={translate(locale, "legatus.title")} />;
+      const settled = async () => {
+        for (let round = 0; round < 4; round += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          flushSync(() => root.render(node()));
+        }
+      };
+      flushSync(() => root.render(node()));
+      await settled();
+      chip().focus();
+      flushSync(() => chip().click());
+      await settled();
+      const panel = popover()!;
+      expect(panel.textContent).toContain(translate(locale, "legatus.form.seatTick.wakesHead"));
+      const named = [...panel.querySelectorAll("[aria-label],[title]")].flatMap((entry) => [entry.getAttribute("aria-label") ?? "", entry.getAttribute("title") ?? ""]);
+      expect([panel.textContent ?? "", ...named].join("\n")).not.toMatch(/orchestrator|оркестр/i);
+    } finally {
+      setLocale("en");
+    }
+  });
+}

@@ -1,37 +1,191 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { cpuAdmissionFile, CPU_QUEUE_MAX_WAIT_MS, CpuAdmissionQueue, inheritedCpuSlot } from "../src/lib/runtime/cpuAdmission";
-import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
+import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox";
+import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CpuAdmissionQueue, inheritedCpuSlot } from "../src/lib/runtime/cpuAdmission";
+import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited } from "../src/lib/runtime/signalSandboxContext";
+import { cpuPriorityEnv } from "../src/lib/runtime/cpuPriority";
 import { realExec } from "../src/lib/workflows/provision";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
+import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
 import { runSteps } from "./local-gate";
+import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
 
-async function until(check: () => boolean) {
-  const ends = Date.now() + 5_000;
-  while (!check()) { if (Date.now() > ends) throw new Error("queue fixture did not reach its barrier"); await Bun.sleep(10); }
+test("an expired publication ticket releases the queue before launching a check", async () => {
+  const f = fixture();
+  try {
+    const [command, ...args] = f.command("unexpected");
+    const result = await realExec(command!, args, process.cwd(), {
+      ...f.env, LLV_GATE_PUBLICATION_ADMIT_BY: "1", LLV_GATE_RUNNER: "off",
+    }, { timeoutMs: 10_000 });
+    expect(result.code, result.stderr).toBe(76);
+    expect(result.stderr).toContain("publication CPU admission expired before checks started");
+    expect(f.count()).toBe(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+  } finally { f.close(); }
+});
+
+function publicationQueueFixture(lockTimeoutMs?: number) {
+  const f = fixture(), minute = 60_000, start = Date.UTC(2030, 0, 1);
+  const clock = path.join(f.dir, "clock"), preload = path.join(f.dir, "clock.ts"), bun = path.join(f.dir, "gate-bun");
+  const advance = (minutes: number) => {
+    fs.writeFileSync(clock + ".next", String(start + minutes * minute));
+    fs.renameSync(clock + ".next", clock);
+  };
+  advance(0);
+  fs.writeFileSync(preload, 'import fs from "node:fs"; Date.now = () => Number(fs.readFileSync(process.env.QUEUE_CLOCK!, "utf8"));');
+  fs.writeFileSync(bun, '#!/bin/sh\ncase "$1" in */cpu-admission.ts) exec "$QUEUE_BUN" --preload "$QUEUE_PRELOAD" "$@" ;; esac\nexec "$QUEUE_BUN" "$@"\n', { mode: 0o700 });
+  const database = path.join(f.dir, "admission.sqlite");
+  const q = new CpuAdmissionQueue(database, () => Number(fs.readFileSync(clock, "utf8")), CPU_QUEUE_SPACING_MS,
+    CPU_QUEUE_MAX_WAIT_MS, undefined, { status: cpuOwnerStatus, exited: cpuOwnerExited });
+  f.db.exec("CREATE TABLE state_rows (collection TEXT, row_key TEXT, value_json TEXT, PRIMARY KEY(collection, row_key))");
+  for (const priority of ["high", "low"]) f.db.query("INSERT INTO state_rows VALUES ('tasks', ?, ?)").run("t:" + priority, JSON.stringify({ priority }));
+  const owner = cpuOwnerIdentity(process.pid);
+  const high = { database, taskIds: ["high"] }, low = { database, taskIds: ["low"] };
+  const peer = (name: string, claim = false) => q.check("command:bounded:peer:" + name, claim, owner, claim, high, true);
+  const control = new AbortController();
+  const head = "a".repeat(40), lane = "waiting-lane";
+  const launch = (deadline: number, acceptedHead = head, waitingLane = lane) => realExec("bash", f.command("admitted").slice(1), process.cwd(), {
+    ...f.env, ...cpuPriorityEnv(low), DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1",
+    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: lockTimeoutMs?.toString(), LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
+    LLV_GATE_LANE_ID: waitingLane, LLV_GATE_PUSH_HEAD: acceptedHead, LLV_GATE_PUBLICATION_ADMIT_BY: String(start + deadline * minute),
+  }, { timeoutMs: 30_000, signal: AbortSignal.any([control.signal, AbortSignal.timeout(30_000)]) });
+  const ticket = () => f.db.query<{ since: number; fifo_seq: number }, []>(
+    "SELECT since, fifo_seq FROM tickets WHERE key GLOB 'command:bounded:drained:*' AND priority = 2").get();
+  const saved = () => f.db.query<{ since: number; fifo_seq: number }, [string]>(
+    "SELECT since, fifo_seq FROM deferred_publications WHERE publication = ?").get(JSON.stringify([lane, head]));
+  return { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control };
 }
-function fixture() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-queue-"));
-  const env = { ...process.env, LLV_GATE_LOCK_DIR: dir, LLV_GATE_PSI_FILE: path.join(dir, "pressure"), LLV_GATE_POLL_SECONDS: "0.02", DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "on", LLV_GATE_PSI_RELEASE_SECONDS: "0" };
-  // The fixture's gates queue for slots of their own, never the run's gate. A
-  // signal-sandboxed stage keeps its marker: these gates use the real user
-  // manager and really start in the stage's namespaces.
-  withoutInheritedGate(env, { keepSandbox: true });
-  fs.writeFileSync(env.LLV_GATE_PSI_FILE, "some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n");
-  const file = path.join(dir, path.basename(cpuAdmissionFile()));
-  new CpuAdmissionQueue(file).close();
-  const db = new Database(file);
-  db.exec("PRAGMA busy_timeout=5000");
-  const command = (word: string) => ["bash", "scripts/gate-slot.sh", "bash", "-c", `echo ${word} >> "$CPU_QUEUE_OUTPUT"`];
-  return { dir, env: { ...env, CPU_QUEUE_OUTPUT: path.join(dir, "output") }, db, command,
-    count: () => db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM tickets").get()!.n,
-    age: () => db.query("UPDATE tickets SET since = ?").run(Date.now() - CPU_QUEUE_MAX_WAIT_MS),
-    close: () => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
-}
+
+test.skipIf(process.platform === "win32")("a publication keeps its FIFO age through a writer lock timeout and two hook expiries", async () => {
+  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture(250);
+  let running: ReturnType<typeof launch> | undefined;
+  try {
+    peer("initial");
+    running = launch(7);
+    await until(() => !!ticket(), 10_000);
+    const first = ticket();
+    expect(first?.since).toBe(start);
+    f.db.exec("BEGIN IMMEDIATE");
+    try {
+      advance(1);
+      const locked = await running;
+      expect(locked.code, locked.stderr).toBe(1);
+      expect(locked.stderr).toContain("CPU admission queue lock deadline exceeded");
+    } finally { f.db.exec("ROLLBACK"); }
+    expect(saved()).toEqual(first);
+    expect(peer("initial", true)).toBeNull();
+    expect(ticket()).toBeNull();
+    expect(q.activeGateSlots()).toHaveLength(0);
+    peer("first-arrival");
+    for (const [from, deadline, departing, next] of [[2, 7, "first-arrival", "second-arrival"], [8, 15, "second-arrival", "third-arrival"]] as const) {
+      advance(from);
+      running = launch(deadline);
+      await until(() => !!ticket(), 10_000);
+      expect(ticket()).toEqual(first);
+      peer(next);
+      advance(deadline);
+      const expired = await running;
+      expect(expired.code, expired.stderr).toBe(76);
+      expect(ticket()).toBeNull();
+      expect(saved()).toEqual(first);
+      expect(peer(departing, true)).toBeNull();
+      expect(q.activeGateSlots()).toHaveLength(0);
+      expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    }
+    for (const [from, otherHead, otherLane] of [[16, "b".repeat(40), lane], [18, head, "another-lane"]] as const) {
+      advance(from);
+      running = launch(from + 1, otherHead, otherLane);
+      await until(() => !!ticket(), 10_000);
+      expect(ticket()?.since).toBe(start + from * minute);
+      advance(from + 1);
+      expect((await running).code).toBe(76);
+    }
+    advance(20);
+    peer("fourth-arrival");
+    expect(peer("third-arrival", true)).toBeNull();
+    advance(21);
+    running = launch(27);
+    const admitted = await running;
+    expect(admitted.code, admitted.stderr).toBe(0);
+    expect(saved()).toBeNull();
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("admitted\n");
+    expect(q.activeGateSlots()).toHaveLength(0);
+  } finally { control.abort(); await running; q.close(); f.close(); }
+}, 90_000);
+
+test.skipIf(process.platform !== "linux")("a legacy holder timeout preserves the publication ticket for a fresh wrapper", async () => {
+  const { f, q, start, advance, launch, peer, ticket, saved, control } = publicationQueueFixture();
+  const release = path.join(f.dir, "release"), ready = path.join(f.dir, "holder-ready");
+  let holder: ReturnType<typeof realExec> | undefined, running: ReturnType<typeof launch> | undefined;
+  try {
+    const legacy = legacyGateTree(f.dir), bin = pathWithoutFlock(f.dir);
+    fs.rmSync(path.join(bin, "systemctl"), { force: true });
+    const env = { ...f.env, PATH: bin, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off",
+      LLV_GATE_SLOTS: "1", DELEGATUS_CPU_PRESSURE: "off", HOLDER_READY: ready, HOLDER_RELEASE: release };
+    withoutInheritedGate(env);
+    holder = realExec("/bin/bash", ["scripts/gate-slot.sh", "bash", "-c",
+      'touch "$HOLDER_READY"; while [[ ! -f "$HOLDER_RELEASE" ]]; do sleep 0.02; done'],
+      legacy, env, { timeoutMs: 30_000, signal: control.signal });
+    await until(() => fs.existsSync(ready), 10_000);
+    running = launch(30);
+    await until(() => !!ticket(), 10_000);
+    const first = ticket();
+    expect(first?.since).toBe(start);
+    // Registration commits before the legacy holder probe. Let the wrapper
+    // finish a wait cycle with the holder live before expiring its ticket.
+    advance(1);
+    await until(() => !!f.db.query("SELECT 1 FROM tickets WHERE fifo_seq = ? AND polled > ?").get(first!.fifo_seq, start), 10_000);
+    expect(saved()).toEqual(first);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    advance(12);
+    const expired = await running;
+    expect(expired.code, expired.stderr).toBe(75);
+    expect(expired.stderr).toContain("Waiting for legacy heavy commands to drain");
+    expect(expired.stderr).toContain("legacy heavy-command ownership is unverified");
+    expect(ticket()).toBeNull();
+    expect(saved()).toEqual(first);
+    expect(q.activeGateSlots()).toHaveLength(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    fs.writeFileSync(release, "release");
+    expect((await holder).code).toBe(0);
+    expect(peer("during-backoff", true)).toBeNull();
+    peer("later");
+    advance(15);
+    running = launch(26);
+    await until(() => !!ticket(), 10_000);
+    expect(ticket()).toEqual(first);
+    advance(20);
+    const admitted = await running;
+    expect(admitted.code, admitted.stderr).toBe(0);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("admitted\n");
+    expect(saved()).toBeNull();
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled([holder, running]);
+    q.close(); f.close();
+  }
+}, 90_000);
+
+for (const exitCode of [0, 23]) test.skipIf(process.platform === "win32")(`macOS identity workflow admits a loaded runner and preserves command exit ${exitCode}`, async () => {
+  const workflow = Bun.YAML.parse(fs.readFileSync(path.join(import.meta.dir, "../.github/workflows/macos-identity.yml"), "utf8")) as {
+    jobs: { "darwin-identity": { steps: { env?: Record<string, string> }[] } };
+  };
+  const step = workflow.jobs["darwin-identity"].steps.find(step => step.env?.PORTABLE_BUN_VERSION);
+  expect(step).toBeDefined();
+  const f = fixture();
+  try {
+    const result = await realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", `echo started > "$CPU_QUEUE_OUTPUT"; exit ${exitCode}`], process.cwd(), {
+      ...f.env, ...step!.env, LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1",
+    }, { signal: AbortSignal.timeout(15_000) });
+    expect(result.code, result.stderr).toBe(exitCode);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("started\n");
+    expect(result.stderr).not.toContain("Waiting for measured CPU");
+    expect(f.count()).toBe(0);
+  } finally { f.close(); }
+}, 30_000);
 
 for (const hasFlock of [false, true]) test.skipIf(process.platform === "win32")(`a claim failure stops the gate before checks start (flock: ${hasFlock})`, async () => {
   const f = fixture(), bin = path.join(f.dir, "bin"), helper = path.join(f.dir, "helper");
@@ -43,6 +197,7 @@ for (const hasFlock of [false, true]) test.skipIf(process.platform === "win32")(
 case "$2" in
   --reuse-slot) exit 75 ;;
   --watch-wait) echo ready > "$3/ready"; while [[ ! -f "$3/done" ]]; do /bin/sleep 0.01; done; exit 0 ;;
+  --lock-fd) exec "$CPU_SLOT_REAL_BUN" "$@" ;;
   --wait) exit 0 ;;
   --claim) echo 'gate-slot: CPU admission queue lock deadline exceeded; checks did not start' >&2; exit 1 ;;
   *) exit 99 ;;
@@ -50,7 +205,7 @@ esac
 `, { mode: 0o755 });
   try {
     const result = await realExec("/bin/bash", ["scripts/gate-slot.sh", "/bin/bash", "-c", 'echo started > "$CPU_QUEUE_OUTPUT"'], process.cwd(), {
-      ...f.env, LLV_GATE_BUN: helper, LLV_GATE_RUNNER: "off", LLV_CPU_WAIT_ROOTS: "[]", LLV_GATE_SLOTS: "1",
+      ...f.env, LLV_GATE_BUN: helper, LLV_GATE_RUNNER: "off", LLV_CPU_WAIT_ROOTS: "[]", LLV_GATE_SLOTS: "1", CPU_SLOT_REAL_BUN: process.execPath,
       PATH: hasFlock ? process.env.PATH : bin,
     }, { timeoutMs: 5000 });
     expect(result.code, result.stderr).toBe(1);
@@ -99,7 +254,7 @@ test.each([1, 6])("%i real slot locks stay exclusive while an independent stage 
   }
 }, 90_000);
 
-test("gate-slot keeps pressure mandatory beyond ten minutes and preserves FIFO through slot acquisition", async () => {
+test("gate-slot lifts the pressure hold at ten minutes and preserves FIFO through slot acquisition", async () => {
   const f = fixture();
   const pending: Promise<unknown>[] = [];
   try {
@@ -110,9 +265,6 @@ test("gate-slot keeps pressure mandatory beyond ten minutes and preserves FIFO t
     await Bun.sleep(1200); // longer than either caller's execution budget
     expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
     f.age();
-    await Bun.sleep(100);
-    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
-    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     const results = await Promise.all([one, two]);
     expect(results.map(r => r.code), JSON.stringify(results)).toEqual([0, 0]);
     expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("one\ntwo\n");
@@ -120,7 +272,378 @@ test("gate-slot keeps pressure mandatory beyond ten minutes and preserves FIFO t
   } finally { fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n"); f.age(); await Promise.allSettled(pending); f.close(); }
 }, 20_000);
 
-test("a restarted claim helper refuses high pressure after the queue bound, then accepts a low sample", async () => {
+for (const [holderHasFlock, entrantHasFlock] of [[false, false], [false, true], [true, false]]) {
+  test.skipIf(process.platform !== "linux")(`wrappers share a lifetime cap under pressure (flock: ${holderHasFlock}/${entrantHasFlock})`, async () => {
+    const f = fixture(), control = new AbortController();
+    const pending: ReturnType<typeof realExec>[] = [];
+    const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "entrant-stderr"), holderStderr = path.join(f.dir, "holder-stderr");
+    const bin = path.join(f.dir, "bin");
+    fs.mkdirSync(bin);
+    for (const command of ["bash", "mkdir", "dirname", "sleep", "touch", "rm", "realpath", "mktemp", "systemctl", "systemd-run", "getconf", "uname"]) {
+      const executable = Bun.which(command);
+      if (executable) fs.symlinkSync(executable, path.join(bin, command));
+    }
+    const env = (hasFlock: boolean, slots: string) => ({
+      ...f.env, PATH: hasFlock ? process.env.PATH : bin, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: slots,
+      CPU_SLOT_RELEASE: release, CPU_SLOT_STDERR: stderr,
+    });
+    const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+    const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+    const last = () => f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last;
+    const holderEnv = { ...env(holderHasFlock, "1"), CPU_SLOT_STDERR: holderStderr, CPU_SLOT_REAL_BUN: process.execPath };
+    if (!holderHasFlock && !entrantHasFlock) {
+      // Leave the compatibility row behind after the runner closes. The next
+      // real gate must prove the cap lock is free and reclaim the exact row.
+      const helper = path.join(bin, "skip-release");
+      fs.writeFileSync(helper, '#!/bin/bash\nif [[ "$2" == --release-slot ]]; then exit 70; fi\nexec "$CPU_SLOT_REAL_BUN" "$@"\n', { mode: 0o755 });
+      holderEnv.LLV_GATE_BUN = helper;
+    }
+    try {
+      pending.push(realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "portable-gate", "bash", "scripts/gate-slot.sh", "bash", "-c",
+        'echo holder >> "$CPU_QUEUE_OUTPUT"; while [[ ! -f "$CPU_SLOT_RELEASE" ]]; do sleep 0.02; done; echo released >> "$CPU_QUEUE_OUTPUT"; exit 23'],
+      process.cwd(), holderEnv, { timeoutMs: 20_000, signal: control.signal }));
+      await until(() => f.count() === 1);
+      pending.push(realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "portable-gate", ...f.command("entrant")],
+        process.cwd(), env(entrantHasFlock, "2"), { timeoutMs: 20_000, signal: control.signal }));
+      await until(() => f.count() === 2);
+      expect(output()).toBe("");
+      f.age();
+      await until(() => output().includes("holder\n")).catch(() => {
+        throw new Error(`holder did not start: ${fs.readFileSync(holderStderr, "utf8")}`);
+      });
+      const admitted = last();
+      await until(() => last() !== admitted || log().includes("Waiting for a heavy command slot · all 1 busy"));
+      expect(last(), log()).toBe(admitted);
+      expect(output()).toBe("holder\n");
+      expect(Bun.spawnSync(["flock", "-n", path.join(f.dir, "llv-heavy-gate.slot1.lock"), "true"]).exitCode).toBe(1);
+      fs.writeFileSync(release, "release");
+      const results = await Promise.all(pending);
+      expect(results.map(result => result.code), log()).toEqual([23, 0]);
+      expect(output()).toBe("holder\nreleased\nentrant\n");
+      expect(f.count()).toBe(0);
+      expect(f.db.query("SELECT key FROM gate_slots").all()).toEqual([]);
+    } finally {
+      fs.writeFileSync(release, "release");
+      control.abort();
+      await Promise.allSettled(pending);
+      f.close();
+    }
+  }, 45_000);
+}
+
+test.skipIf(process.platform !== "linux")("an older pressure-only head yields to bounded gates in FIFO order under sustained pressure", async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+  try {
+    const legacy = legacyGateTree(f.dir);
+    for (const [index, word] of ["legacy", "first", "second"].entries()) {
+      pending.push(realExec("bash", f.command(word).slice(1), index === 0 ? legacy : process.cwd(),
+        { ...f.env, LLV_GATE_SLOTS: "2" }, { signal: control.signal, timeoutMs: 15_000 }));
+      await until(() => f.count() === index + 1);
+    }
+    const initial = f.db.query<{ key: string }, []>(`SELECT key ${queuedTickets} ORDER BY fifo_seq`).all();
+    expect(output()).toBe("");
+    f.age();
+    await until(() => output().includes("second\n"), 15_000);
+    const current = await Promise.all(pending.slice(1));
+    expect(current.map(result => result.code), JSON.stringify(current)).toEqual([0, 0]);
+    expect(output()).toBe("first\nsecond\n");
+    expect(f.db.query(`SELECT key ${queuedTickets}`).all()).toEqual([initial[0]]);
+    expect(fs.readFileSync(f.env.LLV_GATE_PSI_FILE, "utf8")).toContain("avg10=90.00");
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+    await until(() => output().includes("legacy\n"), 15_000);
+    expect((await pending[0]!).code).toBe(0);
+    expect(output()).toBe("first\nsecond\nlegacy\n");
+    expect(f.count()).toBe(0);
+  } finally { control.abort(); await Promise.allSettled(pending); f.close(); }
+}, 45_000);
+
+// Wrappers from #3353 up to #4174 wait with `--wait key pid <queue start>`.
+// Managed callers route that call to the installed helper, which must accept
+// it and still judge the cap and the FIFO for both protocols.
+for (const revision of ["e504afa92c18033d689aeb24fb5bed0cb0719a2f", "2c7e437a553f56d81afa39e71878f60a1e6d73a3"]) test.skipIf(process.platform !== "linux")(
+  `a routed ${revision.slice(0, 10)} wrapper runs its command and keeps the cap-one FIFO`, async () => {
+    const f = fixture(), control = new AbortController();
+    const pending: ReturnType<typeof realExec>[] = [];
+    const release = path.join(f.dir, "release");
+    const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+    const stderr = (word: string) => path.join(f.dir, `${word}.stderr`);
+    const diagnostics = () => new Error(["holder", "current", "legacy-entrant"].map(word =>
+      `${word}: ${fs.existsSync(stderr(word)) ? fs.readFileSync(stderr(word), "utf8") : ""}`).join("\n"));
+    try {
+      const legacy = legacyGateTree(f.dir, revision);
+      expect(fs.readFileSync(path.join(legacy, "scripts/gate-slot.sh"), "utf8")).toContain('--wait "$queue_key" "$owner_pid" "$queued_at"');
+      fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+      const base: NodeJS.ProcessEnv = { ...f.env, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1", CPU_SLOT_RELEASE: release };
+      const env = { ...base, ...installedGateAdmissionEnv(base) };
+      expect(env.LLV_GATE_BUN).not.toBe(process.execPath);
+      const gate = (word: string, cwd: string, script: string) => realExec("/bin/bash", ["-c", 'exec "$@" 2>"$GATE_STDERR"', word,
+        "scripts/gate-slot.sh", "bash", "-c", script], cwd, { ...env, GATE_STDERR: stderr(word) }, { timeoutMs: 30_000, signal: control.signal });
+      pending.push(gate("holder", legacy,
+        'echo holder >> "$CPU_QUEUE_OUTPUT"; while [[ ! -f "$CPU_SLOT_RELEASE" ]]; do sleep 0.02; done; echo released >> "$CPU_QUEUE_OUTPUT"'));
+      await until(() => output() === "holder\n", 10_000, diagnostics);
+      pending.push(gate("current", process.cwd(), 'echo current >> "$CPU_QUEUE_OUTPUT"'));
+      await until(() => f.count() === 1, 10_000, diagnostics);
+      pending.push(gate("legacy-entrant", legacy, 'echo legacy-entrant >> "$CPU_QUEUE_OUTPUT"'));
+      await until(() => f.count() === 2, 10_000, diagnostics);
+      // Both entrants poll past the shared spacing while the cap-one holder runs.
+      const polledAfter = Date.now() + CPU_QUEUE_SPACING_MS + 250;
+      await until(() => f.db.query<{ polled: number }, []>(`SELECT MIN(polled) AS polled ${queuedTickets}`).get()!.polled > polledAfter, 10_000, diagnostics);
+      expect(output(), diagnostics().message).toBe("holder\n");
+      expect(f.count()).toBe(2);
+      fs.writeFileSync(release, "release");
+      await until(() => output().includes("legacy-entrant\n"), 20_000, diagnostics);
+      const results = await Promise.all(pending);
+      expect(results.map(result => result.code), diagnostics().message).toEqual([0, 0, 0]);
+      expect(output()).toBe("holder\nreleased\ncurrent\nlegacy-entrant\n");
+      expect(fs.readFileSync(stderr("holder"), "utf8")).not.toContain("invalid heavy command slot");
+      expect(f.count()).toBe(0);
+    } finally {
+      fs.writeFileSync(release, "release"); control.abort(); await Promise.allSettled(pending); f.close();
+    }
+  }, 60_000);
+
+for (const legacyHolds of [true, false]) test.skipIf(process.platform !== "linux")(`mixed wrappers wait for a cap-one holder (legacy holds: ${legacyHolds})`, async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "entrant-stderr");
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  const last = () => f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last;
+  try {
+    const legacy = legacyGateTree(f.dir);
+    if (legacyHolds) fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+    const launchEntrant = () => pending.push(realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "mixed-gate", ...f.command("entrant")],
+      legacyHolds ? process.cwd() : legacy, { ...f.env, LLV_GATE_SLOTS: "2", CPU_SLOT_STDERR: stderr }, { timeoutMs: 15_000, signal: control.signal }));
+    pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", 'echo holder >> "$CPU_QUEUE_OUTPUT"; while [[ ! -f "$CPU_SLOT_RELEASE" ]]; do sleep 0.02; done'],
+      legacyHolds ? legacy : process.cwd(), { ...f.env, LLV_GATE_SLOTS: "1", CPU_SLOT_RELEASE: release }, { timeoutMs: 15_000, signal: control.signal }));
+    // Queue the legacy entrant before the current holder records its fence.
+    // It will be in the highest effective class when its pressure hold lifts.
+    if (!legacyHolds) {
+      await until(() => f.count() === 1);
+      launchEntrant(); await until(() => f.count() === 2);
+      f.age();
+    }
+    await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT));
+    const holderAdmission = last();
+    expect(holderAdmission).not.toBeNull();
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, `some avg10=${legacyHolds ? "90.00" : "0.00"} total=1\n`);
+    if (legacyHolds) { launchEntrant(); await until(() => f.count() === 1); f.age(); }
+    // Move past shared spacing so that the active protocol fence is the only
+    // reason an otherwise-ready entrant cannot take the second slot.
+    await until(() => last() !== holderAdmission ||
+      (log().includes(legacyHolds ? "all 1 busy" : "2nd") && f.db.query<{ polled: number }, []>(`SELECT polled ${queuedTickets}`).get()!.polled > holderAdmission! + CPU_QUEUE_SPACING_MS + 250));
+    expect(last(), log()).toBe(holderAdmission);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("holder\n");
+    expect(f.count()).toBe(1);
+    if (!legacyHolds) {
+      // Give the real legacy subprocess a recorded owner from another PID
+      // namespace. The current wrapper retains its actual kernel slot.
+      const fence = f.db.query<{ key: string; owner: string }, []>("SELECT key, owner FROM tickets WHERE key GLOB 'command:gate-active:*'").get()!;
+      const owner = JSON.parse(fence.owner);
+      owner.bootEpoch = owner.bootEpoch.replace(/:pidns:pid:\[\d+\]$/, ":pidns:pid:[1]");
+      expect(cpuOwnerStatus(owner)).toBe("unverified");
+      const entrantPoll = () => f.db.query<{ polled: number }, []>(`SELECT polled ${queuedTickets}`).get()?.polled;
+      try {
+        for (const age of [61_000, 24 * 60 * 60_000 + 1_000]) {
+          const changedAt = Date.now();
+          f.db.query("UPDATE tickets SET owner = ?, polled = ? WHERE key = ?").run(JSON.stringify(owner), changedAt - age, fence.key);
+          await until(() => last() !== holderAdmission || (entrantPoll() ?? 0) > changedAt + 250);
+          expect(last(), log()).toBe(holderAdmission);
+          expect(f.db.query("SELECT key FROM suspended WHERE key = ?").get(fence.key)).toBeNull();
+          expect(f.db.query("SELECT key FROM tickets WHERE key = ?").get(fence.key)).toEqual({ key: fence.key });
+          expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("holder\n");
+        }
+      } finally { f.db.query("UPDATE tickets SET owner = ?, polled = ? WHERE key = ?").run(fence.owner, Date.now(), fence.key); }
+    }
+    fs.writeFileSync(release, "release");
+    await until(() => fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8").includes("entrant\n"), 15_000);
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), log()).toEqual([0, 0]);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("holder\nentrant\n");
+    expect(f.count()).toBe(0);
+    if (!legacyHolds) expect(f.db.query("SELECT key FROM gate_slots").all()).toEqual([]);
+  } finally {
+    fs.writeFileSync(release, "release"); control.abort(); await Promise.allSettled(pending); f.close();
+  }
+}, 45_000);
+
+for (const [kind, title] of [
+  ["shell", "a portable legacy holder drains before a current cap-two entrant starts"],
+  ["other", "a non-checkout publication lookalike still counts as a legacy holder"],
+  ["scripts", "a legacy wrapper running preparation argv without a preparer parent still holds admission"],
+  ["admitted", "a legacy wrapper running the admitted pre-push command still holds admission"],
+] as const) test.skipIf(process.platform !== "linux")(title, async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), holderPid = path.join(f.dir, "holder-pid"), stderr = path.join(f.dir, "entrant-stderr");
+  const holderStderr = path.join(f.dir, "holder-stderr");
+  const bin = pathWithoutFlock(f.dir);
+  const env = { ...f.env, PATH: bin, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", DELEGATUS_CPU_PRESSURE: "off",
+    CPU_SLOT_RELEASE: release, CPU_SLOT_HOLDER_PID: holderPid };
+  if (kind === "shell") {
+    withoutInheritedGate(env);
+    fs.rmSync(path.join(bin, "systemctl"), { force: true });
+  }
+  const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  const last = () => f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last;
+  try {
+    const legacy = legacyGateTree(f.dir);
+    const hold = 'echo holder >> "$CPU_QUEUE_OUTPUT"; while [[ ! -f "$CPU_SLOT_RELEASE" ]]; do sleep 0.02; done; echo released >> "$CPU_QUEUE_OUTPUT"';
+    const directory = kind === "other" ? "other" : "scripts";
+    const command = kind === "shell" ? ["bash", "-c", hold] : ["bun", `${directory}/local-gate.ts`, "pre-push",
+      kind === "admitted" ? "--admitted" : "--publication-prepare"];
+    if (kind !== "shell") {
+      execFileSync("git", ["init", "--quiet", legacy], { env: fixtureGitEnv() });
+      fs.mkdirSync(path.join(legacy, directory), { recursive: true });
+      fs.writeFileSync(path.join(legacy, command[1]!), `const child = Bun.spawn(["bash", "-c", ${JSON.stringify(hold)}]); process.exit(await child.exited);`);
+    }
+    pending.push(realExec("/bin/bash", ["-c", 'printf "%s\n" "$$" > "$CPU_SLOT_HOLDER_PID"; exec /bin/bash "$@" 2>"$CPU_SLOT_STDERR"',
+      "legacy-portable", "scripts/gate-slot.sh", ...command],
+      legacy, { ...env, LLV_GATE_SLOTS: "1", CPU_SLOT_STDERR: holderStderr }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output() === "holder\n", 10_000).catch(() => {
+      throw new Error("legacy holder did not start: " + fs.readFileSync(holderStderr, "utf8"));
+    });
+    expect(f.count()).toBe(0);
+    expect(fs.existsSync(path.join(f.dir, "llv-heavy-gate.slot1.lock"))).toBe(false);
+    if (kind === "shell") {
+      const pid = fs.readFileSync(holderPid, "utf8").trim();
+      expect(fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")).toContain("--portable");
+    }
+    const holderAdmission = last()!;
+    expect(holderAdmission).not.toBeNull();
+    pending.push(realExec("/bin/bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "mixed-portable", "bash", "scripts/gate-slot.sh", "bash", "-c",
+      'read -r pid < "$CPU_SLOT_HOLDER_PID"; if [[ -r /proc/$pid/stat ]] && read -r stat < "/proc/$pid/stat"; then [[ ${stat##*) } == Z\\ * ]] || exit 23; fi; echo entrant >> "$CPU_QUEUE_OUTPUT"'],
+      process.cwd(), { ...env, LLV_GATE_SLOTS: "2", CPU_SLOT_STDERR: stderr }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => last() !== holderAdmission || (
+      log().includes("Waiting for legacy heavy commands to drain")
+      && (f.db.query<{ polled: number }, []>(`SELECT polled ${queuedTickets}`).get()?.polled ?? 0) > holderAdmission + CPU_QUEUE_SPACING_MS + 250
+    ), 10_000);
+    expect(last(), log()).toBe(holderAdmission);
+    expect(output()).toBe("holder\n");
+    fs.writeFileSync(release, "release");
+    await until(() => output().includes("entrant\n"), 12_000).catch(() => {
+      throw new Error("entrant did not start after release: " + log() + "\nlegacy holder: " + fs.readFileSync(holderStderr, "utf8"));
+    });
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), JSON.stringify(results)).toEqual([0, 0]);
+    expect(output()).toBe("holder\nreleased\nentrant\n");
+    expect(f.count()).toBe(0);
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled(pending);
+    f.close();
+  }
+}, 40_000);
+
+test.skipIf(process.platform !== "linux")("a wrapper whose command runs on the gate runner is no legacy holder for a local entrant", async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "entrant-stderr");
+  const env = { ...f.env, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", DELEGATUS_CPU_PRESSURE: "off", CPU_SLOT_RELEASE: release };
+  const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  try {
+    // An earlier admission arms the legacy holder scan; no slot is held now.
+    const first = await realExec("bash", f.command("first").slice(1), process.cwd(), env, { timeoutMs: 15_000 });
+    expect(first.code, first.stderr).toBe(0);
+    expect(f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last).not.toBeNull();
+    // The current wrapper, whose runner client keeps the command remote.
+    const routed = path.join(f.dir, "routed");
+    fs.mkdirSync(path.join(routed, "scripts", "gate-runner"), { recursive: true });
+    for (const name of ["gate-slot.sh", "cpu-admission.ts"]) fs.symlinkSync(path.resolve("scripts", name), path.join(routed, "scripts", name));
+    fs.writeFileSync(path.join(routed, "scripts", "gate-runner", "client.ts"), `import fs from "node:fs";
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-start\\n");
+      while (!fs.existsSync(process.env.CPU_SLOT_RELEASE)) await Bun.sleep(20);
+      fs.appendFileSync(process.env.CPU_QUEUE_OUTPUT, "remote-end\\n");`);
+    pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", "exit 0"], routed,
+      { ...env, LLV_GATE_RUNNER: "fixture", NODE_ENV: "production" }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output() === "first\nremote-start\n", 10_000, () => new Error("routed wrapper did not start: " + output()));
+    pending.push(realExec("/bin/bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "local-entrant", ...f.command("entrant")],
+      process.cwd(), { ...env, CPU_SLOT_STDERR: stderr }, { timeoutMs: 25_000, signal: control.signal }));
+    await until(() => output().includes("entrant\n"), 10_000, () => new Error("local entrant did not start: " + log()));
+    expect(output()).toBe("first\nremote-start\nentrant\n");
+    expect(log()).not.toContain("legacy heavy commands");
+    fs.writeFileSync(release, "release");
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), JSON.stringify(results)).toEqual([0, 0]);
+    expect(output()).toBe("first\nremote-start\nentrant\nremote-end\n");
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled(pending);
+    f.close();
+  }
+}, 40_000);
+
+test.skipIf(process.platform !== "linux")("an aged gate respects the strictest active cap under sustained pressure", async () => {
+  const f = fixture(), control = new AbortController();
+  const pending: ReturnType<typeof realExec>[] = [];
+  const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "stderr");
+  const bin = path.join(f.dir, "bin"), bun = path.join(bin, "gate-bun");
+  const stale = path.join(f.dir, "stale-readiness"), refused = path.join(f.dir, "claim-refused");
+  fs.mkdirSync(bin);
+  // Model a readiness observation that missed the strict cap. Only the wait
+  // helper's probe lies. The shell and the fresh claim helper use real locks.
+  fs.writeFileSync(path.join(bin, "flock"), `#!/bin/bash
+if [[ \${CPU_SLOT_WAIT_PROBE:-} == yes && -f "$CPU_SLOT_STALE" && "$2" == *.slot1.lock ]]; then exit 0; fi
+exec "$CPU_SLOT_REAL_FLOCK" "$@"
+`, { mode: 0o755 });
+  fs.writeFileSync(bun, `#!/bin/bash
+if [[ "$2" == --wait ]]; then export CPU_SLOT_WAIT_PROBE=yes; fi
+"$CPU_SLOT_REAL_BUN" "$@"
+code=$?
+if [[ "$2" == --claim && $code == 75 && -f "$CPU_SLOT_STALE" ]]; then
+  rm -- "$CPU_SLOT_STALE"
+  : > "$CPU_SLOT_REFUSED"
+fi
+exit "$code"
+`, { mode: 0o755 });
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  const last = () => f.db.query<{ last: number | null }, []>("SELECT last FROM admission").get()!.last;
+  try {
+    pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", 'echo one >> "$CPU_QUEUE_OUTPUT"; while [[ ! -f "$CPU_SLOT_RELEASE" ]]; do sleep 0.02; done'],
+      process.cwd(), { ...f.env, LLV_GATE_SLOTS: "1", CPU_SLOT_RELEASE: release }, { timeoutMs: 20_000, signal: control.signal }));
+    await until(() => f.count() === 1);
+    f.age();
+    await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT));
+    const firstAdmission = last();
+    expect(firstAdmission).not.toBeNull();
+    pending.push(realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "slot-fixture", ...f.command("two")],
+      process.cwd(), {
+        ...f.env, LLV_GATE_SLOTS: "2", CPU_SLOT_STDERR: stderr, LLV_GATE_BUN: bun,
+        PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, CPU_SLOT_REAL_BUN: process.execPath,
+        CPU_SLOT_REAL_FLOCK: Bun.which("flock")!, CPU_SLOT_STALE: stale, CPU_SLOT_REFUSED: refused,
+      }, { timeoutMs: 20_000, signal: control.signal }));
+    await until(() => f.count() === 1);
+    f.age();
+    // Wait for the post-spacing decision, whichever result the gate reaches.
+    await until(() => log().includes("Waiting for a heavy command slot · all 1 busy") || last() !== firstAdmission);
+    expect(last()).toBe(firstAdmission);
+    fs.writeFileSync(stale, "");
+    await until(() => fs.existsSync(refused) || last() !== firstAdmission);
+    expect(last()).toBe(firstAdmission);
+    expect(fs.existsSync(refused)).toBe(true);
+    await until(() => Bun.spawnSync(["flock", "-n", path.join(f.dir, "llv-heavy-gate.slot2.lock"), "/bin/true"]).exitCode === 0);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("one\n");
+    expect(f.count()).toBe(1);
+    fs.writeFileSync(release, "release");
+    const results = await Promise.all(pending);
+    expect(results.map(result => result.code), log()).toEqual([0, 0]);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("one\ntwo\n");
+    expect(last()! - firstAdmission!).toBeGreaterThanOrEqual(CPU_QUEUE_SPACING_MS);
+    expect(f.count()).toBe(0);
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled(pending);
+    f.close();
+  }
+}, 30_000);
+
+test("a restarted claim helper refuses high pressure before the queue bound and accepts it after", async () => {
   const f = fixture();
   const claim = async () => {
     const child = Bun.spawn([process.execPath, "scripts/cpu-admission.ts", "--claim", "command:claim-restart", String(process.pid)], { env: f.env, stdout: "pipe", stderr: "pipe" });
@@ -128,14 +651,12 @@ test("a restarted claim helper refuses high pressure after the queue bound, then
     return { code: await child.exited, output };
   };
   try {
-    expect((await claim()).code).toBe(75);
-    f.age();
     const refused = await claim();
     expect(refused.code).toBe(75);
     expect(refused.output).toContain("Waiting for measured CPU pressure");
     expect(f.count()).toBe(1);
-    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
-    expect((await claim()).code).toBe(0);
+    f.age();
+    expect(await claim()).toEqual({ code: 0, output: "" });
     expect(f.count()).toBe(0);
   } finally { f.close(); }
 });
@@ -146,21 +667,21 @@ test("a lost slot claim keeps the shell retry pause outside the caller's executi
   fs.mkdirSync(bin);
   // Readiness observes a free slot; the shell loses its first lock race.
   fs.writeFileSync(path.join(bin, "flock"), '#!/bin/bash\nif [[ "$#" -eq 2 && "$1" == -n && "$2" == 9 && ! -f "$CPU_CLAIM_READY" ]]; then echo lost > "$CPU_CLAIM_LOST"; exit 1; fi\nexit 0\n', { mode: 0o755 });
-  const guard = setTimeout(() => controller.abort(), 7000);
+  const guard = setTimeout(() => controller.abort(), 20_000);
   let pending: ReturnType<typeof realExec> | undefined;
   try {
     pending = realExec("bash", f.command("claimed").slice(1), process.cwd(), {
       ...f.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, CPU_CLAIM_READY: ready, CPU_CLAIM_LOST: lost,
-      DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_SLOTS: "1", LLV_GATE_POLL_SECONDS: "2",
-    }, { timeoutMs: 1000, signal: controller.signal });
-    await until(() => fs.existsSync(lost));
-    await Bun.sleep(1300);
+      DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_SLOTS: "1", LLV_GATE_POLL_SECONDS: "4",
+    }, { timeoutMs: 3000, signal: controller.signal });
+    await until(() => fs.existsSync(lost), 15_000);
+    await Bun.sleep(3300);
     fs.writeFileSync(ready, "ready");
     const result = await pending;
     expect(result.code, result.stderr).toBe(0);
     expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("claimed\n");
   } finally { clearTimeout(guard); controller.abort(); await Promise.resolve(pending).catch(() => {}); f.close(); }
-}, 20_000);
+}, 60_000);
 
 test("a shell's native owner mapping binds the queue ticket to the kernel PID", async () => {
   const f = fixture();
@@ -209,8 +730,55 @@ test("dead and unverifiable owners at the head stop blocking real gates, each wi
     const stderr = results.map(r => r.stderr).join("\n");
     expect(stderr.match(/removed command:dead-head: its owner process \d+ has exited/g)).toHaveLength(1);
     expect(stderr.match(/passed over command:foreign-head: its owner process 4242 cannot be verified from here and has not checked in for \d+ s/g)).toHaveLength(1);
-    expect(f.db.query("SELECT key FROM tickets").all()).toEqual([{ key: "command:foreign-head" }]);
+    expect(f.db.query(`SELECT key ${queuedTickets}`).all()).toEqual([{ key: "command:foreign-head" }]);
   } finally { await Promise.allSettled(pending); f.close(); }
+}, 30_000);
+
+for (const lockedSlot of [1, 2]) test.skipIf(process.platform !== "linux")(`an aged gate under sustained pressure still waits for a locked slot (slot ${lockedSlot}, cap 1)`, async () => {
+  const f = fixture(), control = new AbortController();
+  const stderr = path.join(f.dir, "stderr");
+  const env = { ...f.env, LLV_GATE_SLOTS: "1", CPU_SLOT_STDERR: stderr };
+  const lock = path.join(f.dir, `llv-heavy-gate.slot${lockedSlot}.lock`);
+  const holder = Bun.spawn(["flock", lock, "bash", "-c", 'printf "ready\n"; read -r line'], {
+    stdin: "pipe", stdout: "pipe", stderr: "inherit", env,
+  });
+  const reader = holder.stdout.getReader();
+  let pending: ReturnType<typeof realExec> | undefined;
+  const log = () => fs.existsSync(stderr) ? fs.readFileSync(stderr, "utf8") : "";
+  try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("ready\n");
+    pending = realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "slot-fixture", ...f.command("aged")],
+      process.cwd(), env, { timeoutMs: 20_000, signal: control.signal });
+    await until(() => log().includes("Waiting for measured CPU pressure"));
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    f.age();
+    try {
+      await until(() => log().includes("Waiting for a heavy command slot · all 1 busy"));
+    } catch {
+      throw new Error(`The aged gate never became ready to take a slot. ${log()}`);
+    }
+    expect(log()).not.toContain("stalled for");
+    expect(f.db.query("SELECT last FROM admission").get()).toEqual({ last: null });
+    // The lone ticket is still the ready head. Age its persisted timestamp
+    // past the grace while its shell and the held slot stay the same.
+    f.db.query("UPDATE tickets SET since = ?").run(Date.now() - CPU_QUEUE_MAX_WAIT_MS - 2 * 60_000);
+    await until(() => log().includes("Waiting for a heavy command slot · all 1 busy · stalled for 2 min") || log().includes("waited 12 min"));
+    expect(log()).toContain("Waiting for a heavy command slot · all 1 busy · stalled for 2 min");
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    expect(f.count()).toBe(1);
+    holder.stdin.write("release\n");
+    expect(await holder.exited).toBe(0);
+    const result = await pending;
+    expect(result.code, log()).toBe(0);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("aged\n");
+    expect(f.count()).toBe(0);
+  } finally {
+    control.abort();
+    holder.stdin.end();
+    await Promise.allSettled([pending, holder.exited]);
+    reader.releaseLock();
+    f.close();
+  }
 }, 30_000);
 
 test("a live owner the helpers can verify keeps the head of a real gate's queue", async () => {
@@ -254,23 +822,249 @@ test.skipIf(process.platform !== "linux")("an admitted parent can finish nested 
   } finally { clearTimeout(deadline); controls.forEach(c => c.abort()); await Promise.allSettled(pending); f.close(); }
 }, 20_000);
 
+function gateJobs(f: ReturnType<typeof fixture>) {
+  const children: Bun.Subprocess[] = [];
+  const jobs: Promise<{ code: number; stdout: string; stderr: string }>[] = [];
+  const run = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => {
+    const child = Bun.spawn(["bash", ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    children.push(child);
+    const job = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      .then(([code, stdout, stderr]) => ({ code, stdout, stderr }));
+    jobs.push(job);
+    return job;
+  };
+  const marker = (name: string) => path.join(f.dir, name);
+  const ready = (name: string) => fs.existsSync(marker(`${name}-ready`));
+  const release = (name: string) => fs.writeFileSync(marker(`${name}-release`), "");
+  const hold = (name: string, cap: number, extraEnv?: Partial<NodeJS.ProcessEnv>) => run([
+    "scripts/gate-slot.sh", "bash", "-c", 'touch "$1"; while [[ ! -f "$2" ]]; do sleep 0.02; done',
+    "gate-holder", marker(`${name}-ready`), marker(`${name}-release`),
+  ], process.cwd(), { ...f.env, LLV_GATE_SLOTS: String(cap), ...extraEnv });
+  const slots = () => f.db.query<{ slot: number; cap: number }, []>("SELECT slot, cap FROM gate_slots ORDER BY slot").all();
+  const close = async () => {
+    for (const child of children) if (child.exitCode === null) child.kill("SIGTERM");
+    await Promise.allSettled(jobs);
+  };
+  return { run, ready, release, hold, slots, close };
+}
+
+test.skipIf(process.platform !== "linux")("check-step reuses slot two after env lowers its cap and a fresh gate runs alongside it", async () => {
+  const f = fixture(), gates = gateJobs(f), roots: string[] = [];
+  try {
+    const work = createHookFixture(process.cwd(), roots, false, false, undefined, true);
+    work.git("remote", "add", "origin", ".");
+    // Start check-step after slot one has drained. Keep its test running
+    // until an independent gate proves it can start during the pair.
+    fs.writeFileSync(work.writablePath("shims/bun"), `#!/bin/bash
+case "$*" in
+  'scripts/local-gate.ts check-step touched tests')
+    touch "$GATE_FIXTURE_SYNC/outer-ready"
+    while [[ ! -f "$GATE_FIXTURE_SYNC/outer-release" ]]; do sleep 0.02; done ;;
+esac
+exec "$HOOK_BUN" "$@"
+`);
+    fs.writeFileSync(work.writablePath("example.test.ts"), `
+import { test } from "bun:test";
+import fs from "node:fs";
+test("touched fixture", async () => {
+  fs.writeFileSync(${JSON.stringify(path.join(f.dir, "touched-ready"))}, "");
+  while (!fs.existsSync(${JSON.stringify(path.join(f.dir, "touched-release"))})) await Bun.sleep(10);
+}, 20_000);
+`);
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+    const fill = gates.hold("fill", 6);
+    await until(() => gates.ready("fill"));
+    const outerState: { result?: Awaited<ReturnType<typeof realExec>> } = {};
+    const env = withoutInheritedGate({ ...f.env, ...work.env, LLV_GATE_LOCK_DIR: f.dir, LLV_GATE_SLOTS: "6",
+      LLV_GATE_BUN: process.execPath, GATE_FIXTURE_SYNC: f.dir }, { keepSandbox: true });
+    const outer = gates.run(["scripts/gate-slot.sh", "env", "LLV_GATE_SLOTS=1", "bun", "scripts/local-gate.ts", "check-step", "touched tests"],
+      work.dir, env);
+    void outer.then(result => { outerState.result = result; });
+    await until(() => gates.ready("outer") || outerState.result !== undefined);
+    expect(outerState.result, outerState.result?.stderr).toBeUndefined();
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    gates.release("fill");
+    expect((await fill).code).toBe(0);
+    expect(gates.slots()).toEqual([{ slot: 2, cap: 6 }]);
+    gates.release("outer");
+    await until(() => gates.ready("touched") || f.count() !== 0 || outerState.result !== undefined, 15_000)
+      .catch(async (error: Error) => {
+        await gates.close();
+        const result = await outer;
+        throw new Error(`${error.message}\n${result.stdout}\n${result.stderr}`);
+      });
+    expect(outerState.result, outerState.result?.stderr).toBeUndefined();
+    expect(f.count(), "the nested check must never submit a ticket").toBe(0);
+    expect(gates.slots()).toEqual([{ slot: 2, cap: 6 }]);
+    const fresh = gates.hold("fresh", 6);
+    await until(() => gates.ready("fresh"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    expect(outerState.result).toBeUndefined();
+    gates.release("touched");
+    const result = await outer;
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout + result.stderr).toMatch(/head file example\.test\.ts: .*0 failures; complete/);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }]);
+    gates.release("fresh");
+    expect((await fresh).code).toBe(0);
+    expect(gates.slots()).toEqual([]);
+  } finally {
+    await gates.close();
+    for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
+    f.close();
+  }
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("a full narrower cap yields to eligible gates and equal caps keep FIFO", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  try {
+    const pressure = (load: number) => fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, `some avg10=${load}.00 total=1\n`);
+    pressure(0);
+    const holder = gates.hold("holder", 3);
+    await until(() => gates.ready("holder"));
+    pressure(90);
+    const narrow = gates.hold("narrow", 1);
+    await until(() => f.count() === 1);
+    const first = gates.hold("first", 2);
+    await until(() => f.count() === 2);
+    const second = gates.hold("second", 2);
+    await until(() => f.count() === 3);
+    pressure(0);
+    await until(() => gates.ready("first") || gates.ready("second"));
+    expect(gates.ready("first")).toBe(true);
+    expect(gates.ready("second")).toBe(false);
+    expect(gates.ready("narrow")).toBe(false);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 3 }, { slot: 2, cap: 2 }]);
+    gates.release("first");
+    expect((await first).code).toBe(0);
+    await until(() => gates.ready("second"));
+    expect(gates.ready("narrow")).toBe(false);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 3 }, { slot: 2, cap: 2 }]);
+    gates.release("holder");
+    gates.release("second");
+    expect((await holder).code).toBe(0);
+    expect((await second).code).toBe(0);
+    await until(() => gates.ready("narrow"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 1 }]);
+    gates.release("narrow");
+    expect((await narrow).code).toBe(0);
+    expect(f.count()).toBe(0);
+    expect(gates.slots()).toEqual([]);
+  } finally { await gates.close(); f.close(); }
+}, 45_000);
+
+test.skipIf(process.platform !== "linux")("a prepared publication keeps its age and lifetime cap while waiting for slot one", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  const pressureOff = { DELEGATUS_CPU_PRESSURE: "off" };
+  const tickets = () => f.db.query(`SELECT key, since, fifo_seq ${queuedTickets} ORDER BY fifo_seq`).all();
+  try {
+    const holder = gates.hold("holder", 6, pressureOff);
+    await until(() => gates.ready("holder"));
+    const prepared = gates.hold("prepared", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 1);
+    const reservation = tickets();
+    const independent = gates.hold("independent", 3, pressureOff);
+    await until(() => gates.ready("independent"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 3 }]);
+    expect(gates.ready("prepared")).toBe(false);
+    expect(tickets()).toEqual(reservation);
+
+    const next = gates.hold("next-publication", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 2);
+    gates.release("holder");
+    expect((await holder).code).toBe(0);
+    await until(() => gates.ready("prepared"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 2 }, { slot: 2, cap: 3 }]);
+    expect(gates.ready("next-publication")).toBe(false);
+    gates.release("prepared");
+    await until(() => gates.ready("next-publication"));
+    expect(tickets()).toEqual([]);
+    gates.release("next-publication");
+    gates.release("independent");
+    expect((await Promise.all([prepared, independent, next])).map(result => result.code)).toEqual([0, 0, 0]);
+    expect(gates.slots()).toEqual([]);
+  } finally { await gates.close(); f.close(); }
+}, 30_000);
+
+test.skipIf(process.platform !== "linux")("an overlapping wait probe of an idle cap marker allows the first eligible claim", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  const marker = path.join(f.dir, "llv-heavy-gate.slot1.cap1.lock");
+  const preload = path.join(f.dir, "observe.ts"), gateBun = path.join(f.dir, "gate-bun");
+  const verdict = path.join(f.dir, "claim-verdict");
+  const env = { ...f.env, CPU_PROBE_ROOT: f.dir, CPU_PROBE_MARKER: marker, CPU_SLOT_REAL_BUN: process.execPath };
+  // Pause the real wait helper after its native probe acquires the idle cap
+  // marker. The claim helper uses the flock command against the same inode.
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const close = fs.closeSync;
+const root = process.env.CPU_PROBE_ROOT;
+fs.closeSync = fd => {
+  if (fs.readlinkSync("/proc/self/fd/" + fd) === process.env.CPU_PROBE_MARKER) {
+    fs.writeFileSync(root + "/observer-ready", "");
+    while (!fs.existsSync(root + "/observer-release")) Bun.sleepSync(10);
+  }
+  close(fd);
+};
+`);
+  fs.writeFileSync(gateBun, `#!/bin/bash
+case "$2" in
+  --wait)
+    "$CPU_SLOT_REAL_BUN" "$@" || exit $?
+    touch "$CPU_PROBE_ROOT/claim-ready"
+    while [[ ! -f "$CPU_PROBE_ROOT/claim-release" ]]; do sleep 0.02; done ;;
+  --claim)
+    code=0; "$CPU_SLOT_REAL_BUN" "$@" || code=$?
+    printf '%s\\n' "$code" >> "$CPU_PROBE_ROOT/claim-verdict"
+    exit "$code" ;;
+  *) exec "$CPU_SLOT_REAL_BUN" "$@" ;;
+esac
+`, { mode: 0o755 });
+  try {
+    const holder = gates.hold("holder", 6, { DELEGATUS_CPU_PRESSURE: "off" });
+    await until(() => gates.ready("holder"));
+    fs.writeFileSync(marker, "");
+    const entrant = gates.hold("entrant", 6, { ...env, DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_BUN: gateBun });
+    await until(() => gates.ready("claim"));
+    void gates.run(["-c", 'exec "$@"', "observer", process.execPath, "--preload", preload, "scripts/cpu-admission.ts",
+      "--wait", "command:bounded:drained:observer", String(process.pid)], process.cwd(), { ...env, PATH: pathWithoutFlock(f.dir), LLV_GATE_SLOTS: "6" });
+    await until(() => gates.ready("observer"));
+    const markerHeld = () => Bun.spawnSync(["flock", "-n", marker, "true"]).exitCode;
+    expect(markerHeld()).toBe(1);
+    gates.release("claim");
+    await until(() => fs.existsSync(verdict) && fs.statSync(verdict).size > 0);
+    expect(fs.readFileSync(verdict, "utf8").split("\n")[0]).toBe("0");
+    await until(() => gates.ready("entrant"));
+    expect(markerHeld()).toBe(1);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    gates.release("entrant");
+    gates.release("holder");
+    expect((await Promise.all([entrant, holder])).map(result => result.code)).toEqual([0, 0]);
+  } finally {
+    gates.release("observer");
+    gates.release("claim");
+    await gates.close();
+    f.close();
+  }
+}, 30_000);
+
 test("pre-push keeps completed admission waits outside its budget across later steps", async () => {
   const f = fixture();
   let waiting: Promise<unknown> | undefined;
   try {
     waiting = runSteps("pre-push", [{ name: "one", command: f.command("one") }, { name: "two", command: f.command("two") }], {
-      root: process.cwd(), deadline: { startedAt: Date.now(), at: Date.now() + 1200 }, logDir: f.dir, say: () => {},
+      root: process.cwd(), deadline: { startedAt: Date.now(), at: Date.now() + 5000 }, logDir: f.dir, say: () => {},
       prepare: (step) => ({ command: step.command, env: f.env }),
     });
-    await until(() => f.count() === 1);
-    await Bun.sleep(1300); f.age();
+    // Native helper startup can be slow on a loaded host. Keep fixture
+    // readiness separate from the short execution budget exercised below.
+    await until(() => f.count() === 1, 15_000);
+    await Bun.sleep(5200); f.age();
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
-    await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT));
-    await until(() => f.count() === 1); f.age();
+    await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT), 15_000);
+    await until(() => f.count() === 1, 15_000); f.age();
     expect(await waiting).toEqual([]);
     expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("one\ntwo\n");
   } finally { fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n"); f.age(); await waiting?.catch(() => {}); f.close(); }
-}, 20_000);
+}, 60_000);
 
 test("pre-push carries fetch admission time into the check deadline", async () => {
   const f = fixture();
@@ -321,10 +1115,10 @@ test("the owned runner keeps a nested queue wait outside its execution deadline"
 
 function simulateActiveAdmissionWait(f: ReturnType<typeof fixture>, durationMs: number) {
   const root = f.env.LLV_GATE_LOCK_DIR!;
-  const ledgers = fs.readdirSync(root).filter(name => name.startsWith("budget-")).map(name => path.join(root, name));
+  const ledgers = fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && entry.name.startsWith("budget-"));
   expect(ledgers.length).toBeGreaterThan(0);
   const interval = JSON.stringify({ start: Date.now() - durationMs, end: Date.now() });
-  for (const ledger of ledgers) fs.writeFileSync(path.join(ledger, "simulated-queue.json"), interval);
+  for (const ledger of ledgers) fs.writeFileSync(path.join(root, ledger.name, "simulated-queue.json"), interval);
 }
 
 for (const fails of [false, true]) test(`pre-push credits admission across a supervisor and keeps a real touched test verdict (fails: ${fails})`, async () => {
@@ -347,7 +1141,7 @@ for (const fails of [false, true]) test(`pre-push credits admission across a sup
     catch (error) { endHook("pre-push", error); }`;
   try {
     pending = realExec(process.execPath, ["-e", caller], process.cwd(), { ...f.env, LLV_GATE_SLOT_LEASE: "", LLV_CPU_WAIT_ROOTS: "[]" }, { timeoutMs: 20_000 });
-    await until(() => f.count() === 1);
+    await until(() => f.count() === 1, 15_000);
     simulateActiveAdmissionWait(f, 5000);
     // The queue remains blocked until released. A durable test ledger supplies
     // five seconds of simulated admission wait, and the admitted child clock
@@ -359,4 +1153,4 @@ for (const fails of [false, true]) test(`pre-push credits admission across a sup
     expect(result.stderr).not.toContain("no verdict within");
     expect(result.stderr).toContain(fails ? "publication assertion" : "touched tests: passed");
   } finally { fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n"); f.age(); await Promise.resolve(pending).catch(() => {}); f.close(); }
-}, 25_000);
+}, 60_000);

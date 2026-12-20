@@ -1,15 +1,17 @@
 "use client";
 
-import { isFileConfirmationUrl } from "@/lib/telegram/bot/fileConfirmationContract";
 
 import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
-import { artifactContentUrl } from "@/components/preview/artifactResource";
+import { classifyArtifact } from "@/lib/artifact/classify";
+
+import { artifactContentUrl, type FileGrant } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
 import { resolveLink, resolveRelative, type FileLinkTarget } from "@/lib/artifact/linkTarget";
 
 import { CopyButton, copyText } from "./CopyButton";
+import { useFileGrant } from "./fileGrant";
 import { useHighlighted } from "./highlight";
 import { Lightbox } from "./Lightbox";
 import { ACTION_ANCHOR, ACTION_GUTTER, MESSAGE_ACTION } from "./actionStyles";
@@ -130,6 +132,10 @@ export interface MdDocumentScope {
 
 export const MdDocumentContext = createContext<MdDocumentScope | null>(null);
 
+/** Exact native conversation CWD. Identifies the source; grants no file access.
+    Scope only native assistant prose so foreign cards cannot inherit it. */
+export const MdMessageSourceContext = createContext<string | null>(null);
+
 function viewerHosts(): string[] {
   return typeof window === "undefined" ? [] : [window.location.host];
 }
@@ -140,16 +146,17 @@ function viewerHosts(): string[] {
     travels to the preview with the spelling, so the preview never re-reads
     the link without the host context it was resolved with. */
 function FileAnchor({ spelled, target, title, label }: { spelled: string; target: FileLinkTarget; title: string; label: ReactNode }) {
+  const grant = useFileGrant();
   return (
     <a
-      href={artifactContentUrl(target.path)}
+      href={artifactContentUrl(target.path, { grant })}
       title={title}
       data-file-link
       className={ANCHOR_CLASS}
       onClick={(event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
-        openArtifactPreview(spelled, target);
+        openArtifactPreview(spelled, target, { grant });
       }}
     >
       {label}
@@ -159,8 +166,8 @@ function FileAnchor({ spelled, target, title, label }: { spelled: string; target
 
 function Anchor({ href: raw, label }: { href: string; label: string }) {
   const scope = useContext(MdDocumentContext);
+  const sourceCwd = useContext(MdMessageSourceContext);
   const href = raw.replace(/\\([()])/g, "$1");
-  if (isFileConfirmationUrl(href)) return <a href={href} title={href} className={ANCHOR_CLASS}>{label}</a>;
   if (scope && href.startsWith("#") && !/^#[acfp]=/.test(href)) {
     return (
       <a
@@ -175,11 +182,17 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
       </a>
     );
   }
-  const relative = scope ? resolveRelative(scope.baseDir, href) : null;
+  const direct = resolveLink(href, { viewerHosts: viewerHosts() });
+  let relative = scope && !direct ? resolveRelative(scope.baseDir, href) : null;
+  if (!scope && !direct && sourceCwd && /^(?:\/|~\/)/.test(sourceCwd) && !href.includes("?")) {
+    const candidate = resolveRelative(sourceCwd, href);
+    const resolved = candidate ? resolveLink(candidate) : null;
+    if (resolved?.kind === "file" && classifyArtifact(resolved.path)) relative = candidate;
+  }
   /* One resolver for every link shape agents write (see linkTarget.ts): a
      viewer URL or bare hash, `#f=` naming a transcript or any other file, an
      encoded or literal anchor, `:line` suffixes, file:// and plain paths. */
-  const target = resolveLink(relative ?? href, { viewerHosts: viewerHosts() });
+  const target = direct ?? (relative ? resolveLink(relative) : null);
   if (target?.kind === "file") {
     return <FileAnchor spelled={relative ?? href} target={target} title={href} label={label} />;
   }
@@ -208,26 +221,46 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
 /* Where an image's bytes come from: http(s)/data URIs load straight; a local
    path (or file:// URL, as agents emit) streams through /api/image. Inside a
    previewed document a path resolves against the document's directory and
-   loads through the preview's own file route, which serves SVG inertly. */
-function imageSrc(raw: string, scope: MdDocumentScope | null): string {
+   loads through the preview's own file route, which serves SVG inertly.
+   `grant` names the task the feed or document shows its files for. */
+function imageSrc(raw: string, scope: MdDocumentScope | null, grant: FileGrant | null = null): string {
   const url = raw.replace(/\\([()])/g, "$1");
   if (/^(?:https?:)?\/\//.test(url) || url.startsWith("data:")) return url;
   if (scope) {
     const target = resolveLink(resolveRelative(scope.baseDir, url) ?? url);
-    if (target?.kind === "file") return artifactContentUrl(target.path);
+    if (target?.kind === "file") return artifactContentUrl(target.path, { grant });
   }
   const local = url.replace(/^file:\/\//, "");
-  return `/api/image?path=${encodeURIComponent(local)}`;
+  return `/api/image?path=${encodeURIComponent(local)}${grant ? `&taskId=${encodeURIComponent(grant.taskId)}` : ""}`;
+}
+
+/* What stands where a picture's bytes never loaded: a frame that says so and
+   names the picture, so a report with a lost screenshot reads as one. The
+   name stays a link to the place the text gave. */
+function MissingPicture({ alt, src }: { alt: string; src: string }) {
+  return (
+    <span
+      role="img"
+      aria-label={`${tr("feed.pictureMissing")}: ${alt || src}`}
+      data-picture-missing=""
+      className="my-1 inline-flex max-w-full flex-col gap-0.5 rounded-[10px] border border-dashed border-border px-2.5 py-1.5 align-top text-[12px] text-muted"
+    >
+      <span>{tr("feed.pictureMissing")}</span>
+      <span className="break-all"><Anchor href={src} label={alt || src} /></span>
+    </span>
+  );
 }
 
 /* Inline embedded image: a capped thumbnail that opens the full-size lightbox
-   on click, and quietly degrades to a plain link if the bytes never load.
-   `at` is its place among the pictures its feed row draws. */
+   on click. When the bytes never load it becomes a frame that says the picture
+   is not available. `at` is its place among the pictures its feed row draws. */
 function MdImage({ alt, src, at }: { alt: string; src: string; at?: number }) {
   const [full, setFull] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const resolved = imageSrc(src, useContext(MdDocumentContext));
-  if (failed) return <Anchor href={src} label={alt || src} />;
+  const resolved = imageSrc(src, useContext(MdDocumentContext), useFileGrant());
+  /* A failure belongs to the address that failed: the same picture asked
+     for a task that shows it loads again. */
+  const [failedFor, setFailedFor] = useState<string | null>(null);
+  if (failedFor === resolved) return <MissingPicture alt={alt} src={src} />;
   return (
     <>
       {/* eslint-disable-next-line @next/next/no-img-element -- arbitrary local/remote src, next/image cannot serve it */}
@@ -237,7 +270,7 @@ function MdImage({ alt, src, at }: { alt: string; src: string; at?: number }) {
         title={alt || undefined}
         loading="lazy"
         onClick={() => setFull(true)}
-        onError={() => setFailed(true)}
+        onError={() => setFailedFor(resolved)}
         className="my-1 max-h-[240px] max-w-full cursor-zoom-in rounded-[10px] border border-border align-top"
       />
       {full ? <Lightbox src={resolved} alt={alt} caption={alt || undefined} at={at} onClose={() => setFull(false)} /> : null}
@@ -252,14 +285,14 @@ type Drawn = { next: number };
 /* The pictures `mdBlocks` draws for a feed text, in the order it draws them
    and with the source each one loads from, read without rendering: fenced
    code is skipped, and every other line goes through the same inline split. */
-export function mdImages(text: string): { alt: string; src: string }[] {
+export function mdImages(text: string, grant: FileGrant | null = null): { alt: string; src: string }[] {
   const found: { alt: string; src: string }[] = [];
   if (!text.includes("![")) return found;
   const inline = (part: string) => {
     for (const piece of inlineParts(part)) {
       if (piece.startsWith("**") && piece.endsWith("**")) inline(piece.slice(2, -2));
       const image = piece.match(IMAGE_PART_RE);
-      if (image) found.push({ alt: image[1], src: imageSrc(image[2], null) });
+      if (image) found.push({ alt: image[1], src: imageSrc(image[2], null, grant) });
     }
   };
   let fenced = false;

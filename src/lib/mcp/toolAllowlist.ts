@@ -18,9 +18,11 @@ import type { McpToolArgs, McpToolName } from "./server";
  *    (`@/lib/bridge/types`), so a non-orchestrator report is visibly attributed
  *    and can never impersonate the manager's voice. That happens in the
  *    binding, from the same identity resolved here.
- *  - DEPLOY EXECUTION. Only the designated orchestrator seat executes
- *    `deploy_exact_sha`; that authority is derived and refused in the deploy
- *    binding itself, from the same server-attributed identity chain.
+ *  - DEPLOY EXECUTION. The designated orchestrator seat, or a deployer launch
+ *    holding a live deploy grant for the approved SHA
+ *    (docs/design/deployer-deploy-grant.md), executes `deploy_exact_sha`; that
+ *    authority is derived and refused in the deploy binding itself, from the
+ *    same server-attributed identity chain.
  *  - BOARD ARCHIVING. `conversation_action archive|unarchive` is admitted only
  *    for the operator root and a durably designated orchestrator seat. The
  *    action retains conversation_action's existing cross-project reach.
@@ -259,6 +261,7 @@ const MUTATING_TOOL_READ_FIELDS: Partial<Record<McpToolName, readonly string[]>>
 export function permitMaintainerTool(tool: McpToolName, args: McpToolArgs): McpToolVerdict {
   if (tool === "leave_lesson" && args.correction === true) return ALLOWED;
   if (voiceToolsProposalOrRead(tool, args)) return ALLOWED;
+  if (tool === "claude_cloud_task" && args.action === "read") return ALLOWED;
   if (tool === "backfill_worktree_projects" && args.dryRun !== false) return ALLOWED;
   if (["create_task", "update_task", "agent_activity", "lifecycle_events"].includes(tool)) return ALLOWED;
   if (tool === "account_project_binding" && (args.action === undefined || args.action === "list")) return ALLOWED;
@@ -273,6 +276,7 @@ export function permitMaintainerTool(tool: McpToolName, args: McpToolArgs): McpT
 export function permitIssueReporterTool(tool: McpToolName, args: McpToolArgs): McpToolVerdict {
   if (tool === "leave_lesson" && args.correction === true) return ALLOWED;
   if (voiceToolsProposalOrRead(tool, args)) return ALLOWED;
+  if (tool === "claude_cloud_task" && args.action === "read") return ALLOWED;
   if (tool === "issue_report" && (args.action === "hints" || args.action === "preview" || args.action === "show")) return ALLOWED;
   if (tool === "pipeline_action" && args.action === "preview") return ALLOWED;
   if (tool === "agent_activity" || tool === "lifecycle_events") return ALLOWED;
@@ -299,6 +303,7 @@ export function permitNeedsYouRead(
 export function permitCuratorTool(tool: McpToolName, args: McpToolArgs): McpToolVerdict {
   if (tool === "leave_lesson" && args.correction === true) return ALLOWED;
   if (voiceToolsProposalOrRead(tool, args)) return ALLOWED;
+  if (tool === "claude_cloud_task" && args.action === "read") return ALLOWED;
   if (tool === "curate_rules" || tool === "agent_activity" || tool === "lifecycle_events") return ALLOWED;
   if (tool === "account_project_binding" && (args.action === undefined || args.action === "list")) return ALLOWED;
   if (tool === "backfill_worktree_projects" && args.dryRun !== false) return ALLOWED;

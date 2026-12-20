@@ -22,6 +22,8 @@ export type StoredWorkLink = {
   kind: WorkLinkKind | null;
   addedAt: string;
   addedBy: "operator" | "agent";
+  /** Lane-only delivery intent. True is partial, false explicitly authorizes closure. */
+  part?: boolean;
 };
 
 /** Manual links a single record can carry. */
@@ -102,6 +104,9 @@ export interface ForgeRepositoryView {
   completeSince: string | null;
   pr(number: number): CachedPullRequest | undefined;
   byHead(head: string): readonly CachedPullRequest[];
+  /** Every cached PR of the repository, for a list read (the observer's
+      `list_pull_requests`). Absent on a view that holds no cache rows. */
+  pulls?(): readonly CachedPullRequest[];
   isIssue(number: number): boolean;
   /** Last successful bounded proposal read, with its original observation time. */
   proposalIssues?: readonly ProposalIssue[];
@@ -390,7 +395,7 @@ export type WorkLinkEdit =
  */
 export function editStoredWorkLinks(
   current: readonly StoredWorkLink[] | undefined,
-  attach: readonly NormalizedWorkLink[],
+  attach: readonly (NormalizedWorkLink & { part?: boolean })[],
   detach: readonly NormalizedWorkLink[],
   meta: { now: string; addedBy: StoredWorkLink["addedBy"]; canonical?: (repository: string) => string },
   autoVia?: (link: NormalizedWorkLink) => WorkLinkVia[] | null,
@@ -421,8 +426,10 @@ export function editStoredWorkLinks(
     const existing = links.findIndex((link) => same(link, target));
     if (existing >= 0) {
       const prior = links[existing]!;
-      if (target.kind && prior.kind !== target.kind) {
-        links[existing] = { ...prior, kind: target.kind };
+      if ((target.kind && prior.kind !== target.kind) || (target.part !== undefined && prior.part !== target.part)) {
+        const updated = { ...prior, kind: target.kind ?? prior.kind };
+        if (target.part !== undefined) updated.part = target.part;
+        links[existing] = updated;
         changed = true;
       }
       continue;
@@ -435,7 +442,7 @@ export function editStoredWorkLinks(
         error: `a record carries at most ${MAX_WORK_LINKS} attached links; detach one first. Attached: ${links.map((link) => `${link.repository}#${link.number}`).join(", ")}`,
       };
     }
-    links.push({ repository: target.repository, number: target.number, kind: target.kind, addedAt: meta.now, addedBy: meta.addedBy });
+    links.push({ repository: target.repository, number: target.number, kind: target.kind, addedAt: meta.now, addedBy: meta.addedBy, ...(target.part !== undefined ? { part: target.part } : {}) });
     changed = true;
   }
   return { ok: true, links, changed };

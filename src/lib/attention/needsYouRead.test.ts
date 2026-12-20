@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setSystemTime } from "bun:test";
 import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
 import { needsYouSections } from "@/components/attention/needsYouPanel";
 import { conversationNeed, SYSTEM_CLEAR_CARD_SECONDS } from "@/components/attention/needReason";
@@ -6,7 +6,8 @@ import type { FileEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { translate } from "@/lib/i18n/core";
-import { needsYouEntries, needsYouAnswer, needsYouEvidence, type NeedsYouEvidencePorts } from "./needsYouRead";
+import { DismissalError } from "./dismissals";
+import { needsYouEntries, needsYouAnswer, needsYouEvidence, readNeedsYou, type NeedsYouReadSources, type NeedsYouEvidencePorts } from "./needsYouRead";
 
 const now = Date.parse("2026-10-09T00:00:00Z") / 1000;
 const at = new Date((now - 100) * 1000).toISOString();
@@ -30,6 +31,117 @@ export const fixture = () => ({ files: [
 const decision = { id: "update-a", project: "project-a", at, blockers: null };
 const ports = (body = fixture()): NeedsYouEvidencePorts => ({ tasks: body.tasks, pipelines: body.pipelines, dismissals: [], reports: null, admissions: [], unavailable: [] });
 
+test("an invalid projection cursor retains the dismissal error used by request handlers", () => {
+  try {
+    needsYouAnswer(fixture(), null, now, "project-a", ports(), { cursor: "missing-row" });
+    throw new Error("expected an invalid cursor refusal");
+  } catch (error) {
+    expect(error).toBeInstanceOf(DismissalError);
+    expect(error).toMatchObject({ code: "INVALID_CURSOR", status: 400 });
+  }
+});
+
+function sources(overrides: Partial<NeedsYouReadSources> = {}) {
+  const calls: string[] = [];
+  const readers: NeedsYouReadSources = {
+    board: async () => { calls.push("board"); return fixture(); },
+    tasks: async () => { calls.push("tasks"); return fixture().tasks; },
+    pipelines: async () => { calls.push("pipelines"); return fixture().pipelines; },
+    dismissals: async () => { calls.push("dismissals"); return []; },
+    reports: async () => { calls.push("bridge"); return null; },
+    admissions: async () => { calls.push("admissions"); return []; },
+    identity: async () => { calls.push("identity"); return id => id; },
+    ended: async () => { calls.push("liveness"); return { ids: new Set(), complete: true }; },
+    decision: async () => { calls.push("update"); return null; },
+    locale: async () => "en",
+    ...overrides,
+  };
+  return { readers, calls };
+}
+
+test("read selects update sources before board preparation and memory omits update reads", async () => {
+  setSystemTime(new Date(now * 1000));
+  try {
+    const update = sources();
+    expect((await readNeedsYou("project-a", { kinds: ["update"] }, "panel", update.readers)).partial).toBeUndefined();
+    expect(update.calls).toEqual(["update"]);
+    const memory = sources();
+    const result = await readNeedsYou("project-a", { kinds: ["memory"] }, "panel", memory.readers);
+    expect(result.rows.map(row => row.kind)).toEqual(["memory"]);
+    expect(memory.calls).toEqual(["board", "tasks", "pipelines", "dismissals", "admissions", "identity", "liveness"]);
+  } finally { setSystemTime(); }
+});
+
+test("expiry during a native read stops later sources without waiting for a timer", async () => {
+  setSystemTime(new Date(now * 1000));
+  const input = sources({ board: async () => { setSystemTime(new Date(now * 1000 + 3500)); return fixture(); } });
+  try {
+    const answer = await readNeedsYou("project-a", { cursor: "missing-cursor" }, "panel", input.readers);
+    expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, count: 0, rows: [] });
+    expect(answer.omissions).toEqual(expect.arrayContaining(["board", "dismissals", "bridge", "self-update"]));
+    expect(input.calls).toEqual([]);
+  } finally { setSystemTime(); }
+});
+
+test("a read at the audited population returns explicit partial evidence at its cutoff", async () => {
+  setSystemTime(new Date(now * 1000));
+  const body = {
+    files: Array.from({ length: 17_087 }, (_, i) => file(`retained-${i}`, i === 0 ? { memoryKill: { at } } : {})),
+    tasks: Array.from({ length: 3886 }, (_, i) => ({ id: `retained-task-${i}`, project: "project-a", status: "done", assignments: [] }) as unknown as BoardTask),
+    pipelines: Array.from({ length: 2795 }, (_, i) => lane(`retained-lane-${i}`, "completed")),
+  };
+  const input = sources({ board: async () => body, tasks: async () => { setSystemTime(new Date(now * 1000 + 3500)); return body.tasks; } });
+  try {
+    const answer = await readNeedsYou("project-a", { kinds: ["memory"] }, "panel", input.readers);
+    expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, rows: [], omissions: expect.arrayContaining(["tasks", "liveness", "row-evidence"]) });
+    /* One memory row, and no form: the operator's count is zero. */
+    expect(answer.rowCount).toBe(1);
+    expect(answer.count).toBe(0);
+    expect(answer).not.toHaveProperty("nextCursor");
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(24_000);
+    expect(input.calls).toEqual([]);
+  } finally { setSystemTime(); }
+});
+
+test("row evidence stops at the pinned cutoff even when timers have not run", () => {
+  setSystemTime(new Date(now * 1000));
+  const body = fixture();
+  try {
+    const answer = needsYouAnswer(body, null, now, "project-a", { ...ports(body),
+      admissions: [{ conversationId: "conversation_seat", at }],
+      canonicalConversationId: id => { setSystemTime(new Date(now * 1000 + 3500)); return id; },
+    }, { deadlineAt: now * 1000 + 3500 });
+    expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, omissions: expect.arrayContaining(["row-evidence", "cleared"]) });
+    expect(answer.rows.length).toBeLessThan(answer.rowCount);
+    expect(answer).not.toHaveProperty("nextCursor");
+  } finally { setSystemTime(); }
+});
+
+test("cancellation releases a held board read and never starts another source", async () => {
+  const started = Promise.withResolvers<AbortSignal>(), held = Promise.withResolvers<ReturnType<typeof fixture>>();
+  const controller = new AbortController();
+  const input = sources({ board: async signal => { started.resolve(signal); return held.promise; } });
+  const reading = readNeedsYou("project-a", { signal: controller.signal }, "panel", input.readers);
+  const signal = await started.promise;
+  controller.abort(Error("caller left"));
+  try {
+    expect(await reading).toMatchObject({ partial: true, omissions: expect.arrayContaining(["board"]), rows: [] });
+    expect(signal.aborted).toBe(true);
+    expect(signal.reason).toBe(controller.signal.reason);
+    expect(input.calls).toEqual([]);
+  } finally { held.resolve(fixture()); }
+});
+
+test("a failed source returns named partial evidence beside retained rows", async () => {
+  setSystemTime(new Date(now * 1000));
+  try {
+    const input = sources({ reports: async () => { throw Error("store unavailable"); } });
+    const answer = await readNeedsYou("project-a", { kinds: ["decision"] }, "panel", input.readers);
+    expect(answer).toMatchObject({ partial: true, omissions: ["bridge"], unavailable: expect.arrayContaining(["bridge"]) });
+    expect(answer.rows.map(row => row.kind)).toEqual(["decision", "decision"]);
+  } finally { setSystemTime(); }
+});
+
 test("the project read equals the panel projection in order, covering every row kind", () => {
   const body = fixture();
   const expected = needsYouSections(buildNeedsYouQueue(body.files, body.pipelines, now, [], decision, body.tasks), "project-a").find(s => s.project === "project-a")!.entries;
@@ -41,6 +153,29 @@ test("the project read equals the panel projection in order, covering every row 
   expect(answer.rows.filter(r => r.kind === "decision").map(r => r.target)).toEqual([{ kind: "report", seq: 1 }, { kind: "report", seq: 2 }]);
 });
 
+test("the status count holds the open forms alone; every other row stays a diagnostic row", () => {
+  /* Zero forms and a parked lane in a project with no active seat: the operator's count is zero. */
+  const parked = { files: [], pipelines: [lane("parked", "needs_decision")], tasks: [] };
+  const stopped = needsYouAnswer(parked, null, now, "project-a", { ...ports(), tasks: [], pipelines: parked.pipelines });
+  expect(stopped).toMatchObject({ count: 0, rowCount: 1 });
+  expect(stopped.rows.map(row => row.kind)).toEqual(["lane-decision"]);
+  /* One open form beside the stops: exactly one. */
+  const form = { id: "task-form", project: "project-a", text: "Layout", status: "assigned", assignments: [],
+    prototypeReview: { latestReviewId: "round-form", waitingReviewId: "round-form", rounds: 1, title: "Layout", createdAt: at } } as unknown as BoardTask;
+  const mixed = { files: [file("memory", { memoryKill: { at } })], pipelines: [lane("parked", "needs_decision"), lane("review", "needs_review")], tasks: [form] };
+  expect(needsYouAnswer(mixed, null, now, "project-a", { ...ports(), tasks: mixed.tasks, pipelines: mixed.pipelines })).toMatchObject({ count: 1, rowCount: 4 });
+  /* The form answered and its delivery stuck: a record, never a form waiting on the operator. */
+  const answered = { ...form, prototypeReview: { latestReviewId: "round-form", waitingReviewId: null, rounds: 1, title: "Layout", createdAt: at,
+    undelivered: [{ reviewId: "round-form", title: "Layout", at }] } } as unknown as BoardTask;
+  const stuck = needsYouAnswer({ ...mixed, tasks: [answered] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines });
+  expect(stuck.count).toBe(0);
+  expect(stuck.rows.find(row => row.kind === "prototype")?.subject).toEqual({ reviewId: "round-form" });
+  /* The seat's form page reads the same count: undelivered answers wait on nobody. */
+  const page = needsYouAnswer({ ...mixed, tasks: [answered], files: [] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines },
+    { kinds: ["prototype", "lane-decision", "lane-review"], full: true }, "stale-first", { rows: Number.MAX_SAFE_INTEGER, bytes: Infinity });
+  expect(page).toMatchObject({ count: 0, rowCount: 3 });
+});
+
 test("role-bearing rows retain localized lane labels and the conversation's question text", () => {
   for (const [role, labels] of [["builder", { en: "Builder", uk: "Білдер" }], ["legacy-fixture", { en: "legacy-fixture", uk: "legacy-fixture" }]] as const) {
     const pipeline = lane("named-role", "needs_decision");
@@ -50,7 +185,8 @@ test("role-bearing rows retain localized lane labels and the conversation's ques
     const body = { files: [question], pipelines: [pipeline], tasks: [] };
     for (const locale of ["en", "uk"] as const) {
       const answer = needsYouAnswer(body, null, now, "project-a", { ...ports(), tasks: [], pipelines: [pipeline] }, { locale });
-      expect(answer.count).toBe(2);
+      expect(answer.rowCount).toBe(2);
+      expect(answer.count).toBe(0);
       expect(answer.rows.find(row => row.kind === "lane-decision")!.line).toContain(labels[locale].toLocaleLowerCase());
       /* The question in the agent's words, and one sentence on what to do. */
       expect(answer.rows.find(row => row.kind === "question")).toMatchObject({ question: "Choose", line: translate(locale, "needs.ask.question") });
@@ -165,7 +301,7 @@ test("the report's bounded read finds stale rows beyond the first panel page", (
   expect(needsYouAnswer(body, null, now, "project-a", facts).rows.some(r => r.stale)).toBe(false);
   const report = needsYouAnswer(body, null, now, "project-a", facts, {}, "stale-first");
   expect(report.rows[0]).toMatchObject({ id: "q-59", stale: true });
-  expect(report.count).toBe(60);
+  expect(report.rowCount).toBe(60);
   expect(report.staleCount).toBe(1);
 });
 
@@ -179,7 +315,7 @@ test("waits routed to the seat leave the operator's count and are counted for th
   expect(answer.rows.some(r => r.kind === "ask")).toBe(false);
   expect(answer.rows.some(r => r.kind === "lane-decision")).toBe(false);
   expect(answer.routedToSeat).toBe(2);
-  expect(answer.count).toBe(needsYouAnswer(fixture(), decision, now, "project-a", ports()).count - 2);
+  expect(answer.rowCount).toBe(needsYouAnswer(fixture(), decision, now, "project-a", ports()).rowCount - 2);
   /* A stamp drawn for another wait covers nothing. */
   ask.attentionRoute = { key: "reason:an-older-ask", owner: "seat", seat: "conversation_seat" };
   expect(needsYouAnswer(body, decision, now, "project-a", ports(body)).rows.some(r => r.kind === "ask")).toBe(true);
@@ -192,7 +328,7 @@ test("a wait the seat escalated to a decision form draws no row of its own and i
   ask.attentionRoute = { key: "reason:operator-ask", owner: "form", seat: "conversation_seat", form: { taskId: "task-1", reviewId: "round-1" } };
   const answer = needsYouAnswer(body, decision, now, "project-a", ports(body));
   expect(answer.rows.some(r => r.kind === "ask")).toBe(false);
-  expect(answer.count).toBe(before.count - 1);
+  expect(answer.rowCount).toBe(before.rowCount - 1);
   expect(answer.routedToSeat).toBeUndefined();
 });
 
@@ -242,4 +378,22 @@ test("a reason Delegatus cleared stays in the cleared list and on the card with 
   const restored = { ...record, restoredAt: at, restoredBy: { kind: "operator" } as const };
   expect(needsYouAnswer(body, decision, now, "project-a", { ...ports(body), dismissals: [restored] }).cleared.some(r => r.id === "operator-ask")).toBe(false);
   expect(conversationNeed(ask, now)).toBeNull();
+});
+
+
+test("a taskless round carries publishing-lane and earlier-seat facts from its notice", async () => {
+  const { seatRoundNotice } = await import("@/lib/prototypeReview/model");
+  const publishing = lane("published-lane", "completed");
+  const notice = seatRoundNotice({ id: "round-seat", project: "project-a", title: "Choose a direction", createdAt: at,
+    source: { conversationId: "earlier-seat", pipelineId: publishing.id, stageId: "review", attempt: 1 } });
+  const body = { files: [], tasks: [], pipelines: [publishing], seatDecisions: [notice] };
+  const evidence = { tasks: [], pipelines: [publishing], dismissals: [], admissions: [], reports: null, unavailable: [], seatConversationId: "current-seat" };
+  const answer = needsYouAnswer(body, null, now, "project-a", evidence, { kinds: ["prototype"], full: true });
+  expect(answer.rows).toHaveLength(1);
+  expect(answer.rows[0]).toMatchObject({ stale: true, subject: { reviewId: "round-seat" } });
+  expect(answer.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
+  expect(answer.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "earlier-seat", stale: false }));
+  const current = needsYouAnswer({ ...body, pipelines: [] }, null, now, "project-a", { ...evidence, pipelines: [], seatConversationId: "earlier-seat" });
+  expect(current.rows[0]!.stale).toBe(false);
+  expect(current.rows[0]!.evidence).toEqual([]);
 });

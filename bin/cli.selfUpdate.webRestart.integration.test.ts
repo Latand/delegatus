@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "bun:test";
+import { ownFixtureTree } from "../src/lib/testing/fixtureProcess";
 import {
-  BROKEN_HOST, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, until,
+  BROKEN_HOST, RECORD_LINUX_FIXTURE_PROCESS, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, stopFixtureLauncher, trackFixtureProcesses, until,
 } from "./__fixtures__/cli-self-update";
 
 /*
@@ -12,9 +14,8 @@ import {
  * `bin/cli.mjs`. The install is a git checkout whose `next` and runtime host
  * are stubs committed into the repository, so every release worktree carries
  * them too: a stub answers with the directory it runs from, which is how the
- * test tells which release serves. Every child here is one the test started
- * (the CLI) or one the CLI started; the test signals only the CLI, by the
- * handle it spawned.
+ * test tells which release serves. The fixture records its own detached
+ * processes so teardown can still reach them after the launcher exits.
  */
 
 registerSelfUpdateCleanup();
@@ -42,6 +43,7 @@ const server = Bun.serve({
     const pathname = new URL(request.url).pathname;
     const authenticated = request.headers.get("authorization") === "Bearer " + process.env.LLV_TOKEN;
     appendFileSync(join(process.env.LLV_STATE_DIR, "fixture-readiness.jsonl"), JSON.stringify({ pathname, authenticated, pid: process.pid }) + "\\n");
+    if (pathname === "/api/files") return new Response(null, { status: authenticated ? 200 : 403 });
     if (pathname === "/") {
       if (!authenticated) return new Response("Forbidden", { status: 403 });
       return new Response('<script src="/_next/static/chunks/app.js"></script>', { headers: { "content-type": "text/html" } });
@@ -74,6 +76,7 @@ process.on("SIGTERM", stop);
   });
   expect(after.web).toMatchObject({ state: "healthy", revision: next.sha.slice(0, 7), error: null });
   const probes = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  expect(probes).toContainEqual({ pathname: "/api/files", authenticated: true, pid: after.web.pid });
   expect(probes).toContainEqual({ pathname: "/", authenticated: true, pid: after.web.pid });
   expect(probes).toContainEqual({ pathname: "/_next/static/chunks/app.js", authenticated: false, pid: after.web.pid });
   expect((await fetch(`http://127.0.0.1:${running.port}/`, { headers: { authorization: `Bearer ${token}` } })).status).toBe(200);
@@ -163,10 +166,10 @@ for (const tokenSource of KEY_SOURCES) {
 /* A key no header can carry: the probe goes out without it and is refused.
    The process that refused it is up and gating, so the restart ends with the
    release that served before still serving, never with no web. */
-for (const invalidCharacter of ["\n", "\r", "\u0100", "\u0436", "\u00e9"] as const) {
+for (const invalidCharacter of [" ", "\n", "\r", "\u0100", "\u0436", "\u00e9"] as const) {
   test(`a key the probe cannot send keeps the previous release serving and stays out of diagnostics (${JSON.stringify(invalidCharacter)})`, async () => {
     const fixture = install({ tokenProtected: true });
-    const token = `fixture-prefix${invalidCharacter}fixture-suffix`;
+    const token = invalidCharacter === " " ? `fixture-prefix${invalidCharacter}` : `fixture-prefix${invalidCharacter}fixture-suffix`;
     fixture.env.LLV_TOKEN = token;
     /* The dialog shows this record's text as written, so the launcher writes
        it in the operator's language. */
@@ -342,8 +345,9 @@ test("the serving web is recovered with backoff after an unexpected exit", async
    name that child. It also starts an agent, detached, which must live on. */
 const GENERATION_STUCK = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n";
 const GENERATION_HELPER = `
+${RECORD_LINUX_FIXTURE_PROCESS}
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 process.on("SIGTERM", () => {});
 const viewer = process.ppid;
 /* Ready once it knows its Viewer: stopped any earlier, it would never notice. */
@@ -352,25 +356,27 @@ const timer = setInterval(() => {
   if (process.ppid === viewer) return;
   clearInterval(timer);
   const late = spawn(process.execPath, [process.argv[2]], { stdio: "ignore" });
-  const stat = readFileSync("/proc/" + late.pid + "/stat", "utf8");
-  writeFileSync(process.argv[3], late.pid + ":" + stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+  writeFileSync(process.argv[3], recordFixtureProcess(late.pid));
   process.exit(0);
 }, 25);
 `;
 const GENERATION_VIEWER = `
+${RECORD_LINUX_FIXTURE_PROCESS}
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 const state = process.env.LLV_STATE_DIR;
-const identity = (pid) => { const stat = readFileSync("/proc/" + pid + "/stat", "utf8"); return pid + ":" + stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]; };
 const helper = spawn(process.execPath, [join(state, "generation-helper.mjs"), join(state, "generation-stuck.mjs"), join(state, "generation-late-" + process.pid), join(state, "generation-ready-" + process.pid)], { stdio: "ignore" });
+const helperIdentity = recordFixtureProcess(helper.pid);
 const agent = spawn(process.execPath, [join(state, "generation-stuck.mjs")], { stdio: "ignore", detached: true });
+const agentIdentity = recordFixtureProcess(agent.pid);
 agent.unref();
-writeFileSync(join(state, "generation-" + process.pid + ".json"), JSON.stringify({ helper: identity(helper.pid), agent: identity(agent.pid) }));
+writeFileSync(join(state, "generation-" + process.pid + ".json"), JSON.stringify({ helper: helperIdentity, agent: agentIdentity }));
 `;
 
 test.if(process.platform === "linux")("every Viewer generation's non-agent processes end before the next one starts, forks made after it stopped included", async () => {
   const fixture = install();
+  trackFixtureProcesses(fixture.state);
   writeFileSync(path.join(fixture.state, "generation-stuck.mjs"), GENERATION_STUCK);
   writeFileSync(path.join(fixture.state, "generation-helper.mjs"), GENERATION_HELPER);
   writeFileSync(path.join(fixture.state, "fixture-generation.mjs"), GENERATION_VIEWER);
@@ -379,75 +385,49 @@ test.if(process.platform === "linux")("every Viewer generation's non-agent proce
     const [pid, start] = recorded.split(":").map(Number);
     return isAlive(pid!) && readStartIdentity(pid!) === String(start);
   };
-  /* Every helper, late child and agent this case's Viewers started. */
-  const recordedProcesses: string[] = [];
-  const generation = async (webPid: number) => {
-    const report = await until(() => {
-      try {
-        if (readFileSync(path.join(fixture.state, `generation-ready-${webPid}`), "utf8") !== String(webPid)) return null;
-        return JSON.parse(readFileSync(path.join(fixture.state, `generation-${webPid}.json`), "utf8")) as { helper: string; agent: string };
-      } catch { return null; }
-    });
-    recordedProcesses.push(report.helper, report.agent);
-    return report;
-  };
+  const generation = (webPid: number) => until(() => {
+    try {
+      if (readFileSync(path.join(fixture.state, `generation-ready-${webPid}`), "utf8") !== String(webPid)) return null;
+      return JSON.parse(readFileSync(path.join(fixture.state, `generation-${webPid}.json`), "utf8")) as { helper: string; agent: string };
+    } catch { return null; }
+  });
   /* What the generation of `webPid` left: its helper, the child that helper
      forked after the Viewer was gone, and its agent. */
   const leftovers = (webPid: number, report: { helper: string; agent: string }) => {
     let late: string | null = null;
     try { late = readFileSync(path.join(fixture.state, `generation-late-${webPid}`), "utf8"); } catch { /* never forked */ }
-    if (late) recordedProcesses.push(late);
     return { helper: live(report.helper), late: late === null ? null : live(late), agent: live(report.agent) };
   };
-  let launcher: ReturnType<typeof spawn> | null = null;
-  try {
-    const { child } = await start(fixture);
-    launcher = child;
-    const first = await until(() => { const record = readRecord(fixture.state); return record.web.state === "healthy" ? record : null; });
-    const firstReport = await generation(first.web.pid!);
+  const { child } = await start(fixture);
+  const first = await until(() => { const record = readRecord(fixture.state); return record.web.state === "healthy" ? record : null; });
+  const firstReport = await generation(first.web.pid!);
 
-    /* Replaced by a web restart: retired before its successor is started. */
-    request(first, "web", "generation-restart");
-    const second = await until(() => {
-      const record = readRecord(fixture.state);
-      return record.web.requestId === "generation-restart" && record.web.state === "healthy" && record.web.pid !== first.web.pid ? record : null;
-    }, 30_000);
-    expect(leftovers(first.web.pid!, firstReport)).toEqual({ helper: false, late: false, agent: true });
-    const secondReport = await generation(second.web.pid!);
+  /* Replaced by a web restart: retired before its successor is started. */
+  request(first, "web", "generation-restart");
+  const second = await until(() => {
+    const record = readRecord(fixture.state);
+    return record.web.requestId === "generation-restart" && record.web.state === "healthy" && record.web.pid !== first.web.pid ? record : null;
+  }, 30_000);
+  expect(leftovers(first.web.pid!, firstReport)).toEqual({ helper: false, late: false, agent: true });
+  const secondReport = await generation(second.web.pid!);
 
-    /* Crashed: no shutdown of its own ran, and recovery starts the next one
-       only once this generation is retired. */
-    process.kill(second.web.pid!, "SIGKILL");
-    const third = await until(() => {
-      const record = readRecord(fixture.state);
-      return record.web.state === "healthy" && record.web.pid !== second.web.pid ? record : null;
-    }, 30_000);
-    expect(leftovers(second.web.pid!, secondReport)).toEqual({ helper: false, late: false, agent: true });
-    const thirdReport = await generation(third.web.pid!);
+  /* Crashed: no shutdown of its own ran, and recovery starts the next one
+     only once this generation is retired. */
+  process.kill(second.web.pid!, "SIGKILL");
+  const third = await until(() => {
+    const record = readRecord(fixture.state);
+    return record.web.state === "healthy" && record.web.pid !== second.web.pid ? record : null;
+  }, 30_000);
+  expect(leftovers(second.web.pid!, secondReport)).toEqual({ helper: false, late: false, agent: true });
+  const thirdReport = await generation(third.web.pid!);
 
-    /* Stopped with the service: retired before the launcher exits. */
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
-    expect(leftovers(third.web.pid!, thirdReport)).toEqual({ helper: false, late: false, agent: true });
-    expect(third.launcher.pid).toBe(first.launcher.pid);
-  } finally {
-    /* On a launcher that retires nothing, a helper forks only once its Viewer
-       is gone: stop the launcher first, then end everything recorded. */
-    if (launcher && launcher.exitCode === null && launcher.signalCode === null) {
-      const exited = new Promise<void>((resolve) => launcher!.once("exit", () => resolve()));
-      launcher.kill("SIGTERM");
-      await Promise.race([exited, Bun.sleep(15_000)]);
-    }
-    await Bun.sleep(300);
-    for (const name of readdirSync(fixture.state)) {
-      if (name.startsWith("generation-late-")) recordedProcesses.push(readFileSync(path.join(fixture.state, name), "utf8"));
-      else if (/^generation-\d+\.json$/.test(name)) {
-        const report = JSON.parse(readFileSync(path.join(fixture.state, name), "utf8")) as { helper: string; agent: string };
-        recordedProcesses.push(report.helper, report.agent);
-      }
-    }
-    for (const recorded of recordedProcesses) if (live(recorded)) process.kill(Number(recorded.split(":")[0]), "SIGKILL");
-  }
+  /* Stopped with the service: retired before the launcher exits. */
+  const exited = once(child, "exit");
+  await stopFixtureLauncher(child);
+  const [exitCode] = await exited;
+  expect(exitCode).toBe(0);
+  expect(leftovers(third.web.pid!, thirdReport)).toEqual({ helper: false, late: false, agent: true });
+  expect(third.launcher.pid).toBe(first.launcher.pid);
 }, 90_000);
 
 for (const intervening of ["none", "runtime-host", "relaunch"] as const) {
@@ -517,7 +497,7 @@ test("a second launcher preserves the live launcher's record and children", asyn
   const second = spawn(process.execPath, ["--bun", path.join(fixture.checkout, "bin", "cli.mjs"), "--no-open", "--port", String(await availablePort())], {
     cwd: fixture.checkout, env: fixture.env, stdio: "ignore",
   });
-  children.add(second);
+  children.add(ownFixtureTree(second));
   await until(() => second.exitCode !== null);
   expect(second.exitCode).toBe(1);
   const after = readRecord(fixture.state);
@@ -567,14 +547,23 @@ test("a host restart whose new and previous releases both fail is retried by the
   expect(child.exitCode).toBeNull();
 }, 60_000);
 
-for (const broken of [false, true]) {
-  test(`a packaged install relaunches all processes and rolls back=${broken}`, async () => {
-    const fixture = install();
-    const next = release(fixture, "npm-package", { broken });
-    writeFileSync(path.join(next.dir, "package.json"), JSON.stringify({ name: "delegatus-cli", version: "0.0.1" }));
-    mkdirSync(path.join(next.dir, "dist", "standalone"), { recursive: true });
-    writeFileSync(path.join(next.dir, "dist", "standalone", "server.js"), STUB_NEXT(broken));
+for (const output of ["revision-ready", "crashing", "legacy"] as const) {
+  test(`a packaged update rechecks revision readiness with ${output} standalone output`, async () => {
+    const fixture = install({ recordRollbackGuards: true });
+    const broken = output !== "revision-ready";
+    const next = release(fixture, "npm-package");
+    const standalone = path.join(next.dir, "dist", "standalone");
+    writeFileSync(path.join(next.dir, "package.json"), JSON.stringify({ name: "delegatus-cli", type: "module", version: "0.0.1", gitHead: next.sha }));
+    mkdirSync(standalone, { recursive: true });
+    writeFileSync(path.join(standalone, "server.js"), STUB_NEXT(output === "crashing", false, !broken)
+      .replace("return new Response(process.cwd());", `if (pathname === "/") return new Response(process.cwd() + '<script src="/_next/static/chunks/app.js"></script>');
+        return new Response(process.cwd());`));
+    const launcher = path.join(next.dir, "bin", "cli.mjs");
+    // The candidate must answer at least once before its silence limit, also on a loaded host.
+    writeFileSync(launcher, readFileSync(launcher, "utf8").replace("const VIEWER_READINESS_SILENCE_MS = 90_000", "const VIEWER_READINESS_SILENCE_MS = 5_000"));
     renameSync(path.join(fixture.checkout, ".git"), path.join(fixture.root, "saved-git"));
+    const packageFile = path.join(fixture.checkout, "package.json");
+    writeFileSync(packageFile, JSON.stringify({ ...JSON.parse(readFileSync(packageFile, "utf8")), gitHead: fixture.first }));
     const running = await start(fixture);
     const before = await until(() => { const r = readRecord(fixture.state); return r.web.state === "healthy" ? r : null; });
     expect(before.checkout).toBeNull();
@@ -586,8 +575,26 @@ for (const broken of [false, true]) {
     expect(after.launcher.pid).toBe(before.launcher.pid);
     expect(after.web.pid).not.toBe(before.web.pid);
     expect(after.runtimeHost.pid).not.toBe(before.runtimeHost.pid);
-    expect(await served(running.port)).toBe(broken ? fixture.checkout : next.dir + "/dist/standalone");
-    if (broken) { expect(after.launcher.error?.kind).toBe("fell-back"); expect(existsSync(before.releasePointer)).toBe(false); }
+    expect(await served(running.port)).toBe(broken ? fixture.checkout : standalone + '<script src="/_next/static/chunks/app.js"></script>');
+    if (broken) {
+      expect(after.launcher.error?.kind).toBe("fell-back");
+      expect(existsSync(before.releasePointer)).toBe(false);
+      expect(after.web.revision).toBe(fixture.first.slice(0, 7));
+    }
     else expect(after.launcher.revision).toBe(next.sha);
+    if (output === "legacy") {
+      const readiness = JSON.parse(readFileSync(before.requestFile.replace("request-", "readiness-"), "utf8"));
+      const candidate = readiness.runs.find((run: { revision: string }) => run.revision === next.sha);
+      // The last probe may be cut by the silence limit. Every probe stays on the
+      // revision route, which answered 404 and never fell back to the legacy one.
+      const observations: { endpoint: string; httpStatus?: number }[] = candidate.phases.files.observations;
+      expect(observations).toContainEqual(expect.objectContaining({ endpoint: "/api/ready", httpStatus: 404 }));
+      expect(observations.filter(observation => observation.endpoint !== "/api/ready" || observation.httpStatus === 200)).toEqual([]);
+      expect(candidate.phases.page.attempts).toBe(0);
+      const incumbent = readiness.runs.at(-1);
+      expect(incumbent.status).toBe("ready");
+      expect(incumbent.phases.files.observations.slice(-2).map((observation: { endpoint: string }) => observation.endpoint))
+        .toEqual(["/api/ready", "/api/files"]);
+    }
   }, 120_000);
 }

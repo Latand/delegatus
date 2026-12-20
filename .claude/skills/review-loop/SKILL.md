@@ -5,10 +5,11 @@ description: Retired. Implement→review work now runs as pipeline run stages (b
 
 # Review loops moved to pipelines
 
-Review flows are retired (`docs/design/retire-flows.md`). The server refuses
-to start or drive one, so do not call `POST /api/flows`, `PATCH /api/flows/<id>`
-or `flow_action`. Stored flows stay readable as history through `list_flows`,
-`get_flow` and `GET /api/flows`.
+Review flows and workflows are retired (`docs/design/retire-flows.md`), and
+their engines are removed. `/api/flows` and `/api/workflows` answer 410 for
+every method, and the `list_flows`, `get_flow` and `flow_action` tools are gone
+from the tool list. Stored flows stay readable as review history in the
+interface and through `GET /api/review-history?project=<project>`.
 
 Run implement→review work as one pipeline (`create_pipeline`) on the board task:
 
@@ -22,10 +23,12 @@ Do not compose a `review-loop` stage kind; it exists only for stored lanes.
 
 An approval counts for the exact head the reviewer saw. A later commit needs a
 new review. A parked stage is answered with `pipeline_action resolve-decision`.
-`continue-review` is always refused: the review budget is fixed when the
-pipeline is created, so a budget that was too small needs a new pipeline. A
-terminal `advance` gate re-checks the last budget fix once before the lane
-completes; a failed re-check parks the lane.
+`continue-review` is always refused. Under `advance`, the last failed review sends
+its findings to one final fix. The terminal lane completes when the fix passes
+and the project merge setting and required hosted checks govern merging. File
+remaining findings as board tasks after merge. Never ask for another review round
+or propose a successor lane to run one. Use `accept-head` for a legacy failed
+terminal re-check.
 
 Read next:
 
@@ -33,5 +36,5 @@ Read next:
 - `docs/pipelines.md`: the stage contract, edges and actions;
 - the `delegatus-orchestration` and `delegatus-conveyor` skills for spawning and lanes.
 
-This pointer stays for the compatibility window and is removed with the flow
-tools (S9 of the retirement plan).
+This pointer stays while installed copies of the skill set still link it by
+name.

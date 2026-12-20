@@ -30,7 +30,7 @@ async function releaseHolder(root: string) {
   const file = path.join(root, "holder-pid");
   if (fs.existsSync(file)) await until(() => gone(Number(fs.readFileSync(file, "utf8"))));
 }
-function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[]; recorded?: boolean } = {}) {
+function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[]; recorded?: boolean; version?: string } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-codex-")); roots.push(root);
   const binary = path.join(root, "codex");
   fs.writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dir, "codexProvider.fixture.mjs")}' "$@"\n`, { mode: 0o700 });
@@ -39,7 +39,7 @@ function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[];
   // `recorded` hands the pick what this provider recorded, as the registry would.
   const options = { accounts: () => accounts.ids.map(id => ({ id, kind: "managed" as const, authPresent: true, home: root })),
     observations: () => picks.recorded ? observations.map(observation => durableQuotaObservation(observation, "fixture")) : [], bindings: () => [], recordObservation: (observation: QuotaObservation) => { observations.push(observation); }, now,
-    environment: { ...process.env, LLV_CODEX_BINARY: binary, VOICE_STUB_ROOT: root, VOICE_STUB_MODE: mode, OPENAI_API_KEY: "synthetic", OTHER_API_KEY: "synthetic" } };
+    environment: { ...process.env, LLV_CODEX_BINARY: binary, VOICE_STUB_ROOT: root, VOICE_STUB_MODE: mode, VOICE_STUB_VERSION: picks.version, OPENAI_API_KEY: "synthetic", OTHER_API_KEY: "synthetic" } };
   // `fresh` is the provider a restarted Viewer builds: it knows only what was recorded.
   return { root, binary, provider: new CodexLiveProvider(options), fresh: () => new CodexLiveProvider(options), observations, accounts };
 }
@@ -63,6 +63,18 @@ function codexUsage(storage: CompanionStorage, id: string) {
   return usage;
 }
 const wire = (root: string) => fs.readFileSync(path.join(root, "wire"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+
+test.each(["0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0"])("the companion starts its voice session with Codex %s", async version => {
+  const f = fixture("sdp", undefined, { version });
+  fs.writeFileSync(path.join(f.root, "sdp"), "ready");
+  const { service } = sessions(f.root, f.provider);
+  const session = await service.start({ project: "fixture", locale: "en", sdp: "v=0" });
+  try {
+    expect(session.sdp).toBe("v=0\r\nanswer\r\n");
+    const params = wire(f.root).find(row => row.method === "thread/realtime/start")!.params!;
+    expect(params.voice).toBe(version === "0.173.0" ? "cove" : undefined);
+  } finally { await service.close(session.sessionId); }
+});
 
 test("usage carries the call's seconds on the server clock, the plan type and both windows, and keeps sparse updates' earlier values", async () => {
   let clock = Date.UTC(2026, 9, 11, 12);
@@ -98,6 +110,29 @@ const assistant = (root: string, method: "delta" | "done", text: string) => noti
 const spokenTexts = (root: string) => wire(root).filter(row => row.method === "thread/realtime/appendSpeech").map(row => row.params!.text);
 const closures = (admission: CompanionAdmission, id: string) => admission.events(id, 0).filter(row => row.type === "session.closed");
 const UK_LIMIT = "Ліміт плану Codex вичерпано, тож мушу завершити розмову.";
+
+for (const [locale, line] of [
+  ["en", "The connection dropped at an unknown point. Shall I go on?"],
+  ["uk", "Зʼєднання обірвалося, і місце зупинки невідоме. Продовжити?"],
+] as const) test(`recovery 6: Codex appendSpeech receives only the localized fallback (${locale})`, async () => {
+  let clock = Date.UTC(2026, 10, 4, 12);
+  const now = () => clock;
+  const f = fixture("sdp", now);
+  fs.writeFileSync(path.join(f.root, "sdp"), "ready");
+  const { admission, service } = sessions(f.root, f.provider, undefined, { now });
+  const session = await service.start({ project: "fixture", locale, sdp: "v=0" });
+  try {
+    assistant(f.root, "done", "The build passed.");
+    await until(() => admission.transcriptRecord(session.sessionId).entries.some(row => row.kind === "reply"));
+    await service.command(session.sessionId, { type: "cut", cutId: "ice-cut", cursor: { uncertain: true } });
+    await service.events(session.sessionId, 0);
+    expect(spokenTexts(f.root)).toEqual([]);
+    clock += 1_500;
+    await service.events(session.sessionId, 0);
+    await until(() => spokenTexts(f.root).length > 0);
+    expect(spokenTexts(f.root)).toEqual([line]);
+  } finally { await service.close(session.sessionId); await f.provider.hangup("voice_thread", ""); }
+});
 
 for (const [name, reading, recordedPercent] of [
   ["a window at 100%", { planType: "pro", primary: { usedPercent: 100, resetsAt: 2000000100, windowDurationMins: 300 }, secondary: null, rateLimitReachedType: "rate_limit_reached" }, 100],
@@ -586,18 +621,18 @@ test.if(process.platform === "linux")("the leased app-server ends when its Viewe
   const entry = path.join(f.root, "viewer.ts");
   fs.writeFileSync(entry, `import { CodexLiveProvider } from ${JSON.stringify(path.join(import.meta.dir, "codexProvider.ts"))};\nconst provider = new CodexLiveProvider({accounts:()=>[{id:"account-a",kind:"managed",authPresent:true,home:${JSON.stringify(f.root)}}],observations:()=>[],bindings:()=>[]});\nawait provider.create("","en","v=0","Fixture","fixture");\nawait Bun.write(${JSON.stringify(path.join(f.root,"viewer-ready"))},"ready");\nsetInterval(()=>{},1000);\n`);
   const viewer = spawn(process.execPath, [entry], { cwd: path.resolve(import.meta.dir, "../../.."), env: { ...process.env, LLV_STATE_DIR: path.join(f.root,"state"), LLV_CODEX_BINARY: f.binary, VOICE_STUB_ROOT: f.root }, stdio: "ignore" });
-  const viewerPid = viewer.pid!;
   try {
     await until(() => fs.existsSync(path.join(f.root, "viewer-ready")));
     const helperPid = Number(fs.readFileSync(path.join(f.root, "pid"), "utf8"));
     expect(gone(helperPid)).toBe(false);
-    process.kill(viewerPid, "SIGKILL");
+    // The stand-in is this test's own child: end it through its handle.
+    viewer.kill("SIGKILL");
     await until(() => gone(helperPid));
     await until(() => fs.readdirSync(path.join(f.root, "state/helpers")).filter(name => name.endsWith(".json")).length === 0);
     const records = fs.readdirSync(path.join(f.root, "state/helpers")).filter(name => name.endsWith(".json"));
     expect(records).toEqual([]);
   } finally {
-    if (!gone(viewerPid)) process.kill(viewerPid, "SIGKILL");
+    if (viewer.exitCode === null && viewer.signalCode === null) viewer.kill("SIGKILL");
     if (viewer.exitCode === null && viewer.signalCode === null) await new Promise(resolve => viewer.once("exit", resolve));
   }
 }, 15000);
@@ -655,4 +690,77 @@ test("the operator's zone and the call's local start time reach the Codex voice 
     expect(String(wire(f.root).find(row => row.method === "thread/start")?.params?.developerInstructions)).toContain(local);
     expect(String(wire(f.root).find(row => row.method === "thread/realtime/start")?.params?.prompt)).toContain(local);
   } finally { await service.close(session.sessionId); await f.provider.hangup("voice_thread", ""); }
+});
+
+for (const [lostStarts, multipart] of [[0, false], [0, true], [2, false]] as const) test(`reconnect: real Codex keeps unsent ${multipart ? "multipart" : "report"} speech owed after ${lostStarts} lost starts`, async () => {
+  let clock = Date.UTC(2026, 10, 11, 12);
+  const now = () => clock;
+  const f = fixture("sdp", now); fs.writeFileSync(path.join(f.root, "sdp"), "ready");
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  const storage = new CompanionStorage(now); storage.updateSettings({ enabled: true, backend: "codex" });
+  const reports: import("@/lib/bridge/types").BridgeReportV1[] = [];
+  const sends: string[] = [];
+  const admission = new CompanionAdmission(storage, {
+    recipient: project => ({ project, conversationId: "conversation_fixture", seatEpoch: 1, engine: "codex" }),
+    send: async input => { sends.push(input.delivery.clientMessageId); return { status: "delivered", operationId: "operation_fixture" }; },
+    reports: () => reports,
+  }, now);
+  const service = new CompanionLiveSessions(storage, admission, fixtureBoardReads({ tasks: () => [], pipelines: () => [], activity: async () => [], messages: async () => [] }), f.provider, { now, timers: false, closeTimeoutMs: 1000 });
+  let request = 0;
+  const start = (resume?: string, cursor: import("./contract").ResumeCursor = {}) => service.start({ project: "fixture", locale: "en", sdp: "v=0", requestId: `queued-speech-${++request}`, ...(resume ? { resume, cursor } : {}) });
+  const note = async (text: string, done = false) => {
+    assistant(f.root, done ? "done" : "delta", text);
+    await until(() => fs.readdirSync(f.root).every(name => !/^notify-\d+\.json$/.test(name)));
+    await until(() => admission.transcriptRecord(last!).entries.some(row => row.kind === "reply" && String(row.data.text).includes(text) && (!done || row.data.final === true)));
+    await service.drain(last!);
+  };
+  const fact = (id: string, text: string) => reports.push({ id, seq: reports.length + 1, project: "fixture", at: new Date(now()).toISOString(), class: "completed", body: text,
+    origin: { kind: "manager", conversationId: "conversation_fixture", role: "orchestrator" } });
+  let last: string | undefined;
+  try {
+    const p = await start(); last = p.sessionId;
+    await note("Ready."); await note("Ready.", true);
+    let reached = p;
+    if (lostStarts) {
+      await admission.delegate(p.sessionId, "open-call", "open-source", "Review the release plan");
+      await service.close(p.sessionId, "transport"); fact("report-one", "FIRST_REPORT"); admission.pollReports(p.sessionId);
+      const reply = admission.transcriptRecord(p.sessionId).entries.find(row => row.kind === "reply")!;
+      for (let i = 0; i < lostStarts; i++) { const lost = await start(p.sessionId, { unplayed: [reply.id] }); last = lost.sessionId; }
+      reached = await start(p.sessionId, { unplayed: [reply.id] }); last = reached.sessionId;
+    } else { fact("report-one", multipart ? `FIRST_REPORT ${"More detail. ".repeat(60)}FINAL_REPORT` : "FIRST_REPORT"); fact("report-two", "SECOND_REPORT"); }
+    const before = spokenTexts(f.root).length;
+    await service.events(reached.sessionId, 0);
+    await until(() => spokenTexts(f.root).length === before + 1);
+    // Cross the resume hold and poll twice while the provider still voices the first item.
+    clock += 16_000; await service.events(reached.sessionId, 0); await service.events(reached.sessionId, 0);
+    expect(spokenTexts(f.root).slice(before)).toHaveLength(1);
+    const firstPart = String(spokenTexts(f.root).at(-1));
+    await note(lostStarts ? "The connection dropped. Shall I go on?" : multipart ? firstPart : "FIRST_REPORT");
+    await service.close(reached.sessionId, "transport");
+    const n = await start(reached.sessionId); last = n.sessionId;
+    const owed = admission.reportSpeech(n.sessionId).map(row => row.reportId);
+    expect(owed).toEqual(multipart ? ["report-one", "report-two"] : [lostStarts ? "report-one" : "report-two"]);
+    const remainingParts = multipart ? admission.reportSpeech(n.sessionId)[0].parts!.slice(1) : [];
+    if (multipart) expect(admission.reportSpeech(n.sessionId)[0].handed).toBe(1);
+    expect(sends).toHaveLength(lostStarts ? 1 : 0);
+    const proposals = Object.values(admission.session(n.sessionId).proposals);
+    expect(proposals).toHaveLength(lostStarts ? 1 : 0);
+    if (lostStarts) expect(proposals[0]).toMatchObject({ status: "delivered", delivery: { clientMessageId: sends[0] } });
+    const recoveredAt = spokenTexts(f.root).length;
+    await service.events(n.sessionId, 0);
+    await until(() => spokenTexts(f.root).length === recoveredAt + 1);
+    const expectedParts = multipart ? [...remainingParts, "SECOND_REPORT"] : [lostStarts ? "FIRST_REPORT" : "SECOND_REPORT"];
+    for (const [index, expected] of expectedParts.entries()) {
+      await until(() => spokenTexts(f.root).length === recoveredAt + index + 1);
+      await until(() => admission.transcriptRecord(n.sessionId).entries.filter(row => row.kind === "handoff").length === index + 1);
+      expect(spokenTexts(f.root).at(-1)).toContain(expected);
+      await note(expected); await note(expected, true);
+      await service.events(n.sessionId, 0);
+    }
+    if (multipart) expect(spokenTexts(f.root).slice(recoveredAt)).not.toContain(firstPart);
+    await service.events(n.sessionId, 0); await service.close(n.sessionId, "transport");
+    const n2 = await start(n.sessionId); last = n2.sessionId;
+    expect(admission.reportSpeech(n2.sessionId)).toEqual([]);
+    expect(sends).toHaveLength(lostStarts ? 1 : 0);
+  } finally { if (last) await service.close(last); await f.provider.hangup("voice_thread", ""); }
 });

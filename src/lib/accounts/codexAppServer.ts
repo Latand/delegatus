@@ -35,6 +35,8 @@ export interface CodexAppServerClock {
 }
 
 export interface CodexAppServerOptions {
+  /** Local caller custody, checked after launch preparation and before spawn. */
+  assertCurrent?: () => void;
   home: string;
   /** Executable used for launch admission; tests and embedded callers can pin a private fixture. */
   launchBinary?: string;
@@ -51,7 +53,7 @@ export interface CodexAppServerOptions {
   generateProtocolSchemas?: CodexSchemaGenerator;
   /** Thread migration and voice declare the methods and fields they need.
       Status/sign-in clients stay on the stable surface. */
-  protocolProfile?: "account" | "thread-control" | "voice";
+  protocolProfile?: "account" | "quota" | "thread-control" | "voice";
 }
 
 export interface DeviceCodeChallenge {
@@ -297,8 +299,12 @@ export class CodexAppServerClient {
   }
 
   static async start(options: CodexAppServerOptions): Promise<CodexAppServerClient> {
-    const { withCodexCliLaunch } = await import("@/lib/codexUpdate/installation");
-    return withCodexCliLaunch(options.launchBinary ?? codexAccountBinary(), () => this.startWithCliGuard(options));
+    const { withCodexCliLaunch, withCodexQuotaLaunch } = await import("@/lib/codexUpdate/installation");
+    const binary = options.launchBinary ?? codexAccountBinary();
+    const start = () => this.startWithCliGuard(options);
+    return options.protocolProfile === "quota"
+      ? withCodexQuotaLaunch(binary, options.home, start)
+      : withCodexCliLaunch(binary, start);
   }
 
   private static async startWithCliGuard(options: CodexAppServerOptions): Promise<CodexAppServerClient> {
@@ -309,6 +315,7 @@ export class CodexAppServerClient {
       : options.protocolProfile === "voice"
       ? protocol.initializeCapabilities(["account/read", "account/rateLimits/read", "thread/start", "thread/realtime/start", "thread/realtime/appendSpeech", "thread/realtime/stop"])
       : protocol.initializeCapabilities(["account/read", "account/rateLimits/read", "account/login/start"]);
+    options.assertCurrent?.();
     const client = new CodexAppServerClient(
       options.spawn ? options.spawn(options.home, options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS)
         : spawnCodexAppServer(options.home, options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS, binary),
@@ -326,6 +333,7 @@ export class CodexAppServerClient {
         capabilities,
       });
       if (!isRecord(response)) throw protocolError("initialize response must be an object");
+      options.assertCurrent?.();
       client.notify("initialized");
       return client;
     } catch (error) {
@@ -337,6 +345,10 @@ export class CodexAppServerClient {
   onNotification(listener: (notification: AppServerNotification) => void): () => void {
     this.notificationListeners.add(listener);
     return () => this.notificationListeners.delete(listener);
+  }
+
+  hasRequestField(method: string, field: string): boolean {
+    return this.protocol.hasRequestField(method, field, !this.experimentalApi);
   }
 
   /** Handles app-server approval and question requests without sacrificing the transport. */
@@ -416,8 +428,10 @@ export class CodexAppServerClient {
     return response.outcome as AppServerResetCreditOutcome;
   }
 
-  async forkThread(threadId: string): Promise<AppServerThreadRef> {
-    const response = await this.request("thread/fork", { threadId });
+  async forkThread(threadId: string, options: { omitSkillsInstructions?: boolean } = {}): Promise<AppServerThreadRef> {
+    const response = await this.request("thread/fork", { threadId,
+      ...(options.omitSkillsInstructions ? { config: { skills: { include_instructions: false } } } : {}),
+    });
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/fork response is malformed");
     return {
@@ -427,6 +441,7 @@ export class CodexAppServerClient {
   }
 
   async resumeThread(threadId: string, options: {
+    omitSkillsInstructions?: boolean;
     path?: string | null;
     cwd?: string;
     model?: string | null;
@@ -435,13 +450,15 @@ export class CodexAppServerClient {
     serviceTier?: string | null;
     approvalPolicy?: string | null;
     sandbox?: string | null;
+    /** Local authority only; never serialized into the provider request. */
+    assertCurrent?: () => void;
   } = {}): Promise<AppServerThreadRef> {
     const effectiveConfig = await this.request("config/read", {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       includeLayers: false,
     });
     const config = {
-      ...headlessCodexThreadConfig(effectiveConfig),
+      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], false, options.omitSkillsInstructions === true),
       ...(options.effort ? { model_reasoning_effort: options.effort } : {}),
     };
     const resumeParams = {
@@ -455,12 +472,14 @@ export class CodexAppServerClient {
       config,
     };
     let response: unknown;
+    options.assertCurrent?.();
     try {
       response = await this.request("thread/resume", resumeParams);
     } catch (error) {
       /* Paginated threads refuse full-history resume (#1332); this consumer
          only reads id and path, so metadata plus live state is enough. */
       if (!(error instanceof Error && /not supported/i.test(error.message))) throw error;
+      options.assertCurrent?.();
       response = await this.request("thread/resume", { ...resumeParams, excludeTurns: true });
     }
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;

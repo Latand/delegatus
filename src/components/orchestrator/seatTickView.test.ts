@@ -19,7 +19,9 @@ import { MAINTENANCE_FAILURES, SEAT_TICK_REASON_KEYS, maintenanceReading, seatTi
 const t = ((key: MessageKey, params?: Record<string, string | number>) => translate("en", key, params)) as never;
 const NOW = Date.parse("2026-09-18T12:00:00.000Z");
 
-function answer(overrides: Partial<SeatTickSettingsAnswer> = {}): SeatTickSettingsAnswer {
+type MaintenanceFixture = SeatTickSettingsAnswer & { maintenance: BoardMaintenanceAnswer };
+
+function answer(overrides: Partial<MaintenanceFixture> = {}): MaintenanceFixture {
   return {
     maintenance: {
       enabled: false, intervalHours: 3, defaultIntervalHours: 3, minIntervalHours: 1, maxIntervalHours: 168,
@@ -79,6 +81,47 @@ function state(overrides: Partial<NonNullable<SeatTickSettingsAnswer["state"]>> 
 }
 
 const read = (value: SeatTickSettingsAnswer | null, failed = false) => seatTickReading({ answer: value, failed }, NOW, t);
+
+test("a queued wake waits for confirmation for one check, even if the reading is cached", () => {
+  const preparedAt = new Date(NOW - 27_000).toISOString();
+  const confirmingUntil = new Date(Date.parse(preparedAt) + 300_000).toISOString();
+  const outstandingWake = { preparedAt, dispatch: "returned" as const, confirmingUntil };
+  const value = answer({
+    effective: { ...answer().effective, wakeIntervalMinutes: 40, isDefault: false },
+    state: state({ lastCheckAt: preparedAt, outstandingWake }),
+  });
+  const pending = read(value);
+  expect(pending.state).toBe("confirming");
+  expect(pending.tone).toBe("pending");
+  expect(pending.blocker).toBeNull();
+  expect(pending.line).toBe("Tick: every 40 min · sent 27s ago, awaiting confirmation");
+  expect(pending.wakeLine).toBe(pending.status.headline);
+  expect(pending.status.headline).toContain("awaiting confirmation");
+  expect(pending.status.detail).toBeNull();
+  expect(pending.sentence).toContain("confirmation");
+  const later = (now: number) => seatTickReading({ answer: value, failed: false }, now, t);
+  expect(later(Date.parse(confirmingUntil) - 1).state).toBe("confirming");
+  expect(later(Date.parse(confirmingUntil)).state).toBe("blocked");
+  expect(later(NOW + 3 * 3_600_000).tone).toBe("warn");
+  expect(later(NOW + 3 * 3_600_000).blocker).toBe("delivery unconfirmed for the wake attempted 3h ago");
+});
+
+test("pending delivery never hides an independent blocker, stale checks or a pause", () => {
+  const preparedAt = new Date(NOW - 27_000).toISOString();
+  const outstandingWake = { preparedAt, dispatch: "returned" as const, confirmingUntil: new Date(NOW + 60_000).toISOString() };
+  const base = state({ outstandingWake });
+  expect(read(answer({ state: { ...base, sourceGap: { source: "children", gap: "unreadable", since: preparedAt } } })).blocker).toContain("unreadable");
+  expect(read(answer({ state: base, checkErrorAlarm: { since: preparedAt, detail: "failure" } })).tone).toBe("warn");
+  expect(read(answer({ state: { ...base, lastCheckAt: null } })).state).toBe("stale");
+  expect(read(answer({ state: base, effective: { ...answer().effective, enabled: false } })).state).toBe("paused");
+  for (const wake of [
+    { preparedAt, dispatch: "returned" as const },
+    { ...outstandingWake, dispatch: "refused" as const },
+    { ...outstandingWake, preparedAt: null },
+    { ...outstandingWake, preparedAt: new Date(NOW + 1).toISOString() },
+    { ...outstandingWake, confirmingUntil: "unknown" },
+  ]) expect(read(answer({ state: state({ outstandingWake: wake }) })).state).toBe("blocked");
+});
 
 test("an interval collapses only where it collapses exactly", () => {
   expect(seatTickIntervalWord(5, t)).toBe("every 5 min");
@@ -259,6 +302,21 @@ test("a settings read that never answered says so, and claims nothing about the 
   expect(failed.tone).toBe("unknown");
   expect(failed.status).toEqual({ headline: "Wakes could not be read", detail: null });
   expect(read(null).line).toBe("Tick: reading…");
+});
+
+test("the one wake line: the next wake and the interval while healthy, what holds it while blocked, else why nothing is due", () => {
+  const healthy = answer({ state: state({ lastWakeAt: "2026-09-18T11:53:00.000Z", lastWakeReasons: ["interval"] }), effective: { ...answer().effective, wakeIntervalMinutes: 20, isDefault: false, configured: true } });
+  expect(read(healthy).wakeLine).toBe("Next wake in 13 min · every 20 min");
+  expect(read(answer({ state: state() })).wakeLine).toBe("Next wake at the next check · every 60 min");
+  const held = read(answer({ state: state({ outstandingWake: { preparedAt: "2026-09-18T10:00:00.000Z", dispatch: "refused" } }) }));
+  expect(held.wakeLine).toBe("Next wake held: unresolved wake since 2h ago (dispatch refused)");
+  const stale = read(answer({ state: state({ lastCheckAt: null }) }));
+  expect(stale.wakeLine).toBe("Wakes every 60 min · stale: no check recorded");
+  const off = read(answer({ state: state(), effective: { ...answer().effective, enabled: false } }));
+  expect(off.wakeLine).toBe(off.status.headline);
+  expect(off.wakeLine).not.toContain("Next wake");
+  expect(read(null).wakeLine).toBe("Wakes reading…");
+  expect(read(null, true).wakeLine).toBe("Wakes could not be read");
 });
 
 /* #1771: a tick whose every wake is refused reads as enabled, checking and

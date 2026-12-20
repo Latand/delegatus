@@ -33,7 +33,7 @@ const { SelfUpdateView } = await import("./SelfUpdateView");
 const { publishBlockerNames } = await import("./blockerNames");
 const { resetDrainDecisionsForTests } = await import("./AutoDrainDecision");
 const { actionError, day } = await import("./selfUpdateCopy");
-type ActionError = import("./selfUpdateCopy").ActionError;
+type ViewState = import("./SelfUpdateView").ViewState;
 const { setLocale } = await import("@/lib/i18n");
 
 afterAll(() => { void dom.happyDOM.close(); });
@@ -107,6 +107,12 @@ const available = (): Partial<Snapshot> => ({
   },
 });
 
+/** What a managed install's check selected: by default `NEW`, verified, as the
+    branch tip. */
+const selection = (overrides: Partial<Extract<NonNullable<Snapshot["managedUpdate"]>, { state: "ready" }>> = {}): NonNullable<Snapshot["managedUpdate"]> =>
+  ({ state: "ready", target: NEW_REV, newer: null, delta: available().check!.delta!, behind: 5, ...overrides });
+const verified = (): Partial<Snapshot> => ({ ...available(), managedUpdate: selection() });
+
 function steps(states: Step["state"][], extra: Partial<Record<number, Partial<Step>>> = {}): Step[] {
   return pendingSteps(CHECKOUT_STEPS).map((step, index) => ({
     ...step,
@@ -124,6 +130,7 @@ const actions = {
   check: () => calls.push("check"),
   update: () => calls.push("update"),
   retry: () => calls.push("retry"),
+  updateAgent: () => calls.push("update-agent"),
   restartWeb: () => calls.push("restart-web"),
   armHost: () => calls.push("arm-host"),
   cancelHost: () => calls.push("cancel-host"),
@@ -142,7 +149,7 @@ afterEach(() => {
   setLocale("en");
 });
 
-function render(s: Snapshot, state: Partial<{ armed: boolean; openLogs: Set<string>; pending: Set<string>; error: ActionError | null; waitingForWeb: boolean; reloadTo: string | null }> = {}, live: "sse" | "polling" | "connecting" = "sse"): HTMLElement {
+function render(s: Snapshot, state: Partial<ViewState> = {}, live: "sse" | "polling" | "connecting" = "sse"): HTMLElement {
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -160,6 +167,21 @@ function render(s: Snapshot, state: Partial<{ armed: boolean; openLogs: Set<stri
 const text = (element: Element | null) => (element?.textContent ?? "").replace(/\s+/g, " ").trim();
 const section = (el: HTMLElement, name: string) => el.querySelector<HTMLElement>(`[data-section="${name}"]`);
 const button = (el: HTMLElement, action: string) => el.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+
+describe("administrator self-update policy", () => {
+  for (const locale of ["en", "uk"] as const) for (const mode of ["managed", "checkout", "package", "unsupported"] as const) {
+    test(`policy hides all update actions in ${mode} (${locale})`, () => {
+      setLocale(locale);
+      const el = render(snapshot({ mode, selfUpdateDisabled: true, ...available(),
+        action: { id: "update-first", button: true },
+      }));
+      expect(el.querySelector("[data-section='updates-disabled']")).not.toBeNull();
+      expect(el.querySelectorAll("button").length).toBe(0);
+      expect(text(el)).toContain(locale === "uk" ? "Адміністратор вимкнув" : "disabled by the administrator");
+      expect(text(el)).toContain(locale === "uk" ? "командний рядок" : "command-line");
+    });
+  }
+});
 
 describe("MCP update failure guidance", () => {
   for (const locale of ["en", "uk"] as const) {
@@ -180,9 +202,9 @@ describe("MCP update failure guidance", () => {
       expect(text(el.querySelector("[data-cause]"))).toContain(locale === "en" ? en : uk);
       const guidance = text(el.querySelector("[data-retry-guidance]"));
       expect(guidance).toContain(locale === "en" ? "will not help" : "не допоможе");
-      expect(button(el, "retry")?.title).toBe(guidance);
-      button(el, "retry")!.click();
-      expect(calls).toEqual(["retry"]);
+      expect(button(el, "retry")).toBeNull();
+      button(el, "update")!.click();
+      expect(calls).toEqual(["update"]);
     });
 
     test(`a transient MCP failure explains that retry may help in ${locale}`, () => {
@@ -199,6 +221,14 @@ describe("MCP update failure guidance", () => {
 });
 
 describe("automatic updates", () => {
+  test.each(["en", "uk"] as const)("a candidate retry shows the next check in %s", locale => {
+    setLocale(locale);
+    const s = snapshot({ mode: "managed" });
+    s.auto = { availability: "available", enabled: true, off: null, phase: "idle", target: NEW_REV,
+      green: { state: "green" }, blockers: null, waitingSince: null, longWait: false,
+      deferred: { at: AT, until: NEXT, reason: "candidate-retry" } };
+    expect(text(section(render(s), "auto"))).toContain(locale === "en" ? "Next check at" : "Наступна перевірка о");
+  });
   test.each(["en", "uk"] as const)("the expired hold explains admitted launches and retry time in %s", locale => {
     setLocale(locale);
     const s = snapshot();
@@ -902,7 +932,7 @@ describe("managed install", () => {
   const managed = (overrides: Partial<Snapshot>) => snapshot({ mode: "managed", meta: { ...snapshot().meta, checkout: null }, update: idleUpdate(MANAGED_STEPS), ...overrides });
 
   test("an update is a deployment, and restarts come with it", () => {
-    const el = render(managed(available()));
+    const el = render(managed(verified()));
     expect(text(section(el, "update"))).toContain("This deploys the new version: the runtime host builds an image, switches web to it once it passes a health check, then hands itself over to its new generation.");
     expect([...section(el, "update")!.querySelectorAll("[data-step]")].map(text)).toEqual(["Resolve a1b2c3d", "Build image", "Start candidate", "Health check", "Switch web", "Hand over runtime host"]);
     expect(button(el, "restart-web")).toBeNull();
@@ -920,11 +950,12 @@ describe("managed install", () => {
     expect(text(section(el, "host"))).toContain("Handing over to a1b2c3d… waiting for the successor");
   });
 
-  test("a rolled-back deployment says the previous release serves again, and deploys again on request", () => {
+  test("a rolled-back deployment says the previous release serves again, and offers Update", () => {
     const failedAt = MANAGED_STEPS.map((name, at) => ({ ...pendingSteps(MANAGED_STEPS)[at]!, state: at < 3 ? "done" as const : at === 3 ? "failed" as const : "pending" as const, tail: at === 3 ? ["candidate health gate failed: GET / answered 500"] : [] }));
-    const el = render(managed({ ...available(), update: { ...idleUpdate(MANAGED_STEPS), state: "failed", rolledBack: true, target: NEW, targetShort: "a1b2c3d", steps: failedAt, startedAt: new Date(NOW - 90_000).toISOString(), finishedAt: new Date(NOW).toISOString() } }));
+    const el = render(managed({ ...verified(), update: { ...idleUpdate(MANAGED_STEPS), state: "failed", rolledBack: true, target: NEW, targetShort: "a1b2c3d", steps: failedAt, startedAt: new Date(NOW - 90_000).toISOString(), finishedAt: new Date(NOW).toISOString() } }));
     expect(text(el.querySelector('[data-outcome="failed"]'))).toContain("Deployment stopped at health check after 1 m 30 s. Rollback completed; current component revisions are shown above.");
-    expect(text(button(el, "retry"))).toBe("Deploy again");
+    expect(button(el, "retry")).toBeNull();
+    expect(text(button(el, "update"))).toBe("Update");
   });
 
   test.each(["en", "uk"] as const)("a newer external success keeps the failed attempt and both serving identities (%s)", locale => {
@@ -954,14 +985,15 @@ describe("managed install", () => {
 
   test("pending rollback retains its failed target beside a newer check", () => {
     const newer = rev("f7e6ce4".padEnd(40, "1"), "1.2.4");
-    const el = render(managed({ ...available(), available: newer, update: { ...idleUpdate(MANAGED_STEPS), state: "failed",
+    const el = render(managed({ ...available(), available: newer, managedUpdate: selection({ target: newer }), busy: "update", update: { ...idleUpdate(MANAGED_STEPS), state: "failed",
       rollback: "running", target: NEW, targetShort: NEW.slice(0, 7),
       steps: pendingSteps(MANAGED_STEPS).map(step => step.name === "health" ? { ...step, state: "failed", failure: { kind: "error", text: "adoption timed out" } } : step) } }));
     expect(text(section(el, "update"))).toContain(NEW.slice(0, 7));
     expect(text(section(el, "update"))).toContain("adoption timed out");
     expect(text(el.querySelector('[data-outcome="failed"]'))).toContain("Rollback is in progress");
     expect(text(el.querySelector('[data-outcome="failed"]'))).not.toContain("previous release serves again");
-    expect(text(button(el, "update-checked"))).toContain(newer.short);
+    expect(text(section(el, "update")!.querySelector("[data-selection]"))).toContain(newer.short);
+    expect(button(el, "update")!.disabled).toBe(true);
   });
 
   test("done means both processes run it", () => {
@@ -973,6 +1005,230 @@ describe("managed install", () => {
       update: { ...idleUpdate(MANAGED_STEPS), state: "done", target: NEW, targetShort: "a1b2c3d", steps: MANAGED_STEPS.map((name, at) => ({ ...pendingSteps(MANAGED_STEPS)[at]!, state: "done" as const })), startedAt: new Date(NOW - 300_000).toISOString(), finishedAt: new Date(NOW).toISOString() },
     }));
     expect(text(el.querySelector('[data-outcome="done"]'))).toBe("Deployed a1b2c3d in 5 m 00 s. Web and the runtime host now run it.");
+  });
+});
+
+/* docs/design/update-newest-verified-agent-fallback.md: Update installs the
+   newest revision that passed every check, and a failed update can be handed
+   to an agent. */
+describe("managed install: the newest verified revision", () => {
+  const managed = (overrides: Partial<Snapshot>) => snapshot({ mode: "managed", meta: { ...snapshot().meta, checkout: null }, update: idleUpdate(MANAGED_STEPS), ...overrides });
+  const TIP = rev("f7e6ce4".padEnd(40, "1"), "1.2.4");
+  const compared = (state: Partial<Snapshot>) => managed({ ...available(), available: TIP, ...state });
+  const none = (state: "measuring" | "none" | "up-to-date", detail?: string): NonNullable<Snapshot["managedUpdate"]> => ({ state, ...(detail ? { detail } : {}), delta: null, behind: 0 });
+  const words = {
+    en: { status: "Verified update available · 5 commits · checked 12:04", newer: "f7e6ce4 is newer and still being checked. The version above passed all checks.",
+      failedNewer: "f7e6ce4 is newer and failed its checks. The version above passed all checks.", title: "Update to a1b2c3d (1.2.3)",
+      measuring: "Update appears here once a newer version passes all checks.", measuringStatus: "A newer version is still being checked · checked 12:04",
+      none: "No newer version can be installed.", noneStatus: "No newer version passed the checks · checked 12:04",
+      unavailable: "Delegatus could not read the data it compares versions with.", github: "The check results could not be read from GitHub.", next: "Next check at 13:04",
+      upToDate: "The next version appears here once it passes all checks.", upToDateStatus: "Up to date, checked at 12:04 · Next check at 13:04",
+      failedTitle: "Update to f7e6ce4 failed", heldTitle: "Earlier request did not run",
+      held: "The request to install f7e6ce4 (1.2.4) stopped while that version was still being checked. It will not start on its own.",
+      installs: "Update installs a1b2c3d (1.2.3), the newest version that passed all checks.", start: "Let an agent update", open: "Open the agent",
+      note: "asks you before every step", liveNote: "An agent is working on this update." },
+    uk: { status: "Є перевірене оновлення · 5 комітів · перевірено о 12:04", newer: "f7e6ce4 новіша й ще перевіряється. Версія вище пройшла всі перевірки.",
+      failedNewer: "f7e6ce4 новіша, але не пройшла перевірок. Версія вище пройшла всі перевірки.", title: "Оновити до a1b2c3d (1.2.3)",
+      measuring: "Оновлення з’явиться тут, щойно новіша версія пройде всі перевірки.", measuringStatus: "Новіша версія ще перевіряється · перевірено о 12:04",
+      none: "Жодну новішу версію не можна встановити.", noneStatus: "Жодна новіша версія не пройшла перевірок · перевірено о 12:04",
+      unavailable: "Delegatus не зміг прочитати дані, за якими порівнює версії.", github: "Не вдалося отримати результати перевірок із GitHub.", next: "Наступна перевірка о 13:04",
+      upToDate: "Наступна версія з’явиться тут, щойно пройде всі перевірки.", upToDateStatus: "Актуальна версія, перевірено о 12:04 · Наступна перевірка о 13:04",
+      failedTitle: "Оновлення до f7e6ce4 не вдалося", heldTitle: "Попередній запит не виконано",
+      held: "Запит на встановлення f7e6ce4 (1.2.4) зупинився, поки ця версія ще перевірялася. Сам він не запуститься.",
+      installs: "«Оновити» встановить a1b2c3d (1.2.3) — найновішу версію, що пройшла всі перевірки.", start: "Доручити оновлення агенту", open: "Відкрити агента",
+      note: "він питає вас", liveNote: "Агент працює над цим оновленням." },
+  } as const;
+
+  /** The card's buttons in order, each with whether it is drawn as the primary one. */
+  const row = (el: HTMLElement) => [...section(el, "update")!.querySelectorAll<HTMLButtonElement>('button[data-action]:not([data-action="toggle-log"])')]
+    .map((node) => [node.getAttribute("data-action"), node.className.includes("bg-brand")]);
+
+  test.each(["en", "uk"] as const)("%s: offers the verified revision, and names the newer tip as no error", (locale) => {
+    setLocale(locale);
+    const copy = words[locale];
+    for (const [state, line] of [["measuring", copy.newer], ["failed", copy.failedNewer]] as const) {
+      const el = render(compared({ managedUpdate: selection({ newer: { revision: TIP, state } }) }));
+      const update = section(el, "update")!;
+      expect(text(update.querySelector("h2"))).toBe(copy.title);
+      expect(text(update.querySelector("[data-newer]"))).toBe(line);
+      expect(update.querySelector('[data-outcome="failed"], [data-error]')).toBeNull();
+      expect(text(el.querySelector("[data-status]"))).toBe(copy.status);
+      /* The header advertises the verified revision, never the tip. */
+      expect(text(section(el, "header"))).toContain("a1b2c3d");
+      expect(text(section(el, "header"))).not.toContain("f7e6ce4");
+      expect(text(section(el, "changes"))).toContain("Board placements are stored");
+      expect(button(el, "update")!.disabled).toBe(false);
+      flushSync(() => root!.unmount());
+      host?.remove();
+    }
+  });
+
+  test.each(["en", "uk"] as const)("%s: a tip still being measured is stated neutrally and offers nothing", (locale) => {
+    setLocale(locale);
+    const el = render(compared({ managedUpdate: none("measuring") }));
+    expect(text(section(el, "update")!.querySelector("[data-selection='measuring']"))).toBe(words[locale].measuring);
+    expect(text(el.querySelector("[data-status]"))).toStartWith(words[locale].measuringStatus);
+    expect(el.querySelector('[data-icon="failed"], [data-error], [data-section="changes"]')).toBeNull();
+    expect(button(el, "update")).toBeNull();
+    expect(button(el, "update-agent")).toBeNull();
+    expect(text(section(el, "header"))).not.toContain("f7e6ce4");
+  });
+
+  test.each(["en", "uk"] as const)("%s: nothing verified is a warning, with the server's own words behind the log toggle", (locale) => {
+    setLocale(locale);
+    const s = compared({ managedUpdate: none("none", "typecheck failed") });
+    const el = render(s);
+    const block = section(el, "update")!.querySelector("[data-selection='none']")!;
+    expect(text(block)).toContain(words[locale].none);
+    expect(text(block)).not.toContain("typecheck failed");
+    click(block.querySelector("[data-action='toggle-log']"));
+    expect(calls).toEqual(["toggle:selection"]);
+    expect(text(el.querySelector("[data-status]"))).toStartWith(words[locale].noneStatus);
+    expect(section(el, "update")!.className).toContain("--color-warning");
+    expect(button(el, "update")).toBeNull();
+    flushSync(() => root!.unmount());
+    host?.remove();
+    expect(text(render(s, { openLogs: new Set(["selection"]) }).querySelector("[data-selection-detail]"))).toBe("typecheck failed");
+  });
+
+  test.each(["en", "uk"] as const)("%s: unreadable evidence says why and when it looks again", (locale) => {
+    setLocale(locale);
+    const el = render(compared({ managedUpdate: { state: "unavailable", detail: "API rate limit exceeded", delta: null, behind: 0 } }));
+    const block = section(el, "update")!.querySelector("[data-selection='unavailable']")!;
+    expect(text(block)).toContain(words[locale].unavailable);
+    expect(text(block)).not.toContain("API rate limit exceeded");
+    expect(text(block)).toContain(words[locale].next);
+    expect(button(el, "update")).toBeNull();
+    flushSync(() => root!.unmount());
+    host?.remove();
+    /* A reset later than the schedule is when a check can next succeed. */
+    const later = render(compared({ managedUpdate: { state: "unavailable", source: "github", detail: "API rate limit exceeded", nextAt: new Date(2026, 8, 22, 14, 30).toISOString(), delta: null, behind: 0 } }), { openLogs: new Set(["selection"]) });
+    const github = later.querySelector("[data-selection='unavailable']")!;
+    expect(text(github)).toContain(words[locale].github);
+    expect(text(github)).toContain("14:30");
+    expect(text(github.querySelector("[data-selection-detail]"))).toBe("API rate limit exceeded");
+  });
+
+  test.each(["en", "uk"] as const)("%s: nothing newer is said once, and the card says what comes next", (locale) => {
+    setLocale(locale);
+    const el = render(managed({ check: { ...idleCheck(), state: "up-to-date", at: AT, nextPollAt: NEXT, relation: "equal" }, managedUpdate: none("up-to-date") }));
+    expect(text(el.querySelector("[data-status]"))).toBe(words[locale].upToDateStatus);
+    expect(text(section(el, "update")!.querySelector("[data-selection='up-to-date']"))).toBe(words[locale].upToDate);
+    expect(button(el, "update")).toBeNull();
+  });
+
+  test("a managed tip with no selection yet offers nothing and claims no update", () => {
+    const el = render(compared({}));
+    expect(text(section(el, "update"))).toContain("Run a check to see if an update is available.");
+    expect(text(el.querySelector("[data-status]"))).toBe("Not checked yet");
+    expect(button(el, "update")).toBeNull();
+  });
+
+  test("while a check runs the last selection is not offered", () => {
+    const el = render(managed({ ...available(), check: { ...available().check!, state: "checking" }, managedUpdate: selection() }));
+    expect(button(el, "update")).toBeNull();
+    expect(text(section(el, "update"))).toContain("Checking origin/main…");
+  });
+
+  const failedUpdate = (reason: string) => ({ ...idleUpdate(MANAGED_STEPS), state: "failed" as const, target: TIP.sha, targetShort: TIP.short, deploymentId: "deploy_fixture",
+    startedAt: new Date(NOW - 90_000).toISOString(), finishedAt: new Date(NOW).toISOString(),
+    steps: pendingSteps(MANAGED_STEPS).map(step => step.name === "health" ? { ...step, state: "failed" as const, tail: [reason] } : step) });
+
+  test.each(["en", "uk"] as const)("%s: a failure gives its reason, Update and the agent button, and a live agent is opened", (locale) => {
+    setLocale(locale);
+    const copy = words[locale];
+    let el = render(compared({ managedUpdate: selection(), update: failedUpdate("Candidate readiness timed out"), updateAgent: { updateId: "deploy_fixture", live: false } }));
+    const update = section(el, "update")!;
+    expect(text(update.querySelector("h2"))).toBe(copy.failedTitle);
+    expect(text(update.querySelector("[data-cause]"))).toBe("Candidate readiness timed out");
+    expect(text(update.querySelector("[data-selection='ready']"))).toBe(copy.installs);
+    /* What Update installs is said before the buttons. */
+    expect(update.querySelector("[data-selection='ready']")!.compareDocumentPosition(button(el, "update")!) & 4).toBe(4);
+    expect(row(el)).toEqual([["update", true], ["update-agent", false]]);
+    expect(text(update.querySelector("[data-agent='offered']"))).toContain(copy.note);
+    expect(text(button(el, "update-agent"))).toBe(copy.start);
+    expect(button(el, "retry")).toBeNull();
+    expect(button(el, "update-checked")).toBeNull();
+    click(button(el, "update"));
+    click(button(el, "update-agent"));
+    expect(calls).toEqual(["update", "update-agent"]);
+
+    flushSync(() => root!.unmount());
+    host?.remove();
+    el = render(compared({ managedUpdate: selection(), update: failedUpdate("Candidate readiness timed out"), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: "conversation_agent" } }));
+    expect(text(button(el, "update-agent"))).toBe(copy.open);
+    expect(text(section(el, "update")!.querySelector("[data-agent='live']"))).toContain(copy.liveNote);
+    /* With the agent at work, opening it is the primary action. */
+    expect(row(el)).toEqual([["update-agent", true], ["update", false]]);
+  });
+
+  test("the agent request disables every action on the failed card", () => {
+    const el = render(compared({ managedUpdate: selection(), update: failedUpdate("x"), updateAgent: { updateId: "deploy_fixture", live: false } }), { pending: new Set(["agent"]) });
+    expect(button(el, "update")!.disabled).toBe(true);
+    expect(button(el, "update-agent")!.disabled).toBe(true);
+  });
+
+  test("a failed revision that Update would install again is not named a second time", () => {
+    const el = render(compared({ managedUpdate: selection(), update: { ...failedUpdate("x"), target: NEW, targetShort: NEW.slice(0, 7) } }));
+    expect(section(el, "update")!.querySelector("[data-selection]")).toBeNull();
+    expect(button(el, "update")).not.toBeNull();
+  });
+
+  test("a failure while nothing is verified keeps the agent button and offers no Update", () => {
+    const el = render(compared({ managedUpdate: none("measuring"), update: failedUpdate("x"), updateAgent: { updateId: "deploy_fixture", live: false } }));
+    expect(button(el, "update")).toBeNull();
+    expect(button(el, "update-agent")).not.toBeNull();
+    expect(text(section(el, "update")!.querySelector("[data-selection='measuring']"))).toBe(words.en.measuring);
+  });
+
+  /* An explicit request earlier code left behind: refused while its artifact
+     was still being measured, with a retry time the panel no longer shows. */
+  const heldUpdate = () => ({ ...failedUpdate("candidate artifact evidence is pending"), targetVersion: TIP.version, retryReason: "artifact-evidence" as const });
+
+  test.each(["en", "uk"] as const)("%s: an old request that never ran is told apart from what Update installs", locale => {
+    setLocale(locale);
+    const copy = words[locale];
+    const el = render(compared({ managedUpdate: selection(), update: heldUpdate(), updateAgent: { updateId: "deploy_fixture", live: false } }));
+    const update = section(el, "update")!;
+    expect(update.getAttribute("data-update")).toBe("held");
+    expect(text(update.querySelector("h2"))).toBe(copy.heldTitle);
+    expect(text(update.querySelector("[data-held]"))).toBe(copy.held);
+    expect(text(update.querySelector("[data-selection='ready']"))).toBe(copy.installs);
+    expect(update.querySelector("[data-outcome='failed'], [data-cause], [data-error]")).toBeNull();
+    expect(row(el)).toEqual([["update", true]]);
+    click(button(el, "update"));
+    expect(calls).toEqual(["update"]);
+  });
+
+  test.each(["en", "uk"] as const)("%s: an old request beside a tip still being checked offers nothing and repeats no header status", locale => {
+    setLocale(locale);
+    const copy = words[locale];
+    const el = render(compared({ managedUpdate: none("measuring"), update: heldUpdate() }));
+    const update = section(el, "update")!;
+    expect(text(update.querySelector("[data-held]"))).toBe(copy.held);
+    expect(text(update.querySelector("[data-selection='measuring']"))).toBe(copy.measuring);
+    expect(text(update)).not.toContain(copy.measuringStatus.split(" · ")[0]!);
+    expect(row(el)).toEqual([]);
+  });
+
+  test("an old request beside a live agent opens the agent first", () => {
+    const el = render(compared({ managedUpdate: selection(), update: heldUpdate(), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: "conversation_agent" } }));
+    expect(row(el)).toEqual([["update-agent", true], ["update", false]]);
+  });
+
+  test("a checkout failure keeps its retry and gains the agent button; no failure has none", () => {
+    const failed = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: NEW, targetShort: NEW.slice(0, 7), attemptId: "attempt-1", steps: steps(["done", "done", "done", "failed"]) };
+    let el = render(snapshot({ ...available(), update: failed, updateAgent: { updateId: "attempt-1", live: false } }));
+    expect(row(el)).toEqual([["retry", true], ["update-agent", false]]);
+    expect([...el.querySelectorAll("[data-failed-actions] button")].map((node) => node.getAttribute("data-action"))).toEqual(["retry", "update-agent"]);
+    flushSync(() => root!.unmount());
+    host?.remove();
+    el = render(snapshot({ ...available(), update: failed, updateAgent: { updateId: "attempt-1", live: true, conversationId: "conversation_agent" } }));
+    expect(row(el)).toEqual([["update-agent", true], ["retry", false]]);
+    flushSync(() => root!.unmount());
+    host?.remove();
+    el = render(snapshot(available()));
+    expect(button(el, "update-agent")).toBeNull();
   });
 });
 
@@ -1013,6 +1269,173 @@ describe("the rest of the surface", () => {
     expect(text(el.querySelector('[data-error="action"]'))).toBe("The request failed (HTTP 502).");
   });
 
+  test.each([
+    ["en", "The selected revision is not green (privacy-publication, typecheck)."],
+    ["uk", "Вибрана ревізія ще не має зеленого статусу CI (privacy-publication, typecheck)."],
+  ] as const)("%s renders the failed CI checks in a deployment refusal", (locale, expected) => {
+    setLocale(locale);
+    const payload = { code: "deployment-refused", detail: "red",
+      green: { state: "red" as const, detail: "typecheck", checks: ["privacy-publication", "typecheck"] } };
+    const el = render(snapshot(), { error: actionError(409, payload) });
+    expect(text(el.querySelector('[data-error="action"]'))).toBe(expected);
+  });
+
+  test("a runtime-host refusal keeps its own wording in Ukrainian", () => {
+    setLocale("uk");
+    const el = render(snapshot(), { error: actionError(503, { code: "deployment-refused" }) });
+    expect(text(el.querySelector('[data-error="action"]'))).toBe("Runtime host не прийняв розгортання");
+  });
+
+  test.each([
+    ["en", "Optional CI checks failed for this update (Minimum macOS SQLite, Windows (native))."],
+    ["uk", "Необов’язкові перевірки CI для цього оновлення не пройшли (Minimum macOS SQLite, Windows (native))."],
+  ] as const)("%s warns about all failed optional checks on an admitted update", (locale, expected) => {
+    setLocale(locale);
+    const el = render(snapshot(), { optionalCheckFailures: ["Minimum macOS SQLite", "Windows (native)"] });
+    expect(text(el.querySelector('[data-warning="optional-checks"][role="status"]'))).toBe(expected);
+    expect(el.querySelector('[data-error="action"]')).toBeNull();
+  });
+
+  /* The confirmation scrolls the dialog to the Update card, which sits below
+     the header whenever the content stacks in one column, so the card's own
+     actions (Update, Retry) draw their outcome in that card at every size and
+     the header draws only the other actions'. */
+  describe("an Update or Retry outcome is drawn in the Update card", () => {
+    const refusal = actionError(409, { code: "deployment-refused", detail: "red",
+      green: { state: "red" as const, detail: "typecheck", checks: ["privacy-publication", "typecheck"] } });
+    const updateOutcome = { error: refusal, optionalCheckFailures: ["Windows (native)"] };
+    const REFUSED = "The selected revision is not green (privacy-publication, typecheck).";
+    const WARNED = "Optional CI checks failed for this update (Windows (native)).";
+    const running = { ...idleUpdate(CHECKOUT_STEPS), state: "running" as const, trigger: "operator" as const, target: NEW, targetShort: NEW.slice(0, 7), targetVersion: "1.2.3", startedAt: new Date(NOW - 5_000).toISOString(), steps: steps(["running"]) };
+    const failed = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: NEW, targetShort: NEW.slice(0, 7), steps: steps(["failed"]) };
+    const done = { ...idleUpdate(CHECKOUT_STEPS), state: "done" as const, trigger: "operator" as const, target: NEW, targetShort: NEW.slice(0, 7), targetVersion: "1.2.3", startedAt: new Date(NOW - 5_000).toISOString(), finishedAt: new Date(NOW).toISOString(), steps: steps(["done"]) };
+    const states: [string, Snapshot][] = [
+      ["nothing to update", snapshot()],
+      ["an update to confirm", snapshot(available())],
+      ["a running update", snapshot({ ...available(), busy: "update", update: running })],
+      ["a finished update", snapshot({ ...available(), update: done })],
+      ["a failed update", snapshot({ ...available(), update: failed })],
+      ["a request that never ran", snapshot({ mode: "managed", ...verified(), update: { ...idleUpdate(MANAGED_STEPS), state: "failed", retryReason: "artifact-evidence", target: NEW, targetShort: NEW.slice(0, 7) } })],
+    ];
+    const outcomeLines = (root: Element | null) => [...(root?.querySelectorAll('[data-error="action"], [data-warning="optional-checks"]') ?? [])].map(text);
+
+    test.each(states)("%s: the card draws it once and the header draws none of it", (_name, s) => {
+      const el = render(s, { updateOutcome });
+      expect(outcomeLines(section(el, "update"))).toEqual([REFUSED, WARNED]);
+      expect(outcomeLines(section(el, "header"))).toEqual([]);
+      expect(outcomeLines(el)).toHaveLength(2);
+    });
+
+    test("another action's outcome stays in the header beside the card's own", () => {
+      const el = render(snapshot(available()), { updateOutcome, error: actionError(502, null) });
+      expect(outcomeLines(section(el, "update"))).toEqual([REFUSED, WARNED]);
+      expect(outcomeLines(section(el, "header"))).toEqual(["The request failed (HTTP 502)."]);
+    });
+
+    test("a refusal alone leaves no warning behind, and the reverse", () => {
+      let el = render(snapshot(available()), { updateOutcome: { error: refusal } });
+      expect(outcomeLines(section(el, "update"))).toEqual([REFUSED]);
+      flushSync(() => root!.unmount());
+      el = render(snapshot(available()), { updateOutcome: { error: null, optionalCheckFailures: ["Windows (native)"] } });
+      expect(outcomeLines(section(el, "update"))).toEqual([WARNED]);
+    });
+
+    test("Ukrainian wording reaches the card", () => {
+      setLocale("uk");
+      const el = render(snapshot(available()), { updateOutcome });
+      const card = section(el, "update")!;
+      expect(text(card.querySelector('[data-error="action"]'))).toBe("Вибрана ревізія ще не має зеленого статусу CI (privacy-publication, typecheck).");
+      expect(text(card.querySelector('[data-warning="optional-checks"]'))).toBe("Необов’язкові перевірки CI для цього оновлення не пройшли (Windows (native)).");
+    });
+  });
+
+  /* The install action's card sits above the header, and its confirmation
+     scrolls to that card, so the card draws the action's outcome itself on
+     every layout and the header draws none of it. */
+  describe("an install action's outcome is drawn in its own card", () => {
+    const refusal = actionError(409, { code: "deployment-refused", detail: "red",
+      green: { state: "red" as const, detail: "typecheck", checks: ["privacy-publication", "typecheck"] } });
+    const installOutcome = { error: refusal, optionalCheckFailures: ["Windows (native)"] };
+    const REFUSED = "The selected revision is not green (privacy-publication, typecheck).";
+    const WARNED = "Optional CI checks failed for this update (Windows (native)).";
+    const outcomeLines = (root: Element | null) => [...(root?.querySelectorAll('[data-error="action"], [data-warning="optional-checks"]') ?? [])].map(text);
+    const action = { id: "restart-service" as const, button: true, unit: "delegatus.service" };
+    const states: [string, Snapshot][] = [
+      ["a built revision awaiting the launcher's restart", snapshot({ ...available(), action })],
+      ["an unsupported layout with a start action", snapshot({ mode: "unsupported", unsupportedReason: "no-launcher", action: { id: "start-service", button: true, unit: "delegatus.service" } })],
+    ];
+
+    test.each(states)("%s: the card draws it once", (_name, s) => {
+      const el = render(s, { installOutcome });
+      expect(outcomeLines(section(el, "install-action"))).toEqual([REFUSED, WARNED]);
+      expect(outcomeLines(section(el, "header"))).toEqual([]);
+      expect(outcomeLines(el)).toHaveLength(2);
+    });
+
+    test("the outcome heads the card, above the words and the button it answers", () => {
+      const card = section(render(snapshot({ ...available(), action }), { installOutcome }), "install-action")!;
+      expect(card.firstElementChild?.getAttribute("data-error")).toBe("action");
+      expect(card.querySelector('[data-action="install-action"]')).not.toBeNull();
+    });
+
+    test("the card's outcome and another action's stay apart", () => {
+      const el = render(snapshot({ ...available(), action }), { installOutcome, error: actionError(502, null) });
+      expect(outcomeLines(section(el, "install-action"))).toEqual([REFUSED, WARNED]);
+      expect(outcomeLines(section(el, "header"))).toEqual(["The request failed (HTTP 502)."]);
+    });
+
+    test("without an install outcome the card draws no outcome line", () => {
+      expect(outcomeLines(section(render(snapshot({ ...available(), action }), { updateOutcome: { error: refusal } }), "install-action"))).toEqual([]);
+    });
+
+    /* A confirmed Restart launcher relaunches the Viewer; the snapshot that
+       answers afterwards has no action. The card the person pressed in keeps
+       the answer and drops the action's words and button. */
+    describe("once the action has gone with a relaunch", () => {
+      const warned = { error: null, optionalCheckFailures: ["Windows (native)"] };
+      const gone: [string, Snapshot][] = [
+        ["a relaunched checkout", snapshot(available())],
+        ["an unsupported layout", snapshot({ mode: "unsupported", unsupportedReason: "no-launcher" })],
+      ];
+
+      test.each(gone)("%s: the card keeps the warning once and offers nothing to press", (_name, s) => {
+        const el = render(s, { installOutcome: warned });
+        const card = section(el, "install-action")!;
+        expect(outcomeLines(card)).toEqual([WARNED]);
+        expect(outcomeLines(el)).toHaveLength(1);
+        expect(card.children).toHaveLength(1);
+        expect(card.querySelector("button, code")).toBeNull();
+      });
+
+      test("a refusal stays too", () => {
+        const el = render(snapshot(available()), { installOutcome: { error: refusal } });
+        expect(outcomeLines(section(el, "install-action"))).toEqual([REFUSED]);
+        expect(outcomeLines(el)).toHaveLength(1);
+      });
+
+      test("an outcome with neither an error nor a warning draws no card", () => {
+        expect(section(render(snapshot(available()), { installOutcome: { error: null, optionalCheckFailures: [] } }), "install-action")).toBeNull();
+      });
+
+      test("with no action and no answer there is no install card", () => {
+        expect(section(render(snapshot(available())), "install-action")).toBeNull();
+      });
+
+      test("Ukrainian wording reaches the answer-only card", () => {
+        setLocale("uk");
+        const card = section(render(snapshot(available()), { installOutcome: warned }), "install-action")!;
+        expect(text(card.querySelector('[data-warning="optional-checks"]'))).toBe("Необов’язкові перевірки CI для цього оновлення не пройшли (Windows (native)).");
+      });
+    });
+
+    test("Ukrainian wording reaches the card", () => {
+      setLocale("uk");
+      const card = section(render(snapshot({ ...available(), action }), { installOutcome }), "install-action")!;
+      expect(text(card.querySelector('[data-error="action"]'))).toBe("Вибрана ревізія ще не має зеленого статусу CI (privacy-publication, typecheck).");
+      expect(text(card.querySelector('[data-warning="optional-checks"]'))).toBe("Необов’язкові перевірки CI для цього оновлення не пройшли (Windows (native)).");
+    });
+  });
+
   test("Ukrainian: a memory-guard failure and a 409 refusal carry no English sentence", () => {
     setLocale("uk");
     const failedSteps = steps(["done", "done", "failed"], { 2: { tail: [], exitCode: null, failure: { kind: "memory", availableMb: 2048, neededMb: 4096 } } });
@@ -1044,11 +1467,11 @@ describe("the rest of the surface", () => {
     expect(text(el.querySelector("[data-cause]"))).toBe("Віддалена гілка змінилася після перевірки (a1b2c3d → f7e6ce4). Перевірте знову.");
   });
 
-  test("a deployment the host no longer knows says so, and offers to deploy again", () => {
+  test("a deployment the host no longer knows says so, and offers Update", () => {
     const lost = MANAGED_STEPS.map((name, at) => ({ ...pendingSteps(MANAGED_STEPS)[at]!, state: at === 0 ? "done" as const : at === 1 ? "failed" as const : "pending" as const, failure: at === 1 ? { kind: "deployment-lost" as const } : null }));
-    const el = render(snapshot({ mode: "managed", ...available(), update: { ...idleUpdate(MANAGED_STEPS), state: "failed", target: NEW, targetShort: "a1b2c3d", steps: lost, startedAt: new Date(NOW - 200_000).toISOString(), finishedAt: new Date(NOW).toISOString() } }));
+    const el = render(snapshot({ mode: "managed", ...verified(), update: { ...idleUpdate(MANAGED_STEPS), state: "failed", target: NEW, targetShort: "a1b2c3d", steps: lost, startedAt: new Date(NOW - 200_000).toISOString(), finishedAt: new Date(NOW).toISOString() } }));
     expect(text(el.querySelector("[data-cause]"))).toBe("The runtime host no longer knows this deployment, so the surface stopped waiting for it. The header shows what runs now.");
-    expect(text(button(el, "retry"))).toBe("Deploy again");
+    expect(text(button(el, "update"))).toBe("Update");
   });
 
   test("Ukrainian", () => {

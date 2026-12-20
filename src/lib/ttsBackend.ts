@@ -1,15 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { FISH_AUDIO_FREE_UNTIL, fishAudioFreeEnded, isFishAudioModel, type FishAudioModel } from "@/lib/fishAudio";
 import { withWaitCorrelation } from "@/lib/blockingWaits";
 import { resolveService } from "@/lib/openaiServices/policy";
 import { configFilePath } from "@/lib/configDir";
 import { withFileTransactionAsync, withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { readElevenLabsApiKey, readSonioxApiKey } from "@/lib/transcribeBackend";
+import { TTS_BACKENDS, type TtsBackend } from "@/lib/tts";
 
-export type TtsBackend = "openai" | "elevenlabs" | "soniox" | "fishaudio";
-export const TTS_BACKENDS: readonly TtsBackend[] = ["openai", "elevenlabs", "soniox", "fishaudio"];
+export { TTS_BACKENDS, type TtsBackend };
 
 export interface TtsBackendOption {
   id: TtsBackend;
@@ -23,9 +22,6 @@ export interface TtsBackendOption {
   /** Soniox requires the language of the input text on every request; the
       other providers infer it from the text. */
   language?: string;
-  modelLockedByEnv?: boolean;
-  freeUntil?: string;
-  freeEnded?: boolean;
 }
 
 export interface TtsBackendInfo {
@@ -36,6 +32,9 @@ export interface TtsBackendInfo {
   options: TtsBackendOption[];
 }
 
+/** A saved or configured id that is no longer offered (Fish Audio, retired
+    2026-12-11) fails this check, so it reads as no choice and the default
+    provider speaks; the saved file is left as it is. */
 export function isTtsBackend(value: unknown): value is TtsBackend {
   return typeof value === "string" && (TTS_BACKENDS as readonly string[]).includes(value);
 }
@@ -77,10 +76,6 @@ export function writeTtsBackendAsync(backend: TtsBackend): Promise<void> {
   return writeChoiceAsync(configFilePath("tts-backend"), `${backend}\n`);
 }
 
-export function writeFishAudioModelAsync(model: FishAudioModel): Promise<void> {
-  return writeChoiceAsync(configFilePath("tts-model-fishaudio"), `${model}\n`);
-}
-
 export function writeTtsVoiceAsync(backend: TtsBackend, voice: string): Promise<void> {
   if (!isTtsVoiceId(voice)) return Promise.reject(new Error("invalid voice id"));
   return writeChoiceAsync(configFilePath(`tts-voice-${backend}`), `${voice}\n`);
@@ -94,14 +89,6 @@ export function readOpenAiApiKey(): string | null {
   return process.env.OPENAI_API_KEY?.trim() || readFile("openai-api-key");
 }
 
-export function readFishAudioApiKey(): string | null {
-  return process.env.FISH_AUDIO_API_KEY?.trim() || readFile("fishaudio-api-key");
-}
-
-export function writeFishAudioModel(model: FishAudioModel): void {
-  writeChoice(configFilePath("tts-model-fishaudio"), `${model}\n`);
-}
-
 export function isTtsVoiceId(value: unknown): value is string {
   return typeof value === "string" && value === value.trim() && value.length > 0 && value.length <= 128 && !/[\p{Cc}\p{Zl}\p{Zp}]|[^\S ]/u.test(value);
 }
@@ -111,9 +98,7 @@ export function writeTtsVoice(backend: TtsBackend, voice: string): void {
   writeChoice(configFilePath(`tts-voice-${backend}`), `${voice}\n`);
 }
 
-export function ttsBackendInfo(now = Date.now(), native = false): TtsBackendInfo {
-  const fishModelEnv = process.env.LLV_TTS_FISHAUDIO_MODEL?.trim();
-  const fishModel = fishModelEnv || readFile("tts-model-fishaudio");
+export function ttsBackendInfo(native = false): TtsBackendInfo {
   const env = process.env.LLV_TTS_BACKEND?.trim().toLowerCase();
   const resolution = native ? null : resolveService("read");
   return {
@@ -151,19 +136,6 @@ export function ttsBackendInfo(now = Date.now(), native = false): TtsBackendInfo
         voice: process.env.LLV_TTS_SONIOX_VOICE?.trim() || readFile("tts-voice-soniox") || "Adrian",
         language: process.env.LLV_TTS_SONIOX_LANGUAGE?.trim() || readFile("tts-language-soniox") || "en",
         cap: 4000,
-      },
-      {
-        id: "fishaudio",
-        voiceList: true,
-        voiceLockedByEnv: Boolean(process.env.LLV_TTS_FISHAUDIO_VOICE?.trim()),
-        available: readFishAudioApiKey() !== null,
-        keyPath: configFilePath("fishaudio-api-key"),
-        model: isFishAudioModel(fishModel) ? fishModel : "s2.1-pro-free",
-        modelLockedByEnv: Boolean(fishModelEnv),
-        voice: process.env.LLV_TTS_FISHAUDIO_VOICE?.trim() || readFile("tts-voice-fishaudio") || "default",
-        cap: 4000,
-        freeUntil: FISH_AUDIO_FREE_UNTIL,
-        freeEnded: fishAudioFreeEnded(now),
       },
     ],
   };

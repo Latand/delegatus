@@ -7,6 +7,7 @@ import { historyDouble } from "./ownerHistory.fixture";
 import { readOwnerHistory, readOwnerGroups, readOwnerGroupMessages } from "./ownerHistory";
 import { CloneDirectory } from "./cloneDirectory";
 import { knownRelay } from "./knownRelays";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import os from "node:os";
 
 const double = await historyDouble();
@@ -16,7 +17,29 @@ let zone: string | null = "Europe/Kyiv";
 let enabled = true;
 let resetCount = 0;
 const ports = { switches: () => ({ owner_tools: enabled }), relays: () => [double.relay], timeZone: () => zone, now: () => now };
-const reset = () => { double.relay.id = `paired-${++resetCount}`; double.state.forced = null; double.state.afterHistoryResponse = null; double.state.admissions = 0; now = Date.parse("2026-10-12T09:00:00Z"); double.state.now = now; zone = "Europe/Kyiv"; enabled = true; };
+const reset = () => { delete double.relay.features; double.relay.id = `paired-${++resetCount}`; double.state.forced = null; double.state.afterHistoryResponse = null; double.state.admissions = 0; now = Date.parse("2026-10-12T09:00:00Z"); double.state.now = now; zone = "Europe/Kyiv"; enabled = true; };
+
+test("A4/A5: negotiated history describes media and current edited text; old pages report their limits", async () => {
+  reset();
+  const old = await readOwnerHistory({ action: "messages", chat: "-101" }, ports);
+  expect(old).toMatchObject({ editsReported: false });
+  const page = await readOwnerGroupMessages(double.relay, "first", "-101", { tz: "Europe/Kyiv" });
+  double.relay.features = ["relay_owner_media"];
+  const message = { ...page.messages[0]!, text: "Current synthetic text", edited_at: "2026-10-12T10:00:00Z",
+    media: { kind: "video", description: null, file_name: "example.mp4", mime_type: "video/mp4", size: 60_000_000,
+      duration: 15, width: 640, height: 480, fetch: "available" } };
+  double.state.forced = { body: { ...page, messages: [message] } };
+  const answer = await readOwnerHistory({ action: "messages", chat: "-101" }, ports);
+  expect(answer).toMatchObject({ available: true, editsReported: true, messages: [{ text: "Current synthetic text",
+    editedAt: message.edited_at, media: { kind: "video", fileName: "example.mp4", mimeType: "video/mp4", size: 60_000_000,
+      duration: 15, width: 640, height: 480, fetch: "available" } }] });
+  expect(double.state.historyVersion).toBe("2");
+  double.relay.features = [];
+  expect(await readOwnerHistory({ action: "messages", chat: "-101" }, ports)).toMatchObject({ messages: [{ media: { fetch: "not_offered" } }] });
+  double.state.forced = { body: { ...page, messages: [{ ...message, extra: "private" }] } };
+  expect(await readOwnerHistory({ action: "messages", chat: "-101" }, ports)).toMatchObject({ reason: "malformed_response" });
+  delete double.relay.features;
+});
 
 test("a supported persisted directory authorizes the existing read through a service-answered clone", async () => {
   reset();
@@ -90,6 +113,58 @@ test("HTTP refusals discard wire bodies, and 429 gates both reads until Retry-Af
   expect(double.state.requests).toBe(before); now += 2000;
   expect(await readOwnerHistory({ action: "groups" }, ports)).toMatchObject({ available: true });
 });
+test("messages retain the clone membership refusal only on HTTP 404", async () => {
+  reset();
+  const input = { action: "messages", chat: "-101" };
+  const body = { error: { code: "not_in_owner_chat", message: "Synthetic private sentinel" } };
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "owner-history-locale-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = sandbox;
+  try {
+    double.state.forced = { status: 404, body };
+    expect(updateOperatorSettings({ locale: "en", source: "chosen" }, "2026-10-12T09:00:00.000Z")?.locale?.value).toBe("en");
+    expect(await readOwnerHistory(input, ports)).toEqual({ available: false, reason: "not_in_owner_chat", retryAfterSeconds: null,
+      note: "The selected Celestia clone is not in this Telegram group. HTTP 404." });
+    expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, "2026-10-12T09:00:01.000Z")?.locale?.value).toBe("uk");
+    expect(await readOwnerHistory(input, ports)).toMatchObject({ reason: "not_in_owner_chat",
+      note: "Обраного клона Celestia немає в цій групі Telegram. HTTP 404." });
+
+    for (const otherBody of [{ error: { code: "not_found" } }, undefined]) {
+      double.state.forced = { status: 404, body: otherBody };
+      expect(await readOwnerHistory(input, ports)).toMatchObject({ available: false, reason: "not_found" });
+    }
+    double.state.forced = { status: 403, body };
+    expect(await readOwnerHistory(input, ports)).toMatchObject({ available: false, reason: "forbidden" });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("groups treat the clone membership code as not_found in the result and diagnostic", async () => {
+  reset();
+  double.state.forced = { status: 404, body: { error: { code: "not_in_owner_chat" } } };
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect(await readOwnerHistory({ action: "groups" }, ports)).toMatchObject({ available: false, reason: "not_found" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    const [line] = warn.mock.calls[0]!;
+    const prefix = "[relay owner-history] ";
+    expect(line).toStartWith(prefix);
+    expect(JSON.parse(line.slice(prefix.length))).toMatchObject({ cause: "not_found", routeKind: "groups", status: 404 });
+  } finally { warn.mockRestore(); }
+});
+
+test.each([
+  ["malformed JSON", { raw: Buffer.from('{"error":') }],
+  ["a non-string code", { body: { error: { code: { toString: null, valueOf: null } } } }],
+] as const)("messages settle as not_found on HTTP 404 with %s", async (_label, response) => {
+  reset();
+  double.state.forced = { status: 404, ...response };
+  expect(await readOwnerHistory({ action: "messages", chat: "-101" }, ports)).toMatchObject({ available: false, reason: "not_found" });
+});
+
 test("strict response schema fails closed", async () => {
   reset(); const base = await readOwnerGroupMessages(double.relay, "first", "-101", { tz: "Europe/Kyiv" });
   for (const body of [{ ...base, extra: true }, { ...base, next_cursor: 12 }, { ...base, messages: [{ ...base.messages[0], file_id: "synthetic" }] }]) {

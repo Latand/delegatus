@@ -1,3 +1,4 @@
+import { requestWorkload } from "@/lib/requestWorkload";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { readRequestBody, requestBodyTooLargeMessage } from "@modelcontextprotocol/sdk/server/requestBody.js";
 import crypto from "node:crypto";
@@ -5,8 +6,8 @@ import type { NextRequest } from "next/server";
 
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
-import { mcpHttpRefusal as refusal } from "./httpResponse";
+import { jsonRpcMessages, TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
+import { mcpHttpRefusal as refusal, MCP_REFUSAL_HEADER, MCP_CHECK_HEADER, MCP_CHECK_PATTERN } from "./httpResponse";
 import { MCP_MAX_REQUEST_BODY_BYTES } from "./inputLimits";
 import { logCallerIdentificationError } from "./callerIdentification";
 
@@ -18,6 +19,8 @@ import {
   MCP_HTTP_CLIENT_ID,
   MCP_TOOL_NAMES,
   taskExecutorFailure,
+  taskExecutorReplyLost,
+  isMutatingMcpTool,
   type McpToolName,
   type McpToolService,
 } from "./server";
@@ -80,9 +83,10 @@ export interface McpHttpDependencies {
 
 const SERVICE_KEY = Symbol.for("llv.mcp.httpService");
 
-/** One tool service per Viewer process, shared by every request. Held on
-    `globalThis` so every bundle that serves the route shares it. */
-function productionService(): Promise<McpToolService> {
+/** One tool service per Viewer process, shared by every request, including
+    the external OAuth endpoint's (`./observer/http.ts`). Held on `globalThis`
+    so every bundle that serves the route shares it. */
+export function productionService(): Promise<McpToolService> {
   const holder = globalThis as typeof globalThis & { [SERVICE_KEY]?: Promise<McpToolService> };
   const existing = holder[SERVICE_KEY];
   if (existing) return existing;
@@ -120,11 +124,6 @@ function inflightKey(capability: string, connectionId: string, requestId: unknow
   return JSON.stringify([capability, connectionId, requestId]);
 }
 
-function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
-  const messages = Array.isArray(body) ? body : [body];
-  return messages.filter((message): message is Record<string, unknown> => Boolean(message) && typeof message === "object");
-}
-
 let testDependencies: McpHttpDependencies | null = null;
 
 /** Test seam: a Next route takes no dependency argument. */
@@ -145,6 +144,8 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
      Neither access credential replaces the launch identity checked below. */
   const crossOrigin = rejectCrossOrigin(request);
   if (crossOrigin) return crossOrigin;
+  const suppliedCheck = request.headers.get(MCP_CHECK_HEADER);
+  const check = suppliedCheck?.length === 36 && MCP_CHECK_PATTERN.test(suppliedCheck) ? suppliedCheck : undefined;
 
   let body: unknown;
   let nativePeer: import("@/lib/processIdentity").ProcessIdentity | undefined;
@@ -197,18 +198,19 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
       ? testDependencies.conversationForCapability(capability)
       : await productionConversationForCapability(capability);
   } catch (error) {
-    logCallerIdentificationError(error, capability);
-    return refusal(503, -32002, "The Viewer could not read its agent registry to identify this caller; retry the call.", { "retry-after": "1" });
+    logCallerIdentificationError(error, capability, "failed", { check });
+    return refusal(503, -32002, "The Viewer could not read its agent registry to identify this caller; retry the call.", { "retry-after": "1", [MCP_REFUSAL_HEADER]: "caller-identification" });
   }
   if (!executorAuthenticates && !conversationId) {
-    return refusal(403, -32001, "This launch capability names no current agent: it is unknown or was rotated by a later launch.");
+    return refusal(403, -32001, "This launch capability names no current agent: it is unknown or was rotated by a later launch.", { [MCP_REFUSAL_HEADER]: "capability-unknown" });
   }
 
   let service: McpToolService;
   try {
     service = await (testDependencies ? testDependencies.service() : productionService());
-  } catch {
-    return refusal(503, -32002, "The Viewer MCP tool service is not available yet; retry the call.");
+  } catch (error) {
+    logCallerIdentificationError(error, capability, "failed", { check, phase: "tool-service" });
+    return refusal(503, -32002, "The Viewer MCP tool service is not available yet; retry the call.", { [MCP_REFUSAL_HEADER]: "tool-service" });
   }
 
   try {
@@ -219,6 +221,13 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
     return refusal(400, -32700, "Parse error: the request body is not JSON.");
   }
   const messages = jsonRpcMessages(body);
+  if (messages.length > 1 && messages.some(message => {
+    if (message.method !== "tools/call") return false;
+    const params = message.params as { name?: unknown; arguments?: { action?: unknown } } | undefined;
+    return params?.name === "recorded_check" && params.arguments?.action === "read";
+  })) {
+    return refusal(400, -32600, "recorded_check receipt reads must be sent outside a JSON-RPC batch.");
+  }
   const connectionId = request.headers.get(CONNECTION_HEADER) ?? "";
   if (connectionId && !CONNECTION_PATTERN.test(connectionId)) {
     return refusal(400, -32600, "The MCP connection identifier is malformed.");
@@ -253,9 +262,15 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
   request.signal.addEventListener("abort", abandon, { once: true });
   if (request.signal.aborted) abandon();
 
+  for (const message of messages) {
+    if (message.method !== "tools/call") continue;
+    const params = message.params as { name?: unknown; arguments?: { conversationId?: unknown } } | undefined;
+    if (typeof params?.name === "string" && (MCP_TOOL_NAMES as readonly string[]).includes(params.name)) {
+      requestWorkload.receivedTool(params.name as McpToolName, nativePeer, conversationId, params.arguments?.conversationId);
+    }
+  }
   // A stateless single-tool POST cannot observe registrations for other tools.
-  // Discovery, batches, unknown names and other protocol methods keep the full
-  // catalog and the SDK's existing error behavior.
+  // Discovery, batches and unknown names keep the SDK catalog.
   const requested = messages.length === 1 && messages[0]?.method === "tools/call"
     ? (messages[0].params as { name?: unknown } | undefined)?.name : undefined;
   const tools = typeof requested === "string" && (MCP_TOOL_NAMES as readonly string[]).includes(requested)
@@ -266,17 +281,27 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
       try {
         // Keep ingress parsing and executor admission on separate loop turns.
         await new Promise<void>(resolve => setImmediate(resolve));
-        return await viewerTaskExecutor().callHttpTool(requested, body, request,
-          nativePeer ? { nativePeer } : unidentified ? { paginationIdentity: connectionId || crypto.randomUUID() } : { capability }, {
-            signal: registered.get(inflightKey(capability, connectionId, messages[0]?.id))?.signal ?? request.signal,
-          });
+        const signal = registered.get(inflightKey(capability, connectionId, messages[0]?.id))?.signal ?? request.signal;
+        const taskCaller = nativePeer ? { nativePeer } : unidentified ? { paginationIdentity: connectionId || crypto.randomUUID() } : { capability };
+        const callOnce = () => requestWorkload.withTool(requested as McpToolName, () => viewerTaskExecutor().callHttpTool(requested, body, request, taskCaller, { signal }));
+        try { return await callOnce(); }
+        catch (error) {
+          /* The executor stopped before its reply. The receipt under the
+             caller's own key answers the same call once more (#3757). */
+          const keyed = typeof (messages[0]?.params as { arguments?: { clientRequestId?: unknown } } | undefined)?.arguments?.clientRequestId === "string";
+          if (!taskExecutorReplyLost(error) || !isMutatingMcpTool(requested as McpToolName) || !keyed || signal.aborted) throw error;
+          return await callOnce();
+        }
       } catch (error) {
         const args = (messages[0]?.params as { arguments?: unknown } | undefined)?.arguments;
         const result = taskExecutorFailure(requested, args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {}, error);
         return Response.json({ jsonrpc: "2.0", id: messages[0]?.id, result: mcpToolResponse(result, textOnly) });
       }
     }
-    server = createViewerMcpServer(service, tools, textOnly);
+    server = createViewerMcpServer({ callTool: (name, args, context) =>
+      (MCP_TOOL_NAMES as readonly string[]).includes(name)
+        ? requestWorkload.withTool(name as McpToolName, () => service.callTool(name, args, context))
+        : service.callTool(name, args, context) }, tools, textOnly);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true,
       maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
     await server.connect(transport);

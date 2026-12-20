@@ -1,10 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { Database } from "bun:sqlite";
-import { initializeStateCollections, SqliteStateCollection, StateSnapshotChangedError } from "./sqliteStateStore";
+import { initializeStateCollections, injectStateWriteFaultForTests, SqliteStateCollection, StatePatchRowBudgetExceededError, StateSnapshotChangedError } from "./sqliteStateStore";
+import { noteStateCommit, setStateFreeBytesProbeForTests, StateDiskFullError, stateWriteHealth } from "./diskFull";
 import { publishHotStateAuthority } from "./hotStateAuthority";
 import { pipelineHostHasLiveWork } from "@/lib/pipelines/hostRetirement";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -12,6 +14,99 @@ import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
 import { assertStateChildSuccess } from "./stateChildResult.fixture";
 
 type Row = { key: string; value: number };
+
+test("a row budget refusal rolls back without marking the disk full", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "row-budget-health-"));
+  const filename = path.join(dir, "state.sqlite");
+  const options = { collection: "probe", schemaVersion: 1, busyMessage: "busy",
+    key: (row: Row) => row.key, decode: (raw: unknown) => raw as Row, clone: structuredClone };
+  let store: SqliteStateCollection<Row> | undefined;
+  setStateFreeBytesProbeForTests(() => 1024 ** 3);
+  try {
+    initializeStateCollections(filename, [{ ...options, migrationId: "row-budget-health", loadRecords: () => [] }]);
+    const collection = store = new SqliteStateCollection<Row>(filename, options);
+    const revision = collection.revision();
+    const row = { key: "uncommitted", value: 1 };
+    assert.throws(() => collection.boundedPatch(1, tx => {
+      tx.put(row);
+      tx.get("ordinary-key-ENOSPC");
+    }), (error: unknown) => error instanceof StatePatchRowBudgetExceededError
+      && error.message === 'state patch row budget exceeded (limit 1, operation 2, probe.get "ordinary-key-ENOSPC")');
+    expect(collection.snapshot()).toEqual([]);
+    expect(collection.revision()).toBe(revision);
+    expect(stateWriteHealth(dir)).toMatchObject({ state: "ok", since: null });
+
+    injectStateWriteFaultForTests({ site: "commit", collection: "probe", times: 1,
+      error: Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" }) });
+    expect(() => collection.boundedPatch(1, tx => tx.put(row))).toThrow(StateDiskFullError);
+    expect(collection.snapshot()).toEqual([]);
+    expect(collection.revision()).toBe(revision);
+    expect(stateWriteHealth(dir)).toMatchObject({ state: "disk-full", since: expect.any(String) });
+  } finally {
+    injectStateWriteFaultForTests(null);
+    setStateFreeBytesProbeForTests(null);
+    noteStateCommit();
+    store?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("warning identity lookup seeks through retained alarms and upgrades an existing store", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "warning-key-"));
+  const filename = path.join(dir, "state.sqlite");
+  type Alarm = { key: string; clientMessageId: string };
+  const options = { collection: "send_failure_notices", schemaVersion: 1, busyMessage: "busy",
+    key: (row: Alarm) => row.key, decode: (raw: unknown) => raw as Alarm, clone: structuredClone };
+  let store: SqliteStateCollection<Alarm> | undefined;
+  try {
+    initializeStateCollections(filename, [{ ...options, migrationId: "warning-key-fixture", loadRecords: () =>
+      Array.from({ length: 1_000 }, (_, index) => ({ key: `alarm-${index}`, clientMessageId: `warning-${index}` })) }]);
+    const peer = new Database(filename);
+    peer.exec("DROP INDEX state_rows_send_failure_message");
+    const metadata = peer.query("SELECT * FROM state_collections").all();
+    const child = Bun.spawn([process.execPath, "--eval", `
+      const { initializeStateCollections } = await import(${JSON.stringify(new URL("./sqliteStateStore.ts", import.meta.url).pathname)});
+      initializeStateCollections(${JSON.stringify(filename)}, [{ collection: "send_failure_notices", schemaVersion: 1,
+        migrationId: "warning-key-fixture", key: row => row.key,
+        loadRecords: () => { throw Error("existing alarms must not be reimported"); } }]);
+    `], { env: process.env, stdout: "pipe", stderr: "pipe" });
+    const [stderr, exit] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    expect(exit, stderr).toBe(0);
+    expect(peer.query("SELECT * FROM state_collections").all()).toEqual(metadata);
+    store = new SqliteStateCollection<Alarm>(filename, options);
+    const query = spyOn(Database.prototype, "query");
+    try {
+      expect(store.sendFailureKeyForMessage("warning-999")).toBe("alarm-999");
+      expect(store.sendFailureKeyForMessage("missing")).toBeNull();
+      expect(store.sendFailureKeyForMessage("warning-999' OR 1=1 --")).toBeNull();
+      const sql = query.mock.calls.map(call => call[0]).find(sql => sql.includes("INDEXED BY state_rows_send_failure_message"))!;
+      const plan = peer.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${sql}`).all("warning-999");
+      expect(plan.some(row => row.detail.includes("SEARCH") && row.detail.includes("state_rows_send_failure_message"))).toBe(true);
+      expect(plan.some(row => row.detail.includes("SCAN"))).toBe(false);
+    } finally { query.mockRestore(); peer.close(); }
+  } finally { store?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("ordering metadata seeks named rows without decoding payloads across edits and deletion", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "row-order-seek-"));
+  const filename = path.join(dir, "state.sqlite");
+  let decoded = 0;
+  const options = { collection: "tasks", schemaVersion: 1, busyMessage: "busy", key: (row: Row) => row.key,
+    decode: (raw: unknown) => { decoded++; return raw as Row; }, clone: structuredClone };
+  let store: SqliteStateCollection<Row> | undefined;
+  try {
+    initializeStateCollections(filename, [{ ...options, migrationId: "order-fixture", loadRecords: () => [{ key: "b", value: 1 }, { key: "a", value: 2 }] }]);
+    store = new SqliteStateCollection<Row>(filename, options);
+    decoded = 0;
+    expect(store.keyMetadata(["a", "b", "missing"])).toEqual(new Map([["a", { order: 1, bytes: 42 }], ["b", { order: 0, bytes: 42 }]]));
+    expect(store.keyMetadata([])).toEqual(new Map());
+    expect(decoded).toBe(0);
+    store.boundedPatch(2, tx => { tx.delete("b"); tx.put({ key: "a", value: 3 }); });
+    decoded = 0;
+    expect(store.keyMetadata(["a", "b"])).toEqual(new Map([["a", { order: 1, bytes: 42 }]]));
+    expect(decoded).toBe(0);
+  } finally { store?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test.each([0, 10_000, 50_000])("active key pages seek past finished history (%s finished rows)", history => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "active-key-page-"));
@@ -232,10 +327,12 @@ test("bounded task project evidence seeks only selected projects and shares the 
       tx.put({ key: "admitted", project: "current", value: 3 });
     });
     expect(decoded).toBe(2);
+    expect(() => store!.boundedPatch(4, tx => tx.taskProjectRows(["current", "old"])))
+      .toThrow('state patch row budget exceeded (limit 4, operation 5, tasks.taskProjectRows "one")');
     expect(() => store!.boundedPatch(5, tx => {
       tx.taskProjectRows(["current", "old"]);
       tx.put({ key: "refused", project: "current", value: 4 });
-    })).toThrow("budget");
+    })).toThrow('state patch row budget exceeded (limit 5, operation 6, tasks.put "refused")');
     expect(store.get("refused")).toBeNull();
     const db = new Database(filename);
     try {
@@ -267,7 +364,7 @@ test("bounded companion writes commit together, rollback together and share a fi
     expect(() => put(2, true)).toThrow("crash after task write");
     expect(first.get("task")).toBeNull();
     expect(second.get("allowance")).toBeNull();
-    expect(() => put(1)).toThrow("budget");
+    expect(() => put(1)).toThrow('state patch row budget exceeded (limit 1, operation 2, second.put "allowance")');
     expect(first.get("task")).toBeNull();
     expect(second.get("allowance")).toBeNull();
     put(2);
@@ -680,4 +777,26 @@ test("paged moves preserve an identical target row under its own key selector", 
     expect(target.get("target-one")).toEqual(row);
     expect(target.revision()).toBe(revision);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a whole-collection snapshot records its copy as named synchronous work", async () => {
+  const { performanceSites, performanceSpans } = await import("@/lib/performanceSpans");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snapshot-copy-"));
+  const filename = path.join(dir, "state.sqlite");
+  const rows: Row[] = Array.from({ length: 40 }, (_, index) => ({ key: `k${index}`, value: index }));
+  let copies = 0;
+  const options = { collection: "send_failure_notices", schemaVersion: 1, busyMessage: "busy",
+    key: (row: Row) => row.key, decode: (raw: unknown) => raw as Row, clone: (row: Row) => { copies++; return structuredClone(row); } };
+  let store: SqliteStateCollection<Row> | undefined;
+  try {
+    initializeStateCollections(filename, [{ ...options, migrationId: "snapshot-copy-v1", loadRecords: () => rows }]);
+    store = new SqliteStateCollection<Row>(filename, options);
+    store.loadReadonly();
+    performanceSpans.clear(); copies = 0;
+    const since = performance.now();
+    expect(store.snapshot()).toEqual(rows);
+    expect(copies).toBe(40);
+    const named = performanceSpans.snapshot(since).records.filter(record => performanceSites[record.site] === "state.copy");
+    expect(named.map(record => ({ kind: record.kind, rows: record.rows, failed: record.failed }))).toEqual([{ kind: "sync", rows: 40, failed: false }]);
+  } finally { store?.close(); performanceSpans.clear(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

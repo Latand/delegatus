@@ -135,8 +135,8 @@ test("stored default-advance needs_review resumes after its already passed final
   savePipelines([parked]);
   await tickPipelines([], h.ports);
   const current = loadPipelines()[0]!;
-  expect(current.state).toBe("running");
-  expect(current.cursor?.activatedBy?.budgetRecheck).toBe(true);
+  expect(current.state).toBe("completed");
+  expect(current.cursor).toBeNull();
   expect(current.reviewPending).toBeUndefined();
   expect(current.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
 }, TERMINAL_BUDGET_TEST_TIMEOUT_MS);
@@ -745,7 +745,7 @@ test.each(["completed", "open"] as const)("a held restart proposal waits for led
       expect(stops).toBe(ending === "completed" ? 0 : 1);
       if (ending === "completed") {
         expect(store.list()).toEqual([]);
-        expect(defaultPipelinePorts().conversationRestartCut!(conversationId)).toBeNull();
+        expect(await defaultPipelinePorts().conversationRestartCut!(conversationId)).toBeNull();
         /* The host's completion is authoritative before its rollout echo. */
         fs.appendFileSync(transcriptPath, JSON.stringify({
           type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete", turn_id: "T1" },

@@ -1,7 +1,8 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { passState, resetPassLedgerForTests } from "@/lib/maintenance/passLedger";
 import { performanceSites, performanceSpans } from "@/lib/performanceSpans";
 
 import { scheduleTranscriptIndex, waitForTranscriptIndexIdleForTests } from "@/lib/search/transcriptFeed";
@@ -11,6 +12,42 @@ import { conversationCatalogSnapshot, replaceConversationCatalog } from "./conve
 import { collectFileScanInWorker, fileScanWorkerEnabled, fileScanWorkerLaunch } from "./fileScanWorker";
 
 const directories: string[] = [];
+let previousState: string | undefined;
+
+beforeEach(() => {
+  previousState = process.env.LLV_STATE_DIR;
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "scanner-ledger-"));
+  directories.push(state);
+  process.env.LLV_STATE_DIR = state;
+});
+
+test("scanner frames cross UTF-8 chunk boundaries and account for each input byte once", async () => {
+  const snapshot = (project: string) => ({ files: [], projectCatalog: [{ project, smt: 0, conversations: 0 }], complete: true });
+  const output = "\n" + JSON.stringify({ type: "resource", snapshot: snapshot("гілка") }) + "\n"
+    + JSON.stringify({ type: "resource", snapshot: snapshot("second") }) + "\n\n"
+    + JSON.stringify({ type: "complete", snapshot: snapshot("complete") }) + "\n";
+  const { directory, workerPath } = fixtureWorker(`
+    process.stdin.resume();
+    process.stdin.on("end", () => {
+      const bytes = Buffer.from(${JSON.stringify(output)});
+      const split = bytes.indexOf(Buffer.from("г")) + 1;
+      process.stdout.write(bytes.subarray(0, split));
+      setTimeout(() => process.stdout.write(bytes.subarray(split)), 15);
+    });
+  `);
+  const resources: string[] = [];
+  performanceSpans.clear();
+  try {
+    const complete = await collectFileScanInWorker({ persist: false, persistIndex: false },
+      partial => resources.push(partial.projectCatalog[0]!.project), {
+        launch: { executable: process.execPath, workerPath }, cwd: directory, transcriptIndexScheduler: () => {},
+      });
+    expect(resources).toEqual(["гілка", "second"]);
+    expect(complete.projectCatalog[0]!.project).toBe("complete");
+    const frames = performanceSpans.snapshot().records.filter(row => performanceSites[row.site] === "scanner.ipc-frame");
+    expect(frames.reduce((sum, row) => sum + row.bytes, 0)).toBe(Buffer.byteLength(output));
+  } finally { performanceSpans.clear(); }
+});
 
 for (const invalid of [false, true]) {
   test(`scanner diagnostics: ${invalid ? "decode refusal" : "successful publication"}`, async () => {
@@ -24,8 +61,10 @@ for (const invalid of [false, true]) {
         launch: { executable: process.execPath, workerPath }, cwd: directory,
         transcriptIndexScheduler: () => {},
       });
-      if (invalid) await expect(result).rejects.toThrow("invalid JSON");
-      else await result;
+      if (invalid) {
+        await expect(result).rejects.toThrow("invalid JSON");
+        expect(passState("file-scan").last?.reason).toBe("invalid-json");
+      } else await result;
       const rows = performanceSpans.snapshot().records.map(row => ({ ...row, name: performanceSites[row.site] }));
       expect(rows.some(row => row.name === "scanner.ipc-frame" && row.kind === "sync")).toBe(true);
       expect(rows.find(row => row.name === "scanner.ipc-decode")).toMatchObject({
@@ -38,6 +77,8 @@ for (const invalid of [false, true]) {
 }
 
 afterEach(() => {
+  if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = previousState;
   for (const directory of directories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -141,7 +182,7 @@ test("registry admission receives only the remaining generation budget after a b
   } finally { clock.mockRestore(); }
 });
 
-test("bootstrap retry exhaustion is capped at three launches in each real process", async () => {
+test("bootstrap exhaustion counts once and survives a restart until the retry deadline", async () => {
   const { directory, workerPath } = fixtureWorker(`
     import fs from "node:fs";
     fs.appendFileSync(new URL("attempts", import.meta.url), "attempt\\n");
@@ -151,6 +192,7 @@ test("bootstrap retry exhaustion is capped at three launches in each real proces
   const parentPath = path.join(directory, "parent.ts");
   fs.writeFileSync(parentPath, `
     import { collectFileScanInWorker } from ${JSON.stringify(path.join(import.meta.dir, "fileScanWorker.ts"))};
+    Date.now = () => Number(process.env.FIXTURE_NOW);
     const delays = [];
     try {
       await collectFileScanInWorker({ persist: false }, undefined, {
@@ -165,12 +207,13 @@ test("bootstrap retry exhaustion is capped at three launches in each real proces
       });
       throw new Error("expected bootstrap refusal");
     } catch (error) {
-      if (!error.message.includes("file scanner worker exited before completion")) throw error;
+      if (error.code !== "FILE_SCAN_INCOMPLETE" && !error.message.includes("file scanner worker exited before completion")) throw error;
       console.log(JSON.stringify(delays));
     }
   `);
-  for (const launches of [3, 6]) {
+  for (const [now, launches, failures] of [[100_000, 3, 1], [129_999, 3, 1], [130_000, 6, 2]] as const) {
     const parent = Bun.spawn([process.execPath, parentPath], {
+      env: { ...process.env, FIXTURE_NOW: String(now) },
       cwd: path.resolve(import.meta.dir, "../../.."), stdout: "pipe", stderr: "pipe",
     });
     const watchdog = setTimeout(() => parent.kill("SIGKILL"), 10_000);
@@ -179,7 +222,11 @@ test("bootstrap retry exhaustion is capped at three launches in each real proces
         new Response(parent.stdout).text(), new Response(parent.stderr).text(), parent.exited,
       ]);
       expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-      expect(JSON.parse(stdout)).toEqual([250, 1_000]);
+      expect(JSON.parse(stdout)).toEqual(now === 129_999 ? [] : [250, 1_000]);
+      resetPassLedgerForTests();
+      expect(passState("file-scan")).toMatchObject({
+        failures, notBefore: failures === 1 ? 130_000 : 190_000, last: { reason: "exit-1", outcome: "failed" },
+      });
       expect(fs.readFileSync(path.join(directory, "attempts"), "utf8").trim().split("\n")).toHaveLength(launches);
     } finally {
       clearTimeout(watchdog);
@@ -222,6 +269,10 @@ test.each(["cancel", "deadline"])("%s during bootstrap backoff prevents another 
   expect(await outcome).toMatchObject(stop === "cancel"
     ? { name: "AbortError" } : { name: "DeadlineExceededError", message: "file scanner worker timed out" });
   expect(timers.filter(timer => timer.active)).toEqual([]);
+  expect(passState("file-scan")).toMatchObject(stop === "cancel"
+    ? { failures: 0, notBefore: null, last: null }
+    : { failures: 0, notBefore: Date.parse(passState("file-scan").last!.at) + 30_000,
+        last: { reason: "timeout", outcome: "time-cap", trigger: "worker" } });
   expect(fs.readFileSync(path.join(directory, "attempts"), "utf8")).toBe("attempt\n");
 });
 
@@ -241,6 +292,78 @@ test.each([undefined, "resource", "complete"])("a non-bootstrap worker failure i
   })).rejects.toThrow("file scanner worker exited before completion");
   expect(fs.readFileSync(path.join(directory, "attempts"), "utf8")).toBe("attempt\n");
 });
+
+test.skipIf(process.platform !== "linux")("a memory kill is recorded and no worker starts until the fixed pause ends", async () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "llv-scan-cap-state-"));
+  const previousState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  const { directory, workerPath } = fixtureWorker(`
+    import fs from "node:fs";
+    fs.writeFileSync("pid", String(process.pid));
+    const held = Array.from({ length: 24 }, () => Buffer.alloc(16 * 1024 ** 2, 7));
+    setInterval(() => held.length, 1000);
+  `);
+  try {
+    await expect(collectFileScanInWorker({ persist: false }, undefined, {
+      launch: { executable: process.execPath, workerPath }, cwd: directory, transcriptIndexScheduler: () => {},
+      memory: { capBytes: 250 * 1024 ** 2, intervalMs: 25 },
+    })).rejects.toThrow("memory cap");
+    const pid = Number(fs.readFileSync(path.join(directory, "pid"), "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    resetPassLedgerForTests();
+    const receipt = passState("file-scan");
+    const capped = Date.parse(receipt.last!.at);
+    expect(receipt.last).toMatchObject({ reason: "memory-cap", outcome: "memory-cap", errors: 1, generation: 1 });
+    expect(receipt.last!.peakRssBytes!).toBeGreaterThan(250 * 1024 ** 2);
+    expect(receipt).toMatchObject({ failures: 0, notBefore: capped + 30_000 });
+    fs.writeFileSync(workerPath, `
+      import fs from "node:fs";
+      fs.appendFileSync(${JSON.stringify(path.join(directory, "launches"))}, "launch\\n");
+      process.stdin.resume();
+      process.stdin.on("end", () => console.log(JSON.stringify({
+        type: "complete", snapshot: { files: [], projectCatalog: [], complete: true }
+      })));
+    `);
+    const launches = () => fs.existsSync(path.join(directory, "launches"))
+      ? fs.readFileSync(path.join(directory, "launches"), "utf8").trim().split("\n").length : 0;
+    // Each probe is a restarted process whose clock reads `at`.
+    const probe = async (at: number) => {
+      const parent = Bun.spawn([process.execPath, "-e", `
+        import { collectFileScanInWorker } from ${JSON.stringify(path.join(import.meta.dir, "fileScanWorker.ts"))};
+        Date.now = () => ${at};
+        try {
+          const scan = await collectFileScanInWorker({ persist: false }, undefined, {
+            launch: { executable: process.execPath, workerPath: ${JSON.stringify(workerPath)} }, timeoutMs: 5000,
+          });
+          console.log(scan.complete ? "complete" : "incomplete");
+        } catch (error) { console.log(error.name); }
+      `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exit] = await Promise.all([
+        new Response(parent.stdout).text(), new Response(parent.stderr).text(), parent.exited,
+      ]);
+      expect(exit, stderr).toBe(0);
+      return stdout.trim();
+    };
+    const ledger = path.join(state, "maintenance", "file-scan.json");
+    for (const legacy of [false, true]) {
+      // The legacy case is the ten-minute wait the previous release saved.
+      fs.writeFileSync(ledger, JSON.stringify(legacy ? { ...receipt, failures: 6, notBefore: capped + 600_000 } : receipt));
+      const before = launches();
+      expect(await probe(capped)).toBe("FileScanIncompleteError");
+      expect(await probe(capped + 29_999)).toBe("FileScanIncompleteError");
+      expect(launches()).toBe(before);
+      expect(await probe(capped + 30_000)).toBe("complete");
+      expect(launches()).toBe(before + 1);
+      resetPassLedgerForTests();
+      expect(passState("file-scan")).toMatchObject({
+        failures: 0, notBefore: null, last: { outcome: "done" },
+      });
+    }
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+    fs.rmSync(state, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("production file scans use the worker boundary and test scans stay direct", () => {
   expect(fileScanWorkerEnabled({ NODE_ENV: "production" })).toBe(true);

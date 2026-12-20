@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import { accountManager, ProjectAccountRefusedError } from "@/lib/accounts/manager";
 import { AccountProjectBindingsUnreadableError, allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
-import { bridgeReportsEnabled, effectiveReportTelegram, reportHeaderName } from "@/lib/projects/settings";
+import { bridgeReportsEnabled, reportHeaderName } from "@/lib/projects/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import { seatTurnProgressing } from "./seatTick";
-import { openSeatAuthIncident, seatAuthAccounts, seatAuthCredentialStamp, seatAuthCredentialChangedAt, seatAuthCredentialsChanged, seatAuthIncidentRecovered, seatAuthNotice } from "./seatAuthIncident";
+import { normalizeSeatAuthTelegramNotice, openSeatAuthIncident, seatAuthAccounts, seatAuthCredentialStamp, seatAuthCredentialChangedAt, seatAuthCredentialsChanged, seatAuthIncidentRecovered, seatAuthNotice } from "./seatAuthIncident";
 import type { SeatAuthIncident } from "./seatAuthIncident";
 import type { SeatTickCheckInput, SeatTickCard } from "./types";
 import type { SeatTickSources } from "./seatTickSources";
@@ -16,12 +16,7 @@ import type { TelegramBotService } from "@/lib/telegram/bot/service";
 
 export interface SeatAuthRecoveryPorts {
   rotate?: typeof executeOrchestratorRotation;
-  telegram?: TelegramBotService["send"];
-}
-
-function telegramRefusedBeforeSend(error: unknown): boolean {
-  return error instanceof Error && "code" in error
-    && ["bot_not_connected", "chat_not_found", "chat_not_allowed", "bot_not_in_chat", "not_enough_rights"].includes(String(error.code));
+  telegram?: TelegramBotService["sendOwnerNotice"];
 }
 
 export function seatAuthRotationKey(id: string): string {
@@ -66,57 +61,43 @@ export async function recoverSeatAuthentication(
     const locale = operatorLocale() === "en" ? "en" : "uk";
     const notice = seatAuthNotice(pending, new Map(accounts.map((row) => [row.id, row.label])),
       allowed ? accounts.filter((row) => !allowed.includes(row.id)).map((row) => row.id) : [], locale, reportHeaderName(input.project, locale));
-    const { renderReport, renderPlain, REPORT_ITEM_MAX_CHARS } = await import("@/lib/bridge/reportRender");
-    const { renderTelegram } = await import("@/lib/bridge/telegramReport");
+    const { renderReport, renderPlain } = await import("@/lib/bridge/reportRender");
     const { recordManagerReport } = await import("@/lib/bridge/service");
-    const { findBridgeReport, scopedReportId, recordBridgeReportTelegram } = await import("@/lib/bridge/store");
+    const { findBridgeReport, scopedReportId } = await import("@/lib/bridge/store");
     const reportClass = pending.rotation.state === "rotated" || pending.recoveredThrough !== undefined ? "status" : "blocked";
-    const items = (paragraph: string): string[] => {
-      const chunks: string[] = [];
-      let chunk = "";
-      for (const word of paragraph.split(/\s+/)) {
-        if (chunk && chunk.length + word.length + 1 > REPORT_ITEM_MAX_CHARS) { chunks.push(chunk); chunk = ""; }
-        chunk += `${chunk ? " " : ""}${word.slice(0, REPORT_ITEM_MAX_CHARS)}`;
-      }
-      if (chunk) chunks.push(chunk);
-      return chunks;
-    };
+    // The bridge may be relayed publicly. Only a fixed status crosses its
+    // ordinary scrub; account labels, provider diagnostics and login actions
+    // belong to the board and the independently verified private owner chat.
     const rendered = renderReport({ class: reportClass, name: "Delegatus", at: new Date(pending.firstFailedAt), locale,
-      timeZone: operatorTimeZone(), summary: notice.summary,
-      // The renderer preserves the decision section when it cuts for size.
-      // Keep the login action there so a long diagnostic cannot crowd it out.
-      sections: { decision: items(notice.action), inProgress: [notice.failure, ...(notice.pool ? [notice.pool] : [])].flatMap(items) } });
-    const destination = effectiveReportTelegram(input.project);
-    const html = renderTelegram(rendered.cut);
+      timeZone: operatorTimeZone(), summary: locale === "en" ? "Seat authentication recovery." : "Відновлення автентифікації сіта." });
     if (activeDrain()) return false;
     const report = bridgeReportsEnabled(input.project)
       ? recordManagerReport({ key: pending.id, origin: { kind: "agent", role: "seat-tick", conversationId: null },
         project: input.project, targetSeatConversationId: pending.conversationId, class: reportClass, at,
-        body: renderPlain(rendered.cut), ...(destination ? { telegram: { chat: destination.chat, html, ...(destination.topicId ? { topicId: destination.topicId } : {}) } } : {}) })
+        body: renderPlain(rendered.cut) })
         ?? findBridgeReport(scopedReportId(input.project, pending.id)) : null;
     let telegram: "sent" | "failed" | "skipped" = "skipped";
-    if (destination) {
-      try {
-        let send = ports.telegram;
-        if (!send) {
-          const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
-          send = service.send.bind(service);
-        }
-        if (activeDrain()) return false;
-        const sent = await send({ conversationId: null, clientRequestId: pending.id, chat: destination.chat,
-          ...(destination.topicId ? { topicId: destination.topicId } : {}), text: html, format: "html", silent: false });
-        telegram = "sent";
-        if (report) recordBridgeReportTelegram(report.id, { state: "sent", at, messageIds: sent.messageIds });
-      } catch (error) {
-        telegram = "failed";
-        if (telegramRefusedBeforeSend(error) && !input.state.authTelegramOwed?.some((notice) => notice.id === pending.id)) {
-          input.state = { ...input.state, authTelegramOwed: [...(input.state.authTelegramOwed ?? []), {
-            id: pending.id, chat: destination.chat, html, ...(destination.topicId ? { topicId: destination.topicId } : {}),
-          }] };
-          persist();
-        }
-        if (report) recordBridgeReportTelegram(report.id, { state: "failed", at, code: error instanceof Error && "code" in error ? String(error.code) : "telegram_failed" });
+    if (!input.state.authTelegramOwed?.some((notice) => notice.id === pending.id)) {
+      input.state = { ...input.state, authTelegramOwed: [...(input.state.authTelegramOwed ?? []), {
+        id: pending.id, audience: "operator", text: notice.body,
+      }] };
+      persist();
+    }
+    try {
+      let send = ports.telegram;
+      if (!send) {
+        const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
+        send = service.sendOwnerNotice.bind(service);
       }
+      if (activeDrain()) return false;
+      const sent = await send({ project: input.project, clientRequestId: pending.id, text: notice.body });
+      telegram = sent ? "sent" : "skipped";
+      if (sent) {
+        input.state = { ...input.state, authTelegramOwed: (input.state.authTelegramOwed ?? []).filter(notice => notice.id !== pending.id) };
+        persist();
+      }
+    } catch (error) {
+      telegram = "failed";
     }
     // Create then resolve a recovered notice: a resolved write alone creates no
     // card, and would erase the board's only evidence that this happened.
@@ -142,33 +123,28 @@ export async function recoverSeatAuthentication(
       persist();
     }
   }
-  const owedTelegram = input.state.authTelegramOwed?.[0];
-  if (owedTelegram && !activeDrain()) {
-    let settled = false;
-    let sent: Awaited<ReturnType<NonNullable<SeatAuthRecoveryPorts["telegram"]>>> | undefined;
-    let failure: unknown;
-    try {
-      let send = ports.telegram;
-      if (!send) {
-        const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
-        send = service.send.bind(service);
-      }
-      if (!activeDrain()) {
-        sent = await send({ conversationId: null, clientRequestId: owedTelegram.id, chat: owedTelegram.chat,
-          ...(owedTelegram.topicId ? { topicId: owedTelegram.topicId } : {}), text: owedTelegram.html, format: "html", silent: false });
-        settled = true;
-      }
-    } catch (error) { failure = error; settled = !telegramRefusedBeforeSend(error); }
-    if (settled) {
-      const { findBridgeReport, scopedReportId, recordBridgeReportTelegram } = await import("@/lib/bridge/store");
-      const report = findBridgeReport(scopedReportId(input.project, owedTelegram.id));
-      if (report) recordBridgeReportTelegram(report.id, sent
-        ? { state: "sent", at, messageIds: sent.messageIds }
-        : { state: "failed", at, code: failure instanceof Error && "code" in failure ? String(failure.code) : "telegram_failed" });
-      if (sent && incident?.id === owedTelegram.id && incident.notice) incident.notice.telegram = "sent";
-      input.state = { ...input.state, authTelegramOwed: input.state.authTelegramOwed?.filter((notice) => notice.id !== owedTelegram.id) };
-      persist();
+  const telegramQueue = input.state.authTelegramOwed;
+  if (telegramQueue?.length && !activeDrain()) {
+    // The SQLite state can contain notice rows from before private routing.
+    const owedTelegram = normalizeSeatAuthTelegramNotice(telegramQueue[0]);
+    let settled = owedTelegram === null;
+    if (owedTelegram) {
+      try {
+        let send = ports.telegram;
+        if (!send) {
+          const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
+          send = service.sendOwnerNotice.bind(service);
+        }
+        if (!activeDrain()) {
+          const sent = await send({ project: input.project, clientRequestId: owedTelegram.id, text: owedTelegram.text });
+          settled = sent !== null;
+          if (sent && incident?.id === owedTelegram.id && incident.notice) incident.notice.telegram = "sent";
+        }
+      } catch { settled = false; }
     }
+    if (settled) input.state = { ...input.state, authTelegramOwed: telegramQueue.slice(1) };
+    else if (owedTelegram) input.state = { ...input.state, authTelegramOwed: [...telegramQueue.slice(1), owedTelegram] };
+    if (settled || owedTelegram) persist();
   }
   const outcome = seat && !seatTurnProgressing(seat) ? await sources.seatTurnOutcome?.(seat.conversationId) ?? null : null;
   const credentialScope = seat ? `seat-auth-baseline:${input.project}:${seat.seatEpoch}` : null;
@@ -295,7 +271,7 @@ export async function recoverSeatAuthentication(
     };
     try {
       choice = incident.accountId ? accountManager.resolveProjectSpawn(incident.engine, {
-        project: input.project, model: current.model ?? undefined, unavailableIds: [incident.accountId],
+        project: input.project, model: current.model ?? undefined, unavailableIds: [incident.accountId], ranking: "seat-recovery",
       }) : null;
     } catch (error) { refused(error); choiceFailed = true; }
     if (choice?.kind === "available" && choice.account.accountId !== incident.accountId) {
@@ -313,13 +289,17 @@ export async function recoverSeatAuthentication(
           handoffNotes: `Automatic rotation after authentication failure on ${incident.engine} account ${failedLabel}`,
         }, undefined, null, {
           autonomous: true,
+          // An accepted launch seats provisionally, so its launch credential
+          // baseline and rollback carry the incident until it materializes.
+          automaticReplacement: { conversationId: incident.conversationId, seatEpoch: incident.seatEpoch, recheckCapacity: true, capacityPolicy: "headroom",
+            provisional: true },
           assertAccount: (accountId) => {
             if (accountId !== targetAccountId) throw new Error("automatic authentication recovery target changed");
             // A target selected before the handoff is still an automatic pick.
             // Restrict the shared capacity selector to it at each admission.
             const admitted = accountManager.resolveProjectSpawn(incident!.engine, {
               project: input.project, model: current.model ?? undefined,
-              unavailableIds: seatAuthAccounts(incident!.engine).filter((row) => row.id !== accountId).map((row) => row.id),
+              requestedId: accountId, requireCapacity: true, ranking: "seat-recovery",
             });
             if (admitted.kind !== "available") throw new ProjectAccountRefusedError(admitted, incident!.engine, input.project);
             if (admitted.account.accountId !== accountId) throw new Error("automatic authentication recovery target changed");
@@ -329,6 +309,7 @@ export async function recoverSeatAuthentication(
           incident.rotation.state = "held";
           return `${incident.id}: held`;
         }
+        if (result.body.code === "rotation_launch_pending") return `${incident.id}: launch pending`;
         if (result.status === 409 && (result.body.code === "incumbent_changed" || sources.seatFor(input.project).active?.seatEpoch !== incident.seatEpoch)) {
           close(); return null;
         }
@@ -357,5 +338,6 @@ export async function recoverSeatAuthentication(
     close();
     if (!incident) return recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, ports);
   }
-  return `${incident.id}: ${incident.rotation.state}`;
+  return incident.rotation.state === "none-allowed" ? `${incident.id}: no other allowed account has capacity`
+    : `${incident.id}: ${incident.rotation.state}`;
 }

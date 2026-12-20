@@ -13,7 +13,7 @@ import { reserveChainConversation, releaseConversation } from "./conversations";
 import { capacityWaiters, declineHeldRelayRequests } from "./hold";
 import { setRelaySwitch } from "./switches";
 import { requestSchema } from "./protocol";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { readAnswerRecord } from "./answers";
 import { startTestRelay } from "./testRelay";
 
@@ -31,7 +31,7 @@ const command = path.join(root, "answer-stub");
 fs.writeFileSync(command, `#!/usr/bin/env bun\nconst a=process.argv;await Bun.stdin.text();console.log(JSON.stringify({type:'thread.started',thread_id:crypto.randomUUID()}));await Bun.write(a[a.indexOf('--output-last-message')+1], JSON.stringify({action:'reply',text:'Done',reply_to:'m1'}));`); fs.chmodSync(command, 0o700);
 function paired(api_base: string): PairedRelay {
   return { id: "hold-relay", origin: api_base.replace(/\/v1$/, ""), api_base, name: "Test", description: "Test", credential: "x".repeat(43),
-    features: ["progress_steps"], owner: { namespace: "test", id: "owner", display_name: "Owner", handle: null }, pairedAt: new Date().toISOString(),
+    features: ["progress_steps"], owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null }, pairedAt: new Date().toISOString(),
     paused: false, limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
     targets: [{ id: "target_1", name: "Target", answered_by: "install", fallback: "none", enabled: true, engine: "codex", model: "gpt-6-sol", effort: "low", project: null, concurrency: 1, hardCapMinutes: 1, memberLimitPerHour: 0 }] };
 }
@@ -61,7 +61,7 @@ test("two owner chains in one chat run together; a reply waits for only its chai
   const ports: import("./ownerRun").OwnerRunPorts = {
     launch: async () => { launches++; return { status: 202, body: { conversationId: `conversation_parallel_${launches}` } }; },
     continue: async turn => { sends++; return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: "Done" }; },
+    observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: relayReply("Done") }; },
     stop: async () => {}, pollMs: 1,
   };
   const wait = async (predicate: () => boolean) => { const until = Date.now() + 5000; while (!predicate() && Date.now() < until) await Bun.sleep(10); expect(predicate()).toBe(true); };
@@ -213,13 +213,18 @@ for (const outcome of ["no_capacity", "member_limit"] as const) test(`${outcome}
     if (outcome === "member_limit") expect(await runClaimedRequest(relay, claim(`${outcome}-used`), undefined, { command })).toMatchObject({ outcome: "answered" });
     else accountManager.resolveHeadlessSpawn = (() => ({ kind: "exhausted", resetsAt: Math.floor(Date.now() / 1000) + 60 })) as typeof previous;
     writeDrain(drainFile(), { id: "early-outcome", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
-    const started = performance.now();
-    expect(await runClaimedRequest(relay, claim(`${outcome}-early`), undefined, { command })).toMatchObject({ outcome: "declined", reason: outcome });
-    expect(performance.now() - started).toBeLessThan(500);
+    await expectDeclineWithoutHold(
+      relay, claim(`${outcome}-early`), outcome,
+    );
     releaseDrain(drainFile(), "early-outcome"); accountManager.resolveHeadlessSpawn = previous;
     reserveRun(blocker(relay, "recheck-blocker"));
     const held = claim(`${outcome}-recheck`, 20000);
-    if (outcome === "member_limit") held.input.requester.key = "another-member";
+    if (outcome === "member_limit") {
+      // Another member's request: that member is both the requester and the trigger's author.
+      held.input.requester.key = "another-member";
+      Object.assign(held.input, { conversation: held.input.conversation.map(message => message.id === held.input.respond_to
+        ? { ...message, author: { ...message.author, key: "another-member" } } : message) });
+    }
     const pending = runClaimedRequest(relay, held, undefined, { command });
     await Bun.sleep(200);
     if (outcome === "no_capacity") accountManager.resolveHeadlessSpawn = (() => ({ kind: "unavailable" })) as typeof previous;
@@ -358,3 +363,14 @@ test("demotion sends one explicit busy attempt and respects its own bounded exit
     expect(await pending).toMatchObject([{ outcome: "declined", reason: "busy" }, { outcome: "declined", reason: "busy" }]);
   } finally { releaseDrain(drainFile(), "demotion"); await pending; await server.close(); }
 }, 10000);
+
+async function expectDeclineWithoutHold(relay: PairedRelay, request: ReturnType<typeof claim>, reason: "no_capacity" | "member_limit") {
+  const enterHold = spyOn(await import("./hold"), "enterRelayHold");
+  try {
+    const result = await runClaimedRequest(relay, request, undefined, { command });
+    expect(result).toMatchObject({ outcome: "declined", reason });
+    expect(enterHold).not.toHaveBeenCalled();
+  } finally {
+    enterHold.mockRestore();
+  }
+}

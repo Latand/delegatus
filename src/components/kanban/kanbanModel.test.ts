@@ -15,7 +15,7 @@ import { createTaskWorkflowProjector, projectTaskWorkflows } from "@/components/
 import { buildPhoneKanban } from "@/components/mobile/phoneKanbanModel";
 
 import { conversationIdentity } from "@/lib/accounts/identity";
-import { buildKanbanModel, createKanbanModel, cardHasLiveWork, holdsOnlyDrafts, KANBAN_STATUSES, summarizePipeline, taskReasonFiltersOfCard, workingStageConversations, type KanbanCard, type KanbanModelInput } from "./kanbanModel";
+import { buildKanbanModel, createKanbanModel, cardHasLiveWork, holdsOnlyDrafts, KANBAN_STATUSES, summarizePipeline, taskReasonFiltersOfCard, timelineGroup, workingStageConversations, type KanbanCard, type KanbanModelInput } from "./kanbanModel";
 import { pipelineProgress } from "./PipelineSection";
 import { translate, type TFunction } from "@/lib/i18n";
 
@@ -186,7 +186,12 @@ test("member clock reuse preserves attention and activity boundaries in both tim
     }
   }
   expect(build(view)).toEqual(buildKanbanModel(view));
-  expect(build({ ...view, now: NOW + 1800 }).columns.assigned.cards.find(card => card.id === "task:t733")?.needsYou).toBe(true);
+  /* A stuck delivery stays the card's reason inside its window and owes the operator no answer. */
+  const stuck = build({ ...view, now: NOW + 1800 }).columns.assigned.cards.find(card => card.id === "task:t733");
+  expect(stuck?.reasons.map(reason => reason.kind)).toEqual(["delivery"]);
+  expect(stuck?.needsYou).toBe(false);
+  /* The Overview keeps it in view, named by its fault. */
+  expect(cardHasLiveWork(stuck!)).toBe(true);
   expect(build({ ...view, now: NOW + 7201 }).columns.assigned.cards.find(card => card.id === "task:t731")?.needsYou).toBe(false);
 });
 
@@ -544,6 +549,41 @@ test("cached pipeline summaries follow clock demotion, changed work and lane edi
    boundary nor an agent-work stamp yet, so the card counted no agent work at
    all and fell below a card whose agents had been quiet for minutes. The
    field values are the board's; the ids and titles are invented. */
+/* A lane paused a day ago whose running Codex attempt lost its host at the
+   pause: the transcript still ends on an open turn. The card must not say
+   «Working · 1» for it; only a host proven running is work in a paused lane. */
+test("a paused lane's stage conversation counts as working only while its host is proven running", () => {
+  const openTurn = { activity: "live" as const, lastTurn: { startedAt: (NOW - 90_000) * 1000, endedAt: null }, engine: "codex" as const };
+  const cardOf = (state: string, extra: Partial<FileEntry>) => {
+    const stageFile = file(611, { ...openTurn, ...extra });
+    const lane = { ...buildingLane("p-paused", "t-paused", { conversationId: stageFile.conversationId, agentPath: stageFile.path, startedAt: iso(NOW - 90_000) }),
+      state, ...(state === "paused" ? { pausedAt: iso(NOW - 72_000) } : {}) } as unknown as Pipeline;
+    const board = model([task("t-paused", "assigned")], [stageFile], { pipelines: [lane] });
+    const card = board.columns.assigned.cards.find((entry) => entry.task?.id === "t-paused")!;
+    return { card, board, glyph: card.pipelines[0]!.chips.find((chip) => chip.stage.id === "build")!.motion };
+  };
+
+  /* Host gone (no process), and a host the pause killed: neither is work. */
+  for (const proc of [null, "killed"] as const) {
+    const { card, board, glyph } = cardOf("paused", { proc, pid: null });
+    expect(card.working).toBe(0);
+    expect(card.members.every((member) => !member.working)).toBe(true);
+    expect(card.motion).toMatchObject({ key: "waiting", reason: "paused" });
+    expect(board.columns.assigned.working).toBe(0);
+    expect(["still", "waiting"]).toContain(glyph);
+  }
+
+  /* A paused lane whose agent really still runs keeps saying so. */
+  const alive = cardOf("paused", { proc: "running", pid: 4_611 });
+  expect(alive.card.working).toBe(1);
+  expect(alive.card.motion.key).toBe("working");
+
+  /* The rule is the paused lane's: a running lane reads the transcript as before. */
+  const running = cardOf("running", { proc: null, pid: null });
+  expect(running.card.working).toBe(1);
+  expect(running.card.motion.key).toBe("working");
+});
+
 test("a card whose stage agent is working comes first even while its row carries no agent-work stamp", () => {
   const building = file(301, {
     activity: "live", activityReason: "turn_evidence_working", proc: "running", pid: 4_301, mtime: NOW - 114,
@@ -671,14 +711,15 @@ test("the Stopped divider and the header count the same cards: stopped work nobo
   expect(model(tasks, [quiet, lately]).columns.inbox.stopped).toBe(0);
 });
 
-test("a card worked two minutes ago stands above a needs-you card parked two days ago, in Assigned and in Done", () => {
+test("a card worked two minutes ago stands above a card whose lane parked two days ago, in Assigned and in Done", () => {
   const worked = file(511, { lastAgentWorkAt: (NOW - 120) * 1000, mtime: NOW - 120 });
   for (const status of ["assigned", "done"] as const) {
     const tasks = [task("parked", status, [], { updatedAt: iso(NOW - 10) }), task("worked", status, [worked.path], { updatedAt: iso(NOW - 5 * DAY) })];
     const board = model(tasks, [worked], { pipelines: [decisionLane("lane-parked", "parked", 2 * DAY)] });
     const cards = board.columns[status].cards;
     expect(cards.map((card) => card.task!.id)).toEqual(["worked", "parked"]);
-    expect(cards[1]!.motion.key).toBe("needs-you");
+    /* A parked lane is its seat's: the card does not wait on the operator. */
+    expect(cards[1]!.motion.key).not.toBe("needs-you");
   }
 });
 
@@ -1033,7 +1074,7 @@ test("a conversation with no recorded task is a card of its own under Not on a t
 });
 
 test("a hidden group leaves its column for the hidden list, a resurfaced one comes back with its reason, and no task is lost", () => {
-  const files = [file(1, { pendingQuestion: { kind: "question", toolUseId: "tool", transcriptPath: "/fixture/conversation-1.jsonl", pid: 1, paneTarget: null, askedAt: "2026-09-14T12:30:00.000Z" } as never }), file(2), file(3), file(4), file(5)];
+  const files = [file(1, { pendingQuestion: { kind: "question", toolUseId: "tool", transcriptPath: "/fixture/conversation-1.jsonl", pid: 1, askedAt: "2026-09-14T12:30:00.000Z" } as never }), file(2), file(3), file(4), file(5)];
   const hiddenAt = "2026-09-14T12:00:00.000Z";
   const snapshot = (paths: readonly string[]) => paths.flatMap((path) => [path, `conversation_fixture_${path.match(/(\d+)/)![1]}`]).sort();
   const tasks = [
@@ -1172,7 +1213,7 @@ test("a launched card whose turn ended keeps its place under the agent being rea
 
 
 test("a launched card with its reader open stands first when no other card is read, above a card worked more recently", () => {
-  const asking = file(1, { pendingQuestion: { kind: "question", toolUseId: "tool", transcriptPath: "/fixture/conversation-1.jsonl", pid: 1, paneTarget: null, askedAt: "2026-09-14T12:30:00.000Z" } as never, mtime: NOW - 3_000, lastAgentWorkAt: (NOW - 100) * 1000 });
+  const asking = file(1, { pendingQuestion: { kind: "question", toolUseId: "tool", transcriptPath: "/fixture/conversation-1.jsonl", pid: 1, askedAt: "2026-09-14T12:30:00.000Z" } as never, mtime: NOW - 3_000, lastAgentWorkAt: (NOW - 100) * 1000 });
   const launchedFile = file(2, { mtime: NOW - 1 });
   const tasks = [task("asking", "assigned", [asking.path]), task("launched", "assigned", [launchedFile.path])];
   const files = [asking, launchedFile];
@@ -1456,9 +1497,10 @@ test("a seat conversation no task holds draws no Not-on-a-task card either (#184
   expect(unread.unlinked.length).toBe(2);
 });
 
-/* #1938: a lane parked in needs_review makes its card ask for the operator,
-   and the card's progress sentence names the verdict and both heads. */
-test("a needs_review lane's card needs the operator and says the last review failed on an unreviewed head (#1938)", () => {
+/* #1938: a lane parked in needs_review says the verdict and both heads in the
+   card's progress sentence; its stop is its seat's, so the card asks nothing
+   of the operator («Needs you» holds forms only, operator 2026-12-04). */
+test("a needs_review lane's card says the last review failed on an unreviewed head and needs nobody (#1938)", () => {
   const en = ((key: string, params?: Record<string, string | number>) => translate("en", key as never, params)) as TFunction;
   const parked = linkedPipeline("p-review", [{ state: "passed" }], {
     state: "needs_review",
@@ -1473,16 +1515,18 @@ test("a needs_review lane's card needs the operator and says the last review fai
   const bands = buildTaskBands(layout([]), { tasks, projection, untitled: "Untitled task" });
   const card = buildKanbanModel({ bands, tasks, pipelines: [parked], projection, files: [], flows: [], now: NOW })
     .columns.assigned.cards.find((candidate) => candidate.task?.id === "sorted")!;
-  expect(card.needsYou).toBe(true);
+  expect(card.needsYou).toBe(false);
+  expect(card.reasons).toEqual([]);
   const summary = card.pipelines[0]!;
   expect(pipelineProgress(en, summary, (stage) => stage.id))
     .toBe("needs review · last review fail on aaaaaaaa · current head bbbbbbbb unreviewed");
 });
 
 /* docs/design/needs-attention.md §4: a card names why it needs the operator,
-   and what someone cleared, from the same reason model the phone reads. */
+   and what someone cleared, from the same reason model the phone reads. A
+   lane's stop is not among them: it goes to its project's seat. */
 test("a card lists its reasons oldest first and keeps what was cleared, with who cleared it", () => {
-  const asked = (path: string, askedAt: string) => ({ kind: "question", toolUseId: `tool-${path}`, transcriptPath: path, pid: 1, paneTarget: null, askedAt }) as never;
+  const asked = (path: string, askedAt: string) => ({ kind: "question", toolUseId: `tool-${path}`, transcriptPath: path, pid: 1, askedAt }) as never;
   const questioner = file(301, { pendingQuestion: asked("/fixture/conversation-301.jsonl", "2026-09-14T12:30:00.000Z") });
   const cleared = file(302, {
     pendingQuestion: asked("/fixture/conversation-302.jsonl", "2026-09-14T12:00:00.000Z"),
@@ -1501,7 +1545,6 @@ test("a card lists its reasons oldest first and keeps what was cleared, with who
 
   expect(card.needsYou).toBe(true);
   expect(card.reasons.map((need) => [need.subject, need.kind, need.key])).toEqual([
-    ["pipeline", "lane-decision", "pipeline:p-parked"],
     ["conversation", "question", "tool-/fixture/conversation-301.jsonl"],
   ]);
   expect(card.cleared.map((entry) => [entry.need.key, entry.by.kind])).toEqual([["tool-/fixture/conversation-302.jsonl", "manager"]]);
@@ -1513,7 +1556,7 @@ test("a card lists its reasons oldest first and keeps what was cleared, with who
   expect(result.columns.assigned.needsYou).toBe(1);
 });
 
-test("a lane cleared on the phone no longer marks the desktop card, and comes back once it moves", () => {
+test("a parked lane never marks its card, cleared or not, before or after it moves", () => {
   const parkedAt = "2026-09-14T11:30:00.000Z";
   const lane = (dismissedAt: string | null, completedAt = parkedAt) => linkedPipeline("p-hidden", [{ state: "failed", startedAt: "2026-09-14T11:00:00.000Z", completedAt }], {
     state: "needs_decision",
@@ -1523,16 +1566,16 @@ test("a lane cleared on the phone no longer marks the desktop card, and comes ba
     dismissedBy: dismissedAt ? { kind: "operator", surface: "phone" } : undefined,
   } as unknown as Partial<Pipeline>);
   const cardOf = (pipeline: Pipeline) => model([task("t-hidden", "assigned")], [], { pipelines: [pipeline] }).columns.assigned.cards.find((entry) => entry.task?.id === "t-hidden")!;
-
-  expect(cardOf(lane(null)).needsYou).toBe(true);
-  const hidden = cardOf(lane("2026-09-14T11:45:00.000Z"));
-  expect(hidden.needsYou).toBe(false);
-  expect(hidden.reasons).toEqual([]);
-  expect(hidden.cleared.map((entry) => [entry.need.kind, entry.by])).toEqual([["lane-decision", { kind: "operator", surface: "phone" }]]);
-  /* A round ended after the dismissal: a decision nobody cleared. */
-  const moved = cardOf(lane("2026-09-14T11:45:00.000Z", "2026-09-14T12:15:00.000Z"));
-  expect(moved.needsYou).toBe(true);
-  expect(moved.cleared).toEqual([]);
+  /* «Needs you» holds forms only (operator, 2026-12-04): the stop is its seat's. */
+  for (const card of [cardOf(lane(null)), cardOf(lane("2026-09-14T11:45:00.000Z")), cardOf(lane("2026-09-14T11:45:00.000Z", "2026-09-14T12:15:00.000Z"))]) {
+    expect(card.needsYou).toBe(false);
+    expect(card.motion.key).not.toBe("needs-you");
+    expect(card.reasons).toEqual([]);
+    expect(card.cleared).toEqual([]);
+  }
+  const board = model([task("t-hidden", "assigned")], [], { pipelines: [lane(null)] });
+  expect(board.columns.assigned.needsYou).toBe(0);
+  expect(board.totals.needsYou).toBe(0);
 });
 
 /* Task priority: the Inbox takes work of the last three days first, then high
@@ -1895,4 +1938,22 @@ test("a warm unchanged host-gone row loses its working count at the grace deadli
   const later = { ...input, now: NOW + 60 };
   expect(build(later)).toEqual(buildKanbanModel(later));
   expect(build(later).columns.assigned.working).toBe(0);
+});
+
+test("the chart's group is the kanban's own working count, then the operator's queue, then the board's three-day span", () => {
+  const nowMs = 1_800_000_000_000;
+  const span = 3 * 24 * 60 * 60 * 1000;
+  const card = (working: number, motion: string, workingSinceMs: number | null, lastAgentWorkAtMs: number) =>
+    ({ working, motion: { key: motion }, workingSinceMs, lastAgentWorkAtMs }) as unknown as KanbanCard;
+  expect(timelineGroup(card(2, "working", nowMs - 1000, nowMs - 1000), nowMs)).toBe("working");
+  // A live agent keeps the card on top even while it also waits for the operator.
+  expect(timelineGroup(card(1, "needs-you", nowMs - 1000, nowMs), nowMs)).toBe("working");
+  // The operator's queue stays his however long it has stood.
+  expect(timelineGroup(card(0, "needs-you", null, nowMs - 30 * span), nowMs)).toBe("needs-you");
+  // Work in flight without a live agent (a lane between turns) stands, recently.
+  expect(timelineGroup(card(0, "working", nowMs - 5000, 0), nowMs)).toBe("still");
+  expect(timelineGroup(card(0, "stopped", null, nowMs - span + 1), nowMs)).toBe("still");
+  expect(timelineGroup(card(0, "stopped", null, nowMs - span), nowMs)).toBe("still");
+  expect(timelineGroup(card(0, "stopped", null, nowMs - span - 1), nowMs)).toBe("still-long");
+  expect(timelineGroup(card(0, "waiting", null, 0), nowMs)).toBe("still-long");
 });

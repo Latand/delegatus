@@ -452,6 +452,19 @@ test("rotate_orchestrator over a STALE seat leaves the core rebuild to the route
   expect(posts[0]!.body).not.toHaveProperty("keepIncumbentMandate");
 });
 
+test("rotate_orchestrator with closeStuckIntent posts only the close to the rotate route and rotates nothing", async () => {
+  seatActive("proj-a", SEATED_ID, null, ORCHESTRATOR_PROMPT_VERSION);
+  const { posts, control } = controlStub({ "/api/orchestrator/rotate": { ok: true, closed: true, seat: { seatEpoch: 4 } } });
+  const closeStuckIntent = { clientRequestId: "seat-autorotate-held", seatEpoch: 4, reason: "Its launch was never sent." };
+  const result = await bindingsWith(control).rotate_orchestrator({ clientRequestId: "close-stuck", project: "proj-a", closeStuckIntent,
+    mandate: "not part of a close" }) as Record<string, unknown>;
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({ pathname: "/api/orchestrator/rotate", body: { project: "proj-a", closeStuckIntent } });
+  expect(posts[0]!.body).not.toHaveProperty("mandate");
+  expect(posts[0]!.body).not.toHaveProperty("clientRequestId");
+  expect(result).toMatchObject({ project: "proj-a", closed: true, replayed: false, seat: { seatEpoch: 4 } });
+});
+
 test("rotate_orchestrator over a current seat leaves default selection to the route (#1452)", async () => {
   seatActive("proj-a", SEATED_ID, null, ORCHESTRATOR_PROMPT_VERSION);
   const { posts, control } = controlStub({ "/api/orchestrator/rotate": { ok: true } });
@@ -618,6 +631,18 @@ for (const tool of ["create_orchestrator", "rotate_orchestrator", "ask_orchestra
       expect(original).toMatchObject(uncertain ? { ok: false, details: { outcome: "unknown", nextAction: "original-key-lookup" } } : { ok: true });
       if (changedName === "renamed") projects[0]!.displayName = "Renamed project";
       else projects.push({ project: "project-b", displayName: "Example project" });
+      if (tool === "rotate_orchestrator" && uncertain) {
+        // An unsettled rotation asks the Viewer again, under the canonical
+        // project and key of the first call, whatever the name means now.
+        expect(await service.callTool(tool, args)).toEqual(original);
+        expect(posts.map(post => post.body)).toEqual([
+          { project: "project-a", clientRequestId: args.clientRequestId },
+          { project: "project-a", clientRequestId: args.clientRequestId },
+        ]);
+        expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+        expect(posts).toHaveLength(2);
+        return;
+      }
       expect(await service.callTool(tool, args)).toEqual({ ...original, replayed: true });
       expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
       expect(posts).toHaveLength(1);
@@ -930,6 +955,30 @@ test("unknown and ambiguous bridge projects refuse before receipt access or deli
   expect(posts).toEqual([]);
 });
 
+test("a relay refusal's failed condition reaches the tool's answer, and a malformed one does not", async () => {
+  let reason: unknown = "recipient_seat_changed";
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    return new URL(request.url).pathname === "/api/orchestrator/seat"
+      ? Response.json({ ok: true, seat: { conversationId: SEATED_ID } })
+      : Response.json({ error: "orchestrator_relay_refused", code: "orchestrator_relay_refused", reason, admission: "refused" }, { status: 409 });
+  } });
+  const previousUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
+  try {
+    const { service } = projectService(productionViewerControlDependencies());
+    const named = await service.callTool("send_message_to_orchestrator", { clientRequestId: "refused-with-reason", project: "Example project", text: "status?" });
+    expect(named).toMatchObject({ ok: false, code: "orchestrator_relay_refused", details: { status: 409, reason: "recipient_seat_changed" } });
+    reason = "Free text is not a reason";
+    const unnamed = await service.callTool("send_message_to_orchestrator", { clientRequestId: "refused-with-text", project: "Example project", text: "status?" });
+    expect(unnamed).toMatchObject({ ok: false, code: "orchestrator_relay_refused" });
+    expect((unnamed as { details?: { reason?: unknown } }).details?.reason).toBeUndefined();
+  } finally {
+    if (previousUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = previousUrl;
+    await server.stop(true);
+  }
+});
+
 test("a definite message refusal after seat creation preserves both the cause and created recipient", async () => {
   const posts: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
@@ -1085,7 +1134,7 @@ test("owner relay admits orchestrator messages only while its recorded run and s
   const run = { requestId: "owner_request", relayId: "relay", targetId: "target", conversationId: caller,
     ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid), childPid: null, childIdentity: null,
     ownerTurn: { request: { text: "Hand this request to the seat", requestText: null } } };
-  const store = { v: 1, relays: [{ id: "relay", paused: false, targets: [{ id: "target", enabled: true, ownerTier: true }] }] };
+  const store = { v: 1, relays: [{ id: "relay", paused: false, owner: { namespace: "telegram", id: "101" }, targets: [{ id: "target", enabled: true, ownerTier: true, project: null }] }] };
   const ledger = (runs: unknown[]) => writeRelayFile(externalRelayFile("runs"), { v: 1, runs });
   writeRelayFile(externalRelayFile("relays"), store);
   ledger([]);

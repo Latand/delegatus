@@ -56,13 +56,14 @@ test("restart replaces an interrupted initial clone with a validated mirror", as
   expect(networkTimeouts).toEqual([25_000, 25_000, 25_000]);
 });
 
-function resolver(objects: Record<string, string>) {
+function resolver(objects: Record<string, string | Error>) {
   const queries: string[] = [];
   let ensured = 0;
   const run = async (argv: string[]): Promise<string> => {
     const query = argv.at(-1)!;
     queries.push(query);
     const resolved = objects[query];
+    if (resolved instanceof Error) throw resolved;
     if (resolved === undefined) throw new Error("fatal: Needed a single revision");
     return resolved;
   };
@@ -71,7 +72,8 @@ function resolver(objects: Record<string, string>) {
 
 test("a canonical branch ref resolves to the tip commit the mirror holds", async () => {
   const tip = "a".repeat(40);
-  const fixture = resolver({ "refs/heads/main^{commit}": tip, "refs/heads/agent/lane^{commit}": "b".repeat(40) });
+  const fixture = resolver({ "refs/heads/main": "refs/heads/main", "refs/heads/agent/lane": "refs/heads/agent/lane",
+    "refs/heads/main^{commit}": tip, "refs/heads/agent/lane^{commit}": "b".repeat(40) });
 
   await expect(resolveCanonicalRevision("origin/main", { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture)).resolves.toBe(tip);
   await expect(resolveCanonicalRevision("refs/heads/main", { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture)).resolves.toBe(tip);
@@ -79,12 +81,29 @@ test("a canonical branch ref resolves to the tip commit the mirror holds", async
   expect(fixture.ensuredCount()).toBe(3);
 });
 
+test.each(["sha", "ref"])("a refreshed %s lookup preserves read errors and types a proved absence", async kind => {
+  const sha = "a".repeat(40);
+  const ref = "refs/heads/main";
+  const exact = kind === "sha";
+  const requested = exact ? sha : ref;
+  const options = { mirrorDir: "/mirror", remote: "canonical" };
+  const lookup = exact ? `--disambiguate=${sha}` : ref;
+  const failure = new Error("object store read failed");
+  const broken = resolver({ [lookup]: requested, [`${sha}^{}`]: "commit", [`${requested}^{commit}`]: failure });
+  await expect(resolveCanonicalRevision(requested, options, broken)).rejects.toBe(failure);
+  expect(broken.ensuredCount()).toBe(1);
+  const absent = resolver({ [lookup]: "" });
+  await expect(resolveCanonicalRevision(requested, options, absent)).rejects.toMatchObject({ code: "deploy_revision_refused",
+    message: expect.stringContaining("not found in the canonical repository") });
+  expect(absent.ensuredCount()).toBe(1);
+});
+
 test("a request that names neither a branch of the canonical repository nor a SHA never reaches git", async () => {
   const fixture = resolver({});
 
-  for (const requested of ["refs/tags/v1", "main", "HEAD", "refs/heads/main~1", "--upload-pack=touch"]) {
+  for (const requested of ["refs/tags/v1", "main", "HEAD", "abcdef", "abcdxyz", "a".repeat(41), "refs/heads/main~1", "--upload-pack=touch"]) {
     await expect(resolveCanonicalRevision(requested, { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture))
-      .rejects.toThrow("deployment revision must be origin/main, a canonical branch ref, or a full commit SHA");
+      .rejects.toThrow("deployment revision must be origin/main, a canonical branch ref, a full commit SHA, or a unique tracked-branch prefix of at least 7 hex characters");
   }
   expect(fixture.queries).toEqual([]);
   expect(fixture.ensuredCount()).toBe(0);
@@ -165,7 +184,7 @@ test("a commit in a non-bare repository cannot bypass canonical mirror preparati
 test("canonical resolution fetches new commits and branch tips, preserves tag peeling and refuses other objects", async () => {
   const fixture = canonicalFixture();
   const options = { deploymentDir: fixture.deploymentDir, mirrorDir: fixture.mirrorDir, remote: fixture.source };
-  const dependencies = { run: fixture.run, ensureMirror: () => ensureCanonicalMirror(options, fixture) };
+  const dependencies = { run: fixture.run, ensureMirror: (complete?: boolean) => ensureCanonicalMirror(options, fixture, complete) };
   await ensureCanonicalMirror(options, fixture);
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");
@@ -178,6 +197,16 @@ test("canonical resolution fetches new commits and branch tips, preserves tag pe
   fixture.git(fixture.root, "--git-dir", fixture.mirrorDir, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   const tag = fixture.git(fixture.root, "--git-dir", fixture.mirrorDir, "rev-parse", "refs/tags/release");
   await expect(resolveCanonicalRevision(tag, options, dependencies)).resolves.toBe(next);
+  fixture.git(fixture.source, "branch", "release", fixture.head);
+  for (const length of [7, 9, 39]) {
+    await expect(resolveCanonicalRevision(fixture.head.slice(0, length).toUpperCase(), options, dependencies)).resolves.toBe(fixture.head);
+  }
+  const tracked = { ...options, trackedRef: "refs/heads/release" };
+  for (const length of [9, 39, 40]) {
+    await expect(resolveCanonicalRevision(next.slice(0, length), tracked, dependencies))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("not found on the tracked branch") });
+  }
+  await expect(resolveCanonicalRevision(fixture.head, tracked, dependencies)).resolves.toBe(fixture.head);
   const tree = fixture.git(fixture.source, "rev-parse", "HEAD^{tree}");
   const blobFile = path.join(fixture.root, "blob");
   fs.writeFileSync(blobFile, "fixture");

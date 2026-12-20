@@ -19,7 +19,7 @@ afterAll(() => {
 beforeEach(() => {
   fs.rmSync(path.join(root, "worker-limit.json"), { force: true });
 });
-function tools(kind: "manager" | "agent" = "manager") {
+function tools(kind: "manager" | "gateway" | "agent" = "manager") {
   return viewerMcpBindings(undefined, undefined, {
     callerAttribution: () => ({ kind, conversationId: "conversation_one", role: kind === "manager" ? "orchestrator" : "builder" }),
     callerProject: () => "one", authorizedSeats: () => [{ project: "one", conversationId: "conversation_one" }, { project: "two", conversationId: "conversation_two" }],
@@ -34,6 +34,15 @@ test("role presets reads the default and a seat writes the machine limit with an
   expect(answer).toMatchObject({ changed: true, scope: "machine", from: 3, to: 12, effective: 12 });
   const read = await tools().role_presets({ clientRequestId: "detail", detail: true }) as unknown as WorkerPresetRead;
   expect(read.workerLimit.history).toMatchObject([{ by: { kind: "manager", conversationId: "conversation_one", via: "tool" }, reason: "Work is ready" }]);
+});
+
+test("the operator gateway confirms a manager limit through role presets", async () => {
+  const workerLimit = { value: 4, reason: "Queue capacity" };
+  await tools().role_presets({ clientRequestId: "manager-capacity", workerLimit });
+  const result = await tools("gateway").role_presets({ clientRequestId: "gateway-capacity", workerLimit });
+  expect(result).toMatchObject({ changed: true, from: 4, to: 4 });
+  const read = await tools().role_presets({ clientRequestId: "confirmed-read", detail: true }) as unknown as WorkerPresetRead;
+  expect(read.workerLimit.history.at(-1)).toMatchObject({ from: 4, to: 4, by: { kind: "gateway" } });
 });
 
 test("worker writes require seat authority and cannot mix two stores", async () => {

@@ -127,3 +127,19 @@ export function canonicalNativeQueueProof(value: unknown): NativeQueueProof | nu
 export function sameNativeQueueBinding(a: NativeQueueBinding, b: NativeQueueBinding): boolean {
   return a.threadId === b.threadId && a.accountId === b.accountId;
 }
+
+/** What the journal's request hash covers for a native add: the command
+    without its operation id and authorship, in a stable order. */
+export function handOffRequestText(command: Record<string, unknown>): string {
+  const sorted = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sorted);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => key !== "operationId" && key !== "origin")
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, item]) => [key, sorted(item)]));
+    }
+    return value;
+  };
+  return JSON.stringify(sorted(command));
+}

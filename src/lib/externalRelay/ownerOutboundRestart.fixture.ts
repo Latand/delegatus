@@ -20,14 +20,14 @@ const scenario = process.argv[3] ?? "ordinary";
 const split = scenario.startsWith("explicit-");
 const sameSecond = scenario === "same-second";
 const filename = path.join(process.env.LLV_STATE_DIR!, "telegram/bot.sqlite");
-fs.mkdirSync(path.dirname(filename), { recursive: true });
+fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
 const store = new TelegramBotStore(filename);
 const relay = destinationRelay();
 relay.api_base = `${process.env.RELAY_FIX_ORIGIN}/v1`;
 updateRelayStore(s => ({ ...s, relays: [relay] }));
 const target = { relayId: relay.id, apiBase: relay.api_base, targetId: "first", ownerId: "41" };
 const transport = new FakeBotTransport();
-const service = new TelegramBotService({ ...productionTelegramBotDependencies(), openStore: () => store,
+const service = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: undefined, openStore: () => store,
   removeStoreFiles: () => {}, transportFor: () => transport, saveToken: () => {}, removeToken: () => {},
   withStoredToken: consume => consume(fakeBotToken(), "42"), now: () => new Date(mode === "send" ? 1791724802000 : mode === "recover-late" ? 1791724862000 : 1791724805000),
   publicationTarget: () => target,

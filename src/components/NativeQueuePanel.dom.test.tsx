@@ -5,7 +5,7 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 import { taskReferencePrelude } from "@/lib/selection/selectedContext";
-import { translate, type TFunction } from "@/lib/i18n";
+import { setLocale, translate, type TFunction } from "@/lib/i18n";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
 import { useNativeQueue, type NativeQueueDependencies } from "@/hooks/useNativeQueue";
 import type { NativeQueuedSubmission } from "@/lib/runtime/nativeCodexQueue";
@@ -362,6 +362,22 @@ test("an attachment-only message is editable, and its Save is not swallowed", as
   (host.querySelector('[data-testid="native-queue-edit-field"]') as HTMLTextAreaElement).value = "a caption at last";
   await click(host.querySelector('[data-testid="native-queue-save"]'));
   expect(writes[0]).toMatchObject({ action: "update", entryId: "pic", text: "a caption at last", images: [image] });
+});
+
+test.each(["en", "uk"] as const)("[%s] an edit refused for pictures outside the reader's projects says so in the reader's language", async (locale) => {
+  const image = { sha256: "e".repeat(64), mime: "image/png" as const, bytes: 64 };
+  entries = [record("a", { versions: [{
+    revision: 1, operationId: "op-a", text: "message a", images: [image], contentDigest: "d-a",
+  }] })];
+  items = [submission("a")];
+  writeAnswer = { status: 403, body: { error: "a stored image is outside your projects", code: "attachment_outside_project" } };
+  setLocale(locale);
+  try {
+    await mount();
+    await click(rows()[0]!.querySelector('[data-testid="native-queue-edit"]'));
+    await click(host.querySelector('[data-testid="native-queue-save"]'));
+    expect(host.querySelector('[data-testid="native-queue-failure"]')?.textContent).toContain(translate(locale, "queue.picturesOutsideProject"));
+  } finally { setLocale("en"); }
 });
 
 test("the header counts the queue, leaving the history behind it out", async () => {
@@ -870,7 +886,7 @@ test("the queue yields to the conversation above the composer, and scrolls its o
   /* THE STRUCTURAL HALF of the height repair. happy-dom lays nothing out, so
      what this can hold is the contract that makes the layout right: the panel
      YIELDS — `min-h-0`, and its own scroller, which is what lets a flexbox take
-     room back from it — inside the budget `TmuxComposer` gives the composer, it
+     room back from it — inside the budget `ConversationComposer` gives the composer, it
      keeps a ceiling for the surfaces where that budget cannot resolve, and the
      ROWS are the first element to scroll, with the header and the recovery
      section outside that scroller so the queue-level start and the replay

@@ -296,8 +296,8 @@ test("a committed fix creation with a lost response replays the same durable key
   const f = fixture();
   const create = f.ports.create;
   let lost = true;
-  f.ports.create = async (request, receipt, lineage) => {
-    const result = await create(request, receipt, lineage);
+  f.ports.create = async (request, receipt, lineage, source) => {
+    const result = await create(request, receipt, lineage, source);
     if (lost) { lost = false; throw new Error("response lost"); }
     return result;
   };
@@ -347,6 +347,26 @@ test("commit evidence reads exact identities, required check output and legacy s
   expect(view.sha).toBe("exact");
   expect(view.checks.find(check => check.name === "types")).toMatchObject({ verdict: "red", excerpt: "type mismatch" });
   expect(view.checks.find(check => check.name === "legacy")?.verdict).toBe("green");
+});
+
+test("post-merge watches require the configured App's result", async () => {
+  const f = fixture();
+  let publisher = 456;
+  f.ports.read = (lane, ref) => readPostMergeChecks(lane, ref, [{ context: "types", appId: 123 }], async args => {
+    if (args[1]?.includes("check-runs")) return JSON.stringify({
+      name: "types", status: "completed", conclusion: "success", app: { id: publisher },
+    });
+    if (args[1]?.includes("/status")) return "";
+    return JSON.stringify({ sha: ref, parents: [{ sha: "parent" }] });
+  });
+  await sweepPostMerge(f.ports);
+  expect(f.lane().merge?.postMergeVerifiedAt).toBeUndefined();
+  expect(f.calls()).toEqual({ createCalls: 0, revertCalls: 0 });
+
+  publisher = 123;
+  f.clock(60_000);
+  await sweepPostMerge(f.ports);
+  expect(f.lane().merge?.postMergeVerifiedAt).toBe(new Date(60_000).toISOString());
 });
 
 test("failed fix admission does not delay the sixty-minute revert", async () => {

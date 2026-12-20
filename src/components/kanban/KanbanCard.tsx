@@ -2,7 +2,6 @@
 
 import { CardStatusBadge } from "@/components/CardStatusBadge";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
-import { isSettledLaunchPlaceholder } from "@/components/launchHistoryModel";
 
 import { Bot, Flag } from "lucide-react";
 import { memo, useRef, useState } from "react";
@@ -19,7 +18,7 @@ import { EngineMark } from "@/components/EngineMark";
 import { cleanTitle, fmtAge } from "@/components/utils";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
 import { latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
-import { PipelineBlock } from "@/components/pipelines/PipelineBlock";
+import { PipelineBlock, PipelineCreationBlock } from "@/components/pipelines/PipelineBlock";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { conversationDraftLane, DraftStartButton, DraftStartNote } from "@/components/pipelines/DraftStageControls";
 import { conversationRefusalText, useConversationDraftAttempt, useDroppedFocus } from "@/components/pipelines/useConversationDraft";
@@ -47,7 +46,7 @@ import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText
 import { CardDrafts } from "./KanbanDrafts";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
-import { cardAnswers, cardState, laneState, type CardState } from "./cardState";
+import { cardAnswers, cardCheckLane, cardState, laneState, type CardState } from "./cardState";
 import { laneAnswerItems, stopLinkAnswers, type LaneAnswerItem } from "./laneAnswerMenu";
 import { CardStateLine, PriorityMark } from "./CardStateLine";
 import { TaskSpendMarks } from "./TaskSpend";
@@ -157,9 +156,9 @@ const MemberTile = memo(function MemberTile({ member, workspace, open, onOpen }:
      name's truncation, and names the role preset only in its tooltip (#1865). */
   const place = member.stage ? stageAttemptPlace(member.stage.pipeline, member.stage.stage.id, member.file) : null;
   const parts = member.stage && place ? stageCardLabelParts(t, member.stage.stage, place) : null;
-  const engine = member.file.engine === "claude" || member.file.engine === "codex" ? engineWord(member.file.engine) : null;
+  const engine = member.file.engine === "claude" || member.file.engine === "codex" || member.file.engine === "antigravity" ? engineWord(member.file.engine) : null;
   const hint = member.stage && place ? stageLabelTitle(t, member.stage.stage, place, engine) : undefined;
-  const state = rowStateWord(t, { key: member.state, activity: member.activity, settledLaunch: isSettledLaunchPlaceholder(member.file) });
+  const state = rowStateWord(t, { key: member.state, activity: member.activity });
   const stateClass = member.needsYou ? "needs" : member.working ? "working" : member.state;
   return (
     <button
@@ -173,7 +172,7 @@ const MemberTile = memo(function MemberTile({ member, workspace, open, onOpen }:
       onClick={() => onOpen(member.file)}
     >
       <span className="row">
-        <EngineMark engine={member.file.engine} size={12} className="engine" label={member.file.engine} />
+        <EngineMark engine={member.file.engine} size={12} className="engine" label={member.file.engine} working={member.working} />
         <span className="role" title={hint}>{parts ? parts.name : role}</span>
         {parts && parts.attempt !== null ? <span className="attempt"> · {parts.attempt}</span> : null}
         {member.file.agentActivity && member.file.proc === "running" ? <CardStatusBadge file={member.file} /> : <span className={`state ${stateClass}`}>{state}</span>}
@@ -476,7 +475,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   /* A card that waits with no reason of its own waits on its prototype
      review: its review button says so in words, and the card's label names
      it for assistive tech. The choice clears it, so there is no dismissal. */
-  const reasons = !card.needsYou ? "" : card.reasons.length ? reasonsText(t, card.reasons) : t(card.task?.prototypeReview?.asks === "questions" ? "proto.notice.questions" : "proto.notice.ready");
+  const reasons = card.reasons.length ? reasonsText(t, card.reasons) : !card.needsYou ? "" : t(card.task?.prototypeReview?.asks === "questions" ? "proto.notice.questions" : "proto.notice.ready");
   const remote = card.task ? props.remote ?? null : null;
   const aria = [title, statusText, card.working ? t("kanban.activityWorking", { count: card.working }) : "", reasons, collapsed ? t("kanban.collapsed") : "", remote ? t("kanban.remote.hint", { host: remote.host }) : ""]
     .filter(Boolean)
@@ -486,10 +485,14 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
      state word on its tile and no longer colours the card. */
   const attention = card.motion.key === "needs-you" ? "needs" : undefined;
   /* The flag's Dismiss and its Undo live in the card's ⋯ (§2.2). */
-  const dismissable = (card.needsYou && card.reasons.length > 0) || (!card.needsYou && card.cleared.length > 0);
+  /* A stuck delivery is a reason too, so it dismisses though it owes no answer. */
+  const dismissable = card.reasons.length > 0 || (!card.needsYou && card.cleared.length > 0);
   /* Who has the card now (§5): the state line, the dot and «Answer» read it. */
   const state = cardState(card, nowMs / 1000);
+  const checkLane = cardCheckLane(state);
   const answers = collapsed && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
+  /* A stage's question is answered in the lane's own form, which the open card shows (#5088). */
+  const askedHere = state?.subject.kind === "lane" && state.subject.lane.answer === "question";
   /* What is happening now, never a status, at the foot of the open card: who
      is working, and how many conversations it holds or that nothing is on it.
      Why it needs the operator, and who cleared it, the state line and the
@@ -539,7 +542,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       key={summary.pipeline.id}
       summary={summary}
       density="task"
+      checksInHeader={checkLane === summary.pipeline.id}
       nowMs={nowMs}
+      ports={props.pipelinePorts}
       taskTitle={card.titlePending ? null : card.title}
       taskId={card.task?.id ?? null}
       selected={selectedStages(summary.pipeline, readerKeys, openDrafts)}
@@ -736,9 +741,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             type="button"
             className="btn card-answer"
             data-card-answer={state.subject.kind}
-            aria-haspopup={state.subject.kind === "lane" ? "menu" : undefined}
+            aria-haspopup={state.subject.kind === "lane" && !askedHere ? "menu" : undefined}
             aria-label={t("cardState.answerAria", { title })}
-            onClick={(event) => answers(card, state, event.currentTarget)}
+            onClick={(event) => (askedHere ? props.onToggleCollapsed(card.id) : answers(card, state, event.currentTarget))}
           >
             {t("cardState.answer")}
           </button>
@@ -746,6 +751,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       ) : null}
       {/* The task's summary, under its state: what a returning person reads first. */}
       {!collapsed && card.task?.summary ? <TaskSummaryPanel summary={card.task.summary} pipelines={card.pipelines.map((summary) => summary.pipeline)} nowMs={nowMs} /> : null}
+      {card.creations?.map(creation => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {collapsed && topLane ? (
         <div className="card-chain" data-card-chain={topLane.pipeline.id}>
           <PipelineBlock
@@ -882,6 +888,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {chronology.length ? (
         <TaskChronology
           entries={chronology}
+          checkLane={checkLane}
           pipelines={card.pipelines.map((summary) => summary.pipeline)}
           nowMs={nowMs}
           onOpen={props.onOpenAttempt}
@@ -987,6 +994,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             title={title}
             pipelines={card.pipelines.map((summary) => summary.pipeline)}
             files={card.members.map((member) => member.file)}
+            filesAvailable={!remote && card.pipelines.length > 0}
           />
           {/* The orchestrator's composer takes a reference to this task as a chip
               (never text in the input). Not on the Overview, where cards of

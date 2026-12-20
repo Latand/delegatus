@@ -6,6 +6,7 @@ import path from "node:path";
 import { productionDomainDependencies, targetedConversationAtPath, viewerMcpBindings, type TargetedConversationDependencies, type ViewerControlDependencies } from "./bindings";
 import { createMcpToolService, MemoryMcpReceiptStore } from "./server";
 import { setAgentRegistryForTests } from "@/lib/agent/registry";
+import { recordPass, resetPassLedgerForTests } from "@/lib/maintenance/passLedger";
 import { systemScheduler } from "@/lib/deadline";
 
 /**
@@ -47,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setAgentRegistryForTests(null);
+  resetPassLedgerForTests();
   if (originalStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = originalStateDir;
   for (const sandbox of sandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
@@ -368,6 +370,23 @@ test("get_conversation releases the cold catalog subscriber before targeted fall
   expect(catalogSignal?.aborted).toBeTrue();
   expect(subscribers).toBe(0);
   expect(releases).toBe(1);
+});
+
+test.each(["memory-cap", "time-cap"] as const)("get_conversation reads the path-pinned transcript when the catalog fails with a %s", async (outcome) => {
+  recordPass("file-scan", { at: new Date().toISOString(), outcome, reason: outcome, removed: 0, errors: 1 });
+  let targeted = 0;
+  const injected = {
+    completedFileScan: async () => { throw new Error("file scanner worker exceeded its cap"); },
+    targetedFileEntry: async () => { targeted += 1; return scanRow(0); },
+    listFiles: async () => { throw new Error("targeted fallback must stay off the raw scan path"); },
+  } as never;
+  const bindings = viewerMcpBindings(undefined, undefined, injected);
+  const result = await bindings.get_conversation(
+    { clientRequestId: `get-cap-${outcome}`, transcriptPath },
+    { deadlineAt: Date.now() + 1_000 },
+  ) as { transcriptPath: string };
+  expect(result.transcriptPath).toBe(transcriptPath);
+  expect(targeted).toBe(1);
 });
 
 test("get_conversation enforces tailLines through the validated transcript-path reader", async () => {
@@ -957,7 +976,7 @@ test("send_message resolves the conversation it named from one injected projecti
     text: "status check",
   }) as { conversationId: string | null; transcriptPath: string | null };
 
-  expect(posts).toEqual(["/api/tmux"]);
+  expect(posts).toEqual(["/api/conversation-host"]);
   /* Resolved through the injected projection — including by a path the conversation
      owns — rather than by reaching for the registry a second time. */
   expect(result.conversationId).toBe("conversation_0");

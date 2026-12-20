@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 
-import { acceptsGzip, gzipBody } from "@/lib/http/gzipBody";
 import type { workspaceScope } from "./workspaceAccess";
 import { workspaceFiles } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
@@ -74,11 +73,17 @@ export function createWorkspaceFilesResponder(
       const value = source.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }
+    // Only the two known cap names and cache states pass; nothing else from the
+    // scanner's diagnostics reaches a member's response.
+    const reported = source.headers.get("x-llv-files-warning");
+    const warning = reported === "memory-cap" || reported === "time-cap" ? reported : null;
+    if (warning) responseHeaders.set("x-llv-files-warning", warning);
+    if (warning && source.headers.get("x-llv-files-cache") === "stale") responseHeaders.set("x-llv-files-cache", "stale");
     if (request.headers.get("if-none-match") === entry.etag) return new Response(null, { status: 304, headers: responseHeaders });
-    const compressed = acceptsGzip(request) && entry.bytes.byteLength >= 1024;
-    const bytes = compressed ? await gzipBody(entry.bytes) : entry.bytes;
+    /* Unencoded: Next drops a route's own `content-encoding` and encodes the
+       answer itself for a caller that accepts it. */
+    const bytes = entry.bytes;
     if (signature(refresh(request)) !== authority) return workspaceDenied();
-    if (compressed) responseHeaders.set("content-encoding", "gzip");
     let offset = 0;
     return new Response(new ReadableStream<Uint8Array>({
       async pull(controller) {

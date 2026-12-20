@@ -40,14 +40,30 @@ type Sources = {
   lastCompletedCatalog?(): { projectCatalog: readonly Member[]; files: readonly Member[] } | null;
 };
 export type NamedProjectSources = Sources;
+export type ProjectDetail = { seat: boolean; folder: string | null };
+/** The short distinguishing phrase shown beside a candidate's name. */
+export function projectHint(detail: ProjectDetail, withFolder = true): string {
+  return [detail.seat ? "seat" : "no seat", ...(withFolder && detail.folder ? [`folder ${detail.folder}`] : [])].join(", ");
+}
 export interface NamedProjectDirectory {
   names: Map<string, Set<string>>;
   identities: Map<string, Set<string>>;
+  /** Spellings in `identities` that exist only because a project name normalizes
+   * to them. They name projects like any other name and prove no key. */
+  nameDerivedIdentities: Set<string>;
   encodedDirectories: Map<string, Set<string>>;
   labels: Map<string, string>;
   active: Set<string>;
   suggestions: Set<string>;
   canonical(project: string): string;
+  /** What tells same-named candidates apart: seat presence and the project
+   * folder's basename when one is recorded. */
+  detail(project: string): ProjectDetail;
+  /** Every retained source key whose spelling the resolver accepts for
+   * `named`, before alias or parent canonicalization. The resolver's own
+   * indexing records these, so a proof built from them covers every source
+   * the resolver reads, including ones added later. */
+  sources(named: string): string[];
 }
 
 /** Read retained membership only. A name lookup never starts a scanner or
@@ -111,21 +127,30 @@ export function namedProjectDirectory(sources: Sources = {}, extraKeys: readonly
   const identities = new Map<string, Set<string>>();
   const encodedDirectories = new Map<string, Set<string>>();
   const labels = new Map<string, string>();
-  const index = (name: string | undefined | null, key: string) => {
+  // Accepted spelling -> the source keys that contributed it. Every name the
+  // resolver can match is written here by the same call that indexes it.
+  const origins = new Map<string, Set<string>>();
+  const record = (spelling: string, origin: string) => {
+    const keys = origins.get(spelling) ?? new Set<string>();
+    keys.add(origin); origins.set(spelling, keys);
+  };
+  const index = (name: string | undefined | null, key: string, origin = key) => {
     if (sources.canonicalOnly && !isCanonicalProjectId(canonical(key))) return;
     const folded = name?.trim().toLowerCase();
     // Presentation placeholders do not name any one project.
     if (!folded || folded === "unnamed project" || folded === "unresolved project") return;
     const projects = names.get(folded) ?? new Set<string>();
     projects.add(canonical(key)); names.set(folded, projects);
+    record(folded, origin);
   };
   const added = new Set<string>();
-  const identify = (name: string | undefined | null, key: string) => {
+  const identify = (name: string | undefined | null, key: string, origin = key) => {
     if (sources.canonicalOnly && !isCanonicalProjectId(canonical(key))) return;
     const folded = name?.trim().toLowerCase();
     if (!folded) return;
     const projects = identities.get(folded) ?? new Set<string>();
     projects.add(canonical(key)); identities.set(folded, projects);
+    record(folded, origin);
   };
   const add = (key: string, name?: string) => {
     if (sources.canonicalOnly && !isCanonicalProjectId(canonical(key))) return;
@@ -135,12 +160,12 @@ export function namedProjectDirectory(sources: Sources = {}, extraKeys: readonly
     const project = canonical(key);
     const label = presentationName(presentation[project], projectDisplayName(project, aliases.displayNames[project] ?? (name && !["Unnamed project", "Unresolved project"].includes(name) ? name : undefined) ?? labels.get(project)), projectRoots.get(project));
     labels.set(project, label);
-    identify(key, project); identify(shortId(key), project);
-    index(key, project); index(project, project); index(name, project); index(label, project);
-    index(reportHeaderName(project), project);
+    identify(key, project, key); identify(shortId(key), project, key);
+    index(key, project, key); index(project, project, key); index(name, project, key); index(label, project, key);
+    index(reportHeaderName(project), project, key);
   };
   for (const row of members) add(row.project, row.displayName ?? row.projectName);
-  for (const [source, target] of Object.entries(aliases.aliases)) { add(target); identify(source, target); index(source, target); }
+  for (const [source, target] of Object.entries(aliases.aliases)) { add(target); identify(source, target, source); index(source, target, source); }
   for (const [key, name] of Object.entries(aliases.displayNames)) add(key, name);
   for (const row of manualProjects) {
     add(row.project, row.displayName);
@@ -159,6 +184,7 @@ export function namedProjectDirectory(sources: Sources = {}, extraKeys: readonly
     const projects = encodedDirectories.get(encoded) ?? new Set<string>();
     projects.add(canonical(row.project));
     encodedDirectories.set(encoded, projects);
+    record(encoded, row.project);
   }
   for (const [key, remote] of Object.entries(recordedProjectRemotes())) {
     if (!labels.has(canonical(key))) continue;
@@ -167,15 +193,37 @@ export function namedProjectDirectory(sources: Sources = {}, extraKeys: readonly
   }
   // Transcript index project names can contain path-encoded directory names.
   // Keep this vocabulary in the shared resolver so it cannot bypass ambiguity.
+  const nameDerivedIdentities = new Set<string>();
   for (const [name, projects] of names) {
     const normalized = normalizeProjectName(name);
     if (!normalized || normalized === name) continue;
+    if (!identities.has(normalized)) nameDerivedIdentities.add(normalized);
     const keys = identities.get(normalized) ?? new Set<string>();
     for (const project of projects) keys.add(project);
     identities.set(normalized, keys);
   }
   const suggestions = new Set([...active, ...Object.keys(aliases.displayNames).map(canonical), ...Object.values(aliases.aliases).map(canonical)]);
-  return { names, identities, encodedDirectories, labels, active, suggestions, canonical };
+  // The same lookups resolveProjectName performs: exact folded names and
+  // identities, normalized spellings, short identity prefixes and encoded
+  // directories. Over-inclusion only adds alias edges to a proof.
+  const accepted = (named: string) => {
+    const folded = named.trim().toLowerCase();
+    const normalized = normalizeProjectName(folded);
+    const prefix = /^(repo|dir)-[a-f0-9]{7,31}$/i.test(folded);
+    const keys = new Set<string>();
+    if (!folded) return [];
+    for (const [spelling, from] of origins) {
+      if (spelling !== folded && !(normalized && normalizeProjectName(spelling) === normalized)
+        && !(prefix && matchesShortId(spelling, folded))) continue;
+      for (const key of from) keys.add(key);
+    }
+    return [...keys].sort();
+  };
+  const detail = (project: string): ProjectDetail => {
+    const root = projectRoots.get(project);
+    return { seat: active.has(project), folder: root ? path.basename(root) || null : null };
+  };
+  return { names, identities, nameDerivedIdentities, encodedDirectories, labels, active, suggestions, canonical, detail, sources: accepted };
 }
 
 function normalizeProjectName(value: string): string {
@@ -224,7 +272,8 @@ function resolveProjectName(named: string, directory: NamedProjectDirectory, req
     ? [...(lookup.normalizedNames.get(normalized) ?? [])]
     : [...directory.names].filter(([name]) => normalizeProjectName(name) === normalized).flatMap(([, projects]) => [...projects]) : [];
   const identity = [...new Set([
-    ...(directory.identities.get(folded) ?? []),
+    // A spelling that only a name normalizes to is a name: the seat rule below decides among its projects.
+    ...(directory.nameDerivedIdentities.has(folded) ? [] : directory.identities.get(folded) ?? []),
     ...(/^(repo|dir)-[a-f0-9]{7,31}$/i.test(folded) ? lookup
       ? lookup.shortIdentities.get(folded) ?? []
       : [...directory.identities.keys()].filter(key => matchesShortId(key, folded)).flatMap(key => [...directory.identities.get(key)!]) : []),
@@ -237,8 +286,8 @@ function resolveProjectName(named: string, directory: NamedProjectDirectory, req
     && (!identityCollision || (seatedNames.length === 1 && seatedNames[0] === identity[0]))) return identity[0]!;
   if (identity.length > 1 || identityCollision) {
     const candidates = [...new Set([...identity, ...namedCandidates])].sort();
-    const candidateNames = candidates.map(project => ({ project, name: directory.labels.get(project) ?? project }));
-    throw new ProjectNameRefusal(`ambiguous project identity "${shortId(requested)}": ${candidateNames.map(row => `${row.name} (${shortId(row.project)})`).join(", ")}; ask which project`, {
+    const candidateNames = candidates.map(project => ({ project, name: directory.labels.get(project) ?? project, ...directory.detail(project) }));
+    throw new ProjectNameRefusal(`ambiguous project identity "${shortId(requested)}": ${candidateNames.map(row => `${row.name} (${shortId(row.project)}) [${projectHint(row)}]`).join(", ")}; ask which project`, {
       outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
       code: "ambiguous_project", candidates, candidateNames,
     });
@@ -249,8 +298,8 @@ function resolveProjectName(named: string, directory: NamedProjectDirectory, req
   const candidates = seated.length ? seated : candidatesForName;
   const details = { outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false };
   if (candidates.length > 1) {
-    const candidateNames = candidates.map(project => ({ project, name: directory.labels.get(project) ?? project }));
-    throw new ProjectNameRefusal(`ambiguous project "${shortId(requested)}": ${candidateNames.map(row => `${row.name} (${shortId(row.project)})`).join(", ")}; ask which project or pass a project key`, {
+    const candidateNames = candidates.map(project => ({ project, name: directory.labels.get(project) ?? project, ...directory.detail(project) }));
+    throw new ProjectNameRefusal(`ambiguous project "${shortId(requested)}": ${candidateNames.map(row => `${row.name} (${shortId(row.project)}) [${projectHint(row)}]`).join(", ")}; ask which project or pass a project key`, {
       ...details, code: "ambiguous_project", candidates, candidateNames,
     });
   }

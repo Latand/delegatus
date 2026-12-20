@@ -1,57 +1,28 @@
-import { recordGateSandbox, releaseGateSandbox } from "./gateSandboxRecords";
-import { AppServerCloudTransport, cloudCheckInputs, runCloudChecks } from "./cloud-checks";
+import { recordGateSandbox, releaseGateSandbox, retainGateSandbox } from "./gateSandboxRecords";
+import { gateTaskDiagnostics } from "./gate-tasks";
+import { AppServerCloudTransport, cloudCheckInputs, cloudRefusalLine, runCloudChecks } from "./cloud-checks";
 import { cloudCheckConfig } from "./cloud-check-config";
 import { checkExecutionSettings } from "./cloud-check-settings";
 import { spawnSync } from "node:child_process";
-import { captureProcessIdentity } from "../src/lib/processIdentity";
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { procBackend } from "../src/lib/proc";
+import { captureProcessIdentity, processIdentityMayOwn, processIdentityMayRun, type ProcessIdentity } from "../src/lib/processIdentity";
+import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { changedSinceBase, platformScope, workflowEntries } from "./ci-platform-scope";
-import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
-import { cacheDirectory, checkEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
+import { cacheDirectory, checkEnvironment, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
-import { publicationDeadlineOnly } from "../src/lib/pipelines/publication";
+import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
+import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
+import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
+import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { machineHome } from "../src/lib/runtime/cpuAdmission";
 
-export type Mode = "pre-commit" | "pre-push";
-export interface Step {
-  name: string;
-  command: string[];
-  capped?: boolean;
-  isolated?: boolean;
-  pinned?: boolean;
-  codex?: string;
-  /** Passed after the optional Codex fixture path. */
-  selection?: string;
-  /** Consecutive steps with the same group run at once, under one phase marker. */
-  group?: string;
-  /** Steps in one lane run in order; different lanes overlap. */
-  lane?: string;
-  /** A check the hosted job also runs: stopped at a caller's deadline, it is
-      named as left to that job, never failed or dropped. */
-  deferrable?: boolean;
-}
-export interface PlanEnvironment {
-  base: string;
-  lintBase?: string;
-  existing: ReadonlySet<string>;
-  tests: readonly string[];
-  skippedMedia: readonly string[];
-  linux: boolean;
-  runtime: boolean;
-  native: boolean;
-  linuxTests: readonly string[];
-  runtimeTests: readonly string[];
-  codexVersions: readonly string[];
-}
-const isTest = (file: string) => /\.test\.[cm]?[jt]sx?$/.test(file) && !file.includes(".browser.test.");
-const lintable = (file: string) => /\.(?:ts|tsx|js|mjs|cjs)$/.test(file);
-/** Prose the compiler never reads. Anything else can change what it checks. */
-const proseOnly = (file: string) => /\.(?:md|mdx|txt)$/i.test(file);
-
-export const NATIVE_GROUP = "native Codex";
+export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
 
 /** The cold full-project check needs headroom for generated Next validators. */
 export function viewerBuildEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -59,158 +30,12 @@ export function viewerBuildEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEn
     LLV_GATE_MEM: env.LLV_GATE_MEM ?? "14G" };
 }
 
-/** Pure planning: discovery and process execution happen outside this function. */
-export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvironment): Step[] {
-  const files = changedFiles.filter(file => env.existing.has(file));
-  const skipped = new Set(env.skippedMedia);
-  const privacyFiles = files.filter(file => !skipped.has(file));
-  const steps: Step[] = [];
-  if (mode === "pre-commit") steps.push({ name: "staged whitespace", command: ["git", "diff", "--cached", "--check"] });
-  if (mode === "pre-push" || privacyFiles.length) {
-    const command = ["bun", "scripts/privacy-publication-gate.ts", "--base", env.base, "--require-known-values"];
-    if (mode === "pre-push") command.push("--check-commits");
-    // With all media deferred, still inspect commit identities/messages. The
-    // manifest is a safe non-empty selection for the gate's explicit-path API.
-    if (mode === "pre-commit" || skipped.size) command.push("--paths", ...(privacyFiles.length ? privacyFiles : ["package.json"]));
-    steps.push({ name: "privacy", command });
-  }
-  // A push that changes nothing (a read-only stage, a branch that only trails
-  // main) has nothing a test could judge: whatever fails is already on main.
-  // Privacy still reads every commit the push carries.
-  if (mode === "pre-push" && changedFiles.length === 0) return steps;
-  // Runtime builds generate Next's route/page validators before checking the
-  // full project. Their build owns the single whole-program check.
-  if (mode === "pre-push" && !env.runtime && !changedFiles.every(proseOnly)) steps.push({ name: "types", command: ["bunx", "tsc", "--noEmit"], capped: true });
-  const supplyChainChanged = changedFiles.some(file => ["package.json", "bun.lock", "security/audit-allowlist.json", "scripts/supply-chain-check.ts", "scripts/audit-with-retry.sh", ".github/workflows/supply-chain.yml"].includes(file));
-  if (mode === "pre-push" && supplyChainChanged) {
-    // Install the candidate graph before any later checks execute against
-    // node_modules. The supply-chain script repeats a lockfile-only frozen
-    // check before it audits.
-    steps.splice(1, 0, { name: "frozen install", command: ["bun", "install", "--frozen-lockfile", "--ignore-scripts"], capped: true });
-  }
-  const lintFiles = files.filter(lintable).map(file => `./${file}`);
-  if (lintFiles.length) steps.push({ name: "eslint", command: ["bun", "scripts/eslint-changes.ts", "--base", env.lintBase ?? env.base, ...lintFiles], capped: mode === "pre-push" || lintFiles.length > 40 });
-  if (mode === "pre-commit") return steps;
-  const touched = new Set<string>();
-  if (changedFiles.some(file => ["scripts/gate-cache.ts", "scripts/local-gate.fixture.ts", "scripts/gateTest.fixture.ts", "scripts/publicationHook.fixture.ts"].includes(file))) {
-    for (const test of env.tests) if (/^scripts\/(?:local-gate(?:\.(?:receipts|checkpoints|hooks|publication|transport)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
-  }
-  if (changedFiles.includes("scripts/local-gate-tests.fixture.ts")) {
-    for (const test of env.tests) if (test.startsWith("scripts/local-gate-tests.") && isTest(test)) touched.add(test);
-  }
-  if (changedFiles.includes("scripts/local-gate-tests.ts") && env.tests.includes("scripts/local-gate.checkpoints.test.ts")) {
-    touched.add("scripts/local-gate.checkpoints.test.ts");
-  }
-  for (const file of files.filter(isTest)) touched.add(file);
-  for (const file of files.filter(lintable)) {
-    const stem = file.replace(/\.[^.]+$/, "");
-    for (const test of env.tests) if (test.startsWith(`${stem}.`) && isTest(test)) touched.add(test);
-  }
-  if (changedFiles.some(file => file.startsWith(".githooks/") || file === "scripts/gate-slot.sh")) {
-    for (const file of env.tests) if (/scripts\/(?:local-gate|gate-slot).*\.test\.ts$/.test(file)) touched.add(file);
-  }
-  if (touched.size) steps.push({ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", env.base, ...[...touched].map(file => `./${file}`)], capped: true, isolated: true });
-  if (env.linux) {
-    steps.push({ name: "Linux backend", command: ["bun", "scripts/verify-platform-backend.ts", "--expect", "linux"], capped: true, isolated: true });
-    // The same verdict rules as touched tests: a platform test that already
-    // fails on the merge base is PRE-EXISTING and never blocks this push.
-    steps.push({ name: "Linux tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", env.base, ...env.linuxTests.map(file => `./${file}`)], capped: true, isolated: true });
-  }
-  if (env.runtime) {
-    steps.push(
-      { name: "runtime verdict tests", command: ["bun", "test", ...env.runtimeTests.map(file => `./${file}`)], capped: true, isolated: true, pinned: true },
-      { name: "Viewer build", command: ["bun", "run", "build"], capped: true, isolated: true, pinned: true },
-      { name: "MCP size budgets", command: ["bun", "test", "./src/lib/mcp/answerSizes.test.ts"], capped: true, isolated: true, pinned: true },
-      { name: "Viewer runtime", command: ["bun", "scripts/verify-viewer-runtime.ts"], capped: true, isolated: true, pinned: true },
-      { name: "runtime host", command: ["bun", "scripts/verify-runtime-host.ts"], capped: true, isolated: true, pinned: true },
-      { name: "runtime negative controls", command: ["bun", "scripts/verify-bun-runtime-controls.ts"], capped: true, isolated: true, pinned: true },
-    );
-  }
-  if (env.native && env.codexVersions.length) {
-    // Only the engine files start the Codex executable, so only they run once
-    // per supported version. The shared contracts read no executable: one run
-    // judges them, and it is the long tail the hosted job can take.
-    const native = { command: ["bun", "scripts/verify-native-codex-runtime.ts"], capped: true, isolated: true, pinned: true, group: NATIVE_GROUP };
-    for (const version of env.codexVersions) steps.push({ ...native, name: `native Codex ${version}`, codex: version, selection: "--engine-only" });
-    steps.push({ ...native, name: "native Codex shared contracts", selection: "--shared-only", deferrable: true });
-  }
-  if (supplyChainChanged) {
-    steps.push({ name: "audit retry tests", command: ["bun", "test", "./scripts/audit-with-retry.test.ts", "./scripts/supply-chain-check.test.ts"], capped: true, isolated: true });
-    steps.push({ name: "supply chain", command: ["bun", "scripts/supply-chain-check.ts", "--base", env.base], capped: true });
-  }
-  for (const step of steps) {
-    if (["privacy", "frozen install"].includes(step.name)) continue;
-    step.lane = step.name === "types" || step.name === "eslint" ? "types and lint"
-      : ["touched tests", "Linux backend", "Linux tests"].includes(step.name) ? "tests"
-      : step.group === NATIVE_GROUP ? step.name
-      : ["audit retry tests", "supply chain"].includes(step.name) ? "supply chain" : "runtime";
-    step.group = "push checks";
-  }
-  return steps;
-}
-
-/** Match publication media by extension and magic bytes, including disguised
- * rasters. Read only the header; the privacy gate still performs the inspection.
- */
-export function requiresMediaTools(file: string): boolean {
-  if (/\.(?:bmp|jpe?g|png|tiff?|webp|avi|gif|m4v|mkv|mov|mp4|webm|mp3|wav)$/i.test(file)) return true;
-  const fd = openSync(file, "r");
-  try {
-    const bytes = Buffer.alloc(12);
-    const length = readSync(fd, bytes, 0, 12, 0);
-    const prefix = bytes.subarray(0, length).toString("latin1");
-    return bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
-      || bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))
-      || prefix.startsWith("GIF87a") || prefix.startsWith("GIF89a") || prefix.startsWith("BM")
-      || bytes.subarray(0, 4).equals(Buffer.from([0x49, 0x49, 0x2a, 0x00]))
-      || bytes.subarray(0, 4).equals(Buffer.from([0x4d, 0x4d, 0x00, 0x2a]))
-      || (prefix.startsWith("RIFF") && ["AVI ", "WEBP"].includes(prefix.slice(8, 12)))
-      || prefix.slice(4, 8) === "ftyp"
-      || bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
-  } finally { closeSync(fd); }
-}
-
-interface Workflow { jobs: Record<string, { steps: Array<{ name?: string; run?: string }>; strategy?: { matrix?: { codex?: string[] } } }> }
-function workflow(root: string, name: string): Workflow {
-  return Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows", name), "utf8")) as Workflow;
-}
-const jobSource = (job: Workflow["jobs"][string]) => job.steps.map(step => step.run ?? "").join("\n");
-function siblingTests(root: string, files: readonly string[]): string[] {
-  const tests = new Set<string>();
-  for (const dir of new Set(files.filter(lintable).map(file => path.dirname(file)))) {
-    if (!existsSync(path.join(root, dir))) continue;
-    for (const file of readdirSync(path.join(root, dir))) if (isTest(file)) tests.add(path.posix.join(dir, file));
-  }
-  return [...tests];
-}
-
-export function discover(root: string, base: string, files: readonly string[]): PlanEnvironment {
-  const existing = new Set(files.filter(file => existsSync(path.join(root, file))));
-  const mediaTools = ["tesseract", "ffmpeg", "ffprobe"].every(tool => Bun.which(tool));
-  const skippedMedia = mediaTools ? [] : [...existing].filter(file => requiresMediaTools(path.join(root, file)));
-  const platformFile = ".github/workflows/platform-tests.yml";
-  const platform = workflow(root, "platform-tests.yml");
-  const bun = workflow(root, "bun-runtime.yml");
-  const runtimeEntries = workflowEntries(jobSource(bun.jobs["bun-runtime"]!));
-  const runtimeChanged = files.some(file => file === "Dockerfile" || file.startsWith("src/runtime-host/") || file.startsWith("bin/"));
-  return {
-    base, existing, skippedMedia, tests: siblingTests(root, [...files, "scripts/local-gate.ts"]),
-    // An empty diff is "run" to the CI scope, where skipping must be proven.
-    // Here it is proven: nothing changed, so no platform job has a subject.
-    linux: process.platform === "linux" && files.length > 0 && platformScope({ root, workflow: platformFile, prefixes: ["src/lib/proc/"], changed: files }).run,
-    runtime: runtimeChanged,
-    native: runtimeChanged,
-    linuxTests: workflowEntries(platform.jobs["windows-platform"]!.steps.find(step => step.name === "Platform tests")!.run!).filter(isTest),
-    runtimeTests: runtimeEntries.filter(isTest),
-    codexVersions: bun.jobs["native-codex-runtime"]!.strategy!.matrix!.codex!,
-  };
-}
-
 /** A pipeline may inherit TMPDIR below live state/scratch. Nested runtime
  * probes replace TMPDIR again, losing that exemption. Use an OS temp root
  * outside the operator installation for the gate's whole sandbox tree.
  */
-export function gateTemporaryRoot(platform: NodeJS.Platform = process.platform): string {
+export function gateTemporaryRoot(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  if (env.NODE_ENV === "test" && env.TMPDIR) return env.TMPDIR;
   return platform === "win32" ? tmpdir() : "/var/tmp";
 }
 
@@ -221,18 +46,24 @@ export function gateTemporaryRoot(platform: NodeJS.Platform = process.platform):
 export function createGateSandbox(
   platform: NodeJS.Platform = process.platform,
   create: (prefix: string) => string = mkdtempSync,
+  env: NodeJS.ProcessEnv = process.env,
 ): string {
   try {
-    return recordGateSandbox(create(path.join(gateTemporaryRoot(platform), "delegatus-local-gate-")));
+    return recordGateSandbox(create(path.join(gateTemporaryRoot(platform, env), "delegatus-local-gate-")));
   } catch (error) {
+    if (env.NODE_ENV === "test" && env.TMPDIR) throw error;
     if (platform === "win32" || !["EROFS", "EACCES", "ENOENT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw error;
     return recordGateSandbox(create(path.join("/tmp", "delegatus-local-gate-")));
   }
 }
 
+export const ISOLATED_DIRECTORY_KEYS = ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+  "LLV_STATE_DIR", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME"] as const;
+
 /** Everything that might resolve state, including build imports, is sandboxed. */
 export function isolatedEnvironment(root: string, inherited: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env = { ...inherited };
+  if (inherited.LLV_DOCKER_NSENTER_SHIMS === "1" || process.env.LLV_DOCKER_NSENTER_SHIMS === "1") env.LLV_DOCKER_NSENTER_SHIMS = "1";
   // Git exports these to hooks. Keeping them makes a fixture's `git -C`
   // operate on the pushing repository instead of the fixture repository.
   for (const key of [
@@ -246,7 +77,7 @@ export function isolatedEnvironment(root: string, inherited: NodeJS.ProcessEnv):
   // Preserve explicit slot/queue overrides through isolation. Leave the
   // default unset: gate-slot keeps its shared /var/tmp locks, while the CPU
   // queue remains in the same writable machine cache as the Viewer.
-  for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "LLV_STATE_DIR", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME"]) {
+  for (const key of ISOLATED_DIRECTORY_KEYS) {
     env[key] = path.join(root, key.toLowerCase());
     mkdirSync(env[key]!, { recursive: true });
   }
@@ -254,6 +85,7 @@ export function isolatedEnvironment(root: string, inherited: NodeJS.ProcessEnv):
   delete env.LLV_GATE_STATE_DIR;
   delete env.LLV_INBOX_DIR;
   delete env.DELEGATUS_STATE_DIR;
+  delete env.OPENCODE_DB;
   // A Viewer that pushes for a lane carries its own interface language, its
   // launcher handoff and its token. Tests assert the defaults.
   for (const key of ["LLV_LANG", "LLV_LAUNCHER_REEXEC", "LLV_LAUNCHER_CHECKOUT", "LLV_TOKEN", "LLV_DEBUG", "DELEGATUS_DEBUG"]) delete env[key];
@@ -297,11 +129,6 @@ function git(root: string, args: string[]): string {
   const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
   if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.trim()}`);
   return result.stdout.trimEnd();
-}
-export function pinnedBunVersion(dockerfile: string): string {
-  const pins = new Set([...dockerfile.matchAll(/npm install -g bun@(\d+\.\d+\.\d+)/g)].map(match => match[1]!));
-  if (pins.size !== 1) throw new Error("Dockerfile must carry exactly one Bun pin");
-  return [...pins][0]!;
 }
 /** A cold cache installs under machine admission; its queue wait extends
     the execution deadline, while cancellation still stops the installer. */
@@ -403,12 +230,9 @@ function cgroupOf(pid: number | "self"): string | null {
   try { return readFileSync(`/proc/${pid}/cgroup`, "utf8").split("\n").find(line => line.startsWith("0::"))?.slice(3) ?? null; }
   catch { return null; }
 }
-/** Only ESRCH proves a process gone. /proc, where there is one, also tells a
-    zombie (exited, waiting to be reaped) from a running process; unreadable
-    metadata proves nothing, so the process counts as running. */
 function live(pid: number): boolean {
   try { process.kill(pid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-  try { return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
+  return process.platform !== "linux" || !procBackend.processExited(pid);
 }
 function procEntries(): number[] | null {
   try { return readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number); } catch { return null; }
@@ -431,21 +255,42 @@ function ps(columns: string[], cleanup: Cleanup, environment = false): string[] 
 /** Every process that inherited this step's token, wherever it was reparented;
     null when no process table could be read. */
 function holders(token: string, cleanup: Cleanup): number[] | null {
+  const holds = (environment: string, separator: string) => {
+    const binding = `${separator}${STEP_TOKEN}=`;
+    const at = environment.indexOf(binding);
+    if (at < 0) return false;
+    const start = at + binding.length;
+    const end = environment.indexOf(separator, start);
+    return environment.slice(start, end < 0 ? undefined : end).split(",").includes(token);
+  };
   const entries = procEntries();
   if (!entries) {
-    const mark = ` ${STEP_TOKEN}=${token}`;
-    return ps(["pid", "command"], cleanup, true)?.flatMap(line => {
-      const at = line.indexOf(mark), end = line.charAt(at + mark.length);
-      return at >= 0 && (end === "" || end === " ") ? [Number(line.trim().split(/\s+/)[0])] : [];
-    }) ?? null;
+    return ps(["pid", "command"], cleanup, true)?.flatMap(line =>
+      holds(line, " ") ? [Number(line.trim().split(/\s+/)[0])] : []) ?? null;
   }
-  const mark = `\0${STEP_TOKEN}=${token}\0`;
   return entries.filter(pid => {
-    try { return `\0${readFileSync(`/proc/${pid}/environ`, "latin1")}`.includes(mark); } catch { return false; }
+    try { return holds(`\0${readFileSync(`/proc/${pid}/environ`, "latin1")}`, "\0"); } catch { return false; }
   });
 }
 function scopeMembers(scope: string): number[] {
-  try { return readFileSync(path.join("/sys/fs/cgroup", scope, "cgroup.procs"), "utf8").split("\n").filter(Boolean).map(Number); } catch { return []; }
+  const directory = path.join("/sys/fs/cgroup", scope);
+  try {
+    return [...readFileSync(path.join(directory, "cgroup.procs"), "utf8").split("\n").filter(Boolean).map(Number),
+      ...readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory())
+        .flatMap(entry => scopeMembers(path.join(scope, entry.name)))];
+  } catch { return []; }
+}
+/** Worker leaves sit below their owned service. Never stop a containing unit
+ * of this hook, including when the hook itself runs in a worker leaf. */
+function stepGroup(group: string, own: string | null): string | null {
+  const parts = group.split("/");
+  for (let end = parts.length; end > 0; end--) {
+    const name = parts[end - 1]!;
+    if (!name.endsWith(".scope") && !/^delegatus-gate-.+\.service$/.test(name)) continue;
+    const unit = parts.slice(0, end).join("/");
+    return own === unit || own?.startsWith(`${unit}/`) ? null : unit;
+  }
+  return null;
 }
 /** The tree under `root`; null when no process table could be read. */
 function descendants(root: number, cleanup: Cleanup): number[] | null {
@@ -467,13 +312,13 @@ function descendants(root: number, cleanup: Cleanup): number[] | null {
   for (let queue = [root]; queue.length;) for (const child of children.get(queue.shift()!) ?? []) { found.push(child); queue.push(child); }
   return found;
 }
-/** Each started step carries a token of its own in its environment. */
+/** Each started step carries its own token and those of its enclosing checks. */
 const STEP_TOKEN = "LLV_GATE_STEP";
 /** Stops the step this hook started: its process tree, every process that
-    inherited its token, and every transient scope those run in. The work can
-    run in a run-*.scope the step's first PID is not in (gate-slot under a
-    wrapper or nested in the step), so scopes are read from every member, and
-    this hook's own cgroup is never one of them. Resolves by CLEANUP_MS,
+    inherited its token, and every owned service or transient scope those run
+    in. Workers can occupy leaves below a service outside the step's first
+    PID's cgroup, so units are read from every member; a unit containing this
+    hook is never one of them. Resolves by CLEANUP_MS,
     process-table queries included, with what survived, or null once nothing
     did. A process counts as gone only when that is proven: when no process
     table can be read in time, the step's helpers cannot be found, and that
@@ -481,7 +326,14 @@ const STEP_TOKEN = "LLV_GATE_STEP";
 const CLEANUP_MS = 3_000;
 async function stopStep(pid: number, token: string): Promise<string | null> {
   const own = cgroupOf("self");
-  const scopes = new Set<string>(), signalled = new Set<number>([pid]);
+  const scopes = new Set<string>(), signalled = new Map<number, ProcessIdentity>();
+  const remember = (member: number) => {
+    if (!signalled.has(member)) signalled.set(member, captureProcessIdentity(member));
+  };
+  // Linux can prove that every thread has exited even before the parent reaps
+  // the PID. Keep the identity check elsewhere to avoid a per-PID ps probe.
+  const stillRunning = process.platform === "linux" ? processIdentityMayRun : processIdentityMayOwn;
+  remember(pid);
   const cleanup: Cleanup = { ends: Date.now() + CLEANUP_MS, late: false };
   let blind = false;
   const sweep = () => {
@@ -489,10 +341,15 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
     if (!tree || !inherited) blind = true;
     const members = [...new Set([pid, ...tree ?? [], ...inherited ?? []])].filter(live);
     for (const member of members) {
-      signalled.add(member);
-      const scope = cgroupOf(member);
-      if (scope && scope !== own && scope.endsWith(".scope")) scopes.add(scope);
+      remember(member);
+      const group = cgroupOf(member);
+      const scope = group && stepGroup(group, own);
+      if (scope) scopes.add(scope);
     }
+    // cgroup.procs stops listing exited tasks before their parents reap them.
+    // Retain every identity before killing the unit so the final answer also
+    // waits for descendants whose step token was replaced by a nested check.
+    for (const scope of scopes) for (const member of scopeMembers(scope)) remember(member);
     for (const member of members) { try { process.kill(member, "SIGKILL"); } catch { /* already gone, or refused: still counted below */ } }
     // Reaches helpers that left the tree and dropped the token as well.
     for (const scope of scopes) { try { writeFileSync(path.join("/sys/fs/cgroup", scope, "cgroup.kill"), "1"); } catch { /* gone, or no cgroup.kill */ } }
@@ -501,7 +358,8 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
   const left = () => {
     const inherited = holders(token, cleanup);
     if (!inherited) blind = true;
-    return [...new Set([...signalled, ...inherited ?? [], ...[...scopes].flatMap(scopeMembers)])].filter(live);
+    for (const member of [...inherited ?? [], ...[...scopes].flatMap(scopeMembers)]) remember(member);
+    return [...signalled.values()].filter(identity => stillRunning(identity)).map(identity => identity.pid);
   };
   let survivors = left();
   for (let attempt = 1; survivors.length && Date.now() < cleanup.ends; attempt++) {
@@ -515,7 +373,12 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
 }
 
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
-interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean }
+interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: string }
+/** The step supervisor can disappear while its command remains an orphan.
+ * Callers holding disposable inputs must keep them when this verdict is lost. */
+export class UnconfirmedStepExit extends Error {
+  constructor(step: string, signal?: string, code?: number | null) { super(`\"${step}\" supervisor ${signal ? `was terminated by ${signal}` : `exited with status ${code}`}; command completion is unconfirmed`); }
+}
 /** The hook owns the verdict deadline. Leave its supervisor time to print the
  * no-verdict line and finish containment before the supervisor stops the hook.
  * Each nested runner receives the current remainder, never an inherited cap. */
@@ -531,11 +394,12 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
   const started = Date.now();
   const fd = log ? openSync(log, "w") : undefined;
   const token = `${process.pid}-${started}-${Math.random().toString(36).slice(2)}`;
+  const ancestry = env[STEP_TOKEN] ? `${env[STEP_TOKEN]},${token}` : token;
   let stopping = false, cancelled = false, stopTimer: (() => void) | undefined, onCancel: (() => void) | undefined;
   const budget = cpuWaitBudget(env);
   try {
     const output = fd ?? (log === null ? "ignore" : "inherit");
-    const child = Bun.spawn({ cmd: command, cwd: root, env: { ...budget.env, [STEP_TOKEN]: token,
+    const child = Bun.spawn({ cmd: command, cwd: root, env: { ...budget.env, [STEP_TOKEN]: ancestry,
       ...(Number.isFinite(until) ? { LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(until, env)) } : {}),
     }, stdio: [fd === undefined && log !== null ? "inherit" : "ignore", output, output] });
     let stopped!: (leaked: string | null) => void;
@@ -556,7 +420,7 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
     const code = await Promise.race([child.exited, stop.then(() => null)]);
     // Owned runners reserve 124 for a deadline after their cleanup. Keep this
     // distinct from a compiler/test refusal even if the supervisor wins a race.
-    if (!stopping) return { code, stopped: code === 124, ranMs: Date.now() - started };
+    if (!stopping) return { code, stopped: code === 124, ranMs: Date.now() - started, ...(child.signalCode ? { signal: child.signalCode } : {}) };
     const leaked = await stop;
     // A survivor must not hold this hook open: the push ends with its report.
     if (leaked) child.unref();
@@ -569,7 +433,167 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
   }
 }
 
-export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string }
+export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string; cleanup?: () => void; completionReceipt?: { path: string; token: string }; requireCompletionReceipt?: true;
+  /** The step runs on the test machine through dg-run (scripts/dg-run-step.ts),
+   * which writes its receipt here. */
+  remote?: { report: string } }
+
+/** Where each admitted publication step runs when dg-run is configured
+ * (docs/design/remote-gate-runner.md §8.15). "test machine" steps run only
+ * there: without a remote verdict the hook ends with no verdict and never runs
+ * the step here instead. Every other step stays on this machine, and its entry
+ * names the state it needs here; none of them runs a test file or a build.
+ * A step the plan can produce and this table does not name has no place;
+ * local-gate.runner.test.ts refuses that. */
+export const TEST_MACHINE = "test machine";
+export const STEP_PLACES: Readonly<Record<string, string>> = {
+  types: TEST_MACHINE,
+  eslint: TEST_MACHINE,
+  "touched tests": TEST_MACHINE,
+  // The same comparator and base as touched tests.
+  "Linux tests": TEST_MACHINE,
+  "Linux backend": TEST_MACHINE,
+  "audit retry tests": TEST_MACHINE,
+  // Under the Dockerfile's pinned Bun, which the job installs into its cache
+  // when the test machine's own Bun is another version.
+  "runtime verdict tests": TEST_MACHINE,
+  // The build and the four steps that read it share one dg-run project: the
+  // build leaves its output in that project's cache for them.
+  "Viewer build": TEST_MACHINE,
+  "MCP size budgets": TEST_MACHINE,
+  "Viewer runtime": TEST_MACHINE,
+  "runtime host": TEST_MACHINE,
+  "runtime negative controls": TEST_MACHINE,
+  "native Codex shared contracts": TEST_MACHINE,
+  privacy: "decides what may leave this machine, so it reads this checkout's commits and runs before anything is sent",
+  "staged whitespace": "reads this checkout's Git index",
+  "publication whitespace": "reads the pushed commits in this checkout's Git object store",
+  "frozen install": "installs into this checkout's node_modules, which the steps that stay here use",
+  "supply chain": "verifies the packages installed in this checkout's node_modules",
+};
+/** The step's place, or undefined for a step this table does not know. Each
+ * native Codex version installs its executable into the job's cache. */
+export const stepPlace = (step: string): string | undefined => STEP_PLACES[step] ?? (step.startsWith(`${NATIVE_GROUP} `) ? TEST_MACHINE : undefined);
+/** The Viewer build and the steps that read its output. */
+export const BUILD_STEPS = ["Viewer build", "MCP size budgets", "Viewer runtime", "runtime host", "runtime negative controls"] as const;
+const isBuildStep = (step: string) => (BUILD_STEPS as readonly string[]).includes(step);
+/** Arguments only the test machine can resolve (scripts/dg-run-step.ts holds
+ * the same three strings): its pinned Bun, its Codex executable and the
+ * directory of its copy. */
+export const REMOTE_BUN = "@DG_RUN_BUN@", REMOTE_CODEX = "@DG_RUN_CODEX@", REMOTE_ROOT = "@DG_RUN_ROOT@";
+/** What a routed command receives from the step's environment besides its
+ * private directories: the heap limit (tsc needs more than Node's default),
+ * the comparator's runner cap and the base the native shared contracts
+ * compare against. The Viewer build also gets its production settings. */
+const FORWARDED = ["NODE_OPTIONS", "LLV_GATE_TEST_RUNNERS", "LLV_GATE_COMPARE_BASE"] as const;
+const BUILD_FORWARDED = ["NODE_ENV", "NEXT_TELEMETRY_DISABLED", "NEXT_PUBLIC_RUNTIME_UI", "LLV_GATE_FULL_TYPES"] as const;
+/** Execution time each routed step keeps back from its queue budget (at most
+ * half of what is left of the deadline) when its queue wait cannot be
+ * credited to a CPU wait ledger: the full compile took about five minutes
+ * there, one comparator file has five, and lint a minute or two. A credited
+ * wait moves every enclosing deadline instead, so the run keeps all of it. */
+export const EXECUTION_RESERVE_MS: Readonly<Record<string, number>> = { types: 8 * 60_000, "touched tests": 6 * 60_000, "Linux tests": 6 * 60_000,
+  eslint: 2 * 60_000, "Linux backend": 60_000, "audit retry tests": 60_000, "runtime verdict tests": 3 * 60_000, "Viewer build": 10 * 60_000,
+  "MCP size budgets": 2 * 60_000, "Viewer runtime": 3 * 60_000, "runtime host": 3 * 60_000, "runtime negative controls": 2 * 60_000,
+  "native Codex shared contracts": 6 * 60_000 };
+const NATIVE_RESERVE_MS = 4 * 60_000;
+/** Steps that need a regular slot (six CPUs, 22 GiB) whatever their size:
+ * the compiler, the build and the servers that load it, and the shared
+ * contracts' comparator. Everything else takes a light slot (two CPUs,
+ * 4 GiB) unless it names more than three test files. */
+const REGULAR_STEPS = new Set(["types", "Viewer build", "Viewer runtime", "runtime host", "runtime negative controls", "native Codex shared contracts"]);
+
+/** What a routed step needs on the test machine that its command cannot name. */
+export interface RemoteNeeds { bun?: string; codex?: string; build?: { mode: "save" | "use" | "last"; token: string } }
+
+/** The caller's runner choice for the admitted half. The parent hands the half
+ * to gate-slot with LLV_GATE_RUNNER=off so the half itself stays here; this
+ * value travels in the plan envelope instead. "off" keeps every step here, as
+ * it does for any gate-slot command. A test run or a non-Linux host never
+ * routes, as gate-slot does not. */
+export function runnerPreference(env: Partial<NodeJS.ProcessEnv>, platform: NodeJS.Platform = process.platform): string {
+  if (env.NODE_ENV === "test" || platform !== "linux") return "off";
+  return env.LLV_GATE_RUNNER?.trim() ?? "";
+}
+
+/** The dg-run setting of the gate runner's configuration file:
+ * `"dgRun": {"project": "<prefix>"}` (or `true` for the prefix `delegatus-gate`).
+ * Absent, every step stays here as before. */
+export function dgRunSetting(configText: string | undefined): { prefix: string } | undefined {
+  if (configText === undefined) return;
+  let value: unknown;
+  try { value = JSON.parse(configText); } catch { return; }
+  const setting = (value as { dgRun?: unknown } | null)?.dgRun;
+  if (setting === true) return { prefix: "delegatus-gate" };
+  const prefix = (setting as { project?: unknown } | null | undefined)?.project;
+  if (typeof prefix === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(prefix)) return { prefix };
+}
+
+/** dg-run's stable cache name for one lane's step: jobs that share a name run
+ * one after another, so each branch and step gets its own. */
+export function dgRunProject(prefix: string, branch: string, step: string): string {
+  const slug = (text: string) => text.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-._]+|[-._]+$/g, "");
+  let lane = slug(branch) || "detached";
+  const tail = `-${slug(step)}`;
+  const room = 81 - prefix.length - 1 - tail.length;
+  if (lane.length > room) lane = `${lane.slice(0, Math.max(1, room - 9))}-${createHash("sha256").update(branch).digest("hex").slice(0, 8)}`;
+  return `${prefix}-${lane}${tail}`;
+}
+
+/** Where the gate's own tools are when the publication runs the Viewer's
+ * copy of them (LLV_GATE_CANONICAL_TOOLS): a command that names one of them by
+ * its absolute path names the checkout's own copy on the test machine, which
+ * receives only the checkout. */
+const TOOL_ROOT = path.resolve(import.meta.dir, "..");
+
+/** The dg-run invocation for one step, or undefined when it stays here. The
+ * wrapper runs in the caller's environment, which holds dg-run's SSH settings;
+ * only its scratch and the CPU wait ledger come from the step. */
+export function dgRunRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
+  route: { runner: string | undefined; setting: { prefix: string } | undefined; branch: string; dgRun: string | undefined; report: string; base?: string; deadline?: number; root?: string },
+  wrapper: string, execPath = process.execPath, needs: RemoteNeeds = {}): { command: string[]; env: NodeJS.ProcessEnv; remote: { report: string } } | undefined {
+  if (!routes(step, route)) return;
+  const env: Record<string, string | undefined> = { ...callerEnv, TMPDIR: stepEnv.TMPDIR, LLV_CPU_WAIT_ROOTS: stepEnv.LLV_CPU_WAIT_ROOTS };
+  delete env.NODE_ENV;
+  delete env.LLV_GATE_PLAN_HANDOFF;
+  // The machine gives the command its own private directories.
+  const forwarded = [...FORWARDED, ...(step === "Viewer build" ? BUILD_FORWARDED : [])].flatMap(name => stepEnv[name] ? [`${name}=${stepEnv[name]}`] : []);
+  const toolRoot = route.root && path.resolve(route.root) !== TOOL_ROOT ? TOOL_ROOT : undefined;
+  const sent = command.map(arg => toolRoot && arg.startsWith(`${toolRoot}${path.sep}`) && route.root && existsSync(path.join(route.root, path.relative(toolRoot, arg)))
+    ? path.relative(toolRoot, arg) : arg);
+  const final = [...(forwarded.length ? ["env", ...forwarded] : []), ...sent];
+  // Lint, the backend probe, one native engine version and a few test files
+  // fit a light slot; the compiler, the build and its servers and larger
+  // test selections take a regular one.
+  const light = step === "eslint" || step === "Linux backend" || !REGULAR_STEPS.has(step) && command.filter(isTest).length <= 3;
+  const native = step.startsWith(`${NATIVE_GROUP} `) && !STEP_PLACES[step];
+  return { command: [execPath, wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting!.prefix, route.branch, isBuildStep(step) ? "runtime build" : step),
+    ...(light ? ["--light"] : []),
+    // Only a command that names the base gets it rebuilt there.
+    ...(route.base && final.some(arg => arg.includes(route.base!)) ? ["--base", route.base] : []),
+    ...(needs.bun ? ["--bun", needs.bun] : []), ...(needs.codex ? ["--codex", needs.codex] : []),
+    ...(needs.build ? ["--build", `${needs.build.mode}:${needs.build.token}`] : []),
+    // The step's own deadline bounds dg-run's queue and execution budgets.
+    ...(route.deadline !== undefined && Number.isFinite(route.deadline) ? ["--deadline", String(Math.floor(route.deadline)), "--reserve", String(EXECUTION_RESERVE_MS[step] ?? (native ? NATIVE_RESERVE_MS : 0))] : []),
+    "--report", route.report, "--", ...final], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };
+}
+/** Whether a step goes to the test machine under this route. */
+export function routes(step: string, route: { runner: string | undefined; setting: { prefix: string } | undefined }): boolean {
+  return route.runner !== undefined && route.runner !== "off" && !!route.setting && stepPlace(step) === TEST_MACHINE;
+}
+
+/** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
+ * marked with its cause; it is never a pass and never a refusal of the change. */
+function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void, mode: Mode = "pre-push"): Outcome {
+  let receipt: { job?: string; exit?: number; status?: string; queueSeconds?: number; kind?: string; cause?: string; privacy?: string; leftOut?: string[] } | undefined;
+  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* no receipt: the wrapper was stopped */ }
+  if (receipt?.privacy) say(`${mode}: ${step}: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}`);
+  const left = receipt?.leftOut;
+  const leftOut = Array.isArray(left) && left.length ? `; left out ${left.length} tracked ${left.length === 1 ? "path" : "paths"} no check reads, first ${left[0]}` : "";
+  if (receipt?.job) say(`${mode}: ${step}: test machine receipt: dg-run job ${receipt.job}, queued ${receipt.queueSeconds ?? 0}s, exit ${receipt.exit ?? "none"}, status ${receipt.status ?? "none"}${leftOut}`);
+  if (receipt?.cause && outcome.code === 75 && !outcome.stopped && !outcome.leaked) return { ...outcome, runnerNoVerdict: `${receipt.kind ?? "remote-runner-unavailable"}: "${step}": ${receipt.cause}` };
+  return outcome;
+}
 
 /** Only a complete comparator verdict can authorize a flaky phase retry.
  * New assertions, broken runners and failed cleanup remain decisive. */
@@ -579,7 +603,8 @@ function comparatorAllowsFlakyRetry(output: string): boolean {
   const failures = output.split("\n").filter(line => line.startsWith("NEW "));
   return failures.length === Number(summary[1])
     && failures.every(line => /^NEW .+: <between-tests error> /.test(line))
-    && !/gate error \(blocking\)|surviving owned processes|survived teardown|budget cleanup failed|guardian.*(?:failed|could not|surviving)/.test(output);
+    && !incompleteComparisonCount(output) && !ownedTestCleanupRefusal(output)
+    && !/gate error \(blocking\)/.test(output);
 }
 
 const comparableStep = (step: Step) => ["touched tests", "Linux tests", "native Codex shared contracts"].includes(step.name);
@@ -600,8 +625,13 @@ export interface StepPasses { reused(step: Step, until?: number): boolean; passe
 /** The bytes and configuration every local check actually consumes. */
 export function gateInputSnapshot(root: string, base: string, steps: readonly Step[], env: NodeJS.ProcessEnv = process.env) {
   const checkEnv = checkEnvironment(env);
+  // The caller's paths never reach a local step. Its executor allocates them.
+  for (const key of ISOLATED_DIRECTORY_KEYS) delete checkEnv[key];
+  delete checkEnv.LLV_GATE_RUNNER;
   const toolRoot = path.resolve(import.meta.dir, "..");
   const toolFiles = gateToolFiles(toolRoot);
+  const ciPlan = steps.some(step => step.name === "publication whitespace");
+  const moduleRoots = [path.join(root, "node_modules"), ...(env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean)];
   let unavailableReason = "dirty worktree";
   const snapshot = () => {
     try {
@@ -618,17 +648,22 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
         pins.push(path.join(runtimeCache, `codex-${version}/node_modules/@openai/codex-linux-${process.arch}/vendor/${target}-unknown-linux-musl/bin/codex`));
       }
       const which = (name: string) => Bun.which(name, { PATH: checkEnv.PATH ?? "" });
-      const tools = [process.execPath, which("bun"), which("bunx"), which("node"), which("git"), ...pins,
-        ...["node_modules/.bun/lock", "node_modules/typescript/package.json", "node_modules/eslint/package.json"].map(file => path.join(root, file))];
+      const tools = ciPlan ? [process.execPath, which("bun"), which("git")]
+        : [process.execPath, which("bun"), which("bunx"), which("node"), which("git"), ...pins,
+          ...["node_modules/.bun/lock", "node_modules/typescript/package.json", "node_modules/eslint/package.json"].map(file => path.join(root, file))];
+      // The privacy scanner imports entities. Bind its local and fallback
+      // installations to the receipt, even when the checkout has no compiler.
+      const dependencies = ciPlan ? fingerprint(moduleRoots.map(directory => dependencyTreeFingerprint(directory, "entities")))
+        : installedFingerprint(root);
       // Hash what the checks receive, never store its values. Execution roots,
       // deadlines and CPU tickets belong to a run, rather than its result.
-      const environment = environmentFingerprint(checkEnv);
+      const environment = fingerprint([environmentFingerprint(checkEnv), shellStartupFingerprint(root, env.BASH_ENV)]);
       const toolchain = [...tools.map(file => file ? fileFingerprint(file) : "missing"), ...toolFiles.map(file => fileFingerprint(path.join(toolRoot, file)))];
       const components = {
         head: fingerprint(head), tree: fingerprint(tree), base: fingerprint(base),
         branch: fingerprint(spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout),
         runtime: fingerprint([Bun.version, process.platform, process.arch]),
-        toolchain: fingerprint(toolchain), dependencies: installedFingerprint(root),
+        toolchain: fingerprint(toolchain), dependencies,
         "working inputs": workingInputsFingerprint(root), environment,
         "git config": fingerprint(git(root, ["config", "--list", "--show-origin"])),
       };
@@ -651,10 +686,17 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
 
 /** Independent passes keep their existing exact fingerprints. Privacy,
  * install and supply-chain observations are never cached across operations. */
-export function stepPasses(root: string, base: string, steps: readonly Step[], say: (line: string) => void, env: NodeJS.ProcessEnv = process.env): StepPasses {
-  const store = new GateCache<PassRecord>(cacheDirectory(root, "passes"), (value): value is PassRecord =>
-    !!value && typeof value === "object" && "at" in value && typeof value.at === "string" && Number.isFinite(Date.parse(value.at)));
+/** Every lane of the repository records its passed steps here, about five per
+ * push. The default 256 records covered one day of pushes on the work server,
+ * while a pass stays valid for seven: hold the week for all lanes together. A
+ * record is under 200 bytes. */
+const PASS_LIMITS = { entries: 8192 };
+export const passStore = (root: string) => new GateCache<PassRecord>(cacheDirectory(root, "passes"), (value): value is PassRecord =>
+  !!value && typeof value === "object" && "at" in value && typeof value.at === "string" && Number.isFinite(Date.parse(value.at)), undefined, PASS_LIMITS);
+export function stepPasses(root: string, base: string, steps: readonly Step[], say: (line: string) => void, env: NodeJS.ProcessEnv = process.env): StepPasses & { allReused(steps: readonly Step[], until?: number): boolean } {
+  const store = passStore(root);
   const reusable = (step: Step) => !["privacy", "frozen install", "supply chain", "staged whitespace"].includes(step.name);
+  if (!steps.some(reusable)) return { reused: () => false, passed: () => {}, allReused: requested => requested.length === 0 };
   const { snapshot, reason } = gateInputSnapshot(root, base, steps, env);
   const initial = snapshot();
   const key = (step: Step) => fingerprint([initial?.key, step]);
@@ -665,14 +707,25 @@ export function stepPasses(root: string, base: string, steps: readonly Step[], s
   const runtimeComplete = runtime.every(step => runtimeRecords.get(key(step)));
   if (!initial) say("pre-push: pass reuse disabled: worktree is dirty or inputs could not be fingerprinted (" + reason() + ")");
   const current = () => initial && snapshot()?.key === initial.key;
-  return {
-    reused(step, until = Infinity) {
-      if (Date.now() >= until || !initial || !reusable(step) || (step.lane === "runtime" && !runtimeComplete)) return false;
+  // All skipped steps share the same checkout, tools and environment. Validate
+  // their immutable receipts against one fresh snapshot before skipping the group.
+  const allReused = (requested: readonly Step[], until = Infinity): boolean => {
+    if (!requested.length) return true;
+    if (!initial || Date.now() >= until) return false;
+    const hits: { step: Step; record: PassRecord }[] = [];
+    for (const step of requested) {
+      if (!reusable(step) || (step.lane === "runtime" && !runtimeComplete)) return false;
       const record = step.lane === "runtime" ? runtimeRecords.get(key(step)) : store.read(key(step));
-      if (!record || !current() || Date.now() >= until) return false;
-      say(`pre-push: ${step.name}: reused pass from ${record.at} for tree ${initial.tree.slice(0, 12)} against base ${base.slice(0, 12)}; identical inputs, skipped`);
-      return true;
-    },
+      if (!record) return false;
+      hits.push({ step, record });
+    }
+    if (!current() || Date.now() >= until) return false;
+    for (const { step, record } of hits) say(`pre-push: ${step.name}: reused pass from ${record.at} for tree ${initial.tree.slice(0, 12)} against base ${base.slice(0, 12)}; identical inputs, skipped`);
+    return true;
+  };
+  return {
+    allReused,
+    reused: (step, until) => allReused([step], until),
     passed(step) {
       if (initial && reusable(step) && current()) store.write(key(step), { at: new Date().toISOString() });
     },
@@ -681,9 +734,12 @@ export function stepPasses(root: string, base: string, steps: readonly Step[], s
 
 interface RunOptions {
   root: string; deadline: PushDeadline | null; logDir: string; say?: (line: string) => void; ref?: string;
+  runnerCap?: number;
   /** The other half of publication refused; stop owned work before returning. */
   cancel?: AbortSignal;
   passes?: StepPasses;
+  /** A step the test machine runs takes no local test runner slot. */
+  routed?: (step: Step) => boolean;
   /** Anything it waits on ends by `until`, or at once on `cancel`, through the
       installers above. */
   prepare: (step: Step, until: number, cancel?: AbortSignal, waitEnv?: NodeJS.ProcessEnv) => Prepared | Promise<Prepared>;
@@ -695,47 +751,70 @@ interface RunOptions {
 export async function runSteps(mode: Mode, steps: readonly Step[], options: RunOptions): Promise<string[]> {
   const { root, deadline, logDir, prepare } = options;
   const say = options.say ?? ((line: string) => console.error(line));
+  const runnerCap = options.runnerCap ?? testRunnerCap(mode === "pre-push" ? process.env[TEST_RUNNER_CAP_ENV] : undefined);
+  const testSlots = new TestRunnerSlots(runnerCap);
   const deferred: string[] = [];
   const budget = cpuWaitBudget(process.env);
+  // A routed runtime verdict run is a comparator run (see the preparer).
+  const compared = (step: Step) => comparableStep(step) || step.name === "runtime verdict tests" && !!options.routed?.(step);
   const withBudget = (env: NodeJS.ProcessEnv) => ({ ...env, LLV_CPU_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS });
   try {
     // A stopped step is deferred when the hosted job also runs it, and is a
     // missing verdict otherwise.
     const until = deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Infinity;
     const runPrepared = async (step: Step, ready: Prepared, log: string | undefined, cancel?: AbortSignal): Promise<Outcome> => {
+      let cleanupSafe = false;
       const run = async (destination: string | undefined) => {
-        const outcome = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        cleanupSafe = false;
+        const executed = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say, mode) : executed;
+        const receipt = ready.completionReceipt;
+        let completionConfirmed = !ready.requireCompletionReceipt && !receipt;
+        if (receipt) {
+          try { completionConfirmed = existsSync(receipt.path) && readFileSync(receipt.path, "utf8") === receipt.token; }
+          catch { completionConfirmed = false; }
+        }
+        cleanupSafe = completionConfirmed && !outcome.leaked && outcome.code !== 137 && outcome.code !== 255 && !outcome.signal;
+        if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
+        if (outcome.runnerNoVerdict) return outcome;
         // A runner's deadline cannot erase a refusal it already printed. Use
         // the same full-output veto as publication, before logs are truncated.
-        if (outcome.stopped && destination && existsSync(destination)
-          && !publicationDeadlineOnly(`${readFileSync(destination, "utf8")}\nowned runner: deadline expired`)) {
-          return { ...outcome, stopped: false, cancelled: false, code: 1 };
+        const output = (outcome.stopped || compared(step)) && destination && existsSync(destination)
+          ? readFileSync(destination, "utf8") : "";
+        if (outcome.stopped && (ownedTestCleanupRefusal(output)
+          || !publicationDeadlineOnly(`${output}\nowned runner: deadline expired`))) {
+          return { ...outcome, stopped: false, cancelled: false, code: 1, refusedBeforeStop: true };
         }
-        return outcome;
+        return compared(step) && incompleteComparisonCount(output) ? { ...outcome, incompleteComparison: true } : outcome;
       };
-      const first = await run(log);
-      if (mode !== "pre-push" || first.code !== 1 || first.stopped || first.leaked || cancel?.aborted
-        || !comparableStep(step) || !log || !existsSync(log)) return first;
-      const original = readFileSync(log, "utf8");
-      if (!comparatorAllowsFlakyRetry(original)) return first;
-      say(`${mode}: ${step.name}: comparator reported an intermittent diagnostic; retrying the check once in fresh isolation`);
-      for (const line of original.split("\n").filter(line => line.startsWith("FLAKY "))) say(line);
-      const retryLog = `${log}.retry`;
-      const retry = await run(retryLog);
-      if (retry.leaked) {
+      try {
+        const first = await run(log);
+        if (mode !== "pre-push" || first.code !== 1 || first.stopped || first.refusedBeforeStop || first.leaked || cancel?.aborted
+          || !compared(step) || !log || !existsSync(log)) return first;
+        const original = readFileSync(log, "utf8");
+        if (!comparatorAllowsFlakyRetry(original)) return first;
+        say(`${mode}: ${step.name}: comparator reported an intermittent diagnostic; retrying the check once in fresh isolation`);
+        for (const line of original.split("\n").filter(line => line.startsWith("FLAKY "))) say(line);
+        const retryLog = `${log}.retry`;
+        const retry = await run(retryLog);
+        if (retry.leaked) {
+          if (existsSync(retryLog)) writeFileSync(log, readFileSync(retryLog));
+          return retry;
+        }
+        if (retry.stopped || retry.cancelled || retry.code === 75 || (retry.code === 0 && retry.incompleteComparison)) {
+          // A retry without a verdict cannot erase the first decisive refusal,
+          // even if another lane reached the group's deadline first.
+          say(`${mode}: ${step.name}: failed (1); flaky retry got no verdict, retaining the comparator refusal`);
+          if (retry.incompleteComparison && existsSync(retryLog)) {
+            for (const line of readFileSync(retryLog, "utf8").split("\n").filter(line => line.startsWith("touched-tests: warning: "))) say(line);
+          }
+          for (const line of original.split("\n").filter(line => line.startsWith("NEW "))) say(line);
+          return first;
+        }
         if (existsSync(retryLog)) writeFileSync(log, readFileSync(retryLog));
+        say(`${mode}: ${step.name}: automatic flaky retry ${retry.code === 0 ? "passed" : "failed"}`);
         return retry;
-      }
-      if (retry.stopped || retry.cancelled) {
-        // A retry without a verdict cannot erase the first decisive refusal,
-        // even if another lane reached the group's deadline first.
-        say(`${mode}: ${step.name}: failed (1); flaky retry got no verdict, retaining the comparator refusal`);
-        for (const line of original.split("\n").filter(line => line.startsWith("NEW "))) say(line);
-        return first;
-      }
-      if (existsSync(retryLog)) writeFileSync(log, readFileSync(retryLog));
-      say(`${mode}: ${step.name}: automatic flaky retry ${retry.code === 0 ? "passed" : "failed"}`);
-      return retry;
+      } finally { if (cleanupSafe) ready.cleanup?.(); }
     };
     const settle = (step: Step, outcome: Outcome) => {
       if (outcome.leaked) throw new ContainmentFailed(`"${step.name}"`, outcome.leaked);
@@ -761,17 +840,24 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (log && existsSync(log)) {
           const output = readFileSync(log, "utf8").trimEnd();
           if (output) say(output);
+          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked && output === "privacy publication slot unavailable") {
+            throw new AdmittedGateFailed(75, "pre-push: no verdict from privacy admission");
+          }
         }
         if (outcome.cancelled) {
           if (outcome.leaked) throw new ContainmentFailed(`"${step.name}"`, outcome.leaked, true);
           return deferred;
         }
-        if (!settle(step, outcome)) throw new Error(`${isOutcome(ready) ? step.name : ready.command[0]} failed (${outcome.code})`);
-        if (!outcome.stopped && outcome.code === 0) options.passes?.passed(step);
+        if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(outcome.runnerNoVerdict);
+        if (!settle(step, outcome)) {
+          if (outcome.code === 137 || outcome.code === 255 || outcome.signal)
+            throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
+          throw new Error(`${isOutcome(ready) ? step.name : ready.command[0]} failed (${outcome.code})`);
+        }
+        if (!outcome.stopped && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(step);
         continue;
       }
-      // Grouped steps take their machine admission together and wait for none
-      // of each other; each writes its own log, shown when it failed.
+      // Grouped steps share machine admission and keep separate logs.
       const members = group.map(member => ({ member, log: path.join(logDir, `${member.name.replace(/[^\w.-]+/g, "-")}.log`) }));
       // A member that cannot be prepared or started stops the rest of its group,
       // and the group is reported once every member has settled: nothing a
@@ -786,17 +872,31 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         const run = (async () => {
           await predecessor;
           if (cancel.signal.aborted) return { code: null, stopped: true, ranMs: null, cancelled: true };
-          const started = Date.now();
+          let releaseTestSlots: (() => void) | undefined;
           try {
             if (options.passes?.reused(member, until + cpuInheritedWaitMs(budget.env))) return { code: 0, stopped: false, ranMs: 0 };
+            // Comparators manage file slots inside their own process. Reserve
+            // their full cap here, including the native shared-contract comparator.
+            if (options.routed?.(member)) { /* its runners are the test machine's */ }
+            else if (comparableStep(member)) releaseTestSlots = await testSlots.acquire(runnerCap);
+            else if (member.command[1] === "test" || member.command[1] === "scripts/verify-native-codex-runtime.ts") {
+              releaseTestSlots = await testSlots.acquire(1);
+            }
+            if (cancel.signal.aborted) return { code: null, stopped: true, ranMs: null, cancelled: true };
+            const started = Date.now();
             const ready = await prepared(prepare, member, until, cancel.signal, budget.env);
             const outcome = isOutcome(ready) ? ready : await runPrepared(member, ready, log, cancel.signal);
+            if (outcome.runnerNoVerdict) throw new RunnerNoVerdict(outcome.runnerNoVerdict);
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
-            if (!outcome.stopped && ["touched tests", "Linux tests", "eslint"].includes(member.name) && existsSync(log)) say(readFileSync(log, "utf8").trimEnd());
-            if (!outcome.stopped && !outcome.cancelled && outcome.code === 0) options.passes?.passed(member);
-            if (!outcome.stopped) say(`${mode}: ${member.name}: passed in ${seconds(Date.now() - started)}`);
+            const showOutput = ["touched tests", "Linux tests", "eslint"].includes(member.name);
+            const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
+            if ((showOutput || outcome.incompleteComparison) && output) say(output);
+            const taskPeak = showOutput ? null : gateTaskDiagnostics(output).peak;
+            if (!outcome.stopped && !outcome.cancelled && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(member);
+            if (!outcome.stopped) say(`${mode}: ${member.name}: passed in ${seconds(Date.now() - started)}${taskPeak ? `; ${taskPeak}` : ""}`);
             return outcome;
           } catch (error) { errors.set(at, error); cancel.abort(); return null; }
+          finally { releaseTestSlots?.(); }
         })();
         if (member.lane) lanes.set(member.lane, run);
         return run;
@@ -807,26 +907,30 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (outcome?.leaked) throw new ContainmentFailed(`"${members[at]!.member.name}"`, outcome.leaked, outcome.cancelled);
       }
       if (errors.size) {
-        const [first, error] = [...errors].find(([, error]) => !(error instanceof NoVerdict)) ?? [...errors][0]!, culprit = members[first]!.member.name;
+        const unjudged = (error: unknown) => error instanceof NoVerdict || error instanceof RunnerNoVerdict;
+        const [first, error] = [...errors].find(([, error]) => !unjudged(error)) ?? [...errors][0]!, culprit = members[first]!.member.name;
         const reason = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof NoVerdict)) say(`${mode}: ${culprit}: failed (${reason})`);
+        if (!unjudged(error)) say(`${mode}: ${culprit}: failed (${reason})`);
         if (existsSync(members[first]!.log)) say(readFileSync(members[first]!.log, "utf8").trimEnd());
         let leak: ContainmentFailed | undefined;
         members.forEach(({ member }, at) => {
           const outcome = outcomes[at], other = errors.get(at);
           if (at !== first && other instanceof ContainmentFailed) leak ??= other;
           if (outcome?.leaked) leak ??= new ContainmentFailed(`"${member.name}"`, outcome.leaked, outcome.cancelled);
-          if (outcome?.cancelled) say(`${mode}: ${member.name}: stopped when "${culprit}" failed; nothing was judged`);
+          if (outcome?.cancelled) say(`${mode}: ${member.name}: stopped when "${culprit}" ${error instanceof RunnerNoVerdict ? "had no verdict" : "failed"}; nothing was judged`);
         });
         if (leak) throw leak;
         if (error instanceof ContainmentFailed) throw error;
-        if (error instanceof NoVerdict) throw error;
+        if (unjudged(error)) throw error;
         throw new Error(`"${culprit}" failed: ${reason}`);
       }
     }
     if (deferred.length) say(`${mode}: passed; left to the hosted job: ${deferred.join(", ")}`);
     return deferred;
-  } finally { budget.close(); }
+  } finally {
+    if (deadline) deadline.cpuWaitMs = (deadline.cpuWaitMs ?? 0) + budget.elapsed();
+    budget.close();
+  }
 }
 
 /** The hook's last line and exit code for what stopped it: a missing verdict
@@ -838,13 +942,19 @@ export function endingOf(mode: Mode, error: unknown): { line: string; code: numb
 
 /** Exits at once: a stopped step's survivor must not hold the push open. */
 class AdmittedGateFailed extends Error {
-  constructor(readonly code: number) { super(`admitted checks exited ${code}`); }
+  constructor(readonly code: number, reason?: string) { super(reason ?? `admitted checks exited ${code}`); }
+}
+/** A step routed to the test machine that returned no verdict. The hook exits
+    75, which the publication retries as an interruption and parks after its
+    retries; the step never runs here in its place. */
+export class RunnerNoVerdict extends AdmittedGateFailed {
+  constructor(verdict: string) { super(75, `gate-runner: no verdict: ${verdict}; nothing was judged`); }
 }
 
 /** One ledger spans the slot handoff. Nested supervisors may create their
  * own ledgers; the admitted hook still credits this invocation's queue wait.
  * Cancellation remains owned by execute throughout admission and execution. */
-export async function runAdmittedChecks(command: string[], root: string, env: NodeJS.ProcessEnv, deadline: PushDeadline | null, cancel?: AbortSignal): Promise<void> {
+export async function runAdmittedChecks(command: string[], root: string, env: NodeJS.ProcessEnv, deadline: PushDeadline | null, cancel?: AbortSignal, outputLog?: string): Promise<void> {
   const budget = cpuWaitBudget(env);
   console.error("pre-push: CPU admission for publication checks");
   try {
@@ -852,7 +962,17 @@ export async function runAdmittedChecks(command: string[], root: string, env: No
       ...budget.env, LLV_GATE_ADMISSION_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS,
       ...(deadline ? { LLV_GATE_PUSH_DEADLINE: String(deadline.at + (deadline.cpuWaitMs ?? 0)) } : {}),
       LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000, env)),
-    }, Infinity, undefined, cancel);
+    }, Infinity, outputLog, cancel);
+    // Publication preparation captures the admitted output for the completion
+    // receipt. Forward refusals before its sandbox and log are removed.
+    if (outputLog && !outcome.cancelled && (outcome.code !== 0 || outcome.leaked)) {
+      try {
+        const output = readFileSync(outputLog, "utf8").trimEnd();
+        if (output) console.error(output);
+      } catch {
+        // A missing log cannot change the admitted check's verdict.
+      }
+    }
     if (outcome.leaked) throw new ContainmentFailed("admitted checks", outcome.leaked, outcome.cancelled);
     if (outcome.cancelled) return;
     if (outcome.stopped) throw new NoVerdict({ name: "push checks", command }, deadline ?? { startedAt: Date.now() - (outcome.ranMs ?? 0), at: Date.now() }, outcome);
@@ -885,7 +1005,7 @@ export async function runPushPair(privacy: (cancel: AbortSignal) => Promise<unkn
 }
 
 export function endHook(mode: Mode, error: unknown): never {
-  if (error instanceof AdmittedGateFailed) process.exit(error.code);
+  if (error instanceof AdmittedGateFailed) { console.error(error.message); process.exit(error.code); }
   const { line, code } = endingOf(mode, error);
   console.error(line);
   process.exit(code);
@@ -912,9 +1032,36 @@ function publicationPrivacyFiles(env: NodeJS.ProcessEnv): Record<string, string>
     }));
 }
 
-async function main(mode: Mode, admitted = false, publicationPrepare = false): Promise<void> {
+const independentSteps = ["types", "eslint", "touched tests", "Linux backend", "Linux tests"];
+
+function readGatePlanHandoff(serialized: string | undefined): { planId: string; steps: string[]; runner?: string } | undefined {
+  // Direct --admitted entry (including Cloud) can plan without a local parent.
+  if (serialized === undefined) return;
+  try {
+    const value = JSON.parse(serialized);
+    if (value.version === 1 && typeof value.planId === "string" && /^[a-f0-9]{64}$/.test(value.planId) &&
+      Array.isArray(value.steps) && value.steps.every((step: unknown) => typeof step === "string") &&
+      (value.runner === undefined || typeof value.runner === "string")) return value;
+  } catch { /* Refuse a damaged launch envelope before any member starts. */ }
+  throw new Error("invalid admitted publication plan envelope");
+}
+
+function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const worker: NodeJS.ProcessEnv = { ...env, NODE_OPTIONS: env.NODE_OPTIONS || "--max-old-space-size=11264" };
+  // Fix the worker locale before Python's namespace entry can add LC_CTYPE.
+  // Preserve explicit categories and the caller's effective non-C locale.
+  if (process.platform === "linux" && worker.LC_CTYPE === undefined) {
+    const lang = worker.LANG;
+    worker.LC_CTYPE = worker.LC_ALL || (lang && lang !== "C" && lang !== "POSIX" ? lang : "C.UTF-8");
+  }
+  return worker;
+}
+
+async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
+  if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
+    throw new Error("check-step requires an independent publication step and cannot authorize transport");
   if (process.env.LLV_SKIP_HOOKS === "1") return;
-  if (publicationPrepare) {
+  if (publicationPrepare || requestedStep) {
     // Match the native hook's Git isolation before discovery, planning or
     // fingerprinting. The transport's App rewrites never reach a check.
     for (const name of ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]) delete process.env[name];
@@ -930,43 +1077,79 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
     }
   };
   const root = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
-  if (publicationPrepare && process.env.LLV_GATE_SANDBOX_RECORD) {
-    // Git prepends its exec directory before invoking native hooks. Match it
-    // once the cleanup owner is present; the bootstrap re-enters below.
-    process.env.PATH = `${git(root, ["--exec-path"])}${path.delimiter}${process.env.PATH ?? ""}`;
+  let planningEnv = process.env;
+  if (publicationPrepare || requestedStep) {
+    // Git prepends its exec directory even when PATH already starts with it.
+    // Name preparation's eventual environment before the owned runner starts.
+    const prefix = git(root, ["--exec-path"]) + path.delimiter;
+    const effectivePath = prefix + (process.env.PATH ?? "");
+    if (publicationPrepare && !process.env.LLV_GATE_SANDBOX_RECORD) {
+      planningEnv = { ...process.env, PATH: effectivePath };
+    } else if (publicationPrepare || !process.env.PATH?.startsWith(prefix)) {
+      process.env.PATH = effectivePath;
+    }
   }
+  let publishedTree: string | undefined;
   if (mode === "pre-push" && process.env.LLV_GATE_PUSH_HEAD && process.env.LLV_GATE_PUSH_HEAD !== git(root, ["rev-parse", "HEAD"])) {
-    throw new Error("pushed head differs from checkout");
+    // A release squash can change the commit identity while retaining the
+    // reviewed checkout. Only an already published main commit may use that tree.
+    const pushed = process.env.LLV_GATE_PUSH_HEAD;
+    const sameTree = git(root, ["--no-replace-objects", "rev-parse", `${pushed}^{tree}`]) === git(root, ["--no-replace-objects", "rev-parse", "HEAD^{tree}"]);
+    const onMain = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", pushed, "refs/remotes/origin/main"], { cwd: root }).status === 0;
+    if (!sameTree || !onMain) throw new Error("pushed head differs from checkout");
+    publishedTree = pushed;
   }
-  let base = mode === "pre-commit" ? git(root, ["merge-base", "HEAD", "origin/main"]) : "HEAD";
   const until = deadline?.at ?? Infinity;
   if (mode === "pre-push" && !admitted && !transport) {
     const fetch = await fetchMain(root, until, deadline ?? undefined);
     if (fetch === "failed") console.warn("pre-push: fetch failed; using the last origin/main (base resolution must still succeed)");
     if (fetch === "stopped") console.warn("pre-push: fetch stopped at the push deadline; using the last origin/main");
-    base = git(root, ["merge-base", "HEAD", "origin/main"]);
     const behind = Number(git(root, ["rev-list", "--count", "HEAD..origin/main"]));
     if (behind) console.warn(`pre-push: branch is ${behind} commit(s) behind origin/main; the hosted privacy gate may flag main-only commits. Merge origin/main before pushing.`);
   }
-  if (admitted || transport) base = git(root, ["merge-base", "HEAD", "origin/main"]);
-  const files = mode === "pre-commit"
-    ? git(root, ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]).split("\0").filter(Boolean)
-    : [...new Set([
-      ...(changedSinceBase(root, base) ?? (() => { throw new Error("cannot read push diff"); })()),
-      ...git(root, ["diff", "--name-only", "-z"]).split("\0"),
-      ...git(root, ["diff", "--cached", "--name-only", "-z"]).split("\0"),
-      ...git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0"),
-    ].filter(Boolean))];
-  const context = discover(root, base, files);
-  // Pre-commit privacy retains its staged-only base. ESLint compares against
-  // origin/main's merge base in both modes, including earlier branch commits.
-  const privacyBase = mode === "pre-commit" ? "HEAD" : base;
-  for (const file of context.skippedMedia) console.warn(`${mode}: media OCR deferred to required CI (tesseract/ffmpeg/ffprobe unavailable): ${file}`);
-  const steps = plan(mode, files, { ...context, base: privacyBase, lintBase: base });
+  const handoff = admitted || process.env.LLV_GATE_SANDBOX_RECORD
+    ? readGatePlanHandoff(process.env.LLV_GATE_PLAN_HANDOFF) : undefined;
+  const workerEnv = mode === "pre-push" ? publicationWorkerEnvironment(planningEnv) : planningEnv;
+  const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
+  const runnerCap = testRunnerCap(mode === "pre-push" && !ciDecides ? workerEnv[TEST_RUNNER_CAP_ENV] : undefined);
+  const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
+    : gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
+  const { base, changedPaths: files } = graph;
+  const steps = graph.checks.map(check => check.step);
+  const workerSteps = requestedStep ? [requestedStep] : steps.filter(step => step.name !== "privacy").map(step => step.name);
+  if (handoff && (handoff.steps.length !== workerSteps.length || handoff.steps.some((name, index) => name !== workerSteps[index]))) {
+    throw new Error("admitted selection is outside the current publication plan; retry from the parent");
+  }
+  const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps, runner: runnerPreference(process.env) });
+  // The test machine takes the steps STEP_PLACES names when the gate runner's
+  // configuration enables dg-run and the caller did not turn the runner off.
+  // The admitted half and the commit hook route; the parent learns which
+  // steps its admitted half will send so it installs no tool for them here.
+  // A commit hook started inside an owned runner has no envelope of its own
+  // parent and reads the caller's choice from its environment.
+  const routeRunner = admitted ? handoff?.runner : mode === "pre-commit" ? handoff?.runner ?? runnerPreference(process.env) : runnerPreference(process.env);
+  const dgRun = routeRunner !== undefined && routeRunner !== "off" ? dgRunSetting((() => {
+    try { return readFileSync(workerEnv.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8"); }
+    catch { return undefined; }
+  })()) : undefined;
+  const routesHere = admitted || mode === "pre-commit";
+  const remoteStep = (step: Step) => routes(step.name, { runner: routeRunner, setting: dgRun });
+  /** One Viewer build per invocation: its consumers restore exactly it. */
+  const buildToken = randomUUID();
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
   if (mode === "pre-push" && !deadline) {
     const startedAt = Date.now();
     deadline = { startedAt, at: publicationHookDeadline(publicationPushBudgetMs(files), startedAt) };
+  }
+  const selected = requestedStep && steps.find(step => step.name === requestedStep);
+  if (requestedStep && !selected) throw new Error(`the publication plan has no independent "${requestedStep}" step for these changes`);
+  const canonicalTools = process.env.LLV_GATE_CANONICAL_TOOLS === "1";
+  const slotScript = canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh";
+  const gateScript = canonicalTools ? import.meta.path : "scripts/local-gate.ts";
+  if (requestedStep && !admitted) {
+    await runAdmittedChecks(["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "check-step", requestedStep, "--admitted"],
+      root, { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline);
+    return;
   }
   if (mode === "pre-push" && !files.length) console.error(`pre-push: nothing changed since ${base.slice(0, 12)}; checking the pushed commits for privacy only`);
   if (mode === "pre-push" && files.length && files.every(proseOnly)) console.error("pre-push: prose-only diff; types, lint and touched tests skipped because no compiler or executable source input changed");
@@ -975,11 +1158,23 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
   // Ordinary hooks still install on first use inside the selected step.
   let runtime: Promise<string> | undefined;
   let runtimeTree: string | undefined;
+  let runtimeTreeIdentity: string | undefined;
   const fixtures = new Map<string, Promise<string>>();
   // The outer hook also allocates logs and Cloud input. Acquire its cleanup
   // owner before allocation; admitted children inherit the same journal.
   if (import.meta.main && !process.env.LLV_GATE_SANDBOX_RECORD) {
-    const env: NodeJS.ProcessEnv = { ...process.env, LLV_OWNED_RUN_PARENT_IDENTITY: JSON.stringify(captureProcessIdentity(process.pid)) };
+    const parent = captureProcessIdentity(process.pid);
+    const parentProof = JSON.stringify(parent);
+    // The dispatch marker binds this direct cleanup launch to its live parent.
+    // Admission accepts it only beside that exact parent identity.
+    const env: NodeJS.ProcessEnv = { ...process.env, LLV_OWNED_RUN_PARENT_IDENTITY: parentProof, LLV_GATE_HOOK_DISPATCH: parentProof, LLV_GATE_PLAN_HANDOFF: planHandoff };
+    const entry = publicationPrepare && !canonicalTools ? path.join(root, gateScript) : import.meta.path;
+    if (publicationPrepare) {
+      // The outer runner owns cleanup while its child queues for checks. Give
+      // admission the live parent evidence it uses to distinguish this runner
+      // from a slotless legacy holder.
+      env.LLV_GATE_UNADMITTED_HOOK_BOOTSTRAP = JSON.stringify({ parent, mode, entry: realpathSync(entry) });
+    }
     if (deadline) {
       const inherited = Number(env.LLV_OWNED_RUN_TIMEOUT_MS);
       const allowance = supervisorTimeoutMs(deadline.at, env);
@@ -987,37 +1182,64 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
       env.LLV_GATE_PUSH_DEADLINE = String(deadline.at);
     }
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "owned-runner.ts"),
-      ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, ...process.execArgv, import.meta.path, ...process.argv.slice(2)],
+      ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, ...process.execArgv, entry, ...process.argv.slice(2)],
       { cwd: root, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
     const code = await child.exited;
     if (code !== 0) throw new AdmittedGateFailed(code);
     return;
   }
   const sandbox = createGateSandbox();
+  if (mode === "pre-push" && !admitted && !transport) {
+    console.error(`pre-push: test runner cap: ${runnerCap} (set ${TEST_RUNNER_CAP_ENV} to 1–4)`);
+  }
+  const imagePreparation = publicationPrepare && process.platform === "linux" && process.env.LLV_DOCKER_NSENTER_SHIMS === "1";
+  const peakRss = imagePreparation ? samplePublicationRss() : undefined;
+  let sandboxRetained = false;
+  const cloudIncompleteTestFiles = new Set<string>();
   try {
     // Pre-push checks see one canonical environment, so a producer's pass and
     // the publication of the same tree share a key (scripts/gate-cache.ts).
-    const isolated = isolatedEnvironment(sandbox, mode === "pre-push" ? checkEnvironment(process.env) : process.env);
+    const isolated = isolatedEnvironment(sandbox, mode === "pre-push" ? checkEnvironment(workerEnv) : process.env);
     const privacyEnv: NodeJS.ProcessEnv = {
       ...process.env,
       LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(root, "scripts/privacy-known-value-fingerprints.json"),
-      LLV_PRIVACY_OCR_LANGUAGES: "eng+ukr",
     };
     const prepare = async (step: Step, until: number, cancel?: AbortSignal, waitEnv = process.env) => {
       const command = [...step.command];
-      const env: NodeJS.ProcessEnv = { ...(step.isolated || mode === "pre-push" && !["privacy", "frozen install", "supply chain"].includes(step.name) ? isolated : process.env), LLV_CPU_WAIT_ROOTS: waitEnv.LLV_CPU_WAIT_ROOTS };
+      // A Cloud setup checkout may predate the cap. Require the canonical
+      // comparator to accept the cap before it starts running any files.
+      if (workerEnv.LLV_GATE_CANONICAL_COMPARATOR && ["touched tests", "Linux tests"].includes(step.name)) {
+        command.splice(2, 0, "--runner-cap", String(runnerCap), "--runner-protocol", TEST_RUNNER_PROTOCOL);
+      }
+      const env: NodeJS.ProcessEnv = { ...(step.isolated || mode === "pre-push" && !["privacy", "frozen install", "supply chain"].includes(step.name)
+        ? isolated : admitted ? workerEnv : process.env), LLV_CPU_WAIT_ROOTS: waitEnv.LLV_CPU_WAIT_ROOTS };
       delete env.LLV_GATE_TYPES_CHECKED;
       delete env.LLV_GATE_FULL_TYPES;
       if (step.name === "privacy") Object.assign(env, privacyEnv);
-      if (step.pinned) {
+      delete env.LLV_GATE_PLAN_HANDOFF;
+      const remote = routesHere && remoteStep(step);
+      // Installs use the npm the caller's PATH names, as the pinned Bun's own
+      // install does. The pinned Bun's directory can hold another npm (a
+      // system Bun in /usr/local/bin sits beside the image's npm).
+      const installEnv = { ...env };
+      // A routed step installs its pinned Bun and Codex in its dg-run job,
+      // never here; its command names them by the arguments the job resolves.
+      const needs: RemoteNeeds = {};
+      if (step.pinned && remote) {
+        needs.bun = pinnedBunVersion(readFileSync(path.join(root, "Dockerfile"), "utf8"));
+        command[0] = REMOTE_BUN;
+      } else if (step.pinned) {
         runtime ??= pinnedRuntime(root, cache, until, cancel, env);
         command[0] = await runtime;
         env.PATH = `${path.dirname(command[0])}${path.delimiter}${env.PATH ?? ""}`;
       }
       if (step.name === "runtime host") command.push("--runtime", command[0]!);
-      if (step.codex) {
+      if (step.codex && remote) {
+        needs.codex = step.codex;
+        command.push(REMOTE_CODEX);
+      } else if (step.codex) {
         // Members of one group share a version's install instead of racing on its prefix.
-        if (!fixtures.has(step.codex)) fixtures.set(step.codex, codexFixture(root, cache, step.codex, until, env, cancel));
+        if (!fixtures.has(step.codex)) fixtures.set(step.codex, codexFixture(root, cache, step.codex, until, installEnv, cancel));
         command.push(await fixtures.get(step.codex)!);
       }
       if (step.selection) command.push(step.selection);
@@ -1030,13 +1252,60 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
           if (!isTest(file) || !existsSync(path.resolve(root, file))) throw new Error(`missing or invalid test path: ${file}`);
         }
       }
-      const usesBuild = ["Viewer build", "MCP size budgets", "Viewer runtime", "runtime host", "runtime negative controls"].includes(step.name);
-      if (usesBuild) runtimeTree ??= createRuntimeCheckTree(root, sandbox);
+      if (remote && step.name === "runtime verdict tests") {
+        // No test machine job has a systemd user manager, which some runtime
+        // tests drive. Like the Linux tests, a routed run is judged per file
+        // against the merge base: a failure the base shares there is
+        // pre-existing, and a new one still refuses.
+        const comparator = workerEnv.LLV_GATE_CANONICAL_COMPARATOR
+          ?? (workerEnv.LLV_GATE_CANONICAL_TOOLS === "1" ? path.join(import.meta.dir, "local-gate-tests.ts") : "scripts/local-gate-tests.ts");
+        command.splice(1, 1, comparator, "--base", base);
+      }
+      if (remote) {
+        if (isBuildStep(step.name)) needs.build = { mode: step.name === "Viewer build" ? "save" : step.name === "runtime negative controls" ? "last" : "use", token: buildToken };
+        // The build checks the whole program when it runs in its own tree.
+        if (step.name === "Viewer build") env.LLV_GATE_FULL_TYPES = REMOTE_ROOT;
+        const routed = dgRunRoute(step.name, command, env, workerEnv, { runner: routeRunner, setting: dgRun,
+          branch: spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim(),
+          dgRun: Bun.which("dg-run", { PATH: workerEnv.PATH ?? "" }) ?? [path.join(machineHome(), ".local", "bin", "dg-run")].find(file => existsSync(file)), report: path.join(sandbox, `dg-run-${randomUUID()}.json`), base,
+          // Waits credited earlier in this plan (another step's queue) already moved it.
+          deadline: until + cpuInheritedWaitMs(waitEnv), root },
+        path.join(import.meta.dir, "dg-run-step.ts"), process.execPath, needs)!;
+        console.error(`${mode}: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
+        return { command: routed.command, env: routed.env, remote: routed.remote };
+      }
+      if (dgRun && routesHere) console.error(`${mode}: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
+      const usesBuild = isBuildStep(step.name);
+      if (usesBuild && !runtimeTree) {
+        runtimeTree = createRuntimeCheckTree(root, sandbox);
+        const stat = lstatSync(runtimeTree);
+        runtimeTreeIdentity = `${stat.dev}:${stat.ino}`;
+      }
       if (step.name === "Viewer build") env.LLV_GATE_FULL_TYPES = realpathSync(runtimeTree!);
-      return { command: step.capped ? ["bash", "scripts/gate-slot.sh", ...command] : command, env, ...(usesBuild ? { root: runtimeTree } : {}) };
+      const runtimeConsumer = step.name === "runtime negative controls";
+      const completionReceipt = runtimeConsumer ? { path: path.join(sandbox, "runtime-negative-controls.complete"), token: randomUUID() } : undefined;
+      if (completionReceipt) {
+        env.LLV_OWNED_RUN_COMPLETION_RECEIPT = completionReceipt.path;
+        env.LLV_OWNED_RUN_COMPLETION_TOKEN = completionReceipt.token;
+      }
+      const effectiveCommand = step.capped ? ["bash", slotScript, ...command] : command;
+      return { command: runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
+        env, ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
+        // This is the last consumer of the shared build. Release its source
+        // and generated output before unrelated lanes finish their checks.
+        ...(step.name === "runtime negative controls" ? { cleanup: () => {
+          if (runtimeTree) {
+            const stat = lstatSync(runtimeTree, { throwIfNoEntry: false });
+            if (stat && (!stat.isDirectory() || stat.isSymbolicLink() || `${stat.dev}:${stat.ino}` !== runtimeTreeIdentity))
+              throw new Error("runtime check tree changed identity");
+            if (stat) rmSync(runtimeTree, { recursive: true, force: true });
+          }
+          runtimeTree = undefined;
+          runtimeTreeIdentity = undefined;
+        } } : {}) };
     };
     const parentChecks = mode === "pre-push" && !admitted && !transport;
-    const execution = parentChecks
+    const execution = parentChecks && !ciDecides
       ? process.env.LLV_GATE_EXECUTION ?? (await checkExecutionSettings(root, process.env.LLV_GATE_LANE_ID, process.env.LLV_GATE_STAGE_ID)).effective : "local";
     if (execution !== "cloud" && execution !== "local") throw new Error("invalid check execution setting");
     const config = execution === "cloud" && steps.some(step => step.name !== "privacy")
@@ -1045,7 +1314,8 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
       const budget = cpuWaitBudget(process.env);
       try {
         const until = deadline!.at + (deadline!.cpuWaitMs ?? 0);
-        for (const step of steps.filter(step => step.pinned || step.codex)) {
+        // A step its admitted half sends to the test machine installs nothing here.
+        for (const step of steps.filter(step => (step.pinned || step.codex) && !remoteStep(step))) {
           const ready = await prepared(prepare, step, until, undefined, budget.env);
           if (isOutcome(ready)) throw new NoVerdict(step, deadline!, ready);
         }
@@ -1081,10 +1351,20 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
         const changed = receipt.components ? Object.keys(checkComponents).filter(name => checkComponents[name] !== receipt.components![name]) : ["component record unavailable"];
         throw new Error(`publication check inputs changed; changed components: ${changed.length ? changed.join(", ") : "receipt digest"}`);
       }
+      const selectedTests = new Set(files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")));
+      if ((receipt.incompleteTestFiles ?? []).some(file => !isSafeIncompleteTestPath(file) || !selectedTests.has(file))) throw new Error("publication check receipt test warnings are outside the requested selection");
+      for (const file of receipt.incompleteTestFiles ?? []) console.error(`touched-tests: warning: ${file} remained incomplete after the longer whole-file retry; any unjudged tests were omitted`);
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
-    const passes = mode === "pre-push" && !transport ? stepPasses(root, base, steps, console.error) : undefined;
-    const options = { root, deadline, logDir: sandbox, prepare, passes, ...(branch ? { ref: branch } : {}) };
+    const passes = mode === "pre-push" && !transport && !ciDecides ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
+    const options = { root, deadline, logDir: sandbox, prepare, passes, runnerCap, routed: (step: Step) => routesHere && remoteStep(step), ...(branch ? { ref: branch } : {}) };
+    const checksStarted = performance.now();
+    if (selected) {
+      // The normal runner owns cleanup and records exactly this step's pass.
+      // A later push still runs privacy and validates every step in the plan.
+      await runSteps(mode, [selected], options);
+      return;
+    }
     if (transport) {
       // A lesson refresh must not change the data this scan actually uses.
       // Missing inputs stay missing so the scanner retains its own refusal.
@@ -1097,16 +1377,25 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
           privacyEnv[name] = copy;
         }
       }
+      // A publisher that reserved machine admission before opening Git holds it
+      // until Git exits. The fresh scan takes its nested lock in private scratch.
+      if (process.env.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED === "1") privacyEnv.LLV_GATE_LOCK_DIR = path.resolve(sandbox);
       const privacy = publicationPrivacyFiles(privacyEnv);
       await runSteps(mode, steps.filter(step => step.name === "privacy"), options);
       assertPublicationInputs("privacy checks", privacy);
       checkTransportDeadline();
       console.error("pre-push: verified completed checks for this publication; transport admitted");
+    } else if (ciDecides) {
+      await runSteps(mode, steps, options);
     } else if (mode === "pre-push" && !admitted) {
       const privacy = (cancel?: AbortSignal) => runSteps(mode, steps.filter(step => step.name === "privacy"), { ...options, cancel });
+      const memoryBytes = imagePreparation && steps.some(step => step.name === "types" || step.name === "Viewer build")
+        ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
       const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
-        ["bash", "scripts/gate-slot.sh", process.execPath, "scripts/local-gate.ts", "pre-push", "--admitted"], root,
-        { ...process.env, LLV_GATE_RUNNER: "off" }, deadline, cancel);
+          ["bash", slotScript, process.execPath, gateScript, "pre-push", "--admitted"], root,
+          { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
+            LLV_GATE_PUBLICATION_ADMIT_BY: publicationPrepare && deadline ? String(deadline.at + (deadline.cpuWaitMs ?? 0)) : undefined },
+          deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
       const privacyHead = git(root, ["rev-parse", "HEAD"]);
       const checks = async (cancel: AbortSignal) => {
         if (!config) return localChecks(cancel);
@@ -1119,18 +1408,32 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
         git(root, ["bundle", "create", destination, "HEAD", `^${base}`]);
         const bundle = readFileSync(destination).toString("base64");
         console.error("pre-push: Cloud checks");
-        const inputs = cloudCheckInputs(root, process.env);
-        const code = await runCloudChecks({ head, tree, base, inputs, bundle, timeoutMs: Math.max(1, (deadline?.at ?? Date.now() + 15 * 60_000) - Date.now()) },
-          new AppServerCloudTransport(config), async () => {
-            console.error("pre-push: Cloud unavailable after confirmation; running the same checks locally once");
+        let inputs: ReturnType<typeof cloudCheckInputs>;
+        try { inputs = cloudCheckInputs(root, process.env); }
+        catch (error) {
+          const reason = error instanceof Error && /^(?:Unsupported Cloud check input (?:name|value|path)|Cloud check input is outside tracked files)$/.test(error.message)
+            ? error.message : "check inputs could not be safely transferred";
+          throw new AdmittedGateFailed(1, cloudRefusalLine({ category: "environment", reason }));
+        }
+        let cloudRefusal: string | undefined;
+        const cloudDeadline = deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000;
+        const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline, testFiles: files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")),
+          cappedComparator: workerSteps.some(name => name === "touched tests" || name === "Linux tests"),
+          timeoutMs: Math.max(1, cloudDeadline - Date.now()) },
+          new AppServerCloudTransport(config, undefined, () => {}), async () => {
+            console.error(PUBLICATION_CLOUD_FALLBACK);
             await localChecks(cancel); return 0;
-          }, cancel);
+          }, cancel, line => {
+            const warning = /^pre-push: Cloud checks warning: (.+) remained incomplete after whole-file retry$/.exec(line);
+            if (warning && isSafeIncompleteTestPath(warning[1]!)) cloudIncompleteTestFiles.add(warning[1]!);
+            cloudRefusal = line; console.error(line);
+          });
         if (git(root, ["rev-parse", "HEAD"]) !== head || git(root, ["status", "--porcelain", "--untracked-files=normal"])) throw new Error("source changed during Cloud checks");
-        if (code !== 0) throw new AdmittedGateFailed(code);
+        if (code !== 0) throw new AdmittedGateFailed(code, cloudRefusal);
       };
       // Validate exact reusable inputs before acquiring a CPU ticket. Fresh
       // install and supply-chain steps still require their own observation.
-      const needsChecks = steps.filter(step => step.name !== "privacy").some(step => !passes!.reused(step, deadline?.at));
+      const needsChecks = !passes!.allReused(steps.filter(step => step.name !== "privacy"), deadline?.at);
       if (needsChecks) {
         if (config) {
           await privacy();
@@ -1138,19 +1441,63 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false): P
         } else await runPushPair(privacy, checks);
       } else await privacy();
     } else {
-      await runSteps(mode, admitted ? steps.filter(step => step.name !== "privacy") : steps, options);
+      let pending = admitted ? steps.filter(step => step.name !== "privacy") : steps;
+      const memoryBudget = process.env.LLV_GATE_PUBLICATION_MEMORY_BYTES;
+      if (admitted && memoryBudget !== undefined) {
+        const memoryBytes = Number(memoryBudget);
+        if (!Number.isSafeInteger(memoryBytes) || memoryBytes <= 0) throw new Error("invalid publication memory admission budget");
+        const admitMemory = async () => {
+          const finishWait = reportCpuWait();
+          try {
+            if (!await waitForPublicationMemory(memoryBytes, console.error)) {
+              throw new AdmittedGateFailed(75, `pre-push: ${PUBLICATION_MEMORY_DEFERRAL}`);
+            }
+          } finally { finishWait(); }
+        };
+        await admitMemory();
+        // The frozen install runs before the parallel group and may change
+        // headroom. Recheck before launching any member of that group.
+        if (pending[0]?.name === "frozen install") {
+          await runSteps(mode, pending.slice(0, 1), options);
+          await admitMemory();
+          pending = pending.slice(1);
+        }
+      }
+      await runSteps(mode, pending, options);
     }
     if (publicationPrepare) {
+      const checksMs = Math.max(0, Math.round(performance.now() - checksStarted));
       assertPublicationInputs("checks");
-      writePublicationCheckReceipt(receiptFile!, binding!, fingerprint([publicationInputs!.key, steps, publicationObservationInputs(process.env)]), checkComponents);
+      const warningFiles = publicationPrepare ? [...new Set([
+        ...incompleteComparisonFiles(readdirSync(sandbox).filter(name => name.endsWith(".log"))
+          .map(name => readFileSync(path.join(sandbox, name), "utf8")).join("\n")),
+        ...cloudIncompleteTestFiles,
+      ])].slice(0, 32) : [];
+      const selectedTests = new Set(files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")));
+      if (warningFiles.some(file => !isSafeIncompleteTestPath(file) || !selectedTests.has(file))) throw new Error("touched-test warning is outside the requested publication selection");
+      writePublicationCheckReceipt(receiptFile!, binding!, fingerprint([publicationInputs!.key, steps, publicationObservationInputs(process.env)]), checkComponents, checksMs, peakRss?.sample(), warningFiles);
     }
+  } catch (error) {
+    if (error instanceof UnconfirmedStepExit) {
+      retainGateSandbox(sandbox);
+      sandboxRetained = true;
+      throw error;
+    }
+    throw error;
   } finally {
-    releaseGateSandbox(sandbox);
+    peakRss?.close();
+    if (!sandboxRetained) releaseGateSandbox(sandbox);
   }
 }
 
 if (import.meta.main) {
   const mode = process.argv[2];
-  if (mode !== "pre-commit" && mode !== "pre-push") throw new Error("usage: local-gate.ts pre-commit|pre-push");
-  try { await main(mode, process.argv[3] === "--admitted", process.argv[3] === "--publication-prepare"); } catch (error) { endHook(mode, error); }
+  if (mode === "check-step") {
+    const step = process.argv[3];
+    if (!step || (process.argv.length !== 4 && !(process.argv.length === 5 && process.argv[4] === "--admitted"))) throw new Error("usage: local-gate.ts check-step <step name>");
+    try { await main("pre-push", process.argv[4] === "--admitted", false, step); } catch (error) { endHook("pre-push", error); }
+  } else {
+    if (mode !== "pre-commit" && mode !== "pre-push") throw new Error("usage: local-gate.ts pre-commit|pre-push|check-step");
+    try { await main(mode, process.argv[3] === "--admitted", process.argv[3] === "--publication-prepare"); } catch (error) { endHook(mode, error); }
+  }
 }

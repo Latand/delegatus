@@ -1,11 +1,16 @@
+import { classifyStructuredHostStartupError } from "@/lib/viewerInstrumentation";
+import { journalTickets, startJournalPeer, until } from "./startup.interruptionAdmission.fixture";
 import fs from "node:fs";
+import { Database } from "bun:sqlite";
+import { injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
-import { AgentRegistry, setAgentRegistryForTests, type ProcessIdentity } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError, setAgentRegistryForTests, type ProcessIdentity } from "@/lib/agent/registry";
+import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -20,7 +25,7 @@ import { durableRuntimeEventTailSeq, FileRuntimeEventStore, readHostTurnRecord }
 import { createFakeDeliveryLedger, FakeEngineHost, type FakeDeliveryLedger } from "./fixtures/fakeEngineHost";
 import { bindClaudeHostPersistence, type StructuredHostAdoptionFilter } from "./registry";
 import type { ClaudeStreamBrokerHost } from "./claudeStreamBrokerHost";
-import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
+import { InterruptionJournalBusyError, interruptionObligationDirectory, interruptionObligationStore, initializeRecipientInterruptionIndex, readInterruptionObligations } from "./interruptionObligations";
 import { INTERRUPTED_CODEX_CONTINUATION_TEXT } from "./recoveryNotices";
 import { recoverDeadStructuredConversation, StructuredRecoveryHeldForUpdateError } from "./structuredRecovery";
 import {
@@ -31,6 +36,7 @@ import {
 } from "./startup";
 import {
   bindStructuredDeliveryQueue,
+  handOverHostForDemotion,
   recordDemotionInterruption,
   releaseStructuredDeliveryHostsForDemotion,
   releaseStructuredDeliveryHost,
@@ -61,7 +67,7 @@ let previousEnvironment: Record<string, string | undefined> = {};
 let directory = "";
 /** Every deferral re-probe a boot scheduled. No case lets one reach a real
     timer: a case that exercises the re-probe runs the callback itself. */
-let scheduledProbes: Array<{ callback: () => void; delayMs: number }> = [];
+let scheduledProbes: Array<{ callback: () => void | Promise<void>; delayMs: number }> = [];
 
 beforeEach(() => {
   scheduledProbes = [];
@@ -78,6 +84,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  injectStateWriteFaultForTests(null);
   await bindStructuredDeliveryQueue([], { registry: new AgentRegistry(path.join(directory, "agent-registry.json")), client: null });
   for (const [key, value] of Object.entries(previousEnvironment)) {
     if (value === undefined) delete process.env[key];
@@ -139,6 +146,7 @@ function incumbentConversation(
   /** What the registry last observed of the turn; a spawn that has written
       no record yet was never observed. */
   observed: "busy" | "never" = "busy",
+  viewer: ProcessIdentity = INCUMBENT_VIEWER,
 ): CutConversation {
   const registryFile = path.join(directory, "agent-registry.json");
   const registry = new AgentRegistry(registryFile);
@@ -180,7 +188,7 @@ function incumbentConversation(
     claimOwner: null,
     pendingAction: null,
   });
-  const claimed = registry.claimStructuredHost(key, INCUMBENT_VIEWER, { allowUnhosted: true });
+  const claimed = registry.claimStructuredHost(key, viewer, { allowUnhosted: true });
   if (!claimed?.structuredHost || !claimed.claimOwner) throw new Error("incumbent claim was unavailable");
   if (!registry.setStructuredHostClaimed(key, {
     ...claimed.structuredHost,
@@ -281,9 +289,13 @@ async function successorBoot(
     /** The host ledger reader, for a case whose ledger moves under the read. */
     readHostTurnRecord?: typeof readHostTurnRecord;
     beforeDelivery?: () => Promise<void>;
+    onRelease?: (key: string) => void;
+    client?: RuntimeHostClient;
   } = {},
 ): Promise<{ adopted: string[]; error: unknown }> {
   const registry = options.registry ?? new AgentRegistry(registryFile);
+  // A fresh simulated Viewer has no delivery publication from its predecessor.
+  if (!options.registry) await bindStructuredDeliveryQueue([], { registry, client: null });
   let adoptionStarted = false;
   const adopted: string[] = [];
   const successor = options.viewer ?? { pid: process.pid, startIdentity: procBackend.processIdentity(process.pid) };
@@ -324,6 +336,13 @@ async function successorBoot(
         const send = host.send.bind(host);
         host.send = async entry => { await options.beforeDelivery!(); return send(entry); };
       }
+      if (options.onRelease) {
+        const release = host.release.bind(host);
+        host.release = async () => {
+          await release();
+          options.onRelease?.(`${engine}:${entry.key.sessionId}`);
+        };
+      }
       if (healthFails) {
         const health = host.health.bind(host);
         host.health = async () => {
@@ -347,7 +366,7 @@ async function successorBoot(
   try {
     await adoptStructuredHostsAtStartup({
       registry,
-      client: journal ? journalClient(journal) : null,
+      client: options.client ?? (journal ? journalClient(journal) : null),
       orchestratorSeats: options.seats ?? (() => []),
       schedule: (callback, delayMs) => {
         scheduledProbes.push({ callback, delayMs });
@@ -442,6 +461,321 @@ test("a cut turn stays owed while runtime-host succession lags past three minute
   }
 });
 
+
+test("an admitted continuation keeps one reservation when its interruption journal update times out", async () => {
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  let peer: ReturnType<typeof startJournalPeer> | undefined;
+  let registry: AgentRegistry | undefined;
+  try {
+    const cut = incumbentConversation("claude", cutSessionId(305), deadEngine(2_000_001_305));
+    await releaseIncumbent([cut], journal, () => deadEngine(2_000_001_305));
+    const [owed] = obligationsFor(cut.registryFile);
+    expect(owed?.state).toBe("owed");
+    registry = new AgentRegistry(cut.registryFile);
+    const ledger = createFakeDeliveryLedger();
+    const client = journalClient(journal);
+    const command = client.command.bind(client);
+    client.command = async (...args) => {
+      const result = await command(...args);
+      if (!peer && args[0].idempotencyKey === owed!.id) {
+        peer = startJournalPeer(interruptionObligationDirectory(cut.registryFile), path.join(directory, "continuation-writer"));
+        await peer.ready();
+      }
+      return result;
+    };
+    const first = await successorBoot(cut.registryFile, journal, ledger, { registry, client });
+    expect(peer?.held()).toBe(true);
+    expect(classifyStructuredHostStartupError(first.error).category).toBe("registry-contention");
+    const reservations = () => Object.values(registry!.readOnlySnapshot().heldDeliveries).filter(row => row.clientMessageId === owed!.id);
+    const [reservation] = reservations();
+    expect(reservations()).toHaveLength(1);
+    expect(await peer?.stop()).toBe(0);
+
+    const retry = await successorBoot(cut.registryFile, journal, ledger, { registry, client });
+    expect(retry.error).toBeNull();
+    await settle(() => ledger.writes.length > 0);
+    expect(continuationsIn(ledger)).toHaveLength(1);
+    expect(reservations()).toHaveLength(1);
+    expect(reservations()[0]?.command.operationId).toBe(reservation!.command.operationId);
+    expect(obligationsFor(cut.registryFile)).toMatchObject([{ id: owed!.id, operationId: reservation!.command.operationId }]);
+  } finally {
+    await peer?.stop();
+    registry?.close();
+    journal.close();
+  }
+}, 25_000);
+
+test("successor startup can take journal admission while demotion retains custody", async () => {
+  const engine = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 45_000)"], { stdout: "ignore", stderr: "ignore" });
+  const incumbent = captureProcessIdentity(process.pid);
+  const owner = captureProcessIdentity(engine.pid);
+  const cut = incumbentConversation("codex", cutSessionId(306), owner, undefined, "busy", incumbent);
+  const idle = incumbentConversation("codex", cutSessionId(307), deadEngine(2_000_001_307), [], "never");
+  markHosted(idle, "idle");
+  const registry = new AgentRegistry(cut.registryFile, undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const cuts = interruptionObligationDirectory(cut.registryFile);
+  const milestone = (name: string) => path.join(directory, name);
+  const recorded = (name: string) => fs.existsSync(milestone(name));
+  let importer: ReturnType<typeof startJournalPeer> | undefined;
+  let demotion: Promise<void> | undefined;
+  let successorProcess: ReturnType<typeof Bun.spawn> | undefined;
+  let exitCode = null as number | null;
+  try {
+    await initializeRecipientInterruptionIndex(cuts);
+    await bindStructuredDeliveryQueue([cut, idle].map((item) => ({
+      key: { engine: item.engine, sessionId: item.sessionId },
+      host: hostFor(createFakeDeliveryLedger(), item === cut ? {
+        status: "active", pid: owner.pid, processStartIdentity: owner.startIdentity, activeTurnRef: CUT_TURN,
+      } : {}, async () => {
+        if (item === idle) {
+          fs.writeFileSync(milestone("idle-released"), "");
+          return;
+        }
+        expect((await readInterruptionObligations(cuts)).filter(row =>
+          row.hostKey === cut.hostKey && row.reason === "viewer-release")).toHaveLength(1);
+        const entry = registry.readOnlySnapshot().entries[cut.hostKey]!;
+        expect(entry.pendingAction).toBe("handoff");
+        fs.writeFileSync(milestone("cut-ready"), "");
+        await until(() => recorded("claim-refused"), 8_000);
+        expect(fs.readFileSync(milestone("claim-refused"), "utf8")).toBe("live-native");
+        engine.kill();
+        await engine.exited;
+        expect(registry.releaseStructuredHostClaim(entry.key, entry.claimOwner!, entry.claimEpoch)).toBe(true);
+        fs.writeFileSync(milestone("incumbent-released"), "");
+      }),
+    })), { registry, client: journalClient(journal), watchdogIntervalMs: 0 });
+    importer = startJournalPeer(cuts, milestone("incumbent-import"), { maxHoldMs: 30_000 });
+    await importer.ready();
+    expect(importer.held()).toBe(true);
+    const successor = Bun.spawn([process.execPath, "run", path.join(import.meta.dir, "releaseInterruption.successor.fixture.ts"),
+      cut.registryFile, path.join(directory, "runtime.sqlite"), directory, cut.hostKey, String(process.pid)], {
+      cwd: path.resolve(import.meta.dir, "../../.."),
+      env: { ...process.env },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    successorProcess = successor;
+    const successorStderr = new Response(successor.stderr).text();
+    await until(() => recorded("successor-queued"), 5_000);
+    demotion = completeViewerReleaseDemotion(async () => {}, code => { exitCode = code; }, () => {}, () =>
+      releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:contended", seats: () => [] }));
+    await until(() => recorded("incumbent-queued"), 8_000);
+    expect(recorded("idle-released")).toBe(true);
+    await until(() => journalTickets(cuts, process.pid) === 0, 7_000);
+    expect(importer.held()).toBe(true);
+    expect(exitCode).toBeNull();
+    expect(engine.exitCode).toBeNull();
+    expect(recorded("incumbent-released")).toBe(false);
+    importer.release();
+    await demotion;
+    expect(exitCode).toBe(0);
+    expect(recorded("incumbent-released")).toBe(true);
+    const childExit = await successor.exited;
+    if (childExit !== 0) throw new Error(`successor startup process failed: ${recorded("result") ? fs.readFileSync(milestone("result"), "utf8") : "no result"}; ${(await successorStderr).slice(-2_000)}`);
+    const startupResult = JSON.parse(fs.readFileSync(milestone("result"), "utf8")) as { adopted?: string[]; error?: string };
+    expect(startupResult).toEqual({ adopted: [cut.hostKey] });
+    expect(recorded("journal-admitted")).toBe(true);
+    expect(registry.readOnlySnapshot().entries[cut.hostKey]?.structuredHost?.process?.pid).toBe(successor.pid);
+    expect(journalTickets(cuts)).toBe(0);
+  } finally {
+    await importer?.stop();
+    if (successorProcess && successorProcess.exitCode === null) successorProcess.kill("SIGKILL");
+    await Promise.allSettled([demotion, successorProcess?.exited]);
+    if (engine.exitCode === null && engine.signalCode === null) engine.kill();
+    await engine.exited;
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    registry.close();
+    journal.close();
+  }
+}, 40_000);
+
+test("demotion keeps a contended host protected when its retry window expires", async () => {
+  const owner = deadEngine(2_000_001_308);
+  const cut = incumbentConversation("codex", cutSessionId(308), owner);
+  const registry = new AgentRegistry(cut.registryFile, undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const cuts = interruptionObligationDirectory(cut.registryFile);
+  await initializeRecipientInterruptionIndex(cuts);
+  const released: string[] = [];
+  let demotionError: unknown;
+  await bindStructuredDeliveryQueue([{
+    key: { engine: cut.engine, sessionId: cut.sessionId },
+    host: hostFor(createFakeDeliveryLedger(), {
+      status: "active", pid: owner.pid, processStartIdentity: owner.startIdentity, activeTurnRef: CUT_TURN,
+    }, async () => { released.push(cut.hostKey); }),
+  }], { registry, client: journalClient(journal) });
+  const importer = startJournalPeer(cuts, path.join(directory, "exhausted-import"), { maxHoldMs: 20_000 });
+  let exitCode = null as number | null;
+  let demotion: Promise<void> | undefined;
+  try {
+    await importer.ready();
+    demotion = completeViewerReleaseDemotion(async () => {}, code => { exitCode = code; }, (_message, error) => { demotionError = error; }, () =>
+      releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:exhausted", seats: () => [] }));
+    await demotion;
+    expect(exitCode).toBe(1);
+    expect(released).toEqual([]);
+    expect(obligationsFor(cut.registryFile)).toEqual([]);
+    expect(importer.held()).toBe(true);
+    const causes = demotionError instanceof AggregateError ? demotionError.errors : [];
+    expect(causes).toHaveLength(1);
+    expect(causes[0]).toBeInstanceOf(InterruptionJournalBusyError);
+    expect(causes[0]).not.toBeInstanceOf(RegistryWriterBusyError);
+  } finally {
+    importer.release();
+    await importer.stop();
+    await Promise.allSettled([demotion]);
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    registry.close();
+    journal.close();
+  }
+}, 25_000);
+
+test("a recovered journal followed by registry exhaustion reports the registry refusal", async () => {
+  const owner = deadEngine(2_000_001_310);
+  const cut = incumbentConversation("codex", cutSessionId(310), owner);
+  const registry = new AgentRegistry(cut.registryFile, undefined, undefined, { sqliteMode: "sqlite" });
+  const cuts = interruptionObligationDirectory(cut.registryFile);
+  const writer = new Database(defaultRegistrySqliteFilename(cut.registryFile));
+  const importer = startJournalPeer(cuts, path.join(directory, "mixed-contention"), { maxHoldMs: 12_000 });
+  let handoff: Promise<boolean> | undefined;
+  try {
+    const key = { engine: cut.engine, sessionId: cut.sessionId } as const;
+    const current = await hostFor(createFakeDeliveryLedger(), {
+      status: "active", pid: owner.pid, processStartIdentity: owner.startIdentity, activeTurnRef: CUT_TURN,
+    }).health();
+    await importer.ready();
+    expect(importer.held()).toBe(true);
+    writer.exec("BEGIN IMMEDIATE");
+    handoff = handOverHostForDemotion(registry, key, current, { seats: () => [] }, async () => current);
+    const outcome = handoff.catch(error => error);
+    await until(() => journalTickets(cuts, process.pid) > 0);
+    // Observe a full journal refusal before letting the registry become the
+    // only blocker.
+    await until(() => journalTickets(cuts, process.pid) === 0, 7_000);
+    expect(importer.held()).toBe(true);
+    await importer.stop();
+    const failure = await outcome;
+    expect(failure).toBeInstanceOf(RegistryWriterBusyError);
+    expect(registry.readOnlySnapshot().entries[cut.hostKey]?.pendingAction).toBeNull();
+    expect(obligationsFor(cut.registryFile)).toEqual([]);
+  } finally {
+    await importer.stop();
+    writer.close();
+    await Promise.allSettled([handoff]);
+    registry.close();
+  }
+}, 20_000);
+
+test.each(["while queued", "after marking custody"] as const)("retained startup loses authority %s", async (revocation) => {
+  const owner = captureProcessIdentity(process.pid);
+  const cut = incumbentConversation("claude", cutSessionId(309), owner, [], "never", owner);
+  const registry = new AgentRegistry(cut.registryFile, undefined, undefined, { sqliteMode: "sqlite" });
+  const cuts = interruptionObligationDirectory(cut.registryFile);
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  let released = false;
+  const key = { engine: cut.engine, sessionId: cut.sessionId } as const;
+  const host = hostFor(createFakeDeliveryLedger(), {
+    status: "active", pid: owner.pid, processStartIdentity: owner.startIdentity, activeTurnRef: CUT_TURN,
+  }, async () => { released = true; });
+  const authority = new AbortController();
+  const retire = () => authority.abort(new Error("startup authority retired"));
+  const mark = registry.markStructuredHostHandoff.bind(registry);
+  const marks = spyOn(registry, "markStructuredHostHandoff").mockImplementation((...args) => {
+    const marked = mark(...args);
+    if (marked && revocation === "after marking custody") retire();
+    return marked;
+  });
+  let importer: ReturnType<typeof startJournalPeer> | undefined;
+  let startup: ReturnType<typeof adoptStructuredHostsAtStartup> | undefined;
+  try {
+    startup = adoptStructuredHostsAtStartup({
+      registry, client: journalClient(journal), signal: authority.signal,
+      orchestratorSeats: () => [], schedule: () => ({ unref() {} }), adopt: async () => [],
+      adoptClaude: async () => {
+        // The adopted handle still owns the row, but its conversation no
+        // longer qualifies for retention after the terminal observation.
+        const observedAt = registry.conversationForPath(cut.artifactPath)!.turn.observedAt!;
+        const terminalAt = new Date(Date.parse(observedAt) + 1).toISOString();
+        registry.reconcileConversations([{
+          engine: cut.engine, path: cut.artifactPath, accountId: null,
+          launchProfile: emptyLaunchProfile({ cwd: directory }),
+          turn: { state: "terminal", source: "lifecycle", terminalAt },
+          observedAt: terminalAt,
+        }]);
+        expect(registry.conversationForPath(cut.artifactPath)?.turn.state).toBe("terminal");
+        if (revocation === "while queued") {
+          importer = startJournalPeer(cuts, path.join(directory, "cancelled-startup-import"), { maxHoldMs: 10_000 });
+          await importer.ready();
+          expect(importer.held()).toBe(true);
+        }
+        return [{ key, host: host as never }];
+      },
+    });
+    const outcome = startup.then(() => null, error => error);
+    if (revocation === "while queued") {
+      await until(() => !!importer?.held() && journalTickets(cuts, process.pid) > 0);
+      retire();
+      expect(await Promise.race([outcome, Bun.sleep(750).then(() => "still waiting for journal")]))
+        .toEqual(authority.signal.reason);
+      expect(importer!.held()).toBe(true);
+      await importer!.stop();
+      expect(marks).not.toHaveBeenCalled();
+      expect(registry.readOnlySnapshot().entries[cut.hostKey]?.pendingAction).toBeNull();
+      expect(obligationsFor(cut.registryFile)).toEqual([]);
+    } else {
+      expect(await outcome).toEqual(authority.signal.reason);
+      expect(marks).toHaveBeenCalledTimes(1);
+      expect(registry.readOnlySnapshot().entries[cut.hostKey]?.pendingAction).toBe("handoff");
+      expect(obligationsFor(cut.registryFile)).toEqual([
+        expect.objectContaining({ hostKey: cut.hostKey, reason: "viewer-release" }),
+      ]);
+    }
+    expect(released).toBe(false);
+  } finally {
+    retire();
+    await importer?.stop();
+    await Promise.allSettled([startup]);
+    marks.mockRestore();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    registry.close();
+    journal.close();
+  }
+}, 12_000);
+
+test("demotion leaves a fresh torn claim for the queued startup reader", async () => {
+  const owner = deadEngine(2_000_001_310);
+  const earlier = incumbentConversation("claude", cutSessionId(310), owner);
+  const cut = incumbentConversation("claude", cutSessionId(311), owner);
+  const registry = new AgentRegistry(cut.registryFile, undefined, undefined, { sqliteMode: "sqlite" });
+  const cuts = interruptionObligationDirectory(cut.registryFile);
+  const current = await hostFor(createFakeDeliveryLedger(), {
+    status: "active", pid: owner.pid, processStartIdentity: owner.startIdentity, activeTurnRef: CUT_TURN,
+  }).health();
+  try {
+    expect(await recordDemotionInterruption(registry, { engine: earlier.engine, sessionId: earlier.sessionId }, current, { seats: () => [] })).toBe(true);
+    const [prior] = obligationsFor(cut.registryFile);
+    const canonical = path.join(cuts, `${prior!.id}.json`);
+    const suffix = "{\"version\":1";
+    const bytes = `${JSON.stringify(prior)}\n${suffix}`;
+    const claimed = `${cuts}.pending.jsonl.claim-fixture`;
+    fs.writeFileSync(claimed, bytes);
+    fs.rmSync(canonical);
+
+    const key = { engine: cut.engine, sessionId: cut.sessionId };
+    expect(await handOverHostForDemotion(registry, key, current, { seats: () => [] }, async () => current)).toBe(true);
+    expect(fs.existsSync(claimed)).toBe(true);
+    expect(fs.readFileSync(claimed, "utf8")).toBe(bytes);
+    const recovered = await readInterruptionObligations(cuts);
+    expect(recovered).toContainEqual(prior);
+    expect(recovered).toContainEqual(expect.objectContaining({ hostKey: cut.hostKey, reason: "viewer-release" }));
+    expect(fs.existsSync(claimed)).toBe(false);
+    expect(fs.readFileSync(`${cuts}.pending.jsonl.damaged-fixture`, "utf8")).toBe(bytes);
+  } finally {
+    registry.close();
+  }
+});
+
 test("failed demotion cleanup keeps the obligation, and a surviving owner keeps it owed until adoption takes the row", async () => {
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   /* A real process this test started stands in for the engine the release
@@ -520,6 +854,29 @@ test("a turn cut on a host startup adopted but never published resumes once with
   }
 });
 
+test("demotion releases an idle host retained by an incomplete startup", async () => {
+  const cut = incumbentConversation("codex", cutSessionId(308), deadEngine(2_000_001_308));
+  const registry = new AgentRegistry(cut.registryFile);
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const released: string[] = [];
+  try {
+    const boot = await successorBoot(cut.registryFile, journal, createFakeDeliveryLedger(), {
+      registry, claudeAdoptionFails: true, onRelease: key => released.push(key),
+    });
+    expect(boot.error).not.toBeNull();
+    expect(boot.adopted).toEqual([cut.hostKey]);
+    setAgentRegistryForTests(registry);
+    await releaseUnpublishedStartupHostsForDemotion();
+    expect(released).toEqual([cut.hostKey]);
+    expect(obligationsFor(cut.registryFile).filter(obligation => obligation.reason === "viewer-release")).toEqual([]);
+  } finally {
+    setAgentRegistryForTests(null);
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    registry.close();
+    journal.close();
+  }
+});
+
 test("an obligation the release cannot write to its directory still reaches the successor, which resumes the turn once", async () => {
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   try {
@@ -580,6 +937,7 @@ test("a host whose obligation cannot be recorded anywhere is left running and th
     }
     expect(released).toEqual([]);
     expect(exitCode).toBe(1);
+    expect(registry.readOnlySnapshot().entries[cut.hostKey]?.pendingAction).toBeNull();
     expect(JSON.stringify(reported, (_key, value) => value instanceof Error ? value.message : value))
       .toContain("obligation storage is unavailable");
   } finally {
@@ -1117,7 +1475,7 @@ test("the pipeline engine reads a continuation the successor submitted as arrive
     /* What the stage tick reads: arrived, at the reservation's delivery. */
     setAgentRegistryForTests(registry);
     try {
-      expect(defaultPipelinePorts().conversationInterruption!(cut.conversationId)).toEqual({
+      expect(await defaultPipelinePorts().conversationInterruption!(cut.conversationId)).toEqual({
         state: "delivered",
         recordedAt: obligation!.recordedAt,
         resolvedAt: reservation!.deliveredAt,
@@ -1289,8 +1647,8 @@ test("a pipeline stage a restart cut gets no continuation: its cut is recorded f
     const registry = new AgentRegistry(cut.registryFile);
     setAgentRegistryForTests(registry);
     try {
-      expect(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toEqual({ recordedAt: record!.recordedAt });
-      expect(defaultPipelinePorts().conversationInterruption!(cut.conversationId)?.state).toBe("discharged");
+      expect(await defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toEqual({ recordedAt: record!.recordedAt });
+      expect((await defaultPipelinePorts().conversationInterruption!(cut.conversationId))?.state).toBe("discharged");
     } finally {
       setAgentRegistryForTests(null);
     }
@@ -1542,7 +1900,7 @@ test("an orderly release of a pipeline stage leaves its cut to the stage control
     const registry = new AgentRegistry(cut.registryFile);
     setAgentRegistryForTests(registry);
     try {
-      expect(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toEqual({ recordedAt: record!.recordedAt });
+      expect(await defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toEqual({ recordedAt: record!.recordedAt });
     } finally {
       setAgentRegistryForTests(null);
     }
@@ -1760,7 +2118,7 @@ test.each([
     const registry = new AgentRegistry(cut.registryFile);
     setAgentRegistryForTests(registry);
     try {
-      expect(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toBeNull();
+      expect(await defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toBeNull();
     } finally {
       setAgentRegistryForTests(null);
     }
@@ -1909,9 +2267,46 @@ async function runScheduledProbe(done: () => boolean = () => false, milliseconds
   const probe = scheduledProbes.pop();
   if (!probe) throw new Error("no deferral re-probe is scheduled");
   const before = scheduledProbes.length;
-  probe.callback();
+  await probe.callback();
   await settle(() => done() || scheduledProbes.length > before, milliseconds);
 }
+
+test("a scheduled startup probe owns its completion before fixture teardown", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const trace: string[] = [];
+  let callbackTask: Promise<void> | undefined;
+  let pending: Promise<void> | undefined;
+  let returned = false;
+  let completed = false;
+  const sleep = spyOn(Bun, "sleep").mockImplementation(async () => {});
+  scheduledProbes.push({
+    delayMs: 1000,
+    callback: () => callbackTask = (async () => {
+      trace.push("entered");
+      entered.resolve();
+      await release.promise;
+      trace.push("completed");
+      completed = true;
+    })(),
+  });
+  try {
+    pending = runScheduledProbe(() => completed, 0).then(() => {
+      returned = true;
+      trace.push("returned");
+    });
+    await entered.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(returned).toBeFalse();
+    release.resolve();
+    await pending;
+    expect(trace).toEqual(["entered", "completed", "returned"]);
+  } finally {
+    release.resolve();
+    await Promise.all([pending, callbackTask]);
+    sleep.mockRestore();
+  }
+});
 
 test("a later turn its host started is continued once across boots when the restart precedes its prompt echo, however old the turn before it (R5 F1, C1)", async () => {
   await withJournal(async (journal) => {
@@ -2000,7 +2395,7 @@ test.each([
     if (member === "stage") {
       setAgentRegistryForTests(new AgentRegistry(cut.registryFile));
       try {
-        expect(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).not.toBeNull();
+        expect(await defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).not.toBeNull();
       } finally {
         setAgentRegistryForTests(null);
       }
@@ -2380,7 +2775,7 @@ test("a late echo of the turn a witness names leaves one record that follows the
     expect(Date.parse(moved!.recordedAt)).toBeGreaterThanOrEqual(echoAt);
     setAgentRegistryForTests(new AgentRegistry(cut.registryFile));
     try {
-      expect(Date.parse(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)!.recordedAt)).toBeGreaterThanOrEqual(echoAt);
+      expect(Date.parse((await defaultPipelinePorts().conversationRestartCut!(cut.conversationId))!.recordedAt)).toBeGreaterThanOrEqual(echoAt);
     } finally {
       setAgentRegistryForTests(null);
     }
@@ -2468,7 +2863,7 @@ test("direct recovery leaves a row held for its restart cut evidence untouched u
     const recovery = recoverDeadStructuredConversation({ path: cut.artifactPath, conversationId: cut.conversationId }, {
       registry,
       client: journalClient(journal),
-      transport: () => "structured",
+      transportAvailable: () => true,
       resolveAccount: () => ({ engine: "claude", accountId: "default", kind: "managed", home: path.join(directory, "account"), transcriptRoot: directory, env: { NODE_ENV: "test" } }),
       spawn: async () => {
         spawns += 1;
@@ -2870,7 +3265,7 @@ test.each([
     expect(structuredStartupDeferral()).toBeNull();
     setAgentRegistryForTests(new AgentRegistry(cut.registryFile));
     try {
-      expect(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toBeNull();
+      expect(await defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toBeNull();
     } finally {
       setAgentRegistryForTests(null);
     }
@@ -2995,7 +3390,7 @@ test.each([
   });
 });
 
-test.each(["agent", "stage"] as const)("%s: a proposal the pending journal holds is withdrawn when its turn ends by itself, and stays gone once the directory accepts records", async (member) => {
+test.each(["agent", "stage"] as const)("%s: a proposal the pending journal holds is withdrawn when its turn ends by itself, and stays gone once the canonical source accepts records", async (member) => {
   await withJournal(async (journal) => {
     const open = openClaudeTurn();
     const cut = incumbentConversation("claude", cutSessionId(94), deadEngine(2_000_001_194), open.records);
@@ -3003,13 +3398,16 @@ test.each(["agent", "stage"] as const)("%s: a proposal the pending journal holds
     appendHostLedger(cut, open.ledger);
     markHosted(cut, "live", "T1");
     const obligations = interruptionObligationDirectory(cut.registryFile);
-    fs.mkdirSync(obligations, { recursive: true });
-    fs.chmodSync(obligations, 0o500);
+    await initializeRecipientInterruptionIndex(obligations);
+    const source = JSON.parse(fs.readFileSync(obligations, "utf8"));
+    injectStateWriteFaultForTests({ site: "commit", collection: source.collection, error: new Error("fixture canonical source is unavailable") });
     const ledger = createFakeDeliveryLedger();
     expect((await successorBoot(cut.registryFile, journal, ledger, { registry: new AgentRegistry(cut.registryFile), adoptionFails: true })).error).not.toBeNull();
     const [proposal] = restartCuts(cut.registryFile);
     expect(proposal).toMatchObject({ turnRef: "T1" });
-    expect(fs.readdirSync(obligations)).toEqual([]);
+    const db = new Database(path.join(path.dirname(obligations), "state.sqlite"));
+    try { expect(db.query("SELECT row_key FROM state_rows WHERE collection=?").all(source.collection)).toEqual([]); }
+    finally { db.close(); }
     expect(fs.readFileSync(`${obligations}.pending.jsonl`, "utf8")).toContain(proposal!.id);
 
     appendTranscript(cut, open.ending);
@@ -3017,23 +3415,23 @@ test.each(["agent", "stage"] as const)("%s: a proposal the pending journal holds
     expect((await successorBoot(cut.registryFile, journal, ledger, { viewer: OTHER_VIEWER(244) })).error).toBeNull();
     await settle(() => ledger.writes.length > 0, 150);
     expect(restartCuts(cut.registryFile)).toEqual([]);
-    const restartCutOf = () => {
+    const restartCutOf = async () => {
       setAgentRegistryForTests(new AgentRegistry(cut.registryFile));
       try {
-        return defaultPipelinePorts().conversationRestartCut!(cut.conversationId);
+        return await defaultPipelinePorts().conversationRestartCut!(cut.conversationId);
       } finally {
         setAgentRegistryForTests(null);
       }
     };
-    expect(restartCutOf()).toBeNull();
+    expect(await restartCutOf()).toBeNull();
 
-    fs.chmodSync(obligations, 0o700);
+    injectStateWriteFaultForTests(null);
     expect(restartCuts(cut.registryFile)).toEqual([]);
     restateHosted(cut, "live", "T1");
     expect((await successorBoot(cut.registryFile, journal, ledger, { viewer: OTHER_VIEWER(245) })).error).toBeNull();
     await settle(() => ledger.writes.length > 0, 150);
     expect(restartCuts(cut.registryFile)).toEqual([]);
-    expect(restartCutOf()).toBeNull();
+    expect(await restartCutOf()).toBeNull();
     expect(continuationsIn(ledger)).toEqual([]);
   });
 });
@@ -3096,14 +3494,15 @@ test.each(["agent", "stage"] as const)("a live pending import cannot hide a comp
     appendHostLedger(cut, open.ledger);
     markHosted(cut, "live", "T1");
     const obligations = interruptionObligationDirectory(cut.registryFile);
-    fs.mkdirSync(obligations, { recursive: true });
-    fs.chmodSync(obligations, 0o500);
+    await initializeRecipientInterruptionIndex(obligations);
+    const source = JSON.parse(fs.readFileSync(obligations, "utf8"));
+    injectStateWriteFaultForTests({ site: "commit", collection: source.collection, error: new Error("fixture canonical source is unavailable") });
     const ledger = createFakeDeliveryLedger();
     expect((await successorBoot(cut.registryFile, journal, ledger, { adoptionFails: true })).error).not.toBeNull();
     expect(restartCuts(cut.registryFile)).toMatchObject([{ state: member === "agent" ? "owed" : "discharged", turnRef: "T1" }]);
     appendTranscript(cut, open.ending);
     appendHostLedger(cut, [...open.ending.map(record => frameOf(record, "T1")), turnEnded("T1")]);
-    fs.chmodSync(obligations, 0o700);
+    injectStateWriteFaultForTests(null);
     const ready = path.join(directory, "import-ready");
     const release = path.join(directory, "import-release");
     const childScript = `
@@ -3134,7 +3533,7 @@ test.each(["agent", "stage"] as const)("a live pending import cannot hide a comp
       expect(obligationsFor(cut.registryFile)).toEqual([]);
       setAgentRegistryForTests(new AgentRegistry(cut.registryFile));
       try {
-        expect(defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toBeNull();
+        expect(await defaultPipelinePorts().conversationRestartCut!(cut.conversationId)).toBeNull();
       } finally {
         setAgentRegistryForTests(null);
       }
@@ -3277,7 +3676,7 @@ test.each((["codex", "claude"] as const).flatMap(engine =>
 async function completeDirectDeliveries(journal: RuntimeJournal): Promise<void> {
   for (;;) {
     const probes = scheduledProbes.splice(0);
-    for (const probe of probes) probe.callback();
+    for (const probe of probes) await probe.callback();
     await kickStructuredDeliveryQueue(true);
     await new Promise<void>(resolve => setImmediate(resolve));
     const pending = journal.effectBatch(100, ["runtime.send"]).some(effect => {

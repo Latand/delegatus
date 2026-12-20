@@ -308,7 +308,9 @@ export type Item = (
   | Tmsg
   | { kind: "tnote"; text: string }
   | { kind: "think"; text: string; sourceId?: string; availability?: "available" | "unavailable"; members?: ReasoningMember[] }
-  | ({ kind: "image" } & ImageSource)
+  /* `own`: a picture in the operator's own message rather than one an agent
+     produced or looked at, drawn on the operator's side of the conversation. */
+  | ({ kind: "image"; own?: true } & ImageSource)
   | { kind: "inbox-image"; name: string; path: string }
   | { kind: "blob"; bytes: number; text: string; sourceId?: string }
   /* `deliveredMessage` (#1117): set on a Claude user row that is a REAL message
@@ -360,6 +362,10 @@ export interface FeedEntry {
    * only the registry can say which submission that operation belonged to.
    */
   submissionDedup?: string;
+  /** On a picture: the engine id of the delivered record that carried it, so
+      the delivery ledger can say whose message (or batch part) it belongs to
+      (`splitInboxBatchFeed`). */
+  deliveryId?: string;
 }
 
 export interface FeedSnapshot {
@@ -419,7 +425,7 @@ function num(value: unknown): number | undefined {
 const TMSG_RE = /<(teammate-message|agent-message)\b([^>]*)>([\s\S]*?)<\/\1>/g;
 
 /* Inbox image paths the composer appends to a delivered message, one per line
-   after the text (src/lib/tmux.ts buildImagePayload). The captured basename is
+   after the text. The captured basename is
    what /api/inbox accepts. Every inbox home matches: delegatus/inbox (a new
    install), agent-log-viewer/inbox (an install from before the rename) and the
    legacy .claude/viewer-inbox that old transcripts still reference. */
@@ -494,6 +500,8 @@ function feedEngine(engine: string): FeedEngine {
   if (engine === "codex") return "codex";
   if (engine === "openclaw") return "openclaw";
   if (engine === "copilot") return "copilot";
+  if (engine === "antigravity") return "antigravity";
+  if (engine === "opencode") return "opencode";
   return "claude";
 }
 
@@ -520,6 +528,50 @@ const COPILOT_TOOL_NAMES: Readonly<Record<string, string>> = {
 export function copilotFeedToolName(name: string): string {
   if (name.startsWith("viewer-") && name.length > "viewer-".length) return `mcp__viewer__${name.slice("viewer-".length)}`;
   return COPILOT_TOOL_NAMES[name] ?? name;
+}
+
+const ANTIGRAVITY_TOOL_NAMES: Readonly<Record<string, string>> = {
+  bash: "Bash",
+  run_command: "Bash",
+  execute: "Bash",
+  read_file: "Read",
+  view_file: "Read",
+  view: "Read",
+  write_file: "Write",
+  write_to_file: "Write",
+  create: "Write",
+  edit_file: "Edit",
+  replace_file_content: "Edit",
+  multi_replace_file_content: "Edit",
+  edit: "Edit",
+  grep_search: "Grep",
+  rg: "Grep",
+  grep: "Grep",
+  find_by_name: "Glob",
+  glob: "Glob",
+  list_dir: "Glob",
+  web_fetch: "WebFetch",
+  read_url_content: "WebFetch",
+  search_web: "WebSearch",
+};
+
+/** An Antigravity tool name mapped onto the feed's shared taxonomy, normalizing
+    Viewer MCP prefixes (`mcp_viewer_<tool>` and `viewer-<tool>`) to `mcp__viewer__<tool>`. */
+export function antigravityFeedToolName(name: string): string {
+  if (name.startsWith("mcp_viewer_") && name.length > "mcp_viewer_".length) return `mcp__viewer__${name.slice("mcp_viewer_".length)}`;
+  if (name.startsWith("viewer-") && name.length > "viewer-".length) return `mcp__viewer__${name.slice("viewer-".length)}`;
+  return ANTIGRAVITY_TOOL_NAMES[name] ?? name;
+}
+
+function antigravityToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...args,
+    ...(args.file_path === undefined && typeof args.path === "string" ? { file_path: args.path } : {}),
+    ...(args.file_path === undefined && typeof args.AbsolutePath === "string" ? { file_path: args.AbsolutePath } : {}),
+    ...(args.file_path === undefined && typeof args.TargetFile === "string" ? { file_path: args.TargetFile } : {}),
+    ...(args.command === undefined && typeof args.CommandLine === "string" ? { command: args.CommandLine } : {}),
+    ...(args.command === undefined && typeof args.cmd === "string" ? { command: args.cmd } : {}),
+  };
 }
 
 /** Copilot's argument names mapped onto the ones the shared summaries read. */
@@ -1814,7 +1866,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const normalize = <T,>(kind: string, input: unknown, compute: () => T): T => history ? history.normalize(kind, input, compute) : compute();
   const readCodexOutput = (input: unknown) => normalize("output", input, () => toolOutput(input));
   const readCodexUser = (input: unknown) => normalize("user", input, () => normalizeCodexUserContent(input));
-  const jsonl = cfg.fmt === "claude" || cfg.fmt === "codex" || cfg.fmt === "openclaw" || cfg.fmt === "copilot";
+  const jsonl = cfg.fmt === "claude" || cfg.fmt === "codex" || cfg.fmt === "openclaw" || cfg.fmt === "copilot" || cfg.fmt === "antigravity" || cfg.fmt === "opencode";
 
   const entries: StoredEntry[] = [];
   const initialFrontier: {
@@ -2098,7 +2150,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     push(item);
     return true;
   };
-  const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>) => {
+  const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>, own = false) => {
     const source = rec(block.source);
     const data = textPart(source.data) || textPart(fileWrap.base64);
     if (!data) return;
@@ -2112,6 +2164,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       w: num(dims.originalWidth),
       h: num(dims.originalHeight),
       bytes: num(fileWrap.originalSize),
+      ...(own ? { own: true as const } : {}),
     });
   };
   /* Recognises a Codex review verdict/findings block and any <oai-mem-citation>
@@ -3200,7 +3253,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     else if (cleaned && content.origin?.kind === "agent") emit(internalRelayItem(ts, cleaned, content.origin));
     else if (cleaned) emit({ kind: "user", ts, text: cleaned, ...(content.selectedContext ? { selectedContext: content.selectedContext } : {}) });
     for (const image of images) emit({ kind: "inbox-image", name: image.name, path: image.path });
-    for (const attachment of content.attachments) emit(attachment);
+    /* A picture in the operator's own message is theirs; one an agent relayed
+       stays with the relay. */
+    for (const attachment of content.attachments) {
+      emit(attachment.kind === "image" && content.origin?.kind !== "agent" ? { ...attachment, own: true } : attachment);
+    }
     return { src: curSrc, ts, text: content.text, entrySeqs, structured: content.structured,
       ...(content.deliveryDedup ? { dedup: content.deliveryDedup } : {}) };
   };
@@ -3573,7 +3630,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     finalizePendingCodexUsers();
     if (obj.type === "session_meta") {
-      return addNote(`${tr("render.codexSessionCreated")} · ${textPart(p.model)} · ${textPart(p.cwd)}`);
+      return addNote([tr("render.codexSessionCreated"), textPart(p.model), textPart(p.cwd)].filter(Boolean).join(" · "));
     }
     if (obj.type === "compacted") {
       ledger.contaminate();
@@ -3634,6 +3691,10 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       /* Every row the message itself pushes names the record's engine id, so
          a delivery journaled twice (a mid-turn `queued_command` and a user
          record) collapses to one whatever kind its rows render as. */
+      /* A picture in a record the operator typed is theirs. One delivered
+         through the SDK carries no author of its own: the delivery ledger
+         names it, as it does the row's words (`splitInboxBatchFeed`). */
+      const ownPictures = !isHarness;
       const asDelivery = (render: () => void) => {
         recordDeliveryId = textPart(obj.uuid) || undefined;
         try {
@@ -3646,7 +3707,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       else {
         for (const part of arr(content)) {
           if (part.type === "text") asDelivery(() => addUserText(ts, textPart(part.text), isHarness, deliveredMessage));
-          else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap));
+          else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap, ownPictures));
           else if (part.type === "tool_result") {
             if (typeof part.content === "string") {
               addOutput(textPart(part.tool_use_id), part.content, part.is_error === true, undefined, ts);
@@ -3909,6 +3970,66 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       return addSvc(`${type === "session.start" ? "Copilot session" : "Copilot resumed"}${label ? ` · ${label}` : ""}`);
     }
   };
+  /* Antigravity CLI (`agy acp`) host-written `events.jsonl`
+     (docs/design/antigravity-engine.md §3.2 & §3.5): `{type, data, timestamp}`
+     records with normalized Viewer MCP names and explicit stop-reason notes. */
+  const registerAntigravityCall = (ts: unknown, callId: string, name: string, rawArgs: unknown) => {
+    if (!callId || calls.has(callId)) return;
+    const tool = antigravityFeedToolName(name || "tool");
+    const args = antigravityToolArgs(rec(rawArgs));
+    const family = familyOf(tool);
+    const command = family === "shell" ? textPart(args.command) || undefined : undefined;
+    const lang = family === "read" ? extLang(textPart(args.file_path)) : undefined;
+    const mcpIdentity = viewerMcpToolUse(tool);
+    const mcp = mcpIdentity ? { ...mcpIdentity, args, result: null } : undefined;
+    registerCall(newToolEvent({ ts, id: callId, tool, args, engine: "antigravity", command, lang, mcp }));
+  };
+  const renderAntigravity = (obj: Record<string, unknown>) => {
+    const ts = obj.timestamp;
+    const data = rec(obj.data);
+    const type = textPart(obj.type);
+    if (type === "user.message") {
+      return addUserText(ts, textPart(data.content));
+    }
+    if (type === "assistant.message") {
+      const content = textPart(data.content);
+      if (content.trim()) addProse(ts, content, textPart(data.messageId) || textPart(obj.id) || undefined);
+      for (const request of arr(data.toolRequests)) {
+        registerAntigravityCall(ts, textPart(request.toolCallId), textPart(request.name), request.arguments);
+      }
+      return;
+    }
+    if (type === "tool.execution_start") {
+      return registerAntigravityCall(ts, textPart(data.toolCallId), textPart(data.toolName) || textPart(data.kind), data.arguments);
+    }
+    if (type === "tool.execution_complete") {
+      const result = rec(data.result);
+      const exitCode = num(data.exitCode) ?? num(rec(data.shellExecution).exitCode);
+      const failed = data.isError === true || data.status === "failed" || data.success === false || (exitCode !== undefined && exitCode !== 0);
+      const text = textPart(data.output) || textPart(result.content) || textPart(result.detailedContent) || textPart(data.error);
+      return addOutput(textPart(data.toolCallId), text, failed, undefined, ts);
+    }
+    if (type === "abort") return void push({ kind: "note", text: tr("render.turnInterrupted") });
+    if (type === "session.quota_exhausted") {
+      const message = redactTranscriptText(textPart(data.message)) || "Antigravity quota reached";
+      const resetsAt = typeof data.resetsAt === "number" && Number.isFinite(data.resetsAt)
+        ? new Date(data.resetsAt * 1000).toISOString()
+        : "";
+      return void push({ kind: "note", text: resetsAt ? `${message} (resets at ${resetsAt})` : message });
+    }
+    if (type === "session.error") {
+      const message = redactTranscriptText(textPart(data.message) || textPart(data.error)) || "Antigravity turn error";
+      return void push({ kind: "note", text: message });
+    }
+    if (type === "session.model_change") {
+      const label = [textPart(data.model) || textPart(data.newModel) || textPart(data.baseModel), textPart(data.effort) || textPart(data.reasoningEffort)].filter(Boolean).join(" · ");
+      return addSvc(label ? `model · ${label}` : "model_change");
+    }
+    if (type === "session.start" || type === "session.resume") {
+      const label = [textPart(data.model) || textPart(data.baseModel) || textPart(data.selectedModel), textPart(data.effort) || textPart(data.reasoningEffort)].filter(Boolean).join(" · ");
+      return addSvc(`${type === "session.start" ? "Antigravity session" : "Antigravity resumed"}${label ? ` · ${label}` : ""}`);
+    }
+  };
   /* Job .output logs echo the final review/citation block as bare lines after the
      [codex] stream ends; collect that run so it renders as one structured card
      instead of per-line raw rows. Falls back to the old raw rows when the block
@@ -4008,6 +4129,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           if (cfg.fmt === "claude") renderClaude(record);
           else if (cfg.fmt === "openclaw") renderOpenclaw(record);
           else if (cfg.fmt === "copilot") renderCopilot(record);
+          else if (cfg.fmt === "antigravity") renderAntigravity(record);
+          else if (cfg.fmt === "opencode") {
+            const text = textPart(record.text);
+            if (record.role === "user" && text.trim()) push({ kind: "user", ts: record.timestamp, text });
+            else if (record.role === "assistant") addProse(record.timestamp, text, textPart(record.id) || undefined);
+          }
           else renderCodex(record);
           if (facts?.fails) finishTurn(true);
           else if (facts?.closes) finishTurn(false);
@@ -4364,6 +4491,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           item: head.item,
           ...(head.responseDurationMs !== undefined ? { responseDurationMs: head.responseDurationMs } : {}),
           ...(head.submissionDedup ? { submissionDedup: head.submissionDedup } : {}),
+          ...(head.deliveryId && head.item.kind === "image" ? { deliveryId: head.deliveryId } : {}),
         });
         i += 1;
         continue;
@@ -4534,11 +4662,25 @@ export function buildFeed(file: FileEntry, lines: string[], showSvc: boolean, li
 }
 
 
+/** Whether delivery evidence draws a message as the operator's own bubble:
+ * the reading `resolveDeliveredItem` gives the message's words. */
+function deliveredAsOperator(provenance: import("@/lib/runtime/messageOrigin").DeliveredMessageProvenance): boolean {
+  return provenance.origin === "operator" && !provenance.mandate && provenance.channel !== "voice-delegatus";
+}
+
+function pictureOwnedBy(entry: FeedEntry, own: boolean): FeedEntry {
+  if (entry.item.kind !== "image" || (entry.item.own === true) === own) return entry;
+  const { own: _own, ...picture } = entry.item;
+  return { ...entry, item: own ? { ...picture, own: true } : picture };
+}
+
 /** A batch is split only by the server's ledger evidence. Literal header-shaped
- * input cannot manufacture another author's bubble or hide a transcript row. */
+ * input cannot manufacture another author's bubble or hide a transcript row.
+ * The same evidence says whose side a delivered picture sits on: a picture
+ * goes with the message (or the batch part) its ledger entry names. */
 export function splitInboxBatchFeed(
   feed: FeedSnapshot,
-  partsFor: (engineMessageId: string) => import("@/lib/runtime/messageOrigin").InboxDeliveredPart[] | undefined,
+  messageFor: (engineMessageId: string) => import("@/lib/runtime/messageOrigin").DeliveredMessageProvenance | undefined,
 ): FeedSnapshot {
   const seen = new Set<string>();
   const items: FeedEntry[] = [];
@@ -4547,25 +4689,33 @@ export function splitInboxBatchFeed(
   // image ranges choose which message they accompany.
   const images = new Map<string, FeedEntry[]>();
   for (const e of feed.items) {
-    const id = (e as FeedEntry & { deliveryId?: string }).deliveryId;
+    const id = e.deliveryId;
     if (id && e.item.kind === "image") {
       const list = images.get(id) ?? []; list.push(e); images.set(id, list);
     }
   }
   for (const e of feed.items) {
     const id = e.item.kind === "sysmsg" ? e.item.deliveredMessage?.engineMessageId
-      : (e as FeedEntry & { deliveryId?: string }).deliveryId;
-    const parts = id ? partsFor(id) : undefined;
-    if (!id || !parts?.length) { items.push(e); continue; }
+      : e.deliveryId;
+    const message = id ? messageFor(id) : undefined;
+    const parts = message?.parts;
+    if (!id || !parts?.length) {
+      const entry = message ? pictureOwnedBy(e, deliveredAsOperator(message)) : e;
+      if (entry !== e) changed = true;
+      items.push(entry);
+      continue;
+    }
     changed = true;
     if (seen.has(id)) continue;
     seen.add(id);
     const ts = e.item.kind === "sysmsg" ? e.item.deliveredMessage!.ts : null;
     for (const [i, part] of parts.entries()) {
       const key = `${e.key}:inbox:${part.operationId}`;
+      const own = deliveredAsOperator(part.provenance);
       items.push({ ...e, key, anchorKey: `${e.anchorKey ?? e.key}:inbox:${part.operationId}`,
         item: { kind: "sysmsg", label: "", text: part.text, deliveredMessage: { engineMessageId: id, ts, partIndex: i } } });
-      items.push(...(images.get(id) ?? []).slice(part.imageStart, part.imageEnd).map((image, n) => ({ ...image, key: `${key}:image:${n}`, anchorKey: `${key}:image:${n}` })));
+      items.push(...(images.get(id) ?? []).slice(part.imageStart, part.imageEnd)
+        .map((image, n) => ({ ...pictureOwnedBy(image, own), key: `${key}:image:${n}`, anchorKey: `${key}:image:${n}` })));
     }
   }
   return changed ? { ...feed, items } : feed;

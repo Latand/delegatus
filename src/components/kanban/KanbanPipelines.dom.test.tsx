@@ -198,9 +198,10 @@ test("the opened graph shows each stage's state, the pass edges, the fail edge b
   expect(nodes.map((node) => node.dataset.stage)).toEqual(["implement", "review", "verify", "merge"]);
   expect(nodes.map((node) => node.querySelector(".pstate")?.textContent)).toEqual(["passed", "passed", "running", "waiting"]);
   expect(nodes[2]!.className).toContain("tone-active");
-  /* A waiting stage opens its first message (K5b), so its node is a live control. */
+  /* A waiting stage's node is a live control; a press selects its tab, and the label says so. */
   expect(nodes[3]!.getAttribute("aria-disabled")).toBeNull();
-  expect(nodes[3]!.getAttribute("aria-label")).toContain("Open its first message");
+  expect(nodes[3]!.getAttribute("aria-label")).toContain("Show its pane");
+  expect(nodes[3]!.getAttribute("aria-label")).not.toContain("Open its");
   /* One attempt caption (#1892): the number rides the name from the second attempt. */
   expect(nodes.map((node) => node.querySelector(".pattempt")?.textContent ?? null)).toEqual([" · 2", null, " · 2", null]);
   expect(nodes[0]!.querySelector(".pdetail")).toBeNull();
@@ -217,8 +218,8 @@ test("the opened graph shows each stage's state, the pass edges, the fail edge b
   const strip = section.querySelector<HTMLElement>('[data-strip="verify:fail:implement"]')!;
   expect([strip.dataset.stripShape, strip.dataset.stripFired, strip.dataset.stripMax]).toEqual(["return", "1", "2"]);
   expect(strip.querySelector(".sname")?.textContent).toBe("back to Implement");
-  /* One round fired, the next under way while Verify runs, none left after it. */
-  expect(strip.querySelector(".sdots")?.getAttribute("data-dots")).toBe("bad next");
+  /* One round fired and its rework passed; the other round of the budget is left. */
+  expect(strip.querySelector(".sdots")?.getAttribute("data-dots")).toBe("ok left");
   expect(strip.className).not.toContain("spent");
   expect(nodes[2]!.className).toContain("has-strip");
 });
@@ -248,10 +249,12 @@ test("with a helper conversation adopted last on Implement, the graph keeps the 
     expect(graphView(host).querySelector<HTMLElement>('[data-strip="verify:fail:implement"]')?.dataset.stripFired).toBe("1");
     expect(graphView(host).querySelector('.pnode[data-stage="implement"] .pattempt')?.textContent).toBe(" · 2");
     click(graphView(host).querySelector('.pnode[data-stage="implement"]'));
-    expect(await inWindow(host)).toBe("conversation_implement-2");
+    await tick();
+    /* The node selects its stage in the sheet, whose pane holds the marked attempt's conversation; no window opens. */
+    expect(host.querySelector("[data-agent-window]")).toBeNull();
+    expect(host.querySelector('[data-stages-sheet] .pane[data-stage="implement"] [data-kanban-reader]')?.getAttribute("data-kanban-reader")).toBe("conversation_implement-2");
     expect(card(host).querySelector("[data-kanban-reader]")).toBeNull();
     expect(graphView(host).querySelector('.pnode[data-stage="implement"]')?.getAttribute("aria-pressed")).toBe("true");
-    expect(card(host).querySelector('.pb-pills [data-stage="implement"]')?.className).toContain("selected");
     click(host.querySelector("[data-sheet-close]"));
     await tick();
     /* The helper stays reachable, listed as what it is. */
@@ -306,10 +309,10 @@ test("an edge is marked live only when the stage's own new attempt arrives throu
   /* The fail edge folds into Verify's strip, which takes the live mark. */
   const liveStrip = graphView(host).querySelector<HTMLElement>(".pstrip.live")!;
   expect(liveStrip.dataset.strip).toBe("verify:fail:implement");
-  /* The second return spends the budget: no hollow dot is left. */
+  /* The second return spends the budget: its rework is at work and no hollow dot is left. */
   expect(liveStrip.dataset.stripFired).toBe("2");
   expect(liveStrip.className).toContain("spent");
-  expect(liveStrip.querySelector(".sdots")?.getAttribute("data-dots")).toBe("bad bad");
+  expect(liveStrip.querySelector(".sdots")?.getAttribute("data-dots")).toBe("ok next");
 
   /* Within the window the record changes again with nothing attributed. */
   await tick(400);
@@ -643,7 +646,7 @@ for (const locale of ["en", "uk"] as const) {
 /* #2072 variant B: the card is the only frame. What the activity line said
    moved: "needs you" to the card's edge and the lane's own state word, the
    working and conversation counts to the footer. */
-test("the card draws no activity line: the footer counts the conversations, and a lane that waits on the operator colours the card's edge", async () => {
+test("the card draws no activity line: the footer counts the conversations, and a parked lane leaves the card's edge plain", async () => {
   const running = mount([searchPipeline()]);
   await tick();
   expect(card(running.host).querySelector(".activity")).toBeNull();
@@ -654,12 +657,12 @@ test("the card draws no activity line: the footer counts the conversations, and 
 
   const parked = mount([{ ...searchPipeline(), state: "needs_decision" } as Pipeline]);
   await tick();
-  expect(card(parked.host).dataset.attention).toBe("needs");
+  /* «Needs you» holds forms only (operator, 2026-12-04): the stop is its seat's. */
+  expect(card(parked.host).dataset.attention).toBeUndefined();
   expect(card(parked.host).querySelector(".pb-head .pstate-word")?.textContent).toBe("needs a decision");
-  /* The state line names why, once; Dismiss is the card's ⋯
-     (docs/design/calm-task-cards-build.md §2.2). */
-  expect(card(parked.host).querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("you");
-  expect(card(parked.host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Needs your answer: /);
+  /* The state line names why, once, in grey. */
+  expect(card(parked.host).querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("waiting");
+  expect(card(parked.host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Lane on hold: /);
   expect(card(parked.host).querySelector("[data-foot-needs], [data-dismiss]")).toBeNull();
 });
 
@@ -670,4 +673,50 @@ test("an open card whose lane finished and whose work is stopped with no reason 
   expect(card(host).dataset.collapsed).toBe("0");
   expect(card(host).querySelector(".pblock")).not.toBeNull();
   expect(card(host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Stopped, no reason given/);
+});
+
+test("after an engine override the card's pills draw the new engine on a stage that never ran, and a launched stage keeps its glyph with the next model beside it", async () => {
+  const astra = { roleId: "cleaner", engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null };
+  const opus = { ...astra, engine: "claude", model: "opus" };
+  /* `merge` never ran; `verify` runs attempt 2 on Opus (the fixture's launch). */
+  const lane = (mergeRole: object, verifyRole: object) => {
+    const record = searchPipeline();
+    record.stages = record.stages.map((item) => item.id === "merge" ? { ...item, effectiveRole: mergeRole } : item.id === "verify" ? { ...item, effectiveRole: verifyRole } : item) as never;
+    return record;
+  };
+  const pill = (host: HTMLElement, stageId: string) => card(host).querySelector<HTMLElement>(`.pb-pills [data-stage="${stageId}"]`)!;
+  const { host, render } = mount([lane(astra, opus)]);
+  await tick();
+  expect(pill(host, "merge").querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
+  expect(pill(host, "verify").querySelector("[data-next-differs]")).toBeNull();
+
+  /* The override reaches the client as a new record; no reload. */
+  render([lane(opus, astra)]);
+  await tick();
+  const merge = pill(host, "merge");
+  expect(merge.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("opus");
+  expect(merge.querySelector("[data-next-differs]")).toBeNull();
+  const verify = pill(host, "verify");
+  /* The pill's own glyph is what runs now; the dashed mark says what runs next. */
+  expect(verify.querySelector(":scope > .mglyph")?.getAttribute("data-glyph")).toBe("opus");
+  const next = verify.querySelector<HTMLElement>("[data-next-differs]")!;
+  expect([next.dataset.nextEngine, next.dataset.nextModel]).toEqual(["codex", "gpt-6.3-astra"]);
+  expect(next.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
+  /* The pill names the next model in its own tooltip; the mark inside it is
+     drawn for the eye and takes no role of its own. */
+  expect(next.getAttribute("aria-hidden")).toBe("true");
+  expect(next.getAttribute("role")).toBeNull();
+  expect(verify.getAttribute("title")).toContain("6.3-Astra");
+  /* The arrow is drawn, so it does not depend on a caption-size character. */
+  expect(next.querySelector("svg.pnext-arrow")).not.toBeNull();
+
+  /* A next model with no glyph draws its engine's mark, at the 14 px a model glyph has. */
+  render([lane(opus, { ...astra, model: "gpt-5.5" })]);
+  await tick();
+  const plain = pill(host, "verify").querySelector<HTMLElement>("[data-next-differs]")!;
+  expect(plain.dataset.nextModel).toBe("gpt-5.5");
+  expect(plain.querySelector(".mglyph")).toBeNull();
+  const engineMark = plain.querySelector<HTMLElement>("[data-engine-mark]")!;
+  expect(engineMark.dataset.engineMark).toBe("codex");
+  expect(engineMark.style.width).toBe("14px");
 });

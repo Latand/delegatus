@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
+import { createRequire } from "node:module";
 import type { Root } from "react-dom/client";
 
 import { cpuQueueDetail } from "@/lib/runtime/cpuQueueText";
@@ -27,10 +28,19 @@ const OVERRIDES: Record<string, unknown> = {
 const HAS: Record<string, boolean> = {};
 const SAVED: Record<string, unknown> = {};
 beforeAll(() => { for (const key of Object.keys(OVERRIDES)) { HAS[key] = key in G; SAVED[key] = G[key]; G[key] = OVERRIDES[key]; } });
-/* React schedules the last unmount's passive effects on a timer; they read
-   `window`, so the globals stay until that timer has run. */
+/* Every commit queues a React scheduler task that reads `window.event`. On a
+   loaded machine the scheduler yields between chunks and a timer can run
+   first, so the globals stay until an idle task runs: the scheduler runs it
+   only after every queued render and effect task. */
+const scheduler = createRequire(import.meta.url)("scheduler") as {
+  unstable_IdlePriority: number;
+  unstable_scheduleCallback: (priority: number, callback: () => void) => unknown;
+};
+const schedulerIdle = () => new Promise<void>((resolve) => { scheduler.unstable_scheduleCallback(scheduler.unstable_IdlePriority, () => resolve()); });
 afterAll(async () => {
+  await schedulerIdle();
   await new Promise((resolve) => setTimeout(resolve, 0));
+  await schedulerIdle();
   for (const key of Object.keys(OVERRIDES)) { if (HAS[key]) G[key] = SAVED[key]; else delete G[key]; }
 });
 
@@ -172,6 +182,36 @@ test("every density says what the desktop says: the stage names, the stage state
   expect(texts(screen, ".pb-loops li")).toEqual([`↺ ${t("kanban.loopRest", { from: "Verify", to: "Implement", count: 2 })}`]);
 });
 
+/* #5088: the operator answered Verify's question; the engine recorded the answer with a pending continuation. */
+test("an answer waiting for its stage's launch reads waiting on that stage, never running, and says the delivery there", () => {
+  for (const lang of ["en", "uk"] as const) for (const state of ["pending", "spawning"] as const) {
+    setLocale(lang);
+    const asked = { ...attempt(2, "needs_decision", 1200), completedAt: iso(600), verdict: { status: "needs_decision", findings: [] }, report: { summary: "Keep the alias?" } };
+    const answered = searchPipeline({
+      runs: searchPipeline().runs.map((run) => (run.stageId === "verify"
+        ? { ...run, attempts: [run.attempts[0]!, asked, { ...attempt(3, state, 0), startedAt: null, conversationId: null, agentPath: null, decisionAnswerId: "board-answer-1" }] }
+        : run)),
+      decisionAnswers: [{ clientRequestId: "board-answer-1", expectedRevision: "r", stageId: "verify", attempt: 2, nextAttempt: 3, question: "Keep the alias?", answer: "Yes.", actor: { kind: "operator" }, at: iso(30) }],
+    } as unknown as Partial<Pipeline>);
+    const host = mount(<PipelineBlock summary={summarizePipeline(answered)} density="screen" nowMs={NOW_MS} />);
+    const row = host.querySelector<HTMLElement>('.pb-stage[data-stage="verify"]')!;
+    const delivery = host.querySelectorAll<HTMLElement>("[data-lane-answer-delivery]");
+    /* One delivery line, in the stage's own body, in place of its running line. */
+    expect([...delivery].map((line) => [line.dataset.laneAnswerDelivery, row.contains(line)])).toEqual([[state === "pending" ? "waiting" : "starting", true]]);
+    expect(row.querySelector("[data-stage-now]")).toBeNull();
+    if (state === "pending") {
+      expect(row.getAttribute("data-stage-state")).toBe("pending");
+      expect(row.querySelector(".pb-stage-state")?.textContent).toBe(translate(lang, "kanban.graphState.pending"));
+      expect(row.textContent).not.toContain(translate(lang, "kanban.graphState.running"));
+    } else {
+      /* Launching with the answer: the stage starts, and its row says it runs. */
+      expect(row.querySelector(".pb-stage-state")?.textContent).toBe(translate(lang, "kanban.graphState.running"));
+    }
+    for (const root of roots.splice(0)) flushSync(() => root.unmount());
+    host.remove();
+  }
+});
+
 test("a paused pipeline keeps its held stage neutral without requesting attention (#2279)", () => {
   for (const lang of ["en", "uk"] as const) {
     setLocale(lang);
@@ -309,6 +349,51 @@ function withFoldLayout(): () => void {
     }
   };
 }
+
+test("a board clock tick does not measure settled pills, but a wider stage still refolds the chain", () => {
+  const restore = withFoldLayout();
+  const observed = new Map<Element, () => void>();
+  const originalObserver = G.ResizeObserver;
+  G.ResizeObserver = class {
+    private targets: Element[] = [];
+    constructor(private notify: () => void) {}
+    observe(el: Element) { this.targets.push(el); observed.set(el, this.notify); }
+    disconnect() { for (const el of this.targets) observed.delete(el); }
+  };
+  let reads = 0, stepWidth = 12;
+  Object.defineProperty(dom.HTMLElement.prototype, "scrollWidth", {
+    configurable: true,
+    get(this: HTMLElement) {
+      if (!this.classList.contains("fold")) return 0;
+      reads++;
+      return this.children.length * stepWidth;
+    },
+  });
+  try {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    const render = (now: number) => flushSync(() => root.render(
+      <PipelineBlock summary={summarizePipeline(searchPipeline())} density="card" nowMs={now} />,
+    ));
+    render(NOW_MS);
+    const initial = reads;
+    expect(initial).toBeGreaterThan(0);
+    render(NOW_MS + 30_000);
+    expect(reads).toBe(initial);
+    const step = host.querySelector(".pb-pills.fold .pb-step")!;
+    expect(observed.has(step)).toBe(true);
+    stepWidth = 160;
+    flushSync(() => observed.get(step)!());
+    expect(reads).toBeGreaterThan(initial);
+    const line = host.querySelector<HTMLElement>(".pb-line")!;
+    expect(line.dataset.foldLevel !== "0" || line.dataset.alone === "1").toBe(true);
+  } finally {
+    G.ResizeObserver = originalObserver;
+    restore();
+  }
+});
 
 test("the card's chain steps down to the widest fold that fits, takes the line alone when none does, and never cuts the current stage", () => {
   const restore = withFoldLayout();

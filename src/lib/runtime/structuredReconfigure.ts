@@ -1,8 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { withHostStopOrigin } from "./hostExit";
+import type { EngineHost } from "./engineHost";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { accountManager } from "@/lib/accounts/manager";
 import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
-import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
+import { captureCodexSourceAuthority, preflightCodexSource, RegisteredSuccessorProvider, SourceOwnershipChangedError } from "@/lib/accounts/migration/provider";
+import { HistorySecurityError, MissingSourceAncestorError, sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { agentRegistry, REGISTRY_WRITER_BUSY, type AgentRegistry, type RegistryConversation } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
@@ -12,6 +16,8 @@ import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { PipelineSwitchFence } from "@/lib/pipelines/runtimeSwitchFence";
 import type { StructuredReconfigureEffect } from "./structuredDeliveryQueue";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
+import { ownerQuotaSwitchFence } from "@/lib/externalRelay/ownerAuthority";
+import { OWNER_QUOTA_SWITCH_PREFIX } from "@/lib/externalRelay/ownerQuota";
 
 /** `writer-busy`: the delivery record's write lock stayed held past its bound
     and the step wrote nothing; the next pass repeats it. */
@@ -30,6 +36,30 @@ export class StructuredReconfigureCancelledError extends Error {
     super("cancelled");
     this.name = "StructuredReconfigureCancelledError";
   }
+}
+
+class AntigravityLiveReconfigureRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AntigravityLiveReconfigureRefusedError";
+  }
+}
+
+class AntigravityLiveReconfigureRollbackError extends Error {
+  readonly rollbackFailed = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "AntigravityLiveReconfigureRollbackError";
+  }
+}
+
+const liveReconfigureHostStorage = new AsyncLocalStorage<EngineHost | null>();
+
+/** Binds the currently resolved live host for an in-flight reconfigure call so
+    idle Antigravity hosts can apply `session/set_config_option` in place without
+    restarting the child process. */
+export function withLiveReconfigureHost<T>(host: EngineHost | null, fn: () => T): T {
+  return liveReconfigureHostStorage.run(host, fn);
 }
 
 const settledElsewhere = (error: unknown) => error instanceof StructuredReconfigureSupersededError || error instanceof StructuredReconfigureCancelledError;
@@ -74,7 +104,7 @@ async function terminateReleasedHost(
   await registry.deliveryWriteOrBusy({ label: "registry.terminateStructuredHost" }, () => {
     const conversation = registry.conversation(conversationId) ?? undefined;
     if (!stillOwned(conversation) || !custody) return false;
-    const entry = registry.readOnlySnapshot().entries[sessionKeyId(key)];
+    const entry = registry.hostEntry(key);
     if (!entry
       || entry.claimEpoch !== custody.claimEpoch
       || entry.claimOwner !== custody.claimOwner
@@ -84,15 +114,58 @@ async function terminateReleasedHost(
   });
 }
 
-async function releaseStructuredHost(key: SessionKey): Promise<boolean> {
+async function releaseStructuredHost(key: SessionKey, assertCurrent?: () => void): Promise<boolean> {
   const { releaseStructuredDeliveryHost } = await import("./structuredDeliveryController");
+  assertCurrent?.();
   return await releaseStructuredDeliveryHost(key);
+}
+
+async function reconfigureIdleHostInstance(
+  host: EngineHost,
+  key: SessionKey,
+  settings: { model?: string | null; effort?: string | null },
+): Promise<boolean> {
+  if (typeof host.reconfigure !== "function") return false;
+  let health;
+  try { health = await host.health(); }
+  catch { return false; }
+  if (health.status !== "idle" || health.activeTurnRef !== null || health.sessionKey !== key.sessionId) return false;
+  try {
+    await host.reconfigure(settings);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if ((error as Error & { rollbackFailed?: unknown }).rollbackFailed === true) {
+      throw new AntigravityLiveReconfigureRollbackError(message);
+    }
+    const rpcCode = (error as Error & { rpcCode?: unknown }).rpcCode;
+    if (typeof rpcCode === "number") {
+      throw new AntigravityLiveReconfigureRefusedError(message);
+    }
+    return false;
+  }
+}
+
+async function tryLiveAntigravityReconfigure(
+  key: SessionKey,
+  settings: { model?: string | null; effort?: string | null },
+  override?: (key: SessionKey, settings: { model?: string | null; effort?: string | null }) => Promise<boolean>,
+): Promise<boolean> {
+  if (override) return await override(key, settings);
+  const scopedHost = liveReconfigureHostStorage.getStore();
+  if (scopedHost) {
+    return await reconfigureIdleHostInstance(scopedHost, key, settings);
+  }
+  const { reconfigureLiveStructuredDeliveryHost } = await import("./structuredDeliveryController");
+  return await reconfigureLiveStructuredDeliveryHost(key, settings);
 }
 
 export interface StructuredReconfigureDependencies {
   registry?: AgentRegistry;
   validateAccount?: (engine: "claude" | "codex", accountId: string) => Promise<void>;
   resolveAccount?: typeof accountManager.resolveSpawn;
+  preflightSource?: typeof preflightCodexSource;
+  reconfigureLiveHost?: (key: SessionKey, settings: { model?: string | null; effort?: string | null }) => Promise<boolean>;
   releaseHost?: (key: SessionKey) => Promise<boolean>;
   recover?: typeof recoverDeadStructuredConversation;
   ownsOperation?: () => Promise<boolean>;
@@ -105,6 +178,7 @@ export interface StructuredReconfigureDependencies {
     ownsOperation: () => Promise<boolean>,
     reconfigureOperationId?: string,
     authorizeTarget?: () => void | Promise<void>,
+    assertCurrent?: () => void,
   ) => Promise<RegistryConversation>;
   /** Sends the queue holds behind this switch and never dispatched. Their
       claims on the predecessor go back to holds the switch carries, so the
@@ -130,6 +204,7 @@ async function migrateConversation(
   ownsOperation: () => Promise<boolean>,
   reconfigureOperationId?: string,
   authorizeTarget?: () => void | Promise<void>,
+  assertCurrent?: () => void,
 ): Promise<RegistryConversation> {
   /* The established provider keeps one Viewer conversation identity while it
      creates an account-owned resume artifact. Codex forks the rollout under
@@ -140,7 +215,7 @@ async function migrateConversation(
     conversationId,
     registry,
     new RegisteredSuccessorProvider(),
-    { ownsOperation, reconfigureOperationId, ...(authorizeTarget ? { authorizeTarget } : {}) },
+    { ownsOperation, reconfigureOperationId, assertCurrent, ...(authorizeTarget ? { authorizeTarget } : {}) },
   );
 }
 
@@ -151,6 +226,7 @@ function profilePatch(effect: StructuredReconfigureEffect, fence: PipelineSwitch
 }
 
 function failureMessage(error: unknown): string {
+  if (error instanceof HistorySecurityError || error instanceof MissingSourceAncestorError) return sanitizeProviderError(error).message;
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -170,24 +246,51 @@ export async function applyStructuredReconfigure(
   if (engine === "copilot" && switchingAccount) {
     throw new Error("a Copilot session stays in its account's COPILOT_HOME; account changes require a new conversation");
   }
+  if (engine === "antigravity" && switchingAccount) {
+    throw new Error("an Antigravity session uses the host's signed-in account; account changes are not supported");
+  }
   const ownsOperation = dependencies.ownsOperation ?? (async () => true);
-  const release = (key: SessionKey) => withHostStopOrigin({ path: "structured-reconfigure", operationId: effect.operationId }, () => (dependencies.releaseHost ?? releaseStructuredHost)(key));
+  const release = (key: SessionKey, assertCurrent?: () => void) => withHostStopOrigin({ path: "structured-reconfigure", operationId: effect.operationId }, async () => {
+    assertCurrent?.();
+    if (dependencies.releaseHost) return dependencies.releaseHost(key);
+    const released = await releaseStructuredHost(key, assertCurrent);
+    if (!released && registry.hostEntry(key)?.structuredWriterRetired) {
+      const { retireMigratedStructuredHost } = await import("./structuredHostControl");
+      assertCurrent?.();
+      await retireMigratedStructuredHost(registry, conversationId, key, effect.operationId);
+    }
+    return released;
+  });
+  const originalCustody = captureReleasedHostCustody(registry, key);
   const recover = dependencies.recover ?? recoverDeadStructuredConversation;
   const inheritedApplyingOperation = conversation.reconfigure?.status === "applying";
+  const assertSource = switchingAccount && engine === "codex"
+    ? captureCodexSourceAuthority(registry, conversationId, generation)
+    : () => {};
 
   if (!await ownsOperation()) throw new StructuredReconfigureSupersededError();
-  const fence = await (dependencies.pipelineSwitch ?? readPipelineSwitch)(effect.operationId);
+  assertSource();
+  const quotaSwitch = effect.operationId.startsWith(OWNER_QUOTA_SWITCH_PREFIX);
+  const fence: PipelineSwitchFence | null = quotaSwitch
+    ? { ...ownerQuotaSwitchFence(effect.operationId, conversationId), serviceTier: generation.launchProfile.serviceTier }
+    : await (dependencies.pipelineSwitch ?? readPipelineSwitch)(effect.operationId);
+  assertSource();
+  if (quotaSwitch) {
+    if (effect.model !== generation.launchProfile.model || effect.effort !== generation.launchProfile.effort
+      || effect.fast !== (generation.launchProfile.fast ?? false)) throw new Error("Owner quota switch would change the launch profile");
+    fence?.authorize(targetAccountId);
+  }
   /* Off the loop (docs/design/delivery-progress-and-drain.md, C3): it binds
      the conversation's kept deliveries. Refused, nothing changed, and the
      queue keeps the switch listed for its next pass. */
   const claimed = await registry.deliveryWrite({ label: "delivery.reconfigure", operationId: effect.operationId },
-    () => registry.claimConversationReconfigure(conversationId, {
+    () => { assertSource(); if (quotaSwitch) fence?.authorize(targetAccountId); return registry.claimConversationReconfigure(conversationId, {
       operationId: effect.operationId,
       revision: effect.eventSeq,
       profile: profilePatch(effect, fence),
       ...(effect.previousProfile ? { previousProfile: effect.previousProfile } : {}),
       ...(effect.accountId ? { accountId: effect.accountId } : {}),
-    }));
+    }); });
   if (!claimed.acquired) throw new Error(REGISTRY_WRITER_BUSY);
   const claim = claimed.value;
   if (claim.kind === "withdrawn") throw new StructuredReconfigureCancelledError();
@@ -195,6 +298,14 @@ export async function applyStructuredReconfigure(
   if (claim.state.status === "cancelled") throw new StructuredReconfigureCancelledError();
   if (claim.state.status === "applied") return "applied";
   if (claim.state.status === "failed") throw new Error(claim.state.error ?? "structured reconfigure failed");
+  const assertOperation = () => {
+    const owner = registry.conversation(conversationId)?.reconfigure;
+    if (owner?.operationId !== effect.operationId || owner.revision !== effect.eventSeq || owner.status !== "applying") {
+      throw new StructuredReconfigureSupersededError();
+    }
+    fence?.authorize();
+  };
+  const assertBeforeSuccessor = () => { assertSource(); assertOperation(); };
 
   const settle = async (status: "applied" | "failed", error: unknown = null): Promise<void> => {
     if (!await ownsOperation()) throw new StructuredReconfigureSupersededError();
@@ -248,10 +359,17 @@ export async function applyStructuredReconfigure(
     try {
       fence?.authorize();
       if (switchingAccount) {
+        if (engine === "codex") {
+          await (dependencies.preflightSource ?? preflightCodexSource)(generation, undefined, assertBeforeSuccessor);
+          assertBeforeSuccessor();
+        }
         await (dependencies.validateAccount ?? validateAccountAuthentication)(engine as "claude" | "codex", targetAccountId!);
+        if (!await ownsOperation()) throw new StructuredReconfigureSupersededError();
+        assertBeforeSuccessor();
         (dependencies.resolveAccount ?? accountManager.resolveSpawn)(engine, targetAccountId);
       }
     } catch (error) {
+      if (settledElsewhere(error) || error instanceof SourceOwnershipChangedError) throw error;
       await settle("failed", error);
       if (inheritedApplyingOperation) {
         const restored = await recover({ path: generation.path, conversationId }, {
@@ -340,17 +458,19 @@ export async function applyStructuredReconfigure(
          queue keeps the switch listed and blocking those sends, and its next
          pass repeats the claim and this write under the same operation. */
       const reseated = await registry.deliveryWrite({ label: "delivery.reseat", operationId: effect.operationId },
-        () => registry.requestConversationReseat(conversationId, targetAccountId!, {
+        () => { assertBeforeSuccessor(); return registry.requestConversationReseat(conversationId, targetAccountId!, {
           operationId: effect.operationId,
           revision: effect.eventSeq,
-        }));
+        }); });
       if (!reseated.acquired) throw new Error(REGISTRY_WRITER_BUSY);
     } catch (error) {
       if (registryBusy(error)) throw error;
       if (ownerCancelled()) throw new StructuredReconfigureCancelledError();
       throw error;
     }
+    assertBeforeSuccessor();
     const handover = await registry.holdUndispatchedClaimsForSwitch(conversationId, dependencies.carriedSends ?? [], effect.operationId);
+    assertBeforeSuccessor();
     if (!handover.acquired) return "writer-busy";
     const committedSuccessorAfterCapturedPredecessor = (): RegistryConversation["generations"][number] | null => {
       const latest = registry.conversation(conversationId);
@@ -391,11 +511,12 @@ export async function applyStructuredReconfigure(
         ownsOperation,
         effect.operationId,
         fence ? () => fence.authorize() : undefined,
+        assertBeforeSuccessor,
       );
-      const owner = registry.conversation(conversationId)?.reconfigure;
       if (ownerCancelled()) throw new StructuredReconfigureCancelledError();
-      if (!await ownsOperation()
-        || owner?.operationId !== effect.operationId || owner.revision !== effect.eventSeq) {
+      const owns = await ownsOperation();
+      const owner = registry.conversation(conversationId)?.reconfigure;
+      if (!owns || owner?.operationId !== effect.operationId || owner.revision !== effect.eventSeq) {
         await cleanupCommittedPredecessorAfterSupersedence();
         throw new StructuredReconfigureSupersededError();
       }
@@ -407,8 +528,17 @@ export async function applyStructuredReconfigure(
         return "pending";
       }
       committedSuccessorId = current.id;
+      assertOperation();
       const custody = captureReleasedHostCustody(registry, key);
-      await release(key);
+      await release(key, () => {
+        assertOperation();
+        const latest = registry.conversation(conversationId)?.generations.at(-1);
+        const owner = captureReleasedHostCustody(registry, key);
+        if (latest?.id !== current.id || latest.path !== current.path
+          || !originalCustody || !owner || owner.claimOwner !== originalCustody.claimOwner
+          || owner.claimEpoch !== originalCustody.claimEpoch || owner.writerClaimEpoch !== originalCustody.writerClaimEpoch
+          || !sameProcess(owner.process, originalCustody.process)) throw new StructuredReconfigureSupersededError();
+      });
       await terminateReleasedHost(registry, key, conversationId, custody, (latest) =>
         latest?.reconfigure?.operationId === effect.operationId
         && latest.reconfigure.revision === effect.eventSeq
@@ -424,6 +554,46 @@ export async function applyStructuredReconfigure(
       // Admission may have ticked while this executor still owned the switch.
       // Wake again after commit so its assigned messages dispatch immediately.
       if (committedSuccessorId) requestAccountMigrationTick();
+    }
+  }
+
+  if (engine === "antigravity") {
+    try {
+      if (!await ownsDurableReconfigure("applying")) throw new StructuredReconfigureSupersededError();
+      const appliedLive = await tryLiveAntigravityReconfigure(
+        key,
+        { model: effect.model, effort: effect.effort },
+        dependencies.reconfigureLiveHost,
+      );
+      if (appliedLive) {
+        if (!await ownsDurableReconfigure("applying")) throw new StructuredReconfigureSupersededError();
+        await settle("applied");
+        return "applied";
+      }
+    } catch (error) {
+      if (settledElsewhere(error) || registryBusy(error)) throw error;
+      const rollbackFailed = error instanceof AntigravityLiveReconfigureRollbackError
+        || (error as Error & { rollbackFailed?: unknown })?.rollbackFailed === true;
+      if (rollbackFailed) {
+        await settle("failed", error);
+        const custody = captureReleasedHostCustody(registry, key);
+        await release(key);
+        await terminateReleasedHost(registry, key, conversationId, custody, (current) =>
+          current?.reconfigure?.operationId === effect.operationId
+          && current.reconfigure.revision === effect.eventSeq
+          && current.reconfigure.status === "failed");
+        await recover({ path: generation.path, conversationId }, {
+          registry,
+          ownership: recoveryOwnership("failed"),
+        }).catch(() => null);
+        throw error;
+      }
+      const rpcCode = (error as Error & { rpcCode?: unknown })?.rpcCode;
+      if (error instanceof AntigravityLiveReconfigureRefusedError || typeof rpcCode === "number") {
+        await settle("failed", error);
+        throw error;
+      }
+      // If the host died or became unavailable mid-reconfigure, fall back to restart recovery below.
     }
   }
 

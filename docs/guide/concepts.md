@@ -73,13 +73,13 @@ review and verify. It has up to eight stages and works in its own git
 worktree and branch, so your own checkout is left alone. Some messages call a
 pipeline a "lane".
 
-![A pipeline opened from its task: Build, Review and Verify stages, with Review's loop back to Build folded under it, and the builder's and the reviewer's conversations side by side](../media/readme/pipeline.svg)
+![A pipeline opened from its task: stage tabs Build, Review and Verify with Review selected, the rule «If Review fails → back to Build» under the tabs, and the reviewer's conversation open in the stage below](../media/readme/pipeline.svg)
 
 Each stage has a role, such as builder, reviewer, verifier, architect or
 visual critic. The role sets the engine, model and effort the stage runs on,
 and whether it may change the repository. Which engine and model each role
-uses is set in the sidebar's ⋯ menu → **Settings** → **Roles: engine and
-model**.
+uses is set in the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Agent
+mapping**.
 
 Each stage ends with a verdict:
 
@@ -137,8 +137,8 @@ account has usage windows: five-hour and weekly for Claude and Codex, and a
 monthly allowance for Copilot.
 
 The sidebar's system block shows each account with what is left of its
-weekly limit, and **All windows** in its header lists every window with its
-reset time. A project can be limited to some of your accounts on the
+weekly limit, and **Windows + priority** in its header lists every window
+with its reset time and the service priority readings. A project can be limited to some of your accounts on the
 **Accounts** page of the board's ⋯ menu.
 
 When a pipeline stage hits a usage limit, Delegatus moves it to another
@@ -152,7 +152,7 @@ project. A worker is a running pipeline, or an agent the orchestrator started
 directly.
 
 The machine default is 3, and you can set it from 1 to 64 in the sidebar's ⋯
-menu → **Settings** → **Workers per project**. A project can have its own
+menu → **Settings** → **Roles and workers** → **Workers per project**. A project can have its own
 limit: the chip in the orchestrator's header reads `workers N / M`, and
 clicking it sets the limit for that project.
 
@@ -207,11 +207,11 @@ key and a monthly spend cap, or through a Codex subscription.
 
 ## How they fit together
 
-One request travels through all of these:
+A request for work that needs agents travels through all of these:
 
 1. You write to the orchestrator.
-2. It opens a task on the board and starts a pipeline within the worker
-   limit.
+2. It checks the scope, opens a task on the board and starts a pipeline within
+   the worker limit.
 3. The pipeline's stages run as agents on your accounts, each one a
    conversation.
 4. The review loop spends its budget.

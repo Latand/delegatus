@@ -1,4 +1,6 @@
 export const TASK_HOLD_KINDS = ["operator", "task", "pr", "issue", "worker", "resource", "limit", "postponed", "external", "unstated"] as const;
+/** Bound task-local evicted form identities; callers mark the evidence incomplete after this. */
+export const TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT = 128;
 export type TaskHoldKind = typeof TASK_HOLD_KINDS[number];
 export interface TaskHold {
   kind: TaskHoldKind;
@@ -124,7 +126,7 @@ export interface TaskAssignment {
   path: string | null;
   /** Stable Viewer owner; paths remain native-generation provenance. */
   conversationId?: string | null;
-  /** tmux pane pid captured at spawn — the codex rollout attribution handle. */
+  /** Pane pid a stored task captured at spawn — a rollout attribution handle. */
   panePid: number | null;
   state: AssignmentState;
   /** Last delivery error, shown on the ⚠ edge; null when delivered. */
@@ -186,6 +188,8 @@ export interface TaskSyncStamps {
 }
 
 export interface BoardTask {
+  /** Creation declaration and explicit acceptance, local to this installation. */
+  accounting?: import("./accounting").TaskAccounting;
   /** Installation-local invention identity. Only atomic admission creates it;
       linked boards never exchange its private sources or execution authority. */
   proactive?: {
@@ -203,6 +207,10 @@ export interface BoardTask {
   finding?: { count: number; lastSeenAt: string; previousTaskId?: string };
   /** Task-bound review history; linked boards exchange metadata, never media. */
   prototypeReviews?: import("@/lib/prototypeReview/types").PrototypeReviewRound[];
+  /** Compact identities for rounds removed from this task's bounded review history. */
+  prototypeReviewEvictions?: Array<{ id: string; project: string; createdAt: string }>;
+  /** True when the compact eviction list reached its cap; prefix migration then stays unresolved. */
+  prototypeReviewHistoryTruncated?: boolean;
   /** Derived by server reads; never supplied by a task update. */
   prototypeReview?: import("@/lib/prototypeReview/types").PrototypeReviewSummary;
   prototypeReviewReplica?: import("@/lib/prototypeReview/types").PrototypeReviewReplica;
@@ -252,7 +260,9 @@ export interface BoardTask {
   dueHistory?: {
     firstAt: string;
     slips: number;
-    last?: { at: string; from: string; to: string; by: "operator" | "agent"; reason?: string; conversationId?: string };
+    last?: { at: string; from: string; to: string; by: "operator" | "agent"; reason?: string; conversationId?: string;
+      /** The concrete step the move named (`dueStep.ts`). Never validated on read. */
+      step?: import("./dueStep").TaskDueStep };
   };
   /** IANA zone captured when `dueAt` was set/last edited: display and
       re-editing happen in this zone; overdue derives at render from `dueAt`. */

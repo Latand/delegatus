@@ -6,7 +6,6 @@ import { KEYS_CHANGED_EVENT } from "@/components/keys/openKeys";
 import {
   drawMeter,
   float32ToBase64Pcm16,
-  float32ToPcm16,
   fmtElapsed,
   METER_BARS,
   METER_HEIGHT,
@@ -17,40 +16,23 @@ import { CAP_SECONDS, dictationCues, remaining as remainingSeconds } from "@/lib
 import { useLocale } from "@/lib/i18n";
 import { TRANSCRIPTION_LANGUAGES, transcriptionLanguage, transcriptionResult, type TranscriptionLanguage } from "@/lib/transcribe/languages";
 import { rememberMicGrant } from "@/lib/micPermission";
-import {
-  openAiCommitEvent,
-  openAiTranscriptText,
-  OPENAI_TRANSCRIPTION_STOP_MS,
-  reduceOpenAiTranscript,
-  type OpenAiTranscript,
-} from "@/lib/transcribe/openaiLive";
-import {
-  applySonioxFrame,
-  sonioxLiveInitialState,
-  sonioxStartRequest,
-  SONIOX_LIVE_WS_URL,
-  type SonioxLiveState,
-} from "@/lib/transcribe/sonioxLive";
+import { prepareDictationInput } from "@/lib/transcribe/dictationInput";
+import { DictationSession, DICTATION_BUFFER_SAMPLES, DICTATION_CONNECT_MS, DICTATION_TOKEN_MS, type DictationLiveProvider } from "@/lib/transcribe/dictationSession";
+import { newDictationTrace, publishDictationTrace, type DictationTrace } from "@/lib/transcribe/dictationTrace";
+import { dictationAudioStore, transcribeStoredAudio, type StoredRecordingMeta } from "@/lib/transcribe/dictationAudioStore";
 
 /* Re-exported so existing importers (MicButton and friends) keep resolving
    these through the hook module after the pure helpers moved to lib/audio. */
 export { drawMeter, fmtElapsed, METER_BARS, METER_HEIGHT, METER_WIDTH };
 
-/** "starting" covers the getUserMedia/permission/live-token window between the
-    mic tap and the first recorded frame — the button shows it and stays inert
-    so a second tap can't pile a recorder on top. */
+/** "starting" covers microphone permission. Capture and the recording phase
+    begin on grant, while the token and connection may still be pending. */
 export type DictationPhase = "idle" | "starting" | "rec" | "busy";
 
 const MAX_SECONDS = CAP_SECONDS;
-/* Voice mono at 32 kbps keeps a full 10-minute batch recording near ~2.4 MB —
-   well under the /api/transcribe 16 MB cap and the upstream provider limit —
-   while staying clear for speech. */
-const BATCH_BITRATE = 32_000;
 /* How long the "stopped at the cap" chip holds before the mic returns to idle,
    so an auto-stop is unmistakable even if the transcription lands instantly. */
 const CAP_HOLD_MS = 5_000;
-/* Sub-2KB blobs are a misclick, not speech — dropped without a server call. */
-const MIN_BLOB_BYTES = 2_000;
 
 /* Both realtime providers want raw 16kHz PCM. ElevenLabs commits a segment
    after this much VAD silence; Soniox marks the same boundary with its
@@ -58,13 +40,8 @@ const MIN_BLOB_BYTES = 2_000;
 const LIVE_SAMPLE_RATE = 16_000;
 const LIVE_VAD_SILENCE_SECS = "1.2";
 const LIVE_WS_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
-/* OpenAI's live transcription reaches a browser over WebRTC: the SDP offer goes
-   to this endpoint with the short-lived client secret the token route minted
-   (docs/design/openai-key-services.md, C4 and D-live). */
-const OPENAI_CALLS_URL = "https://api.openai.com/v1/realtime/calls";
-/* The whole connect (offer, answer, data channel open) must finish within
-   this, or the press records and transcribes the clip instead. */
-const OPENAI_CONNECT_MS = 10_000;
+/* The ElevenLabs socket must open within this, or the press stops with the connection lost. */
+const LIVE_CONNECT_MS = DICTATION_CONNECT_MS;
 
 /* Single-use realtime tokens are minted for free, so one can be requested
    the moment a recording looks likely (composer focus, mic hover) and spent
@@ -84,9 +61,10 @@ interface LiveToken {
   provider: LiveProvider;
   authority: number;
 }
+type TokenResult = LiveToken | "deadline" | null;
 
 let tokenCache: { token: LiveToken | null; expiresAt: number } | null = null;
-let tokenInflight: Promise<LiveToken | null> | null = null;
+let tokenInflight: Promise<TokenResult> | null = null;
 /* Bumped whenever a key or the dictation provider may have changed: a token
    minted under an older value is never spent on a new press. */
 let tokenAuthority = 0;
@@ -108,10 +86,11 @@ function watchTokenAuthority(): void {
 
 /* A non-200 from the token route means live mode is off (other backend, no
    key) — the caller falls back to batch without surfacing anything. */
-const mintLiveToken = async (): Promise<LiveToken | null> => {
+const mintLiveToken = async (): Promise<TokenResult> => {
   const authority = tokenAuthority;
+  const signal = AbortSignal.timeout(DICTATION_TOKEN_MS);
   try {
-    const res = await fetch("/api/transcribe/token", { method: "POST" });
+    const res = await fetch("/api/transcribe/token", { method: "POST", signal });
     if (!res.ok) return null;
     const json = (await res.json()) as { token?: string; provider?: string };
     if (typeof json.token !== "string" || !json.token) return null;
@@ -120,7 +99,7 @@ const mintLiveToken = async (): Promise<LiveToken | null> => {
       : json.provider === undefined || json.provider === "elevenlabs" ? "elevenlabs" : null;
     return provider ? { token: json.token, provider, authority } : null;
   } catch {
-    return null;
+    return signal.aborted ? "deadline" : null;
   }
 };
 
@@ -131,10 +110,11 @@ export function prewarmLiveToken(): void {
   watchTokenAuthority();
   if (tokenInflight) return;
   if (tokenCache && tokenCache.expiresAt > Date.now()) return;
-  const pending: Promise<LiveToken | null> = mintLiveToken().then((token) => {
+  const pending: Promise<TokenResult> = mintLiveToken().then((token) => {
     /* An invalidation meanwhile retired this mint; a newer one may own the slot. */
     if (tokenInflight !== pending) return null;
     tokenInflight = null;
+    if (token === "deadline") return token;
     tokenCache = { token, expiresAt: Date.now() + (token ? TOKEN_FRESH_MS : TOKEN_NULL_MS) };
     return token;
   });
@@ -144,7 +124,7 @@ export function prewarmLiveToken(): void {
 /** The dictation provider the server resolves now; undefined when it could not be read. */
 const servedDictationProvider = async (): Promise<string | undefined> => {
   try {
-    const res = await fetch("/api/transcribe/backend", { cache: "no-store" });
+    const res = await fetch("/api/transcribe/backend", { cache: "no-store", signal: AbortSignal.timeout(DICTATION_TOKEN_MS) });
     if (!res.ok) return undefined;
     const json = (await res.json()) as { backend?: unknown };
     return typeof json.backend === "string" ? json.backend : undefined;
@@ -162,16 +142,18 @@ const servedDictationProvider = async (): Promise<string | undefined> => {
    warm answer is spent only while the server still resolves dictation to its
    provider: a key saved again elsewhere moves a held choice back to OpenAI
    without an event reaching this tab. */
-const takeLiveToken = async (): Promise<LiveToken | null> => {
+const takeLiveToken = async (): Promise<TokenResult> => {
   watchTokenAuthority();
   const inflight = tokenInflight;
   const cached = tokenCache;
   let warm: LiveToken | null;
   if (inflight) {
     const authority = tokenAuthority;
-    warm = await inflight;
-    if (warm && tokenCache?.token === warm) tokenCache = null;
+    const result = await inflight;
     if (authority !== tokenAuthority) return mintLiveToken();
+    if (result === "deadline") return result;
+    warm = result;
+    if (warm && tokenCache?.token === warm) tokenCache = null;
   } else if (cached && cached.expiresAt > Date.now()) {
     warm = cached.token;
     if (warm) tokenCache = null;
@@ -193,70 +175,14 @@ interface LiveSession {
   ctx: AudioContext;
   processor: ScriptProcessorNode;
   stream: MediaStream;
-  /* Audio captured before the socket opens; flushed on open so the first
-     words of an eager speaker are not lost to the connection handshake. Each
-     entry is already in its provider's wire form — an ElevenLabs JSON frame,
-     a raw Soniox PCM buffer — so the flush only has to send it. */
-  preOpenQueue: (string | ArrayBuffer)[];
+  /* ElevenLabs audio frames captured while its socket opens. The bounded
+     capture, connection and drain of Soniox and OpenAI are owned by
+     DictationSession. */
+  preOpenQueue: Array<{ frame: string; samples: number }>;
   partial: string;
-  /* Sent right before the socket closes when the provider documents a
-     graceful end of input — Soniox ends a stream with an empty frame. */
-  closeFrame?: string;
-}
-
-/** An OpenAI live session: the microphone on a peer connection, its events on one data channel. */
-interface OpenAiSession {
-  pc: RTCPeerConnection;
-  channel: RTCDataChannel;
-  stream: MediaStream;
-  heard: OpenAiTranscript;
-  /* The item the stop's commit produced; its completed transcript ends the session. */
-  committed: string | null;
-  stopping: boolean;
-  deadline: number | null;
-}
-
-/** Offers the microphone to OpenAI with the client secret and resolves once the data channel is open, or null on any failure. */
-async function connectOpenAiLive(stream: MediaStream, minted: LiveToken): Promise<{ pc: RTCPeerConnection; channel: RTCDataChannel } | null> {
-  let pc: RTCPeerConnection;
-  try {
-    pc = new RTCPeerConnection();
-  } catch {
-    return null;
-  }
-  const abort = new AbortController();
-  let timer: number | null = null;
-  try {
-    const channel = pc.createDataChannel("oai-events");
-    for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
-    const opened = new Promise<void>((resolve, reject) => {
-      channel.addEventListener("open", () => resolve(), { once: true });
-      channel.addEventListener("close", () => reject(new Error("closed")), { once: true });
-    });
-    const connect = (async () => {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      if (minted.authority !== tokenAuthority) throw new Error("authority changed");
-      const response = await fetch(OPENAI_CALLS_URL, {
-        method: "POST",
-        body: offer.sdp,
-        headers: { authorization: `Bearer ${minted.token}`, "content-type": "application/sdp" },
-        signal: abort.signal,
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      await pc.setRemoteDescription({ type: "answer", sdp: await response.text() });
-      await opened;
-    })();
-    const deadline = new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error("timeout")), OPENAI_CONNECT_MS); });
-    await Promise.race([connect, deadline]);
-    return { pc, channel };
-  } catch {
-    abort.abort();
-    try { pc.close(); } catch { /* already closed */ }
-    return null;
-  } finally {
-    if (timer !== null) window.clearTimeout(timer);
-  }
+  trace: DictationTrace;
+  connectTimer: number | null;
+  connectBegan: number;
 }
 
 export interface UseDictationOptions {
@@ -266,10 +192,24 @@ export interface UseDictationOptions {
       text would be silently dropped. */
   onUnclaimedText: (text: string) => void;
   /** Realtime mode delivers each finished segment here the moment it arrives
-      (an ElevenLabs VAD commit, a Soniox endpoint) — the composer appends it
+      (an ElevenLabs VAD commit, a Soniox endpoint, an OpenAI turn ended by a
+      pause) — the composer appends it
       to the draft right away, so stop() only ever returns the short
       uncommitted tail. */
   onLiveCommit: (segment: string, language?: TranscriptionLanguage) => void;
+  /** Where this control's recordings are kept for a retry: the composer's draft key. Without
+      one nothing is stored, and a failed transcription says its audio was not saved. */
+  scope?: string;
+  /** A retried transcription of stored audio. `shown` is the text the failure kept in the field
+      for that audio; the composer replaces it with `text` where it still stands, else appends. */
+  onRecoveredText?: (text: string, shown: string) => void;
+}
+
+/** A recording whose audio is kept in this browser because no transcription of it succeeded. */
+export interface StoredDictation {
+  id: string;
+  /** What is kept and what is not, in the operator's language. */
+  message: string;
 }
 
 export interface UseDictationResult {
@@ -279,6 +219,20 @@ export interface UseDictationResult {
   maxSeconds: number;
   /** Seconds left before the auto-stop (`maxSeconds - elapsed`, never negative). */
   remaining: number;
+  /** True while recording continues through a lost connection that is being
+      re-established; the audio is kept and resent, so nothing is stopped. */
+  reconnecting: boolean;
+  /** True once a long outage filled the memory buffer: recording continues into
+      this browser's storage, and its text is transcribed after Stop. */
+  offline: boolean;
+  /** The oldest recording of this scope still waiting for a transcription, or null. */
+  stored: StoredDictation | null;
+  /** True while a stored recording is being transcribed again. */
+  retrying: boolean;
+  /** Transcribes the stored recording again; its text enters the field on success. */
+  retryStored: () => Promise<void>;
+  /** Deletes the stored recording without transcribing it. */
+  dismissStored: () => void;
   /** True once the cap fired the stop, held briefly so the "stopped" chip and
       chime are unmistakable; self-clears. A manual stop or discard never sets
       it, so the capped state and a user stop stay visually distinct. */
@@ -295,11 +249,10 @@ export interface UseDictationResult {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   start: () => Promise<void>;
   /**
-   * Stops recording and resolves with the recognised text. In realtime mode
-   * this is instant: committed segments already went out via onLiveCommit, so
-   * it resolves the uncommitted partial tail (possibly "") without waiting
-   * for the server. Resolves null when there is nothing usable — a discard, a
-   * misclick-length blob, or a reported error (already surfaced via onError).
+   * Stops recording and resolves the remaining recognized text. Confirmed
+   * live segments already entered the draft through onLiveCommit. Soniox and
+   * OpenAI drain their final words under a deadline. An incomplete result returns null
+   * and reports an error, so voice send keeps the draft for review.
    */
   stop: () => Promise<string | null>;
   discard: () => void;
@@ -308,38 +261,79 @@ export interface UseDictationResult {
 /**
  * Recording + transcription state machine shared by every dictation control.
  * Two paths behind one interface:
- *  - realtime: raw PCM streams to ElevenLabs Scribe or Soniox over WebSocket
- *    and the transcript arrives live via `liveText` (picked when
- *    /api/transcribe/token hands out a session token, i.e. one of those two
- *    backends is selected — the answer names the provider);
- *  - batch: MediaRecorder (webm/opus) posted to /api/transcribe on stop —
+ *  - realtime: raw PCM streams to ElevenLabs Scribe, Soniox or OpenAI over
+ *    WebSocket and the transcript arrives live via `liveText` (picked when
+ *    /api/transcribe/token hands out a session token, i.e. one of those
+ *    backends is selected — the answer names the provider). Soniox and OpenAI
+ *    also receive the audio captured before their token arrived;
+ *  - batch: bounded microphone PCM (WAV) posted to /api/transcribe on stop —
  *    the fallback whenever no token is available.
  * Lifted out of MicButton so a composer can orchestrate its own send button
- * around the same recording (see TmuxComposer's stop-and-send).
+ * around the same recording (see ConversationComposer's stop-and-send).
  */
-export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDictationOptions): UseDictationResult {
+export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, onRecoveredText }: UseDictationOptions): UseDictationResult {
   const { t, locale } = useLocale();
   const [phase, setPhase] = useState<DictationPhase>("idle");
   const [elapsed, setElapsed] = useState(0);
   const [liveText, setLiveText] = useState("");
   const [capStopped, setCapStopped] = useState(false);
   const [srMessage, setSrMessage] = useState("");
+  const [reconnecting, setReconnecting] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const [storedList, setStoredListState] = useState<StoredDictation[]>([]);
+  /* The list as the async retry reads it, never a render's stale copy. */
+  const storedRef = useRef<StoredDictation[]>([]);
+  const setStoredList = (update: (list: StoredDictation[]) => StoredDictation[]) => {
+    storedRef.current = update(storedRef.current);
+    setStoredListState(storedRef.current);
+  };
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  /* The recording whose audio this hook keeps in the store, until its end decides keep or delete. */
+  const recordingRef = useRef<string | null>(null);
+  /* The unconfirmed words on screen since the last commit. A reconnect or a recovery
+     can blank the provider's own overlay; the words stay shown, and a failure keeps
+     them in the field. `holdRef` keeps the longer text through a reconnect until the
+     new connection has recognised at least as much again. */
+  const shownRef = useRef("");
+  const holdRef = useRef<string | null>(null);
+  const callbacksRef = useRef({ onError, onUnclaimedText, onRecoveredText });
+  useEffect(() => { callbacksRef.current = { onError, onUnclaimedText, onRecoveredText }; });
   /* The interval owns elapsed through this ref rather than a functional
      setState updater: the cap chimes and stop must fire exactly once, and a
      reducer body can be re-invoked (StrictMode) which would double them. */
   const elapsedRef = useRef(0);
   const capHoldRef = useRef<number | null>(null);
-  const recRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
   const liveRef = useRef<LiveSession | null>(null);
-  const rtcRef = useRef<OpenAiSession | null>(null);
+  const captureRef = useRef<DictationSession | null>(null);
+  const traceRef = useRef<DictationTrace | null>(null);
+  const stopWaitersRef = useRef<Array<(text: string | null) => void>>([]);
   const discardRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const meterRef = useRef<{ ctx: AudioContext; raf: number } | null>(null);
   const pendingRef = useRef<((text: string | null) => void) | null>(null);
   const startingRef = useRef(false);
+  const startGenerationRef = useRef(0);
   const mountedRef = useRef(true);
+
+  const finishTrace = (outcome: DictationTrace["outcome"] = "complete") => {
+    const trace = traceRef.current;
+    if (!trace || trace.endedAt !== null) return;
+    trace.stoppedAt ??= Date.now(); trace.endedAt = Date.now(); trace.outcome = outcome;
+    publishDictationTrace(trace);
+  };
+
+  /* What a failed transcription keeps and what it does not, said exactly. */
+  const lostMessage = (seconds: number, shown: boolean, saved: boolean) => [
+    t("dictation.notRecognized", { seconds: Math.max(1, Math.round(seconds)) }),
+    t(shown ? "dictation.shownKept" : "dictation.nothingShown"),
+    t(saved ? "dictation.audioSaved" : "dictation.audioNotSaved"),
+  ].join(" ");
+
+  const storedNotice = (meta: Pick<StoredRecordingMeta, "id" | "base" | "end" | "sampleRate" | "shownText">): StoredDictation => ({
+    id: meta.id, message: lostMessage((meta.end - meta.base) / meta.sampleRate, Boolean(meta.shownText.trim()), true),
+  });
 
   const stopStream = (stream: MediaStream | null) => {
     stream?.getTracks().forEach((track) => track.stop());
@@ -365,7 +359,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
   const flagCapStopped = () => {
     clearCapHold();
     setCapStopped(true);
-    setSrMessage(t("dictation.capStopped"));
+    setSrMessage(t("dictation.capStopped", { minutes: MAX_SECONDS / 60 }));
     chime("dictStop", 0);
     capHoldRef.current = window.setTimeout(() => {
       capHoldRef.current = null;
@@ -406,43 +400,35 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
     meterRef.current = { ctx, raf: requestAnimationFrame(draw) };
   };
 
-  const teardownLive = () => {
+  const teardownLive = (stopTracks = true) => {
     const live = liveRef.current;
     liveRef.current = null;
     if (!live) return;
+    if (live.connectTimer !== null) window.clearTimeout(live.connectTimer);
+    live.processor.onaudioprocess = null;
     try {
       live.processor.disconnect();
     } catch {
       /* already disconnected */
     }
     try {
-      if (live.closeFrame !== undefined && live.ws.readyState === WebSocket.OPEN) live.ws.send(live.closeFrame);
-    } catch {
-      /* the close below ends the stream anyway */
-    }
-    try {
       live.ws.close();
     } catch {
       /* already closed */
     }
-    live.stream.getTracks().forEach((track) => track.stop());
+    if (stopTracks) live.stream.getTracks().forEach((track) => track.stop());
     void live.ctx.close().catch(() => undefined);
-  };
-
-  const teardownOpenAi = () => {
-    const session = rtcRef.current;
-    rtcRef.current = null;
-    if (!session) return;
-    if (session.deadline !== null) window.clearTimeout(session.deadline);
-    try { session.channel.close(); } catch { /* already closed */ }
-    try { session.pc.close(); } catch { /* already closed */ }
-    session.stream.getTracks().forEach((track) => track.stop());
   };
 
   /* Ends a live session and hands the uncommitted tail to whoever waits for
      it: the pending stop() resolver, or onUnclaimedText for the auto-stop.
      Committed segments are already in the draft via onLiveCommit. */
-  const finishLive = (live: LiveSession) => {
+  const finishLive = (live: LiveSession, dropped = false) => {
+    if (liveRef.current !== live) return;
+    live.trace.closeReason = live.trace.closeReason === "none" ? "normal" : live.trace.closeReason;
+    if (live.trace.connectOutcome === "pending") {
+      live.trace.connectOutcome = "error"; live.trace.connectMs = Date.now() - live.connectBegan;
+    }
     stopTimer();
     stopMeter();
     teardownLive();
@@ -455,8 +441,10 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       return;
     }
     const tail = live.partial.trim();
-    if (resolvePending) resolvePending(tail);
-    else if (tail) onUnclaimedText(tail);
+    if (tail) live.trace.commits++;
+    finishTrace(dropped ? "incomplete" : "complete");
+    if (resolvePending && !dropped) resolvePending(tail);
+    else { if (tail) onUnclaimedText(tail); resolvePending?.(null); }
   };
 
   useEffect(() => {
@@ -467,122 +455,82 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       clearCapHold();
       discardRef.current = true;
       teardownLive();
-      teardownOpenAi();
-      const rec = recRef.current;
-      if (rec && rec.state !== "inactive") rec.stop();
-      rec?.stream.getTracks().forEach((track) => track.stop());
+      /* An unmount is not the operator's discard: the recording's audio and shown
+         words wait for the next composer of this scope. */
+      const kept = recordingRef.current;
+      recordingRef.current = null;
+      if (kept && captureRef.current) void dictationAudioStore()?.fail(kept, shownRef.current, "unclaimed");
+      else if (kept) void dictationAudioStore()?.remove(kept);
+      captureRef.current?.discard();
+      captureRef.current = null;
+      finishTrace("discarded");
+
     };
   }, []);
 
-  const finishBatch = async () => {
-    stopTimer();
-    stopMeter();
-    const rec = recRef.current;
-    recRef.current = null;
-    rec?.stream.getTracks().forEach((track) => track.stop());
-    const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-    chunksRef.current = [];
-    const resolvePending = pendingRef.current;
-    pendingRef.current = null;
-    if (discardRef.current || blob.size < MIN_BLOB_BYTES) {
-      setPhase("idle");
-      resolvePending?.(null);
-      return;
-    }
-    setPhase("busy");
+  /* Recordings of this scope left by a failed transcription, a closed page or an
+     unmounted composer. One left mid-recording gets its shown words back in the field. */
+  const readStored = async (): Promise<Array<StoredRecordingMeta & { adopted: boolean }>> => {
+    const store = scope === undefined ? null : dictationAudioStore();
+    if (!store) return [];
     try {
-      const form = new FormData();
-      form.append("file", blob, "dictation.webm");
-      form.append("language", transcriptionLanguage(locale));
-      const res = await fetch("/api/transcribe", { method: "POST", body: form });
-      const json = (await res.json()) as { text?: string; error?: string };
-      if (!res.ok || typeof json.text !== "string") {
-        onError(json.error ?? t("dictation.failed"));
-        resolvePending?.(null);
+      await store.prune(scope!);
+      return await store.pending(scope!);
+    } catch { return []; /* Storage unavailable: nothing to offer. */ }
+  };
+  const showStored = (rows: Array<StoredRecordingMeta & { adopted: boolean }>) => {
+    if (!mountedRef.current) return;
+    for (const row of rows) if (row.adopted && row.shownText.trim()) {
+      const keep = callbacksRef.current.onRecoveredText;
+      if (keep) keep(row.shownText, row.shownText); else callbacksRef.current.onUnclaimedText(row.shownText);
+    }
+    setStoredList(previous => rows.map(row => previous.find(item => item.id === row.id) ?? storedNotice(row)));
+  };
+  const refreshStored = () => readStored().then(showStored);
+  useEffect(() => {
+    let current = true;
+    void readStored().then(rows => { if (current) showStored(rows); });
+    return () => { current = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope]);
+
+  const retry = async (id: string | undefined) => {
+    const notice = storedRef.current.find(item => item.id === id);
+    const store = dictationAudioStore();
+    if (!notice || !store || retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
+    try {
+      const loaded = await store.load(notice.id);
+      if (!loaded) { setStoredList(list => list.filter(item => item.id !== notice.id)); return; }
+      const text = await transcribeStoredAudio(loaded.pcm, loaded.meta.sampleRate, loaded.meta.language);
+      if (!mountedRef.current) return;
+      if (text === null) {
+        const failed = { id: notice.id, message: `${t("dictation.retryFailed")} ${t("dictation.audioSaved")}` };
+        setStoredList(list => list.map(item => item.id === notice.id ? failed : item));
         return;
       }
-      const text = json.text.trim();
-      if (text) {
-        if (resolvePending) resolvePending(text);
-        else onUnclaimedText(text);
-      } else {
-        onError(t("dictation.silence"));
-        resolvePending?.(null);
-      }
-    } catch {
-      onError(t("common.serverUnavailable"));
-      resolvePending?.(null);
+      await store.remove(notice.id);
+      setStoredList(list => list.filter(item => item.id !== notice.id));
+      const recovered = callbacksRef.current.onRecoveredText;
+      if (recovered) recovered(text, loaded.meta.shownText);
+      else if (text) callbacksRef.current.onUnclaimedText(text);
     } finally {
-      setPhase("idle");
+      retryingRef.current = false;
+      if (mountedRef.current) setRetrying(false);
     }
   };
 
-  /* Soniox: one JSON start request on open, then raw PCM binary frames. Tokens
-     stream back sub-word, so a draft segment is cut at the endpoint token and
-     the still-rewritten tail rides in liveText until then. */
-  const startSonioxLive = (stream: MediaStream, token: string): boolean => {
-    let ctx: AudioContext;
-    try {
-      ctx = new AudioContext({ sampleRate: LIVE_SAMPLE_RATE });
-    } catch {
-      return false;
-    }
-    const ws = new WebSocket(SONIOX_LIVE_WS_URL);
-    ws.binaryType = "arraybuffer";
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    const live: LiveSession = { ws, ctx, processor, stream, preOpenQueue: [], partial: "", closeFrame: "" };
-    liveRef.current = live;
-    let state: SonioxLiveState = sonioxLiveInitialState();
+  const retryStored = () => retry(storedRef.current[0]?.id);
 
-    const source = ctx.createMediaStreamSource(stream);
-    processor.onaudioprocess = (event) => {
-      if (liveRef.current !== live) return;
-      const chunk = float32ToPcm16(event.inputBuffer.getChannelData(0)).buffer as ArrayBuffer;
-      if (ws.readyState === WebSocket.OPEN) ws.send(chunk);
-      else if (ws.readyState === WebSocket.CONNECTING) live.preOpenQueue.push(chunk);
-    };
-    source.connect(processor);
-    processor.connect(ctx.destination);
-
-    ws.addEventListener("open", () => {
-      if (liveRef.current !== live) return;
-      /* The handshake carries the temporary key; the real account key never
-         reaches this side. ctx.sampleRate over the request, because a browser
-         may hand back a context at its own rate. */
-      ws.send(JSON.stringify(sonioxStartRequest({ token, sampleRate: ctx.sampleRate })));
-      for (const chunk of live.preOpenQueue) ws.send(chunk);
-      live.preOpenQueue = [];
-    });
-
-    ws.addEventListener("message", (event) => {
-      if (liveRef.current !== live) return;
-      const update = applySonioxFrame(state, event.data);
-      if (!update) return;
-      state = update.state;
-      if (update.error) {
-        onError(update.error);
-        finishLive(live);
-        return;
-      }
-      /* Straight into the draft, mid-recording. */
-      if (update.commit) onLiveCommit(update.commit, update.language);
-      live.partial = update.liveText;
-      setLiveText(live.partial);
-      /* The server closed on its own (session cap): keep what arrived. */
-      if (update.finished) finishLive(live);
-    });
-
-    ws.addEventListener("close", () => {
-      if (liveRef.current === live && !pendingRef.current) {
-        onError(t("dictation.connectionLost"));
-        finishLive(live);
-      }
-    });
-
-    return true;
+  const dismissStored = () => {
+    const notice = storedRef.current[0];
+    if (!notice) return;
+    setStoredList(list => list.filter(item => item.id !== notice.id));
+    void dictationAudioStore()?.remove(notice.id);
   };
 
-  const startElevenLabsLive = (stream: MediaStream, token: string): boolean => {
+  const startElevenLabsLive = (stream: MediaStream, token: string, trace: DictationTrace): boolean => {
     let ctx: AudioContext;
     try {
       ctx = new AudioContext({ sampleRate: LIVE_SAMPLE_RATE });
@@ -600,9 +548,21 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
     for (const language of TRANSCRIPTION_LANGUAGES) {
       if (language !== transcriptionLanguage(locale)) params.append("secondary_languages", language);
     }
-    const ws = new WebSocket(`${LIVE_WS_URL}?${params.toString()}`);
+    const began = Date.now();
+    trace.connectOutcome = "pending"; trace.sampleRate = ctx.sampleRate;
+    let ws: WebSocket;
+    try { ws = new WebSocket(`${LIVE_WS_URL}?${params.toString()}`); }
+    catch {
+      trace.connectOutcome = "error"; trace.connectMs = Date.now() - began;
+      void ctx.close().catch(() => undefined); publishDictationTrace(trace); return false;
+    }
     const processor = ctx.createScriptProcessor(4096, 1, 1);
-    const live: LiveSession = { ws, ctx, processor, stream, preOpenQueue: [], partial: "" };
+    const live: LiveSession = { ws, ctx, processor, stream, preOpenQueue: [], partial: "", trace, connectTimer: null, connectBegan: began };
+    live.connectTimer = window.setTimeout(() => {
+      if (liveRef.current !== live) return;
+      trace.connectOutcome = "deadline"; trace.connectMs = Date.now() - began;
+      onError(t("dictation.connectionLost")); finishLive(live, true);
+    }, LIVE_CONNECT_MS);
     liveRef.current = live;
 
     const source = ctx.createMediaStreamSource(stream);
@@ -610,20 +570,39 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       if (liveRef.current !== live) return;
       const open = ws.readyState === WebSocket.OPEN;
       if (!open && ws.readyState !== WebSocket.CONNECTING) return;
+      const input = event.inputBuffer.getChannelData(0);
+      trace.capturedSamples += input.length;
       const frame = JSON.stringify({
         message_type: "input_audio_chunk",
-        audio_base_64: float32ToBase64Pcm16(event.inputBuffer.getChannelData(0)),
+        audio_base_64: float32ToBase64Pcm16(input),
       });
-      if (open) ws.send(frame);
-      else live.preOpenQueue.push(frame);
+      try {
+        if (open) { ws.send(frame); trace.sentSamples += input.length; }
+        else {
+          if (trace.bufferedSamples + input.length > DICTATION_BUFFER_SAMPLES) {
+            onError(t("dictation.bufferLimit")); finishLive(live, true); return;
+          }
+          live.preOpenQueue.push({ frame, samples: input.length });
+          trace.bufferedSamples += input.length;
+          trace.peakBufferedSamples = Math.max(trace.peakBufferedSamples, trace.bufferedSamples);
+        }
+      } catch { trace.closeReason = "error"; onError(t("dictation.connectionLost")); finishLive(live, true); }
     };
     source.connect(processor);
     processor.connect(ctx.destination);
 
     ws.addEventListener("open", () => {
       if (liveRef.current !== live) return;
-      for (const chunk of live.preOpenQueue) ws.send(chunk);
-      live.preOpenQueue = [];
+      if (live.connectTimer !== null) window.clearTimeout(live.connectTimer);
+      live.connectTimer = null;
+      trace.connectOutcome = "ok"; trace.connectMs = Date.now() - began;
+      try {
+        for (const chunk of live.preOpenQueue) {
+          ws.send(chunk.frame); trace.sentSamples += chunk.samples; trace.bufferedSamples -= chunk.samples;
+        }
+        live.preOpenQueue = [];
+      } catch { trace.closeReason = "error"; onError(t("dictation.connectionLost")); finishLive(live, true); }
+      publishDictationTrace(trace);
     });
 
     ws.addEventListener("message", (event) => {
@@ -638,6 +617,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
         ) {
           /* Straight into the draft, mid-recording. */
           live.partial = "";
+          trace.finalSegments++; trace.commits++;
+          publishDictationTrace(trace);
           onLiveCommit(msg.text, transcriptionResult(msg.text, [msg.language_code], locale).language ?? transcriptionLanguage(locale));
         } else if (
           msg.message_type === "auth_error" ||
@@ -645,8 +626,9 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
           msg.message_type === "invalid_request" ||
           msg.message_type === "quota_exceeded"
         ) {
-          onError(msg.error || t("dictation.liveError"));
-          finishLive(live);
+          trace.closeReason = "error";
+          onError(t("dictation.liveError"));
+          finishLive(live, true);
           return;
         }
         setLiveText(live.partial);
@@ -655,147 +637,152 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       }
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("error", () => {
+      if (liveRef.current !== live) return;
+      trace.closeReason = "error";
+      if (trace.connectOutcome === "pending") { trace.connectOutcome = "error"; trace.connectMs = Date.now() - began; }
+      onError(t("dictation.connectionLost")); finishLive(live, true);
+    });
+    ws.addEventListener("close", event => {
+      trace.closeCode = event.code;
+      if (trace.closeReason !== "error") trace.closeReason = event.code === 1000 ? "normal" : "abnormal";
+      if (trace.connectOutcome === "pending") { trace.connectOutcome = "error"; trace.connectMs = Date.now() - began; }
+      publishDictationTrace(trace);
+      if (liveRef.current !== live) return;
       /* Unexpected drop mid-recording: keep what was already transcribed. */
       if (liveRef.current === live && !pendingRef.current) {
         onError(t("dictation.connectionLost"));
-        finishLive(live);
+        finishLive(live, true);
       }
     });
 
     return true;
   };
-
-  /* Ends an OpenAI session and hands its whole transcript to whoever waits for
-     it: OpenAI transcribes each committed turn, so the text arrives after the
-     stop rather than segment by segment. */
-  const finishOpenAi = (session: OpenAiSession, dropped = false) => {
-    if (rtcRef.current !== session) return;
-    stopTimer();
-    stopMeter();
-    teardownOpenAi();
-    setLiveText("");
-    setPhase("idle");
-    const resolvePending = pendingRef.current;
-    pendingRef.current = null;
-    if (discardRef.current) {
-      resolvePending?.(null);
-      return;
-    }
-    const text = openAiTranscriptText(session.heard).trim();
-    if (text) {
-      if (resolvePending) resolvePending(text);
-      else onUnclaimedText(text);
-      return;
-    }
-    if (!dropped) onError(t("dictation.silence"));
-    resolvePending?.(null);
-  };
-
-  /* The stop rule: commit the turn, then wait for its transcript up to the deadline. */
-  const stopOpenAi = (session: OpenAiSession) => {
-    if (session.stopping) return;
-    session.stopping = true;
-    stopTimer();
-    stopMeter();
-    setPhase("busy");
-    try {
-      session.channel.send(JSON.stringify(openAiCommitEvent()));
-    } catch {
-      finishOpenAi(session, true);
-      return;
-    }
-    session.stream.getAudioTracks().forEach((track) => { track.enabled = false; });
-    session.deadline = window.setTimeout(() => finishOpenAi(session), OPENAI_TRANSCRIPTION_STOP_MS);
-  };
-
-  const startOpenAiLive = async (stream: MediaStream, minted: LiveToken): Promise<boolean> => {
-    const connected = await connectOpenAiLive(stream, minted);
-    if (!connected) return false;
-    if (!mountedRef.current || discardRef.current) {
-      try { connected.pc.close(); } catch { /* already closed */ }
-      return false;
-    }
-    const session: OpenAiSession = { ...connected, stream, heard: { items: [] }, committed: null, stopping: false, deadline: null };
-    rtcRef.current = session;
-    connected.channel.addEventListener("message", (event) => {
-      if (rtcRef.current !== session) return;
-      let value: unknown;
-      try { value = JSON.parse(String(event.data)); } catch { return; }
-      const message = value as { type?: unknown; item_id?: unknown };
-      session.heard = reduceOpenAiTranscript(session.heard, value);
-      setLiveText(openAiTranscriptText(session.heard));
-      if (message.type === "input_audio_buffer.committed" && typeof message.item_id === "string") session.committed = message.item_id;
-      if (!session.stopping) return;
-      const done = message.type === "conversation.item.input_audio_transcription.completed"
-        && (session.committed === null || message.item_id === session.committed);
-      /* An error once the turn is committed (an empty buffer, a refused turn) leaves nothing more to wait for. */
-      if (done || message.type === "error") finishOpenAi(session);
-    });
-    const lost = () => {
-      if (rtcRef.current !== session) return;
-      /* A drop mid-recording keeps what already arrived; after the stop it ends the wait. */
-      if (!session.stopping) onError(t("dictation.connectionLost"));
-      finishOpenAi(session, true);
-    };
-    connected.channel.addEventListener("close", lost);
-    connected.pc.addEventListener("connectionstatechange", () => { if (connected.pc.connectionState === "failed") lost(); });
-    return true;
-  };
-
-  /** Picks the socket that matches the token the server handed out. */
-  const startLive = (stream: MediaStream, minted: LiveToken): boolean | Promise<boolean> =>
-    minted.provider === "openai" ? startOpenAiLive(stream, minted)
-      : minted.provider === "soniox" ? startSonioxLive(stream, minted.token) : startElevenLabsLive(stream, minted.token);
 
   const start = async () => {
     /* getUserMedia can hang on a permission prompt; a second tap during that
        wait would spin up a second recorder over the first and leak its stream. */
-    if (startingRef.current || recRef.current || liveRef.current || rtcRef.current) return;
+    if (startingRef.current || liveRef.current || captureRef.current) return;
     startingRef.current = true;
+    const generation = ++startGenerationRef.current;
     setPhase("starting");
     discardRef.current = false;
     let stream: MediaStream | null = null;
     let streamOwned = true;
+    let prepared: ReturnType<typeof prepareDictationInput> | null = null;
     try {
-      /* The token mint needs no stream, so both round-trips overlap and the
-         press only waits for the slower one (usually the mic itself). A
-         prewarmed token leaves takeLiveToken one local read of the provider. */
-      const [mediaStream, token] = await Promise.all([
-        navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } }),
+      const trace = newDictationTrace();
+      traceRef.current = trace;
+      publishDictationTrace(trace);
+      const tokenBegan = Date.now();
+      let tokenTimer: number | undefined;
+      const tokenPending = Promise.race([
         takeLiveToken(),
-      ]);
-      stream = mediaStream;
+        new Promise<null>(resolve => { tokenTimer = window.setTimeout(() => { trace.tokenOutcome = "deadline"; resolve(null); }, DICTATION_TOKEN_MS); }),
+      ]).then(token => {
+        if (tokenTimer !== undefined) window.clearTimeout(tokenTimer);
+        trace.tokenMs = Date.now() - tokenBegan;
+        if (token === "deadline") trace.tokenOutcome = "deadline";
+        else if (trace.tokenOutcome !== "deadline") trace.tokenOutcome = token ? "ok" : "unavailable";
+        publishDictationTrace(trace);
+        return token === "deadline" ? null : token;
+      });
+      prepared = prepareDictationInput();
+      const worklet = await prepared.ready;
+      if (!mountedRef.current || discardRef.current || generation !== startGenerationRef.current) return;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
       rememberMicGrant();
-      if (!mountedRef.current || discardRef.current) return;
+      if (!mountedRef.current || discardRef.current || generation !== startGenerationRef.current) return;
       setLiveText("");
-
-      const liveStarted = token !== null && token.authority === tokenAuthority && await startLive(stream, token);
-      /* The OpenAI connect may take seconds: a discard or unmount meanwhile ends the press here. */
-      if (!mountedRef.current || discardRef.current) {
-        if (rtcRef.current) teardownOpenAi();
-        if (liveRef.current) teardownLive();
-        return;
+      shownRef.current = ""; holdRef.current = null;
+      const store = scope === undefined ? null : dictationAudioStore();
+      const recording = trace.id;
+      if (store) {
+        recordingRef.current = recording;
+        void store.begin({ id: recording, scope: scope!, sampleRate: prepared.ctx.sampleRate, language: transcriptionLanguage(locale), startedAt: trace.startedAt });
       }
-      if (!liveStarted) {
-        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-          ? "audio/webm;codecs=opus"
-          : MediaRecorder.isTypeSupported("audio/webm")
-            ? "audio/webm"
-            : "";
-        const rec = mimeType
-          ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: BATCH_BITRATE })
-          : new MediaRecorder(stream, { audioBitsPerSecond: BATCH_BITRATE });
-        chunksRef.current = [];
-        rec.ondataavailable = (event) => {
-          if (event.data.size) chunksRef.current.push(event.data);
-        };
-        rec.onstop = () => {
-          void finishBatch();
-        };
-        rec.start(250);
-        recRef.current = rec;
-      }
+      const capture = new DictationSession(stream, trace, {
+        language: transcriptionLanguage(locale),
+        partial: text => {
+          let shown = text;
+          const hold = holdRef.current;
+          if (hold !== null && text.length < hold.length) shown = hold;
+          else if (text) { holdRef.current = null; }
+          else shown = shownRef.current;
+          shownRef.current = shown;
+          if (store) store.shown(recording, shown);
+          if (mountedRef.current) setLiveText(shown);
+        },
+        commit: (text, language) => {
+          shownRef.current = ""; holdRef.current = null;
+          if (store) store.shown(recording, "");
+          if (mountedRef.current && !discardRef.current) onLiveCommit(text, language);
+        },
+        audio: store ? (chunk, start) => store.append(recording, chunk, start) : undefined,
+        confirmed: store ? through => store.confirm(recording, through) : undefined,
+        durable: () => Boolean(store && !store.broken),
+        offline: active => {
+          if (!mountedRef.current || captureRef.current !== capture) return;
+          setOffline(active);
+          if (active) setSrMessage(t("dictation.offline"));
+        },
+        busy: () => { stopTimer(); stopMeter(); if (mountedRef.current) setPhase("busy"); },
+        reconnecting: active => {
+          if (!mountedRef.current || captureRef.current !== capture) return;
+          if (active && shownRef.current) holdRef.current = shownRef.current;
+          setReconnecting(active);
+          const notice = t("dictation.reconnecting");
+          setSrMessage(previous => active ? notice : previous === notice ? "" : previous);
+        },
+        /* Every reconnect spends a fresh single-use token, minted under the current key for the same provider. */
+        token: async (provider: DictationLiveProvider) => {
+          const minted = await mintLiveToken();
+          return minted && minted !== "deadline" && minted.provider === provider && minted.authority === tokenAuthority ? minted.token : null;
+        },
+        done: (text, issue, unrecognized = 0) => {
+          if (captureRef.current !== capture) return;
+          captureRef.current = null;
+          if (startGenerationRef.current === generation) startingRef.current = false;
+          stopTimer(); stopMeter();
+          const waiters = stopWaitersRef.current.splice(0);
+          const shown = shownRef.current.trim();
+          shownRef.current = ""; holdRef.current = null;
+          if (mountedRef.current) { setLiveText(""); setPhase("idle"); setReconnecting(false); setOffline(false); }
+          /* Only this hook's own end decides about the stored copy; an unmount already kept it. */
+          const owned = store !== null && recordingRef.current === recording;
+          if (owned) recordingRef.current = null;
+          if (discardRef.current || !mountedRef.current) {
+            if (owned && discardRef.current && mountedRef.current) void store.remove(recording);
+            waiters.forEach(resolve => resolve(null));
+            return;
+          }
+          if (text !== null) {
+            if (owned) void store.remove(recording);
+            /* A transcription that found no words never takes away words that were on screen. */
+            if (!text.trim() && shown) text = shown;
+            if (issue === "buffer") {
+              if (text) onUnclaimedText(text);
+              onError(t("dictation.bufferLimit"));
+              waiters.forEach(resolve => resolve(null));
+            } else if (waiters.length) waiters.forEach((resolve, index) => resolve(index === 0 ? text : null));
+            else if (text) onUnclaimedText(text);
+            return;
+          }
+          /* No transcription for the retained audio: the words already on screen stay in
+             the field, the audio stays in this browser for a retry, and the notice says so. */
+          if (shown) onUnclaimedText(shown);
+          waiters.forEach(resolve => resolve(null));
+          if (!owned) { onError(lostMessage(unrecognized, Boolean(shown), false)); return; }
+          void store.fail(recording, shown).then(saved => {
+            if (!mountedRef.current) return;
+            if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false)); return; }
+            /* A recording that continued offline into storage is transcribed from there right after Stop. */
+            void refreshStored().then(() => { if (issue === "stored") void retry(recording); });
+          });
+        },
+      }, prepared.ctx, worklet);
+      prepared = null;
+      captureRef.current = capture;
       streamOwned = false;
       startMeter(stream);
       /* A fresh recording clears any lingering cap-stopped chip / SR text from
@@ -803,12 +790,15 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       clearCapHold();
       setCapStopped(false);
       setSrMessage("");
+      setReconnecting(false);
+      setOffline(false);
       elapsedRef.current = 0;
       setElapsed(0);
       setPhase("rec");
+      const recordingBegan = performance.now();
       timerRef.current = window.setInterval(() => {
         const prev = elapsedRef.current;
-        const next = prev + 1;
+        const next = Math.min(MAX_SECONDS, Math.floor((performance.now() - recordingBegan) / 1000));
         elapsedRef.current = next;
         setElapsed(next);
         const cues = dictationCues(prev, next, MAX_SECONDS);
@@ -819,24 +809,54 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
           flagCapStopped();
           /* The transcript is preserved and reviewed, never auto-sent: the
              stop resolves through onUnclaimedText (no pending stop() waits). */
-          if (recRef.current?.state === "recording") recRef.current.stop();
-          else if (liveRef.current) finishLive(liveRef.current);
-          else if (rtcRef.current) stopOpenAi(rtcRef.current);
+          if (liveRef.current) finishLive(liveRef.current);
+          else captureRef.current?.stop();
         }
       }, 1_000);
+      const token = await tokenPending;
+      if (!mountedRef.current || discardRef.current || captureRef.current !== capture || !capture.active) return;
+      // Soniox and OpenAI receive everything captured since the press, then the live audio.
+      if (token?.authority === tokenAuthority && (token.provider === "soniox" || token.provider === "openai")) capture.connect(token.token, token.provider);
+      else if (token?.authority === tokenAuthority) {
+        // The ElevenLabs transport cannot replay the early PCM capture. Keep its
+        // one owner and use the existing batch route if any audio already arrived.
+        if (trace.capturedSamples) { capture.useBatch(); return; }
+        trace.provider = token.provider; trace.path = "live";
+        const started = startElevenLabsLive(stream, token.token, trace);
+        if (started && capture.release()) {
+          captureRef.current = null;
+          // ElevenLabs captures on its own socket from here; nothing of this session is kept.
+          if (store && recordingRef.current === recording) { recordingRef.current = null; void store.remove(recording); }
+        }
+        else { teardownLive(false); setLiveText(""); capture.useBatch(); }
+      } else capture.useBatch();
     } catch {
+      if (captureRef.current) { captureRef.current.discard(); captureRef.current = null; }
+      const begun = recordingRef.current;
+      if (begun) { recordingRef.current = null; void dictationAudioStore()?.remove(begun); }
+      finishTrace(stream ? "incomplete" : "no-microphone");
       if (mountedRef.current) onError(stream ? t("dictation.unsupported") : t("dictation.noMic"));
     } finally {
+      if (prepared) void prepared.ctx.close().catch(() => undefined);
       if (streamOwned) stopStream(stream);
-      startingRef.current = false;
-      /* Success flipped the phase to "rec" already; any bail-out (denied
-         permission, discard mid-start, unmount race) returns to idle. */
-      if (mountedRef.current) setPhase((prev) => (prev === "starting" ? "idle" : prev));
+      // An earlier token waiter cannot unlock or reset a newer microphone press.
+      if (startGenerationRef.current === generation) {
+        startingRef.current = false;
+        if (mountedRef.current) setPhase((prev) => (prev === "starting" ? "idle" : prev));
+      }
     }
   };
 
   const stop = (): Promise<string | null> => {
     return new Promise((resolve) => {
+      const trace = traceRef.current;
+      if (trace && trace.stoppedAt === null) { trace.stoppedAt = Date.now(); publishDictationTrace(trace); }
+      const capture = captureRef.current;
+      if (capture) {
+        stopWaitersRef.current.push(resolve);
+        capture.stop();
+        return;
+      }
       const live = liveRef.current;
       if (live) {
         /* Instant: the current partial IS the tail — no waiting for the
@@ -845,28 +865,16 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
         finishLive(live);
         return;
       }
-      const session = rtcRef.current;
-      if (session) {
-        /* OpenAI transcribes the committed turn: this resolves once its transcript arrives, or at the deadline. */
-        pendingRef.current = resolve;
-        stopOpenAi(session);
-        return;
-      }
-      const rec = recRef.current;
-      if (!rec || rec.state !== "recording") {
-        resolve(null);
-        return;
-      }
-      pendingRef.current = resolve;
-      rec.stop();
+      resolve(null);
     });
   };
 
   const discard = () => {
     discardRef.current = true;
-    if (recRef.current?.state === "recording") recRef.current.stop();
-    else if (liveRef.current) finishLive(liveRef.current);
-    else if (rtcRef.current) finishOpenAi(rtcRef.current);
+    shownRef.current = ""; holdRef.current = null;
+    captureRef.current?.discard();
+    finishTrace("discarded");
+    if (liveRef.current) finishLive(liveRef.current);
   };
 
   return {
@@ -874,6 +882,12 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
     elapsed,
     maxSeconds: MAX_SECONDS,
     remaining: remainingSeconds(elapsed, MAX_SECONDS),
+    reconnecting,
+    offline,
+    stored: storedList[0] ?? null,
+    retrying,
+    retryStored,
+    dismissStored,
     capStopped,
     srMessage,
     liveText,

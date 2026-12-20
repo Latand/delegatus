@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { RootKey } from "@/lib/types";
+import { isAntigravityTranscriptPath } from "./antigravityNative";
 import { isClaudeWorkflowBookkeeping } from "./claudeNative";
 import { isCopilotTranscriptPath } from "./copilotNative";
 import { isOpenclawTranscript } from "./openclawNative";
+import { readOpenCodeInventory } from "./opencodeNative";
 import { EXTS, scanRootEntries } from "./roots";
 
 type Directory = { identity: string; directories: string[]; files: string[] };
@@ -20,6 +22,7 @@ function eligible(rootName: RootKey, root: string, pathname: string): boolean {
   if (rootName === "claude-projects") return !isClaudeWorkflowBookkeeping(path.relative(root, pathname));
   if (rootName === "openclaw-sessions") return isOpenclawTranscript(name);
   if (rootName === "copilot-sessions") return isCopilotTranscriptPath(root, pathname);
+  if (rootName === "antigravity-sessions") return isAntigravityTranscriptPath(root, pathname);
   if (rootName === "claude-tasks") {
     const parts = path.relative(root, pathname).split(path.sep);
     return parts.length === 4 && parts[2] === "tasks" && name.endsWith(".output");
@@ -100,5 +103,11 @@ export async function fileCatalogMembership(): Promise<string | null> {
   if (!complete) return null;
   for (const dir of directories.keys()) if (!visitedDirectories.has(dir)) directories.delete(dir);
   for (const file of populated) if (!visitedFiles.has(file)) populated.delete(file);
-  return JSON.stringify(members.sort());
+  // Null records a native outage independently of the file membership key.
+  // Its recovery changes the key even when the same native rows are readable.
+  return JSON.stringify([readOpenCodeInventory()?.membership ?? null, members.sort()]);
+}
+
+export function catalogMembershipMatchesOpenCode(key: string, openCodeMembership: string | null | undefined): boolean {
+  return openCodeMembership === undefined || key.startsWith(`[${JSON.stringify(openCodeMembership)},`);
 }

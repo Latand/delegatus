@@ -1,8 +1,12 @@
 import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
+import crypto from "node:crypto";
+import { Database } from "bun:sqlite";
+import { RuntimeJournal } from "@/runtime-host/journal";
+import { runtimeScope } from "@/lib/runtime/contracts";
 import os from "node:os";
 import path from "node:path";
-import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, recoverSeatQuota, readSeatQuotaObligation, seatQuotaDispatchGuard, type SeatQuotaObservation, type SeatQuotaRecoveryPorts } from "./seatQuotaRecovery";
+import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck, recoverSeatQuota, readSeatQuotaControlPage, readSeatQuotaObligation, seatQuotaDispatchGuard, type SeatQuotaObservation, type SeatQuotaRecoveryPorts } from "./seatQuotaRecovery";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
@@ -11,6 +15,11 @@ import { dispatchStructuredControl } from "@/lib/runtime/structuredControls";
 import { StructuredDispatchDeferredError, StructuredSendRefusedError } from "@/lib/runtime/engineHost";
 import type { StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "@/lib/runtime/recoveryNotices";
+import { RegistryTransactionError } from "@/lib/agent/registryTransaction";
+import { SeatTickWork } from "./seatTickWork";
+import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
+import { createManagedClaudeAccount } from "@/lib/accounts/claude";
+import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-quota-check-"));
 const previous = process.env.LLV_STATE_DIR;
@@ -23,7 +32,7 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 function harness() {
   process.env.LLV_STATE_DIR = path.join(root, `case-${++ordinal}`);
   const seat = { conversationId: "conversation_seat", seatEpoch: 7, designatedAt: new Date(CUT - 60_000).toISOString() };
-  const observation: SeatQuotaObservation = { accountId: "account-a", path: "seat.jsonl",
+  const observation: SeatQuotaObservation = { engine: "claude", accountId: "account-a", path: "seat.jsonl",
     evidence: { turn: "terminal", message: null, promptHistoryComplete: true, requestedCutOpen: true,
       terminalProviderMessage: { ts: CUT, text: "You've hit your session limit", errorClass: "rate_limit", usageLimit: { resetsAt: RESET / 1000 } } },
     request: { operationId: "original-operation", clientMessageId: "original-submission", createdAt: new Date(CUT - 1000).toISOString() },
@@ -40,6 +49,38 @@ function harness() {
   return { h, ports, recover: () => recoverSeatQuota("fixture", ports), read: () => readSeatQuotaObligation("fixture"),
     guard: () => seatQuotaDispatchGuard("fixture", ports) };
 }
+
+test.each(["recovered", "rotated", "deadline", "permanent"] as const)("quota observation retries only transient store admission: %s", async scenario => {
+  const f = harness();
+  let instant = 0, calls = 0;
+  const work = new SeatTickWork("fixture", 800, () => instant);
+  const observe = f.ports.observe;
+  f.ports.observe = async (...args) => {
+    calls++;
+    if (calls === 1 || scenario === "deadline") {
+      if (scenario === "permanent") throw new Error("permanent observation failure");
+      if (scenario === "rotated") f.h.seat = null;
+      if (scenario === "deadline") instant += 400;
+      throw new RegistryTransactionError();
+    }
+    return observe(...args);
+  };
+  try {
+    const result = work.run(() => recoverSeatQuota("fixture", f.ports));
+    if (scenario === "permanent") {
+      await expect(result).rejects.toThrow("permanent observation failure");
+      expect(calls).toBe(1);
+    } else if (scenario === "deadline") {
+      await expect(result).rejects.toThrow("seat project deadline exceeded");
+      expect(calls).toBe(2);
+    } else {
+      expect(await result).toBe(scenario === "recovered");
+      expect(calls).toBe(scenario === "recovered" ? 2 : 1);
+    }
+    expect(f.h.sent).toEqual([]);
+    expect(f.read()?.state ?? null).toBe(scenario === "recovered" ? "owed" : null);
+  } finally { work.close(); }
+});
 
 test("retains the ask before reset, then submits its stable recovery identity with Viewer authorship", async () => {
   const f = harness();
@@ -79,6 +120,23 @@ test("the elapsed provider reset releases its older exhausted sample, while a la
   await f.recover(); expect(f.h.sent).toEqual([]);
   f.h.observation.resetsAt = RESET / 1000;
   await f.recover(); expect(f.h.sent).toHaveLength(1);
+});
+
+test("a delivered submitted continuation settles before threshold evaluation", async () => {
+  const f = harness();
+  await f.recover();
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  await f.recover();
+  expect(f.read()?.state).toBe("submitted");
+  const sends = f.h.sent.length;
+  f.ports.delivery = () => "delivered";
+  f.h.observation.usedPercent = 95;
+  f.h.observation.observedAt = RESET + 2;
+  await f.recover();
+  expect(f.read()?.state).toBe("settled");
+  expect(f.h.sent).toHaveLength(sends);
 });
 
 test("a newer exhausted reading keeps its reset after that reading becomes stale", async () => {
@@ -136,7 +194,7 @@ test("a fresh eligible sample can end an unknown-reset hold; its earlier sample 
   await f.recover(); expect(f.h.sent).toHaveLength(1);
 });
 
-test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s cancels an owed ask across later checks", async condition => {
+test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s does not duplicate an owed ask across later checks", async condition => {
   const f = harness(); await f.recover();
   if (condition === "rotation") f.h.seat = { ...f.h.seat!, seatEpoch: 8, conversationId: "conversation_successor" };
   if (condition === "revoke") f.h.seat = null;
@@ -147,7 +205,118 @@ test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s c
   f.h.now = RESET; f.h.observation.capacity = "unknown";
   await f.recover(); await f.recover();
   expect(f.h.sent).toEqual([]);
-  expect(f.read()?.state).toBe("cancelled");
+  expect(f.read()?.state).toBe(condition === "rotation" || condition === "revoke" ? "owed" : "cancelled");
+  if (condition === "rotation" || condition === "revoke") expect(await f.recover()).toBe(true);
+});
+
+test("a same-conversation rollback transfers the retained obligation to its restored epoch", async () => {
+  const f = harness();
+  expect(await f.recover()).toBe(true);
+  const receiptId = f.read()?.id;
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toMatchObject({ id: receiptId, state: "submitted", receiptSeat: { seatEpoch: 7 } });
+  expect(f.h.sent).toHaveLength(1);
+  f.ports.delivery = () => "unknown";
+  f.h.seat = { ...f.h.seat!, seatEpoch: f.h.seat!.seatEpoch + 1 };
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toMatchObject({ id: receiptId, receiptSeat: { seatEpoch: 7 }, state: "submitted",
+    seat: { conversationId: "conversation_seat", seatEpoch: 8 } });
+  expect(f.h.sent).toHaveLength(1);
+});
+
+test("an unattributed quota cut evaluates rotation without creating a continuation", async () => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 100;
+  let rotations = 0;
+  let report = "";
+  f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  f.ports.reportRotationWait = detail => { report = detail; };
+  expect(await f.recover()).toBe(true);
+  expect(rotations).toBe(0);
+  expect(report).toContain("No allowed account");
+  expect(f.read()).toBeNull();
+  expect(f.h.sent).toEqual([]);
+});
+
+test("a proactive no-candidate alarm survives stale probes and clears only on fresh capacity recovery", async () => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 95;
+  const baseline = { ...f.h.observation };
+  f.ports.reportRotationWait = () => {};
+  f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toBeNull();
+  f.h.observation = null as never;
+  expect(await f.recover()).toBe(true);
+  f.h.observation = {
+    ...baseline,
+    request: null,
+    observedAt: CUT + 1,
+    usedPercent: 94,
+    capacity: "available",
+  };
+  expect(await f.recover()).toBe(false);
+});
+
+test("binding revocation fences a continuation at the final admission check", async () => {
+  const f = harness();
+  expect(bindAccountToProject("claude", "account-a", "fixture").ok).toBe(true);
+  expect(bindAccountToProject("claude", "account-b", "fixture").ok).toBe(true);
+  await f.recover();
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  const assert = await f.guard();
+  expect(unbindAccountFromProject("claude", "account-a", "fixture").ok).toBe(true);
+  expect(assert).toThrow(StructuredSendRefusedError);
+});
+
+test("operator-cancelled request does not suppress the 95% capacity alarm or replay", async () => {
+  const f = harness();
+  const begun = beginOrchestratorSeatIntent({ project: "fixture", mandate: "seat", clientRequestId: "fixture-seat-control",
+    mode: "existing", conversationId: f.h.seat!.conversationId, engine: "claude", now: new Date(CUT - 60_000).toISOString() });
+  if (begun.kind !== "begun") throw new Error("fixture seat intent was not begun");
+  const completed = completeOrchestratorSeatIntent({ project: "fixture", clientRequestId: "fixture-seat-control",
+    conversationId: f.h.seat!.conversationId, path: "seat.jsonl", now: new Date(CUT - 60_000).toISOString() });
+  if (completed.kind !== "activated") throw new Error("fixture seat intent was not activated");
+  f.h.seat = { ...f.h.seat!, seatEpoch: completed.seat.seatEpoch };
+  f.h.observation.usedPercent = 95;
+  setSystemTime(CUT + 1);
+  await cancelSeatQuotaOnControl(f.h.seat.conversationId);
+  f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
+  let report = "";
+  f.ports.reportRotationWait = detail => { report = detail; };
+  expect(await f.recover()).toBe(true);
+  expect(report).toContain("No allowed account");
+  expect(f.h.sent).toEqual([]);
+  expect(f.read()).toBeNull();
+});
+
+test.each(["fresh", "missing"] as const)("an owned pending quota intent is reconciled before selection with %s telemetry", async telemetry => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 95;
+  if (telemetry === "missing") f.ports.observe = async () => null;
+  const prefix = `quota-reserve-${crypto.createHash("sha256").update(JSON.stringify(["fixture", f.h.seat])).digest("hex")}-`;
+  expect(beginOrchestratorSeatIntent({ project: "fixture", mandate: "quota rotation", clientRequestId: `${prefix}pending`,
+    mode: "spawn", engine: "claude", now: new Date(CUT).toISOString() }).kind).toBe("begun");
+  expect(orchestratorSeatFor("fixture").pending?.intent.clientRequestId).toBe(`${prefix}pending`);
+  let reconciled = 0;
+  let launches = 0;
+  f.ports.reconcilePendingRotation = async project => {
+    expect(project).toBe("fixture");
+    expect(orchestratorSeatFor(project).pending?.intent.clientRequestId).toBe(`${prefix}pending`);
+    reconciled++;
+  };
+  f.ports.rotate = (async () => { launches++; return { status: 202, body: { ok: true } }; }) as never;
+  expect(await f.recover()).toBe(true);
+  expect(reconciled).toBe(1);
+  expect(launches).toBe(0);
 });
 
 test.each(["observe", "control", "host-write"])("rotation at %s cannot send to the predecessor", async boundary => {
@@ -417,9 +586,8 @@ test("a distinct delivered request gets its own native recovery boundary after t
     expect(observation?.request?.operationId).toBe("operation-b");
     expect(observation?.evidence.terminalProviderMessage?.ts).toBe(CUT + 2000);
     await recoverSeatQuota("fixture", ports);
-    expect(readSeatQuotaObligation("fixture")?.state).toBe("cancelled");
-    expect(readSeatQuotaObligation("fixture")?.id).toBe(first.id);
-    await recoverSeatQuota("fixture", ports);
+    // Keep the new cut durable on this tick so a concurrent replacement
+    // can inherit it immediately.
     const second = readSeatQuotaObligation("fixture")!;
     expect(second.original).toMatchObject({ operationId: "operation-b", clientMessageId: "submission-b" });
     expect(second.state).toBe("owed"); expect(second.id).not.toBe(first.id);
@@ -491,3 +659,156 @@ test("native Claude quota evidence joins the request whose turn failed and inval
     expect(await ports.observe("fixture", seat, CUT)).toBeNull();
   } finally { registry.close(); }
 });
+
+
+test("quota control verification ignores 18747 unrelated retained effects and preserves real operator stop", async () => {
+  const directory = path.join(root, `control-scale-${++ordinal}`); fs.mkdirSync(directory);
+  const filename = path.join(directory, "journal.sqlite");
+  let journal = new RuntimeJournal(filename, { structuredHosts: true, now: () => CUT });
+  journal.close();
+  const db = new Database(filename);
+  const payload = JSON.stringify({ conversationId: "conversation_unrelated", origin: "operator", originAuthenticated: true, admittedAt: new Date(CUT).toISOString() });
+  db.query(`WITH RECURSIVE inventory(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM inventory WHERE n < 18747)
+    INSERT INTO outbox(id,kind,payload_json,event_seq,state) SELECT 'retained-control-'||n,'runtime.stop-boundary',?,n,'retained' FROM inventory`).run(payload);
+  db.close();
+  journal = new RuntimeJournal(filename, { structuredHosts: true, now: () => CUT + 1 });
+  const calls: unknown[] = [];
+  const client = { effectBatch: async (kinds: readonly string[] | undefined, cursor = 0, options?: { conversationId?: string }) => {
+    calls.push(options); return journal.effectBatch(100, kinds, cursor, options?.conversationId);
+  } };
+  expect(await readSeatQuotaControlPage(client as never, "conversation_seat", new Date(CUT - 1000).toISOString(), 0, 20000)).toMatchObject({ stopped: false, complete: true, cursor: 20000 });
+  expect(calls).toEqual([{ conversationId: "conversation_seat" }]);
+  journal.append({ scope: runtimeScope("session", "conversation_seat"), kind: "session-status", payload: {
+    conversationId: "conversation_seat", sessionKey: { engine: "claude", sessionId: "seat-session" }, host: "hosted", turn: "idle", activeTurnId: null, attentionIds: [] } });
+  journal.executeOperation({ kind: "kill", conversationId: "conversation_seat", operationId: "seat-stop", idempotencyKey: "seat-stop",
+    origin: { kind: "operator" }, sessionKey: { engine: "claude", sessionId: "seat-session" } });
+  journal.transitionOperation("seat-stop", "delivering"); journal.transitionOperation("seat-stop", "delivered");
+  journal.close(); journal = new RuntimeJournal(filename, { structuredHosts: true });
+  try { expect(await readSeatQuotaControlPage(client as never, "conversation_seat", new Date(CUT - 1000).toISOString(), 0)).toMatchObject({ stopped: true, complete: true }); }
+  finally { journal.close(); }
+});
+
+test("incomplete control verification retains its finite watermark and does not become a tick error", async () => {
+  const f = harness();
+  let pages = 0;
+  f.ports.stopped = async (_id, _since, cursor, through) => {
+    pages++;
+    if (pages === 1) return { stopped: false, cursor: 100, complete: false, through: 200 };
+    expect(cursor).toBe(100); expect(through).toBe(200);
+    return { stopped: false, cursor: 200, complete: true, through: 200 };
+  };
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toMatchObject({ state: "owed", controlCursor: 100, controlThrough: 200, reason: expect.stringContaining("verification pending") });
+  // Every invocation reads the durable obligation; no cursor lives in a loop.
+  await recoverSeatQuota("fixture", { ...f.ports });
+  expect(f.read()).toMatchObject({ state: "owed", controlCursor: 200 });
+});
+
+
+test("a captured control watermark terminates despite newer effects and the next guard sees a later stop", async () => {
+  const effects = Array.from({ length: 101 }, (_, index) => ({ id: `control-${index + 1}`, kind: "runtime.stop-boundary", eventSeq: index + 1,
+    payload: { conversationId: "conversation_seat", origin: index === 74 ? "operator" : "system", originAuthenticated: true, admittedAt: new Date(CUT).toISOString() } }));
+  const client = { effectBatch: async (_kinds: readonly string[], cursor: number) => effects.filter(effect => effect.eventSeq > cursor).slice(0, 100) };
+  expect(await readSeatQuotaControlPage(client as never, "conversation_seat", new Date(CUT - 1000).toISOString(), 0, 50)).toMatchObject({ stopped: false, complete: true, cursor: 50 });
+  expect(await readSeatQuotaControlPage(client as never, "conversation_seat", new Date(CUT - 1000).toISOString(), 50, 101)).toMatchObject({ stopped: true, complete: true, cursor: 75 });
+});
+
+test.each([false, true])("a stale control page preserves newer completed verification (late complete: %s)", async lateComplete => {
+  const f = harness();
+  const effect = (eventSeq: number) => ({ id: `effect-${eventSeq}`, kind: "runtime.stop-boundary", eventSeq,
+    payload: { conversationId: f.h.seat!.conversationId, origin: "system", admittedAt: new Date(CUT).toISOString() } });
+  let effects = lateComplete ? [effect(100)] : [...Array.from({ length: 100 }, (_, index) => effect(index + 1)), effect(200)];
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  let first = true;
+  f.ports.stopped = async (conversation, since, cursor, through) => {
+    const slow = first; first = false;
+    const answer = await readSeatQuotaControlPage({ effectBatch: async () => effects.filter(effect => effect.eventSeq > cursor).slice(0, 100) } as never,
+      conversation, since, cursor, through ?? (slow ? 200 : 300));
+    if (slow) { entered(); await blocked; }
+    return answer;
+  };
+  const slow = f.recover();
+  await reading;
+  let verified: ReturnType<typeof f.read> = null;
+  try {
+    // Settlement/compaction removes the older effects before the new scan.
+    effects = [effect(300)];
+    await f.recover();
+    expect(f.read()).toMatchObject({ controlCursor: 300, state: "owed" });
+    expect(f.read()?.controlThrough).toBeUndefined();
+    verified = f.read();
+  } finally { release(); await slow; }
+  // Reopen the writer's actual persisted output, then allow capacity to return.
+  expect(f.read()).toMatchObject({ controlCursor: 300, state: "owed" });
+  expect(f.read()?.controlThrough).toBeUndefined();
+  expect(f.read()).toEqual(verified);
+  f.h.now = RESET; f.h.observation.capacity = "unknown";
+  await f.recover();
+  expect(f.h.sent).toHaveLength(1);
+});
+
+/* 851/852: a launch that already ran was failed at activation on a stale
+   reading of a free account. Only affirmative evidence may end it. */
+test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbound"] as const)(
+  "replacement capacity at activation is affirmative only for a decided %s target", async evidence => {
+    const directory = path.join(root, `capacity-${++ordinal}`);
+    fs.mkdirSync(directory, { recursive: true });
+    const env = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME };
+    process.env.LLV_STATE_DIR = path.join(directory, "state");
+    process.env.LLV_CLAUDE_HOME = path.join(directory, "legacy-claude");
+    setSystemTime(new Date(CUT));
+    const registry = new AgentRegistry(path.join(directory, "registry.json"));
+    setAgentRegistryForTests(registry);
+    try {
+      const project = "fixture-capacity", at = new Date(CUT).toISOString();
+      const [target, fallback] = ["capacity-primary", "capacity-fallback"].map(id => {
+        const account = createManagedClaudeAccount(id, undefined, { id });
+        fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+        expect(bindAccountToProject("claude", account.id, project, () => at, id === "capacity-fallback").ok).toBe(true);
+        return account.id;
+      });
+      const sample = (accountId: string, weekly: number, session: number, observed = CUT): DurableQuotaObservation => ({
+        engine: "claude", accountId, authenticated: true, observedAt: new Date(observed).toISOString(),
+        authCheckedAt: new Date(observed).toISOString(), bootId: "fixture",
+        limits: { session: { usedPercent: session, resetsAt: RESET / 1000 }, weekly: { usedPercent: weekly, resetsAt: (CUT + 3_600_000) / 1000 },
+          plan: null, capturedAt: observed / 1000 },
+        provenance: { source: "live", reason: null, staleSince: null },
+      });
+      const incumbentPath = path.join(directory, "incumbent.jsonl");
+      fs.writeFileSync(incumbentPath, "");
+      const incumbent = registry.ensureConversation("claude", incumbentPath, target!);
+      beginOrchestratorSeatIntent({ project, clientRequestId: "capacity-incumbent", mandate: "Coordinate.", mode: "existing", engine: "claude", now: at });
+      const activated = completeOrchestratorSeatIntent({ project, clientRequestId: "capacity-incumbent", conversationId: incumbent.id, path: incumbentPath, now: at });
+      if (activated.kind !== "activated") throw new Error("fixture seat was not activated");
+      const key = "capacity-replacement";
+      beginOrchestratorSeatIntent({ project, clientRequestId: key, mandate: "Coordinate.", mode: "spawn", engine: "claude", model: "opus", now: at,
+        automaticReplacement: { conversationId: incumbent.id, seatEpoch: activated.seat.seatEpoch, quotaAccountId: target!,
+          recheckCapacity: true, capacityPolicy: "quota" } });
+      const reservation = registry.beginSpawnRequest({ engine: "claude", cwd: directory, accountId: target!, clientAttemptId: key,
+        transport: "structured", explicitProject: project, launchProfile: emptyLaunchProfile({ cwd: directory, project, model: "opus", title: "Seat successor" }) });
+      if (reservation.kind !== "created") throw new Error("fixture launch was not reserved");
+      const successorPath = path.join(directory, "successor.jsonl");
+      fs.writeFileSync(successorPath, "");
+      registry.settleSpawn(reservation.receipt.launchId, { key: { engine: "claude", sessionId: "capacity-successor" }, artifactPath: successorPath,
+        cwd: directory, accountId: target!, launchProfile: reservation.receipt.launchProfile, status: "idle", host: null,
+        claimEpoch: 0, claimOwner: null, pendingAction: null });
+      const stale = evidence === "stale" || evidence === "stale-with-fallback";
+      registry.recordQuotaObservations([
+        sample(target!, evidence === "spent" ? 100 : 20, evidence === "threshold" ? 96 : 20, stale ? CUT - 10 * 60_000 : CUT),
+        // The fallback qualifies only where the case says another account is the current pick.
+        sample(fallback!, evidence === "stale-with-fallback" ? 10 : 100, 10),
+      ]);
+      const pending = orchestratorSeatFor(project).pending!;
+      expect(pending.intent.clientRequestId).toBe(key);
+      const check = await prepareSeatReplacementCapacityCheck(pending,
+        { conversationId: reservation.receipt.conversationId, launchId: reservation.receipt.launchId });
+      if (evidence === "unbound") expect(unbindAccountFromProject("claude", target!, project).ok).toBe(true);
+      expect(check!(CUT)).toEqual({ eligible: evidence === "fresh", launchId: reservation.receipt.launchId, terminal: true,
+        affirmative: evidence !== "fresh" && evidence !== "stale" });
+    } finally {
+      registry.close();
+      for (const [name, value] of Object.entries(env)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  });

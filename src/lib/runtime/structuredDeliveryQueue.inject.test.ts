@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 
 import type { DeliveryReceipt, EngineHost, HostState, QueueEntry, RuntimeEvent, RuntimeInjectOutcome, RuntimeInjectRequest } from "./engineHost";
-import { StructuredInjectError } from "./engineHost";
-import type { StructuredDeliveryEffect } from "./structuredDeliveryQueue";
+import { hostSupportsInject, StructuredDispatchDeferredError, StructuredInjectError } from "./engineHost";
+import type { StructuredDeliveryEffect, StructuredDeliveryQueuePort } from "./structuredDeliveryQueue";
 import {
   INJECTION_ACKNOWLEDGED_BUT_UNOBSERVED,
   INJECTION_INTO_HISTORY,
@@ -79,10 +79,13 @@ function probeHost(options: {
   return { host, sends, interrupts, injections };
 }
 
-function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}) {
+function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}, authorizeDispatch?: StructuredDeliveryQueuePort["authorizeDispatch"]) {
   const transitions: Transition[] = [];
+  let writerClaim = "owner:1";
+  let afterClaim: (() => void) | undefined;
   const text = typeof payload.text === "string" ? payload.text : "extra context";
   const queue = new StructuredDeliveryQueue({
+    authorizeDispatch,
     effects: async () => [{
       id: "effect:inject-one",
       kind: "runtime.inject",
@@ -99,12 +102,16 @@ function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}) {
     }],
     status: async () => ({ status: "queued", revision: 1 }),
     hostClaim: async () => "owner:1",
-    injectionBinding: () => ({ threadId: "thread-one", accountId: null, writerClaim: "owner:1" }),
+    injectionBinding: () => ({ threadId: "thread-one", accountId: null, writerClaim }),
     transition: async (operationId, status, details) => {
       transitions.push({ operationId, status, ...details });
+      if (status === "delivering") afterClaim?.();
     },
   }, () => probe.host);
-  return { queue, transitions };
+  return {
+    queue, transitions,
+    replaceWriterAfterClaim: () => { afterClaim = () => { writerClaim = "owner:2"; }; },
+  };
 }
 
 test("an injection reaches the host and never interrupts, steers or starts a turn", async () => {
@@ -339,4 +346,112 @@ test("the admitted binding is also compared with the actual host thread", async 
   await queue.drain();
   expect(probe.injections).toEqual([]);
   expect(transitions).toEqual([{ operationId: "inject-one", status: "failed", reason: "stale-generation" }]);
+});
+
+test("a writer replacement during the delivery claim refuses the bound injection before dispatch", async () => {
+  const probe = probeHost({ activeTurnRef: "turn-live" });
+  const { queue, transitions, replaceWriterAfterClaim } = injectQueue(probe, { turnId: "turn-live" });
+  replaceWriterAfterClaim();
+  await queue.drain();
+  expect(probe.injections).toEqual([]);
+  expect(transitions.map(({ status }) => status)).toEqual(["delivering", "failed"]);
+  expect(transitions.at(-1)?.reason).toBe("stale-generation");
+});
+
+test("a fresh injection admission propagates the bound writer's delayed refusal", async () => {
+  let refuse!: (error: Error) => void;
+  let inserted = 0;
+  let settled = false;
+  const delayed = new Promise<RuntimeInjectOutcome>((_resolve, reject) => { refuse = reject; });
+  const probe = probeHost({ activeTurnRef: "turn-live", inject: async () => delayed.then(outcome => { inserted += 1; return outcome; }) });
+  const { queue, transitions } = injectQueue(probe, { turnId: "turn-live" });
+  const admission = queue.drainFreshAdmission("conversation-one", "inject-one").then(() => {
+    settled = true;
+    return null;
+  }, error => error);
+  for (let turn = 0; turn < 20 && !transitions.some(row => row.status === "delivering"); turn += 1) await Promise.resolve();
+  expect(transitions.map(row => row.status)).toEqual(["delivering"]);
+  expect(settled).toBe(false);
+  refuse(new StructuredInjectError("stale-turn", "refused"));
+  const refusal = await admission;
+  expect(refusal).toBeInstanceOf(Error);
+  expect((refusal as Error).message).toContain("writer did not acknowledge");
+  expect(settled).toBe(false);
+  expect(inserted).toBe(0);
+  expect(transitions.at(-1)).toMatchObject({ status: "failed", reason: "stale-turn" });
+});
+
+test("a failed journal delivery claim releases the injection waiter and allows a clean retry", async () => {
+  let rejectClaim!: (error: Error) => void;
+  let holdClaim = true;
+  let claimEntered!: () => void;
+  let releaseClaim!: () => void;
+  const claimStarted = new Promise<void>(resolve => { claimEntered = resolve; });
+  const claimHeld = new Promise<void>(resolve => { releaseClaim = resolve; });
+  const claimFailure = new Promise<void>((_resolve, reject) => { rejectClaim = reject; });
+  const probe = probeHost({ activeTurnRef: null });
+  const effects: StructuredDeliveryEffect[] = [{
+    id: "effect:retry-inject", kind: "runtime.inject", eventSeq: 1,
+    payload: { kind: "inject", operationId: "retry-inject", conversationId: "conversation-one",
+      text: "retry after journal refusal", contentDigest: structuredContent("retry after journal refusal", []).contentDigest,
+      binding: { threadId: "thread-one", accountId: null, writerClaim: "owner:1" } },
+  }];
+  const transitions: Transition[] = [];
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => effects,
+    status: async () => ({ status: "queued", revision: 1 }),
+    hostClaim: async () => "owner:1",
+    injectionBinding: () => ({ threadId: "thread-one", accountId: null, writerClaim: "owner:1" }),
+    transition: async (operationId, status, details) => {
+      if (status === "delivering" && holdClaim) {
+        holdClaim = false;
+        claimEntered();
+        await Promise.race([claimHeld, claimFailure]);
+      }
+      transitions.push({ operationId, status, ...details });
+    },
+  }, () => probe.host, undefined, undefined, undefined, undefined, undefined, undefined, { passBudgetMs: 5 });
+
+  let firstRejected = false;
+  const firstAdmission = queue.drainFreshAdmission("conversation-one", "retry-inject").catch(() => { firstRejected = true; });
+  await claimStarted;
+  expect(firstRejected).toBe(false);
+  expect(probe.injections).toEqual([]);
+  expect(transitions).toEqual([]);
+  rejectClaim(new Error("journal delivering transition refused"));
+  releaseClaim();
+  await firstAdmission;
+  expect(firstRejected).toBe(true);
+  expect(probe.injections).toEqual([]);
+
+  await queue.drainFreshAdmission("conversation-one", "retry-inject");
+  expect(probe.injections).toHaveLength(1);
+  expect(transitions.filter(row => row.operationId === "retry-inject").map(row => row.status))
+    .toEqual(["delivering", "delivered"]);
+});
+
+
+for (const denied of [false, true]) test(`context injection rechecks the durable wake origin before writing (denied=${denied})`, async () => {
+  const probe = probeHost({ activeTurnRef: "turn-live" });
+  if (!hostSupportsInject(probe.host)) throw new Error("injection fixture lacks its declared capability");
+  const inject = probe.host.inject.bind(probe.host);
+  let afterWait = false;
+  let checks = 0;
+  probe.host.inject = async (request, authorize) => {
+    await Promise.resolve();
+    afterWait = true;
+    authorize?.();
+    return inject(request);
+  };
+  const origin = { kind: "agent", role: "seat-tick" } as const;
+  const { queue, transitions } = injectQueue(probe, { origin }, (_operation, _conversation, observed) => {
+    checks++;
+    expect(observed).toEqual(origin);
+    if (afterWait && denied) throw new StructuredDispatchDeferredError("seat-mcp-unavailable");
+  });
+  await queue.drain();
+  expect(checks).toBeGreaterThanOrEqual(2);
+  expect(probe.injections).toHaveLength(denied ? 0 : 1);
+  expect(transitions.at(-1)).toMatchObject(denied ? { status: "queued", reason: "seat-mcp-unavailable" } : { status: "delivered" });
+  expect(probe.sends).toHaveLength(0);
 });

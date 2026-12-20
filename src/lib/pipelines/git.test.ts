@@ -1,5 +1,6 @@
+import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { cpuPriorityFromEnv } from "../runtime/cpuPriority";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS } from "./controllerArtifacts";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -9,17 +10,57 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 
+import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from "./provisionCheckoutCustody";
 import { readWorktreeProvenance } from "./worktreeProvenance";
-import { commitPipelineStage, currentPipelineRemoteBranchHead, mapReplayPatchLocation, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead } from "./git";
+import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { shortId } from "@/lib/shortIds";
-import { publicationPushBudgetMs } from "./gateBudget";
+import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationPushBudgetMs } from "./gateBudget";
 import { recoverablePublication } from "./publicationHistory";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
+import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
+import { gateAdmissionInterpreter } from "../runtime/gateAdmissionLauncher";
+import { PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../runtime/cpuAdmission";
+
+test("compiled publication preparation recognizes only the resolved canonical entry invocation", () => {
+  const cwd = "/app";
+  const prepare = ["/app/scripts/local-gate.ts", "pre-push", "--publication-prepare"];
+  expect(isPublicationPreparationInvocation("bun", prepare, cwd)).toBe(true);
+  expect(isPublicationPreparationInvocation("bun-container", prepare, cwd)).toBe(true);
+  expect(isPublicationPreparationInvocation(process.execPath, prepare, cwd)).toBe(true);
+  expect(isPublicationPreparationInvocation("bun", ["scripts/local-gate.ts", "pre-push", "--publication-prepare"], cwd)).toBe(true);
+  expect(isPublicationPreparationInvocation("bun", ["install", "--frozen-lockfile"], cwd)).toBe(false);
+  expect(isPublicationPreparationInvocation("bun", ["/app/scripts/local-gate.ts", "pre-push"], cwd)).toBe(false);
+  expect(isPublicationPreparationInvocation("bun", [...prepare, "unexpected"], cwd)).toBe(false);
+});
+
+test("un-pinned publication workers share machine Bun, uv and Go caches after HOME isolation", () => {
+  const machine: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", GOPATH: "/machine/go" };
+  const first = pipelinePublicationHookEnv(machine), second = pipelinePublicationHookEnv(machine);
+  expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
+    GOMODCACHE: "/machine/go/pkg/mod" });
+  expect(second).toEqual(first);
+  const explicit = pipelinePublicationHookEnv({ ...machine, BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go" });
+  expect(explicit).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go" });
+});
+
+test("canonical hook selection appends after scoped App credential configuration", () => {
+  const env: Record<string, string | undefined> = { GIT_CONFIG_COUNT: "3",
+    GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "credential.helper", GIT_CONFIG_VALUE_1: "!fixture-app-credential-helper",
+    GIT_CONFIG_KEY_2: "credential.useHttpPath", GIT_CONFIG_VALUE_2: "true" };
+  expect(appendGitConfigOverride(env, "core.hooksPath", "/app/.githooks")).toBe(true);
+  expect(env).toEqual({ GIT_CONFIG_COUNT: "4",
+    GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "credential.helper", GIT_CONFIG_VALUE_1: "!fixture-app-credential-helper",
+    GIT_CONFIG_KEY_2: "credential.useHttpPath", GIT_CONFIG_VALUE_2: "true",
+    GIT_CONFIG_KEY_3: "core.hooksPath", GIT_CONFIG_VALUE_3: "/app/.githooks" });
+  expect(appendGitConfigOverride({ GIT_CONFIG_COUNT: "65" }, "core.hooksPath", "/app/.githooks")).toBe(false);
+});
 
 test("delivery remote resolution distinguishes absence, read failures and relative push aliases", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-remote-"));
@@ -85,46 +126,70 @@ test("an unpinned base without origin resolves local main without fetching", asy
     await git(root, "-c", "user.name=Fixture", "-c", "user.email=" + ["noreply", "example.invalid"].join("@"), "commit", "-q", "--allow-empty", "-m", "base");
     const head = await git(root, "rev-parse", "HEAD");
     const calls: string[] = [];
-    const result = await resolvePipelineBaseAsync(root, {}, (command, args, cwd, signal) => {
+    const result = await resolvePipelineBaseAsync(root, {}, (command, args, cwd, signal, options) => {
       calls.push([command, ...args].join(" "));
-      return realProvisionExec(command, args, cwd, signal);
+      return realProvisionExec(command, args, cwd, signal, options);
     });
     expect(result).toEqual({ ok: true, baseBranch: "main", baseRef: head });
     expect(calls.some(call => call.includes(" fetch "))).toBe(false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+function publicationChildReachedCloseBarrier(markerExists: boolean, commandFinished: boolean): boolean {
+  return markerExists && !commandFinished;
+}
+
+test("lane-close barrier rejects a publication marker from an expired probe", () => {
+  expect(publicationChildReachedCloseBarrier(true, true)).toBe(false);
+});
+
 test.each(["probe", "push-reply"] as const)("closing a lane during a real publication %s fences its outcome", async (phase) => {
   const box = await publishSandbox();
   const { patchPipeline, defaultPipelinePorts } = await import("./engine");
   const { registerPipelineTick } = await import("./controllerSignal");
-  const restoreTick = registerPipelineTick(async () => {});
-  const head = await box.commit("accepted.txt", "accepted\n");
+  const entered = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
   const bin = path.join(box.root, "bin"); fs.mkdirSync(bin);
-  const entered = path.join(bin, "entered"), released = path.join(bin, "released");
-  const gitBinary = Bun.which("git")!;
+  const enteredPath = path.join(box.root, "publish-entered");
+  const releasedPath = path.join(box.root, "publish-released");
+  const gitBinary = Bun.which("git", { PATH: process.env.PATH });
+  if (!gitBinary) throw new Error("git is unavailable on the sanitized PATH");
   fs.writeFileSync(path.join(bin, "git"), phase === "probe"
     ? '#!/bin/sh\nif [ "$1" = "ls-remote" ]; then touch "$PUBLISH_ENTERED"; while [ ! -f "$PUBLISH_RELEASED" ]; do sleep 0.01; done; fi\nexec "$PUBLISH_GIT" "$@"\n'
     : '#!/bin/sh\nif [ "$1" = "push" ]; then "$PUBLISH_GIT" "$@" || exit $?; touch "$PUBLISH_ENTERED"; while [ ! -f "$PUBLISH_RELEASED" ]; do sleep 0.01; done; exit 0; fi\nexec "$PUBLISH_GIT" "$@"\n', { mode: 0o700 });
-  const previous = { PATH: process.env.PATH, PUBLISH_ENTERED: process.env.PUBLISH_ENTERED, PUBLISH_RELEASED: process.env.PUBLISH_RELEASED, PUBLISH_GIT: process.env.PUBLISH_GIT };
-  Object.assign(process.env, { PATH: `${bin}:${previous.PATH}`, PUBLISH_ENTERED: entered, PUBLISH_RELEASED: released, PUBLISH_GIT: gitBinary });
+  const restoreTick = registerPipelineTick(async () => {});
+  let publicationCommandFinished = false;
+  const exec: ExecPort = async (command, args, cwd, env, options) => {
+    const resultPromise = realExec(command, args, cwd, command === "git" ? {
+      ...env,
+      PATH: `${bin}:${env?.PATH ?? process.env.PATH ?? ""}`,
+      PUBLISH_ENTERED: enteredPath,
+      PUBLISH_RELEASED: releasedPath,
+      PUBLISH_GIT: gitBinary,
+    } : env, options);
+    if (command === "git" && args[0] === (phase === "probe" ? "ls-remote" : "push")) {
+      void Promise.resolve(resultPromise).then(() => { publicationCommandFinished = true; }, () => { publicationCommandFinished = true; });
+      while (!fs.existsSync(enteredPath) && !publicationCommandFinished) await Bun.sleep(5);
+      if (fs.existsSync(enteredPath)) entered.resolve();
+    }
+    return resultPromise;
+  };
   let pending: ReturnType<typeof publishPipelineBranch> | undefined;
   try {
-    pending = publishPipelineBranch(box.subject, realExec, { acceptedSha: head });
-    // Wait for the actual Git boundary. Startup under a busy runner is outside
-    // the publication contract; the test's infrastructure deadline bounds it.
-    let settled = false;
-    void pending.then(() => { settled = true; }, () => { settled = true; });
-    while (!fs.existsSync(entered) && !settled) await Bun.sleep(5);
-    expect(fs.existsSync(entered)).toBe(true);
+    const head = await box.commit("accepted.txt", "accepted\n");
+    pending = publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(await Promise.race([entered.promise.then(() => true), pending.then(() => false)])).toBe(true);
+    // The marker alone is insufficient: an expired probe may create it as it
+    // exits. The child must still be live when the lane-close barrier begins.
+    expect(publicationChildReachedCloseBarrier(fs.existsSync(enteredPath), publicationCommandFinished)).toBe(true);
     const ports = { ...defaultPipelinePorts(), stopStageAgent: async () => ({ outcome: "not-running" as const }), paneAgentAlive: async () => false, stageHostResident: async () => false };
     expect((await patchPipeline(box.subject.id, { action: "close" }, ports)).error).toBeUndefined();
-    fs.writeFileSync(released, "");
+    fs.writeFileSync(releasedPath, "");
     expect(await pending).toMatchObject(phase === "probe" ? { ok: false, error: expect.stringContaining("superseded") }
       : { ok: true, remote: "unreachable", uncertain: true, detail: expect.stringContaining("superseded") });
     expect(findPipelineRecord(box.subject.id)!.state).toBe("closed");
     expect(findPipelineRecord(box.subject.id)!.publishedCommit).not.toBe(head);
-    const remote = await realExec(gitBinary, ["show-ref", "--verify", `refs/heads/${box.subject.branch}`], box.origin);
+    const remote = await realExec("git", ["show-ref", "--verify", `refs/heads/${box.subject.branch}`], box.origin);
     if (phase === "probe") expect(remote.code).not.toBe(0);
     else {
       expect(remote.code).toBe(0);
@@ -133,10 +198,9 @@ test.each(["probe", "push-reply"] as const)("closing a lane during a real public
       expect(findPipelineRecord(box.subject.id)!.delivery!.journal.at(-1)!.reason).toContain("reconcile");
     }
   } finally {
-    fs.writeFileSync(released, "");
+    fs.writeFileSync(releasedPath, "");
     try { await pending; }
     finally {
-      for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
       restoreTick(); fs.rmSync(box.root, { recursive: true, force: true });
     }
   }
@@ -157,6 +221,7 @@ beforeEach(() => {
   previousState = process.env.LLV_STATE_DIR;
   publicationState = fs.mkdtempSync(path.join(os.tmpdir(), "llv-git-state-"));
   process.env.LLV_STATE_DIR = publicationState;
+  seedForgeCommitAccount();
 });
 afterEach(() => {
   closeAgentRegistryForTests();
@@ -190,6 +255,55 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return result.stdout.trim();
 }
 
+async function interruptedCheckoutCustody(repo: string): Promise<ProvisionCheckoutCustody> {
+  return { commonDir: await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), addAdmitted: true,
+    checkpointAlternative: async () => {}, prepareInterruptedIndexRepair: async () => {}, verify: async () => {} };
+}
+
+test("another lane checks out the same repository while the first prepares its hook dependencies", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provision-peer-"));
+  const repo = path.join(root, "repo");
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const runs: Promise<unknown>[] = [];
+  try {
+    fs.mkdirSync(repo);
+    await git(repo, "init", "-b", "main");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "provision-fixture" }));
+    await git(repo, "add", "package.json");
+    expect((await realExec("git", ["commit", "-m", "Seed fixture"], repo, controllerCommitIdentityEnv())).code).toBe(0);
+    const baseRef = await git(repo, "rev-parse", "HEAD");
+    const run = async (id: string, stall: boolean) => {
+      const lane = { ...pipeline(), id, delivery: undefined, publication: "internal" as const,
+        repoDir: repo, worktreeDir: path.join(root, id), baseBranch: "main", branch: "pipeline/" + id, baseRef };
+      const grants: ProvisioningGrant[] = [];
+      const signal = new AbortController().signal;
+      try {
+        const checkout = await tryProvisioningLock(root, "checkout", provisioningStripe(lane.worktreeDir), false, signal, grant => grants.push(grant));
+        const repository = await tryProvisioningLock(root, "repo", provisioningStripe(repo), false, signal, grant => grants.push(grant));
+        if (!checkout || !repository) throw new Error("second checkout could not take its turns");
+        return await provisionPipelineWorktreeAsync(lane, async (command, args, cwd, signal, options) => {
+          if (stall && command === "git" && args[0] === "check-ignore" && cwd === lane.worktreeDir) {
+            entered.resolve();
+            await finish.promise;
+          }
+          return realProvisionExec(command, args, cwd, signal, options);
+        }, signal, repository.close);
+      } finally { for (const grant of grants) grant.close(); }
+    };
+    const first = run("aabbcc01", true); runs.push(first);
+    await Promise.race([entered.promise, first.then(() => { throw new Error("first lane missed dependency setup"); })]);
+    const second = run("aabbcc02", false); runs.push(second);
+    const outcome = await second;
+    expect(outcome).toMatchObject({ ok: true, sha: baseRef });
+    expect(await git(path.join(root, "aabbcc02"), "rev-parse", "HEAD")).toBe(baseRef);
+    finish.resolve();
+    expect(await first).toMatchObject({ ok: true, sha: baseRef });
+  } finally {
+    finish.resolve(); await Promise.allSettled(runs);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 async function isolatedIdentityRepo() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-identity-"));
   const home = path.join(root, "home");
@@ -214,8 +328,8 @@ async function isolatedIdentityRepo() {
   fs.mkdirSync(path.join(repo, ".git", "hooks"), { recursive: true });
   fs.mkdirSync(path.join(repo, ".git", "info"), { recursive: true });
   fs.writeFileSync(path.join(repo, "source.ts"), "export const value = 1;\n");
-  // Existing privacy-bound settlement/reconciliation cases model this
-  // repository through its configuration, independent of its checkout name.
+  // These cases exercise a repository with checked-in privacy checks,
+  // independent of its checkout name.
   fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { "privacy:check": "bun scripts/privacy-publication-gate.ts" } }));
   fs.mkdirSync(path.join(repo, "scripts"));
   fs.writeFileSync(path.join(repo, "scripts/privacy-known-value-fingerprints.json"), "{}");
@@ -340,7 +454,7 @@ for (const advanceRemote of [false, true]) {
     const deliveryBranch = "feature/held-pr";
     try {
       (await git(repo, "config", "user.name", "Fixture"));
-      (await git(repo, "config", "user.email", "noreply"));
+      (await git(repo, "config", "user.email", fixtureNoreply));
       (await git(repo, "config", "commit.gpgSign", "false"));
       (await git(root, "init", "--bare", "--initial-branch=main", origin));
       (await git(repo, "remote", "add", "origin", origin));
@@ -377,7 +491,7 @@ for (const advanceRemote of [false, true]) {
       (await git(subject.worktreeDir, "add", "stage.txt"));
       (await git(subject.worktreeDir, "commit", "-m", "accepted stage"));
       const accepted = (await git(subject.worktreeDir, "rev-parse", "HEAD"));
-      expect(await publishPipelineBranch(subject, realExec, { acceptedSha: accepted })).toEqual({ ok: true, sha: accepted, remote: "published" });
+      expect(await publishPipelineBranch(subject, realExec, { acceptedSha: accepted })).toMatchObject({ ok: true, sha: accepted, remote: "published" });
       expect((await git(repo, "ls-remote", "--heads", "origin", subject.delivery!.target.branch)).split(/\s+/)[0]).toBe(accepted);
       expect((await git(repo, "ls-remote", "--heads", "origin", `refs/heads/${subject.branch}`))).toBe("");
       // The remote can advance after publication's head probe and before push.
@@ -388,12 +502,12 @@ for (const advanceRemote of [false, true]) {
       (await git(subject.worktreeDir, "commit", "--allow-empty", "-m", "next accepted stage"));
       const localNext = (await git(subject.worktreeDir, "rev-parse", "HEAD"));
       let raced = false;
-      const racing: ExecPort = async (command, args, cwd) => {
+      const racing: ExecPort = async (command, args, cwd, env, options) => {
         if (command === "git" && args[0] === "push") {
           raced = true;
           (await git(writer, "push", "origin", deliveryBranch));
         }
-        return (await realExec(command, args, cwd));
+        return (await realExec(command, args, cwd, env, options));
       };
       const refused = await publishPipelineBranch(subject, racing, { acceptedSha: localNext });
       expect(raced).toBe(true);
@@ -414,7 +528,7 @@ for (const held of [false, true]) {
     const { root, repo } = (await isolatedIdentityRepo());
     try {
       (await git(repo, "config", "user.name", "Fixture"));
-      (await git(repo, "config", "user.email", "noreply"));
+      (await git(repo, "config", "user.email", fixtureNoreply));
       (await git(repo, "config", "commit.gpgSign", "false"));
       const origin = path.join(root, "origin.git");
       (await git(root, "init", "--bare", "--initial-branch=main", origin));
@@ -557,10 +671,10 @@ test("backup creation is repeatable after checkout failure and never overwrites 
   const { root, repo, subject, local } = (await deliveryProvisionFixture());
   try {
     savePipelines([subject]);
-    const failed = await provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal) =>
+    const failed = await provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal, options) =>
       args[0] === "worktree" && args[1] === "add"
         ? { code: 1, stdout: "", stderr: "injected checkout failure" }
-        : (await realProvisionExec(command, args, cwd, signal)));
+        : (await realProvisionExec(command, args, cwd, signal, options)));
     expect(failed).toMatchObject({ ok: false, preservedLocalRef: { sha: local } });
     const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec);
     expect(retry).toMatchObject({ ok: true, sha: subject.baseRef, preservedLocalRef: failed.preservedLocalRef });
@@ -830,6 +944,44 @@ test("async Git fetch and checkout pin a real advanced remote and adopt only tha
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test.each(["direct", "provision"] as const)("portable base consumers fetch without timeout utilities and preserve pinned and failed outcomes: %s", async port => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "portable-base-"));
+  try {
+    const origin = path.join(root, "origin.git"), source = path.join(root, "source"), bin = path.join(root, "bin");
+    await git(root, "init", "--bare", "--initial-branch=main", origin);
+    await git(root, "clone", origin, source);
+    await git(source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "--allow-empty", "-m", "base");
+    await git(source, "push", "origin", "main");
+    const head = await git(source, "rev-parse", "HEAD");
+    fs.mkdirSync(bin);
+    // Use the PATH sanitized by the test preload, since Bun.which defaults to the startup PATH.
+    fs.symlinkSync(Bun.which("git", { PATH: process.env.PATH })!, path.join(bin, "git"));
+    expect(Bun.which("timeout", { PATH: bin })).toBeNull();
+    expect(Bun.which("gtimeout", { PATH: bin })).toBeNull();
+    const calls: Array<{ command: string; args: string[]; timeoutMs?: number }> = [];
+    const direct: ExecPort = (command, args, cwd, env, options) => {
+      calls.push({ command, args, timeoutMs: options?.timeoutMs });
+      return realExec(command, args, cwd, { ...env, PATH: bin }, options);
+    };
+    const provision: import("./git").ProvisionExecPort = async (command, args, cwd, signal, options) =>
+      await direct(command, args, cwd, options?.env, { ...options, signal });
+    const resolve = (input: { baseRef?: string }) => port === "direct"
+      ? resolvePipelineBase(source, input, direct) : resolvePipelineBaseAsync(source, input, provision);
+    calls.length = 0;
+    expect(await resolve({})).toEqual({ ok: true, baseBranch: "main", baseRef: head });
+    expect(calls.filter(call => call.args[0] === "fetch")).toEqual([{
+      command: "git", args: ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], timeoutMs: 60_000,
+    }]);
+    calls.length = 0;
+    expect(await resolve({ baseRef: head })).toEqual({ ok: true, baseBranch: "main", baseRef: head });
+    expect(calls.some(call => call.args[0] === "fetch")).toBe(false);
+    await git(source, "remote", "set-url", "origin", path.join(root, "absent.git"));
+    expect(await resolve({})).toMatchObject({ ok: false, error: expect.stringContaining("fetching origin/main:") });
+    fs.unlinkSync(path.join(bin, "git"));
+    expect(await resolve({})).toMatchObject({ ok: false, error: expect.stringContaining("git") });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("async exec reports launch errors, pre-abort, and a killed timeout without continuing", async () => {
   expect((await realProvisionExec("missing-provision-command", [], publicationState)).code).not.toBe(0);
   const abort = new AbortController();
@@ -839,10 +991,11 @@ test("async exec reports launch errors, pre-abort, and a killed timeout without 
   expect(result.stderr).toBe("command cancelled");
   expect(fs.existsSync(marker)).toBe(false);
   const calls: string[] = [];
-  const base = await resolvePipelineBaseAsync(publicationState, {}, async (command, args, cwd) => {
+  const base = await resolvePipelineBaseAsync(publicationState, {}, async (command, args, cwd, signal, options) => {
     if (command === "git" && args[0] === "remote") return { code: 0, stdout: "https://example.invalid/repo.git", stderr: "" };
     calls.push(args.join(" "));
-    return (await realProvisionExec(command, [args[0]!, "0.05s", process.execPath, "-e", "setTimeout(() => {}, 5000)"], cwd));
+    expect(options?.timeoutMs).toBe(60_000);
+    return (await realProvisionExec(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], cwd, signal, { ...options, timeoutMs: 50 }));
   });
   expect(base).toEqual({ ok: false, error: "fetching origin/main: git fetch timed out after 60s" });
   expect(calls).toHaveLength(1);
@@ -865,13 +1018,13 @@ for (const interruption of ["timeout", "cancellation"] as const) {
       (await git(source, "config", "filter.slow.smudge", `printf ready > '${marker}'; sleep 120; cat`));
       (await git(source, "config", "filter.slow.required", "true"));
       const subject = { ...pipeline(), repoDir: source, worktreeDir: path.join(root, "lane"), baseBranch: "main", baseRef: (await git(source, "rev-parse", "HEAD")) };
-      pending = provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal) => {
+      pending = provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal, options) => {
         // Exercise a real killed checkout without making this regression wait
         // sixty seconds. All probes still use the production asynchronous port.
         if (interruption === "timeout" && args[0] === "worktree" && args[1] === "add") {
-          return (await realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal));
+          return (await realProvisionExec(command, args, cwd, signal, { ...options, timeoutMs: 500 }));
         }
-        return (await realProvisionExec(command, args, cwd, signal));
+        return (await realProvisionExec(command, args, cwd, signal, options));
       }, abort.signal);
       for (let attempt = 0; attempt < 200 && !fs.existsSync(marker); attempt += 1) await Bun.sleep(10);
       expect(fs.existsSync(marker)).toBe(true);
@@ -886,7 +1039,7 @@ for (const interruption of ["timeout", "cancellation"] as const) {
       // No Git process is left on the checkout: the retry does what the killed add had left to do.
       (await git(source, "config", "filter.slow.smudge", "cat"));
       (await git(source, "config", "filter.slow.clean", "cat"));
-      const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec);
+      const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source));
       expect(retry).toEqual({ ok: true, sha: subject.baseRef, baseBranch: "main" });
       expect(fs.readFileSync(path.join(subject.worktreeDir, "tracked.txt"), "utf8")).toBe("complete file\n");
       expect(fs.readFileSync(path.join(subject.worktreeDir, "keep.txt"), "utf8")).toBe("preserve partial checkout\n");
@@ -919,9 +1072,9 @@ test("interrupted checkout recovery preserves whitespace paths and symlinks acro
     (await git(source, "config", "filter.slow.smudge", `printf ready > '${marker}'; sleep 120; cat`));
     (await git(source, "config", "filter.slow.required", "true"));
     const subject = { ...pipeline(), repoDir: source, worktreeDir: path.join(root, "lane"), baseBranch: "main", baseRef: (await git(source, "rev-parse", "HEAD")) };
-    const interrupted = await provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal) => {
-      if (args[0] === "worktree" && args[1] === "add") return (await realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal));
-      return (await realProvisionExec(command, args, cwd, signal));
+    const interrupted = await provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal, options) => {
+      if (args[0] === "worktree" && args[1] === "add") return (await realProvisionExec(command, args, cwd, signal, { ...options, timeoutMs: 500 }));
+      return (await realProvisionExec(command, args, cwd, signal, options));
     });
     expect(interrupted.ok).toBe(false);
     expect(fs.existsSync(marker)).toBe(true);
@@ -930,7 +1083,7 @@ test("interrupted checkout recovery preserves whitespace paths and symlinks acro
     (await git(source, "config", "filter.slow.smudge", "cat"));
     (await git(source, "config", "filter.slow.clean", "cat"));
 
-    const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec);
+    const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source));
 
     expect(retry).toEqual({ ok: true, sha: subject.baseRef, baseBranch: "main" });
     expect(fs.readFileSync(path.join(subject.worktreeDir, "my file.txt"), "utf8")).toBe("space path content\n");
@@ -957,9 +1110,9 @@ test("interrupted checkout recovery rejects and preserves a changed tracked syml
     (await git(source, "config", "filter.slow.smudge", `printf ready > '${marker}'; sleep 120; cat`));
     (await git(source, "config", "filter.slow.required", "true"));
     const subject = { ...pipeline(), repoDir: source, worktreeDir: path.join(root, "lane"), baseBranch: "main", baseRef: (await git(source, "rev-parse", "HEAD")) };
-    const interrupted = await provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal) => {
-      if (args[0] === "worktree" && args[1] === "add") return (await realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal));
-      return (await realProvisionExec(command, args, cwd, signal));
+    const interrupted = await provisionPipelineWorktreeAsync(subject, async (command, args, cwd, signal, options) => {
+      if (args[0] === "worktree" && args[1] === "add") return (await realProvisionExec(command, args, cwd, signal, { ...options, timeoutMs: 500 }));
+      return (await realProvisionExec(command, args, cwd, signal, options));
     });
     expect(interrupted.ok).toBe(false);
     expect(fs.existsSync(marker)).toBe(true);
@@ -968,7 +1121,7 @@ test("interrupted checkout recovery rejects and preserves a changed tracked syml
     (await git(source, "config", "filter.slow.smudge", "cat"));
     (await git(source, "config", "filter.slow.clean", "cat"));
 
-    const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec);
+    const retry = await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source));
 
     expect(retry).toMatchObject({ ok: false, error: "the interrupted pipeline checkout contains a modified tracked path (link); preserve it, move it aside, then retry-stage" });
     expect(fs.readlinkSync(path.join(subject.worktreeDir, "link"))).toBe("changed-target");
@@ -984,24 +1137,24 @@ test("async adoption preserves untracked files and edits made after its safety s
   (await git(source, "add", "."));
   (await git(source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "-c", "commit.gpgSign=false", "commit", "-m", "base"));
   const subject = { ...pipeline(), repoDir: source, worktreeDir: path.join(publicationState, "lane"), baseBranch: "main", baseRef: (await git(source, "rev-parse", "HEAD")) };
-  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec)).ok).toBe(true);
+  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source))).ok).toBe(true);
   fs.writeFileSync(path.join(subject.worktreeDir, "keep.txt"), "preserve\n");
   (await git(source, "worktree", "lock", "--reason", "initializing", subject.worktreeDir));
-  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec)).ok).toBe(true);
+  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source))).ok).toBe(true);
   expect((await git(source, "worktree", "list", "--porcelain"))).not.toContain("locked");
   (await git(source, "worktree", "lock", "--reason", "initializing", subject.worktreeDir));
   const tracked = path.join(subject.worktreeDir, "tracked.txt");
   const changedAfterScan = "concurrent operator edit\n";
   let injected = false;
-  const racingExec = async (command: string, args: string[], cwd: string, signal?: AbortSignal) => {
-    const result = await realProvisionExec(command, args, cwd, signal);
+  const racingExec: import("./git").ProvisionExecPort = async (command, args, cwd, signal, options) => {
+    const result = await realProvisionExec(command, args, cwd, signal, options);
     if (!injected && command === "git" && args[0] === "rev-parse" && args.includes("--git-dir")) {
       injected = true;
       fs.writeFileSync(tracked, changedAfterScan);
     }
     return result;
   };
-  const recovered = await provisionPipelineWorktreeAsync(subject, racingExec);
+  const recovered = await provisionPipelineWorktreeAsync(subject, racingExec, undefined, undefined, await interruptedCheckoutCustody(source));
   expect(injected).toBe(true);
   expect(recovered.ok).toBe(false);
   expect(fs.readFileSync(tracked, "utf8")).toBe(changedAfterScan);
@@ -1009,10 +1162,44 @@ test("async adoption preserves untracked files and edits made after its safety s
   fs.writeFileSync(tracked, "complete file\n");
   (await git(source, "worktree", "unlock", subject.worktreeDir));
   (await git(source, "worktree", "lock", "--reason", "preserve checkout", subject.worktreeDir));
-  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec)).ok).toBe(true);
+  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source))).ok).toBe(true);
   fs.unlinkSync(path.join(subject.worktreeDir, "tracked.txt"));
   expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec)).ok).toBe(false);
   expect(fs.readFileSync(path.join(subject.worktreeDir, "keep.txt"), "utf8")).toBe("preserve\n");
+});
+
+test("checkout receipt refuses staged changes even when the tracked worktree matches HEAD", async () => {
+  const origin = path.join(publicationState, "staged-index-origin.git");
+  const source = path.join(publicationState, "staged-index-source");
+  await git(publicationState, "init", "--bare", "--initial-branch=main", origin);
+  await git(publicationState, "clone", origin, source);
+  await git(source, "config", "user.name", "Fixture");
+  await git(source, "config", "user.email", "noreply@example.invalid");
+  fs.writeFileSync(path.join(source, "tracked.txt"), "base bytes\n");
+  await git(source, "add", ".");
+  await git(source, "commit", "-m", "base");
+  await git(source, "push", "origin", "main");
+  const head = await git(source, "rev-parse", "HEAD");
+  const subject = { ...pipeline(), repoDir: source, worktreeDir: path.join(publicationState, "staged-index-lane"), baseBranch: "main", baseRef: head };
+  subject.delivery!.target.remote = origin;
+  await provisionPipelineWorktreeAsync(subject, realProvisionExec);
+  await git(subject.worktreeDir, "config", "user.name", "Fixture");
+  await git(subject.worktreeDir, "config", "user.email", "noreply@example.invalid");
+  fs.writeFileSync(path.join(subject.worktreeDir, "tracked.txt"), "staged bytes\n");
+  await git(subject.worktreeDir, "add", "tracked.txt");
+  fs.writeFileSync(path.join(subject.worktreeDir, "tracked.txt"), "base bytes\n");
+  const commonDir = await git(source, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  let adds = 0;
+  const exec: import("./git").ProvisionExecPort = async (command, args, cwd, signal, options) => {
+    if (args[0] === "worktree" && args[1] === "add") adds++;
+    return realProvisionExec(command, args, cwd, signal, options);
+  };
+  expect(await verifyProvisioningCheckoutReceipt(subject, {
+    branch: subject.branch, deliveryBranch: subject.branch, start: head, expectedHead: head, reuseBranch: true,
+  }, commonDir, exec, new AbortController().signal)).toBe(false);
+  expect(fs.readFileSync(path.join(subject.worktreeDir, "tracked.txt"), "utf8")).toBe("base bytes\n");
+  expect(await git(subject.worktreeDir, "show", ":tracked.txt")).toBe("staged bytes");
+  expect(adds).toBe(0);
 });
 
 test.skipIf(process.platform === "win32")("an initialization a live Git process still holds is left alone and reported as held (#2176)", async () => {
@@ -1023,7 +1210,7 @@ test.skipIf(process.platform === "win32")("an initialization a live Git process 
   (await git(source, "add", "."));
   (await git(source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "-c", "commit.gpgSign=false", "commit", "-m", "base"));
   const subject = { ...pipeline(), repoDir: source, worktreeDir: path.join(publicationState, "lane"), baseBranch: "main", baseRef: (await git(source, "rev-parse", "HEAD")) };
-  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec)).ok).toBe(true);
+  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source))).ok).toBe(true);
   (await git(source, "worktree", "lock", "--reason", "initializing", subject.worktreeDir));
   fs.unlinkSync(path.join(subject.worktreeDir, "tracked.txt"));
   // A Git process still working inside the checkout, as a slow add's checkout would be.
@@ -1035,7 +1222,7 @@ test.skipIf(process.platform === "win32")("an initialization a live Git process 
     expect((await git(source, "worktree", "list", "--porcelain"))).toContain("locked initializing");
     expect(fs.existsSync(path.join(subject.worktreeDir, "tracked.txt"))).toBe(false);
   } finally { owner.kill("SIGKILL"); await owner.exited; }
-  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec)).ok).toBe(true);
+  expect((await provisionPipelineWorktreeAsync(subject, realProvisionExec, undefined, undefined, await interruptedCheckoutCustody(source))).ok).toBe(true);
   expect(fs.readFileSync(path.join(subject.worktreeDir, "tracked.txt"), "utf8")).toBe("complete file\n");
 });
 
@@ -1050,7 +1237,7 @@ test("default base fetches and resolves origin/main without inspecting a dirty s
 
   expect((await resolvePipelineBase("/repo", {}, exec))).toEqual({ ok: true, baseBranch: "main", baseRef: expectedBase });
   expect(calls).toEqual([
-    "timeout --signal=KILL 60s git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main",
+    "git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main",
     "git rev-parse --verify --end-of-options origin/main^{commit}",
   ]);
 });
@@ -1059,11 +1246,11 @@ test("a base fetch the network never answers is killed at its bound and reported
   const calls: string[] = [];
   const exec: ExecPort = (command, args) => {
     calls.push(`${command} ${args.join(" ")}`);
-    return command === "timeout" ? { code: null, stdout: "", stderr: "", signal: "SIGKILL" } : { code: 0, stdout: `${"a".repeat(40)}\n`, stderr: "" };
+    return command === "git" && args[0] === "fetch" ? { code: null, stdout: "", stderr: "", signal: "SIGKILL" } : { code: 0, stdout: `${"a".repeat(40)}\n`, stderr: "" };
   };
 
   expect((await resolvePipelineBase("/repo", {}, exec))).toEqual({ ok: false, error: "fetching origin/main: git fetch timed out after 60s" });
-  expect(calls).toEqual(["timeout --signal=KILL 60s git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main"]);
+  expect(calls).toEqual(["git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main"]);
 });
 
 test("an explicit base resolves to an exact SHA without fetching", async () => {
@@ -1708,9 +1895,8 @@ test("read-only declared output commits with no host Git identity and leaves con
     const result = (await commitPipelineStage(subject, "audit", false, box.exec, ["reports/audit.md"]));
     expect(result.ok).toBe(true);
     expect((await box.run("show", "--name-only", "--format=", "HEAD"))).toBe("reports/audit.md");
-    const fallbackEmail = ["noreply", "delegatus.invalid"].join("@");
     expect((await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce"))).toBe(
-      ["Delegatus", fallbackEmail, "Delegatus", fallbackEmail].join("\n"),
+      [fixtureForgeAccount.login, fixtureNoreply, fixtureForgeAccount.login, fixtureNoreply].join("\n"),
     );
     expect((await box.exec("git", ["config", "--local", "--get", "user.name"], box.repo)).code).not.toBe(0);
     expect((await box.exec("git", ["config", "--local", "--get", "user.email"], box.repo)).code).not.toBe(0);
@@ -1719,7 +1905,7 @@ test("read-only declared output commits with no host Git identity and leaves con
   }
 });
 
-test.each([false, true])("read-only output uses the controller identity despite personal Git config (role-specific: %s) and passes publication", async (roleSpecific) => {
+test.each([false, true])("read-only output uses owner noreply despite personal Git config (role-specific: %s) and passes publication", async (roleSpecific) => {
   const box = (await isolatedIdentityRepo());
   try {
 
@@ -1740,9 +1926,8 @@ test.each([false, true])("read-only output uses the controller identity despite 
     fs.writeFileSync(path.join(box.repo, "reports", "audit.md"), "audited\n");
 
     expect((await commitPipelineStage(subject, "audit", false, box.exec, ["reports/audit.md"])).ok).toBe(true);
-    const controllerEmail = ["noreply", "delegatus.invalid"].join("@");
     expect((await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce"))).toBe(
-      ["Delegatus", controllerEmail, "Delegatus", controllerEmail].join("\n"),
+      ["Configured Test", fixtureNoreply, "Configured Test", fixtureNoreply].join("\n"),
     );
     expect((await box.run("config", "--local", "--get", "user.email"))).toBe(email);
     expect((await box.run("config", "--local", "--get", "user.name"))).toBe("Configured Test");
@@ -1772,9 +1957,8 @@ test("controller stage commit overrides inherited identities and leaves agent co
     subject.worktreeDir = box.repo;
 
     expect((await commitPipelineStage(subject, "build", true, box.exec)).ok).toBe(true);
-    const controllerEmail = ["noreply", "delegatus.invalid"].join("@");
     expect((await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce"))).toBe(
-      ["Delegatus", controllerEmail, "Delegatus", controllerEmail].join("\n"),
+      [fixtureForgeAccount.login, fixtureNoreply, fixtureForgeAccount.login, fixtureNoreply].join("\n"),
     );
     (await box.run("commit", "--allow-empty", "-m", "agent work"));
     expect((await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce"))).toBe(
@@ -2136,6 +2320,201 @@ async function publishSandbox(withOrigin = true): Promise<PublishSandbox> {
   };
 }
 
+test.each(["author", "committer", "name", "quoted mailbox", "forge single parent", "policy added by lane"] as const)(
+  "publication refuses an inadmissible %s identity before a push", async kind => {
+    const box = await publishSandbox();
+    try {
+      const personal = ["person", "example.invalid"].join("@");
+      const commit = async (identity: Partial<NodeJS.ProcessEnv>) => {
+        const cwd = box.subject.worktreeDir;
+        expect(await realExec("git", ["commit", "--allow-empty", "-m", "new work"], cwd,
+          { ...controllerCommitIdentityEnv(), ...identity })).toMatchObject({ code: 0 });
+        return git(cwd, "rev-parse", "HEAD");
+      };
+      if (kind === "policy added by lane") {
+        const cwd = box.subject.worktreeDir;
+        fs.mkdirSync(path.join(cwd, "scripts"));
+        fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ scripts: { "privacy:check": "bun scripts/privacy-publication-gate.ts" } }));
+        fs.writeFileSync(path.join(cwd, "scripts/privacy-known-value-fingerprints.json"), "{}");
+        await git(cwd, "add", "package.json", "scripts");
+      }
+      const identity: Partial<NodeJS.ProcessEnv> = kind === "name" ? { GIT_AUTHOR_NAME: `Person (${personal})` }
+        : kind === "committer" ? { GIT_COMMITTER_EMAIL: personal }
+        : kind === "forge single parent" ? { GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@") }
+        : kind === "quoted mailbox" ? { GIT_AUTHOR_EMAIL: ['"fixture"', "users.noreply.github.com"].join("@") }
+        : { GIT_AUTHOR_EMAIL: personal };
+      const sha = await commit(identity);
+      const field = kind === "forge single parent" || kind === "committer" ? "committer" : "author";
+      const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: sha });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`${shortId(sha)} ${field} identity`) });
+      expect(JSON.stringify(result)).not.toContain(personal);
+      expect(await box.originHead()).toBe("");
+    } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+test("publication excludes the remote base and lane tips and admits a forge committer on a merge", async () => {
+  const box = await publishSandbox();
+  try {
+    const branch = box.subject.delivery!.target.branch;
+    const cwd = box.subject.worktreeDir;
+    const personal = ["person", "example.invalid"].join("@");
+    for (const [repo, ref] of [[box.repo, "refs/heads/main"], [cwd, branch]]) {
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "already published"], repo,
+        { ...controllerCommitIdentityEnv(), GIT_AUTHOR_EMAIL: personal, GIT_COMMITTER_EMAIL: personal })).toMatchObject({ code: 0 });
+      await git(repo, "push", "origin", `HEAD:${ref}`);
+    }
+    const upperCaseHost = fixtureNoreply.split("@").map((part, index) => index === 1 ? part.toUpperCase() : part).join("@");
+    const upstream = await git(box.repo, "rev-parse", "HEAD");
+    expect(await realExec("git", ["merge", "--no-ff", "-m", "merge upstream", upstream], cwd, {
+      GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: upperCaseHost,
+      GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+    })).toMatchObject({ code: 0 });
+    const sha = await git(cwd, "rev-parse", "HEAD");
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: sha })).toMatchObject({ ok: true, remote: "published", sha });
+    expect(await box.originHead()).toBe(sha);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+/** A lane based on a side branch merges main, which carries a forge squash
+    commit: its committer is the forge's own noreply mailbox on one parent. */
+async function sideBranchLaneMergingMain(box: Awaited<ReturnType<typeof publishSandbox>>) {
+  const cwd = box.subject.worktreeDir;
+  await git(box.repo, "push", "origin", "main:refs/heads/pipeline/side");
+  box.subject.baseBranch = "pipeline/side";
+  savePipelines([box.subject]);
+  expect(await realExec("git", ["commit", "--allow-empty", "-m", "squash merge on main"], box.repo, {
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: fixtureNoreply,
+    GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+  })).toMatchObject({ code: 0 });
+  const squash = await git(box.repo, "rev-parse", "HEAD");
+  await git(box.repo, "push", "origin", "main");
+  expect(await realExec("git", ["merge", "--no-ff", "-m", "merge main", squash], cwd, controllerCommitIdentityEnv()))
+    .toMatchObject({ code: 0 });
+  return squash;
+}
+
+test.each(["merged tip", "main moved on"] as const)("a side-branch lane that merges main publishes past a forge squash commit (%s)", async layout => {
+  const box = await publishSandbox();
+  try {
+    const squash = await sideBranchLaneMergingMain(box);
+    if (layout === "main moved on") {
+      // The remote's default branch moved on from another clone, so its tip
+      // is not in the lane's object database until publication fetches it.
+      const other = path.join(box.root, "other");
+      await git(box.root, "clone", "-q", box.origin, other);
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "later squash on main"], other, {
+        GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: fixtureNoreply,
+        GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+      })).toMatchObject({ code: 0 });
+      const later = await git(other, "rev-parse", "HEAD");
+      await git(other, "push", "origin", "main");
+      expect((await realExec("git", ["cat-file", "-e", `${later}^{commit}`], box.subject.worktreeDir)).code).not.toBe(0);
+    }
+    const accepted = await box.commit("lane.txt", "lane work\n");
+    expect(await git(box.subject.worktreeDir, "merge-base", "--is-ancestor", squash, accepted)).toBe("");
+    const calls: string[] = [];
+    const recorded: ExecPort = (command, args, cwd, env, options) => {
+      calls.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, recorded, { acceptedSha: accepted }))
+      .toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(await box.originHead()).toBe(accepted);
+    expect(calls.filter(call => call.includes("ls-remote --symref"))).toHaveLength(1);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each(["personal author", "forge single parent", "default branch unreadable"] as const)(
+  "a side-branch lane that merges main still has its own commits checked (%s)", async kind => {
+    const box = await publishSandbox();
+    try {
+      const squash = await sideBranchLaneMergingMain(box);
+      const personal = ["person", "example.invalid"].join("@");
+      const identity: Partial<NodeJS.ProcessEnv> = kind === "personal author" ? { GIT_AUTHOR_EMAIL: personal }
+        : kind === "forge single parent" ? { GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@") } : {};
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "lane work"], box.subject.worktreeDir,
+        { ...controllerCommitIdentityEnv(), ...identity })).toMatchObject({ code: 0 });
+      const accepted = await git(box.subject.worktreeDir, "rev-parse", "HEAD");
+      // A default branch that cannot be read leaves its commits in the range.
+      const routed: ExecPort = async (command, args, cwd, env, options) =>
+        kind === "default branch unreadable" && command === "git" && args[0] === "ls-remote" && args[1] === "--symref"
+          ? { code: 128, stdout: "", stderr: "remote unavailable" }
+          : realExec(command, args, cwd, env, options);
+      const refused = kind === "default branch unreadable" ? squash : accepted;
+      const field = kind === "personal author" ? "author" : "committer";
+      const result = await publishPipelineBranch(box.subject, routed, { acceptedSha: accepted });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`${shortId(refused)} ${field} identity`) });
+      expect(JSON.stringify(result)).not.toContain(personal);
+      expect(await box.originHead()).toBe("");
+    } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+test("a lane on the default branch reads no default-branch tip at publication", async () => {
+  const box = await publishSandbox();
+  try {
+    const accepted = await box.commit("lane.txt", "lane work\n");
+    const calls: string[] = [];
+    const recorded: ExecPort = (command, args, cwd, env, options) => {
+      calls.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, recorded, { acceptedSha: accepted }))
+      .toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(calls.filter(call => call.includes(" ls-remote ")).every(call => call.startsWith("git ls-remote --heads "))).toBe(true);
+    expect(calls.filter(call => call.includes("--symref"))).toEqual([]);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each(["stale fork base", "missing fork base"] as const)("fork publication proves inherited identity history from the verified PR base (%s)", async forkState => {
+  const box = await publishSandbox();
+  try {
+    const personal = ["person", "example.invalid"].join("@");
+    const upstreamCommit = await realExec("git", ["commit", "--allow-empty", "-m", "upstream history"], box.repo, {
+      GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: personal, GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: personal,
+    });
+    expect(upstreamCommit.code, upstreamCommit.stderr).toBe(0);
+    const upstreamBase = await git(box.repo, "rev-parse", "HEAD");
+    await git(box.subject.worktreeDir, "merge", "--ff-only", upstreamBase);
+    box.subject.baseRef = upstreamBase;
+    box.subject.delivery!.target.repository = "verified-owner/fork";
+    box.subject.delivery!.target.prRepository = "verified-owner/upstream";
+    savePipelines([box.subject]);
+    if (forkState === "missing fork base") await git(box.origin, "update-ref", "-d", "refs/heads/main");
+    const accepted = await box.commit("lane.txt", "safe lane content\n");
+    const upstreamUrl = "https://github.com/verified-owner/upstream.git";
+    let readVerifiedBase = false;
+    const routed: ExecPort = async (command, args, cwd, env, options) => {
+      if (command === "git" && args[0] === "ls-remote" && args[2] === upstreamUrl) {
+        readVerifiedBase = true;
+        return { code: 0, stdout: `${upstreamBase}\trefs/heads/main\n`, stderr: "" };
+      }
+      return realExec(command, args, cwd, env, options);
+    };
+    const result = await publishPipelineBranch(box.subject, routed, { acceptedSha: accepted });
+    expect(readVerifiedBase).toBe(true);
+    expect(result).toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(await box.originHead()).toBe(accepted);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each([false, true])("publication without a GitHub account refuses even a safe commit (privacy policy: %s)", async privacy => {
+  const box = await publishSandbox();
+  try {
+    if (privacy) {
+      const cwd = box.subject.worktreeDir;
+      fs.mkdirSync(path.join(cwd, "scripts"));
+      fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ scripts: { "privacy:check": "bun scripts/privacy-publication-gate.ts" } }));
+      fs.writeFileSync(path.join(cwd, "scripts/privacy-known-value-fingerprints.json"), "{}");
+    }
+    const sha = await box.commit("change.txt", "accepted work\n");
+    fs.unlinkSync(path.join(publicationState, "forge-commit-account.json"));
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: sha })).toMatchObject({
+      ok: false, error: expect.stringContaining("gh auth login --hostname github.com"),
+    });
+    expect(await box.originHead()).toBe("");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test.each(["pure", "assertion", "privacy", "started", "cleanup"] as const)("admission recovery classifies both streams before redaction: %s", async kind => {
   const box = await publishSandbox();
   try {
@@ -2173,6 +2552,283 @@ test.each(["pure", "assertion", "privacy", "started", "cleanup"] as const)("admi
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 }, 60_000);
 
+test.each([1, 3] as const)("capability %i uses its own publication path and lands one push", async capability => {
+  const box = await publishSandbox();
+  const execPath = process.execPath;
+  const { CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS } = process.env;
+  const ledger = path.join(box.root, "privacy-wait");
+  const acquireSlot = capability === 3 ? installedPrivacyAdmission() : undefined;
+  let owner: PublicationPrivacySlot | undefined;
+  let watcher: fs.FSWatcher | undefined;
+  let observedWait = false;
+  const inheritedReceipt = process.env.LLV_GATE_PUBLICATION_RECEIPT;
+  const inheritedBun = process.env.LLV_GATE_BUN;
+  const containerRuntime = "/usr/local/bin/bun-container";
+  try {
+    delete process.env.CI;
+    process.env.LLV_GATE_LOCK_DIR = path.join(box.root, "locks");
+    fs.mkdirSync(ledger);
+    const scripts = path.join(box.subject.worktreeDir, "scripts");
+    fs.mkdirSync(scripts);
+    fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0, publicationRunnerRoute: 1 }));
+    fs.writeFileSync(path.join(box.subject.worktreeDir, "package.json"), "{}\n");
+    fs.writeFileSync(path.join(box.subject.worktreeDir, "bun.lock"), "{}\n");
+    const head = await box.commit("change.txt", "accepted work\n");
+    expect(fs.existsSync(path.join(box.subject.worktreeDir, "node_modules"))).toBeFalse();
+    const runtime = capability === 3 ? containerRuntime : "bun";
+    const installs: string[] = [];
+    const preparations: string[] = [];
+    const pushes: number[] = [];
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (args[0] === "install") {
+        installs.push(command);
+        expect(cwd).toBe(box.subject.worktreeDir);
+        expect(args).toEqual(["install", "--frozen-lockfile", "--backend=copyfile"]);
+        expect(options?.inheritFd).toEqual(expect.any(Number));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "scripts/local-gate.ts" && args[2] === "--publication-prepare") {
+        expect(installs).toEqual([runtime]);
+        preparations.push(command);
+        if (capability === 3 && process.platform === "linux") {
+          expect(gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
+          expect(fs.readFileSync(env!.LLV_GATE_BUN!, "utf8")).toContain(`exec '${containerRuntime}'`);
+        }
+        if (acquireSlot) {
+          owner = await acquireSlot();
+          process.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
+          watcher = fs.watch(ledger, () => {
+            if (!owner || !fs.readdirSync(ledger).some(file => file.endsWith(".json"))) return;
+            observedWait = true;
+            owner.release();
+            owner = undefined;
+          });
+        }
+        writePublicationCheckReceipt(env!.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(env!), "a".repeat(64), {}, 1, 123_456);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (command === "git" && args[0] === "push") {
+        expect(observedWait).toBe(Boolean(acquireSlot));
+        expect(env?.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED).toBe(acquireSlot ? "1" : undefined);
+        pushes.push(options?.timeoutMs ?? 0);
+      }
+      return realExec(command, args, cwd, env, options);
+    };
+    process.execPath = containerRuntime;
+    delete process.env.LLV_GATE_BUN;
+    process.env.LLV_GATE_PUBLICATION_RECEIPT = path.join(box.root, "inherited.json");
+    const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(result).toMatchObject({ ok: true, sha: head, remote: "published", phaseTimings: { checksMs: 1, peakRssBytes: 123_456 } });
+    expect(findPipelineRecord(box.subject.id)?.delivery?.journal.at(-1)?.reason).toContain("peak RSS=123456B");
+    expect(preparations).toEqual([runtime]);
+    expect(pushes).toEqual([(capability === 3 ? PUBLICATION_TRANSPORT_HOOK_MS : PUBLICATION_TRANSPORT_MS) + PUBLICATION_PACK_MARGIN_MS]);
+    expect(await box.originHead()).toBe(head);
+  } finally {
+    watcher?.close();
+    owner?.release();
+    for (const [name, value] of Object.entries({ CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    if (inheritedReceipt === undefined) delete process.env.LLV_GATE_PUBLICATION_RECEIPT;
+    else process.env.LLV_GATE_PUBLICATION_RECEIPT = inheritedReceipt;
+    if (inheritedBun === undefined) delete process.env.LLV_GATE_BUN;
+    else process.env.LLV_GATE_BUN = inheritedBun;
+    process.execPath = execPath;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("the Viewer records the publication preparer it launches while it runs and removes the record after", async () => {
+  const box = await publishSandbox();
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-publication-launch-"));
+  const inheritedLock = process.env.LLV_GATE_LOCK_DIR;
+  const queueRows = () => {
+    const db = new Database(path.join(lockDir, "admission.sqlite"), { readonly: true });
+    try { return db.query<{ identity: string; operation: string; proof: string }, []>("SELECT identity, operation, proof FROM publication_launch_proofs").all(); }
+    finally { db.close(); }
+  };
+  try {
+    process.env.LLV_GATE_LOCK_DIR = lockDir;
+    const scripts = path.join(box.subject.worktreeDir, "scripts");
+    fs.mkdirSync(scripts);
+    fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1, publicationRunnerRoute: 1 }));
+    const head = await box.commit("change.txt", "accepted work\n");
+    const barrier = path.join(lockDir, "release");
+    const observed: { pid?: number; rows?: { identity: string; operation: string; proof: string }[]; operation?: string; proof?: string } = {};
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (args[0] === "scripts/local-gate.ts" && args[2] === "--publication-prepare") {
+        // A stand-in preparer that lives until the record has been read.
+        const running = realExec(process.execPath, ["-e", `while (!require("node:fs").existsSync(${JSON.stringify(barrier)})) await Bun.sleep(10);`], cwd, env, {
+          ...options, onSpawn: pid => { observed.pid = pid; options?.onSpawn?.(pid); } });
+        const until = Date.now() + 10_000;
+        while (Date.now() < until) {
+          try { if (queueRows().length) break; } catch { /* the table appears with the first record */ }
+          await Bun.sleep(10);
+        }
+        observed.rows = queueRows();
+        observed.operation = env?.LLV_GATE_PUBLICATION_ID;
+        observed.proof = env?.[PUBLICATION_LAUNCH_PROOF_ENV];
+        fs.writeFileSync(barrier, "release");
+        const result = await running;
+        expect(result.code, result.stderr).toBe(0);
+        writePublicationCheckReceipt(env!.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(env!), "a".repeat(64), {}, 1, 1);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return realExec(command, args, cwd, env, options);
+    };
+    const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(result).toMatchObject({ ok: true, sha: head });
+    expect(observed.operation).toEqual(expect.any(String));
+    // The secret reached the preparer's environment; the queue holds only its digest.
+    expect(observed.proof).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(observed.rows).toEqual([{ identity: expect.stringContaining(`"pid":${observed.pid},`), operation: observed.operation!, proof: publicationLaunchDigest(observed.proof!) }]);
+    expect(JSON.parse(observed.rows![0]!.identity).startIdentity).toStartWith(`${observed.pid}:`);
+    expect(queueRows()).toEqual([]);
+  } finally {
+    if (inheritedLock === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+    else process.env.LLV_GATE_LOCK_DIR = inheritedLock;
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+for (const viewerPool of ["unset", "absolute"] as const) {
+  test.skipIf(process.platform !== "linux")(`publication commands keep the gate pool their exec environment supplies: Viewer pool ${viewerPool}`, async () => {
+    const box = await publishSandbox();
+    const portPool = fs.mkdtempSync(path.join(os.tmpdir(), "llv-publication-port-pool-"));
+    const viewerLocks = path.join(box.root, "viewer-locks");
+    const inheritedLock = process.env.LLV_GATE_LOCK_DIR;
+    const seen: Array<{ step: string; pool: string | undefined }> = [];
+    try {
+      if (viewerPool === "unset") delete process.env.LLV_GATE_LOCK_DIR;
+      else process.env.LLV_GATE_LOCK_DIR = viewerLocks;
+      const scripts = path.join(box.subject.worktreeDir, "scripts");
+      fs.mkdirSync(scripts);
+      fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
+      fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1, publicationRunnerRoute: 1 }));
+      const head = await box.commit("change.txt", "accepted work\n");
+      // Like a test harness or a host adapter, this port resolves each
+      // command's environment from its own base and lays the overrides on top.
+      const base: NodeJS.ProcessEnv = { ...process.env, LLV_GATE_LOCK_DIR: portPool };
+      const exec: ExecPort = async (command, args, cwd, env, options) => {
+        const resolved = { ...base, ...env };
+        if (args[0] === "scripts/local-gate.ts" && args[2] === "--publication-prepare") {
+          seen.push({ step: "prepare", pool: resolved.LLV_GATE_LOCK_DIR });
+          writePublicationCheckReceipt(resolved.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(resolved), "a".repeat(64), {}, 1, 1);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (command === "git" && args[0] === "push") seen.push({ step: "push", pool: resolved.LLV_GATE_LOCK_DIR });
+        return realExec(command, args, cwd, resolved, options);
+      };
+      expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head })).toMatchObject({ ok: true, sha: head });
+      expect(seen).toEqual([{ step: "prepare", pool: portPool }, { step: "push", pool: portPool }]);
+    } finally {
+      if (inheritedLock === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+      else process.env.LLV_GATE_LOCK_DIR = inheritedLock;
+      fs.rmSync(portPool, { recursive: true, force: true });
+      fs.rmSync(box.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
+test.skipIf(process.platform !== "linux")("capability 3 scopes a cold shared dependency install under in-image Bun", async () => {
+  const { setCpuPortsForTests } = await import("@/lib/runtime/cpuPlacement");
+  const box = await publishSandbox();
+  const execPath = process.execPath;
+  const cpu = process.env.LLV_AGENT_CPU;
+  const runtime = "/usr/local/bin/bun-container";
+  try {
+    const worktree = box.subject.worktreeDir;
+    fs.mkdirSync(path.join(worktree, "scripts"));
+    fs.writeFileSync(path.join(worktree, "scripts/local-gate.ts"), "// image gate fixture\n");
+    fs.writeFileSync(path.join(worktree, "scripts/local-gate-capabilities.json"), '{"publicationPrepare":3}\n');
+    fs.writeFileSync(path.join(worktree, "package.json"), '{"name":"delegatus-cli"}\n');
+    fs.writeFileSync(path.join(worktree, "bun.lock"), "{}\n");
+    const head = await box.commit(".gitignore", "node_modules\n");
+    expect(fs.existsSync(path.join(worktree, "node_modules"))).toBeFalse();
+    process.execPath = runtime;
+    process.env.LLV_AGENT_CPU = "auto";
+    setCpuPortsForTests({ probe: () => ({ kind: "available", systemdVersion: 255 }), workSlice: "test-agents-work.slice", runner: () => "", cpus: 24 });
+    const installs: string[][] = [];
+    const later: string[] = [];
+    const exec: ExecPort = (command, args, cwd, env, options) => {
+      const inner = command === "systemd-run" ? args.slice(args.indexOf("--") + 1) : [command, ...args];
+      if (inner[1] === "install") {
+        installs.push(inner);
+        expect(command).toBe("systemd-run");
+        expect(args).toContain("--slice=test-agents-work.slice");
+        expect(path.basename(cwd)).toMatch(/^building-[a-f0-9]{64}$/);
+        expect(options?.inheritFd).toEqual(expect.any(Number));
+        expect(options?.additionalInheritedFds).toEqual([expect.any(Number), expect.any(Number)]);
+        return { code: 1, stdout: "", stderr: "error: lockfile had changes" };
+      }
+      if (inner[1] === "scripts/local-gate.ts" || inner[1] === "push") later.push(inner[1]);
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head })).toMatchObject({
+      ok: false, failure: { step: "preparing publication dependencies", code: 1, outputTail: expect.stringContaining("frozen lockfile does not match the manifest") },
+    });
+    expect(installs).toEqual([[runtime, "install", "--frozen-lockfile", "--ignore-scripts", "--backend=copyfile", "--config=stage-install.toml"]]);
+    expect(later).toEqual([]);
+    expect(await box.originHead()).toBe("");
+  } finally {
+    setCpuPortsForTests(null);
+    if (cpu === undefined) delete process.env.LLV_AGENT_CPU; else process.env.LLV_AGENT_CPU = cpu;
+    process.execPath = execPath;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test.each([true, false])("retired publication capability 2 refuses before any transport (gate script present=%s)", async guarded => {
+  const box = await publishSandbox();
+  try {
+    const original = await box.commit("change.txt", "previously published\n");
+    await git(box.subject.worktreeDir, "push", "origin", `HEAD:refs/heads/${box.subject.branch}`);
+    const scripts = path.join(box.subject.worktreeDir, "scripts");
+    fs.mkdirSync(scripts);
+    if (guarded) fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// retired gate fixture\n");
+    const head = await box.commit("scripts/local-gate-capabilities.json", '{"publicationPrepare":2}\n');
+    const unexpected: string[] = [];
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (command !== "git" || ["ls-remote", "fetch", "push"].includes(args[0]!)) unexpected.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(result).toEqual({ ok: false, error: "publication capability 2 is retired; update the checkout to current main" });
+    if (result.ok) throw new Error("expected terminal refusal");
+    expect(recoverablePublication(result)).toBeFalse();
+    expect(unexpected).toEqual([]);
+    expect(await box.originHead()).toBe(original);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("prepared publication memory deferral retries without opening push transport", async () => {
+  const box = await publishSandbox();
+  try {
+    fs.mkdirSync(path.join(box.subject.worktreeDir, "scripts"));
+    fs.writeFileSync(path.join(box.subject.worktreeDir, "scripts/local-gate.ts"), "// memory deferral fixture\n");
+    const head = await box.commit("scripts/local-gate-capabilities.json", '{"publicationPrepare":3}\n');
+    const pushes: string[][] = [];
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (args.includes("--publication-prepare")) {
+        return { code: 75, stdout: "PRIVACY GATE: PASS\n", stderr: "pre-push: publication memory admission deferred before checks started\nadmitted checks exited 75\n" };
+      }
+      if (args[0] === "push") pushes.push(args);
+      return realExec(command, args, cwd, env, options);
+    };
+    const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(result).toMatchObject({ ok: false, outcome: "not-landed", failure: { code: 75, retryableDeadline: true, memoryAdmissionDeferred: true } });
+    if (result.ok) throw new Error("expected memory deferral");
+    expect(result.error.split("\n")[0]).toBe("publication memory admission deferred before checks started");
+    expect(recoverablePublication(result)).toBeTrue();
+    expect(pushes).toEqual([]);
+    expect(await box.originHead()).toBe("");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 60_000);
+
 test.each(["pure", "assertion", "cleanup"] as const)("publication timeout recovery preserves decisive hook evidence: %s", async kind => {
   const box = await publishSandbox();
   try {
@@ -2199,7 +2855,11 @@ for (const scenario of [
   { name: "runtime gate change", adapter: true, file: "Dockerfile", refused: false, unreadable: null, ms: 1_800_000 },
   { name: "truncated gate scope", adapter: true, file: "docs/change.md", refused: true, unreadable: "truncated", ms: 1_800_000 },
   { name: "unreadable gate scope", adapter: true, file: "docs/change.md", refused: true, unreadable: 'refused', ms: 1_800_000 },
-]) test("publication hands matching budgets to Git and the real hook: " + scenario.name, async () => {
+  { name: "two deadlines on the accepted head", adapter: true, file: "docs/change.md", refused: false, unreadable: null, ms: 2_700_000, previous: "deadline" },
+  { name: "a deadline on another head", adapter: true, file: "docs/change.md", refused: false, unreadable: null, ms: 900_000, previous: "older head" },
+  { name: "an assertion refusal on the accepted head", adapter: true, file: "docs/change.md", refused: false, unreadable: null, ms: 900_000, previous: "refusal" },
+  { name: "a deadline in a repository without the comparator", adapter: false, file: "docs/change.md", refused: false, unreadable: null, ms: 900_000, previous: "deadline" },
+] as const) test("publication hands matching budgets to Git and the real hook: " + scenario.name, async () => {
   const box = await publishSandbox();
   try {
     if (scenario.adapter) {
@@ -2208,6 +2868,18 @@ for (const scenario of [
     }
     fs.mkdirSync(path.dirname(path.join(box.subject.worktreeDir, scenario.file)), { recursive: true });
     const head = await box.commit(scenario.file, "accepted work\n");
+    const previous = "previous" in scenario ? scenario.previous : undefined;
+    if (previous) {
+      const sha = previous === "older head" ? await git(box.subject.worktreeDir, "rev-parse", "HEAD^") : head;
+      box.subject.publicationRecovery = { [sha]: { sha, failures: 2, totalAttempts: 2,
+        history: [1, 2].map(epoch => ({
+          operationId: `prior-${epoch}`, epoch, at: "2026-01-01T00:00:00.000Z", retryAt: "2026-01-01T00:01:00.000Z",
+          cause: previous === "refusal" ? "check-failure" : "infrastructure-deadline",
+          detail: previous === "refusal" ? "a named assertion failed" : "a check reached its execution deadline without a verdict",
+        })),
+      } };
+      savePipelines([box.subject]);
+    }
     const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);
     fs.writeFileSync(path.join(hooks, "pre-push"), '#!/bin/sh\nprintf "# hook deadline %s\\n" "$LLV_GATE_PUSH_DEADLINE"\nprintf "# check context %s %s %s\\n" "$LLV_GATE_LANE_ID" "$LLV_GATE_STAGE_ID" "$LLV_GATE_PUSH_HEAD"\n'
       + (scenario.refused ? 'echo "fixture gate refusal" >&2\nexit 1\n' : 'exit 0\n'), { mode: 0o700 });
@@ -2226,16 +2898,122 @@ for (const scenario of [
       };
       return result;
     };
+    const started = Date.now();
     const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
     expect(observed?.ms).toBe(scenario.ms);
     expect(observed?.deadline).toMatch(/^\d+$/);
+    expect(Number(observed?.deadline)).toBeGreaterThanOrEqual(started + scenario.ms - PUBLICATION_PACK_MARGIN_MS);
+    expect(Number(observed?.deadline)).toBeLessThanOrEqual(Date.now() + scenario.ms - PUBLICATION_PACK_MARGIN_MS);
     expect(observed?.state).toBe(process.env.LLV_STATE_DIR!);
     expect(observed?.output).toContain("# hook deadline " + observed?.deadline);
     expect(observed?.output).toContain(`# check context ${box.subject.id} ${box.subject.cursor?.stageId ?? ""} ${head}`);
     expect(result.ok).toBe(!scenario.refused);
     expect(await box.originHead()).toBe(scenario.refused ? "" : head);
     if (scenario.refused) expect(JSON.stringify(result)).toContain("fixture gate refusal");
-    if (!scenario.unreadable && scenario.adapter) expect(observed?.ms).toBe(publicationPushBudgetMs([scenario.file]));
+    if (!scenario.unreadable && scenario.adapter) expect(observed?.ms).toBe(publicationPushBudgetMs([scenario.file], previous === "deadline"));
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 60_000);
+
+test.each([
+  { refused: false, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
+  { refused: true, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
+  { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationQueueResume: 1 } },
+  // A gate from before the test machine route (remote-gate-runner.md §8.16)
+  // would run its tests here; the Viewer's own gate routes them.
+  { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: 1 } },
+  { refused: true, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: 1 } },
+])("a historical candidate uses canonical preparation ($capabilities, refusal=$refused)", async ({ refused, capabilities }) => {
+  const box = await publishSandbox();
+  try {
+    const scripts = path.join(box.subject.worktreeDir, "scripts"); fs.mkdirSync(scripts);
+    fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// historical publication gate\n");
+    fs.writeFileSync(path.join(scripts, "local-gate-tests.ts"), "// historical deferred-write comparator\n");
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify(capabilities));
+    const head = await box.commit("change.txt", "accepted work\n");
+    let prepared = 0, pushed = 0, observed: Partial<NodeJS.ProcessEnv> | undefined;
+    const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);
+    fs.writeFileSync(path.join(hooks, "pre-push"), '#!/bin/sh\n[ "$LLV_GATE_CANONICAL_TOOLS" = 1 ] || exit 91\n[ "$LLV_SKIP_HOOKS" != 1 ] || exit 92\n', { mode: 0o700 });
+    await git(box.subject.worktreeDir, "config", "core.hooksPath", hooks);
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (command === "bun" && args[0]?.endsWith("/scripts/local-gate.ts") && args[1] === "pre-push" && args[2] === "--publication-prepare") {
+        prepared++;
+        expect(args[0]).not.toBe("scripts/local-gate.ts");
+        expect(env?.LLV_GATE_CANONICAL_TOOLS).toBe("1");
+        if (refused) return { code: 1, stdout: "(fail) a.test.ts: named assertion", stderr: "" };
+        const binding = publicationCheckBinding(env ?? {});
+        writePublicationCheckReceipt(env!.LLV_GATE_PUBLICATION_RECEIPT!, binding, crypto.createHash("sha256").update("fixture inputs").digest("hex"));
+        return { code: 0, stdout: "canonical gate passed", stderr: "" };
+      }
+      if (command === "git" && args[0] === "push") {
+        pushed++; observed = env;
+        return realExec("git", args, cwd, { ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooks }, options);
+      }
+      return realExec(command, args, cwd, env, options);
+    };
+    const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(result.ok).toBe(!refused);
+    expect(prepared).toBe(1);
+    expect(pushed).toBe(refused ? 0 : 1);
+    if (refused) {
+      expect(JSON.stringify(result)).toContain("named assertion");
+      expect(await box.originHead()).toBe("");
+    } else {
+      expect(observed?.LLV_SKIP_HOOKS).toBeUndefined();
+      expect(await box.originHead()).toBe(head);
+    }
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test("an unchanged historical candidate retries through the canonical checkpoint gate", async () => {
+  const box = await publishSandbox();
+  try {
+    const scripts = path.join(box.subject.worktreeDir, "scripts"); fs.mkdirSync(scripts);
+    fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// historical publication gate\n");
+    fs.writeFileSync(path.join(scripts, "local-gate-tests.ts"), "// historical deferred-write comparator\n");
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), '{"publicationPrepare":0,"publicationCheckpoints":0}\n');
+    const head = await box.commit("change.txt", "accepted work\n");
+    const tree = await git(box.subject.worktreeDir, "rev-parse", "HEAD^{tree}");
+    const checkpoint = path.join(box.root, "completed-file.checkpoint");
+    const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);
+    fs.writeFileSync(path.join(hooks, "pre-push"), '#!/bin/sh\n[ "$LLV_GATE_CANONICAL_TOOLS" = 1 ] || exit 91\n[ "$LLV_SKIP_HOOKS" != 1 ] || exit 92\n', { mode: 0o700 });
+    await git(box.subject.worktreeDir, "config", "core.hooksPath", hooks);
+    let preparations = 0, pushes = 0, reused = false;
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (command === "bun" && args[0]?.endsWith("/scripts/local-gate.ts") && args[1] === "pre-push" && args[2] === "--publication-prepare") {
+        preparations++;
+        expect(args[0]).not.toBe("scripts/local-gate.ts");
+        expect(env?.LLV_GATE_CANONICAL_TOOLS).toBe("1");
+        expect(env?.LLV_GATE_PUSH_HEAD).toBe(head);
+        if (preparations === 1) {
+          fs.writeFileSync(checkpoint, JSON.stringify({ head, tree, base: await git(box.subject.worktreeDir, "merge-base", "HEAD", "origin/main"), file: "a.test.ts", passed: true }));
+          return { code: 75, stdout: "touched-tests: no verdict: head comparison budget exhausted\n", stderr: "" };
+        }
+        const record = JSON.parse(fs.readFileSync(checkpoint, "utf8")) as { head: string; tree: string; base: string; file: string; passed: boolean };
+        reused = record.head === head && record.tree === tree && record.base === await git(box.subject.worktreeDir, "merge-base", "HEAD", "origin/main")
+          && record.file === "a.test.ts" && record.passed;
+        expect(reused).toBe(true);
+        const binding = publicationCheckBinding(env ?? {});
+        writePublicationCheckReceipt(env!.LLV_GATE_PUBLICATION_RECEIPT!, binding, crypto.createHash("sha256").update("same canonical checks").digest("hex"));
+        return { code: 0, stdout: "touched-tests: reused complete green head file a.test.ts\n", stderr: "" };
+      }
+      if (command === "git" && args[0] === "push") {
+        pushes++;
+        return realExec("git", args, cwd, { ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: hooks }, options);
+      }
+      return realExec(command, args, cwd, env, options);
+    };
+    const first = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(first).toMatchObject({ ok: false, failure: { retryableDeadline: true } });
+    expect(pushes).toBe(0);
+    box.subject.publicationRecovery = { [head]: { sha: head, failures: 1, totalAttempts: 1, history: [{
+      operationId: "first-deadline", epoch: 1, at: "2026-01-01T00:00:00.000Z", retryAt: "2026-01-01T00:01:00.000Z",
+      cause: "infrastructure-deadline", detail: "a check reached its execution deadline without a verdict",
+    }] } };
+    savePipelines([box.subject]);
+    const retry = await publishPipelineBranch(box.subject, exec, { acceptedSha: head });
+    expect(retry).toMatchObject({ ok: true, sha: head, remote: "published" });
+    expect([preparations, pushes, reused]).toEqual([2, 1, true]);
+    expect(await box.originHead()).toBe(head);
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 }, 60_000);
 
@@ -2387,8 +3165,12 @@ store.leaveLessons({ request: ${JSON.stringify(request)}, source: { ...${JSON.st
     let damaged = false;
     const damage = () => {
       const database = new Database(path.join(publicationState, "state.sqlite"));
-      try { expect(database.query("UPDATE state_rows SET value_json = ? WHERE collection = 'role_memory' AND row_key LIKE 'r:%'").run(JSON.stringify({ kind: "rule", id: 7, rule })).changes).toBe(1); }
-      finally { database.close(); }
+      try {
+        database.query("UPDATE state_rows SET value_json = ? WHERE collection = 'role_memory' AND row_key LIKE 'r:%'")
+          .run(JSON.stringify({ kind: "rule", id: 7, rule }));
+        // Bun's run().changes also counts the privacy revision trigger.
+        expect(database.query<{ count: number }, []>("SELECT changes() AS count").get()).toEqual({ count: 1 });
+      } finally { database.close(); }
       damaged = true;
     };
     if (when === "before") damage();
@@ -2497,7 +3279,7 @@ test("stage reconciliation skips unrelated large main-only patches and still pub
     if (!result.ok) throw new Error(result.error);
     expect((await git(box.subject.worktreeDir, "rev-parse", `${result.sha}^{tree}`))).toBe(tree);
     expect((await git(box.subject.worktreeDir, "rev-list", "--parents", "-n", "1", result.sha))).toBe(`${result.sha} ${head} ${accepted}`);
-    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: result.sha })).toEqual({
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: result.sha })).toMatchObject({
       ok: true, sha: result.sha, remote: "published",
     });
     expect((await box.originHead())).toBe(result.sha);
@@ -2610,7 +3392,7 @@ test.each([
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
-test("stage reconciliation accepts squashed content, preserves the tree, and uses the controller identity", async () => {
+test("stage reconciliation accepts squashed content and uses the owner noreply identity", async () => {
   const box = (await rebasedStageSandbox());
   try {
     (await box.commit("build.txt", "new builder work\n"));
@@ -2623,9 +3405,9 @@ test("stage reconciliation accepts squashed content, preserves the tree, and use
     if (!result.ok) throw new Error(result.error);
     expect((await git(box.subject.worktreeDir, "rev-parse", "HEAD^{tree}"))).toBe(tree);
     expect((await git(box.subject.worktreeDir, "rev-list", "--parents", "-n", "1", result.sha))).toBe(`${result.sha} ${head} ${box.accepted}`);
-    const identity = controllerCommitIdentityEnv();
+    const name = await git(box.subject.worktreeDir, "config", "user.name");
     expect((await git(box.subject.worktreeDir, "show", "-s", "--format=%an|%ae|%cn|%ce", result.sha)))
-      .toBe(`${identity.GIT_AUTHOR_NAME}|${identity.GIT_AUTHOR_EMAIL}|${identity.GIT_COMMITTER_NAME}|${identity.GIT_COMMITTER_EMAIL}`);
+      .toBe([name, fixtureNoreply, name, fixtureNoreply].join("|"));
     expect((await git(box.subject.worktreeDir, "status", "--porcelain"))).toBe("");
     expect((await box.originHead())).toBe("");
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
@@ -3168,7 +3950,7 @@ test("publishPipelineBranch pushes the passed commit and confirms origin carries
     const passed = (await box.commit("stage.txt", "stage work\n"));
     expect((await box.originHead())).toBe("");
 
-    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: passed })).toEqual({ ok: true, sha: passed, remote: "published" });
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: passed })).toMatchObject({ ok: true, sha: passed, remote: "published" });
     expect((await box.originHead())).toBe(passed);
   } finally {
     fs.rmSync(box.root, { recursive: true, force: true });
@@ -3182,7 +3964,7 @@ test("publishPipelineBranch fast-forwards a branch it already published", async 
     expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: first })).toMatchObject({ ok: true, sha: first });
     const second = (await box.commit("two.txt", "two\n"));
 
-    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: second, publishedSha: first })).toEqual({ ok: true, sha: second, remote: "published" });
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: second, publishedSha: first })).toMatchObject({ ok: true, sha: second, remote: "published" });
     expect((await box.originHead())).toBe(second);
   } finally {
     fs.rmSync(box.root, { recursive: true, force: true });
@@ -3264,7 +4046,7 @@ test("publication releases the SQLite lease during Git and refuses an in-flight 
     await createPipelineWithDelivery(comparison, box.subject.delivery!.target);
     const head = (await box.commit("reserved.txt", "accepted\n"));
     let takeover: ReturnType<typeof takeoverPipelineDelivery> | undefined;
-    const racing: ExecPort = async (command, args, cwd) => {
+    const racing: ExecPort = async (command, args, cwd, env, options) => {
       if (command === "git" && args[0] === "push") {
         const db = new Database(path.join(publicationState, "state.sqlite"), { readonly: true });
         try { expect(db.query("SELECT count(*) AS n FROM state_leases WHERE collection='pipelines'").get()).toEqual({ n: 0 }); }
@@ -3274,7 +4056,7 @@ test("publication releases the SQLite lease during Git and refuses an in-flight 
         expect((await realExec("flock", ["-n", lock, "true"], cwd)).code).not.toBe(0);
         takeover = takeoverPipelineDelivery(comparison.id, box.subject.id, 1, "select comparison", "conversation_builder");
       }
-      return (await realExec(command, args, cwd));
+      return (await realExec(command, args, cwd, env, options));
     };
     expect(await publishPipelineBranch(box.subject, racing, { acceptedSha: head })).toMatchObject({ ok: true, sha: head });
     expect((await takeover)?.error).toContain("in flight");
@@ -3388,30 +4170,62 @@ test.each(["success", "refused", "unknown"] as const)("rejection during an activ
 test("a same-owner adapter retry waits on its running reservation without executing Git (#1939)", async () => {
   const subject = pipeline();
   const head = "7".repeat(40);
-  await publishPipelineBranch(subject, (_command, args) => {
-    if (args[0] === "push") throw new Error("lost publication reply");
+  let acknowledgePush!: () => void;
+  const pushStarted = new Promise<void>(resolve => { acknowledgePush = resolve; });
+  let releasePush!: () => void;
+  const pushReleased = new Promise<void>(resolve => { releasePush = resolve; });
+  let pushes = 0;
+  const publication = publishPipelineBranch(subject, async (_command, args) => {
+    if (args[0] === "push") {
+      pushes++;
+      acknowledgePush();
+      await pushReleased;
+      throw new Error("lost publication reply");
+    }
     return { code: 0, stdout: args[0] === "rev-parse" ? head : args[0] === "branch" ? subject.branch : "", stderr: "" };
   }, { acceptedSha: head });
-  const running = findPipelineRecord(subject.id)!;
-  const descriptor = fs.openSync(running.delivery!.operation!.executor!.lock, "a");
+  let descriptor: number | undefined;
+  let readyTimer: ReturnType<typeof setTimeout> | undefined;
   let execCalls = 0;
+  const noGit: ExecPort = () => { execCalls++; throw new Error("duplicate Git call"); };
   try {
-    expect(spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "pipe", "pipe", descriptor] }).status).toBe(0);
-    expect(await publishPipelineBranch(running, () => { execCalls++; throw new Error("duplicate Git call"); }, { acceptedSha: head }))
+    await Promise.race([pushStarted, new Promise<never>((_resolve, reject) => {
+      readyTimer = setTimeout(() => reject(new Error("publisher did not reach its push barrier")), 5_000);
+    })]);
+    clearTimeout(readyTimer);
+    const running = findPipelineRecord(subject.id)!;
+    const operationId = running.delivery!.operation!.id;
+    descriptor = fs.openSync(running.delivery!.operation!.executor!.lock, "a");
+    expect(spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "pipe", "pipe", descriptor] }).status).toBe(1);
+    expect(await publishPipelineBranch(running, noGit, { acceptedSha: head }))
       .toMatchObject({ ok: true, remote: "unreachable", detail: expect.stringContaining("in progress since") });
-    expect(findPipelineRecord(subject.id)!.delivery!.operation!.id).toBe(running.delivery!.operation!.id);
+    expect(findPipelineRecord(subject.id)!.delivery!.operation!.id).toBe(operationId);
     const staleEpoch = { ...running, delivery: { ...running.delivery!, epoch: 0 } };
-    expect(await publishPipelineBranch(staleEpoch, () => { execCalls++; throw new Error("foreign Git call"); }, { acceptedSha: head }))
+    expect(await publishPipelineBranch(staleEpoch, noGit, { acceptedSha: head }))
       .toMatchObject({ ok: false, error: "publication owner or epoch changed" });
     expect(execCalls).toBe(0);
-  } finally { fs.closeSync(descriptor); }
-  const result = await publishPipelineBranch(running, () => { throw new Error("must not reserve or execute again"); }, { acceptedSha: head });
-  expect(result).toMatchObject({ ok: true, remote: "unreachable", detail: expect.stringContaining("in progress since") });
-  expect(findPipelineRecord(subject.id)!.delivery!.operation!.id).toBe(running.delivery!.operation!.id);
-  const stale = new Date(Date.now() - 120_000);
-  fs.utimesSync(running.delivery!.operation!.executor!.lock, stale, stale);
-  expect(await publishPipelineBranch(running, () => { throw new Error("must not execute stale publication"); }, { acceptedSha: head }))
-    .toMatchObject({ ok: false, error: expect.stringContaining(`publication ${running.delivery!.operation!.id} has no progress for 120s`) });
+    releasePush();
+    expect(await publication).toMatchObject({ ok: true, remote: "unreachable", uncertain: true });
+    expect(spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "pipe", "pipe", descriptor] }).status).toBe(0);
+    expect(await publishPipelineBranch(running, noGit, { acceptedSha: head }))
+      .toMatchObject({ ok: false, error: expect.stringContaining(`publication ${operationId} has no progress`) });
+    expect(findPipelineRecord(subject.id)!.delivery!.operation).toMatchObject({ id: operationId, state: "running" });
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const stale = new Date(now - 120_000);
+      fs.utimesSync(running.delivery!.operation!.executor!.lock, stale, stale);
+      expect(await publishPipelineBranch(running, noGit, { acceptedSha: head }))
+        .toMatchObject({ ok: false, error: expect.stringContaining(`publication ${operationId} has no progress for 120s`) });
+    } finally { clock.mockRestore(); }
+    expect(pushes).toBe(1);
+    expect(execCalls).toBe(0);
+  } finally {
+    clearTimeout(readyTimer);
+    releasePush();
+    await publication;
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
 });
 
 test("a lost push reply is reconciled before explicit takeover and stale owner publication is refused", async () => {
@@ -3421,9 +4235,9 @@ test("a lost push reply is reconciled before explicit takeover and stale owner p
     await createPipelineWithDelivery(comparison, box.subject.delivery!.target);
     const head = (await box.commit("reply.txt", "accepted\n"));
     let pushed = false;
-    const lostReply: ExecPort = async (command, args, cwd) => {
-      if (pushed && command === "timeout") return { code: 124, stdout: "", stderr: "reply lost" };
-      const result = (await realExec(command, args, cwd));
+    const lostReply: ExecPort = async (command, args, cwd, env, options) => {
+      if (pushed && command === "git" && args[0] === "ls-remote") return { code: 124, stdout: "", stderr: "reply lost" };
+      const result = (await realExec(command, args, cwd, env, options));
       if (command === "git" && args[0] === "push") pushed = true;
       return result;
     };
@@ -3490,8 +4304,8 @@ test("post-push settlement contention stays recoverable in the same live Viewer"
   let held: Promise<void> | undefined;
   try {
     const head = (await box.commit("contention.txt", "accepted\n"));
-    const racing: ExecPort = async (command, args, cwd) => {
-      const result = (await realExec(command, args, cwd));
+    const racing: ExecPort = async (command, args, cwd, env, options) => {
+      const result = (await realExec(command, args, cwd, env, options));
       if (command === "git" && args[0] === "push") held = withPipelineMutation(async () => { await gate; });
       return result;
     };
@@ -3508,6 +4322,22 @@ test("post-push settlement contention stays recoverable in the same live Viewer"
     await held;
     if (previousWait === undefined) delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;
     else process.env.LLV_PIPELINE_LOCK_WAIT_MS = previousWait;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test("the Viewer refuses publication with a relative gate lock directory before running commands", async () => {
+  const box = await publishSandbox();
+  const previous = process.env.LLV_GATE_LOCK_DIR;
+  try {
+    const head = await box.commit("stage.txt", "stage work\n");
+    process.env.LLV_GATE_LOCK_DIR = "locks";
+    const exec: ExecPort = () => { throw new Error("publication launched a command"); };
+    expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head }))
+      .toEqual({ ok: false, error: "LLV_GATE_LOCK_DIR must be an absolute path" });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+    else process.env.LLV_GATE_LOCK_DIR = previous;
     fs.rmSync(box.root, { recursive: true, force: true });
   }
 });
@@ -3531,7 +4361,7 @@ test("the publication's dependency install and its push run without the Viewer's
       if (step) seen.set(step, { ...process.env, ...env });
       return step === "install" ? { code: 0, stdout: "", stderr: "" } : realExec(command, args, cwd, env, options);
     };
-    expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head })).toEqual({ ok: true, sha: head, remote: "published" });
+    expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head })).toMatchObject({ ok: true, sha: head, remote: "published" });
     expect([...seen.keys()].sort()).toEqual(["install", "push"]);
     for (const env of seen.values()) {
       for (const key of Object.keys(settings)) expect(env[key]).toBeUndefined();
@@ -3554,7 +4384,7 @@ test.each([undefined, "", "--max-old-space-size=2048 --no-warnings", "--max-old-
     await git(box.subject.worktreeDir, "config", "core.hooksPath", hooks);
     if (options === undefined) { delete process.env.NODE_OPTIONS; delete process.env.LLV_GATE_MEM; }
     else { process.env.NODE_OPTIONS = options; process.env.LLV_GATE_MEM = "24G"; }
-    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: head })).toEqual({ ok: true, sha: head, remote: "published" });
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: head })).toMatchObject({ ok: true, sha: head, remote: "published" });
     expect(fs.readFileSync(path.join(box.subject.worktreeDir, "hook-memory.txt"), "utf8"))
       .toBe(`${options ?? "--max-old-space-size=11264"}\n${options === undefined ? "14G" : "24G"}\n`);
   } finally {
@@ -3631,7 +4461,7 @@ test("an unreachable remote gets one time-bounded read per publication call (#99
     if (command === "git" && args[0] === "branch") return { code: 0, stdout: `${pipeline().branch}\n`, stderr: "" };
     if (command === "git" && args[0] === "rev-parse") return { code: 0, stdout: `${head}\n`, stderr: "" };
     if (command === "git" && args[0] === "remote") return { code: 0, stdout: "git@example.invalid:owner/repo.git\n", stderr: "" };
-    if (command === "timeout") return { code: 124, stdout: "", stderr: "" };
+    if (command === "git" && args[0] === "ls-remote") return { code: 124, stdout: "", stderr: "" };
     return { code: 128, stdout: "", stderr: "remote read must be bounded" };
   };
 
@@ -3642,7 +4472,7 @@ test("an unreachable remote gets one time-bounded read per publication call (#99
     detail: "checking the remote pipeline branch: git remote read timed out after 5s",
   });
   expect(calls.filter((call) => call.includes("ls-remote"))).toEqual([
-    `timeout --signal=KILL 5s git ls-remote --heads origin refs/heads/${pipeline().branch}`,
+    `git ls-remote --heads origin refs/heads/${pipeline().branch} refs/heads/main`,
   ]);
   expect(calls.some((call) => call.startsWith("sleep "))).toBe(false);
 });
@@ -3653,7 +4483,7 @@ test("the approval's remote head read is time-bounded and tells transport failur
     const calls: string[] = [];
     const exec: ExecPort = (command, args) => {
       calls.push(`${command} ${args.join(" ")}`);
-      if (command === "timeout") return { code: result.code, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+      if (command === "git" && args[0] === "ls-remote") return { code: result.code, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
       return { code: 128, stdout: "", stderr: "remote read must be bounded" };
     };
     return { result: (await currentPipelineRemoteBranchHead(pipeline(), exec)), calls };
@@ -3662,7 +4492,7 @@ test("the approval's remote head read is time-bounded and tells transport failur
 
   const answered = (await answer({ code: 0, stdout: `${head}\trefs/heads/${pipeline().branch}\n` }));
   expect(answered.result).toEqual({ ok: true, sha: head });
-  expect(answered.calls).toEqual([`timeout --signal=KILL 5s git ls-remote --heads origin refs/heads/${pipeline().branch}`]);
+  expect(answered.calls).toEqual([`git ls-remote --heads origin refs/heads/${pipeline().branch}`]);
 
   expect((await answer({ code: 124 })).result).toEqual({
     ok: false,
@@ -3687,24 +4517,83 @@ test("the approval's remote head read is time-bounded and tells transport failur
   expect((await answer({ code: 0, stdout: "" })).result).toEqual({ ok: false, transient: false, error: "the remote pipeline branch has no exact commit SHA" });
 });
 
-test("a real remote read that hangs is killed at the bound and reads as a network timeout (#1692)", async () => {
-  /* `timeout --signal=KILL` takes itself down with the command, so the child
-     ends on a signal with no exit status. An SSH transport that never answers
-     is the incident's shape, reproduced here without a network. */
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-remote-hang-"));
+test.each(["deadline", "deadline-delayed-marker", "ready-child-expiry", "cancellation", "denied", "transport"] as const)("portable real remote transport preserves outcome and owned cleanup: %s", async mode => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-remote-"));
+  const abort = new AbortController();
+  const sentinel = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+  let pending: ReturnType<typeof currentPipelineRemoteBranchHead> | undefined;
+  let advanceDeadline = false;
+  let restoreDeadlineControl: (() => void) | undefined;
   try {
-    (await git(root, "init", "--initial-branch=main"));
-    (await git(root, "config", "core.sshCommand", "sh -c 'sleep 30' fake-ssh"));
-    (await git(root, "remote", "add", "origin", "ssh://git@example.invalid/owner/repo.git"));
-    const subject = pipeline();
-    subject.worktreeDir = root;
-
-    const read = (await currentPipelineRemoteBranchHead(subject, realExec));
-
-    /* Only a read killed at its bound answers this way; the fake transport
-       would otherwise have run its thirty seconds and exited. */
-    expect(read).toEqual({ ok: false, transient: true, error: "checking the remote pipeline branch: git remote read timed out after 5s" });
+    await git(root, "init", "--initial-branch=main");
+    const bin = path.join(root, "bin"); fs.mkdirSync(bin);
+    const nativeGit = process.platform === "win32" ? Bun.which("git")! : Bun.which("git", { PATH: "/usr/bin:/bin" })!;
+    fs.symlinkSync(nativeGit, path.join(bin, "git"));
+    const marker = path.join(root, "transport-pids"), helper = path.join(root, "transport");
+    fs.writeFileSync(helper, `#!/bin/sh\n${mode === "deadline-delayed-marker" ? '"' + Bun.which("sleep")! + '" 6\n' : ""}echo "$PPID $$" > "$TRANSPORT_PIDS"\n` +
+      (mode === "denied" ? "echo 'Permission denied (publickey).' >&2\nexit 255\n"
+        : mode === "transport" ? "echo 'Connection refused' >&2\nexit 255\n"
+        : `exec "${Bun.which("sleep")!}" 30\n`), { mode: 0o700 });
+    await git(root, "remote", "add", "origin", "ssh://example.invalid/project.git");
+    const subject = { ...pipeline(), worktreeDir: root };
+    let actual: Awaited<ReturnType<typeof realExec>> | undefined;
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      expect(options?.timeoutMs).toBe(5_000);
+      if (mode === "ready-child-expiry") {
+        // Keep the executor's real timer running while its remote children start;
+        // cross the deadline only after both owned PIDs are recorded below.
+        const nativeNow = Date.now;
+        const startedAt = nativeNow();
+        const clock = spyOn(Date, "now").mockImplementation(() => startedAt + (advanceDeadline ? 10_000 : 0));
+        restoreDeadlineControl = () => clock.mockRestore();
+      }
+      actual = await realExec(command, args, cwd, { ...env, PATH: bin, GIT_SSH_COMMAND: helper, GIT_SSH_VARIANT: "ssh", TRANSPORT_PIDS: marker }, { ...options, signal: abort.signal });
+      return actual;
+    };
+    expect(Bun.which("timeout", { PATH: bin })).toBeNull();
+    expect(Bun.which("gtimeout", { PATH: bin })).toBeNull();
+    pending = currentPipelineRemoteBranchHead(subject, exec);
+    if (mode === "cancellation" || mode === "ready-child-expiry") {
+      for (let n = 0; n < (mode === "ready-child-expiry" ? 1_500 : 500) && !fs.existsSync(marker); n++) await Bun.sleep(10);
+      expect(fs.existsSync(marker)).toBe(true);
+      if (mode === "cancellation") abort.abort();
+      if (mode === "ready-child-expiry") {
+        const pids = fs.readFileSync(marker, "utf8").trim().split(/\s+/).map(Number);
+        expect(pids).toHaveLength(2);
+        advanceDeadline = true;
+      }
+    }
+    const result = await pending;
+    if (mode === "deadline" || mode === "deadline-delayed-marker" || mode === "ready-child-expiry" || mode === "cancellation") {
+      expect(actual).toMatchObject({ code: null, signal: "SIGKILL", stderr: mode === "cancellation" ? "command cancelled" : "command timed out after 5000ms" });
+      expect(result).toEqual({ ok: false, transient: true, error: "checking the remote pipeline branch: git remote read timed out after 5s" });
+    } else {
+      expect(actual?.code).toBe(128);
+      expect(actual?.signal).toBeNull();
+      expect(result).toMatchObject({ ok: false, transient: mode === "transport", error: expect.stringContaining(mode === "denied" ? "Permission denied" : "Connection refused") });
+    }
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    if (mode === "ready-child-expiry" || mode === "cancellation" || mode === "denied" || mode === "transport") {
+      expect(fs.existsSync(marker)).toBe(true);
+      const pids = fs.readFileSync(marker, "utf8").trim().split(/\s+/).map(Number);
+      expect(pids).toHaveLength(2);
+      for (let n = 0; n < 200 && pids.some(alive); n++) await Bun.sleep(10);
+      expect(pids.map(alive)).toEqual([false, false]);
+    } else if (fs.existsSync(marker)) {
+      const recorded = fs.readFileSync(marker, "utf8").trim();
+      if (recorded) {
+        const pids = recorded.split(/\s+/).map(Number);
+        expect(pids).toHaveLength(2);
+        for (let n = 0; n < 200 && pids.some(alive); n++) await Bun.sleep(10);
+        expect(pids.map(alive)).toEqual([false, false]);
+      }
+    }
+    expect(sentinel.exitCode).toBeNull();
+    expect(alive(sentinel.pid)).toBe(true);
   } finally {
+    abort.abort(); await pending;
+    restoreDeadlineControl?.();
+    sentinel.kill(); await sentinel.exited;
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
@@ -3720,11 +4609,11 @@ test("publication pushes only the immutable accepted revision when the branch ad
        sits exactly in that window. Pushing `refs/heads/<branch>` would carry
        this unaccepted commit to origin and leave review fenced on a target that
        never passed; pushing the accepted object cannot. */
-    const racing: ExecPort = async (command, args, cwd) => {
-      if (command === "timeout" && args.includes("ls-remote") && racy === null) {
+    const racing: ExecPort = async (command, args, cwd, env, options) => {
+      if (command === "git" && args[0] === "ls-remote" && racy === null) {
         racy = (await box.commit("racy.txt", "never accepted\n"));
       }
-      return (await realExec(command, args, cwd));
+      return (await realExec(command, args, cwd, env, options));
     };
 
     const published = await publishPipelineBranch(box.subject, racing, { acceptedSha: accepted });
@@ -3734,7 +4623,7 @@ test("publication pushes only the immutable accepted revision when the branch ad
     /* The local branch really did move on mid-publish ... */
     expect((await git(box.subject.worktreeDir, "rev-parse", "HEAD"))).toBe(racy!);
     /* ... and origin carries exactly the accepted revision, never the racy one. */
-    expect(published).toEqual({ ok: true, sha: accepted, remote: "published" });
+    expect(published).toMatchObject({ ok: true, sha: accepted, remote: "published" });
     expect((await box.originHead())).toBe(accepted);
   } finally {
     fs.rmSync(box.root, { recursive: true, force: true });
@@ -3833,7 +4722,7 @@ test("publication prepares dependencies and pushes, hooks included, from CPU wor
       if (inner[0] === "bun") return { code: 0, stdout: "", stderr: "" };
       return await realExec(inner[0]!, inner.slice(1), cwd, env, options);
     };
-    expect(await publishPipelineBranch(box.subject, scoped, { acceptedSha: head })).toEqual({ ok: true, sha: head, remote: "published" });
+    expect(await publishPipelineBranch(box.subject, scoped, { acceptedSha: head })).toMatchObject({ ok: true, sha: head, remote: "published" });
     const work = launches.filter(([command]) => command === "systemd-run").map((launch) => launch.slice(launch.indexOf("--") + 1, launch.indexOf("--") + 3));
     expect(work).toEqual([["bun", "install"], ["git", "push"]]);
     for (const launch of launches.filter(([command]) => command === "systemd-run")) expect(launch).toContain("--slice=test-agents-work.slice");
@@ -3891,7 +4780,7 @@ test("publication dependency preparation waits for CPU pressure, starts once in 
     expect(pushes).toEqual([]);
     // Ten seconds below the release threshold admit exactly one install.
     pressure = 5;
-    expect(await held).toEqual({ ok: true, sha: head, remote: "published" });
+    expect(await held).toMatchObject({ ok: true, sha: head, remote: "published" });
     expect(installs).toHaveLength(1);
     expect(installs[0]).toEqual(expect.arrayContaining(["--slice=test-agents-work.slice", "CPUQuota=300%", "CPUQuotaPeriodSec=20ms", "CPUWeight=100"]));
     expect(pushes).toHaveLength(1);
@@ -3900,7 +4789,10 @@ test("publication dependency preparation waits for CPU pressure, starts once in 
     // A failed sample starts the install, still in its work scope.
     pressure = null;
     const sampled = await box.commit("sampled.txt", "sampled\n");
-    expect(await publishPipelineBranch(box.subject, scoped, { acceptedSha: sampled })).toEqual({ ok: true, sha: sampled, remote: "published" });
+    expect(await publishPipelineBranch(box.subject, scoped, { acceptedSha: sampled })).toEqual({
+      ok: true, sha: sampled, remote: "published",
+      phaseTimings: { preparationMs: 0, checksMs: 0, transportMs: expect.any(Number) },
+    });
     expect(installs).toHaveLength(2);
     expect(installs[1]).toContain("--slice=test-agents-work.slice");
 

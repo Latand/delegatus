@@ -89,27 +89,68 @@ every clone shares a remote id. Shared recorded GitHub remotes also check the fo
 
 Run `git config core.hooksPath .githooks` once per clone. Worktrees inherit
 that config and run the hooks from their own checkout. Pre-commit runs staged
-whitespace, privacy with the committed fingerprints, and eslint. Pre-push checks
+whitespace and eslint. Pre-push scans each commit's added lines with three lines
+of context, each new binary blob, messages and identities, using the committed
+fingerprints and supplied learned-rule texts. The hosted privacy check keeps
+whole-file coverage. Pre-push checks
 commit publication, types, changed-file lint, touched tests, and scoped Linux,
 pinned Bun runtime, native Codex and supply-chain gates. Tests and builds use
 isolated state roots; heavy commands go through `scripts/gate-slot.sh`.
-Touched tests run the branch first, up to eight explicit head files at once, each
+
+For an intermediate source export, run
+`bash scripts/gate-slot.sh bun scripts/check-source.ts -- <command> [args...]`.
+It copies current inputs, shares installed dependencies, isolates state and
+removes the export after that command and its owned descendants finish. Reuse
+this procedure for repeated builds and focused checks; leave retained evidence
+in `LLV_EVIDENCE_DIR` and avoid accumulating a new full checkout per retry.
+
+When the stage brief calls for standalone full types, run
+`bun scripts/local-gate.ts check-step types` from the candidate checkout.
+It uses the publication plan, CPU admission and isolated check environment.
+On an unchanged clean head the subsequent push reuses that exact passing step.
+The same command accepts `eslint`, `touched tests`, `Linux backend` and
+`Linux tests` when the plan includes them. Quote names containing spaces.
+
+For a manual privacy check, run
+`bun scripts/privacy-publication-gate.ts --require-known-values --check-commits --base origin/main`.
+The command defaults to the committed `scripts/privacy-known-value-fingerprints.json`
+beside the gate. `LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE` overrides that catalog;
+an empty value disables the default and still requires another known-value source.
+
+Pre-push schedules at most four Bun test runners per invocation, including
+both sides of whole-file retries and confirmations. The hook prints its cap.
+Set `LLV_GATE_TEST_RUNNERS` to `1`, `2`, or `3` for a lower cap. Touched tests
+run the branch first. A gate-harness or privacy file reserves up to three
+slots for its own runner and nested comparisons. Ordinary files can use
+unreserved slots. Process integration fixtures that need an additional
+runner run in direct file checks and nightly CI. Within a one-slot hook they
+require an in-process or report-based fixture to exercise the same logic.
+When Linux portable runners share their parent service, a selection containing
+gate-harness or privacy files uses one worker. Each explicit head file runs
 with fresh state, HOME and TMPDIR under the OS temp root. Only files failing on
-the branch are sampled on the merge base with `origin/main`, filtered to the
-failing assertions; runner errors require the full file. A green branch needs
-no baseline checkout. Only complete baseline assertion samples with two matching
-fresh observations are cached for 24 hours; diagnostics and confirmation rounds
-always run fresh. Only new failures block;
-output retains pre-existing failures, describe ancestry, test names and
-between-tests errors. An incomplete baseline for a red branch blocks unless
-both sides are broken the same way, which lists as pre-existing.
-Samples report elapsed time. Budgets are five minutes per file and fifteen
-minutes per baseline/head test run. Privacy and isolated checks run concurrently
+the branch are sampled as whole files on the merge base with `origin/main`.
+A green branch needs no baseline checkout. Only complete baseline assertion
+samples with two matching fresh observations are cached for 24 hours.
+Confirmation rounds run whole files on both sides and retain each observed
+failure signature. An unmatched assertion can clear only after all three
+confirmation pairs finish clean and record a pass for that case on both
+revisions. A repeated unmatched failure, an ambiguous identity, or a skipped
+case blocks. Evidence from rewritten head inputs is refused. Incomplete samples
+can match only when both runs have the same terminal diagnostic and status,
+and each observed failure has an unambiguous registration. A deadline leaves
+the unfinished comparison retryable when there is no independent refusal.
+Output retains the original diagnostics, describe ancestry and test names.
+Samples report elapsed time. Each file has five minutes. Head and baseline
+phases start at 15 minutes and grow by one minute per four files above 30,
+rounded up, within a shared 40-minute comparison ceiling.
+Privacy and isolated checks run concurrently
 and use the same publication budget as the pipeline's publisher: changes to
 the pipeline engine source/test family, `git.ts` or `parkedPublication.test.ts`
-get 25 minutes for the push, including one minute for the pack; other changes
-retain 15 minutes. An explicit caller deadline remains authoritative. The
-shared rule is `src/lib/pipelines/gateBudget.ts`. Both must pass; a refusal or
+get 25 minutes for the push, including one minute for the pack. Runtime inputs
+get 30 minutes and ordinary changes get 15. The publisher raises the budget to
+45 minutes on retries of a comparator-backed head after a recorded deadline.
+An explicit caller deadline remains authoritative. The shared rule is
+`src/lib/pipelines/gateBudget.ts`. Both must pass; a refusal or
 timeout stops the peer and waits for owned process cleanup. Privacy retains its
 refusal text and exit behaviour. Pre-push takes one admission for independent types/lint,
 test, runtime and native lanes. Pre-commit lint on up to 40 files needs no
@@ -124,16 +165,25 @@ nothing. A publication stopped only by an execution deadline retries after 1,
 5 and 15 minutes, then parks after those three retries with the cause on its
 first line. CPU admission waits do not spend the check budget, including the
 handoff into the admitted hook process. A named failing assertion, another
-failed check or failed cleanup keeps the refusal decisive. A refused
+failed check or failed cleanup keeps the refusal decisive. Comparator budget
+exhaustion retains green file checkpoints for automatic retries, and a
+privacy report containing only `configuration_error` retries as an interruption
+when changed paths are known and exclude `scripts/privacy-*` and
+`scripts/generate-privacy-*`. A refused
 publication of an unchanged head retries
 after 1, 5 and 15 minutes, then parks with the cause on its first line. A push
 interrupted by a signal or a stopped Viewer before it reached the remote is
 counted the same way, whatever the stage changed. A refusal of a
 head that changes files, or of commits privacy refused, gets one repair turn
 from the producer that wrote them; its park keeps the cause on the first line.
+After a type, lint or test refusal, a settled producer repair can return to a
+fresh producer attempt automatically. The lane permits two fresh repair
+attempts across controller restarts. `retry-stage` uses the same repair path
+once the earlier turn has settled; the original pass and accepted commits stay
+recorded. Active turns, queued deliveries and live background work fence the
+replacement. See `docs/design/publication-producer-repair.md`.
 `LLV_SKIP_HOOKS=1` is the escape hatch for a false positive. Pre-push warns if
-the branch is behind `origin/main`. Missing local media tools defer named media
-files to the required CI OCR gate. See CONTRIBUTING.md for slot settings.
+the branch is behind `origin/main`. See CONTRIBUTING.md for slot settings.
 
 ## Heavy commands may run on the gate runner
 
@@ -153,6 +203,30 @@ stay here for 30 minutes. `LLV_GATE_RUNNER=off` keeps one command here, and a
 campaign that measures this machine's gates must set it; `isolatedEnvironment`
 sets it for every isolated check. Decisions are logged to
 `~/.cache/delegatus-gate/runner-decisions.log` under the passwd home.
+
+With a `"dgRun": {"project": "<prefix>"}` key in that file, the publication
+hook's `types`, `eslint`, `touched tests`, `Linux tests`, `Linux backend` and
+`audit retry tests` steps run on the test machine through `dg-run`
+(`scripts/dg-run-step.ts`, §8.15) and never fall back here.
+The privacy scan of the SSH client runs on the capture first, and its refusal
+sends nothing. Each launch passes dg-run an explicit `--queue-timeout` sized
+from the runner's reported queue depth (10 to 45 minutes) and a `--timeout`
+from what is left of the publication deadline. The queue wait is credited to
+the CPU wait ledgers like a CPU admission wait, so it never shortens the run.
+Without a remote verdict a step ends with `gate-runner: no
+verdict: <kind>: <cause>` and exit 75, the kind being
+`remote-runner-queue-timeout`, `remote-runner-deadline` or
+`remote-runner-unavailable`; a tracked path dg-run leaves out that the check
+could read is one. The runtime steps (verdict tests, the Viewer build and its
+four consumers) and the native Codex steps go there too: the job installs the
+pinned Bun and the Codex version into its cache, and the build hands its
+output to its consumers through their shared project's cache (§8.16). Only
+privacy, whitespace, install and supply-chain steps stay here, for the local
+state `STEP_PLACES` in `scripts/local-gate.ts` names for each. The pre-commit
+eslint takes the same route. With `"remoteOnly": true` the SSH client ends a
+command the runner takes but cannot run with exit 75, never a local run. A lane
+whose `scripts/local-gate-capabilities.json` lacks `publicationRunnerRoute`
+publishes through the Viewer's own gate, so its old gate never runs here.
 
 # Two ways to do real damage here (both happened, 2026-07-24)
 
@@ -178,6 +252,18 @@ The shipped role prompts tell a stage agent to isolate "any state-directory
 variable the project's instruction files name". Here that is `LLV_STATE_DIR`:
 besides HOME, XDG_CONFIG_HOME and TMPDIR, isolate `LLV_STATE_DIR` for every
 test run.
+
+Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR` and `GOMODCACHE` when
+isolating HOME or the XDG directories. Use the shared package caches in place and leave
+uv at its default link mode. Never copy a cache into scratch. A check that
+needs a clean cache can explicitly set its own cache directory under TMPDIR and record that
+choice in its report. If a check modifies installed files, use
+`UV_LINK_MODE=copy` for that environment only. A restricted stage that needs
+to install can explicitly select a cache under TMPDIR.
+
+Reuse one scratch copy of large state across probes. Use a Git worktree for
+repository probes, or hardlink files that each probe only reads. Delete each
+probe directory as soon as its run and subprocesses finish.
 
 ## This repository is public — publication surfaces carry no identities
 
@@ -207,7 +293,7 @@ write into a message, a doc or a fixture, where the paragraph above still holds.
 `privacy-publication` on CI uses the committed
 `scripts/privacy-known-value-fingerprints.json` from its trusted checkout.
 The local hooks use the same fingerprints with `--require-known-values`.
-The required CI checks stay as enforcement for skipped hooks and media OCR.
+The required CI checks enforce text, metadata and provenance checks on published changes.
 Scrub before the push, and re-read every table and quote lifted out of logs.
 <!-- END:live-state-and-publication -->
 
@@ -240,10 +326,16 @@ during `verify-candidate`, so a candidate whose host cannot boot, cannot take
 the fence, or cannot hold what it took is refused before promotion rather than
 after.
 
-**Both halves run on every PR and by CI dispatch** under the pin read
-from the Dockerfile, with the stable `runtime-gate` context joining both runtime
-and native Codex verdicts. Locally they run when `Dockerfile`,
-`src/runtime-host/**` or `bin/**` changes. After this workflow lands, the seat
+**Both halves run on every PR into main and nightly on main**, under the pin
+read from the Dockerfile. CI dispatch also runs both unless
+`native_queue_campaign` is enabled. The stable `runtime-gate` context waits
+for `runtime-controls` (the checks that need no build, including the host
+rehearsal), `bun-runtime` (one Viewer build, then its package, README and serve
+checks at once) and three native Codex shards on the newest reviewed pin for
+ordinary PRs. For `batch/*` PRs into main, nightly runs, main pushes and
+dispatches without that campaign, the native shards cover the full
+three-version window. Locally they run
+when `Dockerfile`, `src/runtime-host/**` or `bin/**` changes. After this workflow lands, the seat
 adds `runtime-gate` to main branch protection; older PRs need a new push or reopen.
 `scripts/verify-viewer-runtime.ts` loads every compiled
 server runtime, then serves the build and requires `GET /` to answer 200.
@@ -255,20 +347,15 @@ in-container rehearsal under `bun-container` remains in `verify-candidate`
 before promotion. Docker images still build and publish on main and v* tags;
 PRs build only when image install, build or runtime inputs change.
 
-`verify-candidate` also runs the candidate performance gate
-(`src/runtime-host/candidatePerformanceRun.ts`, bounds and reasons in
-`docs/design/candidate-performance-gate.md`) in another throwaway container,
-from the `candidate-gate` image (the candidate plus Chromium, never served):
-a synthetic registry of 53,299 rows of retained history, two Viewer
-releases as their own processes, live workers handed from one to the other
-through the real demotion and startup adoption, two concurrent writers, eight
-board scopes, and then eight Chromium views of the candidate's own production
-build while two writers run. Duration thresholds are diagnostic warnings.
-A missing measurement, a
-missing report or a successor that fails refuses the candidate and the serving
-release keeps serving. Run it locally with `bun scripts/verify-viewer-runtime.ts
---performance` after `bun run build`, with `CHROME_BIN` set; an empty registry
-proves nothing about a release that has to read history.
+The candidate performance workflow measures each release artifact in the
+`candidate-gate` image. The scenario uses 53,299 synthetic registry rows,
+two Viewer processes, live-worker adoption, concurrent writers, eight board
+scopes and eight Chromium views. Managed installs verify evidence for the
+candidate's commit and tree before building. They rehearse storage and a board
+read over a copy of local history and verify readiness, rollback availability
+and live-work handoff. Older revisions and other remotes keep the local
+synthetic gate. The conditions, refusal controls and transition procedure are
+in `docs/design/candidate-performance-gate.md`.
 
 Three consequences worth keeping:
 
@@ -318,6 +405,13 @@ creates no key, sends no member cookie or agent identity, validates and pins a
 resolved loopback address, and refuses redirects. Keep secrets inside that
 process and out of arguments and output. Tests run the real command against an
 isolated port-0 server; never use a live installation for a regression test.
+
+The operator runs `scripts/rebuild.sh` from the terminal. A deployer launched
+through Delegatus by the project seat or the operator's own session with
+`confirm: "deploy"` uses `deploy_exact_sha` for the SHA approved at launch.
+That confirmation authorizes the deployment for the life of the launch, up to
+six hours. The deployer polls `deployment_status` for the result and keeps its
+launch environment pointed at its isolated state.
 
 A Deployer working on a Delegatus checkout install reads `docs/deploy-checkout.md`
 and runs the committed `scripts/deploy-checkout.py` procedure with its private

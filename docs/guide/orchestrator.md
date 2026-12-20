@@ -11,8 +11,8 @@ rotation authority, the HTTP and MCP surfaces) is in
 
 ## Create the orchestrator
 
-A new install creates it in the setup guide, which has four numbered steps:
-Engines, Project, Telegram (optional) and Orchestrator. On a project without
+A new install creates it in the setup guide, which has five numbered steps:
+Accounts, Roles, Project, Telegram (optional) and Orchestrator. On a project without
 one, there are two ways in:
 
 - **Overview.** Press **Start with an orchestrator**.
@@ -56,22 +56,27 @@ when you ask; I'll suggest what could come next.
 ## What it does for you
 
 Write to it the way you would message a colleague: "take issues 12 and 14",
-"fix the flaky test in the scanner", "review PR 30". For each piece of work
-it opens a task, starts a pipeline in a worktree of its own and keeps the
-task's card up to date.
+"fix the flaky test in the scanner", "review PR 30". You can state only an
+outcome. For a vague ask it makes a quick, bounded scope check first, then
+chooses the route itself: a small permitted step done directly, a pipeline in
+a worktree of its own, or a research stage before building. It keeps the
+task's card up to date and asks you only about what stays materially
+ambiguous.
 
 - **It wakes when something is owed.** A new pipeline event, a stage waiting
   on a decision or a task nobody started wakes it. It answers in its chat and
   can move your screen to the card where something landed.
 - **Decisions reach you as forms.** A decision it cannot make alone appears in
-  the **Decisions** tab beside its chat, with a recommended answer for each
+  the **Needs you** tab beside its chat, with a recommended answer for each
   question, and counts in the board's **Needs you**.
 - **Side questions.** While it is busy with a turn, **Ask in parallel** in
   its composer sends a question to a copy of it, which answers in its own
   block inside the same chat.
-- **Everything is a pipeline.** Every piece of work it accepts is a pipeline on
-  that work's task. A review is a read-only reviewer stage whose fail edge
-  leads to a fix stage, and a fresh reviewer checks every round. See
+- **Work that needs agents is a pipeline.** Accepted work that needs agents
+  is a pipeline on that work's task, while a small permitted step, such as
+  reading a task's status, is done directly. A review is a read-only reviewer
+  stage whose fail edge leads to a fix stage, and a fresh reviewer checks every
+  round. See
   [Pipelines in depth](pipelines.md) and
   [docs/review-loop.md](../review-loop.md).
 - **Merges follow your setting.** With **Merge when the review passes** off,
@@ -194,7 +199,7 @@ Work for another project goes to that project's orchestrator, so each board stay
 
 - **Orchestrator panel.** Above the board by default, or at the side. The
   seat's conversation: who holds it, its context reading, **Rotate**, the
-  **Decisions** tab, the **Reports** log and its composer. The
+  **Needs you** tab, the **Reports** log and its composer. The
   **Orchestrator** button in the board header shows or hides it, and the
   panel's dock control moves it between the top and the side.
 - **Board.** The project's canvas: four columns of task cards, with the

@@ -1,5 +1,8 @@
 "use client";
 
+import { SeatBlockedNotice } from "@/components/orchestrator/SeatBlockedNotice";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
+import { useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
 import { EngineMark } from "@/components/EngineMark";
 import { Bot, ChevronRight, CornerDownRight, LoaderCircle, LogIn, Pencil, RefreshCw, RotateCcw, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -18,12 +21,15 @@ import {
 import { useModalLayer } from "@/components/modalLayer";
 import { useKeyboardInset } from "@/hooks/useComposer";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, usePendingSeatConfirm } from "@/components/orchestrator/draftPrefill";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SPAWN_CONFIG, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { seatRole } from "@/lib/roleFrames";
 import type { FileEntry } from "@/lib/types";
 
+import { RoleAvatar } from "../brand/RoleAvatar";
 import { FailureTime } from "../orchestrator/FailureTime";
 import { boardContext } from "../orchestrator/IncumbentHeader";
 import { RunsOnRow } from "../orchestrator/RunsOnRow";
@@ -45,6 +51,7 @@ import {
   type SeatSubmitFailure,
   type SeatTransition,
   seatFailureCopy,
+  seatRecoveryLost,
 } from "../orchestrator/seatState";
 import type { SeatConfirmLaunch } from "../orchestrator/useSeatConfirm";
 import { humanizeDuration } from "../turnDuration";
@@ -111,10 +118,17 @@ export function seatBadgeReading(
   view: SeatCardView,
   file: FileEntry | null,
   now: number,
+  /** A decision form of the seat's project is open: its finished turn reads «waiting». */
+  decisionWaiting = false,
+  /** The seat's recovery alarm says it has not responded since a time it names. */
+  lost = false,
 ): { tone: SeatBadgeTone; text: string } {
+  /* No word from the transcript may contradict a standing loss of response. */
+  if (lost) return { tone: "danger", text: t("orchPanel.badgeUnresponsive") };
   if (view.badge === "conversation" && file) {
-    const conversation = mobileRowState(file, now);
-    return { tone: CONVERSATION_STATE_TONE[conversation.key], text: statePhrase(t, conversation, now) };
+    const conversation = mobileRowState(file, now, { decisionWaiting, seatWaiting: view.state === "waiting" });
+    /* A waiting row's dot is its tone: a decision asks (warning), an idle seat only waits (neutral). */
+    return { tone: conversation.key === "waiting" ? conversation.dot : CONVERSATION_STATE_TONE[conversation.key], text: statePhrase(t, conversation, now) };
   }
   return { tone: SEAT_STATE_TONE[view.state], text: t(ROW_STATE_LABEL[view.state]) };
 }
@@ -280,7 +294,7 @@ function SeatStatusSheet({
   onOpenConversation,
   onClose,
 }: SeatSheetProps) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const kbInset = useKeyboardInset();
   const launch = useCreateDraft(project);
   const view = orchestratorRowView(state, { conversationReady: Boolean(file) });
@@ -406,16 +420,16 @@ function SeatStatusSheet({
             ) : null}
           </Centered>
         ) : state.kind === "live" && previousOpen ? (
-          <MobilePreviousSeatsScreen status={status} currentEngine={file?.engine ?? null} onBack={() => setPreviousOpen(false)} />
+          <MobilePreviousSeatsScreen project={project} status={status} currentEngine={file?.engine ?? null} onBack={() => setPreviousOpen(false)} />
         ) : state.kind === "live" ? (
-          <LiveView state={state} project={project} file={file} incumbent={incumbent} now={now} onEditMandate={rotate.onOpen} onOpenTick={tick.onOpen} onOpenReports={reports?.onOpen} previousRow={<MobilePreviousSeatsRow status={status} onOpen={() => setPreviousOpen(true)} />} />
+          <LiveView state={state} project={project} file={file} incumbent={incumbent} now={now} onEditMandate={rotate.onOpen} onOpenTick={tick.onOpen} onOpenReports={reports?.onOpen} previousRow={<MobilePreviousSeatsRow project={project} status={status} onOpen={() => setPreviousOpen(true)} />} />
         ) : (
           /* A vacancy or a failed designation reached this sheet from somewhere
              other than the card (the platform's forward gesture onto a replaced
              route, a state that changed under an open sheet): the draft is the
              surface that can act on it, and it is one tap away. */
           <Centered>
-            <Bot className="h-6 w-6 text-accent" aria-hidden />
+            {seatRole(project) === "legatus" ? <RoleAvatar role="legatus" size={26} /> : <Bot className="h-6 w-6 text-accent" aria-hidden />}
             <p className="text-body font-semibold text-primary">{t("mobile2.seat.none")}</p>
             <button
               type="button"
@@ -471,7 +485,7 @@ function SeatDraftSheet({
   onConfirm,
   onClose,
 }: SeatSheetProps) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const kbInset = useKeyboardInset();
   const sheetRef = useRef<HTMLFormElement>(null);
   const [mandate, setMandateState] = useState(() => readSeatDraftField(project, "mandate") || ORCHESTRATOR_SYSTEM_PROMPT);
@@ -565,16 +579,20 @@ function SeatDraftSheet({
         }}
       >
         <header className="flex min-h-[52px] shrink-0 items-center gap-2 border-b border-border bg-card px-2 py-1.5">
-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent-soft text-accent" aria-hidden>
-            <Bot className="h-4 w-4" />
-          </span>
+          {seatRole(project) === "legatus" ? <RoleAvatar role="legatus" size={32} /> : (
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent-soft text-accent" aria-hidden>
+              <Bot className="h-4 w-4" />
+            </span>
+          )}
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="truncate text-body font-semibold text-primary">
               {rotating ? t("orchPanel.rotateHeading") : t("orchPanel.draftTitle", { project: projectName })}
             </span>
             <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
           </span>
-          <SeatBadge tone={SEAT_STATE_TONE[view.state]}>{t(ROW_STATE_LABEL[view.state])}</SeatBadge>
+          {state.kind === "live" && seatRecoveryLost(state.recoveryAlarm)
+            ? <SeatBadge tone="danger">{t("orchPanel.badgeUnresponsive")}</SeatBadge>
+            : <SeatBadge tone={SEAT_STATE_TONE[view.state]}>{t(ROW_STATE_LABEL[view.state])}</SeatBadge>}
           <button
             type="button"
             onClick={onClose}
@@ -613,7 +631,7 @@ function SeatDraftSheet({
           <>
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
               {state.kind === "intent-error" ? (
-                <IntentError error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate={false} />
+                <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate={false} blockedBy={state.blockedBy} />
               ) : state.kind === "draft" && state.vacated ? (
                 <p className="shrink-0 text-ui leading-4 text-muted">
                   {t("orchPanel.draftHintVacated", { project: projectName })}
@@ -733,7 +751,7 @@ function RotateDraft({
   onConfirm: SeatRotateFlow["onConfirm"];
   onCancel: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const [formError, setFormError] = useState<string | null>(null);
   /* The text starts from the CURRENT default when the incumbent's mandate is
      based on an older version (#1452), the same rule the dock's draft applies;
@@ -802,7 +820,7 @@ function RotateDraft({
             the vacancy stated above it — until it says where it landed. */}
         {vacated ? <Note tone="quiet">{t("orchPanel.rotateVacated")}</Note> : null}
         {errored ? (
-          <IntentError error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate />
+          <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate blockedBy={state.blockedBy} />
         ) : (
           /* The heading is the sheet's own header (the prototype titles the
              sheet by its mode); what the body owes is the sentence that says
@@ -1152,9 +1170,36 @@ function LiveView({
   /** The Reports row swaps this sheet for the Reports sheet. */
   onOpenReports?: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {/* The state of the seat's transcript leads: a landscape phone shows
+          under 180px of this body above the pinned actions. */}
+      {state.bindFailure ? (
+        <div role="status" data-orchestrator-bind-failure={state.bindFailure} className="shrink-0 rounded-control border border-warning/30 bg-warning/10 px-3 py-2 text-ui text-primary">
+          <p className="font-semibold">{t(state.bindFailure === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}</p>
+          {state.bindFailure === "surface" ? <p>{t("orchPanel.bindStalledSurface")}</p> : null}
+          {state.bindFailure === "catalog" && state.seat.path ? <p className="break-all font-mono">{state.seat.path}</p> : null}
+        </div>
+      ) : null}
+      {file ? null : (
+        <div className="flex shrink-0 flex-col items-center gap-1 px-4 text-center">
+          {state.bindFailure ? null : (
+            <>
+              <LoaderCircle className="h-5 w-5 animate-spin text-muted" aria-hidden />
+              <p className="text-body font-semibold text-primary" role="status">{t("orchPanel.resolving")}</p>
+              <p className="text-ui leading-4 text-muted">{t("orchPanel.resolvingHint")}</p>
+            </>
+          )}
+          <a
+            href={"#c=" + encodeURIComponent(state.conversationId)}
+            data-orchestrator-open-board
+            className="inline-flex min-h-11 items-center text-ui font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            {t("orchPanel.openOnBoard")}
+          </a>
+        </div>
+      )}
       <SeatIdentity
         state={state}
         incumbent={incumbent}
@@ -1168,13 +1213,7 @@ function LiveView({
       <WorkerLimitChip project={project} workers={incumbent?.workers} phone />
       {onOpenReports ? <MobileSeatReportsRow project={project} onOpen={onOpenReports} /> : null}
       {previousRow}
-      {state.bindFailure ? (
-        <div role="status" data-orchestrator-bind-failure={state.bindFailure} className="rounded-control border border-warning/30 bg-warning/10 px-3 py-2 text-ui text-primary">
-          <p className="font-semibold">{t("orchPanel.bindStalled")}</p>
-          <p>{t(state.bindFailure === "catalog" ? "orchPanel.bindStalledCatalog" : "orchPanel.bindStalledSurface")}</p>
-        </div>
-      ) : null}
-      {state.transition ? <TransitionCard transition={state.transition} /> : null}
+      {state.transition ? <TransitionCard project={project} transition={state.transition} /> : null}
       {orchestratorQuietBannerEligible(state, file) ? <Note tone="warning">{t("orchPanel.stalled")}</Note> : null}
       {state.liveness === "resumable" ? <Note tone="quiet">{t("orchPanel.resumable")}</Note> : null}
       <MandateView seat={state.seat} />
@@ -1192,21 +1231,6 @@ function LiveView({
         <span className="shrink-0 text-label font-medium text-muted">{t("mobile2.seat.editMandateHint")}</span>
       </button>
       <p className="shrink-0 text-caption leading-4 text-muted">{t("mobile2.seat.successorNote")}</p>
-      {file ? null : (
-        /* Seated, but its transcript has not reached this device: say so, and
-           keep the board deep link rather than a control that cannot act. */
-        <Centered>
-          <LoaderCircle className="h-5 w-5 animate-spin text-muted" aria-hidden />
-          <p className="text-body font-semibold text-primary" role="status">{t("orchPanel.resolving")}</p>
-          <p className="text-ui leading-4 text-muted">{t("orchPanel.resolvingHint")}</p>
-          <a
-            href={"#c=" + encodeURIComponent(state.conversationId)}
-            className="inline-flex min-h-11 items-center text-ui font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-          >
-            {t("orchPanel.openOnBoard")}
-          </a>
-        </Centered>
-      )}
     </div>
   );
 }
@@ -1239,7 +1263,7 @@ function SeatIdentity({
   now: number;
   predecessorConversationId: string | null;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useSeatLocale(state.seat.project);
   const designated = incumbent?.designated ? incumbent : null;
   const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" ? file.engine : null);
   const model = designated?.model ?? file?.model ?? null;
@@ -1269,7 +1293,8 @@ function SeatIdentity({
   const held = Number.isFinite(heldSince) ? Math.max(0, now - heldSince / 1000) : null;
   /* The card's own reading, so the seat says one thing on the board and the
      same thing in the sheet the board's tap opens. */
-  const badge = seatBadgeReading(t, seatCardView(state, { conversationReady: Boolean(file) }), file, now);
+  const decisionWaiting = useOpenDecisionCount(state.seat.project) > 0;
+  const badge = seatBadgeReading(t, seatCardView(state, { conversationReady: Boolean(file) }), file, now, decisionWaiting, seatRecoveryLost(state.recoveryAlarm));
 
   return (
     <div
@@ -1410,9 +1435,10 @@ function MandateView({ seat }: { seat: OrchestratorSeat }) {
 /** A failed designation — or a failed ROTATION, which says something different:
     the incumbent is still running, and «nothing is running» would be a lie
     exactly when the operator is deciding whether to try again. */
-function IntentError({ error, retry, rotate, failedAt }: { error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string }) {
-  const { t } = useLocale();
+function IntentError({ project, error, retry, rotate, failedAt, blockedBy }: { project: string; error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string; blockedBy?: SeatTransitionBlocker }) {
+  const { t } = useSeatLocale(project);
   const failureCopy = seatFailureCopy(error, retry);
+  if (blockedBy) return <SeatBlockedNotice blocker={blockedBy} t={t} project={project} />;
   return (
     <div className="shrink-0 rounded-surface border border-danger/40 bg-danger-soft px-3 py-2.5" role="alert" data-orchestrator-intent-error>
       <p className="flex items-center gap-1.5 text-ui font-semibold text-danger">
@@ -1436,8 +1462,8 @@ function IntentError({ error, retry, rotate, failedAt }: { error: string; retry:
   );
 }
 
-function TransitionCard({ transition }: { transition: SeatTransition }) {
-  const { t } = useLocale();
+function TransitionCard({ project, transition }: { project: string; transition: SeatTransition }) {
+  const { t } = useSeatLocale(project);
   if (transition.kind === "creating") {
     return (
       <p className="flex shrink-0 items-center gap-1.5 rounded-surface border border-accent/45 bg-accent-soft px-3 py-2 text-ui text-accent" role="status">

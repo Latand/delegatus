@@ -6,14 +6,16 @@
    restart runs. The runner never starts or stops a process. Commands go
    through an injected port so tests stub them. */
 import { execFile, spawn } from "node:child_process";
+import * as fs from "node:fs/promises";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { cpus, loadavg, setPriority } from "node:os";
 
 import { recordHelperGroup } from "@/lib/helperLease";
 import { wrapReleaseCommand, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { machineCpuPressureGate, waitForCpuPressure, type CpuPressureGate } from "@/lib/runtime/cpuPressure";
 import { runGit, TIP_REF } from "./git";
+import { OUTPUT_RECEIPT_FORMAT, outputFingerprint, withOutputMutationGuard, type OutputReceiptFormat } from "./outputFingerprint";
 import { classifyStatus, disposableIgnoredPath } from "@/lib/pipelines/worktreeSweep";
 import { readStartIdentity, sameProcess, signalGroup, type RecordedPid } from "./pid";
 import { releaseDirFor, type Release } from "./release";
@@ -36,7 +38,7 @@ export interface StepPorts {
   exists(path: string): boolean;
   buildIdReadable(dir: string): boolean;
   /** Makes a ready build the installed release. */
-  publish(release: Release): void | Promise<void>;
+  publish(release: Release, assertReady?: () => void | Promise<void>): void | Promise<void>;
   now(): number;
   cpuLoad?(): { load1: number; cpus: number };
   abort?(): void | Promise<void>;
@@ -49,12 +51,164 @@ export interface StepPorts {
   builtRevision?(dir: string): string | null;
   markBuilt?(dir: string, sha: string | null): void;
   /** Refuses dirty existing checkouts; the real port restores proven missing paths. */
-  prepareExistingRelease?(dir: string): Promise<string | null>;
+  prepareExistingRelease?(dir: string, checkout: string): Promise<string | null>;
+  /** Records only outputs observed around this deployer's own commands. */
+  withGeneratedOutputs?(dir: string, sha: string, work: () => Promise<number | null>, checkout: string,
+    afterRecord?: (assertStable: () => Promise<void>) => Promise<void>): Promise<number | null>;
+  throwIfAborted?(): void;
 }
 
 /** Written by the ready step: the build in this release directory passed its
     check for the named commit, so a later run of the same target reuses it. */
 const BUILT_MARKER = join(".next", "DELEGATUS_RELEASE_READY");
+
+// Keep provenance outside the build inputs, in this worktree's private Git
+// directory, verified against the owning checkout. Unknown ignored
+// paths retain the sweep guard; only these deploy outputs can gain provenance.
+const GENERATED_OUTPUTS = new Set([".next/", "node_modules/", "dist/", "next-env.d.ts", "tsconfig.tsbuildinfo"]);
+const GENERATED_MARKER = "delegatus-release-outputs.json";
+
+async function releaseIdentity(dir: string, checkout: string, git: typeof runGit) {
+  // The release's .git is untrusted input. Only a direct registration below
+  // the configured checkout's common directory can own a generated receipt.
+  const owner = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], checkout);
+  if (owner.code || !owner.stdout.trim()) throw new Error("Cannot identify release owner");
+  const common = await fs.realpath(owner.stdout.trim());
+  const registrations = join(common, "worktrees");
+  if (await fs.realpath(registrations) !== registrations) throw new Error("Release registrations were redirected");
+  const pointer = join(await fs.realpath(dir), ".git");
+  const plainFile = async (file: string) => {
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Release metadata is not a private file");
+    return fs.readFile(file, "utf8");
+  };
+  const match = /^gitdir: (.+)\n?$/.exec(await plainFile(pointer));
+  if (!match) throw new Error("Release is not a linked worktree");
+  const selected = resolve(dirname(pointer), match[1]);
+  const admin = join(registrations, basename(selected));
+  if (selected !== admin || await fs.realpath(admin) !== admin || !(await fs.lstat(admin)).isDirectory())
+    throw new Error("Release metadata is not owned by the checkout");
+  if (resolve(admin, (await plainFile(join(admin, "gitdir"))).trim()) !== pointer
+    || await fs.realpath(resolve(admin, (await plainFile(join(admin, "commondir"))).trim())) !== common)
+    throw new Error("Release worktree registration does not match the checkout");
+  const marker = join(admin, GENERATED_MARKER);
+  try { await plainFile(marker); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const head = await git(["--git-dir", admin, "rev-parse", "HEAD"], checkout);
+  if (head.code || !/^[a-f0-9]{40}$/.test(head.stdout.trim())) throw new Error("Cannot identify release outputs");
+  const stat = await fs.lstat(dir, { bigint: true });
+  if (!stat.isDirectory()) throw new Error("Release directory is not a directory");
+  return { sha: head.stdout.trim(), directory: await fs.realpath(dir), device: String(stat.dev), inode: String(stat.ino),
+    marker };
+}
+
+async function releaseOutputCheck(dir: string, ignored: string[], git: typeof runGit, checkout?: string, signal?: AbortSignal) {
+  const proven = new Set<string>();
+  let recordedDependencies = false;
+  // The sweep permits ordinary dependency files, including edited JS. Once
+  // recorded, dependencies must match the receipt before a build can be reused.
+  const disposable = (entry: string) => proven.has(entry)
+    || (!(recordedDependencies && entry === "node_modules/") && disposableIgnoredPath(dir, entry));
+  signal?.throwIfAborted();
+  if (!checkout || !ignored.some(entry => GENERATED_OUTPUTS.has(entry))) return disposable;
+  try {
+    const identity = await releaseIdentity(dir, checkout, git);
+    const record = JSON.parse(await fs.readFile(identity.marker, "utf8"));
+    // Each receipt is checked with the digest it was written with.
+    const format: OutputReceiptFormat | null = record.version === 1 || record.version === 2 ? record.version : null;
+    if (!format || record.sha !== identity.sha || record.directory !== identity.directory
+      || record.device !== identity.device || record.inode !== identity.inode) return disposable;
+    const entries = ignored.filter(entry => GENERATED_OUTPUTS.has(entry) && typeof record.outputs?.[entry] === "string");
+    recordedDependencies = entries.includes("node_modules/");
+    const matches = async (entry: string) => record.outputs[entry] === await outputFingerprint(dir, entry, signal, undefined, undefined, format);
+    await withOutputMutationGuard(dir, entries, signal, async () => {
+      for (const entry of entries) if (await matches(entry)) proven.add(entry);
+      signal?.throwIfAborted();
+      for (const entry of proven) if (!await matches(entry)) proven.clear();
+      signal?.throwIfAborted();
+      for (const entry of proven) if (!await matches(entry)) proven.clear();
+      signal?.throwIfAborted();
+      if (JSON.stringify(await releaseIdentity(dir, checkout, git)) !== JSON.stringify(identity)) proven.clear();
+    });
+  } catch { proven.clear(); /* Missing, stale or damaged provenance grants no additional paths. */ }
+  signal?.throwIfAborted();
+  return disposable;
+}
+
+async function withGeneratedOutputs(dir: string, sha: string, work: () => Promise<number | null>, signal: AbortSignal, checkout: string,
+  afterRecord?: (assertStable: () => Promise<void>) => Promise<void>): Promise<number | null> {
+  const refusal = await prepareExistingRelease(dir, checkout, runGit, signal);
+  signal.throwIfAborted();
+  if (refusal) throw new Error(refusal);
+  const identity = await releaseIdentity(dir, checkout, runGit);
+  signal.throwIfAborted();
+  if (identity.sha !== sha) throw new Error("Release output revision does not match the target");
+  let result: number | null = null;
+  let workFailure: { error: unknown } | undefined;
+  try { result = await work(); }
+  catch (error) { workFailure = { error }; }
+  // Record partial outputs even on failure, but only successful work grants a
+  // continuation. In particular a failed ready-marker write cannot publish.
+  const continuation = !workFailure && (result === 0 || result === null) ? afterRecord : undefined;
+  signal.throwIfAborted();
+  const identityAfterWork = await releaseIdentity(dir, checkout, runGit);
+  signal.throwIfAborted();
+  if (JSON.stringify(identityAfterWork) !== JSON.stringify(identity))
+    throw new Error("Release identity changed while generating outputs");
+  // Failed commands can leave useful partial outputs too. A later process
+  // accepts exactly this observed inventory, never everything under a name.
+  const status = await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
+  if (status.code) throw new Error("Cannot record generated release outputs");
+  const outputs: Record<string, string> = {};
+  const inventory = (entry: string) => outputFingerprint(dir, entry, signal, undefined, undefined, OUTPUT_RECEIPT_FORMAT);
+  for (const entry of classifyStatus(status.stdout, true).ignored) if (GENERATED_OUTPUTS.has(entry)) outputs[entry] = await inventory(entry);
+  signal.throwIfAborted();
+  const identityAfterInventory = await releaseIdentity(dir, checkout, runGit);
+  signal.throwIfAborted();
+  if (JSON.stringify(identityAfterInventory) !== JSON.stringify(identity))
+    throw new Error("Release identity changed while inventorying outputs");
+  signal.throwIfAborted();
+  const temporary = `${identity.marker}.${process.pid}.tmp`;
+  const receipt = JSON.stringify({ version: OUTPUT_RECEIPT_FORMAT, ...identity, marker: undefined, outputs });
+  let renamed = false;
+  try {
+    await fs.writeFile(temporary, receipt, { mode: 0o600, flag: "wx" });
+    signal.throwIfAborted();
+    const identityBeforeReceipt = await releaseIdentity(dir, checkout, runGit);
+    signal.throwIfAborted();
+    if (JSON.stringify(identityBeforeReceipt) !== JSON.stringify(identity))
+      throw new Error("Release identity changed before recording outputs");
+    signal.throwIfAborted();
+    await fs.rename(temporary, identity.marker);
+    renamed = true;
+    signal.throwIfAborted();
+    await withOutputMutationGuard(dir, Object.keys(outputs), signal, async assertStable => {
+      for (let pass = 0; pass < 2; pass++) {
+        for (const [entry, fingerprint] of Object.entries(outputs)) {
+          if (fingerprint !== await inventory(entry)) throw new Error("Release output changed before provenance was consumed");
+          signal.throwIfAborted();
+        }
+      }
+      signal.throwIfAborted();
+      const identityAfterReceipt = await releaseIdentity(dir, checkout, runGit);
+      signal.throwIfAborted();
+      if (JSON.stringify(identityAfterReceipt) !== JSON.stringify(identity))
+        throw new Error("Release identity changed after recording outputs");
+      if (continuation) await continuation(assertStable);
+    }, !continuation);
+  } catch (error) {
+    if (renamed) {
+      try {
+        const current = await fs.readFile(identity.marker, "utf8");
+        const stat = await fs.lstat(identity.marker);
+        if (current === receipt && stat.isFile() && stat.nlink === 1) await fs.rm(identity.marker);
+      } catch { /* A substituted or inaccessible receipt is left untouched. */ }
+    }
+    throw error;
+  } finally { await fs.rm(temporary, { force: true }); }
+  if (workFailure) throw workFailure.error;
+  return result;
+}
 
 export function builtRevision(dir: string): string | null {
   try { return readFileSync(join(dir, BUILT_MARKER), "utf8").trim() || null; } catch { return null; }
@@ -66,13 +220,23 @@ export function releaseBuilt(dir: string, sha: string): boolean {
 }
 
 /** Restore only missing tracked paths left by an interrupted removal. */
-export async function prepareExistingRelease(dir: string, git: typeof runGit = runGit): Promise<string | null> {
+export async function prepareExistingRelease(dir: string, checkout?: string, git: typeof runGit = runGit, signal?: AbortSignal): Promise<string | null> {
+  signal?.throwIfAborted();
+  if (checkout) {
+    try { await releaseIdentity(dir, checkout, git); }
+    catch {
+      signal?.throwIfAborted();
+      return "Existing release metadata cannot be proven owned by the checkout; checkout was refused";
+    }
+    signal?.throwIfAborted();
+  }
   const status = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
   if (status.code !== 0) return `cannot inspect existing release contents: ${status.stderr || status.stdout}`;
   const classified = classifyStatus(status.stdout, true);
+  const disposable = await releaseOutputCheck(dir, classified.ignored, git, checkout, signal);
   const onlyMissingTracked = classified.changed.length > 0 && status.stdout.split("\0").filter(Boolean).every(row => /^( D|D ) /.test(row) || row.startsWith("!! "));
   if (classified.changed.length && (!onlyMissingTracked || existsSync(join(dir, BUILT_MARKER)))) return "Existing release has local changes; checkout was refused to preserve them";
-  if (classified.ignored.some(entry => !disposableIgnoredPath(dir, entry))) return "Existing release has ignored contents that cannot be proven generated; checkout was refused";
+  if (classified.ignored.some(entry => !disposable(entry))) return "Existing release has ignored contents that cannot be proven generated; checkout was refused";
   if (!classified.changed.length) return null;
   const missing = await git(["ls-files", "--deleted", "-z"], dir);
   const paths = missing.stdout.split("\0").filter(Boolean);
@@ -84,7 +248,8 @@ export async function prepareExistingRelease(dir: string, git: typeof runGit = r
   const checked = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
   if (checked.code !== 0) return "Existing release status could not be checked after deletion recovery";
   const after = classifyStatus(checked.stdout, true);
-  if (after.changed.length || after.ignored.some(entry => !disposableIgnoredPath(dir, entry))) return "Existing release still has local changes after deletion recovery; checkout was refused";
+  const disposableAfter = await releaseOutputCheck(dir, after.ignored, git, checkout, signal);
+  if (after.changed.length || after.ignored.some(entry => !disposableAfter(entry))) return "Existing release still has local changes after deletion recovery; checkout was refused";
   return null;
 }
 
@@ -327,6 +492,9 @@ export class UpdateRunner {
     const { checkout, remote, branch, bun, env } = this.config;
     const target = this.state.target!;
     const release = this.state.releaseDir!;
+    const generatedWork = (work: () => Promise<number | null>, afterRecord?: (assertStable: () => Promise<void>) => Promise<void>) => this.ports.withGeneratedOutputs
+      ? this.ports.withGeneratedOutputs(release, target, work, checkout, afterRecord)
+      : work().then(async result => { await afterRecord?.(async () => {}); return result; });
     const command = async (argv: string[], cwd: string, work?: string): Promise<number> => {
       push(`$ ${argv.join(" ")}   (in ${cwd})`, false);
       const code = await this.ports.run(argv, { cwd, env, onLine: (line) => push(line), lowPriority: this.state.trigger === "auto" && name !== "build" && name !== "install", ...(work ? { work } : {}) });
@@ -350,13 +518,12 @@ export class UpdateRunner {
         const code = await command(["git", "fetch", "--no-tags", remote, `+refs/heads/${branch}:${TIP_REF}`], checkout);
         const fetched = (await this.ports.revParse(TIP_REF, checkout)).trim();
         if (fetched !== target) {
-          // Automatic admission freezes a green revision while its original
-          // cohort finishes. Later merges may advance main without invalidating
-          // that revision. Verify it is still on main before building it;
-          // manual updates retain the exact-tip check and rewrites fail closed.
+          // Every update installs a checked green revision, which can precede
+          // a red or unfinished tip, and automatic admission freezes its
+          // target while the cohort finishes. Later merges do not invalidate
+          // it: verify it is still on the branch; rewrites fail closed.
           const ancestry = ["git", "merge-base", "--is-ancestor", target, fetched];
-          const ancestor = (this.state.trigger === "auto" || this.state.trigger === "seat")
-            && await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
+          const ancestor = await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
           if (!ancestor) {
             throw new StepError({ kind: "remote-moved", expected: shortSha(target), fetched: shortSha(fetched) }, `The remote moved since the last check (${shortSha(target)} → ${shortSha(fetched)}). Check again.`);
           }
@@ -367,26 +534,37 @@ export class UpdateRunner {
       case "checkout":
         /* A directory an earlier attempt at this target left is reused. */
         if (this.ports.exists(release)) {
-          const refusal = await (this.ports.prepareExistingRelease ?? prepareExistingRelease)(release);
-          if (refusal) { push(refusal, false); throw new CommandFailure(1); }
+          const refusal = await (this.ports.prepareExistingRelease ?? prepareExistingRelease)(release, checkout);
+          // A refusal is no command exit: it reaches the panel and the
+          // automatic-update reason in its own words.
+          if (refusal) throw new StepError({ kind: "error", text: refusal }, refusal);
           return command(["git", "checkout", "--detach", target], release);
         }
         return command(["git", "worktree", "add", "--detach", release, target], checkout);
       case "install":
         if (await reusable()) { push(`${shortSha(target)} is already built in ${release}; its dependencies are kept`, false); return null; }
         guardMemory();
-        return command([bun, "install", "--frozen-lockfile"], release, "update-install");
+        return generatedWork(() => command([bun, "install", "--frozen-lockfile"], release, "update-install"));
       case "build":
         if (await reusable()) { push(`${shortSha(target)} is already built in ${release}; the build is reused`, false); return null; }
         guardMemory();
-        this.ports.markBuilt?.(release, null);
-        return command([bun, "run", "build"], release, "update-build");
+        return generatedWork(() => {
+          this.ports.markBuilt?.(release, null);
+          return command([bun, "run", "build"], release, "update-build");
+        });
       case "ready": {
         const head = (await this.ports.revParse("HEAD", release)).trim();
         if (head !== target) throw new StepError({ kind: "head-mismatch", head: shortSha(head), expected: shortSha(target) }, `HEAD is ${shortSha(head)}, expected ${shortSha(target)}`);
         if (!this.ports.buildIdReadable(release)) throw new StepError({ kind: "build-id-missing" }, ".next/BUILD_ID is missing after the build");
-        this.ports.markBuilt?.(release, target);
-        await this.ports.publish({ sha: target, dir: release });
+        this.ports.throwIfAborted?.();
+        await generatedWork(async () => { this.ports.markBuilt?.(release, target); return null; }, async assertStable => {
+          this.ports.throwIfAborted?.();
+          await this.ports.publish({ sha: target, dir: release }, async () => {
+            this.ports.throwIfAborted?.();
+            await assertStable();
+          });
+        });
+        this.ports.throwIfAborted?.();
         push(`${shortSha(target)} is built in ${release}; the next restart runs it`, false);
         return null;
       }
@@ -400,13 +578,15 @@ export class UpdateRunner {
     this runner started and nothing else. */
 export interface RealPorts extends StepPorts { abort(): Promise<void> }
 
-export function realPorts(publish: (release: Release) => void | Promise<void>,
+export function realPorts(publish: (release: Release, assertReady?: () => void | Promise<void>) => void | Promise<void>,
   cpu: { pressure?: () => Pick<CpuPressureGate, "check"> | null; pollMs?: number } = {}): RealPorts {
   let current: RecordedPid | null = null;
   let completion: { ended: boolean; code: number | null } | null = null;
   let waiting: AbortController | null = null;
   let currentExit: Promise<number | null> | null = null;
   let currentScope: string | null = null;
+  let generated: { controller: AbortController; done: Promise<unknown>; publishing: boolean } | null = null;
+  let abortRequested = false;
   return {
     async run(command, { cwd, env, onLine, lowPriority, work }) {
       const releaseWork = work === "update-install" || work === "update-build";
@@ -465,23 +645,35 @@ export function realPorts(publish: (release: Release) => void | Promise<void>,
       }
     },
     async abort() {
+      abortRequested = true;
+      const inventory = generated;
+      // A stopped install/build still records its partial outputs after its
+      // command exits. Cancel preflight or an already-running inventory;
+      // command cancellation is owned by stop() below.
+      if (!currentExit) inventory?.controller.abort();
       waiting?.abort();
       const owned = current;
       const exited = currentExit;
       const scope = currentScope;
-      if (scope) { await stopReleaseScope(scope); return; }
-      if (!owned || !exited) return;
-      signalGroup(owned, "SIGTERM");
-      const wait = async () => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try { await Promise.race([exited, new Promise(resolve => { timer = setTimeout(resolve, 2_000); })]); }
-        finally { if (timer) clearTimeout(timer); }
+      const stop = async () => {
+        if (scope) { await stopReleaseScope(scope); return; }
+        if (!owned || !exited) return;
+        signalGroup(owned, "SIGTERM");
+        const wait = async () => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try { await Promise.race([exited, new Promise(resolve => { timer = setTimeout(resolve, 2_000); })]); }
+          finally { if (timer) clearTimeout(timer); }
+        };
+        await wait();
+        // Re-read the recorded process identity at the kill dispatch. A retry
+        // may already own current, so never signal through that mutable field.
+        if (sameProcess(owned)) { signalGroup(owned, "SIGKILL"); await wait(); }
+        if (sameProcess(owned)) throw new Error("The timed-out update child survived cleanup");
       };
-      await wait();
-      // Re-read the recorded process identity at the kill dispatch. A retry
-      // may already own current, so never signal through that mutable field.
-      if (sameProcess(owned)) { signalGroup(owned, "SIGKILL"); await wait(); }
-      if (sameProcess(owned)) throw new Error("The timed-out update child survived cleanup");
+      await stop();
+      // Finish this attempt's receipt before another attempt can inspect or
+      // overwrite it. A cancelled preflight must never start its command.
+      if (!inventory?.publishing) await inventory?.done.catch(() => {});
     },
     childAlive() {
       if (waiting) return true;
@@ -498,10 +690,30 @@ export function realPorts(publish: (release: Release) => void | Promise<void>,
     exists: (path) => existsSync(path),
     buildIdReadable: (dir) => existsSync(join(dir, ".next", "BUILD_ID")),
     builtRevision,
+    prepareExistingRelease(dir, checkout) {
+      const controller = new AbortController();
+      const done = prepareExistingRelease(dir, checkout, runGit, controller.signal);
+      const inventory = { controller, done, publishing: false };
+      generated = inventory;
+      return done.finally(() => { if (generated === inventory) generated = null; });
+    },
+    withGeneratedOutputs(dir, sha, work, checkout, afterRecord) {
+      abortRequested = false;
+      const controller = new AbortController();
+      const inventory = { controller, done: Promise.resolve<unknown>(null), publishing: false };
+      const done = withGeneratedOutputs(dir, sha, work, controller.signal, checkout, afterRecord ? async assertStable => {
+        inventory.publishing = true;
+        await afterRecord(assertStable);
+      } : undefined);
+      inventory.done = done;
+      generated = inventory;
+      return done.finally(() => { if (generated === inventory) generated = null; });
+    },
     markBuilt: (dir, sha) => {
       if (sha === null) rmSync(join(dir, BUILT_MARKER), { force: true });
       else writeFileSync(join(dir, BUILT_MARKER), `${sha}\n`);
     },
+    throwIfAborted() { if (abortRequested) throw new Error("Self-update was cancelled"); },
     publish,
     now: () => Date.now(),
     cpuLoad: () => ({ load1: loadavg()[0]!, cpus: cpus().length }),

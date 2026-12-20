@@ -1,7 +1,9 @@
 "use client";
 
+import { TrustedRequesters } from "./TrustedRequesters";
+
 import { AlertTriangle, ArrowUpRight, Check, ChevronDown, ChevronRight, ChevronUp, Pause, Play, RotateCcw, Unplug } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { effortTierLabel } from "@/components/builderCopy";
 import { EngineRadioGroup } from "@/components/draft/AgentLaunchControls";
@@ -14,16 +16,17 @@ import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { effortScale } from "@/lib/agent/efforts";
-import { defaultModelFor, ENGINE_MODELS, listedModels } from "@/lib/agent/models";
+import { CODEX_CLOUD_MODEL_IDS, defaultModelFor, ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { KNOWN_RELAYS, verifyUrlAllowed, type KnownRelayInfo } from "@/lib/externalRelay/knownRelays";
-import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "@/lib/externalRelay/profile";
-import { selectOwnerDestination } from "@/lib/externalRelay/ownerDestination";
+import { RELAY_MEMBER_ANSWERS_PER_HOUR, type RelayGrantStatus } from "@/lib/externalRelay/settingsView";
+import type { OwnerDestinationReason } from "@/lib/externalRelay/ownerDestination";
 import { useLocale, type TFunction } from "@/lib/i18n";
 
 import { offersCloneCreate } from "@/lib/externalRelay/cloneNames";
 
-import { CloneCreateRow, CloneEmpty, CloneForm, ClonePendingRow, CloneStatus, useCloneCreate, useCloneSetup, type CloneCreatedView, type CloneRequestView } from "./CloneCreate";
-import { alertLine, call, Dot, FOCUS, HEAD, LINK, openBlankWindow, ownerLine, PRIMARY, QUIET, safeLink } from "./relayUi";
+import { CloneStatus } from "./CloneCreate";
+import type { RelayCloneCreated, RelayCloneRequest, RelayCloneResult } from "@/lib/externalRelay/store";
+import { alertLine, call, Dot, FOCUS, LINK, openBlankWindow, ownerLine, PRIMARY, QUIET, safeLink } from "./relayUi";
 
 /**
  * The external relay's operator surface (docs/design/relay.md §B.9): pair
@@ -42,6 +45,7 @@ type Target = {
   id: string;
   name: string;
   answered_by: "install" | "service";
+  answered_elsewhere?: boolean;
   fallback: "service" | "none";
   enabled: boolean;
   engine: RelayEngine | "codex-cloud" | null;
@@ -52,7 +56,7 @@ type Target = {
   concurrency: number;
   hardCapMinutes: number;
   memberLimitPerHour?: number | null;
-  ownerTier?: boolean;
+  grantStatus?: RelayGrantStatus;
 };
 export type RelayView = {
   id: string;
@@ -65,8 +69,9 @@ export type RelayView = {
   targets: Target[];
   /** What the relay's descriptor offers; "clone_create" shows the «Створити клона» block. */
   features?: string[];
-  cloneRequest?: CloneRequestView;
-  cloneCreated?: CloneCreatedView;
+  cloneRequest?: RelayCloneRequest;
+  cloneCreated?: RelayCloneCreated;
+  cloneResult?: RelayCloneResult;
 };
 export type PendingView = {
   id: string;
@@ -81,10 +86,18 @@ export type PendingView = {
 };
 type StatusRow = {
   id: string;
-  state: { state: string; lastOutcome: string | null; lastOutcomeAt: string | null; lastProgress: { targetId: string; label: string; at: string } | null };
+  state: { state: string; lastOutcome: string | null; lastOutcomeAt: string | null; alarm?: string | null; alarmAt?: string | null; lastProgress: { targetId: string; label: string; at: string } | null };
   running: Record<string, number>;
 };
-export type RelayState = { relays: RelayView[]; pending: PendingView[]; status: StatusRow[] };
+/** A project a target can hand the owner's requests to: one with a designated seat. */
+export type RelayProjectOption = { project: string; label: string };
+export type RelayState = {
+  relays: RelayView[];
+  projects?: RelayProjectOption[];
+  pending: PendingView[];
+  status: StatusRow[];
+  reviewDestination?: { reason: OwnerDestinationReason } | { targetName: string; installationOwner: boolean };
+};
 type PairingStatus = { status: "pending" | "awaiting_install" | "completed" | "expired" | "denied" | "cancelled"; owner?: Owner; reason?: string };
 
 const ERROR_KEYS: Record<string, Parameters<TFunction>[0]> = {
@@ -147,6 +160,7 @@ export function outcomeText(t: TFunction, outcome: string): string {
   if (kind === "compacted" && ["compacted", "started_fresh", "nothing_to_compact"].includes(reason ?? "")) return t(`externalRelay.compact.${reason}` as Parameters<TFunction>[0]);
   if (kind === "owner_stop_pending") return t("externalRelay.outcome.ownerStopPending");
   if (kind === "answered") return t("externalRelay.outcome.answered");
+  if (kind === "failure_notice") return t("externalRelay.outcome.failureNotice");
   if (kind === "lease_lost") return t("externalRelay.outcome.leaseLost");
   if (kind === "local_error") return t("externalRelay.outcome.localError");
   if (kind === "declined" && reason === "handoff") return t("externalRelay.outcome.handoff");
@@ -163,7 +177,7 @@ const stamp = (value: string, locale: string) => {
   return date.toLocaleString(localeTag(locale), { year, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 };
 
-const modelLabel = (engine: RelayEngine | "codex-cloud" | null, model: string | null) => engine === "codex-cloud" ? "Codex Cloud · GPT-6.1 Sol" : engine && model ? ENGINE_MODELS[engine].find((item) => item.id === model)?.label ?? model : null;
+const modelLabel = (engine: RelayEngine | "codex-cloud" | null, model: string | null) => engine === "codex-cloud" ? `Codex Cloud · ${model ? ENGINE_MODELS.codex.find((item) => item.id === model)?.label ?? model : ENGINE_MODELS.codex.find((item) => item.id === "gpt-6.1-sol")?.label}` : engine && model ? ENGINE_MODELS[engine].find((item) => item.id === model)?.label ?? model : null;
 
 const NUMBER = `h-7 rounded-control border border-border bg-card px-2 text-ui text-primary tabular-nums disabled:opacity-50 max-sm:h-11 max-sm:text-body ${FOCUS}`;
 const PHONE_SELECT = "max-sm:h-11 max-sm:text-body";
@@ -386,8 +400,26 @@ export function RelayPairing({ resume, disabled = false, known = [], connected =
   );
 }
 
+/** The control of a target a write came from; "route" is the row's «Answered by this install» switch. */
+type TargetSetting = "route" | "run" | "concurrency" | "memberLimit" | "project";
+const settingOf = (patch: Partial<Target>): TargetSetting => "project" in patch ? "project"
+  : "concurrency" in patch ? "concurrency" : "memberLimitPerHour" in patch ? "memberLimit" : "run";
+type TargetWrite = { target: string; setting: TargetSetting };
+
+/** A refused target write, drawn under the control that asked for it. */
+function TargetRefusal({ code }: { code: string }) {
+  const { t } = useLocale();
+  return <div data-external-relay-target-refusal="" className="min-w-0 scroll-my-2">{alertLine(relayErrorText(t, code))}</div>;
+}
+
 type Actions = {
   busy: boolean;
+  /** The clone whose move from another install awaits the operator's confirmation. */
+  moving: string | null;
+  /** The clone whose confirmed move the relay refused because another install holds it. */
+  refused: string | null;
+  cancelMove: () => void;
+  confirmMove: (target: Target) => void;
   patchTarget: (target: Target, patch: Partial<Target>) => void;
   route: (target: Target, answeredBy: "install" | "service") => void;
 };
@@ -432,15 +464,63 @@ function SettingLine({ label, children }: { label: string; children: ReactNode }
 }
 
 /**
+ * Where the owner's handoffs go when the message names no project. Cleared,
+ * the relay asks the owner which project. The route re-scopes trusted
+ * requesters when the project changes, so on a target with active grants the
+ * choice is confirmed first, at the moment it is made.
+ */
+function ProjectField({ target, projects, actions }: { target: Target; projects: readonly RelayProjectOption[]; actions: Actions }) {
+  const { t } = useLocale();
+  const [asked, setAsked] = useState<{ from: string | null; to: string | null } | null>(null);
+  const pending = asked && asked.from === target.project ? asked : null;
+  const listed = target.project === null || projects.some(option => option.project === target.project);
+  const choose = (project: string | null) => {
+    setAsked(null);
+    if (project === target.project) return;
+    if (target.grantStatus === "active") setAsked({ from: target.project, to: project });
+    else actions.patchTarget(target, { project });
+  };
+  return (
+    <>
+      <SettingLine label={t("externalRelay.target.project")}>
+        <Select aria-label={`${t("externalRelay.target.project")} · ${target.name}`} value={(pending ? pending.to : target.project) ?? ""} disabled={actions.busy}
+          data-external-relay-project="" className={`min-w-0 max-w-[60%] sm:w-56 ${PHONE_SELECT}`}
+          onChange={(event) => choose(event.target.value || null)}>
+          <option value="">{t("externalRelay.target.projectNone")}</option>
+          {listed ? null : <option value={target.project!}>{t("externalRelay.target.projectUnavailable")}</option>}
+          {projects.map(option => <option key={option.project} value={option.project}>{option.label}</option>)}
+        </Select>
+      </SettingLine>
+      {pending ? (
+        <div role="alertdialog" aria-label={`${t("externalRelay.target.projectChange")} · ${target.name}`} data-external-relay-project-confirm=""
+          onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setAsked(null); } }}
+          className="flex min-w-0 flex-col gap-2 rounded-control border border-warning bg-warning-soft p-2.5 text-ui text-primary">
+          <p className="m-0">{t("externalRelay.target.projectGrants")}</p>
+          <div className="flex flex-wrap justify-end gap-2 max-sm:flex-col">
+            <button type="button" data-external-relay-project-cancel="" autoFocus onClick={() => setAsked(null)} className={`${QUIET} justify-center px-3`}>{t("common.cancel")}</button>
+            <button type="button" data-external-relay-project-go="" disabled={actions.busy} onClick={() => { setAsked(null); actions.patchTarget(target, { project: pending.to }); }} className={PRIMARY}>{t("externalRelay.target.projectChange")}</button>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/**
  * A target as one folded row: its engine's mark, its name, what runs it and
  * how many are running, its limit, its effort ladder, and «Answered by this
  * install» as the board's switch. Unfolded in place, the row holds the engine
  * pills, model and effort of the new-agent form, the concurrency, the member
  * limit with who it exempts, and what the target still needs.
  */
-function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fresh = false }: {
+function TargetRow({ relay, target, projects, savedProject, refusal, running, signedIn, actions, open, onOpen, fresh = false }: {
   relay: RelayView;
   target: Target;
+  projects: readonly RelayProjectOption[];
+  /** The project the server holds, without a choice still being saved. */
+  savedProject: string | null;
+  /** This target's refused write, if the last refusal was one of its own. */
+  refusal: { setting: TargetSetting; code: string } | null;
   /** A clone this page just created: its row is tinted and marked «Новий». */
   fresh?: boolean;
   running: number;
@@ -458,12 +538,17 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
   const configured = target.engine !== null && target.model !== null;
   const load = [t("externalRelay.target.running", { count: running, max: target.concurrency }), limit ? t("externalRelay.target.perHour", { count: limit }) : null].filter(Boolean).join(" · ");
   const here = target.answered_by === "install";
+  const answerSource = t(here ? "externalRelay.target.answeredHere" : target.answered_elsewhere ? "externalRelay.target.answeredElsewhere" : "externalRelay.target.answeredService");
+  const moveRefused = actions.refused === target.id && target.answered_elsewhere === true && !here;
   const name = (key: Parameters<TFunction>[0]) => `${t(key)} · ${target.name}`;
+  // A folded row has only its header to show a refusal under.
+  const refusedAt = refusal ? (open ? refusal.setting : "route") : null;
+  const refusalUnder = (setting: TargetSetting) => refusal && refusedAt === setting ? <TargetRefusal code={refusal.code} /> : null;
   return (
     <div data-external-relay-target={target.id} data-open={open ? "" : undefined} data-fresh={fresh ? "" : undefined} className={`flex min-w-0 flex-col border-t border-border first:border-t-0 ${fresh ? "rounded-control bg-accent-soft/60" : ""} ${open ? "pb-2.5" : ""}`}>
       <div className="flex min-h-9 min-w-0 items-center gap-2 max-sm:min-h-11">
         <button type="button" aria-expanded={open} onClick={onOpen} data-external-relay-target-fold=""
-          className={`flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-control px-1 text-left hover:bg-sunken max-sm:min-h-11 ${FOCUS}`}>
+          className={`flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-control px-1 py-1.5 text-left hover:bg-sunken max-sm:min-h-11 ${FOCUS}`}>
           {target.engine ? <EngineMark engine={localEngine!} size={14} /> : <Dot tone="muted" className="mx-1" />}
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="flex min-w-0 items-center gap-1.5">
@@ -480,7 +565,13 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
                 </>
               ) : <span className="min-w-0 truncate">{t("externalRelay.target.needsEngine")}</span>}
             </span>
-            {target.ownerTier === true ? <span data-external-relay-owner-tier-caption="" className="text-caption leading-4 text-muted">{t("externalRelay.target.ownerTierOn")}</span> : null}
+            <span className="flex min-w-0 items-baseline gap-1.5 text-caption leading-4 text-muted">
+              <span data-external-relay-answer-source="" className="min-w-0 truncate" title={answerSource}>{answerSource}</span>
+              {!open && target.grantStatus && target.grantStatus !== "none" ? (
+                <span data-external-relay-grant-caption="" className="shrink-0">{t(`externalRelay.target.grant.${target.grantStatus}`)}</span>
+              ) : null}
+            </span>
+            {target.answered_elsewhere && canAnswer && !moveRefused ? <span data-external-relay-release-elsewhere="" className="text-caption leading-4 text-muted">{t("externalRelay.target.releaseElsewhere")}</span> : null}
           </span>
           {open ? <ChevronUp className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
         </button>
@@ -488,6 +579,24 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
           data-external-relay-answered-by={target.answered_by} disabled={actions.busy || relay.paused || (!here && !canAnswer)}
           onClick={() => actions.route(target, here ? "service" : "install")} />
       </div>
+      {refusalUnder("route")}
+      {actions.moving === target.id && target.answered_elsewhere === true && !here ? (
+        <div role="alertdialog" aria-label={t("externalRelay.target.moveAria", { name: target.name })} data-external-relay-move-confirm=""
+          onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); actions.cancelMove(); } }}
+          className="mb-1.5 flex min-w-0 flex-col gap-2 rounded-control border border-warning bg-warning-soft p-2.5 text-ui text-primary">
+          <p className="m-0">{t("externalRelay.target.confirmMove", { name: target.name })}</p>
+          <div className="flex flex-wrap justify-end gap-2 max-sm:flex-col">
+            <button type="button" data-external-relay-move-cancel="" autoFocus onClick={actions.cancelMove} className={`${QUIET} justify-center px-3`}>{t("common.cancel")}</button>
+            <button type="button" data-external-relay-move-go="" disabled={actions.busy} onClick={() => actions.confirmMove(target)} className={PRIMARY}>{t("externalRelay.target.moveHere")}</button>
+          </div>
+        </div>
+      ) : null}
+      {moveRefused ? (
+        <p role="alert" data-external-relay-move-refused="" className="mb-1.5 flex min-w-0 items-start gap-1.5 rounded-control border border-warning bg-warning-soft p-2.5 text-ui text-primary">
+          <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0 text-warning" aria-hidden />
+          <span className="min-w-0">{t("externalRelay.target.moveRefused")}</span>
+        </p>
+      ) : null}
       {open ? (
         <div className="flex min-w-0 flex-col gap-1.5 pl-7 pt-1 max-sm:pl-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 max-sm:flex-col max-sm:items-stretch">
@@ -501,7 +610,7 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
               <Select aria-label={name("externalRelay.target.model")} title={t("externalRelay.target.model")} value={target.model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
                 onChange={(event) => { const model = event.target.value; actions.patchTarget(target, { model, effort: target.effort && target.engine && effortScale(localEngine!, model)?.includes(target.effort) ? target.effort : null }); }}>
                 {target.model ? null : <option value="" disabled>{t("externalRelay.target.choose")}</option>}
-                {target.engine === "codex-cloud" ? <option value="gpt-6.1-sol">GPT-6.1 Sol</option> : localEngine ? listedModels(localEngine, target.model).map((model) => <option key={model.id} value={model.id}>{model.label}</option>) : null}
+                {target.engine === "codex-cloud" ? ENGINE_MODELS.codex.filter(model => CODEX_CLOUD_MODEL_IDS.includes(model.id)).map(model => <option key={model.id} value={model.id}>{model.label}</option>) : localEngine ? listedModels(localEngine, target.model).map((model) => <option key={model.id} value={model.id}>{model.label}</option>) : null}
               </Select>
               <Select aria-label={name("externalRelay.target.effort")} title={t("externalRelay.target.effort")} value={target.effort ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 max-sm:flex-1 sm:w-28 ${PHONE_SELECT}`}
                 onChange={(event) => actions.patchTarget(target, { effort: event.target.value || null })}>
@@ -510,22 +619,22 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
               </Select>
             </div>
           </div>
+          {refusalUnder("run")}
           <SettingLine label={t("externalRelay.target.concurrency")}>
             <Select aria-label={name("externalRelay.target.concurrency")} value={target.concurrency} disabled={actions.busy} className={`w-14 max-sm:w-20 ${PHONE_SELECT}`}
               onChange={(event) => actions.patchTarget(target, { concurrency: Number(event.target.value) })}>
               {[1, 2, 3, 4].map((count) => <option key={count} value={count}>{count}</option>)}
             </Select>
           </SettingLine>
+          {refusalUnder("concurrency")}
           <SettingLine label={t("externalRelay.target.memberLimit")}>
             <MemberLimitField target={target} actions={actions} />
           </SettingLine>
           <p className="text-caption leading-4 text-muted">{t("externalRelay.target.memberLimitHint")}</p>
-          <SettingLine label={t("externalRelay.target.ownerTier")}>
-            <SettingSwitch enabled={target.ownerTier === true} size="responsive" aria-label={name("externalRelay.target.ownerTier")}
-              data-external-relay-owner-tier="" disabled={actions.busy}
-              onClick={() => actions.patchTarget(target, { ownerTier: target.ownerTier !== true })} />
-          </SettingLine>
-          <p data-external-relay-owner-tier-hint="" className="text-caption leading-4 text-muted">{t(target.engine === "codex-cloud" ? "externalRelay.target.ownerTierCloudHint" : "externalRelay.target.ownerTierHint")}</p>
+          {refusalUnder("memberLimit")}
+          <ProjectField target={target} projects={projects} actions={actions} />
+          {refusalUnder("project")}
+          <TrustedRequesters relay={relay.id} target={target.id} project={savedProject} grantStatus={target.grantStatus ?? "none"} />
           {noAccount ? (
             <p data-external-relay-no-account="" className="flex items-start gap-1.5 text-caption leading-4 text-warning">
               <AlertTriangle className="mt-px h-3 w-3 shrink-0" aria-hidden />
@@ -540,20 +649,20 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
 
 /**
  * Gives a new pairing's unset targets an engine with its default model and,
- * when `here`, routes each to this install. A clone created from the card is
- * set up by `useCloneSetup` instead, which retries what failed.
+ * when `here`, routes each to this install unless it is answered elsewhere.
+ * The server sets up clones created through MCP.
  */
 async function adoptTargets(relayId: string, targets: Target[], engine: RelayEngine | null, here: boolean, cloudHere: boolean): Promise<void> {
   const base = `/api/external-relay/relays/${encodeURIComponent(relayId)}`;
   for (const target of targets) {
     if (target.engine === "codex-cloud") {
-      if (cloudHere && target.answered_by !== "install")
+      if (cloudHere && !target.answered_elsewhere && target.answered_by !== "install")
         await call(`${base}/targets/${encodeURIComponent(target.id)}`, "PATCH", { answered_by: "install" });
       continue;
     }
     if (target.engine !== null || !engine) continue;
     const set = await call(base, "PATCH", { target: { id: target.id, engine, model: defaultModelFor(engine) } });
-    if (set.ok && here && target.answered_by !== "install")
+    if (set.ok && here && !target.answered_elsewhere && target.answered_by !== "install")
       await call(`${base}/targets/${encodeURIComponent(target.id)}`, "PATCH", { answered_by: "install" });
   }
 }
@@ -565,13 +674,16 @@ async function adoptTargets(relayId: string, targets: Target[], engine: RelayEng
  * as the sidebar's meter lines; then one folded row per target. What the
  * relay's chats said is never shown here: those conversations are listed with
  * the others (the sidebar's entry for the service) and open in the agent window.
- * A relay whose descriptor lists `clone_create` adds «Створити клона» below the
- * rows (CloneCreate.tsx); new clones use Codex Cloud and are answered here.
+ * For clone-capable relays the card also shows the agent's latest request.
  */
-function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: RelayView; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
+function RelayCard({ relay: stored, projects = [], status, signedIn, onChanged }: { relay: RelayView; projects?: readonly RelayProjectOption[]; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  /* The last refused write: a target's own carries the control that asked. */
+  const [error, setError] = useState<{ code: string; at: TargetWrite | null } | null>(null);
+  const card = useRef<HTMLDivElement>(null);
+  /* A target's refusal is brought into view once, as it arrives; folding rows later leaves the scroll alone. */
+  useEffect(() => { if (error?.at) card.current?.querySelector("[data-external-relay-target-refusal]")?.scrollIntoView?.({ block: "nearest" }); }, [error]);
   /* A target's engine, model, effort, concurrency, member limit and owner
      tier, and pause or resume, are drawn at once over the stored relay and
      lock nothing (audit B35, B36). Each write takes back only the keys it
@@ -594,23 +706,23 @@ function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: Rela
     setDrawn((held) => (targetId === null ? { ...held, paused: patch.paused } : { ...held, targets: { ...held.targets, [targetId]: { ...held.targets[targetId], ...patch } } }));
     setError(null);
     const result = await call<{ warned?: boolean }>(base, "PATCH", body);
-    if (!result.ok) setError(result.error);
+    if (!result.ok) setError({ code: result.error, at: targetId === null ? null : { target: targetId, setting: settingOf(patch) } });
     else if (result.value.warned) setWarned(true);
     if (result.ok) await onChanged();
     undraw(targetId, patch);
   };
   const [warned, setWarned] = useState(false);
+  const [moving, setMoving] = useState<string | null>(null);
+  const [refused, setRefused] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const cloneable = offersCloneCreate(relay);
-  const clone = useCloneCreate({ relayId: relay.id, stored: relay.cloneRequest ?? null, created: relay.cloneCreated ?? null, onChanged });
-  const freshId = clone.phase.kind === "created" ? clone.phase.targetId : null;
+  const freshId = relay.cloneCreated?.target_id ?? (relay.cloneResult?.status === "created" ? relay.cloneResult.target_id : null);
   const fresh = freshId ? relay.targets.find((target) => target.id === freshId) ?? null : null;
-  const defaultEngine = "codex-cloud" as const;
-  const setup = useCloneSetup({ relayId: relay.id, phase: clone.phase, recorded: relay.cloneCreated?.request_id ?? null, target: fresh, engine: defaultEngine, onChanged });
-  const act = async (url: string, method: string, body?: object) => {
+  const act = async (url: string, method: string, body?: object, at: TargetWrite | null = null, claim?: { code: string; take: () => void }) => {
     setBusy(true); setError(null);
     const result = await call<{ warned?: boolean }>(url, method, body);
-    if (!result.ok) setError(result.error);
+    if (!result.ok && claim && result.error === claim.code) claim.take();
+    else if (!result.ok) setError({ code: result.error, at });
     else if (result.value.warned) setWarned(true);
     await onChanged();
     setBusy(false);
@@ -619,16 +731,32 @@ function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: Rela
   const actions: Actions = {
     busy,
     patchTarget: (target, patch) => void drawnWrite(target.id, patch, { target: { id: target.id, ...patch } }),
-    route: (target, answeredBy) => void act(`${base}/targets/${encodeURIComponent(target.id)}`, "PATCH", { answered_by: answeredBy }),
+    moving,
+    refused,
+    cancelMove: () => { setMoving(null); setRefused(null); },
+    confirmMove: (target) => {
+      setMoving(null); setRefused(null);
+      void act(`${base}/targets/${encodeURIComponent(target.id)}`, "PATCH", { answered_by: "install", confirmTakeover: true }, { target: target.id, setting: "route" }, { code: "answered_elsewhere", take: () => setRefused(target.id) });
+    },
+    route: (target, answeredBy) => {
+      setRefused(null);
+      if (answeredBy === "install" && target.answered_elsewhere === true) { setMoving(target.id); return; }
+      setMoving(null);
+      void act(`${base}/targets/${encodeURIComponent(target.id)}`, "PATCH", { answered_by: answeredBy }, { target: target.id, setting: "route" });
+    },
   };
   const errorText = (code: string) => relayErrorText(t, code);
+  // A refusal whose target left the list is still said, on the card.
+  const refusedTarget = error?.at && relay.targets.some((target) => target.id === error.at!.target) ? error.at : null;
   const state = relay.paused ? "paused" : status?.state.state ?? "paused";
   const tone = state === "polling" ? "ok" : state === "credential_rejected" || state === "unsupported_version" ? "danger" : state === "unreachable" || state === "rate_limited" ? "warn" : "muted";
   const progress = status?.state.lastProgress ?? null;
   const progressTarget = progress ? relay.targets.find((target) => target.id === progress.targetId)?.name ?? progress.targetId : null;
   const outcome = status?.state.lastOutcome ? `${outcomeText(t, status.state.lastOutcome)}${status.state.lastOutcomeAt ? ` · ${clock(status.state.lastOutcomeAt, locale)}` : ""}` : t("externalRelay.none");
+  const alarmKind = status?.state.alarm ?? null;
+  const alarm = alarmKind ? `${t(alarmKind === "owner_stop_quarantined" ? "externalRelay.alarm.ownerStopQuarantined" : "externalRelay.alarm.pendingDeliveryContext")}${status?.state.alarmAt ? ` · ${stamp(status.state.alarmAt, locale)}` : ""}` : null;
   return (
-    <div data-external-relay={relay.id} className="flex min-w-0 flex-col gap-2 text-ui">
+    <div ref={card} data-external-relay={relay.id} className="flex min-w-0 flex-col gap-2 text-ui">
       <div className="flex min-w-0 items-start gap-2.5">
         <RelayMark name={relay.name} />
         <div className="min-w-0 flex-1">
@@ -655,28 +783,26 @@ function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: Rela
           <Dot tone={tone} className="mt-[5px]" /><span className="min-w-0 break-words">{t(STATE_KEYS[state] ?? "externalRelay.poller.paused")}</span>
         </p>
         <MeterLine label={t("externalRelay.lastOutcome")} value={<span data-external-relay-last-outcome="">{outcome}</span>} percent={null} color="" bar={false} />
+        {alarm ? <MeterLine label={t("externalRelay.alarm")} value={<span data-external-relay-alarm={alarmKind ?? undefined} className="text-warning">{alarm}</span>} percent={null} color="" bar={false} /> : null}
         {progress ? <MeterLine label={t("externalRelay.lastProgress")} value={<span data-external-relay-last-progress="" title={progress.label}>{`${progressTarget} · ${clock(progress.at, locale)}`}</span>} percent={null} color="" bar={false} /> : null}
       </div>
-      {relay.targets.length || (cloneable && clone.phase.kind === "waiting") ? (
+      {relay.targets.length ? (
         <div className="flex min-w-0 flex-col">
-          {relay.targets.length ? <div className="flex items-baseline justify-end pb-0.5"><span className={HEAD}>{t("externalRelay.target.answeredHere")}</span></div> : null}
           {relay.targets.map((target) => (
-            <TargetRow key={target.id} relay={relay} target={target} running={status?.running[target.id] ?? 0} signedIn={signedIn} actions={actions}
+            <TargetRow key={target.id} relay={relay} target={target} projects={projects} running={status?.running[target.id] ?? 0} signedIn={signedIn} actions={actions}
+              savedProject={stored.targets.find((item) => item.id === target.id)?.project ?? null}
+              refusal={refusedTarget?.target === target.id ? { setting: refusedTarget.setting, code: error!.code } : null}
               open={open === target.id} onOpen={() => setOpen((value) => value === target.id ? null : target.id)} fresh={target.id === freshId} />
           ))}
-          {cloneable ? <ClonePendingRow clone={clone} /> : null}
-          {cloneable && relay.targets.length ? (
-            clone.phase.kind === "form" ? <CloneForm clone={clone} errorText={errorText} />
-              : clone.phase.kind === "idle" || (clone.phase.kind === "created" && setup.settled) ? <CloneCreateRow clone={clone} /> : null
-          ) : null}
         </div>
       ) : null}
-      {relay.targets.length ? null
-        : !cloneable ? <p className="text-caption text-muted">{t("externalRelay.noTargets")}</p>
-          : clone.phase.kind === "form" ? <CloneForm clone={clone} errorText={errorText} bare />
-            : clone.phase.kind === "idle" ? <CloneEmpty relayName={relay.name} clone={clone} /> : null}
-      {cloneable ? <CloneStatus clone={clone} setup={setup} owner={relay.owner} here={fresh?.answered_by === "install" && fresh.engine !== null} name={fresh?.name ?? null} errorText={errorText} /> : null}
-      {error ? alertLine(relayErrorText(t, error)) : null}
+      {!relay.targets.length ? (
+        <p className="text-caption text-muted">{cloneable ? t("externalRelay.clone.emptyLead", { name: relay.name }) : t("externalRelay.noTargets")}</p>
+      ) : null}
+      {cloneable ? <CloneStatus relayId={relay.id} request={relay.cloneRequest} created={relay.cloneCreated} result={relay.cloneResult}
+        owner={relay.owner} here={fresh?.answered_by === "install" && fresh.engine !== null} name={fresh?.name ?? null}
+        onChanged={onChanged} errorText={errorText} /> : null}
+      {error && !refusedTarget ? alertLine(relayErrorText(t, error.code)) : null}
       {warned ? <p role="status" className="flex items-start gap-1.5 text-caption leading-4 text-warning"><AlertTriangle className="mt-px h-3 w-3 shrink-0" aria-hidden />{t("externalRelay.removeWarning")}</p> : null}
     </div>
   );
@@ -712,14 +838,16 @@ export function ExternalRelaySection({ pairEngine = null, pairDisabled = false, 
       {error && !state ? <p role="alert" className="rounded-[8px] bg-danger/10 px-3 py-2 text-ui text-danger">{relayErrorText(t, error)}</p> : null}
       {!state && !error ? <p className="text-ui text-muted">{t("common.loading")}</p> : null}
       {state ? (() => {
-        const selected = selectOwnerDestination(state.relays);
-        const notice = <p key="review-destination" data-external-relay-review-destination={selected.reason ?? "ready"} className="text-caption leading-4 text-muted">
-          {selected.reason ? t(`externalRelay.review.${selected.reason}`)
-            : t("externalRelay.review.ready", { target: selected.relay.targets.find(target => target.id === selected.targetId)!.name })}
-        </p>;
+        const selected = state.reviewDestination;
+        const notice = selected ? (
+          <p key="review-destination" data-external-relay-review-destination={"reason" in selected ? selected.reason : "ready"} className="text-caption leading-4 text-muted">
+            {"reason" in selected ? t(`externalRelay.review.${selected.reason}`)
+              : t(selected.installationOwner ? "externalRelay.review.ready" : "externalRelay.review.pairingOwner", { target: selected.targetName })}
+          </p>
+        ) : null;
         const connected = state.relays.map((relay) => relay.origin);
         const cards = state.relays.map((relay) => (
-          <RelayCard key={relay.id} relay={relay} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} onChanged={refresh} />
+          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} onChanged={refresh} />
         ));
         const pairing = <RelayPairing key="pairing" resume={resume} disabled={pairDisabled} known={known} connected={connected} onPaired={paired} onChanged={() => void refresh()} />;
         // The one-button connection leads while a built-in relay is still to connect.

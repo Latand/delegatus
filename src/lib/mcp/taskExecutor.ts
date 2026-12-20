@@ -8,6 +8,9 @@ import type { Readable } from "node:stream";
 import { stateDir } from "@/lib/configDir";
 import { endLeasedHelper, leasedHelperInput, spawnLeasedHelper, unrefLeasedHelper } from "@/lib/helperLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { waitForStateLock } from "@/lib/state/lockWait";
+import { OperationLease } from "@/lib/operationLease";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { currentMcpHttpCaller, type McpHttpCaller } from "./callerContext";
 import { decodeTaskChannel, TASK_CHANNEL_CALLS, TASK_CHANNEL_HEADER, TASK_CHANNEL_REQUEST_HEADER, TASK_CHANNEL_TOOLS, TASK_CHANNEL_INPUT_BYTES, TASK_CHANNEL_REPLY_BYTES } from "./taskChannel";
 import type { McpToolArgs, McpToolCallContext, McpToolResult } from "./server";
@@ -21,10 +24,22 @@ export const TASK_EXECUTOR_FRAME_BYTES = 32 * 1024 * 1024;
 export const TASK_EXECUTOR_HTTP_FRAME_BYTES = TASK_CHANNEL_REPLY_BYTES;
 export type ExecutorHttpResponse = { status: number; headers: [string, string][]; body: ReadableStream<Uint8Array> };
 type ExecutorResult = McpToolResult | { conversationId: string | null } | { http: ExecutorHttpResponse };
-type ExecutorReply = { id: number; result?: ExecutorResult; error?: string; http?: ExecutorHttpResponse; control?: { ready?: string | null; heartbeat?: boolean; retiring?: boolean } };
+type ExecutorReply = { id: number; result?: ExecutorResult; error?: string; http?: ExecutorHttpResponse; control?: { ready?: string | null; heartbeat?: boolean; retiring?: boolean; memory?: boolean; prepareTasks?: { id: number; deadlineAt: number } } };
 type ExecutorWireReply = Omit<ExecutorReply, "http"> & { http?: Omit<ExecutorHttpResponse, "body"> };
-type Pending = { tool: string; claim: string; bytes: number; finish: (error?: Error, result?: ExecutorResult) => void; dispose: () => void };
+type Pending = { tool: string; claim: string; bytes: number; bufferHttpReply: boolean; finish: (error?: Error, result?: ExecutorResult) => void; dispose: () => void; dispatch: () => void };
 export type TaskExecutorRequest = { id: number; name: string; args: McpToolArgs; caller: McpHttpCaller; deadlineAt: number; nativeWork?: McpToolCallContext["nativeWork"] };
+type ReplyFailureSource = "reply" | "output-ended" | "output-error";
+// Only real system codes may leave this boundary; error.code is caller data.
+const STREAM_ERRNOS = new Set(["EPIPE", "ECONNRESET", "ECONNABORTED", "ENOTCONN", "EBADF", "EIO", "EINVAL", "ENOSPC", "ENOMEM", "EAGAIN", "EWOULDBLOCK", "ETIMEDOUT"]);
+function streamFailureClass(kind: string, error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return `${kind}${typeof code === "string" && STREAM_ERRNOS.has(code) ? `:${code}` : ""}`;
+}
+
+export function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.filter((message): message is Record<string, unknown> => Boolean(message) && typeof message === "object");
+}
 
 /** HTTP bodies cross the pipe as bytes. Only their small header is decoded on
  * the Viewer; a slow network consumer pauses the pipe. Cancelled bodies drain
@@ -32,21 +47,27 @@ export type TaskExecutorRequest = { id: number; name: string; args: McpToolArgs;
 export class TaskExecutorReplies {
   private parts: Buffer[] = [];
   private bytes = 0;
-  private output?: { id: number; bytes: number; controller?: ReadableStreamDefaultController<Uint8Array> };
+  private output?: {
+    id: number;
+    bytes: number;
+    controller?: ReadableStreamDefaultController<Uint8Array>;
+    buffered?: { header: NonNullable<ExecutorWireReply["http"]>; parts: Buffer[] };
+  };
   private closed = false;
   private ended = false;
   private queued?: Buffer;
   private continuation?: ReturnType<typeof setImmediate>;
 
   constructor(private source: Readable, private reply: (value: ExecutorReply) => void,
-    private complete: (id: number) => void, private failed: (error: Error) => void) {
+    private complete: (id: number) => void, private failed: (error: Error, source: ReplyFailureSource) => void,
+    private shouldBufferHttpReply: (id: number) => boolean = () => false) {
     source.on("data", (chunk: Buffer) => withViewerOperation("mcp.tasks.executor", () => {
       if (this.closed) return;
       this.source.pause();
       try { this.accept(chunk); }
-      catch (error) { this.close(error as Error); failed(error as Error); }
+      catch (error) { this.close(error as Error); failed(error as Error, "reply"); }
     }));
-    source.on("error", error => { this.close(error); failed(error); });
+    source.on("error", error => { this.close(error); failed(error, "output-error"); });
     source.once("end", () => {
       this.ended = true;
       this.defer();
@@ -64,11 +85,15 @@ export class TaskExecutorReplies {
       this.continuation = undefined;
       if (this.closed) return;
       const queued = this.queued; this.queued = undefined;
+      let failureSource: ReplyFailureSource = "reply";
       try {
         if (queued) this.accept(queued);
-        else if (this.ended) throw new Error("task executor output ended");
+        else if (this.ended) {
+          failureSource = "output-ended";
+          throw new Error("task executor output ended");
+        }
         else this.source.resume();
-      } catch (error) { this.close(error as Error); this.failed(error as Error); }
+      } catch (error) { this.close(error as Error); this.failed(error as Error, failureSource); }
     }));
   }
 
@@ -81,11 +106,25 @@ export class TaskExecutorReplies {
         const body = end < 0 ? slice : slice.subarray(0, end);
         output.bytes += body.length;
         if (output.bytes > TASK_EXECUTOR_HTTP_FRAME_BYTES) throw new Error("task executor HTTP frame exceeds its bound");
-        if (body.length && output.controller) {
-          output.controller.enqueue(body);
+        if (body.length) {
+          if (output.buffered) output.buffered.parts.push(body);
+          else output.controller?.enqueue(body);
         }
         if (end < 0) { this.defer(chunk.subarray(body.length)); return; }
-        output.controller?.close(); this.output = undefined;
+        output.controller?.close();
+        this.output = undefined;
+        if (output.buffered) {
+          const { header, parts } = output.buffered;
+          const chunks = parts.values();
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              const next = chunks.next();
+              if (next.done) controller.close();
+              else controller.enqueue(next.value);
+            },
+          });
+          this.reply({ id: output.id, http: { ...header, body } });
+        }
         this.complete(output.id);
         this.defer(chunk.subarray(end + 1)); return;
       }
@@ -105,6 +144,12 @@ export class TaskExecutorReplies {
         if (!value.http) throw new Error("task executor HTTP header is missing");
         const output: NonNullable<TaskExecutorReplies["output"]> = { id: value.id, bytes: headerBytes + 2 };
         this.output = output;
+        if (this.shouldBufferHttpReply(value.id)) {
+          // A keyed append can recover its receipt only while it is still
+          // waiting for a reply. Keep the headers pending until the frame ends.
+          output.buffered = { header: value.http, parts: [] };
+          this.defer(chunk.subarray(end + 1)); return;
+        }
         const body = new ReadableStream<Uint8Array>({
           start(controller) { output.controller = controller; },
           pull: () => { if (this.output === output) this.defer(); },
@@ -133,9 +178,15 @@ export function taskExecutorLaunch(cwd = process.cwd()) {
   const source = path.join(cwd, "src/lib/mcpTask.worker.ts");
   const bundled = path.join(cwd, ".next/server/mcp-task-worker.js");
   const containerBun = "/usr/local/bin/bun-container";
+  /* A checkout runs the worker from source, so it never meets a stale bundle.
+     The packaged standalone tree also carries `src/lib/mcpTask.worker.ts`
+     (file tracing copies it) but not the modules the bundles already hold,
+     which the worker imports at run time: there the bundle is the worker.
+     This module's own source tells the two trees apart. */
+  const checkout = fs.existsSync(source) && fs.existsSync(path.join(cwd, "src/lib/mcp/taskExecutor.ts"));
   return {
     executable: fs.existsSync(containerBun) ? containerBun : process.versions.bun ? process.execPath : process.env.LLV_BUN_EXECUTABLE || "bun",
-    workerPath: fs.existsSync(source) ? source : bundled,
+    workerPath: checkout ? source : fs.existsSync(bundled) || !fs.existsSync(source) ? bundled : source,
   };
 }
 
@@ -161,9 +212,11 @@ export class McpTaskExecutor {
   private nextId = 0;
   private idle?: ReturnType<typeof setTimeout>;
   private watchdog?: ReturnType<typeof setTimeout>;
+  private cancelWatchdog?: () => void;
   private channel?: string;
   private workerManagesIdle = false;
   private replies?: TaskExecutorReplies;
+  private preparation?: { child: ChildProcess; id: number; abort: AbortController; done: Promise<void> };
 
   constructor(private runtime: ExecutorRuntime = {}) {}
 
@@ -234,24 +287,30 @@ export class McpTaskExecutor {
         };
         const cancelDeadline = this.schedule(cancel, Math.max(1, deadlineAt - this.now()));
         context.signal?.addEventListener("abort", cancel, { once: true });
-        const httpBody = name === "httpTaskCall" ? args.body as { params?: { name?: string; arguments?: McpToolArgs } } | undefined : undefined;
+        const [httpMessage] = name === "httpTaskCall" ? jsonRpcMessages(args.body) : [];
+        const httpArgs = (httpMessage?.params as { arguments?: McpToolArgs } | undefined)?.arguments;
         const tool = name === "httpTaskCall" && typeof args.toolName === "string" && TASK_EXECUTOR_TOOLS.has(args.toolName) ? args.toolName : name;
-        const requestKey = (httpBody?.params?.arguments ?? args).clientRequestId;
+        const requestKey = (httpArgs ?? args).clientRequestId;
+        const bufferHttpReply = tool === "update_task" && typeof httpArgs?.appendLine === "string"
+          && typeof requestKey === "string" && requestKey.trim().length > 0;
         const claim = createHash("sha256").update(`${tool}:${typeof requestKey === "string" ? requestKey : "unkeyed"}`).digest("hex");
-        const pending: Pending = { tool, claim, bytes, finish, dispose: () => {
+        const pending: Pending = { tool, claim, bytes, bufferHttpReply, finish, dispose: () => {
           if (this.pending.get(id) !== pending) return;
           cancelDeadline(); context.signal?.removeEventListener("abort", cancel);
           this.pending.delete(id); this.inputBytes -= bytes;
+        }, dispatch: () => {
+          dispatched = undefined;
+          void this.closing.then(() => {
+            if (settled) { pending.dispose(); return; }
+            if (this.draining) throw new Error("task executor is draining before dispatch; retry the original key");
+            clearTimeout(this.idle);
+            const child = this.child ?? this.start();
+            dispatched = child;
+            leasedHelperInput(child).write(frame, error => { if (error) this.retire(child, `stopped (${streamFailureClass("input-write-failed", error)})`); });
+          }).catch(error => { finish(error); pending.dispose(); });
         } };
         this.pending.set(id, pending); this.inputBytes += bytes;
-        void this.closing.then(() => {
-          if (settled) { pending.dispose(); return; }
-          if (this.draining) throw new Error("task executor is draining before dispatch; retry the original key");
-          clearTimeout(this.idle);
-          const child = this.child ?? this.start();
-          dispatched = child;
-          leasedHelperInput(child).write(frame, error => { if (error) this.retire(child); });
-        }).catch(error => { finish(error); pending.dispose(); });
+        pending.dispatch();
       });
     });
   }
@@ -266,15 +325,24 @@ export class McpTaskExecutor {
     this.child = child;
     this.workerManagesIdle = false;
     const heartbeat = () => {
-      clearTimeout(this.watchdog);
-      this.watchdog = setTimeout(() => this.retire(child, "stopped its heartbeat"), 31_000);
-      this.watchdog.unref();
+      this.cancelWatchdog?.(); this.cancelWatchdog = undefined;
+      clearTimeout(this.watchdog); this.watchdog = undefined;
+      const retire = () => this.retire(child, "stopped its heartbeat");
+      if (this.runtime.schedule) this.cancelWatchdog = this.runtime.schedule(retire, 31_000);
+      else { this.watchdog = setTimeout(retire, 31_000); this.watchdog.unref(); }
     };
     this.replies = new TaskExecutorReplies(child.stdout!, reply => {
       if (reply.id === 0) {
         withViewerOperation("mcp.tasks.executor", () => {
           if (!reply.control) throw new Error("invalid task executor control frame");
-          if (reply.control.retiring === true) { this.retire(child, "idle"); return; }
+          if (reply.control.prepareTasks !== undefined) {
+            this.prepareTasks(child, reply.control.prepareTasks);
+            heartbeat(); return;
+          }
+          // The worker announces retirement only with no admitted call and
+          // every reply written, and it admits nothing afterwards. A call
+          // still waiting here was therefore never started: its successor runs it.
+          if (reply.control.retiring === true) { this.retire(child, reply.control.memory === true ? "memory limit" : "idle", true); return; }
           if (reply.control.ready !== undefined) {
             const description = reply.control.ready;
             if (description !== null && !decodeTaskChannel(description)) throw new Error("invalid task executor channel");
@@ -288,35 +356,95 @@ export class McpTaskExecutor {
       const job = this.pending.get(reply.id);
       const result = reply.http ? { http: reply.http } : reply.result;
       if (!job || (!result && !reply.error)) throw new Error("invalid task executor reply");
+      // A completed call proves liveness even when heartbeats queue behind replies.
+      heartbeat();
       job.finish(reply.error ? new Error(reply.error) : undefined, result);
     }, id => {
       if (id === 0) return;
       this.pending.get(id)?.dispose();
       if (!this.pending.size && !this.workerManagesIdle) {
-        this.idle = setTimeout(() => this.retire(child), this.runtime.idleMs ?? 60_000);
+        this.idle = setTimeout(() => this.retire(child, "stopped (viewer-idle)"), this.runtime.idleMs ?? 60_000);
         this.idle.unref();
       }
-    }, () => this.retire(child));
-    leasedHelperInput(child).on("error", () => this.retire(child));
+    }, (error, source) => this.retire(child, `stopped (${source === "reply"
+      ? error instanceof SyntaxError ? "reply-unparseable" : "reply-invalid"
+      : source === "output-error" ? streamFailureClass(source, error) : source})`),
+    id => this.pending.get(id)?.bufferHttpReply === true);
+    leasedHelperInput(child).on("error", error => this.retire(child, `stopped (${streamFailureClass("input-error", error)})`));
     child.once("error", () => this.retire(child, "could not start"));
     child.once("close", (code, signal) => this.retire(child, `exited (${signal ?? code})`));
     unrefLeasedHelper(child);
     return child;
   }
 
-  private retire(child: ChildProcess, reason = "stopped"): void {
+  /** Only this owned worker can request it, and the Viewer fixes the path.
+   * Both the generation and cancellation are rechecked after asynchronous
+   * module loading and lock admission, before the startup mutation. */
+  private prepareTasks(child: ChildProcess, request: { id: number; deadlineAt: number }): void {
+    const { id, deadlineAt } = request;
+    if (!Number.isSafeInteger(id) || id < 1 || !Number.isFinite(deadlineAt) || this.endedInputs.has(child)) throw new Error("invalid task preparation request");
+    if (deadlineAt <= Date.now()) {
+      leasedHelperInput(child).write(JSON.stringify({ preparedTasks: { id, error: "task preparation request expired", retryable: true } }) + "\n",
+        error => { if (error) this.retire(child, "stopped (task-preparation-reply)"); });
+      return;
+    }
+    if (this.preparation) {
+      if (this.preparation.child === child) { this.preparation.id = Math.max(id, this.preparation.id); return; }
+      throw new Error("task preparation request is already active");
+    }
+    const pending = { child, id, abort: new AbortController(), done: Promise.resolve() };
+    this.preparation = pending;
+    const lease = new OperationLease();
+    const expire = () => lease.expire();
+    pending.abort.signal.addEventListener("abort", expire, { once: true });
+    const remaining = Math.min(30_000, deadlineAt - Date.now());
+    const deadline = setTimeout(() => pending.abort.abort(new Error("task preparation deadline exceeded")), remaining);
+    pending.done = lease.run(async () => {
+      let error: string | undefined;
+      let retryable = false;
+      try {
+        const { prepareTaskRows } = await import("@/lib/tasks/store");
+        await waitForStateLock("tasks.prepare.owner", () => {
+          pending.abort.signal.throwIfAborted();
+          if (this.child !== child || this.endedInputs.has(child)) throw new Error("task preparation generation retired");
+          prepareTaskRows(path.join(this.runtime.env?.LLV_STATE_DIR ?? stateDir(), "tasks.json"));
+        }, { signal: pending.abort.signal, waitMs: remaining, subject: "tasks" });
+      } catch (cause) {
+        error = (cause instanceof Error ? cause.message : "task preparation failed").slice(0, 1024);
+        retryable = cause instanceof FileTransactionBusyError;
+      }
+      try {
+        if (this.preparation === pending) this.preparation = undefined;
+        if (this.child === child && !this.endedInputs.has(child)) {
+          const frame = JSON.stringify({ preparedTasks: { id: pending.id, ...(error ? { error, retryable } : {}) } }) + "\n";
+          await new Promise<void>((resolve, reject) => leasedHelperInput(child).write(frame, failure => failure ? reject(failure) : resolve()));
+        }
+      } catch (failure) { this.retire(child, `stopped (${streamFailureClass("input-write-failed", failure)})`); }
+      finally {
+        clearTimeout(deadline); pending.abort.signal.removeEventListener("abort", expire);
+        if (this.preparation === pending) this.preparation = undefined;
+      }
+    });
+  }
+
+  private retire(child: ChildProcess, reason: string, successorRunsPending = false): void {
     if (this.child !== child) return;
     logMcpLifecycle("task-executor-retire", { childPid: child.pid, childRole: "mcp-task-guardian",
       workerPid: this.channel ? decodeTaskChannel(this.channel)?.identity.pid : undefined,
       detail: reason, role: blockingWaitRole(), pendingCalls: this.pending.size,
       pendingClaims: [...this.pending.values()].map(job => ({ tool: job.tool, claim: job.claim })) });
     this.replies?.close(); this.replies = undefined;
-    this.child = null; clearTimeout(this.idle); clearTimeout(this.watchdog);
+    this.child = null; clearTimeout(this.idle); clearTimeout(this.watchdog); this.cancelWatchdog?.(); this.cancelWatchdog = undefined;
     this.channel = undefined; this.workerManagesIdle = false;
-    this.closing = child.exitCode !== null || child.signalCode !== null ? Promise.resolve()
-      : new Promise(resolve => child.once("close", () => resolve()));
+    const preparation = this.preparation?.child === child ? this.preparation : undefined;
+    preparation?.abort.abort(new Error("task preparation generation retired"));
+    if (preparation) this.preparation = undefined;
+    const closed = child.exitCode !== null || child.signalCode !== null ? Promise.resolve()
+      : new Promise<void>(resolve => child.once("close", () => resolve()));
+    this.closing = Promise.all([closed, preparation?.done]).then(() => undefined);
     endLeasedHelper(child);
-    for (const job of this.pending.values()) {
+    for (const job of [...this.pending.values()]) {
+      if (successorRunsPending) { job.dispatch(); continue; }
       job.finish(new Error(`task executor ${reason} before its reply; look up the original request key`)); job.dispose();
     }
   }
@@ -328,11 +456,16 @@ export class McpTaskExecutor {
       if (child && child.exitCode === null && child.signalCode === null) {
         // Withdraw new private admissions, then let existing calls commit receipts.
         const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
-        this.endedInputs.add(child);
-        leasedHelperInput(child).end();
         const cancelDrainDeadline = this.schedule(() => this.retire(child, "drain deadline exceeded"), this.runtime.drainMs ?? 35_000);
-        try { await closed; } finally { cancelDrainDeadline(); }
-      } else if (child) this.retire(child);
+        try {
+          await this.preparation?.done;
+          if (this.child === child) {
+            this.endedInputs.add(child);
+            leasedHelperInput(child).end();
+          }
+          await closed;
+        } finally { cancelDrainDeadline(); }
+      } else if (child) this.retire(child, "stopped (closed-after-exit)");
       await this.closing;
     })();
     this.draining = drain;

@@ -453,11 +453,11 @@ test("the packaged stdio host publishes and invokes the expanded read surface", 
     expect(retirement.inputSchema.required ?? []).not.toContain("callerLaunchId");
 
     const first = await session.client.callTool({
-      name: "list_flows",
+      name: "list_pipelines",
       arguments: { clientRequestId: "stdio-list-flows", limit: 1 },
     });
     const replay = await session.client.callTool({
-      name: "list_flows",
+      name: "list_pipelines",
       arguments: { clientRequestId: "stdio-list-flows", limit: 1 },
     });
     const tasks = await session.client.callTool({
@@ -465,15 +465,29 @@ test("the packaged stdio host publishes and invokes the expanded read surface", 
       arguments: { clientRequestId: "stdio-list-tasks", limit: 1 },
     });
 
-    expect(first.structuredContent).toMatchObject({ ok: true, toolName: "list_flows", replayed: false });
-    expect(replay.structuredContent).toMatchObject({ ok: true, toolName: "list_flows", replayed: true });
+    expect(first.structuredContent).toMatchObject({ ok: true, toolName: "list_pipelines", replayed: false });
+    expect(replay.structuredContent).toMatchObject({ ok: true, toolName: "list_pipelines", replayed: true });
     expect(tasks.structuredContent).toMatchObject({ ok: true, toolName: "list_tasks", replayed: false });
   } finally {
     await session.close();
   }
 });
 
+const VIEWER_RESTART_TEST_TIMEOUT_MS = 40_000;
+
 test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answers unknown and nothing is re-POSTed", async () => {
+  /* Every wait below ends inside this test's own timeout, with room left for
+     the bounded cleanup in `finally`. A fixed wait that outlived the timeout
+     rejected after the test had ended, and a slow cold start then reported it
+     as an error between tests, after this test's own timeout failure. */
+  const waitDeadline = Date.now() + VIEWER_RESTART_TEST_TIMEOUT_MS - 5_000;
+  const withinTest = <T,>(work: Promise<T>, capMs: number, failure: () => string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(failure())), Math.max(0, Math.min(capMs, waitDeadline - Date.now())));
+    });
+    return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+  };
   /* #1490: this used to be the reconnect-and-repeat test. A spawn whose
      response is lost after the Viewer may hold the request is now reported as
      `unknown` with the original key as the only permitted next step, and the
@@ -508,7 +522,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       .toMatchObject({ ok: true, conversationId: "conversation_before_restart" });
 
     const inFlight = callSpawn(session.client, "restart-during");
-    await blockedRequestReached;
+    await withinTest(blockedRequestReached, 15_000, () => `the held spawn request never reached the first Viewer\n${session.stderr()}`);
     void firstViewer.stop(false);
     restartedViewer = Bun.serve({
       hostname: "127.0.0.1",
@@ -534,10 +548,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
     });
     expect(restartedViewer.port).toBe(viewerPort);
 
-    const lost = await Promise.race([
-      inFlight,
-      Bun.sleep(15_000).then(() => { throw new Error(`MCP call did not settle after the Viewer restart\n${session.stderr()}`); }),
-    ]);
+    const lost = await withinTest(inFlight, 15_000, () => `MCP call did not settle after the Viewer restart\n${session.stderr()}`);
     expect(lost.isError).toBe(true);
     expect(lost.structuredContent).toMatchObject({
       ok: false,
@@ -597,7 +608,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       Bun.sleep(1_500),
     ]);
   }
-}, 25_000);
+}, VIEWER_RESTART_TEST_TIMEOUT_MS);
 
 test("a packaged MCP tool falls back from a retired launch port to the stable Viewer resolver", async () => {
   const sandbox = sandboxDir("llv-mcp-dead-launch-port-");
@@ -641,7 +652,7 @@ test("a packaged MCP tool falls back from a retired launch port to the stable Vi
 
 /* ── CAUSAL PROOF (#1490) ─────────────────────────────────────────────────
    The packaged MCP server, over its production control transport, against
-   the PRODUCTION `/api/tmux` and `/api/spawn` handlers served by the
+   the PRODUCTION `/api/conversation-host` and `/api/spawn` handlers served by the
    controlled Viewer role of `receiptStoreProbeChild.ts`. The three processes
    share one isolated registry and one isolated receipt store; the recipient
    and the writer are fixtures that log every actual effect. */
@@ -1139,7 +1150,7 @@ test("spoofing and concurrency: another caller, a changed payload, and two proce
       expect(typeof race[0]?.operationId).toBe("string");
       expect(new Set(race.map((answer) => answer.operationId)).size).toBe(1);
       expect(fixture.effects().filter((effect) => effect.kind === "recipient" && effect.clientMessageId === downstream("send_message", requestId))).toHaveLength(1);
-      expect(fixture.responses().filter((response) => response.pathname === "/api/tmux" && response.body.includes(String(race[0]?.operationId)))).toHaveLength(1);
+      expect(fixture.responses().filter((response) => response.pathname === "/api/conversation-host" && response.body.includes(String(race[0]?.operationId)))).toHaveLength(1);
     }
 
     /* Keep the original same-key race: two MCP processes begin a fresh key
@@ -1224,7 +1235,7 @@ test("send: admitted, response lost BEFORE the recipient acts, original-key reco
     expect(deliveries).toHaveLength(1);
     expect(deliveries[0]).toMatchObject({ clientMessageId: downstream("send_message", "send-barrier-1"), operationId });
     expect(Object.values(fixture.registryFile().heldDeliveries).filter((delivery) => delivery.clientMessageId === downstream("send_message", "send-barrier-1"))).toHaveLength(1);
-    expect(fixture.responses().filter((response) => response.pathname === "/api/tmux" && response.body.includes(operationId))).toHaveLength(1);
+    expect(fixture.responses().filter((response) => response.pathname === "/api/conversation-host" && response.body.includes(operationId))).toHaveLength(1);
   } finally {
     await mcp.close();
     await host.stop();
@@ -1351,7 +1362,7 @@ test("send: a delayed 409 after recovery already proved delivery never regresses
     const deliveries = fixture.effects().filter((effect) => effect.kind === "recipient");
     expect(deliveries).toHaveLength(1);
     expect(deliveries[0]).toMatchObject({ clientMessageId: downstream("send_message", "send-late-verdict-1"), operationId });
-    expect(fixture.responses().filter((response) => response.pathname === "/api/tmux")).toHaveLength(1);
+    expect(fixture.responses().filter((response) => response.pathname === "/api/conversation-host")).toHaveLength(1);
   } finally {
     await original.close();
     await observer.close();
@@ -1401,7 +1412,7 @@ test("through the protocol: a lost claim discloses nothing to another caller, an
       }
     }
     expect(fixture.effects()).toHaveLength(2);
-    expect(fixture.responses().filter((response) => response.pathname === "/api/tmux")).toHaveLength(1);
+    expect(fixture.responses().filter((response) => response.pathname === "/api/conversation-host")).toHaveLength(1);
     expect(fixture.responses().filter((response) => response.pathname === "/api/spawn")).toHaveLength(1);
   } finally {
     await owner.close();
@@ -2139,7 +2150,7 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
     const executable = path.join(sandbox, "claude"); fs.symlinkSync(process.execPath, executable);
     const parent = ownFixtureChild(Bun.spawn([executable, parentScript], { cwd: process.cwd(), env: environment, stdin: "pipe", stdout: "ignore", stderr: "pipe" }));
     const parentErrors = new Response(parent.stderr).text();
-    const descendants: { pid: number; identity: string | null }[] = [];
+    const descendants: { pid: number; startIdentity: string | null }[] = [];
     try {
       const until = Date.now() + 10_000;
       while (!fs.existsSync(ready)) {
@@ -2149,16 +2160,16 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
       }
       const child = JSON.parse(fs.readFileSync(ready, "utf8"));
       if (entry === "bundle") expect(child.parent).toBe(parent.pid);
-      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, identity: procBackend.processIdentity(child.parent) }); }
-      descendants.push({ pid: child.pid, identity: procBackend.processIdentity(child.pid) });
+      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, startIdentity: procBackend.processIdentity(child.parent) }); }
+      descendants.push({ pid: child.pid, startIdentity: procBackend.processIdentity(child.pid) });
       parent.kill(9); await parent.exited;
       const deadline = Date.now() + 5_000;
-      const alive = ({ pid, identity }: { pid: number; identity: string | null }) => identity !== null && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid);
+      const alive = ({ pid, startIdentity }: { pid: number; startIdentity: string | null }) => startIdentity !== null && procBackend.processIdentity(pid) === startIdentity && !procBackend.processExited(pid);
       while (descendants.some(alive) && Date.now() < deadline) await Bun.sleep(10);
       expect(descendants.filter(alive)).toEqual([]);
     } finally {
       parent.stdin?.end(); if (parent.exitCode === null) parent.kill(9);
-      for (const { pid, identity } of descendants) if (identity && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid)) process.kill(pid, "SIGKILL");
+      for (const entry of descendants) if (entry.startIdentity && procBackend.processIdentity(entry.pid) === entry.startIdentity && !procBackend.processExited(entry.pid)) process.kill(entry.pid, "SIGKILL");
       await parent.exited;
     }
   }, 20_000);

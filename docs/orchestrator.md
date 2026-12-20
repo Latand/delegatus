@@ -2,7 +2,8 @@
 
 Every project in Delegatus can designate one agent as its **orchestrator**.
 You tell it what you want shipped, in the orchestrator panel above the board;
-it opens a task for each piece of work, runs each as a pipeline, merges
+it opens a task for each piece of work, runs work that needs agents as a
+pipeline, merges
 according to the project's merge setting, and reports back. It works through
 Delegatus's own HTTP API and MCP tools, so everything it starts is a card you
 can open, read, interrupt or take over.
@@ -19,7 +20,7 @@ guide.
 
 1. **Run Delegatus.** `bunx delegatus-cli` serves it on `127.0.0.1:8898` and
    supervises the structured runtime host that agents launch through; see
-   [Getting started](guide/getting-started.md). Neither Docker nor tmux is
+   [Getting started](guide/getting-started.md). Docker is not
    required.
 2. **The Delegatus MCP server needs no step.** Every agent Delegatus launches,
    the orchestrator included, gets the `viewer` server on its own when its
@@ -53,7 +54,7 @@ filled in:
 - **Engine, model, effort and account** open on the orchestrator role's own
   default from the role registry (`src/lib/roles/defaults.ts`). Change any of
   it before you create the seat. Which model each role uses is decided there,
-  shown under **Roles: engine and model** in **Settings** and read with the
+  shown under **Agent mapping** in **Settings** and read with the
   `role_presets` tool; the mandate carries the current table, rendered at
   delivery.
 - **Create the orchestrator** designates the seat and delivers the mandate
@@ -75,7 +76,15 @@ when you ask; I'll suggest what could come next.
 
 ## How the seat runs work
 
-Every piece of accepted work is a pipeline on its board task: the seat finds
+You can state only an outcome and know nothing of research, pipelines or
+review. For a vague ask the seat first makes a quick, bounded scope check, then
+chooses the route itself: direct work, a pipeline, or a research stage before
+building. It asks you through a decision form only about what stays materially
+ambiguous in your intent, the scope or a trade-off, and settles routine
+technical choices on its own. Its fences, worker limit and the rules on spend,
+other projects, publishing, review, merge and deploys apply on every route.
+
+Accepted work that needs agents is a pipeline on its board task: the seat finds
 or creates the task, composes the stages from the role table and calls
 `create_pipeline` with the task ids. A pipeline has up to eight stages. A
 review is a read-only reviewer stage whose fail edge leads to a fix stage that
@@ -85,22 +94,24 @@ contract is in [docs/pipelines.md](pipelines.md) and the review rounds in
 [docs/review-loop.md](review-loop.md). The seat keeps no more workers running
 than the worker limit.
 
-**The merge bar.** A pull request is ready when the reviews passed its final
-head, the required checks are green and its body is read. When a terminal
-reviewer (`next: null`) spends its budget, a passing last fix is not enough:
-the resulting head needs a passing re-check of that reviewer before it is
-ready. Only a nonterminal review gate may advance on its budget's last passing
-fix, because a later stage still reviews that head. The project's **Merge when the review passes** setting, on the
+**The merge bar.** Read the PR body and verify green required checks on
+its current head. A completed lane can qualify through a passed review,
+a passed producer when the graph has no review stage, or a passed final
+fix after the review budget is spent. The project's **Merge when the review passes** setting, on the
 **Merging and syncing** page of the board's ⋯ menu, decides who merges it. Off
 (the default), the seat reports "PR ready" and merges only when you ask. On,
 Delegatus merges completed lanes itself once their checks are settled green;
 the seat leaves those alone and acts on a merge that stopped. A red check holds
-the merge either way. When two or more ready pull requests are authorized to
-merge, the seat sends one `merger` stage their `N@reviewedHead` pairs and
-excludes every pull request whose live `merge.state` Delegatus holds. The
-merger lands clean patches as one batch; `needs-review` sends a conflict
-resolution to an independent review before a later batch, and `culprit` returns
-to its lane as a finding. See [the merger procedure](merge-batch.md).
+the merge either way. For authorized batch work launch one `merger` to discover compatible
+PRs, including drafts. Current-head human approval is an alternative to
+lane evidence. Supply pairs only to restrict scope. Exclude live merge and
+refresh work. Verify one heavy validation per membership
+and the required checks on the batch PR. Route main conflicts to the owner
+or a successor for integration on the same branch and independent review.
+Send isolated failures back for lane fixes or create board tasks for unowned
+PRs. Return verified lane or task IDs to the merger before it validates the
+survivors together and lands them.
+See [the merger procedure](merge-batch.md).
 
 **Merge wakes.** A recorded lane merge wakes the project's designated
 orchestrator, including when the lane's completion was already announced or
@@ -210,7 +221,7 @@ remains.
 The seat is one agent; the agents it spawns are picked per job, by role. The
 role registry decides the engine, model and effort of each role, and the
 mandate tells the seat to spawn "per the role table". The registry's table is
-the single source: read it under **Roles: engine and model**, with
+the single source: read it under **Agent mapping**, with
 `role_presets`, or in `src/lib/roles/defaults.ts`, and the table rendered into
 the mandate at delivery is the one the seat follows. A pipeline stage or a role
 reference resolves through the registry, and an explicit `engine`, `model` or

@@ -9,7 +9,7 @@ import { attentionSystemClears, retiredSeatConversations, type ReconcileFacts } 
 /*
  * The clock of automatic clearing (docs/design/attention-auto-resolve.md,
  * «Implementation plan for acceptance 2»). It runs in the release that owns
- * traffic, beside the seat tick and the asks sweep, over the board projection
+ * traffic, beside the seat tick, over the board projection
  * the panel itself reads, so a wait that no longer asks anyone leaves the
  * operator's list on an ordinary minute, whether or not any agent takes a
  * turn. Every source is read before anything is written; one that cannot be

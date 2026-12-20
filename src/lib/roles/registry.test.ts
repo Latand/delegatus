@@ -8,22 +8,23 @@ import { ORCHESTRATOR_TASK_OWNERSHIP_HEADING } from "@/lib/orchestrator/prompt";
 
 import { APPLY_FIXES_GUIDANCE, FRONTEND_GUIDANCE, listRoles, resolveRole, resolveSpawnRole, roleFenceBlock, roleScaffoldBody, roleSpawnPrompt, SPAWN_COMPLETION } from "./registry";
 
-test("merger resolves a required reviewed-PR list with a read-write, non-nesting profile", () => {
-  expect(resolveRole("merger", {})).toMatchObject({ ok: false, error: "missing required role parameter: prs" });
+test("merger discovers by default and preserves explicit scope with a read-write, non-nesting profile", () => {
+  expect(resolveSpawnRole({ role: "merger" })).toMatchObject({ ok: true, value: { params: { prs: "" } } });
   const resolved = resolveSpawnRole({ role: "merger", roleParams: { prs: "12@abcdef1,13@1234567" } });
   expect(resolved).toMatchObject({ ok: true });
   const role = resolveRole("merger", { prs: "12@abcdef1,13@1234567" });
   if (!role.ok) throw new Error(role.error);
   expect(role.value.config).toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "high" });
   expect(role.value.definition.capabilities).toEqual([]);
-  expect(role.value.prompt).toContain("12@abcdef1,13@1234567");
+  expect(role.value.params.prs).toBe("12@abcdef1,13@1234567");
 });
 
-test("role registry exposes the thirteen role ids and campaign-ready orchestrator config", () => {
+test("role registry exposes the fourteen role ids and campaign-ready orchestrator config", () => {
   const roles = listRoles();
 
   expect(roles.map((role) => role.id)).toEqual([
     "orchestrator",
+    "legatus",
     "reviewer",
     "verifier",
     "builder",
@@ -39,11 +40,12 @@ test("role registry exposes the thirteen role ids and campaign-ready orchestrato
   ]);
   expect(Object.fromEntries(roles.map((role) => [role.id, role.config]))).toEqual({
     orchestrator: { engine: "claude", model: "opus", effort: "high" },
+    legatus: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     reviewer: { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" },
     verifier: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     builder: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     architect: { engine: "claude", model: "opus", effort: "xhigh" },
-    cleaner: { engine: "codex", model: "gpt-6-luna", effort: "medium" },
+    cleaner: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     "prod-auditor": { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" },
     maintainer: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" },
     curator: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
@@ -55,7 +57,7 @@ test("role registry exposes the thirteen role ids and campaign-ready orchestrato
 
   const orchestrator = resolveRole("orchestrator", {
     mode: "backlog-campaign",
-    repo: "Latand/delegatus",
+    repo: "owner/project",
     issueQuery: "is:open",
     urgent: "#35",
     maxWorkers: 2,
@@ -63,7 +65,7 @@ test("role registry exposes the thirteen role ids and campaign-ready orchestrato
     completionPolicy: "released",
   });
   expect(orchestrator.ok && orchestrator.value.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
-  expect(orchestrator.ok && orchestrator.value.prompt).toContain("Repository: Latand/delegatus");
+  expect(orchestrator.ok && orchestrator.value.prompt).toContain("Repository: owner/project");
   expect(orchestrator.ok && orchestrator.value.prompt).toContain("Issue query: is:open");
   expect(orchestrator.ok && orchestrator.value.prompt).toContain("Urgent list: #35");
 
@@ -86,7 +88,7 @@ test("role registry exposes the thirteen role ids and campaign-ready orchestrato
     ok: true,
     value: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } },
   });
-  expect(resolveRole("cleaner")).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6-luna", effort: "medium" } } });
+  expect(resolveRole("cleaner")).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, params: { mode: "checkout" } } });
   expect(resolveRole("deployer", { sha: "abc123" })).toMatchObject({ ok: true, value: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" } } });
 });
 
@@ -112,7 +114,7 @@ test("role registry rejects unknown and missing required parameters with bounded
   });
   expect(resolveRole("no-such-role", {})).toEqual({
     ok: false,
-    error: "unknown role: no-such-role (allowed: orchestrator, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer, merger, maintainer, curator, issue-reporter, visual-critic)",
+    error: "unknown role: no-such-role (allowed: orchestrator, legatus, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer, merger, maintainer, curator, issue-reporter, visual-critic)",
   });
 });
 
@@ -184,7 +186,7 @@ test("spawn role resolution enumerates the selected engine catalog for an invali
     model: "mythos-1",
   })).toEqual({
     ok: false,
-    error: "invalid claude model id \"mythos-1\"; valid claude model ids: opus, fable, sonnet, claude-sonnet-5-5, haiku, claude-haiku-5-5, claude-haiku-4-5",
+    error: "invalid claude model id \"mythos-1\"; valid claude model ids: opus, fable, claude-fable-5-2, claude-fable-5-1, sonnet, claude-sonnet-5-5, haiku, claude-haiku-5-5, claude-haiku-4-5",
   });
 });
 
@@ -257,8 +259,10 @@ test("an empty optional parameter drops its labelled line", () => {
   expect(deployer.value.prompt).not.toContain("Pull request:");
 });
 
-test("every role scaffold carries the working rules once and names no stack, project file or retired marker", () => {
+test("worker and project seat scaffolds carry the shared rules once", () => {
   for (const definition of listRoles()) {
+    // The installation coordinator uses its own launch path, covered below.
+    if (definition.id === "legatus") continue;
     for (const params of [{ mode: definition.id === "builder" ? "apply-fixes" : "", domain: "frontend" }, { mode: definition.id === "builder" ? "prototype" : "" }] as RoleParamValues[]) {
       const scaffold = roleScaffoldBody(definition, params) + roleFenceBlock(definition);
       const body = definition.id === "orchestrator" ? roleSpawnPrompt({ role: "orchestrator", scaffold }, "Coordinate the lanes.") : scaffold;
@@ -293,10 +297,16 @@ test("a spawned fixer reads the blocked-only failure definition without stage fi
   expect(prompt.endsWith(SPAWN_COMPLETION)).toBe(true);
 });
 
-/* §2.2: a spawned role agent has no stage to report to, so it ends in a
-   Verdict line; the orchestrator reports outcomes and gets none. */
-test("a role spawn ends with the verdict line, and a seat or a role-less spawn does not", () => {
-  expect(roleSpawnPrompt({ role: "verifier", scaffold: "Scaffold." }, "Check the claim.")).toBe(`Scaffold.\n\nCheck the claim.\n\n${SPAWN_COMPLETION}`);
+test("every spawned worker receives the completion line", () => {
+  for (const { id } of listRoles()) {
+    if (id === "orchestrator" || id === "legatus") continue;
+    const scaffold = `Worker role: ${id}`;
+    expect(roleSpawnPrompt({ role: id, scaffold }, "Check the claim.")).toBe(`${scaffold}\n\nCheck the claim.\n\n${SPAWN_COMPLETION}`);
+  }
+});
+
+test("seat and role-less spawns omit worker completion", () => {
+  expect(roleSpawnPrompt({ role: "legatus", scaffold: "Scaffold." }, "Coordinate the seats.")).toBe("Scaffold.\n\nCoordinate the seats.");
   /* Review of #2301: a seat's brief carries the mandate, which holds longer
      versions of the shared rules; an orchestrator launched without it (a
      child spawn) gets them, and neither gets a completion line. */
@@ -354,4 +364,12 @@ test("every role receives the correction duty, including stored scaffold overrid
       expect(prompt.split(correctionInstruction)).toHaveLength(2);
     }
   }
+});
+
+test("cleaner resolves checkout by default and validates the disk mode", () => {
+  expect(resolveSpawnRole({ role: "cleaner" })).toMatchObject({ ok: true, value: { params: { mode: "checkout" } } });
+  expect(resolveSpawnRole({ role: "cleaner", roleParams: { mode: "disk" } })).toMatchObject({
+    ok: true, value: { params: { mode: "disk" }, config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } },
+  });
+  expect(resolveSpawnRole({ role: "cleaner", roleParams: { mode: "delete" } }).ok).toBe(false);
 });

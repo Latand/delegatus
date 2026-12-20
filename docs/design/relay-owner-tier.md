@@ -348,10 +348,31 @@ function that both call. Then:
 
 | Last message, trimmed | Answer |
 |---|---|
-| exactly `[ignore]` | an owner-facing reply saying that the agent ended without reporting completion or a successful handoff, and asking the owner to open the project's seat and resend the request |
+| exactly `[ignore]` | in the owner's private chat, an owner-facing reply saying that the agent ended without reporting completion or a successful handoff, and asking the owner to open the project's seat and resend the request; in any other chat that notice is withheld (below) |
 | exactly `[handoff]`, and the request listed tools | `{ action: "handoff", … }`, completed as `declined` / `handoff` (`runner.ts:491-492`) |
-| exactly `[handoff]` without tools, or empty | the same actionable owner-facing reply as a silent `[ignore]` result |
+| exactly `[handoff]` without tools, or empty | the same result as a silent `[ignore]` |
 | anything else | `{ action: "reply", text, reply_to: <the owner's message id> }`, cut to `answer.max_chars` code points with a final `…` when longer; the whole text stays in the conversation |
+
+"Anything else" is the turn's own final assistant message, read from that
+turn's transcript records: Claude's `end_turn` record, Codex's
+`task_complete`. A `<relay_reply>` block, `relay_answer` parts or a recorded
+handoff outcome take precedence. A final message that only attempts a frame or
+holds a control on a later line is not a reply. Drafts, tool output and earlier
+turns never supply the text. Progress narration does not either: a Claude
+text block written before a tool call ends with `tool_use`, and of the
+`end_turn` records only the last one is read; a Codex `task_complete` whose
+text is the turn's last assistant message in the `commentary` phase leaves the
+turn without final text. The same scrub, format checks and length caps
+apply.
+
+The relay gives the install no private channel to the owner: completions and
+`owner_delivery` address the triggering chat. So the missing-outcome notice is
+posted only where `privateOwnerQuotaRequest` (`ownerQuota.ts`) identifies the
+owner's private chat, the rule that already keeps a quota result local. In a
+group, a channel or a guest chat it is withheld: the journal records
+`relay_owner_notice_withheld` with the request, code and chat type; an owner
+claim completes as a silent `ignore`, never queued for late delivery; a guest
+claim, where `ignore` is refused, carries no answer.
 
 `checkedAnswer` (`protocol.ts:255-288`) then runs on it as for every answer.
 The runner enforces this outcome after the lower-level sentinel parser. It
@@ -439,9 +460,9 @@ that the owner's request merely points at.
 | R2 | no requester block, or `null` | today's path |
 | R3 | `is_owner: false` (members, admins, the owner posting anonymously or as a channel) | today's path |
 | R4 | malformed requester block | `declined` / `invalid_request`, nothing launched (today) |
-| R5 | `is_owner: true` with `is_anonymous_admin: true` (cannot happen by the service's derivation; refused anyway) | today's path |
-| R6 | `respond_to` null, or naming no message in `conversation` | today's path |
-| R7 | the message answered was written by someone else (`author.key` ≠ `requester.key`) or by the assistant (`author.self`) | today's path |
+| R5 | `is_owner: true` with `is_anonymous_admin: true` (cannot happen by the service's derivation) | `declined` / `invalid_request` before any tool list or session (amended 2026-11-21) |
+| R6 | `respond_to` null, or naming no message in `conversation` | with a requester block: `declined` / `invalid_request` before any tool list or session (amended 2026-11-21); without one: today's path |
+| R7 | the message answered was written by someone else (`author.key` ≠ `requester.key`) or by the assistant (`author.self`) | `declined` / `invalid_request` before any tool list or session (amended 2026-11-21) |
 | R8 | a `compact` request | `runCompactRequest`, never an agent (`runner.ts:164-170`) |
 | R9 | relay paused, target disabled, not configured | today's declines (`runner.ts:238-242`) |
 | R10 | update drain | `declined` / `busy` (`runner.ts:269`, `:403`); the spawn lane holds too |
@@ -617,7 +638,8 @@ conversation later with no lease to answer; the prompt asks for
   unconfirmed stop enters terminal local quarantine. It records
   `ownerTurn.quarantinedAt` and `capacityReleased`, settles the execution
   promise and emits an `ALARM` with the request, conversation and diagnostic.
-  Poller status reports `owner_stop_quarantined` across restart. Quarantine
+  Poller status reports `owner_stop_quarantined` in its `alarm` field across
+  restart, beside the last request's own `lastOutcome`. Quarantine
   retains the unconfirmed termination evidence and original cutoff. Stop controls
   cease, execution accounting is freed, and the chain becomes broken so a
   later request starts a fresh conversation. A late callback cannot overwrite

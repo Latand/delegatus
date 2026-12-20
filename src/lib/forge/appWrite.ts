@@ -19,11 +19,13 @@ export interface ForgeAppToken {
   expiresAt: string | null;
 }
 
-/** A forge write as the Delegatus GitHub App: `gh` arguments and the one
-    repository the token is minted for. A synchronous authority check runs
-    after credential waits, immediately before dispatch. */
+type PreparedForgeWrite = (args: string[], beforeDispatch?: () => void) => Promise<string>;
+
+/** A forge write can acquire its credential in advance so the caller can
+    verify remote evidence before the synchronous dispatch fence. */
 export interface ForgeAppWriter {
   (args: string[], repository: string, beforeDispatch?: () => void): Promise<string>;
+  prepare?: (repository: string) => Promise<PreparedForgeWrite> | undefined;
 }
 
 /** The write did not happen and no other credential was tried. */
@@ -77,12 +79,12 @@ function refusalFrom(error: unknown, repository: string): ForgeAppWriteRefused {
  * the credential store lives; the copy under the launching home is the path
  * both sides can read.
  */
-export async function mintForgeAppToken(repository: string, source: NodeJS.ProcessEnv = process.env, kind: "write" | "issues" = "write"): Promise<ForgeAppToken> {
+export async function mintForgeAppToken(repository: string, source: NodeJS.ProcessEnv = process.env, kind: "write" | "issues" | "issue-delivery" | "issue-landing" = "write"): Promise<ForgeAppToken> {
   let stdout: string;
   try {
     const helper = path.join(agentForgeDir(source), "forge-app-token.mjs");
-    /* `issues` asks for the permission set that files an issue and no other (#2518). */
-    ({ stdout } = await execFileAsync("bun", [helper, "token", "--repository", repository, "--json", ...(kind === "issues" ? ["--issues"] : [])], { timeout: MINT_TIMEOUT_MS, maxBuffer: 64 * 1024,
+    const purpose = kind === "issue-landing" ? ["--issue-landing"] : kind === "issue-delivery" ? ["--issue-delivery"] : kind === "issues" ? ["--issues"] : [];
+    ({ stdout } = await execFileAsync("bun", [helper, "token", "--repository", repository, "--json", ...purpose], { timeout: MINT_TIMEOUT_MS, maxBuffer: 64 * 1024,
       // Keyring attributes are case-sensitive; preserve the installation's spelling.
       env: { ...source, [FORGE_REPOSITORIES_ENV]: forgeAppRepositories().join(","), [FORGE_AUDIT_ENV]: source[FORGE_AUDIT_ENV] || statePath("forge-app-tokens.ndjson") } }));
   } catch (error) {
@@ -118,18 +120,22 @@ export function forgeAppWriter(cwd: string, timeoutMs: number, options: ForgeApp
     const { stdout } = await execFileAsync("gh", args, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env });
     return stdout;
   });
-  return async (args, repository, beforeDispatch) => {
+  const prepare = async (repository: string): Promise<PreparedForgeWrite> => {
     const token = await tokens.token(repository);
     const env: NodeJS.ProcessEnv = { ...source, GH_TOKEN: token, GH_PROMPT_DISABLED: "1", GH_CONFIG_DIR: path.join(agentForgeDir(source), "gh-config") };
     for (const name of ["GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) delete env[name];
-    try {
-      beforeDispatch?.();
-      return await exec(args, env);
-    } catch (error) {
-      if (/HTTP 401|Bad credentials/i.test(`${(error as { stderr?: unknown })?.stderr ?? ""}`)) tokens.forget(repository);
-      throw error;
-    }
+    return async (args, beforeDispatch) => {
+      try {
+        beforeDispatch?.();
+        return await exec(args, env);
+      } catch (error) {
+        if (/HTTP 401|Bad credentials/i.test(`${(error as { stderr?: unknown })?.stderr ?? ""}`)) tokens.forget(repository);
+        throw error;
+      }
+    };
   };
+  const write: ForgeAppWriter = async (args, repository, beforeDispatch) => (await prepare(repository))(args, beforeDispatch);
+  return Object.assign(write, { prepare });
 }
 
 /**
@@ -142,9 +148,10 @@ export function forgeWriter(
   asApp: ForgeAppWriter,
   declared: (repository: string) => boolean = isForgeAppRepository,
 ): ForgeAppWriter {
-  return (args, repository, beforeDispatch) => {
+  const write: ForgeAppWriter = (args, repository, beforeDispatch) => {
     if (declared(repository)) return asApp(args, repository, beforeDispatch);
     beforeDispatch?.();
     return run(args);
   };
+  return Object.assign(write, { prepare: (repository: string) => declared(repository) ? asApp.prepare?.(repository) : undefined });
 }

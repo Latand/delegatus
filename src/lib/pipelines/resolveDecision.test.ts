@@ -13,6 +13,7 @@ const { registerPipelineTick } = await import("./controllerSignal");
 const { loadPipelines, savePipelines, pipelineRevision } = await import("./store");
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+const { clearStoredSeatRecord } = await import("@/lib/orchestrator/seatStoreFixture");
 const { createMcpToolService, FileMcpReceiptStore } = await import("@/lib/mcp/server");
 type McpReceiptStore = import("@/lib/mcp/server").McpReceiptStore;
 type ViewerMcpDomainDependencies = import("@/lib/mcp/bindings").ViewerMcpDomainDependencies;
@@ -109,11 +110,9 @@ function harness() {
       return n ? `conversation_stage_${n}` : null;
     },
     pipelineAdoptionCandidates: () => [],
-    createFlow: async () => ({ error: "no review flows in this suite" }),
     patchFlow: () => ({}),
     closeFlow: async () => ({}),
     getFlow: () => null,
-    findFlow: () => null,
     projectForCwd: () => "viewer",
     now: () => new Date((clock += 1_000)).toISOString(),
   };
@@ -337,7 +336,7 @@ test.each([
   const h = await interruptedAnswer("before-admission", patch);
   const before = current();
   const result = await h.reopen().callTool("pipeline_action", h.args);
-  expect(result).toMatchObject({ ok: false, code: "tool_failed" });
+  expect(result).toMatchObject({ ok: false, code: "STAGE_CHANGED", retryable: false });
   expect(current()).toEqual(before);
 });
 
@@ -425,7 +424,7 @@ test("a rotated seat's successor preserves the answer and resumes its predecesso
     expect(current().decisionAnswers).toHaveLength(1);
     expect((await patchPipeline(h.id, h.request, h.ports, agent("conversation_successor"))).replayed).toBe(true);
   } finally {
-    fs.rmSync(path.join(process.env.LLV_STATE_DIR!, "orchestrator-seats.json"), { force: true });
+    clearStoredSeatRecord();
   }
 });
 
@@ -515,5 +514,53 @@ for (const mode of ["member", "owner", "revoked-before-persist", "store-lost-bef
     setAgentRegistryForTests(previousRegistry); registry.close();
     resetTeamStoreForTests(); process.env.LLV_STATE_DIR = previous;
     fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
+/* #5088: the board's answer panel reads the record this engine wrote, and the
+   operator's answer takes the same fences with no live seat. The project's
+   designated seat here is a conversation nothing runs: the operator's answer
+   never consults it. */
+test("the board reads the engine's question, the operator answers it while the seat is dead, and the delivery follows the continuation", async () => {
+  const { laneAnswerDelivery, laneQuestion } = await import("@/components/pipelines/laneQuestion");
+  const { OPERATOR_PAUSE_RESUME_ACTOR } = await import("@/lib/pauseResumeActor");
+  const h = await parked();
+  const project = current().project;
+  const now = "2026-12-14T23:35:30.000Z";
+  try {
+    expect(beginOrchestratorSeatIntent({ project, clientRequestId: "dead-seat", mode: "spawn", mandate: "Run the project", now }).kind).toBe("begun");
+    expect(completeOrchestratorSeatIntent({ project, clientRequestId: "dead-seat", conversationId: "conversation_dead_seat", path: null, now }).kind).toBe("activated");
+    const asked = laneQuestion(current())!;
+    expect(asked).toMatchObject({ pipelineId: h.id, stage: { id: "build" }, attempt: 1, text: "Which output format should I use?" });
+    const board = { action: "resolve-decision" as const, answer: "Use Markdown.", expectedStageId: asked.stage.id, expectedAttempt: asked.attempt };
+
+    /* Another write lands after the board read the lane: its revision is refused and nothing is recorded. */
+    const seen = pipelineRevision(current());
+    const touched = current();
+    touched.stateDetail = "the stage asked a question";
+    savePipelines([touched]);
+    const stale = await patchPipeline(h.id, { ...board, clientRequestId: "board-answer-stale", expectedRevision: seen }, h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    expect(stale).toMatchObject({ status: 409, code: "STAGE_CHANGED", field: "expectedRevision" });
+    expect(current().decisionAnswers).toBeUndefined();
+    expect(laneQuestion(current())).toMatchObject({ stage: { id: "build" }, attempt: 1 });
+
+    const answered = await patchPipeline(h.id, { ...board, clientRequestId: "board-answer-1", expectedRevision: pipelineRevision(current()) }, h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    expect(answered.error).toBeUndefined();
+    expect(answered.decisionAnswer).toMatchObject({ stageId: "build", attempt: 1, nextAttempt: 2, answer: "Use Markdown.", actor: { kind: "operator" } });
+    expect(laneQuestion(current())).toBeNull();
+    expect(laneAnswerDelivery(current())).toMatchObject({ state: "waiting", answer: { clientRequestId: "board-answer-1" }, stage: { id: "build" } });
+
+    let duringSpawn: string | null = null;
+    const spawn = h.ports.spawnAgent;
+    h.ports.spawnAgent = async (...args) => {
+      duringSpawn = laneAnswerDelivery(current())?.state ?? null;
+      return spawn(...args);
+    };
+    await tickPipelines([], h.ports);
+    expect(duringSpawn as string | null).toBe("starting");
+    expect(h.prompts[1]).toContain("Use Markdown.");
+    expect(laneAnswerDelivery(current())).toBeNull();
+  } finally {
+    clearStoredSeatRecord();
   }
 });

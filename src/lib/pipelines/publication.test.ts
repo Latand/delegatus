@@ -1,8 +1,27 @@
 import { expect, test } from "bun:test";
-import { publicationApp403, publicationDeadlineOnly, publicationFrozenInstallFailure, pipelinePublishesRemoteBranch } from "./publication";
+import { publicationApp403, publicationDeadlineKind, publicationDeadlineOnly, publicationFrozenInstallFailure, publicationTransportLine, pipelinePublishesRemoteBranch } from "./publication";
 import { FORGE_PUSH_MINT_MARKER } from "../../../bin/forge-app-token.mjs";
 import type { Pipeline } from "./types";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
+import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, publicationPushBudgetMs } from "./gateBudget";
+
+test("publication controller changes receive the extended push budget", () => {
+  expect(publicationPushBudgetMs(["src/lib/pipelines/publication.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(["src/lib/pipelines/publication.test.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(["docs/change.md"])).toBe(DEFAULT_PUBLICATION_PUSH_MS);
+});
+
+test.each(["remote: fatal error in commit_refs_rules", "! [remote rejected] HEAD -> lane (pre-receive hook declined)"])(
+  "a remote ref refusal retains its diagnostic: %s", async line => {
+    const outputTail = `pre-push: privacy\nPRIVACY GATE: PASS\npre-push: verified completed checks for this publication; transport admitted\n${line}\nerror: failed to push some refs`;
+    const { publicationFailureCause } = await import("./git");
+    expect(publicationTransportLine(outputTail)).toBe(line);
+    expect(publicationFailureCause({ step: "publishing the pipeline branch", code: 1, signal: null, durationMs: 1, outputTail }))
+      .toBe(`git push was refused (exit 1): ${line}`);
+    expect(publicationApp403(outputTail)).toBe(false);
+    expect(publicationDeadlineOnly(outputTail)).toBe(false);
+    expect(publicationFrozenInstallFailure(outputTail)).toBe(false);
+  });
 
 async function admissionFailureOutput(): Promise<string> {
   let now = 0;
@@ -16,8 +35,50 @@ async function admissionFailureOutput(): Promise<string> {
   return lines.join("\n");
 }
 
+test("a bounded slot wait defers until admission and preserves an admitted refusal", () => {
+  const output = ["pre-push: Cloud checks", "pre-push: Cloud unavailable after confirmation; running the same checks locally once",
+    "pre-push: CPU admission for publication checks", "gate-slot: publication CPU admission expired before checks started",
+    "admitted checks exited 76"].join("\n");
+  expect(publicationDeadlineKind(output)).toBe("admission");
+  for (const refusal of ["pre-push: types", "PRIVACY GATE: FAIL", "pre-push: touched tests: failed (1)",
+    "pre-push: Cloud checks refused [test failure]: admitted checks exited 1",
+    "pre-push: Cloud checks refused [timeout]: Cloud session deadline expired; remote cleanup unresolved",
+    "owned runner: portable cleanup failed: worker remains", "owned test child guardian: surviving owned processes: 42"]) {
+    expect(publicationDeadlineKind(output + "\n" + refusal)).toBeNull();
+  }
+});
+
+test("privacy admission gets a retry unless a check issued a refusal", () => {
+  const output = "pre-push: no verdict from privacy admission";
+  expect(publicationDeadlineOnly(output)).toBe(true);
+  expect(publicationDeadlineOnly(output + "\nPRIVACY GATE: FAIL")).toBe(false);
+});
+
 test("a production admission lock deadline before checks start is retryable", async () => {
   expect(publicationDeadlineOnly(await admissionFailureOutput())).toBe(true);
+});
+
+test("a Cloud execution deadline stays retryable unless its output includes a decisive refusal", () => {
+  const timeout = "pre-push: Cloud checks refused [timeout]: Cloud check deadline expired; remote cleanup confirmed; no bound command receipt";
+  expect(publicationDeadlineKind(timeout)).toBe("execution");
+  expect(publicationDeadlineKind("pre-push: Cloud checks refused [timeout]: Cloud check deadline expired; remote cleanup unresolved")).toBeNull();
+  expect(publicationDeadlineOnly(`${timeout}\n(fail) a.test.ts: named assertion`)).toBe(false);
+  expect(publicationDeadlineOnly(`${timeout}\nowned runner: budget cleanup failed: child still running`)).toBe(false);
+});
+
+test("a clean owned test-file deadline is retryable execution evidence", () => {
+  const output = "touched-tests: head: example.test.ts: runner deadline expired; comparison budget exhausted";
+  expect(publicationDeadlineKind(output)).toBe("execution");
+  expect(publicationDeadlineOnly(output)).toBe(true);
+});
+
+test("an admitted check exit 75 without terminal detail is a retryable deadline", () => {
+  const output = ["pre-push: privacy", "PRIVACY GATE: PASS", "pre-push: CPU admission for publication checks",
+    "pre-push: publication checks CPU wait: 83265 ms (excluded from execution budget)", "admitted checks exited 75"].join("\n");
+  expect(publicationDeadlineKind(output)).toBe("execution");
+  expect(publicationDeadlineOnly(output)).toBe(true);
+  expect(publicationDeadlineOnly(`${output}\nNEW scripts/example.test.ts: assertion`)).toBe(false);
+  expect(publicationDeadlineOnly(`${output}\nowned runner: budget cleanup failed: child remains`)).toBe(false);
 });
 
 test.each(["types", "eslint", "touched tests", "frozen install", "touched tests: failed (1)", "Linux tests: failed (1)"])("a started %s phase prevents an admission retry", async phase => {
@@ -125,6 +186,12 @@ test.each([
   "NEW src/work.test.ts: <runner error> runner did not finish (124)",
   "command timed out after 900000ms",
   "pre-push: Viewer runtime: failed (124)\nowned runner: deadline expired",
+  "pre-push: touched tests\ntouched-tests: no verdict: head: test run exceeded its 15 minute budget; 58 of 70 files completed; nothing was judged\npre-push: touched tests: failed (75)",
+  "touched-tests: head: test run exceeded its 15 minute budget; gate error (blocking)",
+  "touched-tests: baseline: test run exceeded its 15 minute budget; gate error (blocking)",
+  "touched-tests: head rerun: test run exceeded its flaky rerun budget; gate error (blocking)",
+  "touched-tests: base rerun: test run exceeded its flaky rerun budget; gate error (blocking)",
+  "touched-tests: baseline: flaky rerun budget exhausted during setup; gate error (blocking)",
 ])("a deadline without a refusal is retryable: %s", output => {
   expect(publicationDeadlineOnly(output)).toBe(true);
 });
@@ -148,6 +215,33 @@ test.each([
 
 test("an ordinary touched-test exit has no capacity evidence", () => {
   expect(publicationDeadlineOnly("pre-push: touched tests: failed (1)")).toBe(false);
+});
+
+test("paired ownership diagnostics preserve a later publication deadline", () => {
+  const existing = "PRE-EXISTING src/work.test.ts: <ownership error> owned runner: surviving owned processes: head fixture (the base run of this file is broken the same way) (base: FAIL; head: FAIL; non-blocking note)";
+  const base = "  Base diagnostic src/work.test.ts: <ownership error> owned runner: surviving owned processes: base fixture";
+  const deadline = "owned runner: deadline expired";
+  expect(publicationDeadlineKind([existing, base, deadline].join("\n"))).toBe("execution");
+  expect(publicationDeadlineKind([existing, base, deadline, "NEW src/other.test.ts: <ownership error> owned runner: surviving owned processes: new fixture"].join("\n"))).toBeNull();
+});
+
+test.each([
+  "NEW src/work.test.ts: named assertion", "PRIVACY GATE: FAIL", "pre-push: types: failed (1)",
+  "owned runner: budget cleanup failed: child tree could not be stopped",
+])("a comparator budget cannot erase a decisive refusal: %s", refusal => {
+  for (const budget of ["touched-tests: no verdict: head: test run exceeded its 15 minute budget; nothing was judged",
+    "touched-tests: head: test run exceeded its 15 minute budget; gate error (blocking)"]) {
+    expect(publicationDeadlineOnly(`${budget}\n${refusal}`)).toBe(false);
+    expect(publicationDeadlineOnly(`${refusal}\n${budget}`)).toBe(false);
+  }
+});
+
+test.each([
+  "touched-tests: baseline: dependency setup failed; gate error (blocking)",
+  "touched-tests: head: test run exceeded its unknown budget; gate error (blocking)",
+  "(pass) touched-tests: no verdict: quoted diagnostic",
+])("a comparator fault keeps its refusal: %s", output => {
+  expect(publicationDeadlineOnly(output)).toBe(false);
 });
 
 // The remote gate runner lost a started run (scripts/gate-runner/client.ts).

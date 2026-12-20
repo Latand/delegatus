@@ -1,10 +1,10 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Timer } from "lucide-react";
 import { type CSSProperties } from "react";
 
 import { useKeyboardInset } from "@/hooks/useComposer";
-import { useLocale } from "@/lib/i18n";
 
 import { SeatTickActions, SeatTickBody, useSeatTickDraft } from "../orchestrator/SeatTickBody";
 import { SeatTickSwitch } from "../orchestrator/SeatTickSwitch";
@@ -37,7 +37,7 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
   projectName: string;
   onClose: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const kbInset = useKeyboardInset();
   const read = useSeatTickSettings(project, true);
   /* One draft, read by the body's fields and by the footer's Save. */
@@ -83,8 +83,8 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
  * target it was when it was one button.
  */
 export function MobileSeatTickRow({ project, onOpen }: { project: string; onOpen: () => void }) {
-  const { t } = useLocale();
-  const read = useSeatTickSettings(project, true);
+  const { t } = useSeatLocale(project);
+  const read = useSeatTickSettings(project, true, "summary");
   const now = Date.now();
   const reading = seatTickReading(read, now, t);
   return (
@@ -101,7 +101,7 @@ export function MobileSeatTickRow({ project, onOpen }: { project: string; onOpen
         className="flex min-h-11 min-w-0 flex-1 items-center gap-3 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
       >
         <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center text-secondary"><Timer className="h-[18px] w-[18px]" aria-hidden /></span>
-        <span className="min-w-0 truncate">{t("seatTick.rowLabel")}</span>
+        <span className="min-w-0">{t("seatTick.rowLabel")}</span>
       </button>
       <SeatTickSwitch read={read} reading={reading} now={now} surface="mobile" open={false} onOpen={onOpen} />
     </div>

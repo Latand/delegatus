@@ -13,27 +13,29 @@ import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { ResumeSpec } from "@/lib/agent/cli";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
-import { AgentRegistry, type ProcessIdentity } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError, type ProcessIdentity } from "@/lib/agent/registry";
 import { spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { procBackend } from "@/lib/proc";
-import { stopAgentScope } from "./agentScope";
 import { captureProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { conversationTurnLiveness } from "./liveness";
 import { resolveSpawnRole } from "@/lib/roles/registry";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { RuntimeHost } from "@/runtime-host/host";
+import { serveRuntimeHost } from "@/runtime-host/socket";
 
-import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
-import { terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import { RuntimeHostUnavailableError, UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
+import { FileClaudeDeliveryLedger, terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import type { ClaudeNativeInput } from "./claudeNativeDelivery";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { StructuredHostAdoptionCleanupError, type DeliveryReceipt, type HostState, type QueueEntry, type RuntimeEvent } from "./engineHost";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost } from "./structuredDeliveryController";
+import { recoverStagedStructuredLaunch } from "./structuredSpawn";
 import { dispatchStructuredControl } from "./structuredControls";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { readStructuredHostRecords, terminateStructuredHostTree } from "./structuredHostControl";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
 import { ADMISSION_RETRY_DEADLINE_MS, INITIAL_MESSAGE_TIMEOUT_MS, STALE_STRUCTURED_SPAWN_TIMEOUT_MS, stagedLaunchRecovery, STAGED_RECOVERY_BUDGET_MS, STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS, reconcileStructuredSpawnReplay, recoverPendingStructuredSpawns, spawnStructuredConversation, StructuredInitialMessageTimeoutError, claudeHostLaunchPaths, structuredClaudeLaunchForm, structuredClaudePermissionMode, structuredClaudeSpawnPolicyBaseSettingsPath, waitForStructuredInitialMessage, withRuntimeAdmissionRetry, type SpawnedStructuredHost } from "./structuredSpawn";
-import { materializeStructuredTerminal } from "./structuredTerminal";
 import { structuredContentDigest } from "./structuredContent";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { orphanWriterTree } from "./fixtures/orphanWriterTree";
@@ -47,6 +49,7 @@ import { writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { OperationLease } from "@/lib/operationLease";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 
 type UnsequencedEvent = RuntimeEvent extends infer Event
   ? Event extends RuntimeEvent ? Omit<Event, "seq"> : never
@@ -965,6 +968,7 @@ function runtimeClient(journal: RuntimeJournal): RuntimeHostClient {
     events: async (after) => journal.replay(after),
     waitEvents: async (after) => journal.replay(after),
     append: async (event) => journal.append(event),
+    appendSessionFenced: async (event) => journal.append(event),
     operation: async (event) => journal.append(event),
     command: async (command) => journal.executeOperation(command),
     operationStatus: async (operationId) => journal.operationResult(operationId),
@@ -1017,9 +1021,17 @@ test("a real host's empty Viewer catalog persists as a failed launch card withou
   } finally { journal.close(); }
 });
 
-test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", async transport => {
-  const id = crypto.randomUUID();
-  const root = path.join(sandbox, `effective-transport-${id}`);
+test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", transport =>
+  exerciseTransportLaunch(transport));
+
+test.each(["released", "busy", "replaced"] as const)("finalization contention preserves delivery for replay with owner %s", owner =>
+  exerciseTransportLaunch("stdio", owner));
+
+async function exerciseTransportLaunch(transport: "stdio" | "http", owner?: "released" | "busy" | "replaced") {
+  const busy = owner !== undefined;
+  const refuseRelease = owner === "busy" || owner === "replaced";
+  const id = ["10000000", "0000", "4000", "8000", busy ? "000000000091" : transport === "http" ? "000000000092" : "000000000093"].join("-");
+  const root = path.join(sandbox, `effective-transport-${id}-${owner ?? transport}`);
   fs.mkdirSync(root, { recursive: true });
   const artifactPath = path.join(root, "sessions", `${id}.jsonl`);
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -1029,8 +1041,29 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
   if (begun.kind !== "created") throw new Error("fixture admission failed");
   const host = Object.assign(new RoundTripHost("codex", artifactPath, id), { viewerMcpTransport: transport });
   await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
+  const { launchId, conversationId } = begun.receipt;
+  const message = `spawn_message_${launchId}`;
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let refused = false;
+  const admit = registry.deliveryWrite.bind(registry);
+  let releases = 0;
+  if (refuseRelease) registry.deliveryWrite = async (tag, action, correlate) => {
+    if (refused && tag.label === "spawn.admission.release") {
+      releases++;
+      return { acquired: false };
+    }
+    return admit(tag, action, correlate);
+  };
+  if (busy) registry.deliveryWriteOrBusy = async (tag, action) => {
+    if (tag.label === "registry.finalizeStructuredSpawn") {
+      expect(journal.operationResult(message)?.receipt).toMatchObject({ status: "delivered", conversationId });
+      refused = true;
+      throw new RegistryWriterBusyError(tag.label, "inventory.reconcile");
+    }
+    return write(tag, action);
+  };
   try {
-    await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
+    const response = await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
       spec: { command: "codex", cwd: root, engine: "codex", windowName: "transport" },
       account: { engine: "codex", accountId: "fixture-account", kind: "legacy", home: root, transcriptRoot: path.join(root, "sessions"), env: { NODE_ENV: "test" } },
       registry, client, prompt: "Fixture turn",
@@ -1046,9 +1079,52 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
       },
       processIdentity: () => ({ pid: process.pid, startIdentity: "test-process" }),
     });
+    if (busy) {
+      expect(refused).toBe(true);
+      expect(response).toMatchObject({ launchId, conversationId, retrySafe: false, state: "path-pending" });
+      expect(host.releaseCount).toBe(0);
+      expect(journal.operationResult(launchId)?.receipt.status).toBe("delivered");
+      registry.deliveryWriteOrBusy = write;
+      const pending = registry.spawnReceipt(launchId)!;
+      const recovery = stagedLaunchRecovery(pending)!;
+      expect(recovery.phase).toBe("delivered");
+      if (refuseRelease) {
+        expect(releases).toBe(1);
+        expect(pending.admissionOwner).toEqual(begun.receipt.admissionOwner);
+        const held = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+        expect(held.state).toBe("path-pending");
+        expect(stagedLaunchRecovery(held)).toEqual(recovery);
+        expect(releases).toBe(2);
+        registry.deliveryWrite = admit;
+        if (owner === "replaced") {
+          const replacement = { ...begun.receipt.admissionOwner!, startIdentity: null };
+          registry.deliveryWrite = async (tag, action, correlate) => {
+            if (tag.label === "spawn.admission.release") {
+              const before = registry.snapshot();
+              const after = structuredClone(before);
+              after.receipts[launchId]!.admissionOwner = replacement;
+              registry.restoreSnapshot(before, after);
+            }
+            return admit(tag, action, correlate);
+          };
+          const blocked = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+          expect(blocked).toMatchObject({ state: "path-pending", admissionOwner: replacement });
+          expect(stagedLaunchRecovery(blocked)).toEqual(recovery);
+          expect(host.sent.map(row => row.id)).toEqual([message]);
+          expect(host.releaseCount).toBe(0);
+          registry.deliveryWrite = admit;
+          expect(registry.releaseStructuredSpawnAdmissionOwner(launchId, replacement).released).toBe(true);
+        }
+      }
+      const replay = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+      expect(replay).toMatchObject({ state: "completed", conversationId, artifactPath, key: { engine: "codex", sessionId: id } });
+      expect(replay.admissionOwner).toBeNull();
+      expect(host.sent.map(row => row.id)).toEqual([message]);
+      expect(host.releaseCount).toBe(0);
+    }
     expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "completed", viewerMcpTransport: transport });
   } finally { await host.release(); journal.close(); }
-});
+}
 
 test.each([false, true])("structured Claude symlink materialization with precomputed transcript=%s", async (precomputed) => {
   const id = crypto.randomUUID();
@@ -1209,7 +1285,7 @@ test.each(["off", "sqlite"] as const)("the next send recovers an idle host with 
     const resumeAdmissionEvidence: { hostState: string | null } = { hostState: null };
     const dependencies = { enabled: () => true, registry: () => registry, client: () => client,
       recover: (input: Parameters<typeof recoverDeadStructuredConversation>[0]) => recoverDeadStructuredConversation(input, {
-        registry, client, transport: () => "structured", resolveAccount: () => account, park: () => null,
+        registry, client, transportAvailable: () => true, resolveAccount: () => account, park: () => null,
         spawn: async (input) => {
           const activeSnapshot = registry.readOnlySnapshot();
           resumeAdmissionDelivery = await conversationDeliverabilityFromRecord(activeSnapshot, { conversationId: response.conversationId });
@@ -1221,9 +1297,7 @@ test.each(["off", "sqlite"] as const)("the next send recovers an idle host with 
           unverifiableAdmissionDelivery = await conversationDeliverabilityFromRecord(unverifiableSnapshot, { conversationId: response.conversationId });
           resumeAdmissionEvidence.hostState = (await health()).conversations[0]?.host.state ?? null;
           return spawnStructuredConversation(input, { startHost: async () => { starts += 1; return host; },
-            orphanStop: { stopScope: (scope, options) => stopAgentScope(scope, {
-              ...options, command: async () => "not-found",
-            }) } });
+            orphanStop: { scopeLoadState: async () => "not-found" } });
         },
       }), kick: () => {} } satisfies NonNullable<Parameters<typeof enqueueStructuredMessage>[1]>;
     const delivered = await enqueueStructuredMessage(request, dependencies);
@@ -1511,6 +1585,124 @@ class RoundTripHost implements SpawnedStructuredHost {
   }
 }
 
+test.skipIf(process.platform !== "linux").each(["stalled", "late transcript", "late receipt"] as const)(
+  "explicit Claude stall resume fences the recorded process before replacement (%s)", async control => {
+    const cwd = path.join(sandbox, `claude-api-resume-${control}`);
+    fs.mkdirSync(cwd);
+    const uuid = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const sessionId = uuid(control === "late receipt" ? 338 : 337);
+    const key = { engine: "claude" as const, sessionId };
+    const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
+    const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    ownedFixtureCleanup.push(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await child.exited;
+    });
+    const predecessor = captureProcessIdentity(child.pid);
+    const owner = captureProcessIdentity(process.pid);
+    let opened = Date.now() + 1_000;
+    const now = () => opened + DEFAULT_STALL_AFTER_MS;
+    const apiRequest = () => ({ type: "api-request", id: "fixture-open-api", timestamp: new Date(opened).toISOString() });
+    fs.writeFileSync(artifactPath, JSON.stringify(apiRequest()) + "\n");
+    const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+    const client = runtimeClient(journal);
+    const accountId = "fixture-claude";
+    const conversation = registry.ensureConversation("claude", artifactPath, accountId);
+    const broker = new class extends RoundTripHost {
+      override async health(): Promise<HostState> {
+        return { ...await super.health(), status: "active", activeTurnRef: "fixture-incumbent",
+          pid: predecessor.pid, processStartIdentity: predecessor.startIdentity };
+      }
+      agentStateMemory() {
+        return { activeTurnRef: "fixture-incumbent", eventCursor: 0, pendingAttention: [] };
+      }
+    }("claude", artifactPath, sessionId);
+    const claimOwner = `structured-host:${JSON.stringify(owner)}`;
+    registry.upsert({ key, artifactPath, cwd, accountId, launchProfile: emptyLaunchProfile({ cwd }),
+      claimOwner, claimEpoch: 1, status: "live", pendingAction: null, host: null,
+      structuredHost: { kind: "claude-broker", endpoint: "fake:stdio", process: predecessor,
+        eventCursor: 0, writerClaimEpoch: 1, protocolVersion: null, activeTurnRef: "fixture-incumbent",
+        pendingAttention: [], activeFlags: [] },
+    });
+    const capture = registry.captureStructuredTerminationSurvivors.bind(registry);
+    const write = spyOn(registry, "captureStructuredTerminationSurvivors").mockImplementation((...args) => {
+      const receipt = capture(...args);
+      if (receipt && control === "late transcript") fs.appendFileSync(artifactPath, JSON.stringify({
+        type: "assistant", timestamp: new Date(now()).toISOString(),
+        message: { role: "assistant", content: [{ type: "text", text: "Fixture late response." }] },
+      }) + "\n");
+      return receipt;
+    });
+    const ledger = new FileClaudeDeliveryLedger();
+    const inputUuid = uuid(339);
+    const native: ClaudeNativeInput = { sessionId, process: { pid: child.pid, startIdentity: predecessor.startIdentity! },
+      writerId: uuid(340), inputUuid, version: 1, intent: "may-have-written" };
+    const admit = registry.deliveryWriteOrBusy.bind(registry);
+    let terminalWritten = false;
+    const admission = spyOn(registry, "deliveryWriteOrBusy").mockImplementation(async (correlation, action) => {
+      const result = await admit(correlation, action);
+      if (control === "late receipt" && correlation.label === "claude-api-stall-recovery" && result === true && !terminalWritten) {
+        expect(await ledger.confirmNativeResult(sessionId, { ...native, turnId: "fixture-incumbent", status: "completed",
+          resultUuid: uuid(341), inputUuids: [inputUuid] })).toBe("accepted");
+        terminalWritten = true;
+      }
+      return result;
+    });
+    let launches = 0;
+    try {
+      if (control === "late receipt") {
+        const text = "Fixture prompt.";
+        await ledger.recordNativeIntent(sessionId, { id: "fixture-incumbent", text }, "turn-started", native);
+        opened = Date.now() + 1_000;
+        fs.writeFileSync(artifactPath, [
+          { type: "user", sessionId, uuid: inputUuid, timestamp: new Date(opened - 500).toISOString(), message: { role: "user", content: text } },
+          apiRequest(),
+        ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      }
+      await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
+      await publishStructuredDeliveryHost({ key, host: broker });
+      const result = await dispatchStructuredControl({
+        path: artifactPath, conversationId: conversation.id, action: "resume", operationId: "fixture-claude-resume",
+      }, {
+        registry, client, enabled: () => true, now, kick: () => {}, onResumed: () => {},
+        recover: (request, dependencies) => recoverDeadStructuredConversation(request, {
+          ...dependencies, client, transportAvailable: () => true, park: () => null,
+          resolveAccount: () => ({ engine: "claude", accountId, kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
+          requestDeliveryDrain: () => {},
+          spawn: async input => {
+            launches++;
+            expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+            expect(input.receipt.conversationId).toBe(conversation.id);
+            expect(input.receipt.purpose).toBe("resume-successor");
+            return { ...spawnResponseForReceipt(input.receipt, null), path: artifactPath, state: "settled" };
+          },
+        }),
+      });
+      if (control !== "stalled") {
+        if (control === "late transcript") expect(result).toMatchObject({ status: 503 });
+        else {
+          expect(terminalWritten).toBeTrue();
+          expect(result).toMatchObject({ status: 200, body: { target: conversation.id, outcome: "resumed", spawned: false } });
+        }
+        expect(child.exitCode).toBeNull();
+        expect(child.signalCode).toBeNull();
+        expect(registry.hostEntry(key)?.structuredTerminationSurvivors ?? []).toEqual([]);
+      } else {
+        expect(result).toMatchObject({ status: 200, body: { target: conversation.id, outcome: "resumed", spawned: true } });
+      }
+      expect(write).toHaveBeenCalled();
+      expect(launches).toBe(control === "stalled" ? 1 : 0);
+    } finally {
+      admission.mockRestore();
+      write.mockRestore();
+      await releaseStructuredDeliveryHost(key, broker);
+      await bindStructuredDeliveryQueue([], { client: null });
+      journal.close();
+      registry.close();
+    }
+  }, 30_000);
+
 test.each(["codex", "claude"] as const)("%s stale-live recovery converges registry and runtime on one durable conversation", async (engine) => {
   const sessionId = crypto.randomUUID();
   const cwd = path.join(sandbox, `stale-live-recovery-${engine}-${sessionId}`);
@@ -1579,7 +1771,7 @@ test.each(["codex", "claude"] as const)("%s stale-live recovery converges regist
   }, {
     registry,
     client,
-    transport: () => "structured",
+    transportAvailable: () => true,
     resolveAccount: () => ({
       engine,
       accountId,
@@ -3796,6 +3988,7 @@ async function resumeOverOrphanWriterTree(
   label: string,
   tree: Awaited<ReturnType<typeof orphanWriterTree>>,
   orphanStop?: { graceMs: number; deadlineMs: number },
+  prepare?: (registry: AgentRegistry, conversationId: `conversation_${string}`, cwd: string) => void,
 ) {
   const sessionId = crypto.randomUUID();
   const cwd = path.join(sandbox, `${label}-${sessionId}`);
@@ -3806,6 +3999,7 @@ async function resumeOverOrphanWriterTree(
   const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
   const launchProfile = emptyLaunchProfile({ cwd, model: "gpt-5.6-luna" });
   const conversation = registry.ensureConversation("codex", artifactPath, "codex-subscription");
+  prepare?.(registry, conversation.id, cwd);
   const key = { engine: "codex" as const, sessionId };
   registry.upsert({
     key, artifactPath, cwd, accountId: "codex-subscription", launchProfile, status: "dead", host: null,
@@ -3872,6 +4066,51 @@ test("a resume starts no host while a terminal-row orphan's writer outlives its 
     await tree.stop();
   }
 }, 15_000);
+
+/* #3811: the conversation is a stage attempt the lane has parked. Its resume is
+   refused its stage binding, so the process the row still records, which may be
+   an agent at work, must not be stopped for a resume that cannot happen. */
+for (const parked of [true, false]) {
+  test(`a resume over a ${parked ? "parked" : "running"} stage attempt ${parked ? "is refused before the recorded process is stopped" : "still ends the recorded process"}`, async () => {
+    const { pipelineCorpus } = await import("@/lib/pipelines/fixtures/corpus");
+    const { savePipelines, pipelineIdentity } = await import("@/lib/pipelines/store");
+    const tree = await orphanWriterTree();
+    try {
+      // The lane's worktree path is derived from its repository and id.
+      const resumed = await resumeOverOrphanWriterTree("repo-pipeline", tree, undefined, (registry, conversationId, cwd) => {
+        Bun.spawnSync(["git", "init", "-q", cwd]);
+        fs.writeFileSync(path.join(cwd, ".git", "delegatus-stage-owner"), "fixture");
+        const [, lane] = pipelineCorpus(2, 2);
+        for (const stage of lane!.stages) if (stage.kind !== "run") Object.assign(stage, { kind: "run" });
+        lane!.id = path.basename(cwd).slice("repo-pipeline-".length);
+        lane!.repoDir = path.join(path.dirname(cwd), "repo");
+        Object.assign(lane!, pipelineIdentity(lane!.id, lane!.task!, lane!.repoDir));
+        expect(lane!.worktreeDir).toBe(cwd);
+        lane!.state = parked ? "needs_decision" : "running";
+        lane!.stateDetail = parked ? "provider recovery parked" : null;
+        lane!.cursor = { ...lane!.cursor!, stageId: "build", state: "running" };
+        Object.assign(lane!.runs.find(run => run.stageId === "build")!.attempts.at(-1)!, {
+          state: parked ? "needs_decision" : "running", verdict: null, completedAt: null, launchId: "launch-parked-stage", conversationId,
+          error: parked ? "provider recovery parked" : null });
+        savePipelines([lane!]);
+        registry.rememberMembership(conversationId, { kind: "pipeline", containerId: lane!.id, role: "builder", slot: "build:2",
+          stageId: "build", stageOrder: 0, round: 2, parentConversationId: null });
+      });
+      if (parked) {
+        expect(resumed.outcome).toBe("stage Git rehost cannot prove its original attempt");
+        expect(resumed.atStart).toEqual([]);
+        expect(tree.engineAlive()).toBe(true);
+        expect(tree.toolAlive()).toBe(true);
+        expect(resumed.row?.structuredHost?.process).toEqual(tree.engine);
+      } else {
+        expect(tree.engineAlive()).toBe(false);
+        expect(tree.toolAlive()).toBe(false);
+      }
+    } finally {
+      await tree.stop();
+    }
+  }, 15_000);
+}
 
 test("a resume claim loser leaves the winning writer projection and ownership intact", async () => {
   const sessionId = crypto.randomUUID();
@@ -4599,17 +4838,23 @@ test.each(["codex", "claude"] as const)("issue 1074: a %s launch fails when shar
   const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
   const durableClient = runtimeClient(journal);
   const publicationStarted = deferred();
+  const publicationFinished = deferred();
   const releasePublication = deferred();
+  const setupBudgetMs = 750;
+  const setupDeadlineReason = `structured spawn durable host setup timed out after ${setupBudgetMs}ms`;
   let appendCalls = 0;
   const client = {
     ...durableClient,
-    append: async (...args: Parameters<RuntimeHostClient["append"]>) => {
+    appendSessionFenced: async (...args: Parameters<NonNullable<RuntimeHostClient["appendSessionFenced"]>>) => {
       appendCalls += 1;
-      if (appendCalls === 1) {
-        publicationStarted.resolve();
-        await releasePublication.promise;
+      if (appendCalls !== 1) return await durableClient.appendSessionFenced!(...args);
+      publicationStarted.resolve();
+      await releasePublication.promise;
+      try {
+        return await durableClient.appendSessionFenced!(...args);
+      } finally {
+        publicationFinished.resolve();
       }
-      return await durableClient.append(...args);
     },
   } as RuntimeHostClient;
   const accountId = `${engine}-subscription`;
@@ -4654,7 +4899,7 @@ test.each(["codex", "claude"] as const)("issue 1074: a %s launch fails when shar
     },
     deliverFirst: async () => {},
     processIdentity: () => ({ pid: process.pid, startIdentity: "test-process" }),
-    durableSetupTimeoutMs: 20,
+    durableSetupTimeoutMs: setupBudgetMs,
   });
   await publicationStarted.promise;
   expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({
@@ -4672,14 +4917,14 @@ test.each(["codex", "claude"] as const)("issue 1074: a %s launch fails when shar
   });
   expect((await durableClient.operationStatus(begun.receipt.launchId))?.receipt.status).toBe("queued");
   expect(fs.existsSync(artifactPath)).toBe(false);
-  await expect(spawning).rejects.toThrow("structured spawn durable host setup timed out after 20ms");
+  await expect(spawning).rejects.toThrow(setupDeadlineReason);
 
   expect(host.releaseCount).toBe(1);
   const failed = registry.snapshot().receipts[begun.receipt.launchId]!;
   expect(failed).toMatchObject({
     state: "failed",
     agentRole: null,
-    error: "structured spawn durable host setup timed out after 20ms",
+    error: setupDeadlineReason,
   });
   expect(registry.snapshot().entries[`${engine}:${id}`]).toMatchObject({
     status: "dead",
@@ -4693,10 +4938,11 @@ test.each(["codex", "claude"] as const)("issue 1074: a %s launch fails when shar
   });
   expect((await durableClient.operationStatus(begun.receipt.launchId))?.receipt).toMatchObject({
     status: "failed",
-    reason: "structured spawn durable host setup timed out after 20ms",
+    reason: setupDeadlineReason,
   });
   releasePublication.resolve();
-  await waitFor(() => appendCalls >= 3);
+  await publicationFinished.promise;
+  expect(journal.readSession({ conversationId: begun.receipt.conversationId })?.host).toBe("dead");
   expect(hasStructuredDeliveryHost({ engine, sessionId: id })).toBe(false);
   journal.close();
 });
@@ -5752,7 +5998,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
     },
   });
   try {
-    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client, liveness: severedLiveness }).catch(error => {
+    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client }).catch(error => {
       expect(String(error)).toContain("the kill was refused");
     });
     for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -5776,7 +6022,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
     const recovered = await recoverDeadStructuredConversation({ path: artifactPath, conversationId: conversation.id }, {
       registry: reopenedRegistry,
       client,
-      transport: () => "structured",
+      transportAvailable: () => true,
       resolveAccount: () => ({
         engine: "codex",
         accountId: "codex-subscription",
@@ -5818,7 +6064,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
 
     refuseChildSignals = false;
     await Bun.sleep(1_100);
-    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client, liveness: severedLiveness });
+    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client });
     await kickStructuredDeliveryQueue();
 
     expect(procBackend.pidAlive(childPid!)).toBeFalse();
@@ -5987,25 +6233,6 @@ describe.each(["codex", "claude"] as const)("%s structured spawn round trip", (e
       expect(homeState.projects?.[cwd]?.hasTrustDialogAccepted).toBeTrue();
     }
     expect(registry.snapshot().receipts[begun.receipt.launchId]?.pane).toBeNull();
-    const registryBeforeAttach = registry.snapshot();
-    let terminalCommand = "";
-    const attached = await materializeStructuredTerminal(artifactPath, {
-      registry,
-      spawn: async (command) => {
-        terminalCommand = command.command;
-        return {
-          paneId: "%77",
-          panePid: 7700,
-          display: "agents:view.0",
-          host: undefined,
-          ...command,
-        };
-      },
-    });
-    expect(attached).toEqual({ target: "%77", display: "agents:view.0" });
-    expect(terminalCommand).toContain("tail -n 200 -F");
-    expect(terminalCommand.includes("codex resume") || terminalCommand.includes("claude --resume")).toBeFalse();
-    expect(registry.snapshot().entries).toEqual(registryBeforeAttach.entries);
     await waitFor(() => host.sent.length === 1);
     host.finishTurn();
 
@@ -6373,7 +6600,7 @@ test("issue 367: a post-kill relaunch that exhausts admission never leaves a liv
   const client = runtimeClient(journal);
 
   /* Production 2026-07-18: completed structured Fable #156 was killed through
-     /api/tmux and its OS PID exited; the delivered kill must leave a dead/idle
+     /api/conversation-host and its OS PID exited; the delivered kill must leave a dead/idle
      projection behind. */
   const killedConversation = registry.ensureConversation("claude", killedPath, "default");
   await client.append({
@@ -7277,7 +7504,7 @@ test("a relay that meets a parked resume's fence settles it and resumes the conv
   const recover = (now: number) => recoverDeadStructuredConversation({ path: parked.artifactPath, conversationId: parked.conversation.id }, {
     registry: parked.registry,
     client: parked.client,
-    transport: () => "structured",
+    transportAvailable: () => true,
     resolveAccount: () => ({ engine: "codex", accountId: "codex-subscription", kind: "managed", home: parked.cwd, transcriptRoot: parked.cwd, env: { NODE_ENV: "test" } }),
     spawn: async (input) => {
       spawned.push(input.receipt.launchId);
@@ -7467,7 +7694,7 @@ async function fencedResumeRecovery(
   const recover = () => recoverDeadStructuredConversation({ path: artifactPath, conversationId: conversation.id }, {
     registry,
     client,
-    transport: () => "structured",
+    transportAvailable: () => true,
     resolveAccount: () => ({ engine, accountId, kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
     ownership: {
       operationId: `pswitch-${sessionId}`,
@@ -7688,6 +7915,7 @@ async function fencedMigrationPublication(
       key, artifactPath: input.receipt.path, cwd, accountId: "account-b",
       launchProfile: emptyLaunchProfile({ cwd }), status: "unhosted", host: null, structuredHost: null,
       claimEpoch: 0, claimOwner: null, pendingAction: null,
+      structuredHostOperationId: `migration-operation-${sourceId}`,
     });
     registry.setStructuredHost(key, {
       kind: engine === "codex" ? "codex-app-server" : "claude-broker", endpoint: "stdio:pending", process: null,
@@ -7819,6 +8047,353 @@ function publicationLatch() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+describe.each(["claude", "codex"] as const)("%s staged host publication", (engine) => {
+  test.each(["lost append reply", "blocked file revision", "revoked during reconciliation", "writer replaced during reconciliation",
+    "lost proof before retry", "proof unavailable through expiry", "budget expired during proof",
+    "delayed append with successor projection", "late append after absent receipt",
+    "deadline expires during prompt admission", "deadline expires at first prompt socket write",
+    "eligibility withdrawn during first-command authorization",
+    "eligibility withdrawn before deadline failure transaction"] as const)(
+    "settles the original launch after %s", async (fault) => {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ack-"));
+      const sessionId = ["00000000", "0000", "4000", "8000", "000000000021"].join("-");
+      const artifactPath = engine === "claude" ? claudeTranscriptPath(cwd, sessionId, cwd) : path.join(cwd, `${sessionId}.jsonl`);
+      const launchProfile = emptyLaunchProfile({ cwd });
+      const firstMessage = "Start the fixture turn";
+      const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+      const journalPath = path.join(cwd, "journal.sqlite");
+      let journal = new RuntimeJournal(journalPath, { structuredHosts: true });
+      let runtime = new RuntimeHost(journal, undefined, undefined, true);
+      const host = new RoundTripHost(engine, artifactPath, sessionId);
+      const begun = beginLegacySpawnFixture(registry, {
+        engine, cwd, transport: "structured", accountId: "account-fixture", clientAttemptId: "projection-fixture", launchProfile,
+      });
+      if (begun.kind !== "created") throw new Error("fixture admission failed");
+      const { launchId, conversationId } = begun.receipt;
+      // The isolated gate's absolute TMPDIR can exceed the Unix socket limit.
+      const directory = process.platform === "linux" ? fs.openSync(cwd, "r") : null;
+      const socket = process.platform === "win32" ? `\\\\.\\pipe\\delegatus-${path.basename(cwd)}`
+        : path.join(directory === null ? cwd : `/proc/self/fd/${directory}`, "s");
+      const invalidation = publicationLatch();
+      const delayedAppend = publicationLatch();
+      const allowDelayedAppend = publicationLatch();
+      const lateAppendCommitted = publicationLatch();
+      const deadlineAdmission = publicationLatch();
+      const allowDeadlineAdmission = publicationLatch();
+      const stagedCommandReceived = publicationLatch();
+      const allowStagedCommand = publicationLatch();
+      const deadlineFailureRead = publicationLatch();
+      const allowDeadlineFailureRead = publicationLatch();
+      let expireDuringAdmission = false;
+      let recoveryAuthorizationCalls = 0;
+      let projectionReady = false;
+      let authorized = true;
+      let committed = false;
+      let initialAppends = 0;
+      let fileWaits = 0;
+      const replacementOwner = "replacement-writer-fixture";
+      let replaced = false;
+      let retrySessionReads = 0;
+      let lateAppendHeld = false;
+      let loseProof = fault === "lost proof before retry" || fault === "late append after absent receipt" || fault === "proof unavailable through expiry"
+        || fault === "budget expired during proof" || fault === "deadline expires during prompt admission"
+        || fault === "deadline expires at first prompt socket write" || fault === "eligibility withdrawn during first-command authorization";
+      loseProof ||= fault === "eligibility withdrawn before deadline failure transaction";
+      let recoveryTime = 0;
+      let expireOnRead = 0;
+      async function loseReply(signal: AbortSignal | undefined) {
+        if (signal && !signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      const server = serveRuntimeHost(socket, {
+        async handle(request, options) {
+          if ((fault === "delayed append with successor projection" || fault === "late append after absent receipt")
+            && request.method === "append-session-fenced"
+            && (request.params?.event as { payload?: { host?: string; turn?: string } } | undefined)?.payload?.host === "hosted"
+            && (request.params?.event as { payload?: { host?: string; turn?: string } } | undefined)?.payload?.turn === "idle"
+            && (fault !== "late append after absent receipt" || (initialAppends === 0 && !lateAppendHeld))) {
+            if (fault === "late append after absent receipt") lateAppendHeld = true;
+            delayedAppend.resolve();
+            await allowDelayedAppend.promise;
+          }
+          if (request.method === "files-revision" && fault === "blocked file revision") {
+            fileWaits += 1;
+            await invalidation.promise;
+          }
+          const response = await runtime.handle(request, options);
+          const input = request.params?.event as { kind?: string; payload?: { host?: string; turn?: string } } | undefined;
+          if ((request.method === "append" || request.method === "append-session-fenced")
+            && input?.kind === "session-status" && input.payload?.host === "hosted"
+            && input.payload.turn === "idle" && host.sent.length === 0) {
+            initialAppends += 1;
+            if (initialAppends === 1) {
+              committed = journal.readSession({ conversationId })?.host === "hosted";
+              if (fault === "late append after absent receipt") lateAppendCommitted.resolve();
+              if (fault !== "blocked file revision") {
+                await loseReply(options?.signal);
+              }
+            }
+          }
+          if (fault === "late append after absent receipt" && request.method === "session-read"
+            && ++retrySessionReads === 3) {
+            allowDelayedAppend.resolve();
+            await lateAppendCommitted.promise;
+          }
+          if (committed && loseProof && fault !== "late append after absent receipt" && request.method === "session-read") await loseReply(options?.signal);
+          if (expireOnRead && initialAppends > 1 && request.method === "session-read") recoveryTime = expireOnRead;
+          if (committed && fault === "revoked during reconciliation" && request.method === "session-read") authorized = false;
+          if (committed && !replaced && fault === "writer replaced during reconciliation" && request.method === "session-read") {
+            replaced = true;
+            const key = registry.spawnReceipt(launchId)!.key!;
+            const entry = registry.hostEntry(key)!;
+            const epoch = entry.claimEpoch + 1;
+            registry.upsert({ ...entry, claimOwner: replacementOwner, claimEpoch: epoch,
+              structuredHost: { ...entry.structuredHost!, writerClaimEpoch: epoch } });
+            journal.append({
+              scope: { type: "session", id: conversationId }, kind: "session-status",
+              payload: { conversationId, sessionKey: key, host: "hosted", turn: "idle", writerClaim: `${replacementOwner}:${epoch}`, activeTurnId: null },
+            });
+          }
+          return response;
+        },
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("listening", resolve);
+          server.once("error", reject);
+        });
+        const activeClient = new UnixRuntimeHostClient(socket, 250);
+        await bindStructuredDeliveryQueue([], { registry, client: activeClient, deferStartupWork: true });
+        const spawning = spawnStructuredConversation({
+          engine, receipt: begun.receipt, registry, client: activeClient,
+          spec: { command: engine, cwd, windowName: "fixture", engine, launchProfile },
+          account: { engine, accountId: "account-fixture", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } },
+          ["prompt"]: firstMessage,
+          authorize: async () => {
+            if (!authorized) throw new Error("fixture launch authorization withdrawn");
+            if (expireDuringAdmission && projectionReady && ++recoveryAuthorizationCalls === 2) {
+              deadlineAdmission.resolve();
+              await allowDeadlineAdmission.promise;
+            }
+          },
+        }, {
+          startHost: async () => host,
+          publishHost: async (key, runningHost, ownsOperation, stagedLaunchId) => {
+            const unregister = await publishStructuredDeliveryHost({ key, host: runningHost }, ownsOperation, undefined, stagedLaunchId);
+            projectionReady = true;
+            return unregister;
+          },
+          bindHost: async (store, key, runningHost, owner, epoch) => {
+            const state = await runningHost.health();
+            store.setStructuredHostClaimed(key, {
+              kind: engine === "claude" ? "claude-broker" : "codex-app-server",
+              endpoint: state.endpoint, process: captureProcessIdentity(process.pid),
+              eventCursor: state.eventCursor, protocolVersion: state.protocolVersion,
+              writerClaimEpoch: epoch, activeTurnRef: state.activeTurnRef,
+              pendingAttention: state.pendingAttention, activeFlags: state.activeFlags,
+            }, "idle", owner, epoch);
+            host.setPersistenceFlush(async () => {});
+            return () => {};
+          },
+        });
+        if (fault === "delayed append with successor projection") {
+          await delayedAppend.promise;
+          const key = registry.spawnReceipt(launchId)!.key!;
+          const entry = registry.hostEntry(key)!;
+          const nextEpoch = entry.claimEpoch + 1;
+          registry.upsert({ ...entry, claimOwner: replacementOwner, claimEpoch: nextEpoch,
+            structuredHost: { ...entry.structuredHost!, writerClaimEpoch: nextEpoch } });
+          journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+            conversationId, sessionKey: key, hostKind: engine === "claude" ? "claude-broker" : "codex-app-server",
+            host: "hosted", turn: "idle", writerClaim: `${replacementOwner}:${nextEpoch}`, activeTurnId: null,
+            accountId: "successor-account", artifactPath: "successor-projection",
+          } });
+          allowDelayedAppend.resolve();
+          await expect(spawning).rejects.toThrow();
+          expect(journal.readSession({ conversationId })).toMatchObject({
+            writerClaim: `${replacementOwner}:${nextEpoch}`, accountId: "successor-account", artifactPath: "successor-projection",
+          });
+          expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+          expect(host.sent).toHaveLength(0);
+        } else if (fault === "revoked during reconciliation") {
+          await expect(spawning).rejects.toThrow("fixture launch authorization withdrawn");
+          expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+          expect(journal.readSession({ conversationId })?.host).not.toBe("hosted");
+          expect(registry.spawnReceipt(launchId)?.state).toBe("failed");
+          expect(host.sent).toHaveLength(0);
+        } else if (fault === "writer replaced during reconciliation") {
+          await expect(spawning).rejects.toThrow("staged launch writer was replaced during publication");
+          expect(registry.spawnReceipt(launchId)?.state).toBe("path-pending");
+          expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+          expect(journal.readSession({ conversationId })?.writerClaim).toStartWith(replacementOwner);
+          expect(host.sent).toHaveLength(0);
+          expect(host.releaseCount).toBe(0);
+        } else if (fault === "late append after absent receipt") {
+          await expect(spawning).resolves.toMatchObject({ state: "path-pending", initialMessage: "queued" });
+          expect(journal.readSession({ conversationId })).toMatchObject({ host: "registering" });
+          expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+          const recovery = stagedLaunchRecovery(registry.spawnReceipt(launchId))!;
+          recoveryTime = recovery.nextTryAt;
+          await recoverStagedStructuredLaunch(launchId, registry, activeClient, { now: () => recoveryTime });
+          await recoverStagedStructuredLaunch(launchId, registry, activeClient, { now: () => recoveryTime + 60_000 });
+          expect(committed).toBeTrue();
+          expect(initialAppends).toBe(2);
+          expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "completed" });
+          expect(journal.operationResult(`spawn_message_${launchId}`)?.receipt.status).toBe("delivered");
+          expect(host.sent.map((item) => item.id)).toEqual([`spawn_message_${launchId}`]);
+        } else if (loseProof || fault === "deadline expires during prompt admission" || fault === "deadline expires at first prompt socket write") {
+          await expect(spawning).resolves.toMatchObject({ state: "path-pending", initialMessage: "queued" });
+          expect(committed).toBeTrue();
+          expect(host.sent).toHaveLength(0);
+          expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+          const recovery = stagedLaunchRecovery(registry.spawnReceipt(launchId))!;
+          expect(recovery.reason).toBe("staged host projection reconciliation timed out");
+          await bindStructuredDeliveryQueue([]);
+          journal.close();
+          journal = new RuntimeJournal(journalPath, { structuredHosts: true });
+          runtime = new RuntimeHost(journal, undefined, undefined, true);
+          expect(journal.readSession({ conversationId })?.host).toBe("hosted");
+          loseProof = false;
+          await bindStructuredDeliveryQueue([], { registry, client: activeClient, deferStartupWork: true });
+          const expiresAt = recovery.startedAt + STAGED_RECOVERY_BUDGET_MS;
+          recoveryTime = fault === "proof unavailable through expiry" ? expiresAt : recovery.nextTryAt;
+          expireOnRead = fault === "budget expired during proof" ? expiresAt : 0;
+          if (fault === "deadline expires at first prompt socket write") {
+            const originalCommand = activeClient.command.bind(activeClient);
+            activeClient.command = (command, authorizeBeforeWrite) => {
+              if (command.operationId === `spawn_message_${launchId}`) recoveryTime = expiresAt;
+              return originalCommand(command, authorizeBeforeWrite);
+            };
+            const recovering = recoverStagedStructuredLaunch(launchId, registry, activeClient, { now: () => recoveryTime });
+            await recovering;
+            expect(registry.spawnReceipt(launchId)).toMatchObject({
+              state: "failed", error: expect.stringContaining("staged launch publication deadline expired before the first prompt"),
+            });
+            expect(journal.operationResult(launchId)?.receipt).toMatchObject({ status: "failed", reason: expect.stringContaining("publication deadline expired") });
+            expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+            expect(Object.values(registry.readOnlySnapshot().heldDeliveries).find(delivery =>
+              delivery.command.operationId === `spawn_message_${launchId}`)).toMatchObject({
+              state: "failed", attempts: 1, error: expect.stringContaining("staged launch publication deadline expired"),
+            });
+            expect(host.sent).toHaveLength(0);
+            expect(host.releaseCount).toBe(1);
+            expect(journal.readSession({ conversationId })?.host).not.toBe("hosted");
+          } else
+          if (fault === "deadline expires during prompt admission") {
+            expireDuringAdmission = true;
+            const recovering = recoverStagedStructuredLaunch(launchId, registry, activeClient, { now: () => recoveryTime });
+            await deadlineAdmission.promise;
+            recoveryTime = expiresAt;
+            allowDeadlineAdmission.resolve();
+            await recovering;
+            expect(registry.spawnReceipt(launchId)).toMatchObject({
+              state: "failed", error: expect.stringContaining("staged launch publication deadline expired before the first prompt"),
+            });
+            expect(journal.operationResult(launchId)?.receipt).toMatchObject({ status: "failed", reason: expect.stringContaining("publication deadline expired") });
+            expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+            expect(host.sent).toHaveLength(0);
+            expect(journal.readSession({ conversationId })?.host).not.toBe("hosted");
+          } else if (fault === "eligibility withdrawn during first-command authorization") {
+            let attemptEligible = true;
+            recoveryTime = expiresAt - 600_000;
+            const originalCommand = activeClient.command.bind(activeClient);
+            activeClient.command = (command, authorizeBeforeWrite, admissionDeadline) => {
+              if (command.operationId !== `spawn_message_${launchId}`) return originalCommand(command, authorizeBeforeWrite, admissionDeadline);
+              stagedCommandReceived.resolve();
+              return allowStagedCommand.promise.then(() => originalCommand(command, authorizeBeforeWrite, admissionDeadline));
+            };
+            const recovering = recoverStagedStructuredLaunch(launchId, registry, activeClient, {
+              now: () => recoveryTime, eligible: () => attemptEligible,
+            });
+            await stagedCommandReceived.promise;
+            attemptEligible = false;
+            allowStagedCommand.resolve();
+            await recovering;
+            expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "path-pending" });
+            expect(journal.operationResult(launchId)?.receipt.status).not.toBe("failed");
+            expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+            expect(host.sent).toHaveLength(0);
+          } else if (fault === "eligibility withdrawn before deadline failure transaction") {
+            let attemptEligible = true;
+            recoveryTime = recovery.nextTryAt;
+            const originalCommand = activeClient.command.bind(activeClient);
+            activeClient.command = (command, authorizeBeforeWrite, admissionDeadline) => {
+              if (command.operationId === `spawn_message_${launchId}`) recoveryTime = expiresAt;
+              return originalCommand(command, authorizeBeforeWrite, admissionDeadline);
+            };
+            const originalOperationStatus = activeClient.operationStatus.bind(activeClient);
+            let launchStatusReads = 0;
+            activeClient.operationStatus = async (operationId, options) => {
+              if (operationId === launchId && ++launchStatusReads === 2) {
+                deadlineFailureRead.resolve();
+                await allowDeadlineFailureRead.promise;
+              }
+              return originalOperationStatus(operationId, options);
+            };
+            const recovering = recoverStagedStructuredLaunch(launchId, registry, activeClient, {
+              now: () => recoveryTime, eligible: () => attemptEligible,
+            });
+            await deadlineFailureRead.promise;
+            attemptEligible = false;
+            allowDeadlineFailureRead.resolve();
+            await recovering;
+            expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "path-pending" });
+            expect(journal.operationResult(launchId)?.receipt.status).not.toBe("failed");
+            expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+            expect(host.sent).toHaveLength(0);
+          } else {
+            await recoverStagedStructuredLaunch(launchId, registry, activeClient, { now: () => recoveryTime });
+            await recoverStagedStructuredLaunch(launchId, registry, activeClient, { now: () => recoveryTime + 60_000 });
+          }
+          if (fault !== "deadline expires during prompt admission" && fault === "lost proof before retry") {
+            expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "completed" });
+            expect(journal.operationResult(`spawn_message_${launchId}`)?.receipt).toMatchObject({ status: "delivered" });
+            expect(host.sent.map((item) => item.id)).toEqual([`spawn_message_${launchId}`]);
+            expect(journal.operationResult(`spawn_message_${launchId}`)?.receipt.status).toBe("delivered");
+            expect(initialAppends).toBe(2);
+          } else if (fault !== "deadline expires during prompt admission" && fault !== "deadline expires at first prompt socket write"
+            && fault !== "eligibility withdrawn during first-command authorization"
+            && fault !== "eligibility withdrawn before deadline failure transaction") {
+            expect(registry.spawnReceipt(launchId)).toMatchObject({
+              state: "failed", error: expect.stringContaining("staged host projection reconciliation timed out"),
+            });
+            expect(journal.operationResult(launchId)?.receipt.status).toBe("failed");
+            expect(journal.operationResult(`spawn_message_${launchId}`)).toBeNull();
+            expect(host.sent).toHaveLength(0);
+            expect(journal.readSession({ conversationId })).toMatchObject({ writerClaim: null });
+            expect(journal.readSession({ conversationId })?.host).not.toBe("hosted");
+            expect(initialAppends).toBe(fault === "proof unavailable through expiry" ? 1 : 2);
+          }
+        } else {
+          await expect(spawning).resolves.toMatchObject({ state: "settled", initialMessage: "delivered" });
+          expect(journal.operationResult(`spawn_message_${launchId}`)?.receipt.status).toBe("delivered");
+          expect(host.sent.map((item) => item.id)).toEqual([`spawn_message_${launchId}`]);
+          expect(registry.spawnReceipt(launchId)?.state).toBe("completed");
+          if (fault === "blocked file revision") expect(fileWaits).toBeGreaterThan(0);
+        }
+        expect(committed).toBeTrue();
+        if (fault !== "lost proof before retry" && fault !== "late append after absent receipt" && fault !== "budget expired during proof") {
+          expect(initialAppends).toBe(fault === "deadline expires during prompt admission"
+            || fault === "deadline expires at first prompt socket write"
+            || fault === "eligibility withdrawn during first-command authorization"
+            || fault === "eligibility withdrawn before deadline failure transaction" ? 2 : 1);
+        }
+      } finally {
+        invalidation.resolve();
+        allowStagedCommand.resolve();
+        allowDeadlineFailureRead.resolve();
+        const key = registry.spawnReceipt(launchId)?.key;
+        if (key) await releaseStructuredDeliveryHost(key, host);
+        await host.release();
+        await bindStructuredDeliveryQueue([]);
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        if (directory !== null) fs.closeSync(directory);
+        journal.close();
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+  );
+});
 
 async function publicationBoundary<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;

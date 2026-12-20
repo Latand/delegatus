@@ -23,7 +23,7 @@ afterAll(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-const { viewerMcpBindings } = await import("./bindings");
+const { viewerMcpBindings, productionDomainDependencies } = await import("./bindings");
 const { createMcpToolService, createViewerMcpServer, SqliteMcpReceiptStore } = await import("./server");
 const { saveTasks, loadTasks, taskSelectionSource } = await import("@/lib/tasks/store");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
@@ -32,6 +32,86 @@ const { PATCH } = await import("@/app/api/tasks/[id]/route");
 const PROJECT = "due-fixture";
 beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Maintain the board", clientRequestId: "due-seat", mode: "existing", conversationId: "conversation_fixture" });
 completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "due-seat", conversationId: "conversation_fixture", path: null });
+
+for (const kind of ["external", "resource", "limit", "postponed", "banana"] as const) {
+  for (const supplied of [true, false]) {
+    test(`MCP and HTTP report ignored hold dates for ${kind}, until supplied: ${supplied}`, async () => {
+      const now = "2026-10-23T12:00:00.000Z";
+      const until = "2026-10-24T12:00:00.000Z";
+      const dueAt = "2026-10-25T12:00:00.000Z";
+      const key = `hold-date-${kind}-${supplied}`;
+      const supported = kind === "limit" || kind === "postponed";
+      const normalized = kind === "banana" ? "unstated" : kind;
+      const hold = { kind, note: "Wait for dependency", ...(supplied ? { until } : {}) };
+      const notes = [
+        ...(kind === "banana" ? ['Unknown hold kind "banana" normalized to unstated.'] : []),
+        ...(supplied && !supported ? [`hold.until ignored for hold kind "${normalized}"; only limit and postponed store until. Use dueAt for the task deadline.`] : []),
+      ];
+      const receipts = new SqliteMcpReceiptStore(path.join(sandbox, `${key}.sqlite`));
+      const server = createViewerMcpServer(createMcpToolService(viewerMcpBindings(), receipts));
+      const client = new Client({ name: "task-hold-date-test", version: "1" });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      type Answer = { ok: boolean; replayed?: boolean; task: BoardTask; notes?: string[] };
+      const call = async (name: string, args: Record<string, unknown>) =>
+        (await client.callTool({ name, arguments: args })).structuredContent as Answer;
+      let db: Database | undefined;
+      let listener: ReturnType<typeof Bun.serve> | undefined;
+      try {
+        setSystemTime(new Date(now));
+        saveTasks([]);
+        await Promise.all([client.connect(a), server.connect(b)]);
+        const createArgs = { clientRequestId: `${key}-create`, project: PROJECT, text: "Wait for dependency", dueAt, dueTz: "UTC", hold, full: true };
+        const created = await call("create_task", createArgs);
+        expect(created.ok).toBe(true);
+        const createdHold = created.task.hold;
+        if (!createdHold) throw new Error("create_task omitted the requested hold");
+        expect(createdHold.kind).toBe(normalized);
+        expect(createdHold.until).toBe(supplied && supported ? until : undefined);
+        expect(created.task.dueAt).toBe(dueAt);
+        db = new Database(taskSelectionSource()!.filename, { readonly: true });
+        const storedRows = () => db!.query("SELECT * FROM state_rows WHERE collection='tasks' ORDER BY row_key").all();
+        const createdRows = storedRows();
+        expect(await call("create_task", createArgs)).toMatchObject({ ok: true, replayed: true, task: created.task });
+        expect(storedRows()).toEqual(createdRows);
+        expect(loadTasks()).toHaveLength(1);
+
+        setSystemTime(new Date("2026-10-23T13:00:00.000Z"));
+        const updateArgs = { clientRequestId: `${key}-update`, taskId: created.task.id, hold: { ...hold, note: "Still waiting" }, full: true };
+        const updated = await call("update_task", updateArgs);
+        expect(updated).toMatchObject({ ok: true, replayed: false });
+        expect(updated.notes).toEqual(notes.length ? notes : undefined);
+        expect(created.notes).toEqual(notes.length ? notes : undefined);
+        expect(updated.task.hold).toEqual({ ...createdHold, note: "Still waiting" });
+        expect(updated.task.dueAt).toBe(dueAt);
+        expect(updated.task.dueHistory).toEqual(created.task.dueHistory);
+        const updatedRows = storedRows();
+        expect(updatedRows).not.toEqual(createdRows);
+        setSystemTime(new Date("2026-10-23T14:00:00.000Z"));
+        expect(await call("update_task", updateArgs)).toMatchObject({ ok: true, replayed: true, task: updated.task, ...(notes.length ? { notes } : {}) });
+        expect(storedRows()).toEqual(updatedRows);
+        expect((await call("get_task", { taskId: created.task.id })).task.hold).toEqual(updated.task.hold);
+        expect(loadTasks()[0]?.hold).toEqual(updated.task.hold);
+
+        listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request =>
+          PATCH(new NextRequest(request), { params: Promise.resolve({ id: created.task.id }) }) });
+        const response = await fetch(new URL(`/api/tasks/${created.task.id}`, listener.url), {
+          method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ hold }),
+        });
+        expect(response.status).toBe(200);
+        const body = await response.json() as Answer;
+        expect(body.notes).toEqual(notes.length ? notes : undefined);
+        expect(body.task.hold).toEqual({ ...createdHold, by: "operator", conversationId: undefined });
+        expect(body.task.dueAt).toBe(dueAt);
+        expect(body.task.dueHistory).toEqual(created.task.dueHistory);
+      } finally {
+        await listener?.stop(true);
+        db?.close();
+        await client.close(); await server.close(); receipts.close();
+        setSystemTime();
+      }
+    });
+  }
+}
 
 test("MCP schema and raw binding enforce rescheduling; get_task returns history; operator HTTP can clear", async () => {
   const now = "2026-10-23T12:00:00.000Z";
@@ -175,6 +255,47 @@ test.each(["claim-writer", "locked-writer", "clock-slip", "clock-past"])("date r
     await writerFinished;
     writer?.close();
     receipts.claim = claim;
+    setSystemTime();
+    await client.close(); await server.close(); receipts.close();
+  }
+});
+
+test("MCP refuses a third move without a step and a fifth move with one, spending no receipt, and reads lanes for a named step", async () => {
+  const now = "2026-10-23T12:00:00.000Z";
+  const past = "2026-10-22T12:00:00.000Z";
+  const future = "2026-10-24T12:00:00.000Z";
+  const row = (slips: number): BoardTask => ({ id: `due-bound-${slips}`, project: PROJECT, text: "Finish the due work", status: "inbox",
+    placement: "unplaced", assignments: [], createdAt: past, updatedAt: past, dueAt: past, dueTz: "UTC", dueHistory: { firstAt: past, slips } });
+  const lane = { id: "pipeline_launched", project: PROJECT, state: "running", taskIds: [] } as unknown as import("@/lib/pipelines/types").Pipeline;
+  const receiptsFile = path.join(sandbox, "receipts-bounds.sqlite");
+  const receipts = new SqliteMcpReceiptStore(receiptsFile);
+  const bindings = viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies, listPipelineRecords: () => [lane] });
+  const server = createViewerMcpServer(createMcpToolService(bindings, receipts));
+  const client = new Client({ name: "task-due-bound-test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    setSystemTime(new Date(now));
+    saveTasks([row(2), row(4)]);
+    const before = loadTasks();
+    await Promise.all([client.connect(a), server.connect(b)]);
+    let sequence = 0;
+    const call = async (args: Record<string, unknown>) => (await client.callTool({ name: "update_task",
+      arguments: { clientRequestId: `due-bound-${++sequence}`, full: true, dueAt: future, dueReason: "Waiting on the work", ...args } })).structuredContent as { ok: boolean; code?: string; task: BoardTask };
+    for (const [args, code] of [
+      [{ taskId: "due-bound-2" }, "TASK_DUE_STEP_REQUIRED"],
+      [{ taskId: "due-bound-2", dueStep: { action: "launch", pipelineId: "pipeline_invented" } }, "TASK_DUE_STEP_REQUIRED"],
+      [{ taskId: "due-bound-4", dueStep: { action: "close" } }, "TASK_DUE_LIMIT"],
+    ] as const) {
+      expect(await call(args)).toMatchObject({ ok: false, code });
+      expect(loadTasks()).toEqual(before);
+    }
+    const db = new Database(receiptsFile, { readonly: true });
+    try { expect(db.query<{ count: number }, []>("SELECT count(*) AS count FROM mcp_receipts").get()!.count).toBe(0); }
+    finally { db.close(); }
+    const moved = await call({ taskId: "due-bound-2", dueStep: { action: "launch", pipelineId: lane.id } });
+    expect(moved.ok).toBe(true);
+    expect(moved.task.dueHistory).toMatchObject({ slips: 3, last: { step: { action: "launch", pipelineId: lane.id } } });
+  } finally {
     setSystemTime();
     await client.close(); await server.close(); receipts.close();
   }

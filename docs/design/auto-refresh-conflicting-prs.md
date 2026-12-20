@@ -231,7 +231,7 @@ engine or model, so each resolves through the role registry like any lane:
 `REFRESH_PROMPT`, with the PR facts filled in:
 
 > Merge current origin/{base} into this PR's delivery branch {branch} as a merge
-> commit on top of the reviewed head {head}, and resolve every conflict so both
+> commit on top of the admitted PR head {head}, and resolve every conflict so both
 > sides keep their behaviour: the PR keeps what {head} does, and main keeps
 > everything it merged. Never rebase, never force-push, never call GitHub's
 > update-branch. The launch environment sets the Delegatus machine identity;
@@ -250,8 +250,7 @@ engine or model, so each resolves through the role registry like any lane:
 > merge commit on top of {head}, plus main's changes to the files the PR
 > touches (`git diff {head}...<merge>^2 -- <those files>`). Confirm that no hunk
 > of either side was lost or changed in behaviour, and that the focused tests
-> pass on the merged head. The PR's own changes passed review at {head}; do not
-> review them again.
+> pass on the merged head.
 
 `FIX_PROMPT`:
 
@@ -261,7 +260,7 @@ engine or model, so each resolves through the role registry like any lane:
 
 `refreshSpec` pins the operator's sentence of §0, the review rule of 2026-10-09
 ("a content-preserving refresh from main gets one review of the resolution
-only"), the facts (PR, finished lane, base and its tip, the reviewed head) and
+only"), the facts (PR, finished lane, base and its tip, the admitted PR head) and
 the acceptance lines of §0 that bind the lane: both sides survive; identity
 from the launch environment plus the noreply trailer; never update-branch,
 rebase or force-push; a semantic conflict parks with the hunk named; the
@@ -441,9 +440,9 @@ fail edge"). The #2754 attempt is that case in production.
 | refresh lane closed by someone | finished lane: «Merge stopped: the refresh was closed before the PR merged.» | `lane-merge`, with "Try the merge again" / "Leave the PR open" |
 | create refused (task deleted, engine not signed in, target owned) | finished lane: «Merge stopped: Delegatus could not start the refresh: {message}.» | `lane-merge` |
 | refresh did not clear the conflict | refresh lane: «Merge stopped: the refresh did not clear the conflict, and main has not moved since.» | `lane-merge` |
-| refresh lane's own merge stops (a red check, protection) | refresh lane: its existing reason | `lane-merge` for the refresh lane |
+| refresh lane's own merge stops (a required red check, protection) | refresh lane: its existing reason | `lane-merge` for the refresh lane |
 
-In every row the PR stays open until checks are settled and green on the head
+In every row the PR stays open until required checks are settled and green on the head
 the runner merges (#2187 §4.3), so nothing merges red.
 
 ### 4.8 The merge setting
@@ -609,8 +608,9 @@ publication. No suite that sweeps runtime directories runs against live state
 The controller's global merge sweep reconciles persisted refresh completion on
 its next pass, including after a delayed or missed completion wake. The refresh
 lane owns the resolution's reviewed head and the existing check-settle clock.
-The original lane reflects that merge's queued, check-waiting, stopped and
-merged states. A record with `refresh.pipelineId` stays outside the repository
+The original lane can reflect that merge's queued, check-waiting, stopped and
+merged states while it retains delivery ownership. A successor delivery claim
+withdraws the original entry even before the successor reaches merge admission. A record with `refresh.pipelineId` stays outside the repository
 queue, so reflecting progress cannot merge the original, older head or perform
 a second merge. Red checks stop both records with the same reason.
 
@@ -621,7 +621,10 @@ still have to pass. Closure removes the delegation and queues the original for
 a fresh forge read. An open refresh, unavailable or conflicting lineage, and a
 project with automatic merging disabled refuse the retry. A stale refreshing
 record on another completed or closed lane never vetoes admission of a carrier
-on the same PR.
+on the same PR. A newer delivery claim keeps its predecessor withdrawn even
+when the successor cannot queue. Closing a lane cancels its undispatched merge
+entry in the close transaction. Outstanding merge receipts retain read-only
+reconciliation after closure or takeover.
 
 A new refresh reservation saves the forge PR base branch alongside its SHA and
 includes the branch in its creation digest. The request, task and stage prompts
@@ -658,7 +661,7 @@ base moves during refresh, the existing second-movement and same-base guards
 still apply. Refresh admission checks the current delivery and completed review
 both after forge awaits and under the reservation write lock.
 
-The mechanical update merges the base tip under the machine identity,
+The mechanical update merges the base tip under the owner's GitHub noreply identity,
 records the exact commit before a fast-forward push, then waits for checks
 on that head. A refresh lane holds the repository slot only until its
 refresh attempt has a verdict.

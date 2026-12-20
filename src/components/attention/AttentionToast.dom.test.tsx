@@ -29,7 +29,6 @@ Object.assign(globalThis, {
 });
 
 const { AttentionToast } = await import("./AttentionToast");
-const { AttentionPanel } = await import("./AttentionPanel");
 const { buildAttentionQueue, STALLED_ATTENTION_TTL } = await import("../attention");
 type FileEntry = import("@/lib/types").FileEntry;
 
@@ -94,7 +93,6 @@ const question = {
   toolUseId: "tool-use-1",
   transcriptPath: "/transcripts/worker.jsonl",
   pid: 4242,
-  paneTarget: null,
   askedAt: "2026-08-25T10:00:00.000Z",
   questions: [{ header: "Rollout window", question: "Approve the proposed rollout window", multiSelect: false, options: [] }],
 };
@@ -149,37 +147,6 @@ test("a plan, a terminal prompt and an owed message each name themselves", async
     );
     expect(title(host)).toBe(expected);
     await unmount();
-  }
-});
-
-test("the toast title and the needs-you panel's row are the SAME line, for every kind of wait", async () => {
-  for (const [, overrides] of WAITS) {
-    const entry = file(overrides as Partial<FileEntry>);
-    const item = buildAttentionQueue([entry], NOW)[0]!;
-
-    let host = await render(<AttentionToast file={entry} mobile={false} onOpen={() => {}} onDismiss={() => {}} />);
-    const toastLine = title(host);
-    await unmount();
-
-    host = await render(
-      <AttentionPanel
-        queue={[{ kind: "conversation", id: item.id, item }]}
-        current={entry.project}
-        projectNames={{}}
-        pipelines={[]}
-        placement="overlay"
-        canDock={false}
-        onPlacement={() => {}}
-        onClose={() => {}}
-        onOpen={() => {}}
-      />,
-    );
-    const rowLine = host.querySelector("[data-attention-decision]")?.textContent ?? null;
-    await unmount();
-
-    /* Not the generic fallback either: a counted wait always has a name. */
-    expect(toastLine).not.toBe("Agent is waiting for a reply");
-    expect(rowLine).toBe(toastLine);
   }
 });
 

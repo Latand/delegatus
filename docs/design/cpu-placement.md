@@ -16,8 +16,8 @@ user@<uid>.service
 ├─ app.slice
 │  └─ delegatus.service              production (until the installation files below are applied)
 └─ delegatus.slice
-   ├─ delegatus.service              production, CPUWeight=1000 (after the installation files)
-   └─ delegatus-agents.slice         memory budget for every agent (MemoryMax set at runtime)
+   ├─ delegatus.service              Viewer and runtime host, CPUWeight=1000, IOWeight=1000
+   └─ delegatus-agents.slice         CPUWeight=20, IOWeight=20, aggregate agent MemoryMax at runtime
       ├─ delegatus-agent-*.scope     operator hosts and tmux panes: CPUWeight=1000, no CPU ceiling
       ├─ delegatus-release-*.scope   release preparation: CPUWeight=1000, no CPU ceiling
       └─ delegatus-agents-work.slice CPUWeight=100, CPUQuota=75% of the online CPUs
@@ -28,8 +28,10 @@ user@<uid>.service
 
 The quota period is 20 ms throughout. On a 24-CPU machine the kernel reads a
 work scope as `cpu.max 60000 20000` and the work slice as `cpu.max 360000 20000`.
-Weights decide who runs when CPUs are contended; quotas are ceilings on average
-bandwidth. Neither bounds delivery latency on its own.
+Weights decide how siblings share contended resources. The 1000:20 weights
+give the serving unit priority over the entire agent branch. Work quotas are
+ceilings on average CPU bandwidth. These controls place no bound on delivery
+latency.
 
 The work slice is a child of `delegatus-agents.slice`, so the aggregate agent
 memory ceiling keeps covering work. Inside the agents branch one bounded work
@@ -77,6 +79,11 @@ server; a pane sharing the server's cgroup is always placed.
 
 ## Classification
 
+Every local gate service also has `TasksMax=768`, sized from real pre-push and
+browser peaks. Its kernel readback, per-gate peak line, named task-limit failure
+and controller fallback are specified in [Gate task limit](gate-task-limit.md).
+This bound is independent of CPU placement.
+
 A structured host or a tmux pane is work when its conversation holds a
 `pipeline` or `flow` membership; every other host serves the operator,
 orchestrator seats included. Headless runs and workflow stage agents are always
@@ -117,11 +124,14 @@ its recorded cause and pushes nothing; a gate exits 69; a workflow parks with
 it before its setup starts; a release install or build fails its update step
 with it as the step's last line and starts no child. Operator hosts never wait
 on CPU placement and run without it, with a one-time warning. On macOS and
-inside a container CPU placement does not apply and nothing is refused.
+inside a container CPU placement does not apply and nothing is refused. On macOS
+and Windows the one-line note that placement is off is information, not a
+warning, because the platform has no cgroups; on Linux, containers included, it
+stays a warning (`src/lib/runtime/platformLimit.ts`).
 
 | Setting | Default | Effect |
 |---|---|---|
-| `DELEGATUS_AGENT_CPU` | `auto` | `off` turns CPU placement off everywhere, including gates |
+| `DELEGATUS_AGENT_CPU` | `auto` | `off` skips agent CPU scopes and work quotas. Gates started through the user manager still run on the agents branch. |
 | `DELEGATUS_WORK_SCOPE_CPU_QUOTA` | `300` | percent of one CPU per work scope |
 | `DELEGATUS_WORK_CPU_QUOTA` | 75% of the machine's online CPUs, in whole CPUs | percent for the whole work slice |
 
@@ -153,17 +163,15 @@ After gate admission, the test preload drops that binding before fixtures run,
 so their priority reads stay inside their own state roots.
 Per-stage urgency remains a follow-up.
 
-Stage and workflow admission retains its ten-minute fairness bound. A local
-heavy check requires a permissive measured sample at readiness and again when
-it claims a free slot, even after ten minutes and after its helper restarts.
-Its ticket records that rule (`low_pressure`). A ticket past its own bound that
-does not need low pressure passes such tickets in its lane, so a check held by
-pressure never holds a publication install beyond the install's bound. A stage
-never waits on a check at all, because the two sit in different lanes. Checks
-keep FIFO within their effective class.
+Stages, workflows and local heavy checks have a ten-minute pressure bound. A
+heavy check uses that same bound at readiness and when claiming a free slot,
+including after a helper restart. Its ticket is marked `low_pressure` so a
+publication install past its own bound can pass checks waiting for a slot.
+Stages and checks have independent lanes. Checks keep FIFO within their
+effective class.
 The gate samples PSI asynchronously; if PSI is unreadable or malformed, it
 requires the one-minute load divided by online CPUs to be below 0.75. If both
-metrics are unavailable, it waits. `DELEGATUS_CPU_PRESSURE=off` explicitly
+metrics are unavailable, it waits until the pressure bound. `DELEGATUS_CPU_PRESSURE=off` explicitly
 disables sampling. A stable reason is logged once per hold; polling yields
 the event loop. Nested commands retain their validated parent's slot.
 Admissions remain separated by two seconds.
@@ -243,14 +251,23 @@ it as for a stage ticket. The poll trigger stamps owned tickets too, so a
 release that predates this records them as well. An unverified owner that has
 not checked in for 60 seconds is passed over, and after 24 hours removed. A
 dead owner is removed as before. Each of these writes one line naming the
-ticket and the reason. An owner the kernel shows alive keeps its place however
-long it stays silent. Passing a ticket over changes only the order: a start
-still needs its slot lock and the spacing.
+ticket and the reason. A bounded Linux gate waiter also yields its place after 60
+seconds without a poll, even when its wrapper is still alive. Linux helpers
+persist the poll on the host's boot clock, converted out of their own time
+namespace, so pollers in different namespaces age it alike. A helper that
+cannot read its namespace offset uses the poll's wall-clock age. A poll by
+an older helper clears that sample and the next observer starts a fresh
+interval. A returning waiter
+restores its original order and age. Other verified command owners keep their
+places. A start still needs its slot lock and the spacing when a ticket is
+passed over.
 
 When the head of a ticket's lane is past its ten-minute bound and nothing has
 been admitted on the machine for a minute since, the wait no longer promises minutes: the state detail reads
 `Waiting for the CPU queue · 7th · stalled for 62 min · high priority`, the card says the
-queue is stalled, and gate-slot prints the same line.
+queue is stalled, and gate-slot prints the same line. When a ready check is
+waiting on slots, gate-slot keeps the slot cause in the line, for example
+`Waiting for a heavy command slot · all 1 busy · stalled for 2 min`.
 
 A stage waits before its spawn reservation and wakes every five seconds. Its
 state detail and board card name the queue position, what holds it, and the
@@ -360,20 +377,19 @@ younger tickets. X's position therefore never grows from arrivals after
 `t0 + r·T`. X is admitted no later than the (k+1)-th admission in L after that
 instant among callers using the same pressure policy, where k is the number
 of earlier tickets of L still waiting then. The existing escape for a bounded
-publication command can pass low-pressure-only checks; those bypass admissions
+publication command can pass checks marked `low_pressure`. Those admissions
 do not count toward a heavy check's admission bound. This holds as long as X
 keeps checking (stages every 5 s, gate helpers every 2 s)
 and L's own admission conditions hold that many times:
 
 - Start lane: the CPU-pressure gate allows a start, or the head is past its own
   10-minute bound (the existing stage rule, unchanged), plus spacing.
-- Command lane: a slot is free, and measured pressure is low at readiness and
-  at claim, plus spacing.
+- Heavy checks in the command lane: a slot is free, spacing has elapsed, and
+  measured pressure allows admission or the ticket has reached its own
+  ten-minute bound. Readiness and claim apply the same pressure rule.
 
-There is no wall-clock promise for heavy checks. Occupied slots or a
-nonpermissive measured pressure sample can hold them indefinitely, and the
-waiting text names that cause (§3). The start lane retains its existing escape
-at the head's ten-minute bound, with spacing and worker limits still applying.
+The ten-minute bound caps the pressure hold. Occupied slots, FIFO position and
+spacing can extend the total wait. The waiting text names the cause (§3).
 
 **Before aging, urgent work keeps its preference.** A high ticket that arrives
 while X is still younger than `r·T` is ordered ahead of X. So for one full
@@ -420,9 +436,9 @@ for polls, pass-overs and `stage_admissions`.
   lane or any release are closer than 2 s, so a stage start and a check claim
   still never land together. Stall detection keeps reading that same row; the
   stalled text reads "nothing started" for the machine.
-- Pressure is checked per caller, as today. A stage start uses the stage
-  sensor and its 10-minute rule. A gate check uses the strict measured policy at
-  readiness and claim. Separating the lanes skips neither.
+- Pressure is checked per caller. A stage start uses the stage sensor and a
+  gate check uses the measured policy at readiness and claim. Both lift the
+  pressure hold at the ticket's ten-minute bound.
 - Slots stay kernel locks. A gate command runs only after `flock -n` on a slot
   descriptor and a committed `--claim`. The queue never grants a slot, so the
   6-slot limit holds whatever order any version computes.
@@ -433,10 +449,9 @@ behave as before: they wait for a slot, and FIFO holds within their effective
 class.
 
 Publication installs and release steps (`waitForCpuPressure`) keep owned
-`command:` keys, so they stay in the command lane. They can wait behind a check
-that is waiting for a slot, but never longer than their own 10-minute bound,
-because the existing passing rule lets them pass `low_pressure` tickets. That
-is the behaviour they have today; moving them is deferred.
+`command:` keys, so they stay in the command lane. Once they reach their own
+ten-minute bound, the existing passing rule ignores `low_pressure` tickets
+that may be waiting for a slot.
 
 An operator-visible consequence of the existing rule follows. The start lane's
 head, once past its own 10-minute bound, starts even under pressure. Before
@@ -490,13 +505,14 @@ text changes, as today, so at most once a minute:
 gate-slot: Waiting for the CPU queue · 3rd · waited 12 min · normal priority
 gate-slot: <pressure reason from GateCpuPressure> · 1st in CPU queue · waited 4 min
 gate-slot: Waiting for a heavy command slot · all 6 busy · waited 8 min
+gate-slot: Waiting for a heavy command slot · all 6 busy · stalled for 2 min
 ```
 
-The slot case is the one where the queue answers "ready" (`null`) and so
-carries no `since`. `gate-slot.sh` records `queued_at=$(date +%s)` once, before
-its admission loop, and passes it as a fourth argument to `--wait`. A helper
-called without it counts from its own start. The shell and the helper always
-come from the same checkout, so the argument needs no compatibility handling.
+When the queue answers "ready" and the slots are full, the helper reads the
+ticket's persisted `since` and the last admission from the queue. The elapsed
+wait survives helper restarts. The slot line switches to `stalled for` once
+more than one minute has passed since both the wait bound and the last
+admission.
 
 ### 4. Mixed versions on one file
 
@@ -563,9 +579,9 @@ on main.
 
 ### 5. Invariants the builder keeps
 
-1. The command lane admits only position 1 of that lane, only while a slot
-   descriptor is locked, and only after a permissive measured sample at
-   readiness and at claim (`requireLowPressure`).
+1. A heavy check must be at position 1 of the command lane and hold a slot
+   descriptor at claim. Readiness and claim require a permissive pressure
+   sample or a ticket at its own wait bound.
 2. The start lane admits only position 1 of that lane, when the stage pressure
    check allows it or the ticket is past its own bound. A stage admission
    remains recoverable through `stage_admissions` until its checkpoint.
@@ -620,10 +636,10 @@ and `heldBy`.
   in FIFO place. A 15-minute-old low competes with normals in FIFO. A
   12-minute-old normal lowered to low falls to class 1. `since` and
   `fifo_seq` never change.
-- **No wall-clock promise.** Under continuous pressure, an aged command ticket
-  with `requireLowPressure` is never admitted (`heldBy: "pressure"`). A stage
-  under its bound is held. A stage past its bound at the head of the start lane
-  is admitted. That pins the existing rule.
+- **Bounded pressure wait.** At the head of either lane, pressure can hold a
+  ticket until its bound. Once the bound is reached, a heavy check still needs
+  its turn, spacing and a slot. A stage still uses its own lane and the shared
+  spacing.
 - **Lane independence.** The audit's case (b): an owned high command checks
   with `consume=false`, answers ready and holds no slot. A normal stage then
   checks and is admitted after spacing. An owned command never counts a stage,
@@ -664,8 +680,12 @@ Other tests:
     `Waiting for a heavy command slot · all 1 busy · waited 0 min`;
   - a V3 stage check on the same queue file is admitted meanwhile;
   - a holder count sampled from the lock files never exceeds 1;
-  - under high fake pressure an aged command stays held, and its line names the
-    pressure reason.
+  - sustained high fake pressure holds both commands before ten minutes.
+    After their tickets reach the bound, both start in FIFO order while PSI
+    stays high;
+  - with different slot caps, an aged command waits for the stricter active
+    cap at readiness and at the final claim. A lone aged head waiting for a
+    locked slot reports the slot cause and the stalled duration after the grace.
 - `src/lib/pipelines/engine.cpuQueue.test.ts`: a pending stage behind an owned
   command ticket waiting for a slot launches. A held stage's `stateDetail`
   shows the queue and pressure forms with waited minutes.
@@ -706,14 +726,96 @@ minute 10; (b) the stage check returns `null`.
 
 `scripts/gate-slot.sh` locks `/var/tmp/llv-heavy-gate.slot<N>.lock`, the files
 the installed `/var/tmp/llv-gate` uses, so both gates count against the same six
-slots. `LLV_GATE_LOCK_DIR` still overrides the directory, and the hooks pass the
-shared directory into their isolated environment.
+slots by default. Before accepting a final claim, gate-slot serializes the
+check of occupied slots and applies the lowest cap among the caller and active
+current gate-slot jobs. On Unix, each admitted job holds a per-slot cap lock
+alongside its slot through owned runner cleanup. Hosts without the flock CLI
+take the same kernel locks through Bun. An occupied slot without a cap marker
+fences current claims because the older holder's cap is unknown. Native
+Windows records the cap and wrapper owner in the shared queue and checks
+capacity inside the claim transaction.
 
-## Installation files (written by the operator, applied at a quiet moment)
+On Linux, a pre-cap wrapper launched without the flock CLI runs without a
+slot lock. The new wrapper waits for that pool to drain before its first
+claim. It checks the kernel's process view for wrappers that have consumed
+their tickets, owned runners and their cleanup supervisors. Signal-sandboxed
+callers use the verified host process view. A waiting shell still has its
+ticket. A hook that starts its cleanup runner directly binds the launch to its
+live parent identity and exact command. The ordinary pre-push wrapper records
+its kernel identity when it takes the bypass branch. A unique service unit and
+its live launcher carry that proof into detached cleanup. The publication
+preparer also records its parent, mode and the entry it started. That record
+must agree with the launch, and it lets the preparer start the checkout root's
+copy of the hook. On its own it exempts nothing. During cutover, the known
+deployed dispatchers (the base of this protocol and main after #4376) can
+still establish the direct launch from their live parent identity. An older
+ordinary wrapper from the same releases takes its bypass for the hook's argv
+and execs the runner in place, on the service and on the portable fallback.
+Where the journal covers that runner it must show no retirement. Before that,
+the runner must not be a child of a live wrapper shell, which is how those
+releases run an admitted command. A nested gate's ticket identifies only the
+nested gate. Possible legacy holders continue to fence the first claim until
+they exit.
+A held slot whose admission already passed the drain check carries that proof
+forward.
+The same final claim transaction rejects a drain observation if another caller
+admitted work during the check.
 
-`bin/install-cpu-placement.mjs` writes three files into
-`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`. It writes files only and
-prints the steps that apply them:
+Managed Linux stages supply the installed gate helper through a host-local Bun
+launcher in `LLV_GATE_BUN`. Generation pins the absolute path of the explicit
+interpreter or the installation's Bun. For host agents it resolves host Bun
+before leaving the image, skipping the namespace shim and other launchers.
+The launcher refuses a target on its own inode or a second entry in the same
+process. Ordinary hook commands resolve Bun through their own `PATH`.
+The `interpreter` file records only the caller's explicit choice, so a local
+default stays out of Cloud inputs and check keys across releases. Wrappers send
+both readiness and final claim through the installed helper, including from
+older checkouts. Other modes, including `--reuse-slot`, keep the checkout's
+helper and broker protocol. Each new engine launch receives this routing automatically.
+An already-running waiter keeps its launch environment and completes under the
+helper it started with. Slotless wrappers retain their original claim format.
+Wrappers from #3353 up to #4174 pass their queue start after
+`--wait key pid`; the helper reads a fourth argument as a slot only on
+`--claim`, so those waits keep working under routing. A fixture that starts
+its own gates (`withoutInheritedGate`) replaces a routed `LLV_GATE_BUN` with
+the interpreter the launcher recorded, so a test of a changed helper runs the
+checkout's own `cpu-admission.ts`.
+
+Older installed and checkout wrappers can keep polling during the transition.
+After reaching the wait bound, a current ticket can pass older pressure-only
+tickets, even if the two wrappers use different pressure settings. Current
+tickets keep their FIFO order within their effective priority and use the same
+spacing. Older tickets keep their stored place for when their own pressure
+check permits a start. A current claim records a live fence at the
+front of the older command queue, in the same transaction that consumes its
+ticket. The queue keeps the fence visible to older wrappers when they cannot
+verify its owner across PID namespaces. The wrapper retires the fence after
+cleanup. Current wrappers also reclaim abandoned claims once they observe a
+free cap lock on Unix or a dead wrapper identity on Windows. An interrupted
+wrapper relies on a current gate invocation for this recovery. A change to the
+last admission during the kernel slot probe forces a fresh claim. Stage
+admission keeps its own queue order.
+
+`LLV_GATE_LOCK_DIR` overrides the directory, and the hooks pass the shared
+directory into their isolated environment.
+
+## Persistent service priority
+
+`delegatus service install` writes the profiles into the user manager's
+persistent configuration. The approved checkout deploy applies them before
+publication. The launcher reconciles them when starting in `delegatus.service`
+and before an in-process serving restart. A custom persistent user service
+receives the same weights after the launcher verifies that the unit starts
+this installation or owns its launcher process. Applying a release reloads the manager
+if the drop-ins change or are absent from its loaded state. This step leaves
+restart and relocation to the lifecycle procedure.
+
+`bin/install-cpu-placement.mjs` also supports a files-only install in
+`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`. It provides a base unit for
+`delegatus-agents.slice` so the manager can load its drop-in while idle. It
+upgrades the stock legacy CPU-only drop-ins. Custom files remain in place for
+the operator to reconcile. With `--memory-high` it writes the service's soft
+memory ceiling ([resource limits](../agent-resource-limits.md)).
 
 `delegatus.service.d/cpu.conf`
 
@@ -722,6 +824,8 @@ prints the steps that apply them:
 Slice=delegatus.slice
 CPUAccounting=yes
 CPUWeight=1000
+IOAccounting=yes
+IOWeight=1000
 ```
 
 `delegatus-agents.slice.d/cpu.conf`
@@ -729,7 +833,9 @@ CPUWeight=1000
 ```ini
 [Slice]
 CPUAccounting=yes
-CPUWeight=100
+CPUWeight=20
+IOAccounting=yes
+IOWeight=20
 ```
 
 `delegatus-agents-work.slice` (the quota is computed from the CPU count)
@@ -768,16 +874,73 @@ systemctl --user daemon-reload
 )
 # ControlGroup must end in delegatus.slice/delegatus.service. Slice alone reads the
 # configuration.
-systemctl --user show delegatus.service -p Slice -p ControlGroup -p CPUWeight
+systemctl --user show -p CPUWeight,IOWeight delegatus.service delegatus-agents.slice
 systemctl --user show delegatus-agents-work.slice -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec
 systemd-cgls --user-unit delegatus.slice
 cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/delegatus.slice/cgroup.subtree_control
 ```
 
-Production and the agents branch then share `delegatus.slice`, which makes the
-1000:100 weights a real comparison. No root is needed. None of these files has
-been applied on the incident machine; moving the running service waits for the
-operator.
+The approved deploy records both units' configured and effective weights.
+System reads the kernel values, so a missing controller or wrong weight raises
+a warning even if the manager accepted the settings. With BFQ, systemd v255
+maps `IOWeight=1000` to `io.bfq.weight=181` and `IOWeight=20` to
+`io.bfq.weight=20`; deploy, launcher and System apply that same mapping when
+checking the policy. System labels the observed BFQ weight in its native units, including when the value differs. The administrator must
+delegate `io` to the per-user systemd manager and allow it through ancestor
+slices for I/O weights to take effect. The kernel and backing device scheduler
+also determine whether I/O weights control the workload. After the approved
+switch, compare both units with the `systemctl show` command above and check
+`cpu.weight` and `io.weight` in their reported cgroups. Confirm Viewer
+responsiveness while existing agent work saturates the machine.
+
+The previous checkout deploy only read CPU properties and validated the effective
+Viewer CPU weight. The separate installer was a files-only command and required
+activation by the operator. A read-only observation on 2026-11-30 at 12:40 UTC
+showed `CPUWeight=1000` and `IOWeight=1000` for `delegatus.service` and
+`CPUWeight=20` and `IOWeight=20` for `delegatus-agents.slice`. Both had runtime
+CPU and I/O overrides and `NeedDaemonReload=yes`. The old persistent files had
+CPU weights 1000 and 100 and omitted I/O weights. The kernel CPU weights were
+1000 and 20. Both `io.weight` files were absent and the user manager's delegated
+controllers were `cpu memory pids`. The observation cannot recover the loaded
+settings before the runtime overrides.
+
+At 13:01 UTC, a CPU scope fixture's cleanup triggered a user-manager reload.
+The agent slice's old `cpu.conf` was read after the runtime CPU drop-in.
+At 13:11 UTC, `systemctl show` and the kernel both reported CPU weight 100
+for the agent slice while its runtime file still contained 20. The fixture
+now removes its private overrides without a manager reload. The production
+writer replaces the old CPU-only file, so future reloads read the required
+weight from persistent configuration.
+
+For Docker, the managed serving containers use elevated CPU shares and block
+I/O weights. The Compose testing container requests lower CPU and I/O weights.
+The Docker engine and cgroup driver translate those values into host controls.
+On a rootful systemd Docker host, the managed Viewer and runtime host run in
+Docker scopes directly under `user.slice`. Each scope competes there with
+`user-<uid>.slice`, which contains the user manager and its transient gate
+services. The test container uses the same parent. The containers use a private
+cgroup namespace, which an in-container portable gate inherits. System reads
+the two sibling branches through a short-lived reader in the host mount and
+cgroup namespaces, running with the serving user’s credentials. The
+resources API records each serving controller's membership and the gate
+branch's CPU and I/O readings in `servicePriority.gateComparison`. A missing
+sibling reading, different parent, or equal or higher gate weight raises the
+priority warning. On hybrid hosts each controller uses its own membership and
+mount. Docker's v2 disk reading uses BFQ when present.
+
+Entering host namespaces preserves the calling process's cgroup. A managed
+Docker engine launch applies a nice increment of 10 and best-effort I/O
+priority 7 before starting the pinned executable or host shim. The provider
+relay and its engine inherit that policy through signal-boundary fallback.
+Standalone engine shims apply the same priority on direct invocation.
+Separate agent slice weights are visible on systemd installations.
+
+macOS and Windows lack the Linux controller hierarchy. macOS launchd installs
+already request `ProcessType=Interactive` for the launcher. Delegatus does not
+apply per-agent process priority classes on macOS or Windows, so the two
+platforms have no equivalent CPU and disk weights. A nice value or Windows
+priority class affects individual processes. It cannot reserve a share for
+the Viewer against the combined load of all agents and independent gates.
 
 Runtime values are a separate matter. Once a checkout carries this change, every
 gate it runs creates `delegatus-agents-work.slice` at runtime and sets
@@ -787,7 +950,7 @@ user manager restarts, and production stays where it is. While this change was
 built, pre-push gates of its own lane set those values on the incident
 machine's live work slice, the last time on 2026-10-07 at 00:26 UTC. The slice
 held no process; the three drop-ins were removed with
-`systemctl --user revert delegatus-agents-work.slice` and the empty slice was
+`systemctl --user revert --no-reload delegatus-agents-work.slice` and the empty slice was
 stopped. The production unit was not touched.
 
 ## Optional, root only: dedicated CPUs for production
@@ -853,7 +1016,8 @@ removes it afterwards:
 ```sh
 export LLV_GATE_SLICE=llvcputestgate$$.slice
 bash scripts/gate-slot.sh bun test ./scripts/gate-slot.test.ts   # and git push, which runs the hooks
-systemctl --user revert "$LLV_GATE_SLICE"; systemctl --user stop "$LLV_GATE_SLICE"
+# Remove only this fixture's drop-ins without reloading the live user manager.
+systemctl --user revert --no-reload "$LLV_GATE_SLICE"; systemctl --user stop "$LLV_GATE_SLICE"
 # The live work slice must still read inactive with no drop-ins:
 systemctl --user show delegatus-agents-work.slice -p ActiveState -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec -p DropInPaths
 ```

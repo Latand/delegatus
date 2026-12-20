@@ -5,7 +5,8 @@ import { Window } from "happy-dom";
 
 import { installActEnv } from "@/test-helpers/actEnv";
 import type { DictationPhase, UseDictationOptions } from "@/hooks/useDictation";
-import type { PrototypeReviewRead } from "@/lib/prototypeReview/types";
+import type { PrototypeReviewNotice, PrototypeReviewRead } from "@/lib/prototypeReview/types";
+import { setLocale } from "@/lib/i18n";
 
 const dom = new Window({ url: "http://localhost/" });
 installActEnv();
@@ -73,6 +74,7 @@ afterEach(async () => {
   root = null;
   heldPhase = null;
   phoneLayout = false;
+  setLocale("en");
   globalThis.fetch = realFetch;
   dom.document.body.innerHTML = "";
   /* Drafts persist in this browser, and the cases share review ids. */
@@ -305,6 +307,19 @@ async function mountReview(read: PrototypeReviewRead, posts?: Record<string, unk
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 }
 
+for (const lang of ["en", "uk"] as const) test(`task review history explains why saved delivery retired (${lang})`, async () => {
+  setLocale(lang);
+  const read = reviewRead({ chosen: [1], comment: "Saved answer." });
+  read.rounds[0]!.decision!.delivery = { state: "pending", retryable: false, phase: "retired",
+    settlement: { at: "2026-10-11T15:16:00.000Z", reason: "delivery-expired" } };
+  await mountReview(read);
+  const reason = document.querySelector("[data-prototype-delivery-retirement]")!;
+  expect(reason.textContent).toContain(lang === "uk" ? "30 хвилин" : "30 minutes");
+  expect(document.querySelector("[data-prototype-delivery-said]")?.textContent).toContain(lang === "uk" ? "доставку припинено" : "delivery retired");
+  expect(document.querySelector("[data-prototype-retry]")).toBeNull();
+  expect(document.querySelector("[data-prototype-comment]")?.textContent).toBe("Saved answer.");
+});
+
 test("every gallery tile names its variant and caption, with no stage or strip", async () => {
   await mountReview(reviewRead());
   expect(document.querySelector("[data-prototype-stage]")).toBeNull();
@@ -446,23 +461,49 @@ test("a decided round frames its first chosen variant and tints only chosen rows
   expect(row(1).className).toContain("border-strong");
 });
 
-test("the phone seat card's prototype chip says the word with the count", async () => {
-  const { PrototypeNoticeChip } = await import("./PrototypeNoticeRow");
-  const { publishPrototypeNotices } = await import("./prototypeReviewStore");
-  const notice = (taskId: string) => ({ id: `n-${taskId}`, project: "project-a", taskId, reviewId: `r-${taskId}`, title: `Task ${taskId}`, createdAt: "2026-10-06T10:00:00.000Z", target: { kind: "prototype-review" as const, taskId, reviewId: `r-${taskId}` } });
-  publishPrototypeNotices([notice("a"), notice("b"), notice("c")]);
-  const host = dom.document.createElement("div") as unknown as HTMLElement;
-  dom.document.body.appendChild(host as never);
-  root = createRoot(host);
-  try {
-    await act(async () => root!.render(<PrototypeNoticeChip project="project-a" compact />));
-    const chip = host.querySelector<HTMLElement>("[data-prototype-notice-chip]")!;
-    expect(chip.textContent).toBe("Prototype3");
-    expect(chip.querySelector("[data-prototype-notice-chip-word]")?.textContent).toBe("Prototype");
-    expect(chip.className).toContain("h-11");
-  } finally {
-    publishPrototypeNotices([]);
+/* The chip where the seat's «Потрібні ви» column is put away: it counts the
+   forms that wait under the name every surface uses, and an answer stuck in
+   delivery is in no count; alone it names the stuck delivery with no number. */
+describe("the seat's form chip", () => {
+  const notice = (taskId: string, extra: Partial<PrototypeReviewNotice> = {}): PrototypeReviewNotice => ({ id: `n-${taskId}`, project: "project-a", taskId, reviewId: `r-${taskId}`, title: `Task ${taskId}`, createdAt: "2026-10-06T10:00:00.000Z", target: { kind: "prototype-review" as const, taskId, reviewId: `r-${taskId}` }, ...extra });
+  async function mountChip(notices: PrototypeReviewNotice[], compact: boolean) {
+    const { PrototypeNoticeChip } = await import("./PrototypeNoticeRow");
+    const { publishPrototypeNotices } = await import("./prototypeReviewStore");
+    publishPrototypeNotices(notices);
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    dom.document.body.appendChild(host as never);
+    root = createRoot(host);
+    await act(async () => root!.render(<PrototypeNoticeChip project="project-a" compact={compact} />));
+    return host.querySelector<HTMLElement>("[data-prototype-notice-chip]");
   }
+  afterEach(async () => { const { publishPrototypeNotices } = await import("./prototypeReviewStore"); publishPrototypeNotices([]); });
+
+  for (const compact of [true, false]) {
+    const where = compact ? "the phone seat card" : "the folded seat";
+    test(`${where}: prototypes and questions read as «Needs you · N», without the stuck answer`, async () => {
+      const chip = (await mountChip([notice("stuck", { undelivered: true, asks: "questions" }), notice("a"), notice("b", { asks: "questions" }), notice("c")], compact))!;
+      expect(chip.dataset.prototypeNoticeChip).toBe("3");
+      expect(chip.hasAttribute("data-prototype-notice-chip-stuck")).toBe(false);
+      expect(chip.querySelector("[data-prototype-notice-chip-word]")?.textContent).toBe("Needs you · 3");
+      expect(chip.textContent).toBe("Needs you · 3");
+      /* It opens the first waiting form, never the stuck record ahead of it. */
+      expect(chip.getAttribute("aria-label")).toBe("Needs you · 3: Task a. Go to prototype");
+      if (compact) expect(chip.className).toContain("h-11");
+    });
+
+    test(`${where}: a stuck answer alone names the stuck delivery with no number`, async () => {
+      const chip = (await mountChip([notice("stuck", { undelivered: true, asks: "questions" }), notice("stuck-2", { undelivered: true })], compact))!;
+      expect(chip.dataset.prototypeNoticeChip).toBe("0");
+      expect(chip.hasAttribute("data-prototype-notice-chip-stuck")).toBe(true);
+      expect(chip.textContent).toBe(compact ? "Not delivered" : "Decision not delivered");
+      expect(chip.textContent).not.toMatch(/\d|Questions/);
+      expect(chip.getAttribute("aria-label")).toBe("Decision not delivered: Task stuck. Go to prototype");
+    });
+  }
+
+  test("nothing left draws no chip", async () => {
+    expect(await mountChip([], true)).toBeNull();
+  });
 });
 
 /* The full-screen viewer over a review: the picture pressed, the frames of its
@@ -600,6 +641,41 @@ describe("the full-screen viewer", () => {
 });
 
 
+/* The orchestrator's first form (a form without a task): its questions can be answered but not skipped, and with no
+   Telegram relay or bot there is no Telegram line to report on. */
+describe("a form with no Telegram channel and questions that cannot be skipped", () => {
+  const formQuestions = [
+    { id: "first", text: "What should I do first?", other: true, skippable: false, options: [{ label: "A tour of the code — one agent, read-only", recommended: true }, { label: "Fix issue #12 — a builder and a reviewer" }, { label: "Add tests — a builder and a reviewer" }] },
+  ];
+  async function mountForm(post: { state: "failed" | "sent"; reason?: string } | null, withSkippable = true) {
+    const data = reviewRead(); data.rounds[0]!.variants = [];
+    data.rounds[0]!.questions = withSkippable ? formQuestions : formQuestions.map(({ skippable: _skippable, ...q }) => q);
+    if (post) data.rounds[0]!.telegramPost = { key: "automatic", at: "2026-10-13T00:00:00Z", ...post };
+    globalThis.fetch = (async () => new Response(JSON.stringify(data), { status: 200 })) as unknown as typeof fetch;
+    const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
+    await act(async () => { root!.render(<PrototypeReview taskId="task-1" reviewId={null} taskTitle="First form" onClose={() => {}} />); await new Promise(r => setTimeout(r, 20)); });
+  }
+  test.each([false, true])("skippable:false removes the Already decided row, and without it the row is there (phone=%s)", async phone => {
+    phoneLayout = phone;
+    await mountForm(null);
+    expect(document.querySelector('[data-prototype-question="first"]')).not.toBeNull();
+    expect(document.querySelector("[data-prototype-question-skip]")).toBeNull();
+    await act(async () => root?.unmount()); root = null; document.body.innerHTML = "";
+    await mountForm(null, false);
+    expect(document.querySelector('[data-prototype-question-skip="first"]')).not.toBeNull();
+  });
+  test.each(["no_relay", "bot_not_connected"])("a failed post for %s leaves no Telegram line", async reason => {
+    await mountForm({ state: "failed", reason });
+    expect(document.querySelector('[data-prototype-question="first"]')).not.toBeNull();
+    expect(document.querySelector("[data-prototype-telegram-actions]")).toBeNull();
+  });
+  test.each(["paused", "forbidden", "no_target"])("a failed post for %s keeps its line and its resend", async reason => {
+    await mountForm({ state: "failed", reason });
+    expect(document.querySelector("[data-prototype-telegram-actions]")).not.toBeNull();
+    expect(document.querySelector("[data-prototype-telegram-resend]")).not.toBeNull();
+  });
+});
+
 describe("short questionnaire", () => {
   const questions = [
     { id: "place", text: "Where?", options: [{ label: "Here", recommended: true }, { label: "There" }] },
@@ -732,7 +808,7 @@ describe("short questionnaire", () => {
   test("marks carry no letters and the recommended pill sits beside the words", async () => {
     await mountQuestions();
     for (const mark of document.querySelectorAll("[data-prototype-mark]")) expect(mark.textContent).toBe("");
-    for (const pill of document.querySelectorAll("[data-prototype-recommended]")) expect(pill.parentElement?.tagName).toBe("BUTTON");
+    for (const pill of document.querySelectorAll("[data-prototype-recommended]")) expect(pill.closest("[data-prototype-option]")?.tagName).toBe("BUTTON");
   });
   test("a questions-only review is titled Questions, not Prototype review", async () => {
     await mountQuestions();
