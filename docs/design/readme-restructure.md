@@ -123,7 +123,7 @@ version stays and the rest moves, *move* means it leaves the README.
 | 283-286 | Wires from the orchestrator | move | `interface.md` → The board |
 | 288-293 | Agent window, Alt+J / Alt+K, Esc | move | `interface.md` → The agent window |
 | 295-301 | Overview, header row, **Hidden** | move | `interface.md` → The board header and the Overview |
-| 303-313 | Sidebar, system block, **All windows**, disk line | move | `interface.md` → The sidebar |
+| 303-313 | Sidebar, system block, **Windows + priority**, disk line | move | `interface.md` → The sidebar |
 | 315 | `board.svg` | keep in tour | also `interface.md` |
 | 319-334 | Stages, roles, verdicts, fail routing | shorten to two sentences | `pipelines.md` → Stages and roles; → Verdicts and fail edges (deployer corrected, 3.3) |
 | 336-342 | Review rounds, last fix, **Accept as is** | shorten to one sentence | `pipelines.md` → Review rounds and the budget |
@@ -519,9 +519,8 @@ Today the whole page teaches review flows as the current mechanism. Code:
   (`src/lib/orchestrator/prompt.ts:485,488`); a `review-loop` stage in a new
   pipeline is converted into a reviewer and a fix stage
   (`src/lib/pipelines/legacyReviewDefinition.ts:424-454`).
-- `/api/flows` still creates and patches flows (`src/app/api/flows/route.ts:30-49`,
-  `src/app/api/flows/[id]/route.ts:15-32`) and the MCP tools `list_flows`,
-  `get_flow` and `flow_action` remain (`src/lib/mcp/server.ts:81,143`).
+- `/api/flows` is retired: its routes answer 410 and the MCP tools `list_flows`,
+  `get_flow` and `flow_action` are gone from the tool list.
 - Line 45's artifact path `~/.claude/viewer-state/flows/<id>/…` is stale: flow
   state resolves through `statePath` (`src/lib/flows/store.ts:25-27`) and the
   old directory was migrated (`src/lib/configDir.ts:100,199`).

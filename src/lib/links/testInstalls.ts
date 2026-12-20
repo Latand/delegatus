@@ -9,6 +9,9 @@ import type { BoardTask } from "@/lib/tasks/types";
 
 export type Captured = { request: string; response: string };
 
+/** Absolute, so a server started from a historical source tree binds too. */
+const FIXTURE_LIFETIME = path.resolve(import.meta.dir, "../testing/fixtureLifetime.ts");
+
 export function createLinkTestInstalls() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-link-http-test-"));
   const remote = "code.example.test/acme/widget";
@@ -22,10 +25,30 @@ export function createLinkTestInstalls() {
     fs.writeFileSync(path.join(state, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { [key]: remote, ...extraRemotes } }));
     // Each install scans only its own homes, never the operator's transcripts.
     const home = path.join(state, "home");
+    const claudeHome = path.join(home, ".claude");
+    const codexHome = path.join(home, ".codex");
     fs.mkdirSync(path.join(state, "tmp"), { recursive: true });
     const preferredPort = installPorts.get(name);
-    const child = spawn(process.execPath, ["src/lib/links/testServer.ts", state, ...(preferredPort ? [`--port=${preferredPort}`] : [])], { cwd: source, env: { ...process.env, LLV_STATE_DIR: state, XDG_CONFIG_HOME: path.join(state, "config"),
-      HOME: home, TMPDIR: path.join(state, "tmp"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_CLAUDE_HOME: path.join(home, ".claude"), LLV_CODEX_HOME: path.join(home, ".codex") } });
+    // A runner stopped at its deadline never reaches afterEach. Each server,
+    // including one from a historical source tree, exits once its recorded
+    // test runner is gone, so no install outlives the run that started it.
+    const child = spawn(process.execPath, ["--preload", FIXTURE_LIFETIME, "src/lib/links/testServer.ts", state, ...(preferredPort ? [`--port=${preferredPort}`] : [])], {
+      cwd: source,
+      env: {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(state, "config"),
+        TMPDIR: path.join(state, "tmp"),
+        LLV_STATE_DIR: state,
+        LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+        // The test preload sets the public aliases, and they take precedence
+        // when the child imports the environment normalizer.
+        DELEGATUS_CLAUDE_HOME: claudeHome,
+        DELEGATUS_CODEX_HOME: codexHome,
+        LLV_CLAUDE_HOME: claudeHome,
+        LLV_CODEX_HOME: codexHome,
+      },
+    });
     children.add(child);
     child.once("exit", () => children.delete(child));
     const port = await new Promise<number>((resolve, reject) => {
@@ -52,6 +75,9 @@ export function createLinkTestInstalls() {
     const child = installProcesses.get(url);
     if (!child) return;
     installProcesses.delete(url);
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    // A server held by its test answers nothing; it is stopped either way.
+    await fetch(`${url}/test/stop-helpers`, { signal: AbortSignal.timeout(4_000) }).then((answer) => answer.arrayBuffer()).catch(() => {});
     if (child.exitCode !== null || child.signalCode !== null) return;
     await new Promise<void>((resolve) => { child.once("exit", () => resolve()); child.kill("SIGTERM"); });
   }
@@ -90,18 +116,35 @@ export function createLinkTestInstalls() {
   const captured = async (base: string, reset = true) => (await request(base, `/test/captured${reset ? "?reset=1" : ""}`)).body as unknown as Captured[];
 
   /** Execute the actual stage decoder/routes, with no branch or live install. */
-  function oldSource(): string {
-    const source = path.join(root, "source-c18ab355");
+  function oldSource(revision = "c18ab355"): string {
+    const source = path.join(root, `source-${revision}`);
     if (fs.existsSync(source)) return source;
+    const archivePath = `${source}.tar`;
     fs.mkdirSync(source);
-    // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness exporting a historical source revision.
-    const archive = spawnSync("git", ["archive", "c18ab355", "src", "bin", "tsconfig.json", "package.json"], { maxBuffer: 64 * 1024 * 1024 });
-    if (archive.status !== 0) throw new Error(`old source archive failed: ${archive.stderr.toString()}`);
-    // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness unpacking its isolated historical source.
-    const unpack = spawnSync("tar", ["-x", "-C", source], { input: archive.stdout });
-    if (unpack.status !== 0) throw new Error(`old source extraction failed: ${unpack.stderr.toString()}`);
-    fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(source, "node_modules"), "dir");
-    return source;
+    try {
+      const archivePaths = ["src", "bin", "tsconfig.json", "package.json"];
+      const fingerprints = "scripts/privacy-known-value-fingerprints.json";
+      // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness checking the historical tree for an import dependency.
+      const entry = spawnSync("git", ["ls-tree", "--name-only", revision, "--", fingerprints], { encoding: "utf8" });
+      if (entry.error) throw entry.error;
+      if (entry.status !== 0) throw new Error(`old source tree lookup failed: ${entry.stderr}`);
+      if (entry.stdout.trim() === fingerprints) archivePaths.push(fingerprints);
+      // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness exporting a historical source revision.
+      const archive = spawnSync("git", ["archive", `--output=${archivePath}`, revision, "--", ...archivePaths], { encoding: "utf8" });
+      if (archive.error) throw archive.error;
+      if (archive.status !== 0) throw new Error(`old source archive failed: ${archive.stderr}`);
+      // eslint-disable-next-line no-restricted-syntax -- Test-only linked-install harness unpacking its isolated historical source.
+      const unpack = spawnSync("tar", ["-xf", archivePath, "-C", source], { encoding: "utf8" });
+      if (unpack.error) throw unpack.error;
+      if (unpack.status !== 0) throw new Error(`old source extraction failed: ${unpack.stderr}`);
+      fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(source, "node_modules"), "dir");
+      return source;
+    } catch (error) {
+      fs.rmSync(source, { recursive: true, force: true });
+      throw error;
+    } finally {
+      fs.rmSync(archivePath, { force: true });
+    }
   }
 
   /** A Claude transcript on A whose first prompt carries a canary, in a checkout of the linked repository. */

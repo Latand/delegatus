@@ -1,5 +1,6 @@
 export const ROLE_IDS = [
   "orchestrator",
+  "legatus",
   "reviewer",
   "verifier",
   "builder",
@@ -16,7 +17,7 @@ export const ROLE_IDS = [
 
 export type RoleId = typeof ROLE_IDS[number];
 
-export type RoleEngine = "claude" | "codex";
+export type RoleEngine = "claude" | "codex" | "antigravity";
 
 export type RoleConfig = {
   agentMemoryMaxBytes?: number | null;
@@ -55,7 +56,7 @@ export type RoleDefinition = {
   parameters: readonly RoleParameter[];
   promptScaffold: string;
   safetyFences: readonly string[];
-  capabilities: readonly ("read-only" | "production-read" | "production-write" | "spawn")[];
+  capabilities: readonly ("read-only" | "production-read" | "production-write" | "spawn" | "seat-tick-settings" | "seat-messages")[];
   /** Builder and reviewer only: the runtime of each parameter variant,
       shipped values merged with this install's mapping (#1876). */
   variants?: Partial<Record<RoleVariantId, RoleConfig>>;

@@ -8,7 +8,6 @@ import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import {
   agentRegistry,
-  deliveryHasDurableClaimOwner,
   registryReceiptsForConversation,
   RegistryWriterBusyError,
   type AgentRegistry,
@@ -32,6 +31,7 @@ import { procBackend } from "@/lib/proc";
 import { listFiles } from "@/lib/scanner";
 import { recordTranscriptComposerRelease, transcriptTurnResult, type TranscriptTurnResult } from "@/lib/scanner/activity";
 import { nativeCodexForkSourceThreadId } from "@/lib/scanner/codexNative";
+import { INVENTORY_PAGE_SIZE, inventoryCatalogPages, inventoryCatalogRows } from "@/lib/scanner/inventoryCatalog";
 import { writingHolders } from "@/lib/scanner/process";
 import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
@@ -39,9 +39,15 @@ import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
 import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
+export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
+// SQLite delivery writers probe every 5 ms. An immediate yield alone can
+// reacquire the writer before a waiting process gets to retry.
+const INVENTORY_WRITER_GAP_MS = 6;
+
 import { ADVANCEMENT_LEASE_MS, HELD_DRAIN_PASS_BUDGET_MS, requestAccountMigrationTick } from "./controllerSignal";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { migrationLane, startMigrationLane, withAdvancementPermit } from "./lanes";
+import { reconciliationCursor } from "./reconcileCursor";
 import {
   emptyLaunchProfile,
   migrationSuccessorLaunchProfile,
@@ -101,6 +107,7 @@ export interface HeldDeliveryPort {
 
 export interface DrainHeldDeliveriesOptions {
   now?: () => number;
+  orphanedDeliveryReason?: (item: HeldDelivery) => string;
 }
 
 /** One registry write the coordinator makes, waited for off the event loop
@@ -336,7 +343,7 @@ function observationUnchanged(
   existing: RegistryConversation | null,
   turn: ConversationObservation["turn"],
   mtimeMs: number,
-  deliveredAt: Map<ViewerConversationId, number>,
+  deliveredAt: number | null,
 ): existing is RegistryConversation & { turn: { observedAt: string } } {
   if (!existing?.turn.observedAt) return false;
   const observedAt = Date.parse(existing.turn.observedAt);
@@ -344,22 +351,23 @@ function observationUnchanged(
   if (existing.turn.state !== turn.state
     || existing.turn.source !== turn.source
     || existing.turn.terminalAt !== turn.terminalAt) return false;
-  const delivered = deliveredAt.get(existing.id);
-  return delivered === undefined || delivered < observedAt;
+  return deliveredAt === null || deliveredAt < observedAt;
 }
+
+type InventoryPathFacts = Omit<ReturnType<AgentRegistry["inventoryPathFacts"]>, "pendingArtifactReceipt" | "accountId">;
 
 async function inventory(
   files: FileEntry[],
   registry: AgentRegistry,
-  snapshot = registry.readOnlySnapshot(),
+  snapshot: RegistryFile | null,
   onTranscriptRead?: (pathname: string, complete: boolean) => void,
+  inventoryStartedAt = Date.now(),
 ): Promise<ConversationObservation[]> {
-  const inventoryStartedAt = Date.now();
   const conversationByPath = new Map<string, RegistryConversation>();
   const launchProfileByPath = new Map<string, RegistryConversation["generations"][number]["launchProfile"]>();
-  const hostedPaths = activeRegisteredHostPaths(snapshot);
-  const deliveredAt = latestDeliveredAt(snapshot);
-  await forEachCooperatively(Object.values(snapshot.conversations), (conversation) => {
+  const hostedPaths = snapshot && activeRegisteredHostPaths(snapshot);
+  const deliveredAt = snapshot && latestDeliveredAt(snapshot);
+  await forEachCooperatively(snapshot ? Object.values(snapshot.conversations) : [], (conversation) => {
     for (const generation of conversation.generations) {
       if (!conversationByPath.has(generation.path)) conversationByPath.set(generation.path, conversation);
       if (!launchProfileByPath.has(generation.path)) launchProfileByPath.set(generation.path, generation.launchProfile);
@@ -370,7 +378,7 @@ async function inventory(
       if (current && !launchProfileByPath.has(pathname)) launchProfileByPath.set(pathname, current.launchProfile);
     }
   });
-  await forEachCooperatively(Object.values(snapshot.receipts), (receipt) => {
+  await forEachCooperatively(snapshot ? Object.values(snapshot.receipts) : [], (receipt) => {
     if (receipt.artifactPath && !launchProfileByPath.has(receipt.artifactPath)) {
       launchProfileByPath.set(receipt.artifactPath, receipt.launchProfile);
     }
@@ -386,19 +394,28 @@ async function inventory(
   await forEachCooperatively(files, (entry) => {
     const engine = engineOf(entry);
     if (!engine) return;
-    const existing = conversationByPath.get(entry.path) ?? null;
-    const parentConversation = entry.parent ? conversationByPath.get(entry.parent) ?? null : null;
-    const owner = accountManager.resolveTranscriptOwner(engine, entry.path);
+    const existingInSnapshot = conversationByPath.get(entry.path) ?? null;
+    const keyed = snapshot ? null : registry.inventoryPathFacts(engine, entry.path, entry.parent);
+    const facts: InventoryPathFacts = keyed ?? {
+      conversation: existingInSnapshot,
+      profile: launchProfileByPath.get(entry.path),
+      parentId: entry.parent ? conversationByPath.get(entry.parent)?.id ?? null : null,
+      hosted: hostedPaths!.has(entry.path),
+      terminalHost: terminalRegisteredHost(snapshot!, engine, existingInSnapshot, entry.path),
+      lastDeliveredAt: existingInSnapshot ? deliveredAt!.get(existingInSnapshot.id) ?? null : null,
+    };
+    const { conversation: existing, profile: currentProfile, parentId, hosted: hostedPath } = facts;
+    const owner = accountManager.resolveTranscriptOwner(engine, entry.path,
+      keyed ? { transcriptAccountId: () => keyed.accountId } : undefined);
     const mtimeMs = entry.mtime * 1000;
     const observedTurn = transcriptTurnResult(entry.path, entry.size, mtimeMs, engine);
     onTranscriptRead?.(entry.path, observedTurn.complete);
-    const hostedPath = hostedPaths.has(entry.path);
     const parsed = observedTurn.complete ? hostFencedTurn(observedTurn, hostedPath) : null;
     const releasedDeadTurn = deadStalledTurn(
       entry,
       existing,
       hostedPath,
-      terminalRegisteredHost(snapshot, engine, existing, entry.path),
+      facts.terminalHost,
     );
     if (observedTurn.complete && entry.derivationComplete !== false && (
       entry.activityReason === "pane_at_composer"
@@ -408,8 +425,6 @@ async function inventory(
       recordTranscriptComposerRelease(entry.path, entry.size, mtimeMs, engine);
     }
     const turn = projectedInventoryTurn(entry, parsed, existing, releasedDeadTurn);
-    const currentProfile = launchProfileByPath.get(entry.path)
-      ?? existing?.generations.find((generation) => generation.path === entry.path)?.launchProfile;
     const transcriptIdentity = { size: entry.size, mtimeMs };
     observations.push({
       engine,
@@ -425,7 +440,7 @@ async function inventory(
         sandbox: currentProfile?.sandbox ?? null,
         title: durableSemanticTitle(entry.title) ?? durableSemanticTitle(currentProfile?.title),
         project: entry.project || currentProfile?.project || null,
-        parentConversationId: parentConversation?.id ?? currentProfile?.parentConversationId ?? null,
+        parentConversationId: parentId ?? currentProfile?.parentConversationId ?? null,
         role: configuredRoot && existing?.id === configuredRoot ? "root" : currentProfile?.role ?? "worker",
         goal: entry.goal ?? currentProfile?.goal ?? null,
         plan: entry.plan ?? currentProfile?.plan ?? null,
@@ -453,7 +468,7 @@ async function inventory(
       startedAt: entry.sessionStartedAt ?? headSessionStartedAt(entry.path, transcriptIdentity),
       observedAt: !observedTurn.complete && existing?.turn.observedAt
         ? existing.turn.observedAt
-        : observationUnchanged(existing, turn, mtimeMs, deliveredAt)
+        : observationUnchanged(existing, turn, mtimeMs, facts.lastDeliveredAt)
           ? existing.turn.observedAt
           // ISO stamps must still cover the file's fractional millisecond mtime.
           : new Date(Math.max(Math.ceil(mtimeMs), inventoryStartedAt)).toISOString(),
@@ -585,6 +600,90 @@ export async function reconcileMigrationInventory(
     );
   }
   return snapshot;
+}
+
+/** Reuse the legacy observation rules with one path's facts at a time.
+    No registry snapshot or cold-key index survives a page boundary. */
+export async function reconcilePagedMigrationInventory(
+  registry: AgentRegistry,
+  files: FileEntry[],
+  onTranscriptRead?: (pathname: string, complete: boolean) => void,
+  firstNativePaths?: ReadonlySet<string>,
+  startedAt = Date.now(),
+): Promise<void> {
+  const first = firstNativePaths ?? new Set([...inventoryCatalogRows(files)]
+    .filter(row => row.firstNativePath).map(row => row.file.path));
+  for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
+    const observations = await inventory(files.slice(offset, offset + INVENTORY_PAGE_SIZE), registry, null, onTranscriptRead, startedAt);
+    // Keep admission in catalog order, even for multiple paths of one native
+    // session. If a parent comes later, resolve edges in the same order once
+    // all identities exist. Never extend a transaction to reach the parent.
+    const positions = new Map(observations.map((row, index) => [row.path, index]));
+    const deferLineage = observations.some((row, index) =>
+      row.parentArtifactPath && (positions.get(row.parentArtifactPath) ?? -1) > index);
+    const write = async (row: ConversationObservation, lineage?: "defer" | "only") => {
+      await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
+        registry.reconcileConversations([row], { snapshot: false, inventoryPage: true, firstNativePaths: first, lineage }));
+      await new Promise<void>(resolve => setTimeout(resolve, INVENTORY_WRITER_GAP_MS));
+    };
+    for (const row of observations) await write(row, deferLineage ? "defer" : undefined);
+    if (deferLineage) {
+      for (const row of observations) {
+        if (row.parentArtifactPath || row.launchProfile.parentConversationId) await write(row, "only");
+      }
+    }
+  }
+}
+
+/** Provider history commits per artifact. Path-pending correlation still
+    waits for all its witnesses, within a bounded admission. */
+export async function reconcileInventoryCatalogRepairs(registry: AgentRegistry, files?: FileEntry[]): Promise<void> {
+  async function* pages() {
+    if (files) {
+      for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) yield files.slice(offset, offset + INVENTORY_PAGE_SIZE);
+      return;
+    }
+    for await (const { rows } of inventoryCatalogPages()) yield rows.map(row => row.file);
+  }
+  const pendingStamp = registry.inventoryPathPendingStamp();
+  const startedAt = Date.now();
+  const candidates: FileEntry[] = [];
+  let pendingOverflow = false;
+  for await (const batch of pages()) {
+    const page = batch.flatMap(file => {
+      const engine = engineOf(file);
+      if (!engine) return [];
+      const forkSourceThreadId = engine === "codex" && file.nativeForkSourceThreadId === undefined
+        ? nativeCodexForkSourceThreadId(file.path, file.size, file.mtime * 1000)
+        : file.nativeForkSourceThreadId;
+      return [{ file, engine, path: file.path, parentArtifactPath: file.parent, forkSourceThreadId,
+        startedAt: engine === "codex" ? file.sessionStartedAt ?? headSessionStartedAt(file.path, {
+          size: file.size, mtimeMs: file.mtime * 1000,
+        }) : null }];
+    });
+    for (const row of registry.inventoryCatalogCandidates(page)) {
+      if (row.forkSourceThreadId) {
+        await registry.deliveryWriteOrBusy({ label: "inventory.provider-fork" }, () =>
+          registry.repairInventoryProviderFork({ ...row, observedAt: new Date(Math.max(startedAt, Math.ceil(row.file.mtime * 1000))).toISOString() }));
+        continue;
+      }
+      if (candidates.length < INVENTORY_PAGE_SIZE) candidates.push(row.file);
+      else pendingOverflow = true;
+    }
+    // Board writes are replayed from the marker after an interrupted pass.
+    for (const row of page) {
+      if (!row.forkSourceThreadId) continue;
+      const owner = registry.inventoryAdoptedFork(row.path);
+      if (owner) await repairAdoptedForkBoardPlacements([owner], remapDurableBoardPaths);
+    }
+    await yieldToRuntime();
+  }
+  if (!candidates.length || pendingOverflow) return;
+  const observations = await inventory(candidates, registry, null);
+  await registry.deliveryWriteOrBusy({ label: "inventory.catalog-repair" }, () => {
+    if (registry.inventoryPathPendingStamp() !== pendingStamp) return;
+    registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true, correlatePending: true });
+  });
 }
 
 function previewFromSnapshot(engine: MigrationEngine, targetId: string, registry: AgentRegistry): MigrationPreview {
@@ -939,25 +1038,28 @@ async function cleanupDiscardedSuccessor(
   }
 }
 
-/**
- * Whether an in-flight reconfigure owns this switch, so this caller must not
- * execute it (issue #1028).
- *
- * Committing is only half of an account switch: the predecessor's structured
- * host is still claimed, still running on the source account, and the ONLY
- * code that retires it is the reconfigure executor, which releases and
- * terminates the source session key straight after its own commit. A tick, a
- * send, or a route that commits behind that executor therefore leaves a live
- * host on the old account and hands the reconfigure a switch it did not make —
- * two writers for one transition. So exactly one of them proceeds: the owner.
- *
- * The owner re-runs on its own queue (re-queued at a turn boundary, re-fired
- * whenever the host's turn state changes), so deferring here delays nothing.
- */
+/** An applying reconfigure owns the switch and the source host's release. */
 function reconfigureOwnsMigration(conversation: RegistryConversation, executingOperationId?: string): boolean {
   const reconfigure = conversation.reconfigure;
   if (reconfigure?.status !== "applying" || reconfigure.accountId !== conversation.migration?.targetId) return false;
   return reconfigure.operationId !== executingOperationId;
+}
+
+async function finishMigratedWriter(registry: AgentRegistry, conversation: RegistryConversation): Promise<void> {
+  const migration = conversation.migration;
+  if (migration?.phase !== "committed" || reconfigureOwnsMigration(conversation)) return;
+  const key = { engine: conversation.engine, sessionId: migration.sourceGenerationId };
+  const row = registry.hostEntry(key);
+  if (!row?.structuredWriterRetired || !row.structuredHost) return;
+  const { retireMigratedStructuredHost } = await import("@/lib/runtime/structuredHostControl");
+  try {
+    await retireMigratedStructuredHost(registry, conversation.id, key, migration.operationId);
+  } catch (error) {
+    // The fenced row remains visible and the committed-migration sweep can resume teardown.
+    console.warn("[account-migration] predecessor retirement deferred", {
+      operationId: migration.operationId, error: safeProviderDiagnostic(error),
+    });
+  }
 }
 
 function sameTargetReconfigureCanReuseSuccessor(
@@ -981,10 +1083,13 @@ export async function advanceConversationMigration(
 ): Promise<RegistryConversation> {
   let conversation = registry.conversation(conversationId);
   if (!conversation?.migration) throw new Error("conversation has no migration");
-  /* The registry never opens a migration for a Copilot conversation; the
-     engine is narrowed here so every step below keeps the migration types. */
+  /* The registry never opens a migration for a Copilot or Antigravity
+     conversation; the engine is narrowed here so every step below keeps the
+     migration types. */
   const engine = conversation.engine;
-  if (engine === "copilot") throw new Error("account migration does not cover Copilot conversations");
+  if (engine === "copilot" || engine === "antigravity") {
+    throw new Error(`account migration does not cover ${engine === "copilot" ? "Copilot" : "Antigravity"} conversations`);
+  }
   if (reconfigureOwnsMigration(conversation, options.reconfigureOperationId)) return conversation;
   let migration = conversation.migration;
   let assertSourceAuthority = () => {};
@@ -1026,6 +1131,7 @@ export async function advanceConversationMigration(
     migration = conversation.migration!;
   }
   if (migration.phase === "committed") {
+    await finishMigratedWriter(registry, conversation);
     if (!options.deferBoardRepair) await repairCommittedBoardSuccessions(
       [conversation],
       registry,
@@ -1249,6 +1355,7 @@ export async function advanceConversationMigration(
       historyHash: publicationReceipt.historyHash,
       host: publicationReceipt.host,
     }, publicationRevision, publicationOperationId, publicationReceipt); });
+    await finishMigratedWriter(registry, committed);
     if (!options.deferBoardRepair) await repairCommittedBoardSuccessions(
       [committed],
       registry,
@@ -1322,7 +1429,17 @@ export async function drainHeldDeliveries(
   const conversation = registry.conversation(conversationId);
   const current = conversation?.generations.at(-1);
   if (!current) return;
-  await forEachCooperatively(registry.pendingDeliveries(conversationId), async (item) => {
+  const candidates = registry.openDeliveries(conversationId, ["assigned", "delivery-uncertain"], { advance: true });
+  if (options.orphanedDeliveryReason) {
+    // Preflight exactly the page that can act, before even reconciling an
+    // uncertain peer. A refused cancellation leaves this page without effects.
+    for (const item of candidates) {
+      if (item.state !== "assigned" || item.recoveryIntent === "reclaimed-host" || registry.hasDurableDeliveryOwner(item)) continue;
+      if (!await offLoop(registry, "delivery.cancel", item.command.operationId,
+        () => registry.terminalizeOrphanedHeldDelivery(item, options.orphanedDeliveryReason!(item)))) return;
+    }
+  }
+  await forEachCooperatively(candidates, async (item) => {
     const reconciling = item.state === "delivery-uncertain";
     if (reconciling && !delivery.reconcileUncertain) return;
     if (!reconciling && (item.state !== "assigned" || item.generationId !== current.id)) return;
@@ -1346,7 +1463,8 @@ export async function drainHeldDeliveries(
       if (!reconciling) {
         /* Waited for off the loop (rule c). A claim the lock refused claimed
            nothing: the reservation stays assigned for the next pass. */
-        const claim = await offLoop(registry, "delivery.claim", operationId, () => registry.beginDeliveryAttempt(item.id, current.id));
+        const claim = await offLoop(registry, "delivery.claim", operationId, () => registry.beginDeliveryAttempt(item.id, current.id,
+          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined));
         if (!claim) {
           delivery.wait?.({ delivery: item, registry, reason: "checking", detail: "the writer claim waited past its lock deadline" });
           return;
@@ -1404,11 +1522,25 @@ export async function drainHeldDeliveries(
 }
 
 export interface ReconcileMigrationsOptions extends MigrationCoordinatorOptions {
-  /** How long the pass waits for its lanes ({@link HELD_DRAIN_PASS_BUDGET_MS}). */
+  /** Whole-pass elapsed budget, including discovery, repairs and lane waits. */
   passBudgetMs?: number;
   /** How long one lane keeps the advancement permit ({@link ADVANCEMENT_LEASE_MS}). */
   advancementLeaseMs?: number;
+  /** When the process serving this pass started (epoch ms). A reservation
+      admitted before it predates the release now serving; one admitted after
+      it was not left behind by an upgrade. */
+  servingStartedAt?: number;
+  /** Drain only what senders already admitted: claim and deliver assigned
+      reservations in admission order, reconcile uncertain ones and cancel
+      orphans. Never advance, create, roll back, clean up or complete a switch.
+      This is what a Viewer runs while automatic account migration is switched
+      off, so an accepted send no sender went on to claim is still delivered. */
+  deliveryOnly?: boolean;
 }
+
+const coordinatorProcess = process as typeof process & { __llvMigrationServingStartedAt?: number };
+const SERVING_PROCESS_STARTED_AT = coordinatorProcess.__llvMigrationServingStartedAt
+  ??= Date.now() - process.uptime() * 1_000;
 
 /**
  * One coordinator pass (docs/design/delivery-progress-and-drain.md, B1).
@@ -1429,36 +1561,49 @@ export async function reconcileMigrations(
   registry: AgentRegistry = agentRegistry(),
   options: ReconcileMigrationsOptions = {},
 ): Promise<void> {
-  const { passBudgetMs = HELD_DRAIN_PASS_BUDGET_MS, advancementLeaseMs = ADVANCEMENT_LEASE_MS, ...coordinatorOptions } = options;
-  const orphanedDeliveryReason =
-    `${MIGRATION_DELIVERY_CANCELLATION_PREFIX} its upgrade-era reservation has no durable owner evidence; send again to authorize a fresh delivery action`;
-  const before = registry.readOnlySnapshot();
+  const { passBudgetMs = HELD_DRAIN_PASS_BUDGET_MS, advancementLeaseMs = ADVANCEMENT_LEASE_MS,
+    servingStartedAt = SERVING_PROCESS_STARTED_AT, deliveryOnly = false, ...coordinatorOptions } = options;
+  /* Only a reservation admitted before this process started can be residue of
+     an upgrade. One admitted since was orphaned here, by a host that never
+     took it: saying "upgrade-era" about it sends the reader after a cause that
+     did not happen. */
+  const orphanedDeliveryReason = (item: HeldDelivery) => {
+    const admittedAt = Date.parse(item.createdAt);
+    return !Number.isFinite(admittedAt) || admittedAt < servingStartedAt
+      ? `${MIGRATION_DELIVERY_CANCELLATION_PREFIX} its upgrade-era reservation has no durable owner evidence; send again to authorize a fresh delivery action`
+      : `${MIGRATION_DELIVERY_CANCELLATION_PREFIX} no host owns its conversation and no launch is starting for it${item.generationId === null ? ", and it was never assigned to one" : ""}; send again to authorize a fresh delivery action`;
+  };
+  const deadline = performance.now() + Math.max(0, passBudgetMs);
+  const remaining = () => Math.max(0, deadline - performance.now());
+  if (!remaining()) return;
+  const cursor = reconciliationCursor(registry);
   const cleanups = new Map<ViewerConversationId, RegistryFile["pendingSuccessorCleanups"][string][]>();
-  for (const pending of Object.values(before.pendingSuccessorCleanups)) {
-    const id = registry.canonicalConversationId(pending.conversationId);
-    cleanups.set(id, [...cleanups.get(id) ?? [], pending]);
-  }
   const pendingDeliveries = new Set<ViewerConversationId>();
   const uncertainDeliveries = new Set<ViewerConversationId>();
   const currentlyAssignedDeliveries = new Set<ViewerConversationId>();
-  await forEachCooperatively(Object.values(before.heldDeliveries), (item) => {
-    if (item.state !== "delivered" && item.state !== "failed"
-      && (item.state !== "delivery-uncertain" || delivery.reconcileUncertain)) {
-      const id = registry.canonicalConversationId(item.conversationId);
-      pendingDeliveries.add(id);
-      if (item.state === "delivery-uncertain") uncertainDeliveries.add(id);
-      if (item.state === "assigned" && item.generationId === before.conversations[id]?.generations.at(-1)?.id) {
-        currentlyAssignedDeliveries.add(id);
-      }
+  // Keys are bounded before normalization or copies. Advance only past rows
+  // actually handled; a budget stop leaves the remainder owed next pass.
+  const page = async <C extends "heldDeliveries" | "conversations" | "pendingSuccessorCleanups" | "migrationIntents">(collection: C,
+    visit: (row: RegistryFile[C][string]) => void, cursorKey: keyof typeof cursor.after = collection, repairs = false) => {
+    if (!remaining()) return;
+    const rows = registry.migrationWorkPage(collection, cursor.after[cursorKey], 64, repairs);
+    let handled = 0;
+    for (const [key, row] of rows) {
+      if (!remaining()) break;
+      visit(row);
+      cursor.after[cursorKey] = key;
+      handled++;
+      await yieldToRuntime();
     }
-  });
+    if (handled === rows.length && rows.length < 64) cursor.after[cursorKey] = "";
+  };
   /* #1709: a parked switch leaves the conversation on its current generation, where sends are assigned and
      claimed in admission order. An assigned reservation no sender went on to claim would hold back every later
      send until the switch left the phase, so this pass delivers what is assigned to that generation, in order.
      Nothing uncertain is replayed: uncertain rows only reconcile. */
   const drainParkedSwitch = async (parked: RegistryConversation) => {
     const currentGeneration = parked.generations.at(-1)?.id;
-    if (registry.pendingDeliveries(parked.id).some((item) => item.state === "assigned" && item.generationId === currentGeneration)) {
+    if (registry.openDeliveries(parked.id, ["assigned"]).some((item) => item.generationId === currentGeneration)) {
       await drainHeldDeliveries(parked.id, delivery, registry);
     }
   };
@@ -1474,6 +1619,7 @@ export async function reconcileMigrations(
     if (snapshotConversation.migration?.phase === "failed-recoverable"
       && !uncertainDeliveries.has(snapshotConversation.id)
       && !currentlyAssignedDeliveries.has(snapshotConversation.id)) return false;
+    if (deliveryOnly) return hasDelivery;
     const activeMigration = snapshotConversation.migration !== null
       && !terminalMigrationPhase(snapshotConversation.migration.phase);
     return hasDelivery || activeMigration;
@@ -1485,31 +1631,19 @@ export async function reconcileMigrations(
       && conversation.migration.phase !== "committed"
       && conversation.migration.phase !== "rolled-back"
       && delivery.reconcileUncertain
-      && registry.pendingDeliveries(conversation.id).some((item) => item.state === "delivery-uncertain")) {
+      && registry.openDeliveries(conversation.id, ["delivery-uncertain"]).length > 0) {
       await drainHeldDeliveries(conversation.id, delivery, registry);
       drained = true;
       conversation = registry.conversation(conversation.id) ?? conversation;
     }
     if (!conversation.migration) {
-      const pending = registry.pendingDeliveries(conversation.id);
-      for (const item of pending) {
-        if ((item.state === "held" || item.state === "assigned")
-          && item.recoveryIntent !== "reclaimed-host"
-          && !deliveryHasDurableClaimOwner(before, conversation, item)) {
-          /* A cancellation the lock refused leaves the reservation as it was,
-             and this conversation is not drained this pass: nothing it would
-             have cancelled may be delivered first. */
-          if (!await offLoop(registry, "delivery.cancel", item.command.operationId,
-            () => registry.terminalizeOrphanedHeldDelivery(item, orphanedDeliveryReason))) return;
-        }
+      // Held reservations cannot actuate. Assigned candidates are checked
+      // on the advancing actuator page inside the writer that claims them.
+      for (const item of registry.openDeliveries(conversation.id, ["held"], { advance: true })) {
+        if (!await offLoop(registry, "delivery.cancel", item.command.operationId,
+          () => registry.terminalizeOrphanedHeldDelivery(item, orphanedDeliveryReason(item)))) return;
       }
-      const latest = registry.readOnlySnapshot();
-      const current = latest.conversations[conversation.id] ?? conversation;
-      if (registry.pendingDeliveries(conversation.id).some((item) =>
-        (item.state === "assigned" && (item.recoveryIntent === "reclaimed-host" || deliveryHasDurableClaimOwner(latest, current, item)))
-        || (item.state === "delivery-uncertain" && delivery.reconcileUncertain))) {
-        await drainHeldDeliveries(conversation.id, delivery, registry);
-      }
+      await drainHeldDeliveries(conversation.id, delivery, registry, { orphanedDeliveryReason });
       return;
     }
     if (conversation.migration.phase === "rolled-back") {
@@ -1517,7 +1651,7 @@ export async function reconcileMigrations(
          clears it. Apply the same latest-admission ownership fence here so an
          exact resend cannot be cancelled through its older reservation. */
       const intentId = conversation.migration.intentId;
-      for (const item of registry.pendingDeliveries(conversation.id)) {
+      for (const item of registry.openDeliveries(conversation.id)) {
         if (item.state !== "held" && item.state !== "assigned" && item.state !== "delivery-uncertain") continue;
         if (!await offLoop(registry, "delivery.cancel", item.command.operationId, () => registry.terminalizeRolledBackMigrationDelivery(
           item.id,
@@ -1525,7 +1659,7 @@ export async function reconcileMigrations(
           "delivery cancelled because its owning account migration was rolled back; send again to authorize a fresh delivery action",
         ))) return;
       }
-      if (registry.pendingDeliveries(conversation.id).some((item) =>
+      if (registry.openDeliveries(conversation.id, ["assigned", "delivery-uncertain"]).some((item) =>
         item.state === "assigned"
         || (item.state === "delivery-uncertain" && delivery.reconcileUncertain))) {
         await drainHeldDeliveries(conversation.id, delivery, registry);
@@ -1533,7 +1667,7 @@ export async function reconcileMigrations(
       return;
     }
     if (conversation.migration.phase === "committed") {
-      if (registry.pendingDeliveries(conversation.id).some((item) =>
+      if (registry.openDeliveries(conversation.id, ["assigned", "delivery-uncertain"]).some((item) =>
         item.state === "assigned"
         || (item.state === "delivery-uncertain" && delivery.reconcileUncertain))) {
         await drainHeldDeliveries(conversation.id, delivery, registry);
@@ -1544,6 +1678,9 @@ export async function reconcileMigrations(
       if (!drained) await drainParkedSwitch(conversation);
       return;
     }
+    /* A switch in progress holds its sends; with advancement off nothing here
+       moves it, and its sends stay held for the switch's own owner. */
+    if (deliveryOnly) return;
     const migration = conversation.migration;
     const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId)
       ?? conversation.generations.at(-1);
@@ -1556,7 +1693,7 @@ export async function reconcileMigrations(
     const advanced = await withAdvancementPermit(advancementLeaseMs,
       () => advanceConversationMigration(conversation.id, registry, provider, { ...coordinatorOptions, deferBoardRepair: true }));
     if ((advanced.migration?.phase === "committed" || advanced.migration?.phase === "rolled-back")
-      && registry.pendingDeliveries(advanced.id).some((item) =>
+      && registry.openDeliveries(advanced.id, ["assigned", "delivery-uncertain"]).some((item) =>
         item.state === "assigned"
         || (item.state === "delivery-uncertain" && delivery.reconcileUncertain))) {
       await drainHeldDeliveries(advanced.id, delivery, registry);
@@ -1564,9 +1701,17 @@ export async function reconcileMigrations(
     if (!drained && advanced.migration?.phase === "failed-recoverable") await drainParkedSwitch(advanced);
   };
   const lane = async (snapshotConversation: RegistryConversation, owed: RegistryFile["pendingSuccessorCleanups"][string][], work: boolean) => {
+    if (deliveryOnly) {
+      if (work) await drainConversation(snapshotConversation);
+      return;
+    }
     for (const pending of owed) {
       const owner = registry.conversation(pending.conversationId);
       if (owner) await cleanupDiscardedSuccessor(provider, pending.receipt, owner, registry);
+    }
+    if (snapshotConversation.migration?.phase === "committed") {
+      const current = registry.conversation(snapshotConversation.id);
+      if (current) await finishMigratedWriter(registry, current);
     }
     if (work) await drainConversation(snapshotConversation);
   };
@@ -1577,7 +1722,7 @@ export async function reconcileMigrations(
       /* The conversation is its lane's until that lane ends: its other
          assigned sends say so, and the acting one keeps its own record. */
       running.rerun = true;
-      for (const item of registry.pendingDeliveries(conversationId)) {
+      for (const item of registry.openDeliveries(conversationId)) {
         if (item.state === "assigned") delivery.wait?.({ delivery: item, registry, reason: "conversation-busy", observer: true });
       }
       return;
@@ -1591,68 +1736,104 @@ export async function reconcileMigrations(
         }
       }
     }, (ended) => {
+      // Recent completions get prompt repair, even when the retained-history
+      // repair cursor is elsewhere. Eviction falls back to durable markers.
+      if (cursor.repairIds.size >= 256) cursor.repairIds.delete(cursor.repairIds.values().next().value!);
+      cursor.repairIds.add(conversationId);
       if (ended.rerun || ended.outlived) requestAccountMigrationTick();
     }));
   };
-  await forEachCooperatively(Object.values(before.conversations), (snapshotConversation) => {
-    const owed = cleanups.get(snapshotConversation.id) ?? [];
-    cleanups.delete(snapshotConversation.id);
-    const work = hasWork(snapshotConversation);
-    if (!work && owed.length === 0) return;
-    start(snapshotConversation.id, () => lane(snapshotConversation, owed, work));
-  });
-  /* Cleanups owed for a conversation the snapshot no longer lists under its id. */
-  for (const [conversationId, owed] of cleanups) {
-    const owner = registry.conversation(conversationId);
-    if (owner) start(owner.id, () => lane(owner, owed, false));
-  }
-  const started = lanes.slice();
-  let budget: ReturnType<typeof setTimeout> | null = null;
-  const finished = await Promise.race([
-    Promise.allSettled(started).then(() => true),
-    new Promise<false>((resolve) => { budget = setTimeout(() => resolve(false), passBudgetMs); }),
-  ]);
-  if (budget) clearTimeout(budget);
-  if (!finished) {
-    for (const conversation of Object.values(before.conversations)) {
-      const running = migrationLane(conversation.id);
-      if (running) running.outlived = true;
+  const selected = new Set<ViewerConversationId>();
+  const select = (conversation: RegistryConversation, owed = cleanups.get(conversation.id) ?? []) => {
+    if (selected.has(conversation.id)) return;
+    const work = hasWork(conversation);
+    // Committed rows also owe idempotent board repairs after a crash.
+    if (work || (!deliveryOnly && (owed.length || conversation.migration?.phase === "committed"))) {
+      selected.add(conversation.id);
+      start(conversation.id, () => lane(conversation, owed, work));
     }
+  };
+  const cleanupStart = cursor.after.pendingSuccessorCleanups;
+  if (!deliveryOnly) await page("pendingSuccessorCleanups", pending => {
+    const id = registry.canonicalConversationId(pending.conversationId);
+    cleanups.set(id, [...cleanups.get(id) ?? [], pending]);
+  });
+  await page("heldDeliveries", item => {
+    if (item.state === "delivery-uncertain" && !delivery.reconcileUncertain) return;
+    const id = registry.canonicalConversationId(item.conversationId);
+    if (item.state === "held" && registry.conversationMigrationPhase(id) === "failed-recoverable") return;
+    const conversation = registry.conversation(id);
+    if (!conversation) return;
+    pendingDeliveries.add(id);
+    if (item.state === "delivery-uncertain") uncertainDeliveries.add(id);
+    if (item.state === "assigned" && item.generationId === conversation.generations.at(-1)?.id) currentlyAssignedDeliveries.add(id);
+    select(conversation);
+  });
+  if (!deliveryOnly) await page("conversations", conversation => { select(conversation); });
+  for (const [id, owed] of cleanups) {
+    if (!remaining()) { cursor.after.pendingSuccessorCleanups = cleanupStart; break; }
+    const conversation = registry.conversation(id);
+    if (conversation) select(conversation, owed);
   }
-  await yieldToRuntime();
-  const after = registry.readOnlySnapshot();
-  await repairCommittedBoardSuccessions(
-    Object.values(after.conversations),
-    registry,
-    coordinatorOptions.remapBoardPaths ?? remapDurableBoardPaths,
-    coordinatorOptions.transferBoardPathPlacements ?? transferDurableBoardPathPlacements,
-  );
-  const conversationsByIntent = new Map<string, RegistryConversation[]>();
-  await forEachCooperatively(Object.values(after.conversations), (conversation) => {
-    const intentId = conversation.migration?.intentId;
-    if (!intentId) return;
-    const owned = conversationsByIntent.get(intentId) ?? [];
-    owned.push(conversation);
-    conversationsByIntent.set(intentId, owned);
+  if (!cursor.repair && !deliveryOnly) for (const id of [...cursor.repairIds].slice(0, 64)) {
+    if (!remaining()) break;
+    const conversation = registry.conversation(id);
+    if (conversation?.migration?.phase === "committed") select(conversation);
+    else cursor.repairIds.delete(id);
+  }
+  // Historical committed migrations have a separate cursor, so repair scans
+  // cannot delay a newly requested migration behind retained completions.
+  if (!cursor.repair && !deliveryOnly) await page("conversations", conversation => { select(conversation); }, "repairs", true);
+  const wait = async (work: Promise<void>[]) => {
+    if (!work.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.allSettled(work), new Promise<void>(resolve => { timer = setTimeout(resolve, remaining()); })]);
+    } finally { if (timer) clearTimeout(timer); }
+  };
+  await wait(lanes);
+  for (const id of selected) {
+    const running = migrationLane(id);
+    if (running) running.outlived = true;
+  }
+  if (deliveryOnly) return;
+  // Repair related aliases together. Parallel per-conversation remaps can
+  // choose different provisional roots and displace each other's cards.
+  if (remaining() && !cursor.repair) {
+    const repairs = [...selected].flatMap(id => {
+      const current = registry.conversation(id);
+      return current?.migration?.phase === "committed" ? [current] : [];
+    });
+    const repair = repairCommittedBoardSuccessions(repairs, registry,
+      coordinatorOptions.remapBoardPaths ?? remapDurableBoardPaths,
+      coordinatorOptions.transferBoardPathPlacements ?? transferDurableBoardPathPlacements)
+      .then(() => {
+        for (const repaired of repairs) {
+          const current = registry.conversation(repaired.id);
+          if (!current || !boardRepairPlan(current)) cursor.repairIds.delete(repaired.id);
+        }
+      })
+      .catch(error => { console.error("[account-migration] board repair failed", safeProviderDiagnostic(error)); })
+      .finally(() => { cursor.repair = null; if (!remaining()) requestAccountMigrationTick(); });
+    cursor.repair = repair;
+    // Observe a refused write even if the whole-pass deadline stops waiting.
+    await wait([repair]);
+  }
+  const endings: Promise<void>[] = [];
+  await page("migrationIntents", intent => {
+    if (cursor.intents.has(intent.id)) return;
+    cursor.intents.add(intent.id);
+    const ending = offLoop(registry, "migration.intent", null,
+      () => registry.completeSettledMigrationIntent(intent.id, new Date(Date.now() + AUTO_BALANCE_COOLDOWN_MS).toISOString()))
+      .then(() => undefined).catch(error => {
+        if (!(error instanceof RegistryWriterBusyError)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
+      }).finally(() => {
+        cursor.intents.delete(intent.id);
+        if (!remaining()) requestAccountMigrationTick();
+      });
+    endings.push(ending);
   });
-  await forEachCooperatively(Object.values(after.migrationIntents), async (intent) => {
-    if (intent.state !== "draining") return;
-    const owned = conversationsByIntent.get(intent.id) ?? [];
-    if (!owned.length || owned.every((conversation) => ["committed", "rolled-back", "failed-recoverable"].includes(conversation.migration?.phase ?? ""))) {
-      /* The outcome is written first: a completion the lock refused leaves the
-         intent draining, and the next pass repeats both writes, the outcome's
-         idempotently, so neither is lost. A conversation-scoped reseat (issue
-         #97) settles one thread: it must not book an engine-wide balance
-         outcome nor start the auto-balance cooldown that would suppress a real
-         engine drain. */
-      if (intent.scope !== "conversation") {
-        const outcome = owned.some((conversation) => conversation.migration?.phase === "failed-recoverable") ? "failed-partial" : "complete";
-        if (!await offLoop(registry, "migration.intent", null,
-          () => registry.recordAutoBalanceOutcome(intent.engine, outcome, intent.evidence, new Date(Date.now() + AUTO_BALANCE_COOLDOWN_MS).toISOString()))) return;
-      }
-      await offLoop(registry, "migration.intent", null, () => registry.setMigrationIntentState(intent.id, "complete"));
-    }
-  });
+  await wait(endings);
 }
 
 export function deliveryFence(conversation: RegistryConversation): "deliver" | "held" | "recoverable" {

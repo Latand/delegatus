@@ -21,6 +21,22 @@ chosen by the server, and only the owner may bind an existing folder
 (`docs/design/create-project-by-name.md`). Resource-panel pane targets
 and the `kill-target` action on `/api/conversation-host` and `/api/tmux`
 require the owner, including beside an authorized conversation identity.
+
+A member names the project of an upload in `?project=`, and both upload routes
+check it again before they publish what arrived. The boundary for attachments is
+the project: a member reads, attaches, forwards and sends the images of the
+projects they can reach, whoever uploaded them. A task image belongs to the
+projects of the tasks that hold it (task create and send, thumbnails, and MCP
+`create_task` for a member-bound agent). A stored runtime image belongs to the
+projects a message brought it into, noted at send, steer, queue, the
+conversation host and a parallel question; a queue write may also name any
+picture that conversation's queue holds. A runtime image with no note (stored
+before notes existed, or brought in only by a new agent's first prompt) is named
+by its address by the owner alone until a message brings it in again. What nobody
+has sent stays with its uploader: a streamed composer upload is accepted from
+that person alone, and so is a task image that is on no task. A team install
+tells the browser to store no task image.
+
 A person with no workspace opens the Team page and its own sign-in/session surface. Foreign project requests return
 403 `workspace_forbidden`; aggregate reads filter their source rows. Scoped
 board responses use private validators scoped to the member and their current
@@ -53,6 +69,18 @@ snapshots load one ownership resolver for the whole batch.
 - **capability**: MCP keeps its verified caller contract for slice (c). Opaque HTML
   frames use a signed, expiring directory grant minted by the gated artifact route.
 - **peer**: authenticated linked-install transport; its existing peer grant applies.
+- **oauth-bearer**: the external MCP endpoint. Only an OAuth access token this
+  install issued, on the configured public origin, reaches it. A
+  `delegatus.read` grant serves the ten read-only observer tools; a
+  `delegatus.manage` grant also serves every Delegatus MCP tool, acting as the
+  member who consented. That member, the grant and its scope are read again on
+  every request and before every Delegatus tool call. The owner acts with
+  installation reach; any other member is held by the MCP workspace fence to
+  the projects where `canAct` holds, cannot launch agents or designate seats
+  through it, and binds a pipeline they create to themselves, as the pipelines
+  route does for a member (docs/design/observer-mcp-oauth.md). A member cookie,
+  the access key and agent capabilities open nothing here, and the token opens
+  no other route.
 
 ## Pages and assets
 
@@ -63,7 +91,8 @@ snapshots load one ownership resolver for the whole batch.
 | `/team` | Any signed-in member, including one with no workspace. |
 | `/team/workspaces/[id]` | Owner or member of that workspace. |
 | `/sign-in`, `/join/[code]` | Existing read-only sign-in pages; their action endpoints retain their own checks. |
-| `/telegram-file-confirmation` | Signed-in workspace member; its installation endpoints remain owner-only. |
+| `/oauth/authorize` | The external MCP endpoint's OAuth consent page, on the public origin only: the handler reads the member's session itself and sends a signed-out person to sign in. |
+| `/oauth/register`, `/oauth/token`, `/oauth/revoke`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/api/observer/mcp` | Public OAuth endpoints on the public origin only; each checks its own input and none accepts a cookie. |
 | `/_next/static/*`, `/brand/*`, icons and manifest | Existing static assets; Host checks remain. |
 
 ## API route inventory
@@ -96,15 +125,14 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/accounts/codex/terminal` | POST | owner |
 | `/api/accounts/copilot` | DELETE, GET, POST | owner |
 | `/api/accounts/copilot/models` | GET | owner |
+| `/api/accounts/install` | GET, POST | owner |
+| `/api/accounts/install/[operationId]` | DELETE, GET | owner |
 | `/api/activity` | GET | collection |
 | `/api/activity/tokens` | GET | collection |
 | `/api/agent` | GET | owner |
 | `/api/agent/snapshot` | POST | owner |
-| `/api/answer` | POST | project |
 | `/api/artifact` | GET | project |
 | `/api/artifact/frame/[...rest]` | GET | capability |
-| `/api/asks-you` | GET, PUT | owner |
-| `/api/asks-you/key` | GET, PUT | owner |
 | `/api/attach-command` | GET | project |
 | `/api/attention` | GET, POST | owner |
 | `/api/attention/[id]` | POST | owner |
@@ -113,8 +141,9 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/attention/needs-you` | POST | project |
 | `/api/board` | GET, PATCH | project |
 | `/api/board/maintenance/worktrees` | POST | owner |
+| `/api/board/work-time` | GET | project |
 | `/api/bridge` | GET, POST | owner |
-| `/api/composer-upload` | POST | owner |
+| `/api/composer-upload` | POST | project |
 | `/api/conversation-host` | GET, POST | project |
 | `/api/conversation-host/targets` | POST | project |
 | `/api/conversations` | GET | collection |
@@ -159,6 +188,8 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/logs` | POST | project |
 | `/api/logs/stream` | GET | project |
 | `/api/mcp` | DELETE, GET, POST | capability |
+| `/api/observer/mcp` | DELETE, GET, OPTIONS, POST | oauth-bearer |
+| `/api/memory/history-rows` | GET, PUT | owner |
 | `/api/memory/inject` | POST | owner |
 | `/api/memory/settings` | GET, PUT | owner |
 | `/api/memory/source` | GET, PUT | owner |
@@ -167,6 +198,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/monitor/seat-tick/settings` | GET, PUT | owner |
 | `/api/onboarding` | GET, PUT | owner |
 | `/api/onboarding/health` | DELETE, GET, POST | owner |
+| `/api/operator/heap` | GET | owner |
 | `/api/operator/settings` | GET, PUT | owner |
 | `/api/operator/worker-limit` | GET, PUT | owner |
 | `/api/orchestrator/ghost` | GET, POST | project |
@@ -225,6 +257,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/search/transcripts` | GET | owner |
 | `/api/self-update` | GET | owner |
 | `/api/self-update/action` | POST | owner |
+| `/api/self-update/agent` | POST | owner |
 | `/api/self-update/auto` | POST | owner |
 | `/api/self-update/check` | POST | owner |
 | `/api/self-update/events` | GET | owner |
@@ -243,7 +276,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/structured-user/provenance` | POST | owner |
 | `/api/subscription-api-consent` | GET, PUT | owner |
 | `/api/task-album` | GET | project |
-| `/api/task-attachments` | GET, POST | owner |
+| `/api/task-attachments` | GET, POST | project |
 | `/api/task-icons` | GET | team |
 | `/api/task-spend` | GET | project |
 | `/api/tasks` | GET, POST | collection |
@@ -254,7 +287,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/tasks/[id]/prototypes` | GET, POST | project |
 | `/api/tasks/[id]/prototypes/[reviewId]/video/[mediaId]` | GET | project |
 | `/api/tasks/[id]/send` | POST | project |
-| `/api/tasks/[id]/spawn` | POST | project |
 | `/api/tasks/curator` | GET, POST | project |
 | `/api/team` | GET | team |
 | `/api/team/claim` | POST | team |
@@ -264,6 +296,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/team/join-requests/[id]` | POST | team |
 | `/api/team/join/[code]` | GET, POST | team |
 | `/api/team/members/[id]` | PATCH | team |
+| `/api/team/oauth-grants` | DELETE, GET | team |
 | `/api/team/passkeys` | DELETE, GET, POST | team |
 | `/api/team/public` | GET | team |
 | `/api/team/session/approval` | POST | team |
@@ -283,7 +316,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/telegram` | GET, POST | owner |
 | `/api/telegram/bot` | GET, POST | owner |
 | `/api/telegram/bot/agent` | GET, POST | owner |
-| `/api/telegram/bot/confirmation` | GET, POST | owner |
 | `/api/telegram/reports` | GET, POST | owner |
 | `/api/telemetry` | GET, PUT | owner |
 | `/api/timeline` | GET | project |
@@ -393,13 +425,13 @@ unchanged base copy. No workflow files change.
 - `src/app/api/activity/route.test.ts`
 - `src/app/api/activity/route.ts`
 - `src/app/api/activity/tokens/route.ts`
-- `src/app/api/answer/route.ts`
 - `src/app/api/artifact/route.ts`
 - `src/app/api/attach-command/route.ts`
 - `src/app/api/attention/dismissals/route.ts`
 - `src/app/api/attention/done/route.ts`
 - `src/app/api/attention/needs-you/route.ts`
 - `src/app/api/board/route.ts`
+- `src/app/api/board/work-time/route.ts`
 - `src/app/api/conversation-host/route.test.ts`
 - `src/app/api/conversation-host/route.ts`
 - `src/app/api/conversation-host/targets/route.ts`
@@ -455,7 +487,6 @@ unchanged base copy. No workflow files change.
 - `src/app/api/tasks/[id]/prototypes/route.ts`
 - `src/app/api/tasks/[id]/route.ts`
 - `src/app/api/tasks/[id]/send/route.ts`
-- `src/app/api/tasks/[id]/spawn/route.ts`
 - `src/app/api/tasks/curator/route.ts`
 - `src/app/api/tasks/route.ts`
 - `src/app/api/team/events/route.ts`

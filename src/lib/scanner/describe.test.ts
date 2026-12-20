@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { Database } from "bun:sqlite";
 import { afterAll, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 
@@ -20,10 +21,12 @@ import {
   parseWorktreeGitdir,
   persistWorktreeMap,
   projectForCwd,
+  projectInfoForOpenCodeSession,
   projectInfoFromCwd,
   projectFromSlug,
   projectRootForCwd,
   recordWorktreeResolution,
+  recordRecoveredWorktrees,
   searchTextForTranscript,
 } from "./describe";
 
@@ -110,6 +113,10 @@ test("symlinked and physical sibling worktrees keep one project after deletion",
 afterAll(() => {
   resetLegacyDocumentStoresForTests();
   resetStateReadonlyReaderForTests();
+  if (REAL_STATE !== undefined) process.env.LLV_STATE_DIR = REAL_STATE;
+  else delete process.env.LLV_STATE_DIR;
+  if (REAL_HOME !== undefined) process.env.HOME = REAL_HOME;
+  else delete process.env.HOME;
   // Linux permits unlinking open SQLite files; Windows requires them closed.
   if (process.platform === "linux" && fs.existsSync("/proc/self/fd")) {
     const held = fs.readdirSync("/proc/self/fd").flatMap(fd => {
@@ -117,10 +124,13 @@ afterAll(() => {
     }).filter(filename => filename.startsWith(SANDBOX + path.sep) && filename.includes("state.sqlite"));
     expect(held).toEqual([]);
   }
-  if (REAL_STATE !== undefined) process.env.LLV_STATE_DIR = REAL_STATE;
-  else delete process.env.LLV_STATE_DIR;
-  if (REAL_HOME !== undefined) process.env.HOME = REAL_HOME;
-  else delete process.env.HOME;
+  // Leaving WAL mode needs an exclusive lock, even where unlinking succeeds.
+  for (const file of new Bun.Glob("**/state.sqlite").scanSync({ cwd: SANDBOX })) {
+    using db = new Database(path.join(SANDBOX, file), { readwrite: true });
+    db.exec("PRAGMA busy_timeout = 0");
+    const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode = DELETE").get();
+    expect(mode?.journal_mode, file).toBe("delete");
+  }
   fs.rmSync(SANDBOX, { recursive: true, force: true });
 });
 
@@ -273,6 +283,28 @@ test("a Claude worktree keeps its parent project after the checkout is removed",
   expect(fs.existsSync(worktree)).toBe(false);
   expect(projectInfoFromCwd(worktree)).toEqual(live);
   expect(projectForCwd(worktree)).toBe(projectForCwd(repo));
+});
+
+test("a deleted OpenCode worktree still groups under its parent repo", () => {
+  useStateDirectory("deleted-opencode-state");
+  const repository = path.join(SANDBOX, "kiln-ledger");
+  const parent = createRepository(repository);
+  const checkout = path.join(SANDBOX, "opencode", "worktree", "cccccc", "kiln-notes");
+  const cwd = path.join(checkout, "notes");
+  const hint = { checkout, repository };
+  const grouped = {
+    project: parent.project, repo: fs.realpathSync.native(repository), worktree: "kiln-notes",
+  };
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
+  fs.mkdirSync(cwd, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toBeNull();
+  fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${path.join(repository, ".git", "worktrees", "kiln-notes")}\n`);
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
+  const linkedRepository = path.join(SANDBOX, "linked-kiln-ledger");
+  fs.symlinkSync(repository, linkedRepository, "junction");
+  expect(projectInfoForOpenCodeSession(cwd, { checkout, repository: linkedRepository })).toMatchObject(grouped);
+  fs.rmSync(checkout, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
 });
 
 test.each(["native", "Windows"])("a deleted nested checkout inside a Codex worktree groups under the main repo (%s directory flush)", flushMode => {
@@ -476,6 +508,48 @@ test("a Copilot session from a deleted worktree still groups under its parent re
   expect(projectForCwd(repo)).toBe(described.project);
 });
 
+test("an Antigravity session from a deleted worktree still groups under its parent repo", () => {
+  /* docs/design/antigravity-engine.md 3.5: an Antigravity transcript's cwd is
+     `session.start.data.cwd`, routed through `projectInfoFromCwd` so live and
+     deleted checkouts resolve to the exact same parent repository project. */
+  useStateDirectory("deleted-antigravity-state");
+  const repo = path.join(SANDBOX, "deleted-antigravity-main");
+  const identity = createRepository(repo);
+  const deadWorktree = path.join(repo, ".worktrees", "antigravity-lane");
+  expect(fs.existsSync(deadWorktree)).toBe(false);
+  const root = path.join(SANDBOX, "antigravity-home", "sessions");
+  const sessionId = crypto.randomUUID();
+  const transcript = path.join(root, sessionId, "events.jsonl");
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, [
+    {
+      type: "session.start",
+      data: {
+        sessionId,
+        cwd: deadWorktree,
+        model: "gemini-4-neon",
+        baseModel: "gemini-4-neon",
+        effort: "xhigh",
+        agyVersion: "1.5.13",
+      },
+      timestamp: "2026-11-23T20:00:00.000Z",
+    },
+    { type: "user.message", data: { content: "Investigate worktree grouping" }, timestamp: "2026-11-23T20:00:01.000Z" },
+  ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+
+  const described = describe("antigravity-sessions", root, transcript, fs.statSync(transcript));
+  expect(described).toMatchObject({
+    engine: "antigravity",
+    fmt: "antigravity",
+    kind: "session",
+    cwd: deadWorktree,
+    project: identity.project,
+    worktree: "antigravity-lane",
+    title: "Investigate worktree grouping",
+  });
+  expect(projectForCwd(repo)).toBe(described.project);
+});
+
 test("conversation metadata carries the exact cwd and its canonical project root", () => {
   const repo = path.join(SANDBOX, "cwd-project");
   const cwd = path.join(repo, ".worktrees", "issue-173");
@@ -513,6 +587,78 @@ test("growing Codex transcripts retain cwd metadata after the project cache warm
   expect(describe("codex-sessions", root, transcript, fs.statSync(transcript))).toMatchObject({ cwd, projectRoot: repo });
   fs.appendFileSync(transcript, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "continue" } }) + "\n");
   expect(describe("codex-sessions", root, transcript, fs.statSync(transcript))).toMatchObject({ cwd, projectRoot: repo });
+});
+
+/* Project names as a Codex transcript yields them (#37). Names used to be the
+   folder's path with every character outside ASCII letters and digits turned
+   into a hyphen, which erased Unicode and merged folders. */
+function describeCodexSession(name: string, cwd: string) {
+  const root = path.join(SANDBOX, "project-name-transcripts");
+  const transcript = path.join(root, "2026", "07", `rollout-${name}.jsonl`);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
+  return describe("codex-sessions", root, transcript, fs.statSync(transcript));
+}
+const hyphenized = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, "-");
+
+test("a Codex session in a Unicode folder without Git is named as the folder is, live and deleted (#37)", () => {
+  useStateDirectory("unicode-folder-state");
+  const cwd = path.join(SANDBOX, "home", "Documents", "Мої нотатки");
+  fs.mkdirSync(cwd, { recursive: true });
+  const live = describeCodexSession("unicode-live", cwd);
+  expect(live).toMatchObject({ projectName: "Мої нотатки", cwd, projectRoot: null });
+  expect(live.project).toBe(directoryProjectId(fs.realpathSync.native(cwd)));
+  expect(live.projectUnresolved).toBeUndefined();
+  expect(live.worktree).toBeUndefined();
+
+  fs.rmSync(cwd, { recursive: true });
+  globalCache("project-info-cwd-v2").clear();
+  expect(describeCodexSession("unicode-deleted", cwd)).toMatchObject({ project: live.project, projectName: "Мої нотатки", cwd });
+});
+
+test("Codex sessions in sibling worktrees share the repository's project and name their worktree, live and deleted (#37)", () => {
+  useStateDirectory("codex-sibling-worktrees-state");
+  const repo = path.join(SANDBOX, "home", "work", "studio", "harbor");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
+  /* No origin: the repository is known by its local path alone. */
+  fs.writeFileSync(path.join(repo, ".git", "config"), "[core]\n\tbare = false\n");
+  const siblings = ["harbor-search", "harbor-export"];
+  for (const name of siblings) {
+    const admin = path.join(repo, ".git", "worktrees", name);
+    const checkout = path.join(path.dirname(repo), name);
+    fs.mkdirSync(admin, { recursive: true });
+    fs.mkdirSync(checkout);
+    fs.writeFileSync(path.join(admin, "HEAD"), `ref: refs/heads/${name}\n`);
+    fs.writeFileSync(path.join(admin, "commondir"), "../..\n");
+    fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${admin}\n`);
+  }
+  const parent = describeCodexSession("harbor", repo);
+  expect(parent).toMatchObject({ projectName: "harbor", projectRoot: repo });
+  const expected = (name: string) => ({ project: parent.project, projectName: "harbor", projectRoot: repo, worktree: name, cwd: path.join(path.dirname(repo), name) });
+  for (const name of siblings) expect(describeCodexSession(name, expected(name).cwd)).toMatchObject(expected(name));
+
+  for (const name of siblings) {
+    fs.rmSync(path.join(repo, ".git", "worktrees", name), { recursive: true });
+    fs.rmSync(expected(name).cwd, { recursive: true });
+  }
+  globalCache("project-info-cwd-v2").clear();
+  globalCache("worktree-git").clear();
+  for (const name of siblings) expect(describeCodexSession(`${name}-deleted`, expected(name).cwd)).toMatchObject(expected(name));
+});
+
+test("distinct Codex folders stay distinct projects, where their names match and where their hyphenized paths do (#37)", () => {
+  useStateDirectory("distinct-folders-state");
+  const documents = path.join(SANDBOX, "home", "Documents");
+  const sameName = ["2026-07-09", "2026-07-10"].map((day) => path.join(documents, "Codex", day, "new-chat"));
+  const sameSlug = ["Рецепти", "Подорож"].map((name) => path.join(documents, name));
+  expect(hyphenized(sameSlug[0]!)).toBe(hyphenized(sameSlug[1]!));
+  const folders = [...sameName, ...sameSlug];
+  for (const cwd of folders) fs.mkdirSync(cwd, { recursive: true });
+  const described = folders.map((cwd, index) => describeCodexSession(`distinct-${index}`, cwd));
+  expect(described.map((entry) => entry.projectName)).toEqual(["new-chat", "new-chat", "Рецепти", "Подорож"]);
+  expect(described.map((entry) => entry.cwd)).toEqual(folders);
+  expect(new Set(described.map((entry) => entry.project)).size).toBe(folders.length);
 });
 
 test("a project-state change recomputes only the overlay, never transcript metadata (#287)", () => {
@@ -590,6 +736,86 @@ test.each(["native", "Windows"])("a nested `worktrees` segment under .claude/.co
   expect(flushMode === "Windows" ? withWindowsDirectoryFlush(persist) : persist()).toBe(true);
   const codex = path.join(state, ".codex", "worktrees", "2d25", "shared-repository");
   expect(projectForCwd(codex)).toBe(identity.project);
+});
+
+test.each(["same-repository", "changed-repository"])("worktree map imports duplicate and empty keys without losing deleted checkout groupings (%s)", mode => {
+  const state = useStateDirectory(`dirty-map-${mode}`);
+  const repo = path.join(state, "repository");
+  const identity = createRepository(repo);
+  const otherRepo = path.join(state, "other-repository");
+  createRepository(otherRepo, "ssh://git@example.invalid/team/other-repository.git");
+  const checkout = path.join(state, "deleted-checkout");
+  const before = path.join(state, "deleted-before");
+  const after = path.join(state, "deleted-after");
+  const first = { repo: mode === "same-repository" ? repo : otherRepo, worktree: "old-lane" };
+  const latest = { repo, worktree: "latest-lane" };
+  const expected = {
+    [before]: { repo, worktree: "before" },
+    [checkout]: latest,
+    [after]: { repo, worktree: "after" },
+  };
+  const member = (key: string, value: unknown) => `${JSON.stringify(key)}:${JSON.stringify(value)}`;
+  const bytes = `{${[
+    member(before, expected[before]), member(checkout, first), member("", first),
+    member(after, expected[after]), member(checkout, latest), member(" \t", first),
+  ].join(",")}}`;
+  const file = path.join(state, "worktree-map.json");
+  fs.writeFileSync(file, bytes);
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // Unpromoted readers and the importer decode the same last recorded value.
+    const legacyRead = worktreeMapStore.readExisting(file);
+    const outcome = worktreeMapStore.importLegacy(file);
+    expect(legacyRead).toEqual(expected);
+    expect(outcome.state).toBe("imported");
+    expect(outcome.record.gap).toBeNull();
+    expect(outcome.record.rowCount).toBe(3);
+    expect(warning).toHaveBeenCalledWith("[state import] worktree_map skipped 2 empty keys");
+  } finally { warning.mockRestore(); }
+  expect(worktreeMapStore.read(file)).toEqual(expected);
+  expect(worktreeMapStore.importLegacy(file).state).toBe("already-imported");
+  for (const [cwd, mapping] of Object.entries(expected)) {
+    expect(fs.existsSync(cwd)).toBe(false);
+    expect(projectInfoFromCwd(path.join(cwd, "src"))).toMatchObject({ project: identity.project, ...mapping });
+  }
+  const kept = fs.readdirSync(state).filter(name => name.startsWith("worktree-map.json.imported-"));
+  expect(kept).toHaveLength(1);
+  expect(fs.readFileSync(path.join(state, kept[0]!), "utf8")).toBe(bytes);
+  worktreeMapStore.checkpointRollbackMirror(file);
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(expected);
+  const script = `const { worktreeMapStore } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../projects/persistence.ts"))});`
+    + `const { projectInfoFromCwd } = await import(${JSON.stringify(path.resolve(import.meta.dir, "describe.ts"))});`
+    + `const file=${JSON.stringify(file)};`
+    + `console.log(JSON.stringify({state:worktreeMapStore.importLegacy(file).state,map:worktreeMapStore.read(file),`
+    + `groups:${JSON.stringify(Object.keys(expected))}.map(cwd=>projectInfoFromCwd(cwd)?.project)}));`;
+  const restarted = spawnSync(process.execPath, ["-e", script], { env: { ...process.env, LLV_STATE_DIR: state }, encoding: "utf8" });
+  assertStateChildSuccess(restarted.status, restarted.stderr);
+  expect(JSON.parse(restarted.stdout)).toEqual({ state: "already-imported", map: expected, groups: Array(3).fill(identity.project) });
+});
+
+test("worktree map writers refuse empty keys before recording a live checkout or recovery", () => {
+  const state = useStateDirectory("empty-map-writer");
+  const repo = path.join(state, "repository");
+  createRepository(repo);
+  const checkout = path.join(state, "checkout");
+  fs.mkdirSync(checkout);
+  fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${path.join(repo, ".git", "worktrees", "lane")}\n`);
+  for (const cwd of ["", " \t"]) {
+    expect(recordWorktreeResolution(cwd, checkout)).toBeNull();
+    expect(() => recordRecoveredWorktrees([{ cwd: checkout, repo, worktree: "lane" }, { cwd, repo, worktree: "invalid" }]))
+      .toThrow("Worktree map key is empty");
+  }
+  const file = path.join(state, "worktree-map.json");
+  expect(fs.existsSync(path.join(state, "state.sqlite"))).toBe(false);
+  expect(recordWorktreeResolution(checkout)).toEqual({ repo, worktree: "lane" });
+  for (const cwd of ["", " \t"]) {
+    expect(() => worktreeMapStore.mutate(file, map => ({ next: { ...map, [cwd]: { repo, worktree: "invalid" } }, result: undefined })))
+      .toThrow("Worktree map key is empty");
+  }
+  const expected = { [checkout]: { repo, worktree: "lane" } };
+  expect(worktreeMapStore.read(file)).toEqual(expected);
+  worktreeMapStore.checkpointRollbackMirror(file);
+  expect(worktreeMapStore.legacyCollection(file).parse(JSON.parse(fs.readFileSync(file, "utf8")))).toEqual(expected);
 });
 
 test("Windows worktree paths survive SQLite import and a rollback mirror byte for byte", () => {
@@ -1416,4 +1642,56 @@ test("deleted worktree still groups under its parent repo after SQLite import", 
   globalCache("project-info-cwd-v2").clear();
   globalCache("worktree-git").clear();
   expect(projectInfoFromCwd(path.join(cwd, "src"))).toMatchObject({ project: identity.project, repo, worktree: "slice6-lane" });
+});
+
+
+test("deleted Codex worktree keeps its parent repository project via recorded worktree memory", () => {
+  useStateDirectory("deleted-codex-worktree-parent");
+  const base = path.join(SANDBOX, "codex-deleted-parent");
+  const repo = path.join(base, "main-repo");
+  const sessions = path.join(base, "sessions");
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (args: string[]) => {
+    const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "-C", repo, ...args], { encoding: "utf8" });
+    if (res.status !== 0) throw new Error(res.stderr);
+  };
+  git(["init", "-q", "-b", "main"]);
+  git(["commit", "--allow-empty", "-qm", "initial"]);
+  git(["remote", "add", "origin", "https://example.invalid/team/native-fixture.git"]);
+  const codexCheckout = path.join(base, ".codex", "worktrees", "f1a2", "main-repo");
+  fs.mkdirSync(path.dirname(codexCheckout), { recursive: true });
+  git(["worktree", "add", "-q", "-b", "fixture-codex", codexCheckout, "main"]);
+
+  const parent = projectInfoFromCwd(repo)!;
+  const transcript = path.join(sessions, "ag-codex-wt-1", "events.jsonl");
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, `${JSON.stringify({ type: "session.start", data: { cwd: codexCheckout } })}\n${JSON.stringify({ type: "user.message", data: { content: "hi" } })}\n`);
+
+  const liveEntry = describe("antigravity-sessions", sessions, transcript, fs.statSync(transcript));
+  expect(liveEntry.project).toBe(parent.project);
+  expect(liveEntry.projectName).toBe(parent.displayName);
+  persistWorktreeMap();
+
+  git(["worktree", "remove", "--force", codexCheckout]);
+  expect(fs.existsSync(codexCheckout)).toBe(false);
+  globalCache("project-info-cwd-v2").clear();
+  globalCache("worktree-git").clear();
+  globalCache("project-overlay-v1").clear();
+
+  const deletedEntry = describe("antigravity-sessions", sessions, transcript, fs.statSync(transcript));
+  expect(deletedEntry.project).toBe(parent.project);
+  expect(deletedEntry.projectName).toBe(parent.displayName);
+  expect(projectRootForCwd(codexCheckout)).toBe(repo);
+});
+
+test("relay media refs are excluded from catalog titles and search prompts", async () => {
+  const { conversationSearchText } = await import("./describe");
+  const ref = `media_${"a".repeat(32)}`;
+  for (const [engine, row] of [
+    ["claude", { type: "user", message: { content: `Inspect ${ref}` } }],
+    ["codex", { type: "event_msg", payload: { type: "user_message", message: `Inspect ${ref}` } }],
+  ] as const) {
+    const text = conversationSearchText(JSON.stringify(row), engine);
+    expect(text.firstPrompt).toContain("Inspect"); expect(JSON.stringify(text)).not.toContain(ref);
+  }
 });

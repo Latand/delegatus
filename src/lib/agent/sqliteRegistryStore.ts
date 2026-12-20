@@ -1,8 +1,12 @@
-import { seatViewerMcpOwner, seatViewerMcpObservation, type SeatTickConversation } from "./registry";
+import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
+import { measureRegistryRead } from "./registryReadPerformance";
+import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
+import { beginRegistryTransaction } from "./registryTransaction";
 import { observeRegistryWriter } from "./registryWriter";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
-import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
+import { nextSqliteRows, observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
+import { applySqliteMemoryMap } from "@/lib/sqliteMemoryMap";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
@@ -11,27 +15,191 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import type { Database as BunDatabase } from "bun:sqlite";
+import type { Database as BunDatabase, SQLQueryBindings } from "bun:sqlite";
 
 import { yieldToRuntime } from "@/lib/cooperative";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { databaseFileIdentity, DatabaseReplacedError, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { recordBlockingWait, type BlockingWaitCorrelation } from "@/lib/blockingWaits";
-import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { normalizeProjectOwnership, type HeldDelivery, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
+import { agentStateMetricsForStorage, type AgentProjection, type AgentStateJournal, type AgentStateMetricsRow } from "@/lib/agentState/model";
+
+/** Build the exact indexed cwd lookup used by worktree protection snapshots. */
+export function buildWorktreeProtectionLookupQuery(source: string, collection: "entries" | "conversations",
+  within: readonly string[]): { sql: string; bindings: string[] } {
+  const cwd = `json_extract(value_json,'${collection === "entries" ? "$.cwd" : "$.generations[#-1].launchProfile.cwd"}')`;
+  const branches = within.flatMap(() => [
+    `SELECT row_key,value_json,row_order FROM ${source} WHERE collection=? AND ${cwd}=?`,
+    `SELECT row_key,value_json,row_order FROM ${source} WHERE collection=? AND ${cwd}>=? AND ${cwd}<?`,
+  ]);
+  return {
+    sql: branches.length ? `${branches.join(" UNION ALL ")} ORDER BY row_order`
+      : `SELECT row_key,value_json,row_order FROM ${source} WHERE 0`,
+    bindings: within.flatMap(directory => [collection, directory, collection, directory + path.sep,
+      directory + String.fromCharCode(path.sep.charCodeAt(0) + 1)]),
+  };
+}
+
+/** Non-enumerable per-transaction accessor attached to lazy `RegistryFile` views
+ * so Antigravity `AgentProjection` rows persist in `registry_antigravity_agent_states`
+ * inside the exact same SQLite transaction as `agentStateJournal` and
+ * `agentStateMetrics`, while remaining invisible to older releases and JSON exports. */
+export const ANTIGRAVITY_AGENT_STATES_ACCESS = Symbol.for("delegatus.antigravityAgentStatesAccess");
+
+/** Non-enumerable container attached to JSON-backed `RegistryFile` views (`off`
+ * and `dual-write` modes) so Antigravity projections persist atomically inside
+ * `agent-registry.json` under top-level `antigravityAgentStates` (ignored by
+ * older releases' `normalizeRegistry`) rather than in-memory or a sidecar file. */
+export const ANTIGRAVITY_JSON_STATES = Symbol.for("delegatus.antigravityJsonStates");
+
+export interface AntigravityAgentStatesView {
+  get(subject: string): AgentProjection | undefined;
+  page(after: string, limit: number): Array<[string, AgentProjection]>;
+}
+
+export interface AntigravityAgentStatesMutable extends AntigravityAgentStatesView {
+  set(subject: string, projection: AgentProjection): void;
+  delete(subject: string): void;
+}
+
+/** Keyed view/mutator over an in-memory map used by JSON-backed registry modes (`off` / `dual-write`). */
+export function antigravityStatesHandleForRecord(
+  record: Record<string, AgentProjection>,
+): AntigravityAgentStatesMutable {
+  return {
+    get: (subject: string) => record[subject],
+    page: (after: string, limit: number) => {
+      if (limit <= 0) return [];
+      return Object.keys(record)
+        .filter((subject) => subject > after)
+        .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+        .slice(0, limit)
+        .map((subject) => [subject, record[subject]!] as [string, AgentProjection]);
+    },
+    set: (subject: string, projection: AgentProjection) => {
+      record[subject] = projection;
+    },
+    delete: (subject: string) => {
+      delete record[subject];
+    },
+  };
+}
+
+/** Persists Antigravity entries with `accountId: null` and sibling `antigravityAccountId`
+ * so prior releases (which index `quotaObservations[engine][accountId]` over only 3 engines)
+ * never throw on rollback while candidate readers restore `accountId` losslessly. */
+export function registryEntryForStorage(
+  entry: AgentRegistryEntry,
+): AgentRegistryEntry & { antigravityAccountId?: string } {
+  if (entry.key?.engine !== "antigravity" || typeof entry.accountId !== "string" || entry.accountId.length === 0) return entry;
+  return { ...entry, accountId: null, antigravityAccountId: entry.accountId };
+}
+
+/** Persists Antigravity conversation generations with `accountId: null` and sibling
+ * `antigravityAccountId` so prior releases never index `quotaObservations["antigravity"]`. */
+export function registryConversationForStorage(
+  conversation: RegistryConversation,
+): RegistryConversation {
+  if (conversation.engine !== "antigravity") return conversation;
+  if (!conversation.generations.some((generation) => typeof generation.accountId === "string" && generation.accountId.length > 0)) return conversation;
+  return {
+    ...conversation,
+    generations: conversation.generations.map((generation) =>
+      typeof generation.accountId === "string" && generation.accountId.length > 0
+        ? ({ ...generation, accountId: null, antigravityAccountId: generation.accountId } as RegistryConversation["generations"][number])
+        : generation),
+  };
+}
+
+function rowForStorage(collection: RowCollection, row: unknown): unknown {
+  if (collection === "entries") return registryEntryForStorage(row as AgentRegistryEntry);
+  if (collection === "conversations") return registryConversationForStorage(row as RegistryConversation);
+  return row;
+}
 
 import { reboundAssembledMcpGrants, rowClaimsBeyondBaselineGrant, type McpGrantPolicy } from "./mcpAllowlist";
 import { identityMaterializationFence } from "./identityMaterialization";
-import type { AgentRegistryEntry, ConversationAuthorityFacts, RegistryFile, SeatChildrenAnchor, SeatChildrenPage, SnapshotSpawnProjection, SnapshotTitleConversationProjection } from "./registry";
-import { sessionKeyId } from "./sessionKey";
-import { drainRegistryEndingChanges, endingInstant, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared } from "./registryEndings";
-import { archiveCandidates, archiveInactiveRegistryRows, installRegistryArchive } from "./registryArchive";
+import type { AgentRegistryEntry, ConversationAuthorityFacts, McpCallerRegistryRows, RegistryFile, SeatChildrenAnchor, SeatChildrenPage, SnapshotSpawnProjection, SnapshotTitleConversationProjection } from "./registry";
+import { sessionKeyId, type SessionKey } from "./sessionKey";
+import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
+import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
+import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive } from "./registryArchive";
+import { observeSupersededArchive, retirementApproval, retirementDue, RETIREMENT_CYCLE_BATCHES, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
 import { protectionConversation, protectionDelivery, protectionEntry, type WorktreeProtection } from "./worktreeProtection";
+
+/** Whether every named table, view, index and trigger exists; a plain read. */
+function sqliteObjectsExist(db: BunDatabase, names: readonly string[]): boolean {
+  const existing = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
+  return names.every(name => existing.has(name));
+}
+
+const LIVENESS_PROJECTION_OBJECTS = [
+  "registry_liveness_entries", "registry_liveness_receipts",
+  "registry_liveness_insert", "registry_liveness_update", "registry_liveness_delete",
+] as const;
+
+/** The archive schema and the triggers installed with it, in one startup transaction. */
+function installRegistryArchiveSchema(db: BunDatabase): void {
+  installRegistryArchive(db);
+  // Older normalizers omit this field. Keep active namespace authority
+  // until a current writer has proved and recorded its retirement.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS registry_signal_domain_update BEFORE UPDATE ON registry_rows
+  WHEN OLD.collection='entries'
+    AND json_type(OLD.value_json,'$.structuredHost.signalDomain')='object'
+    AND COALESCE(json_extract(OLD.value_json,'$.structuredHost.signalDomain.retired'),0)!=1
+    AND COALESCE(json_type(NEW.value_json,'$.structuredHost.signalDomain'),'missing')!='object'
+  BEGIN SELECT RAISE(ABORT,'agent signal domain metadata requires a current reader'); END`);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS registry_signal_domain_delete BEFORE DELETE ON registry_rows
+  WHEN OLD.collection='entries'
+    AND json_type(OLD.value_json,'$.structuredHost.signalDomain')='object'
+    AND COALESCE(json_extract(OLD.value_json,'$.structuredHost.signalDomain.retired'),0)!=1
+  BEGIN SELECT RAISE(ABORT,'agent signal domain metadata requires a current reader'); END`);
+}
+
+/* What a complete archive installation leaves in `sqlite_master`, read once
+   per process from an installation into an empty in-memory database: the
+   check follows the installer, whatever statements it gains, without a second
+   list of them here. */
+let archiveSchemaObjects: { names: string[]; recordsView: string } | undefined;
+
+/**
+ * Whether this database already holds everything {@link installRegistryArchiveSchema}
+ * would install, by a plain read. The installation runs in a write
+ * transaction, so a registry that is already current would otherwise take the
+ * write lock on every open to create nothing. The records view is compared by
+ * its text: the conserving form damage leaves behind is rechecked under the
+ * lock on every open, as before.
+ */
+function registryArchiveSchemaInstalled(db: BunDatabase, Database: typeof import("bun:sqlite").Database): boolean {
+  if (!archiveSchemaObjects) {
+    const empty = new Database(":memory:");
+    try {
+      empty.exec(`CREATE TABLE registry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE registry_rows (collection TEXT NOT NULL, row_key TEXT NOT NULL, value_json TEXT NOT NULL, row_order INTEGER NOT NULL, PRIMARY KEY(collection, row_key));
+        CREATE TABLE registry_grant_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, row_key TEXT NOT NULL);`);
+      const base = new Set(empty.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
+      installRegistryArchiveSchema(empty);
+      const installed = empty.query<{ name: string; sql: string | null }, []>("SELECT name, sql FROM sqlite_master").all()
+        .filter(row => !base.has(row.name) && !row.name.startsWith("sqlite_"));
+      archiveSchemaObjects = {
+        names: installed.map(row => row.name),
+        recordsView: installed.find(row => row.name === "registry_records")?.sql ?? "",
+      };
+    } finally { empty.close(); }
+  }
+  if (!sqliteObjectsExist(db, archiveSchemaObjects.names)) return false;
+  /* The installation also removes what earlier builds left: one such trigger is work for it. */
+  if (RETIRED_ENDING_TRIGGERS.some(name => sqliteObjectsExist(db, [name]))) return false;
+  return db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='view' AND name='registry_records'").get()?.sql
+    === archiveSchemaObjects.recordsView;
+}
 
 /** Startup owns these transactions. Explicit statements also pass through the
  * writer observer; Bun's transaction callback API bypasses Database.exec. */
 function withStartupTransaction<T>(db: BunDatabase, write: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
+  beginRegistryTransaction(db, true);
   try {
     const result = write();
     db.exec("COMMIT");
@@ -58,15 +226,316 @@ const registryGenerationIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_generation_identities_owner ON registry_generation_identities(conversation_id)",
 ]);
 
+/** Write-maintained host evidence. Readers never expand a conversation's JSON
+ * generations to discover either its version or its next bounded window.
+ * Triggers also cover predecessor writers and hot/archive moves. */
+function installTerminationProjection(db: BunDatabase, source: string): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS registry_termination_versions (
+      id TEXT PRIMARY KEY, engine TEXT NOT NULL, total INTEGER NOT NULL, version TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS registry_termination_generations (
+      conversation_id TEXT NOT NULL, ordinal INTEGER NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
+      entry_key TEXT NOT NULL, PRIMARY KEY(conversation_id, ordinal)
+    );
+    CREATE INDEX IF NOT EXISTS registry_termination_entry ON registry_termination_generations(entry_key);
+    CREATE INDEX IF NOT EXISTS registry_termination_conversation_entry ON registry_termination_generations(conversation_id,entry_key);
+    CREATE INDEX IF NOT EXISTS registry_termination_path ON registry_termination_generations(path);
+    CREATE TABLE IF NOT EXISTS registry_termination_paths (
+      conversation_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(path, conversation_id)
+    );
+    CREATE INDEX IF NOT EXISTS registry_termination_paths_owner ON registry_termination_paths(conversation_id);
+    CREATE TABLE IF NOT EXISTS registry_termination_entries (
+      entry_key TEXT PRIMARY KEY, path TEXT, metadata TEXT NOT NULL, survivors INTEGER NOT NULL, exits INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS registry_termination_entries_path ON registry_termination_entries(path);
+    CREATE TABLE IF NOT EXISTS registry_termination_owners (
+      ordinal INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL, entry_key TEXT NOT NULL,
+      UNIQUE(conversation_id,entry_key)
+    );
+    CREATE INDEX IF NOT EXISTS registry_termination_owners_page ON registry_termination_owners(conversation_id,ordinal);
+    CREATE INDEX IF NOT EXISTS registry_termination_owners_entry ON registry_termination_owners(entry_key);
+    CREATE TABLE IF NOT EXISTS registry_termination_identities (
+      entry_key TEXT NOT NULL, source TEXT NOT NULL, ordinal INTEGER NOT NULL, identity_json TEXT,
+      PRIMARY KEY(entry_key,source,ordinal)
+    );
+  `);
+  const refresh = (key: string) => `
+    DELETE FROM registry_termination_owners WHERE conversation_id=${key};
+    DELETE FROM registry_termination_generations WHERE conversation_id=${key};
+    DELETE FROM registry_termination_paths WHERE conversation_id=${key};
+    DELETE FROM registry_termination_versions WHERE id=${key};
+    INSERT INTO registry_termination_versions
+      SELECT row_key,json_extract(value_json,'$.engine'),json_array_length(value_json,'$.generations'),hex(randomblob(16))
+      FROM ${source} WHERE collection='conversations' AND row_key=${key};
+    INSERT INTO registry_termination_generations
+      SELECT r.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
+        json_extract(r.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
+      FROM ${source} r,json_each(r.value_json,'$.generations') g WHERE r.collection='conversations' AND r.row_key=${key};
+    INSERT INTO registry_termination_paths
+      SELECT r.row_key,p.value FROM ${source} r,json_each(r.value_json,'$.continuityPaths') p
+      WHERE r.collection='conversations' AND r.row_key=${key} ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_paths
+      SELECT conversation_id,path FROM registry_termination_generations WHERE conversation_id=${key}
+      ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_owners(conversation_id,entry_key)
+      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
+      JOIN registry_termination_entries e ON e.path=p.path
+      WHERE p.conversation_id=${key} AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
+  `;
+  const refreshEntry = (key: string) => `
+    DELETE FROM registry_termination_owners WHERE entry_key=${key};
+    DELETE FROM registry_termination_entries WHERE entry_key=${key};
+    DELETE FROM registry_termination_identities WHERE entry_key=${key};
+    INSERT INTO registry_termination_entries
+      SELECT row_key,json_extract(value_json,'$.artifactPath'),json_object(
+        'key',json_extract(value_json,'$.key'),'artifactPath',json_extract(value_json,'$.artifactPath'),
+        'status',json_extract(value_json,'$.status'),'updatedAt',json_extract(value_json,'$.updatedAt'),
+        'pendingAction',json_extract(value_json,'$.pendingAction'),
+        'paneAgent',json_extract(value_json,'$.paneAgent'),'hostExitProcess',json_extract(value_json,'$.hostExitProcess'),
+        'structuredTerminationCaptureId',json_extract(value_json,'$.structuredTerminationCaptureId'),
+        'structuredHost',json_object('process',json_extract(value_json,'$.structuredHost.process'),
+          'exitProcess',json_extract(value_json,'$.structuredHost.exitProcess'),
+          'scope',json_extract(value_json,'$.structuredHost.scope'),'memory',json_extract(value_json,'$.structuredHost.memory'),
+          'signalDomain',json_extract(value_json,'$.structuredHost.signalDomain'))),
+        COALESCE(json_array_length(value_json,'$.structuredTerminationSurvivors'),0),
+        COALESCE(json_array_length(value_json,'$.pendingHostExits'),0)
+      FROM ${source} WHERE collection='entries' AND row_key=${key};
+    INSERT INTO registry_termination_identities
+      SELECT r.row_key,'survivors',CAST(p.key AS INTEGER),p.value
+      FROM ${source} r,json_each(r.value_json,'$.structuredTerminationSurvivors') p
+      WHERE r.collection='entries' AND r.row_key=${key};
+    INSERT INTO registry_termination_identities
+      SELECT r.row_key,'exits',CAST(p.key AS INTEGER),json_extract(p.value,'$.process')
+      FROM ${source} r,json_each(r.value_json,'$.pendingHostExits') p
+      WHERE r.collection='entries' AND r.row_key=${key};
+    INSERT INTO registry_termination_owners(conversation_id,entry_key)
+      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
+      JOIN registry_termination_entries e ON e.path=p.path
+      WHERE e.entry_key=${key} AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
+  `;
+  for (const table of ["registry_rows", "registry_cold"]) for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+    const row = event === "DELETE" ? "OLD" : "NEW";
+    const trigger = `${table}_termination_${event.toLowerCase()}`;
+    db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
+    // Separate collection admission keeps a conversation write from executing
+    // entry/capture maintenance with a null key, and vice versa.
+    db.exec(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${table}
+      WHEN ${row}.collection='conversations' BEGIN ${refresh(`${row}.row_key`)} END`);
+    const entryTrigger = `${trigger}_entry`;
+    db.exec(`DROP TRIGGER IF EXISTS ${entryTrigger}`);
+    db.exec(`CREATE TRIGGER ${entryTrigger} AFTER ${event} ON ${table}
+      WHEN ${row}.collection='entries' BEGIN
+      UPDATE registry_termination_versions SET version=hex(randomblob(16)) WHERE id IN (
+        SELECT conversation_id FROM registry_termination_generations WHERE entry_key=${row}.row_key
+        UNION SELECT p.conversation_id FROM registry_termination_paths p
+          JOIN registry_termination_entries e ON e.entry_key=${row}.row_key WHERE p.path=e.path
+        UNION SELECT p.conversation_id FROM registry_termination_paths p
+          JOIN ${source} e ON e.collection='entries' AND e.row_key=${row}.row_key WHERE p.path=json_extract(e.value_json,'$.artifactPath')
+      );
+      ${refreshEntry(`${row}.row_key`)} END`);
+  }
+  // Installation is a one-time startup migration; ordinary reads only select
+  // indexed metadata and generation ordinals.
+  for (const { row_key } of db.query<{ row_key: string }, []>(`SELECT row_key FROM ${source} WHERE collection='conversations'`).all()) {
+    const quoted = `'${row_key.replaceAll("'", "''")}'`;
+    db.exec(refresh(quoted));
+  }
+  for (const { row_key } of db.query<{ row_key: string }, []>(`SELECT row_key FROM ${source} WHERE collection='entries'`).all()) {
+    db.exec(refreshEntry(`'${row_key.replaceAll("'", "''")}'`));
+  }
+  db.exec("INSERT OR REPLACE INTO registry_meta(key,value) VALUES ('termination_projection_version','4')");
+}
+
+// Termination can retain a retired signal domain, and a failed same-path
+// resume can retain its event cursor without a domain. Neither released
+// record represents custody once the process, scope and claims are cleared.
+// A failed resume can still have a recorded process exit to reconcile.
+const nativeCallerHostV1Index = "registry_caller_native_host_artifact";
+const nativeCallerHostIndex = "registry_caller_native_host_artifact_v2";
+const nativeCallerHostPath = "json_extract(value_json,'$.artifactPath')";
+const nativeCallerHostCustodyFilter = `AND NOT COALESCE((
+    json_extract(value_json,'$.status')='dead'
+    AND json_extract(value_json,'$.structuredHost.endpoint')='stdio:released'
+    AND (
+      (json_extract(value_json,'$.structuredHost.signalDomain.policyVersion')=1
+        AND json_type(value_json,'$.structuredHost.signalDomain.retired')='true')
+      OR (json_extract(value_json,'$.structuredHost.signalDomain') IS NULL
+        AND json_type(value_json,'$.structuredHost.eventCursor') IN ('integer','real')
+        AND json_extract(value_json,'$.structuredHost.eventCursor')>0
+        AND json_extract(value_json,'$.structuredHost.exitProcess') IS NULL
+        AND json_extract(value_json,'$.hostExitProcess') IS NULL
+        AND COALESCE(json_array_length(value_json,'$.pendingHostExits'),0)=0)
+    )
+    AND json_extract(value_json,'$.host') IS NULL
+    AND json_extract(value_json,'$.structuredHost.process') IS NULL
+    AND json_extract(value_json,'$.structuredHost.scope') IS NULL
+    AND json_extract(value_json,'$.structuredHost.memory.unit') IS NULL
+    AND json_extract(value_json,'$.claimOwner') IS NULL
+    AND json_extract(value_json,'$.pendingAction') IS NULL
+    AND COALESCE(json_array_length(value_json,'$.structuredTerminationSurvivors'),0)=0
+  ),0)`;
+// Keep the v1 partial index intact so rolling back to the previous release
+// still satisfies `INDEXED BY registry_caller_native_host_artifact`.
+const nativeCallerHostV1 = `collection='entries'
+  AND json_extract(value_json,'$.structuredHost.kind') IN ('codex-app-server','claude-broker','copilot-acp')
+  ${nativeCallerHostCustodyFilter}`;
+const nativeCallerHost = `collection='entries'
+  AND json_extract(value_json,'$.structuredHost.kind') IN ('codex-app-server','claude-broker','copilot-acp','antigravity-acp')
+  ${nativeCallerHostCustodyFilter}`;
+const NATIVE_CALLER_ARTIFACTS_V1_VERSION = "1";
+const NATIVE_CALLER_ARTIFACTS_REVISION = "2";
 const registryCallerIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_caller_roots_latest ON registry_caller_roots(updated_at DESC,row_order DESC)",
-  "CREATE INDEX IF NOT EXISTS registry_caller_agent_pid ON registry_rows(collection,json_extract(value_json,'$.host.agent.pid'),row_order)",
   "CREATE INDEX IF NOT EXISTS registry_caller_structured_pid ON registry_rows(collection,json_extract(value_json,'$.structuredHost.process.pid'),row_order)",
+  `CREATE INDEX IF NOT EXISTS registry_caller_exit_pid ON registry_rows(json_extract(value_json,'$.structuredHost.exitProcess.pid'))
+    WHERE collection='entries' AND json_extract(value_json,'$.structuredHost.exitProcess.pid') IS NOT NULL
+      AND (json_extract(value_json,'$.structuredHost.scope.unit') IS NOT NULL
+        OR json_extract(value_json,'$.structuredHost.memory.unit') IS NOT NULL)`,
 ]);
 
+// An oversized identity cohort cannot establish the caller. Read one extra
+// candidate to distinguish a complete result from a truncated one.
+const MCP_CALLER_CANDIDATE_LIMIT = 256;
+const NATIVE_ARTIFACT_BATCH = 64;
+const NATIVE_ARTIFACT_JOURNAL_LIMIT = 32_768;
+
+function installNativeCallerArtifacts(db: BunDatabase): void {
+  const pathFrom = (row: "OLD" | "NEW") => `json_extract(${row}.value_json,'$.artifactPath')`;
+  const eligible = (row: "OLD" | "NEW") => `COALESCE((${nativeCallerHost
+    .replaceAll("collection", `${row}.collection`).replaceAll("value_json", `${row}.value_json`)}
+    AND json_type(${row}.value_json,'$.artifactPath')='text' AND ${pathFrom(row)}<>''),0)`;
+  const add = `INSERT INTO registry_native_host_paths(path)
+    SELECT ${pathFrom("NEW")} WHERE ${eligible("NEW")} ON CONFLICT(path) DO NOTHING;`;
+  const remove = `DELETE FROM registry_native_host_paths WHERE path=${pathFrom("OLD")} AND ${eligible("OLD")}
+    AND NOT EXISTS (SELECT 1 FROM registry_rows INDEXED BY ${nativeCallerHostIndex}
+      WHERE ${nativeCallerHost} AND ${nativeCallerHostPath}=${pathFrom("OLD")});`;
+  const hadV1 = db.query<{ value: string }, []>(
+    "SELECT value FROM registry_meta WHERE key='native_caller_artifacts_version'",
+  ).get()?.value === NATIVE_CALLER_ARTIFACTS_V1_VERSION;
+  const backfill = `INSERT OR IGNORE INTO registry_native_host_paths
+    SELECT DISTINCT ${nativeCallerHostPath} FROM registry_rows INDEXED BY ${nativeCallerHostIndex}
+    WHERE ${nativeCallerHost} AND json_type(value_json,'$.artifactPath')='text' AND ${nativeCallerHostPath}<>'';`;
+  const triggers = `
+    CREATE TRIGGER registry_native_host_paths_insert AFTER INSERT ON registry_rows WHEN ${eligible("NEW")} BEGIN ${add} END;
+    CREATE TRIGGER registry_native_host_paths_delete AFTER DELETE ON registry_rows WHEN ${eligible("OLD")} BEGIN ${remove} END;
+    CREATE TRIGGER registry_native_host_paths_update AFTER UPDATE ON registry_rows
+      WHEN (${eligible("OLD")} OR ${eligible("NEW")})
+        AND (${pathFrom("OLD")} IS NOT ${pathFrom("NEW")} OR ${eligible("OLD")} IS NOT ${eligible("NEW")})
+      BEGIN ${remove} ${add} END;
+    ${["INSERT", "DELETE"].map(event => `CREATE TRIGGER registry_native_host_path_changes_${event.toLowerCase()}
+      AFTER ${event} ON registry_native_host_paths BEGIN
+        INSERT INTO registry_native_host_path_changes(path) VALUES (${event === "INSERT" ? "NEW" : "OLD"}.path);
+        DELETE FROM registry_native_host_path_changes WHERE seq <= last_insert_rowid()-${NATIVE_ARTIFACT_JOURNAL_LIMIT};
+      END;`).join("\n")}
+  `;
+  // Keep native_caller_artifacts_version='1' untouched for rollback safety:
+  // the previous release checks `!== '1'` and runs non-IF-NOT-EXISTS DDL.
+  // Track this schema revision separately under native_caller_artifacts_revision.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS ${nativeCallerHostV1Index} ON registry_rows(${nativeCallerHostPath}) WHERE ${nativeCallerHostV1};
+    CREATE INDEX IF NOT EXISTS ${nativeCallerHostIndex} ON registry_rows(${nativeCallerHostPath}) WHERE ${nativeCallerHost};
+    CREATE TABLE IF NOT EXISTS registry_native_host_paths (path TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS registry_native_host_path_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL);
+    DROP TRIGGER IF EXISTS registry_native_host_paths_insert;
+    DROP TRIGGER IF EXISTS registry_native_host_paths_delete;
+    DROP TRIGGER IF EXISTS registry_native_host_paths_update;
+    DROP TRIGGER IF EXISTS registry_native_host_path_changes_insert;
+    DROP TRIGGER IF EXISTS registry_native_host_path_changes_delete;
+    ${hadV1 ? `${triggers}\n${backfill}` : `${backfill}\n${triggers}`}
+    INSERT INTO registry_meta(key,value) VALUES ('native_caller_artifacts_version','${NATIVE_CALLER_ARTIFACTS_V1_VERSION}')
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+    INSERT INTO registry_meta(key,value) VALUES ('native_caller_artifacts_revision','${NATIVE_CALLER_ARTIFACTS_REVISION}')
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+  `);
+}
+
+type NativeArtifactRead = { index: NativeCallerArtifacts; after: string | null; sequence: number };
+
+/** State and recipient are equality seeks before the keyset bound and LIMIT. */
+export function openDeliverySelection(conversationId: string, state: string, after: string, limit: number) {
+  return { sql: `SELECT row_key FROM registry_rows INDEXED BY registry_open_delivery_page
+    WHERE collection='heldDeliveries' AND json_extract(value_json,'$.conversationId')=?
+      AND json_extract(value_json,'$.state')=? AND row_key>? ORDER BY row_key LIMIT ?`,
+    values: [conversationId, state, after, limit] as (string | number)[] };
+}
+
+type Admission = Pick<HeldDelivery, "id" | "createdAt" | "admissionSeq">;
+
+/** Separate ranges let SQLite seek past both terminal history and later
+    admissions. Ties retain the JavaScript comparator's legacy locale order. */
+export function deliveryPredecessorSelections(conversationId: string, delivery: HeldDelivery) {
+  const prefix = `SELECT row_key, json_extract(value_json,'$.id') AS id,
+    json_extract(value_json,'$.createdAt') AS createdAt,
+    json_extract(value_json,'$.admissionSeq') AS admissionSeq
+    FROM registry_rows INDEXED BY registry_delivery_claim
+    WHERE collection='heldDeliveries' AND json_extract(value_json,'$.conversationId')=?
+      AND json_extract(value_json,'$.state')='assigned' AND json_extract(value_json,'$.generationId')=?
+      AND json_extract(value_json,'$.admissionSeq')`;
+  const values = [conversationId, delivery.generationId!] as (string | number)[];
+  return delivery.admissionSeq === undefined
+    ? [{ sql: prefix + " IS NULL", values }]
+    : [{ sql: prefix + " IS NULL", values },
+      { sql: prefix + " < ?", values: [...values, delivery.admissionSeq] },
+      { sql: prefix + " = ?", values: [...values, delivery.admissionSeq] }];
+}
+
+// Keep the turn state in the leading equality keys so SQLite can prefer this
+// covering index to the general collection/row_order index.
+const carrierTurn = "json_extract(value_json,'$.turn.state')";
+const busyCarrierRows = `collection='conversations' AND ${carrierTurn}='busy'`;
+const carrierColumns = {
+  engine: "json_extract(value_json,'$.engine')",
+  accountId: "json_extract(value_json,'$.generations[#-1].accountId')",
+  path: "json_extract(value_json,'$.generations[#-1].path')",
+  ownershipProject: "json_extract(value_json,'$.projectOwnership.project')",
+  ownershipSource: "json_extract(value_json,'$.projectOwnership.source')",
+  project: "json_extract(value_json,'$.generations[#-1].launchProfile.project')",
+  cwd: "json_extract(value_json,'$.generations[#-1].launchProfile.cwd')",
+};
+const carrierSelect = Object.entries(carrierColumns).map(([name, expr]) => `${expr} AS ${name}`).join(",");
+const receiptState = "json_extract(value_json,'$.state')";
+const pendingOperatorLaunch = "collection='receipts' AND json_extract(value_json,'$.operatorLaunchWake.state')='pending'";
+const operatorLaunchWakeOrder = "json_extract(value_json,'$.createdAt'), row_key";
+const launchSetupRows = `collection='receipts' AND (
+  (COALESCE(${receiptState},'') NOT IN ('completed','failed','conflicted')
+    AND json_extract(value_json,'$.admissionOwner') IS NOT NULL)
+  OR (${receiptState}='failed' AND json_extract(value_json,'$.hostSetup.cleanupConfirmed')=1
+    AND json_extract(value_json,'$.admissionOwner') IS NOT NULL)
+  OR (json_extract(value_json,'$.key') IS NULL
+    AND json_extract(value_json,'$.hostSetup.cleanupConfirmed') IS NOT 1
+    AND (json_extract(value_json,'$.hostSetup.phase')='executing'
+      OR json_extract(value_json,'$.hostSetup.execPermitGranted')=1
+      OR json_array_length(value_json,'$.hostSetup.processes')>0))
+)`;
+const registryLaunchSetupIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS registry_launch_setup_by_key_v3 ON registry_rows(row_key) WHERE ${launchSetupRows}`,
+]);
 const registryRowIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS registry_busy_carriers ON registry_rows(collection,${carrierTurn},row_order,row_key,${Object.values(carrierColumns).join(",")}) WHERE ${busyCarrierRows}`,
   "CREATE INDEX IF NOT EXISTS registry_rows_collection_order ON registry_rows(collection, row_order)",
+  "CREATE INDEX IF NOT EXISTS registry_entries_cwd ON registry_rows(collection,json_extract(value_json,'$.cwd'),row_order)",
+  "CREATE INDEX IF NOT EXISTS registry_conversations_launch_cwd ON registry_rows(collection,json_extract(value_json,'$.generations[#-1].launchProfile.cwd'),row_order)",
+  "CREATE INDEX IF NOT EXISTS registry_state_page ON registry_rows(collection,json_extract(value_json,'$.state'),row_key)",
+  "CREATE INDEX IF NOT EXISTS registry_migration_page ON registry_rows(collection,json_extract(value_json,'$.migration.phase'),row_key)",
+  "CREATE INDEX IF NOT EXISTS registry_delivery_claim ON registry_rows(json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.state'),json_extract(value_json,'$.generationId'),json_extract(value_json,'$.admissionSeq'),json_extract(value_json,'$.createdAt'),json_extract(value_json,'$.id'),row_key) WHERE collection='heldDeliveries'",
+  "CREATE INDEX IF NOT EXISTS registry_receipt_claim_owner ON registry_rows(collection,json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.engine'),json_extract(value_json,'$.state'),row_order)",
+  "CREATE INDEX IF NOT EXISTS registry_pending_delivery_owner_origin ON registry_rows(json_extract(value_json,'$.conversationId'),row_order) WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL",
+  "CREATE INDEX IF NOT EXISTS registry_pending_delivery_owner_runtime ON registry_rows(json_extract(value_json,'$.runtimeConversationId'),row_order) WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL",
+  "CREATE INDEX IF NOT EXISTS registry_open_delivery_page ON registry_rows(collection,json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.state'),row_key)",
+  "CREATE INDEX IF NOT EXISTS registry_migration_intent_phase ON registry_rows(collection,json_extract(value_json,'$.migration.intentId'),json_extract(value_json,'$.migration.phase'),row_order)",
+  "CREATE INDEX IF NOT EXISTS registry_migration_intent_custody ON registry_rows(collection,json_extract(value_json,'$.migration.intentId'),CASE WHEN json_extract(value_json,'$.migration.phase') IN ('committed','rolled-back','failed-recoverable') THEN 'terminal' ELSE 'pending' END,row_order)",
   "CREATE INDEX IF NOT EXISTS registry_seat_children_order ON registry_rows(json_extract(value_json, '$.parentConversationId'), row_order) WHERE collection = 'lineageEdges' AND json_extract(value_json, '$.source') = 'viewer-spawn'",
+  "CREATE INDEX IF NOT EXISTS registry_agent_state_journal_subject_order ON registry_rows(json_extract(value_json,'$.subject'),json_extract(value_json,'$.at') DESC,row_order DESC) WHERE collection='agentStateJournal'",
+]);
+// Archive expression indexes are created after the archive schema transaction.
+// Keeping them here lets an existing database acquire each index in its own
+// implicit SQLite transaction, after open has completed.
+const registryArchiveCwdIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS registry_archive_entries_cwd ON registry_archive(collection,json_extract(value_json,'$.cwd'),row_order)",
+  "CREATE INDEX IF NOT EXISTS registry_archive_conversations_launch_cwd ON registry_archive(collection,json_extract(value_json,'$.generations[#-1].launchProfile.cwd'),row_order)",
 ]);
 const registryLivenessIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_liveness_receipts_order ON registry_liveness_receipts(row_order)",
@@ -74,6 +543,10 @@ const registryLivenessIndexes = declaredIndexes([
 ]);
 const registryConversationPathIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_conversation_paths_owner ON registry_conversation_paths(conversation_id)",
+  "CREATE INDEX IF NOT EXISTS registry_conversation_paths_session_suffix ON registry_conversation_paths(lower(substr(path,-42,36)),conversation_id)",
+]);
+const registryInventoryIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS registry_inventory_alias_children ON registry_rows(json_extract(value_json,'$'),row_key) WHERE collection='conversationAliases'",
 ]);
 const registryEvidenceIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_lookup_evidence_launchId ON registry_rows(collection, json_extract(value_json, '$.evidence.launchId'), row_order)",
@@ -85,11 +558,15 @@ const registryFailureRepairIndexes = declaredIndexes([
 const DEFERRED_LOOKUP_INDEXES = new Set([
   "clientMessageId",
   "launchId", "requestDigest", "supersedes.conversationId", "structuredHost.kind",
-  "parentConversationId", "launchProfile.parentConversationId", "pendingSpawnCapability.operationId",
+  "parentConversationId", "launchProfile.parentConversationId", "pendingSpawnCapability.operationId", "runtimeConversationId",
 ]);
-function registryLookupIndexes(): ReturnType<typeof declaredIndexes> {
+// Readers sharing a database with a pre-archive writer must not build the
+// newer expression indexes before its serving owner runs the migration.
+const LEGACY_LOOKUP_FIELDS = new Set(["conversationId", "artifactPath", "command.operationId", "alias"]);
+function registryLookupIndexes(allowMigration: boolean): ReturnType<typeof declaredIndexes> {
   return declaredIndexes(Object.entries(LOOKUP_PATHS)
-    .filter(([field]) => !DEFERRED_LOOKUP_INDEXES.has(field))
+    .filter(([field]) => allowMigration || LEGACY_LOOKUP_FIELDS.has(field))
+    .filter(([field]) => field !== "custodyState" && field !== "migration.custodyState" && !DEFERRED_LOOKUP_INDEXES.has(field))
     .map(([field, jsonPath]) => `CREATE INDEX IF NOT EXISTS registry_lookup_${field.replaceAll(".", "_")} ON registry_rows(collection, json_extract(value_json, '${jsonPath}'), row_order)${field === "alias" ? " WHERE collection = 'conversationAliases'" : ""}`));
 }
 
@@ -103,7 +580,28 @@ export function failedLaunchRepairQuery(legacy: boolean): string {
     ORDER BY row_order LIMIT ?`;
 }
 
+/** One attempt's original operation and its handshake retries, by client id.
+    A single predicate joining the equality and sixteen patterns with OR named
+    no index, so SQLite read every receipt body for each call: 19,882 receipts
+    and 158 MB on a long-lived registry, about 250 ms, once per closed lane
+    copy. The equality seeks the client-id index, and the patterns walk only
+    the index range of handshake retries. */
+export function pipelineSpawnHistorySelection(base: string): { sql: string; values: string[] } {
+  // Spawn keys are clipped at 128 characters. Account for each possible
+  // safe-integer width before choosing the surviving base suffix.
+  const prefix = "handshake_retry_";
+  const patterns = Array.from({ length: 16 }, (_, index) => prefix + "[0-9]".repeat(index + 1)
+    + `_${base}`.slice(0, 128 - prefix.length - index - 1));
+  const id = "json_extract(value_json,'$.clientAttemptId')";
+  // Every pattern starts with the prefix and a digit; ":" follows "9".
+  return { sql: `SELECT row_key FROM registry_rows WHERE collection='receipts' AND ${id}=?
+    UNION ALL SELECT row_key FROM registry_rows WHERE collection='receipts' AND ${id}>=? AND ${id}<?
+      AND (${patterns.map(() => `${id} GLOB ?`).join(" OR ")})
+    LIMIT 129`, values: [base, `${prefix}0`, `${prefix}:`, ...patterns] };
+}
+
 const ROW_COLLECTIONS = [
+  "agentStates", "agentStateJournal", "agentStateMetrics",
   "entries",
   "receipts",
   "lineageEdges",
@@ -119,6 +617,7 @@ const ROW_COLLECTIONS = [
 ] as const satisfies ReadonlyArray<keyof RegistryFile>;
 
 const META_FIELDS = [
+  "_jsonStoreId",
   "importedResumePanes",
   "legacyResumePanes",
   "identityMigrations",
@@ -133,22 +632,37 @@ const ROW_COLLECTION_KEYS: ReadonlySet<string> = new Set(ROW_COLLECTIONS);
 /** The rows whose MCP grant lists a complete load decides from other rows. */
 const READER_GRANT_COLLECTIONS: ReadonlySet<RowCollection> = new Set(["entries", "receipts", "conversations"]);
 type LookupValue = string | readonly string[];
-export type RegistryKeyFilter = { field: "clientMessageId" | "launchId" | "parentConversationId" | "launchProfile.parentConversationId" | "pendingSpawnCapability.operationId" | "conversationId" | "artifactPath" | "command.operationId" | "deliveryId" | "alias" | "clientAttemptId" | "spawnCapabilityDigest" | "pendingSpawnCapability.digest" | "state" | "status" | "key.sessionId" | "requestDigest" | "supersedes.conversationId" | "structuredHost.kind"; value: LookupValue };
+export type RegistryKeyFilter = { field: "engine" | "migration.custodyState" | "migration.phase" | "migration.intentId" | "clientMessageId" | "launchId" | "parentConversationId" | "launchProfile.parentConversationId" | "pendingSpawnCapability.operationId" | "conversationId" | "runtimeConversationId" | "artifactPath" | "command.operationId" | "deliveryId" | "alias" | "clientAttemptId" | "spawnCapabilityDigest" | "pendingSpawnCapability.digest" | "state" | "status" | "key.sessionId" | "requestDigest" | "supersedes.conversationId" | "structuredHost.kind" | "custodyState"; value: LookupValue };
 type LookupField = RegistryKeyFilter["field"];
-const LOOKUP_PATHS: Record<LookupField, string> = { clientMessageId: "$.clientMessageId", launchId: "$.launchId", parentConversationId: "$.parentConversationId", "launchProfile.parentConversationId": "$.launchProfile.parentConversationId", "pendingSpawnCapability.operationId": "$.pendingSpawnCapability.operationId", conversationId: "$.conversationId", artifactPath: "$.artifactPath", "command.operationId": "$.command.operationId", deliveryId: "$.deliveryId", alias: "$", clientAttemptId: "$.clientAttemptId", spawnCapabilityDigest: "$.spawnCapabilityDigest", "pendingSpawnCapability.digest": "$.pendingSpawnCapability.digest", state: "$.state", status: "$.status", "key.sessionId": "$.key.sessionId", requestDigest: "$.requestDigest", "supersedes.conversationId": "$.supersedes.conversationId", "structuredHost.kind": "$.structuredHost.kind" };
-type KeyedReader = (collection: RowCollection, field: LookupField, value: LookupValue) => string[];
+const LOOKUP_PATHS: Record<LookupField, string> = { engine: "$.engine", "migration.custodyState": "$.migration.phase", "migration.phase": "$.migration.phase", "migration.intentId": "$.migration.intentId", custodyState: "$.terminalState", clientMessageId: "$.clientMessageId", launchId: "$.launchId", parentConversationId: "$.parentConversationId", "launchProfile.parentConversationId": "$.launchProfile.parentConversationId", "pendingSpawnCapability.operationId": "$.pendingSpawnCapability.operationId", conversationId: "$.conversationId", runtimeConversationId: "$.runtimeConversationId", artifactPath: "$.artifactPath", "command.operationId": "$.command.operationId", deliveryId: "$.deliveryId", alias: "$", clientAttemptId: "$.clientAttemptId", spawnCapabilityDigest: "$.spawnCapabilityDigest", "pendingSpawnCapability.digest": "$.pendingSpawnCapability.digest", state: "$.state", status: "$.status", "key.sessionId": "$.key.sessionId", requestDigest: "$.requestDigest", "supersedes.conversationId": "$.supersedes.conversationId", "structuredHost.kind": "$.structuredHost.kind" };
+function lookupSql(field: LookupField): string {
+  if (field === "custodyState") return "CASE WHEN json_extract(value_json,'$.terminalState') IS NULL THEN 'pending' ELSE 'terminal' END";
+  if (field === "migration.custodyState") return "CASE WHEN json_extract(value_json,'$.migration.phase') IN ('committed','rolled-back','failed-recoverable') THEN 'terminal' ELSE 'pending' END";
+  return `json_extract(value_json,'${LOOKUP_PATHS[field]}')`;
+}
+
+type KeyedReader = (collection: RowCollection, field: LookupField, value: LookupValue, hotOnly?: boolean) => string[];
 type BoundedKeyReader = (collection: RowCollection, filters: readonly { field: LookupField; value: LookupValue }[], limit: number) => string[];
 type ProjectionReader = (collection: RowCollection, projector: RegistryRowProjector<RowCollection, unknown>) => Array<[string, unknown]>;
+type RetiredHostSelection = { keys: string[]; overflow: boolean; assertCurrent?: () => void };
+
 interface RegistryFileReaders {
   keyed: WeakMap<object, KeyedReader>;
   bounded: WeakMap<object, BoundedKeyReader>;
+  deliveryPredecessor?: WeakMap<object, (identities: readonly string[], delivery: HeldDelivery) => boolean>;
+  openDelivery?: WeakMap<object, (conversationId: string, states: readonly string[], after: string, limit: number) => string[]>;
+  page?: WeakMap<object, (collection: RowCollection, after: string, limit: number, filter?: RegistryKeyFilter) => string[]>;
   path: WeakMap<object, (path: string) => string[]>;
   entryKey: WeakMap<RegistryFile, (entryKey: string) => string[]>;
   coldKey: WeakMap<RegistryFile, (collection: RowCollection) => ReadonlySet<string> | undefined>;
   endedOwner: WeakMap<RegistryFile, (since: string, page?: { limit: number; after?: string }) => string[]>;
-  startupSelection: WeakMap<RegistryFile, () => boolean>;
+  startupSelection: WeakMap<RegistryFile, () => StartupSelectionProof | null>;
   projection: WeakMap<object, ProjectionReader>;
   liveness: WeakMap<RegistryFile, () => { entries: AgentRegistryEntry[]; receipts: RegistryFile["receipts"][string][] }>;
+  retiredHosts?: WeakMap<object, (limit: number, cutBoundary?: string) => RetiredHostSelection>;
+  structuredProcess?: WeakMap<object, (pids: readonly number[]) => boolean>;
+  latestAgentStateJournal?: WeakMap<object, (subject: string) => AgentStateJournal | undefined>;
+  jsonAgentStateJournalBySubject?: WeakMap<object, Map<string, AgentStateJournal>>;
 }
 /* Next standalone evaluates instrumentation and route handlers in separate
    bundle realms, each with its own copy of this module, while the process
@@ -161,10 +675,14 @@ interface RegistryFileReaders {
    registry itself does. */
 const readerState = process as typeof process & { __llvRegistryFileReaders?: RegistryFileReaders };
 const fileReaders = readerState.__llvRegistryFileReaders ??= {
-  keyed: new WeakMap(), bounded: new WeakMap(), path: new WeakMap(), entryKey: new WeakMap(), coldKey: new WeakMap(), endedOwner: new WeakMap(), startupSelection: new WeakMap(), projection: new WeakMap(), liveness: new WeakMap(),
+  keyed: new WeakMap(), bounded: new WeakMap(), path: new WeakMap(), entryKey: new WeakMap(), coldKey: new WeakMap(), endedOwner: new WeakMap(), startupSelection: new WeakMap(), projection: new WeakMap(), liveness: new WeakMap(), retiredHosts: new WeakMap(),
 };
 const keyedReaders = fileReaders.keyed;
 const boundedReaders = fileReaders.bounded;
+const retiredHostReaders = fileReaders.retiredHosts ??= new WeakMap();
+const deliveryPredecessorReaders = fileReaders.deliveryPredecessor ??= new WeakMap();
+const openDeliveryReaders = fileReaders.openDelivery ??= new WeakMap();
+const pageReaders = fileReaders.page ??= new WeakMap();
 const pathReaders = fileReaders.path;
 const entryKeyReaders = fileReaders.entryKey;
 const coldKeyReaders = fileReaders.coldKey;
@@ -172,6 +690,80 @@ const endedOwnerReaders = fileReaders.endedOwner;
 const startupSelectionReaders = fileReaders.startupSelection ??= new WeakMap();
 const projectionReaders = fileReaders.projection;
 const livenessReaders = fileReaders.liveness;
+const structuredProcessReaders = fileReaders.structuredProcess ??= new WeakMap();
+const latestAgentStateJournalReaders = fileReaders.latestAgentStateJournal ??= new WeakMap();
+const jsonAgentStateJournalIndexes = fileReaders.jsonAgentStateJournalBySubject ??= new WeakMap();
+
+function isLaterJournalRowInWriteOrder(candidate: AgentStateJournal, current: AgentStateJournal | undefined): boolean {
+  // Among equal-millisecond transitions, write order (JSON insertion position
+  // / SQLite `row_order`) decides — never lexicographical `id` hash suffix.
+  return !current || candidate.at >= current.at;
+}
+
+/** Attach a prebuilt per-subject latest-journal index for a JSON-loaded
+ * `agentStateJournal` record so hot-path lookups never rescan the collection. */
+export function attachAgentStateJournalSubjectIndex(
+  journal: Record<string, AgentStateJournal>,
+  index: Map<string, AgentStateJournal>,
+): void {
+  jsonAgentStateJournalIndexes.set(journal, index);
+}
+
+/** Maintain the JSON per-subject latest-journal index in O(1) on append.
+ * No-op for SQLite proxy collections (which use the SQLite index directly). */
+export function noteAgentStateJournalRow(
+  journal: Record<string, AgentStateJournal>,
+  row: AgentStateJournal,
+): void {
+  const index = jsonAgentStateJournalIndexes.get(journal);
+  if (!index) return;
+  if (isLaterJournalRowInWriteOrder(row, index.get(row.subject))) index.set(row.subject, row);
+}
+
+/** Maintain the JSON per-subject latest-journal index in O(1) when pruning the
+ * oldest journal entry. No-op for SQLite proxy collections (avoids extra reads). */
+export function removeAgentStateJournalRowFromIndex(
+  journal: Record<string, AgentStateJournal>,
+  key: string,
+): void {
+  const index = jsonAgentStateJournalIndexes.get(journal);
+  if (!index) return;
+  const existing = journal[key];
+  if (existing && index.get(existing.subject)?.id === key) {
+    // Rare case: the single oldest entry in a >16,384-row journal was also this
+    // subject's latest entry; invalidate so any remaining equal-timestamp entry
+    // for that subject is still discoverable on next lookup.
+    jsonAgentStateJournalIndexes.delete(journal);
+  }
+}
+
+/** Point lookup of the newest `agentStateJournal` row for one exact `subject`.
+ * Uses `registry_agent_state_journal_subject_order` (`ORDER BY at DESC, row_order DESC LIMIT 1`)
+ * in SQLite mode and a per-subject `Map` built once per collection in JSON mode. */
+export function registryLatestAgentStateJournalBySubject(
+  file: RegistryFile,
+  subject: string,
+): AgentStateJournal | undefined {
+  const reader = latestAgentStateJournalReaders.get(file);
+  if (reader) return reader(subject);
+  let index = jsonAgentStateJournalIndexes.get(file.agentStateJournal);
+  if (!index) {
+    index = new Map<string, AgentStateJournal>();
+    for (const row of Object.values(file.agentStateJournal)) {
+      if (isLaterJournalRowInWriteOrder(row, index.get(row.subject))) index.set(row.subject, row);
+    }
+    jsonAgentStateJournalIndexes.set(file.agentStateJournal, index);
+  }
+  return index.get(subject);
+}
+
+/** An extant process slot, including scope custody on a terminal row, belongs
+ * to registered host recovery. Never seize it through orphan discovery. */
+export function registryHasStructuredProcess(file: RegistryFile, pids: readonly number[]): boolean {
+  // A caller without a keyed view cannot prove vacancy within the sweep's
+  // bound. Leave custody with the registry until an indexed read is available.
+  return structuredProcessReaders.get(file)?.(pids) ?? true;
+}
 
 /**
  * A narrow, immutable reading of every row of one collection (#2761).
@@ -188,6 +780,16 @@ export interface RegistryRowProjector<C extends RowCollection, T> {
   readonly id: string;
   readonly collection: C;
   project(row: RegistryFile[C][string]): T;
+}
+
+/** Bounded ordered keys. The SQLite path reads only primary-key cells. */
+export function registryCollectionPage(file: RegistryFile, collection: RowCollection, after = "", limit = 32, filter?: RegistryKeyFilter): string[] {
+  const bounded = Math.max(1, Math.min(256, limit));
+  const reader = pageReaders.get(file);
+  if (reader) return reader(collection, after, bounded, filter);
+  const values = filter && (typeof filter.value === "string" ? [filter.value] : filter.value);
+  return Object.keys(file[collection]).filter(key => key > after
+    && (!filter || values!.includes(lookupValue(file[collection][key], filter.field) as string))).sort().slice(0, bounded);
 }
 
 /** Every row of the projector's collection, in collection order, projected. */
@@ -231,6 +833,45 @@ function finishSteps<T>(steps: Generator<void, T>): T {
   let next = steps.next();
   while (!next.done) next = steps.next();
   return next.value;
+}
+
+/** One archived row of a view: its key, the immutable version it holds and
+ * that version's place in its collection. */
+type ColdHeader = { collection: RowCollection; row_key: string; archive_id: number; row_order: number };
+
+/** The archived rows a journal replay found changed since the last view: the
+ * keys whose kept version no longer stands and the versions that stand now. */
+type ColdMappingDelta = { removed: Map<RowCollection, Set<string>>; added: ColdHeader[]; ownersChanged: boolean };
+
+/** Rows one measured header read returns. A header measured alone spent more
+ * in its two measurements than in SQLite: the keys of 20,000 rows took 91 ms
+ * a row at a time. */
+const HEADER_BATCH_ROWS = 1024;
+
+/** Bound each payload read by row count and by accumulated JSON text. */
+function* payloadBatches<Row extends { value_json: string }>(rows: IterableIterator<Row>): Generator<Row[]> {
+  try {
+    for (;;) {
+      let chars = 0;
+      const batch = nextSqliteRows(rows, 16, row => (chars += row.value_json.length) >= 16_384);
+      if (!batch.length) return;
+      yield batch;
+    }
+  } finally { rows.return?.(); }
+}
+
+/** Every row of one open statement, a measured batch for each step. The
+ * statement is finished when the read ends, is refused or is abandoned. */
+function* headerRowSteps<Row>(rows: IterableIterator<Row>): Generator<void, Row[]> {
+  const read: Row[] = [];
+  try {
+    for (;;) {
+      const batch = performanceSpans.sync("registry.headers", () => nextSqliteRows(rows, HEADER_BATCH_ROWS), HEADER_BATCH_ROWS);
+      for (const row of batch) read.push(row);
+      yield;
+      if (batch.length < HEADER_BATCH_ROWS) return read;
+    }
+  } finally { rows.return?.(); }
 }
 
 /** Native sorts see at most 128 headers. Merge copying also yields every 128
@@ -281,6 +922,8 @@ class RegistryReaderViews {
     const frozen = this.own(Object.freeze(view)) as unknown as RegistryFile;
     const keyed = keyedReaders.get(file);
     if (keyed) keyedReaders.set(frozen, keyed);
+    const page = pageReaders.get(file);
+    if (page) pageReaders.set(frozen, page);
     const bounded = boundedReaders.get(file);
     if (bounded) boundedReaders.set(frozen, bounded);
     const paths = pathReaders.get(file);
@@ -289,6 +932,10 @@ class RegistryReaderViews {
     if (entryKeys) entryKeyReaders.set(frozen, entryKeys);
     const projections = projectionReaders.get(file);
     if (projections) projectionReaders.set(frozen, projections);
+    const retiredHosts = retiredHostReaders.get(file);
+    if (retiredHosts) retiredHostReaders.set(frozen, retiredHosts);
+    const latestJournal = latestAgentStateJournalReaders.get(file);
+    if (latestJournal) latestAgentStateJournalReaders.set(frozen, latestJournal);
     return frozen;
   }
 
@@ -354,6 +1001,24 @@ export function registryLivenessRows(file: RegistryFile): { entries: AgentRegist
   return read ? read() : { entries: Object.values(file.entries ?? {}), receipts: Object.values(file.receipts ?? {}) };
 }
 
+/** Bounded retired-host candidates for deploy-cut reconciliation. SQLite
+ * selects keys before registry payloads are decoded, so unrelated terminal
+ * history does not add work to a census. The extra row makes overflow explicit. */
+export function registryRetiredHostRows(file: RegistryFile, limit: number, cutBoundary?: string): { entries: AgentRegistryEntry[]; overflow: boolean } {
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("retired host limit must be positive");
+  const reader = retiredHostReaders.get(file);
+  const selected: RetiredHostSelection = reader ? reader(limit, cutBoundary) : (() => {
+    const cutoff = cutBoundary && Number.isFinite(Date.parse(cutBoundary)) ? cutBoundary : "";
+    const entries = Object.entries(file.entries).filter(([, entry]) => entry.hostExitProcess != null
+      && typeof entry.updatedAt === "string" && entry.updatedAt >= cutoff)
+      .slice(0, limit + 1);
+    return { keys: entries.map(([key]) => key), overflow: entries.length > limit };
+  })();
+  const entries = selected.keys.slice(0, limit).map(key => file.entries[key]!).filter(Boolean);
+  selected.assertCurrent?.();
+  return { entries, overflow: selected.overflow };
+}
+
 /** Whether this view can select rows without expanding the whole collection. */
 export function registryHasLookupIndex(file: object): boolean {
   return keyedReaders.has(file);
@@ -361,6 +1026,36 @@ export function registryHasLookupIndex(file: object): boolean {
 
 export function registryKeysMatching<C extends RowCollection>(file: Pick<RegistryFile, C>, collection: C, field: LookupField, value: LookupValue): string[] {
   return keyedReaders.get(file)?.(collection, field, value) ?? Object.entries(file[collection] ?? {}).filter(([, row]) => (typeof value === "string" ? [value] : value).includes(lookupValue(row, field) as string)).map(([key]) => key);
+}
+
+/** Indexed selection against the hot rows of this immutable view. */
+export function registryHotKeysMatching(file: RegistryFile, ...[collection, field, value]:
+  | ["entries", "structuredHost.kind", LookupValue]
+  | ["heldDeliveries", "state", LookupValue]
+  | ["deliveryOperationOwners", "custodyState", "pending"]
+): string[] {
+  const cold = coldKeyReaders.get(file)?.(collection);
+  const indexed = coldKeyReaders.has(file) ? keyedReaders.get(file)?.(collection, field, value, true) : undefined;
+  return (indexed ?? registryKeysMatching(file, collection, field, value)).filter(key => !cold?.has(key));
+}
+
+/** A separate seek for each state keeps settled history outside the scan.
+ * Each state contributes at most one page before the caller merges it. */
+export function registryOpenDeliveryKeys(file: RegistryFile, conversationId: string, states: readonly string[], after: string, limit: number): string[] {
+  const reader = openDeliveryReaders.get(file);
+  if (reader) return reader(conversationId, states, after, limit);
+  return registryKeysMatching(file, "heldDeliveries", "conversationId", conversationId)
+    .filter(key => key > after && states.includes(file.heldDeliveries[key]!.state)).sort().slice(0, limit);
+}
+
+/** Claims share the writer's view, including changes made earlier in its
+    transaction. No retained payload is loaded to establish admission order. */
+export function registryHasDeliveryPredecessor(file: RegistryFile, identities: readonly string[], delivery: HeldDelivery): boolean {
+  const reader = deliveryPredecessorReaders.get(file);
+  if (reader) return reader(identities, delivery);
+  return Object.values(file.heldDeliveries).some(other => other.id !== delivery.id
+    && other.state === "assigned" && other.generationId === delivery.generationId
+    && identities.includes(other.conversationId) && compareDeliveryAdmission(other, delivery) < 0);
 }
 
 /** Select at most `limit` row keys before creating a result array or reading
@@ -392,6 +1087,11 @@ export function registryKeysMatchingBounded<C extends RowCollection>(
 
 function lookupValue(row: unknown, field: LookupField): unknown {
   if (field === "alias") return row;
+  if (field === "migration.custodyState") {
+    const phase = (row as { migration?: { phase?: string } })?.migration?.phase;
+    return phase && ["committed", "rolled-back", "failed-recoverable"].includes(phase) ? "terminal" : "pending";
+  }
+  if (field === "custodyState") return (row as { terminalState?: unknown } | null)?.terminalState == null ? "pending" : "terminal";
   return field.split(".").reduce<unknown>((value, part) => value && typeof value === "object" ? (value as Record<string, unknown>)[part] : undefined, row);
 }
 
@@ -435,7 +1135,7 @@ export function hotRegistryRows<C extends RowCollection>(file: RegistryFile, col
   const rows = file[collection] as Record<string, RegistryFile[C][string]>;
   const cold = coldKeyReaders.get(file)?.(collection);
   if (!cold?.size) return Object.entries(rows);
-  return Object.keys(rows).flatMap((key) => cold.has(key) ? [] : [[key, rows[key]!] as [string, RegistryFile[C][string]]]);
+  return (mergedKeysOf(rows) ?? Object.keys(rows)).flatMap((key) => cold.has(key) ? [] : [[key, rows[key]!] as [string, RegistryFile[C][string]]]);
 }
 
 /**
@@ -456,10 +1156,27 @@ export function archivedOwnersEndedSince(file: RegistryFile, since: string, page
     Unrelated host progress does not change a selection. A missing or capped
     journal proves nothing, so the caller must prepare another view. */
 export function registryStartupSelectionUnchanged(file: RegistryFile): boolean | undefined {
+  const proof = registryStartupSelectionProof(file);
+  return proof === undefined ? undefined : proof?.changes.length === 0;
+}
+
+const startupSelectionCollections = ["entries", "conversations", "receipts", "memberships", "conversationAliases"] as const;
+type StartupSelectionChange = { collection: typeof startupSelectionCollections[number]; key: string };
+type StartupSelectionProof = {
+  identity: string | null;
+  revision: number;
+  changes: StartupSelectionChange[];
+  /** Decode only the membership payloads already read at this journal cut.
+      A changed key absent from the result was deleted. */
+  membershipRows?: () => RegistryFile["memberships"];
+};
+
+/** Deltas against an immutable selection, at the returned journal revision.
+    Null means the change journal cannot prove the delta. */
+export function registryStartupSelectionProof(file: RegistryFile): StartupSelectionProof | null | undefined {
   return startupSelectionReaders.get(file)?.();
 }
 
-const startupSelectionCollections = new Set(["entries", "conversations", "receipts", "memberships", "conversationAliases"]);
 function startupSelectionFacts(collection: string, row: unknown): string {
   if (row === undefined) return "absent";
   if (collection === "memberships" || collection === "conversationAliases") return JSON.stringify(row);
@@ -468,12 +1185,28 @@ function startupSelectionFacts(collection: string, row: unknown): string {
     const host = value.structuredHost as { kind?: unknown } | null;
     const legacyHost = value.host as { kind?: unknown } | null;
     const key = value.key as { engine?: unknown; sessionId?: unknown } | null;
-    return JSON.stringify([host?.kind, legacyHost?.kind, key?.engine, key?.sessionId]);
+    return JSON.stringify([host?.kind, legacyHost?.kind, key?.engine, key?.sessionId, value.artifactPath]);
   }
   if (collection === "conversations") return JSON.stringify([value.id, value.engine,
-    (value.generations as Array<{ id: unknown }> | undefined)?.map(generation => generation.id)]);
+    (value.generations as Array<{ id: unknown; path: unknown }> | undefined)?.map(generation => [generation.id, generation.path])]);
   const pending = ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"].includes(String(value.state));
   return JSON.stringify(pending ? [value.conversationId] : []);
+}
+
+/** JSON snapshots are immutable and have no change journal. Compare the
+    inputs shared with the SQLite proof before reusing a startup projection. */
+export function registryStartupSnapshotChanges(previous: RegistryFile, current: RegistryFile): StartupSelectionChange[] {
+  const changes: StartupSelectionChange[] = [];
+  for (const collection of startupSelectionCollections) {
+    const before = previous[collection] as Record<string, unknown>;
+    const after = current[collection] as Record<string, unknown>;
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (before[key] !== after[key] && startupSelectionFacts(collection, before[key]) !== startupSelectionFacts(collection, after[key])) {
+        changes.push({ collection, key });
+      }
+    }
+  }
+  return changes;
 }
 
 /** Whether entry-key lookups on this file read the generation identity index. */
@@ -497,10 +1230,96 @@ const conversationPathSql = (records: string) => `SELECT conversation_id FROM (
     Retained conversations, entries, receipts and deliveries of a long-running
     installation fit; operation owners, the largest payloads, stay per commit. */
 const COLD_STABLE_ROW_BYTES = 48 * 1024 * 1024;
+const PROCESSLESS_ARCHIVE_ENTRY_LIMIT = 2048;
+
+/** Distinct journalled rows a preparation replays on the published reader in
+    one synchronous step. A row change is a keyed read and one normalization;
+    the replay folds repeated changes to one row into one. */
+const PREPARED_REPLAY_CHANGES = 256;
+/** Journal entries a replay may walk to find those rows. Agent state, its
+    metrics and the revision rewrite the same few rows about ten times a
+    second, so 30 s between preparations journal some 300 entries on a few
+    dozen rows; refusing on the entry count sent each such preparation
+    through a whole load of every hot row. */
+const PREPARED_REPLAY_JOURNAL_ENTRIES = 4_096;
+/** Journal entries a published reader replays in bounded slices when the
+    synchronous replay above refuses (more distinct rows, or an archived
+    version moved). Its work scales with the rows named, as the synchronous
+    replay's does; a whole preparation instead re-reads, re-parses and
+    re-normalizes every hot row, which is what kept the idle Viewer busy when
+    a controller rewrote a few hundred rows at once. A longer gap, a trimmed
+    journal or a replaced file takes the whole preparation. */
+const SLICED_REPLAY_JOURNAL_ENTRIES = 65_536;
 
 type StoredRow = { collection: string; row_key: string; value_json: string; row_order: number };
+export type SpawnMarkerBackup = {
+  name: string;
+  revision: number;
+  row(collection: RowCollection, key: string): string | null;
+};
+
+type SpawnMarkerRepair = { key: string; launchId: string; backup: SpawnMarkerBackup };
+type SpawnMarkerImage = { value_json: string; row_order: number };
+type SpawnMarkerJournal = {
+  backup: string;
+  backupRevision: number;
+  revision: number;
+  rows: { collection: RowCollection; key: string; before: SpawnMarkerImage | null; after: SpawnMarkerImage | null }[];
+  meta: { key: (typeof META_FIELDS)[number]; before: string | null; after: string | null }[];
+};
+export class SpawnMarkerBackupChangedError extends Error {}
+const spawnMarkerJournalKey = (launchId: string) => `spawn_marker_settlement:${launchId}`;
+
+const recoveryIndexes = [
+  ...["heldDeliveries", "deliveryOperationOwners"].flatMap(collection => [
+    [`registry_lookup_clientMessageId_${collection}`, "registry_rows", "clientMessageId", collection],
+    [`registry_archive_clientMessageId_${collection}`, "registry_archive", "clientMessageId", collection],
+    [`registry_lookup_clientMessageId_conversationId_${collection}`, "registry_rows", "clientMessageId", collection, "conversationId"],
+  ]),
+  ["registry_lookup_launchId", "registry_rows", "launchId", "receipts"],
+  ["registry_archive_launchId", "registry_archive", "launchId", "receipts"],
+  ["registry_lookup_parentConversationId", "registry_rows", "parentConversationId", "receipts"],
+  ["registry_lookup_launchProfile_parentConversationId", "registry_rows", "launchProfile.parentConversationId", "receipts"],
+  ["registry_lookup_pendingSpawnCapability_operationId", "registry_rows", "pendingSpawnCapability.operationId", "receipts"],
+  ["registry_archive_launchProfile_parentConversationId", "registry_archive", "launchProfile.parentConversationId", "receipts"],
+  ["registry_archive_pendingSpawnCapability_operationId", "registry_archive", "pendingSpawnCapability.operationId", "receipts"],
+  ["registry_archive_pendingSpawnCapability_digest", "registry_archive", "pendingSpawnCapability.digest", "receipts"],
+  ["registry_lookup_requestDigest", "registry_rows", "requestDigest", "receipts"],
+  ["registry_lookup_supersedes_conversationId", "registry_rows", "supersedes.conversationId", "receipts"],
+  ["registry_archive_request_digest", "registry_archive", "requestDigest", "receipts"],
+  ["registry_archive_supersedes", "registry_archive", "supersedes.conversationId", "receipts"],
+  ["registry_lookup_structuredHost_kind", "registry_rows", "structuredHost.kind", "entries"],
+  ["registry_archive_structured_host_kind", "registry_archive", "structuredHost.kind", "entries"],
+] as [string, string, string, string, string?][];
+
+const recoveryIndexNames = recoveryIndexes.map(([name]) => name);
+export function registryRecoveryIndexCount(db: BunDatabase): number {
+  return db.query<{ count: number }, string[]>(`SELECT COUNT(*) AS count FROM sqlite_master
+    WHERE type='index' AND name IN (${recoveryIndexNames.map(() => "?").join(",")})`).get(...recoveryIndexNames)!.count;
+}
+
+export const STARTUP_FALLBACK_WATERMARK = "startup_fallback_watermark";
+export type StartupFallbackSweep = {
+  registry: string | null;
+  journal: string | null;
+  previous: string | null;
+  archiveId: number;
+  keys: string[];
+};
+
 type MetaRow = { key: string; value: string };
-type CachedRow = { valueJson: string; parsed: unknown };
+/** `written` orders cache writes, so a whole reload knows which entries
+    another reader or a commit added while it ran. */
+type CachedRow = { valueJson: string; parsed: unknown; written: number };
+let rowCacheWrites = 0;
+/* A cached parse is shared by every snapshot and reader that reads the same
+   stored JSON, so nothing may change it in place. Tests freeze each one: a
+   write through any path that reaches a cached parse throws there, which is
+   the proof the shared cache relies on. Production skips the walk. */
+const FREEZE_CACHED_ROW_PARSES = process.env.NODE_ENV === "test";
+function cachedRowParse(parsed: unknown): unknown {
+  return FREEZE_CACHED_ROW_PARSES ? deepFreeze(parsed) : parsed;
+}
 
 /** Per grant-bearing row, the stored JSON it was decided from and the MCP lists
     the assembled decision left on it: one for an entry or a receipt, one per
@@ -708,9 +1527,10 @@ function applyRecordedGrantDecision(
 }
 
 interface RegistryChanges {
-  rows: Map<RowCollection, Set<string>>;
+  rows: Map<RowCollection, Map<string, string | null>>;
   meta: Set<(typeof META_FIELDS)[number]>;
   order: Set<RowCollection>;
+  antigravityStates: Map<string, string | null>;
 }
 
 export interface SqliteRegistrySnapshot {
@@ -757,6 +1577,8 @@ export interface SqliteRegistryStoreOptions {
       no file-mode changes. A preview uses it to see the registry without
       performing any of a writer's startup work. */
   readOnly?: boolean;
+  /** One-shot checkout maintenance on an already initialized registry. */
+  existingWriter?: boolean;
   /** The serving session route opens under async admission and prepares its
       first cold-key projection cooperatively before reading. */
   deferColdKeyInitialization?: boolean;
@@ -773,8 +1595,15 @@ export interface SqliteRegistryStoreOptions {
   onCreditGuardChange?(): void;
   onSnapshotLoad?(): void;
   onRowPayloadRead?(collection: RowCollection, count: number): void;
+  /** Test observer for the exact SQL used by the bounded cwd protection read. */
+  onWorktreeProtectionQuery?(collection: "entries" | "conversations", sql: string, bindings: readonly (string | null)[]): void;
   onRowPayloadParse?(collection: RowCollection, count: number): void;
   onRevisionQuery?(): void;
+  /** False keeps no parse of hot rows between reads (see `parseRow`). A
+      process that reads the registry seldom and replays the journal between
+      reads gains nothing from the cache and holds every hot row's stored
+      JSON and its parse for its lifetime. Default true. */
+  retainRowParses?: boolean;
   /** Test seam for the hard ceiling; production uses two attempts. */
   maxMutationAttempts?: number;
   /** Test seam for the writer-acquisition deadline: the clock it is measured
@@ -809,6 +1638,15 @@ declare const DECIDED: unique symbol;
 export type DecidedRegistryFile = RegistryFile & { readonly [DECIDED]: true };
 
 type StampedSnapshot = SqliteRegistrySnapshot & { stamp: string };
+/** One sliced journal replay and its outcome once its steps are exhausted. */
+type SliceReplay = {
+  steps: Generator<void, StampedSnapshot | null>;
+  /** Set while a step runs, so a read reached from inside it cannot re-enter. */
+  running: boolean;
+  done: boolean;
+  result: StampedSnapshot | null;
+  error?: unknown;
+};
 
 /** Mutable snapshots own their changes. Accessors defer copying a row until
     the caller reads it; JSON serialization and structuredClone still read a
@@ -876,6 +1714,80 @@ function mergedWriterRows(
   });
 }
 
+/** The key list of one merged collection and the frozen object that carries
+    it. Views with the same keys in the same order share one, whichever store
+    built them. The object gets its accessors, one per key, the first time a
+    caller asks for keys or descriptors; a keyed read never needs them. A new
+    list takes over the accessor functions of an earlier complete list. */
+type MergedKeyShape = {
+  keys: readonly string[];
+  target: Record<string, unknown>;
+  /** Set once every key has its accessor and the object is closed. */
+  getters: Map<string, () => unknown> | null;
+  /** Until then, the accessor functions of an earlier complete list. */
+  inherited: ReadonlyMap<string, () => unknown> | null;
+};
+/** Returned by an archived-row read for a key the collection does not archive. */
+const NOT_ARCHIVED: unique symbol = Symbol("not archived");
+const NO_ARCHIVED_IDS: ReadonlyMap<string, number> = new Map();
+/** The archived rows of one merged collection, with no function and no
+    descriptor per row: each key's immutable version, the grant lists the
+    decision pinned on versions that claim more than the baseline, and for
+    operation owners those synthesized from archived deliveries (operation id
+    to delivery id). `read` answers {@link NOT_ARCHIVED} for any other key. */
+type ArchivedRows = {
+  readonly ids: ReadonlyMap<string, number>;
+  readonly synthetic: ReadonlyMap<string, string> | null;
+  readonly read: (key: string, view: object) => unknown;
+};
+/** What the shared accessors of a merged collection read for one view. */
+type MergedRows = { archived: ArchivedRows; rows: Record<string, unknown>; keys: readonly string[] };
+const mergedRows = new WeakMap<object, MergedRows>();
+/** The deliveries and store stamp an operation owner of one view reads against. */
+type OwnerView = { deliveries: { read: () => RegistryFile["heldDeliveries"] }; stamp: string };
+type OwnerDependency = { operationId: string; deliveryId: string; version: number | null };
+
+// An archived delivery has an immutable version. Absence is stable too
+// (null), but a hot delivery (undefined) must be read in its own snapshot.
+function ownerDeliveryVersion(view: OwnerView, id: string): number | null | undefined {
+  const deliveries = view.deliveries.read();
+  const version = mergedRows.get(deliveries)?.archived.ids.get(id);
+  if (version !== undefined) return version;
+  return id in deliveries ? undefined : null;
+}
+
+const ownerViews = new WeakMap<object, OwnerView>();
+type MergedArchiveReader = (() => Record<string, unknown>) & { primeSteps: () => Generator<void> };
+
+function readMergedRow(view: object, key: string): unknown {
+  const state = mergedRows.get(view);
+  if (!state) throw new TypeError("registry row accessor read outside its collection");
+  const archived = state.archived.read(key, view);
+  return archived === NOT_ARCHIVED ? state.rows[key] : archived;
+}
+
+function archivedHas(archived: ArchivedRows, key: string): boolean {
+  return archived.ids.has(key) || archived.synthetic?.has(key) === true;
+}
+
+/** The archived keys in archive order, then the synthesized owners. */
+function* archivedKeys(archived: ArchivedRows): Generator<string> {
+  yield* archived.ids.keys();
+  if (archived.synthetic) for (const key of archived.synthetic.keys()) if (!archived.ids.has(key)) yield key;
+}
+
+/** The keys of a merged collection in its order, read without giving the
+    collection its accessors; undefined for any other object. */
+function mergedKeysOf(collection: object): readonly string[] | undefined {
+  return mergedRows.get(collection)?.keys;
+}
+
+function ownerViewOf(collection: object): OwnerView {
+  const view = ownerViews.get(collection);
+  if (!view) throw new TypeError("registry operation owner read outside its collection");
+  return view;
+}
+
 interface LazyRegistrySnapshot extends SqliteRegistrySnapshot {
   file: DecidedRegistryFile;
   changes(): RegistryChanges;
@@ -933,15 +1845,39 @@ function trackMutableJson<T>(
   return proxy as T;
 }
 
+export interface RegistrySnapshotPreparationOptions {
+  recoveryIndexes?: boolean;
+  onSlice?: () => void;
+}
+
+export interface NativeCallerArtifactPreparationOptions {
+  waitUntilReady?: boolean;
+  onSlice?: () => void;
+}
+
 export class SqliteAgentRegistryStore {
   private readonly db: BunDatabase;
+  private nativeArtifactRead: NativeArtifactRead | null = null;
   /** One prepared snapshot owner, on its own read connection. The writer's
       keyed transactions remain available while it yields. */
   private preparedReader: SqliteAgentRegistryStore | null = null;
   /** The one shared preparation. Each caller waits under its own signal; the
       work itself stops only after every caller waiting on it has stopped, so
       an expired background reader cannot cancel startup's unexpired one. */
-  private preparingReader: { run: Promise<SqliteRegistrySnapshot>; abort: AbortController; waiters: number } | null = null;
+  private preparingReader: {
+    run: Promise<SqliteRegistrySnapshot>;
+    abort: AbortController;
+    waiters: number;
+    progressListeners: Set<() => void>;
+    /** Set while the published reader replays the journal in slices. */
+    sliced?: true;
+  } | null = null;
+  /** A journal replay this published reader runs in bounded slices
+      (`startSliceReplay`). It holds one read transaction and changes the
+      reader's bookkeeping as it goes, so every synchronous entry into the
+      reader finishes it first (`finishSliceReplay`): no read ever sees a
+      half-applied replay, and no second replay interleaves with it. */
+  private sliceReplay: SliceReplay | null = null;
   private closed = false;
   /** Used while the wrapper retires a replaced inode, letting issued cold
       snapshots finish against their still-open reader connection. */
@@ -958,12 +1894,19 @@ export class SqliteAgentRegistryStore {
   private readonly writerClock: () => number;
   /** Set while {@link withWriter} holds an open write transaction for the next {@link mutate}. */
   private writerHeld = false;
-  private mutationBatch = false;
+  private mutationBatch: false | "ordinary" | "inventory" = false;
   private onSnapshotLoad: (() => void) | undefined;
   private onRowPayloadRead: ((collection: RowCollection, count: number) => void) | undefined;
+  private readonly onWorktreeProtectionQuery: SqliteRegistryStoreOptions["onWorktreeProtectionQuery"];
   private onRowPayloadParse: ((collection: RowCollection, count: number) => void) | undefined;
   private onRevisionQuery: (() => void) | undefined;
-  private readonly rowCache = new Map<RowCollection, Map<string, CachedRow>>();
+  /** Parsed hot rows by stored JSON. One map is shared by the writer store and
+      every reader it prepares (`startReaderPreparation`): an entry is the parse
+      of exactly the JSON it is keyed with, so it holds for any snapshot that
+      reads that JSON, and cached parses are never changed in place (frozen
+      under test, see `parseRow`). */
+  private rowCache = new Map<RowCollection, Map<string, CachedRow>>();
+  private cwdIndexesPreparation: Promise<void> | null = null;
   private revisionCache: { signature: string; revision: number } | null = null;
   /** Stamped like the grant record: a complete snapshot is only ever handed
       out again over exactly the database it was loaded from. */
@@ -979,14 +1922,15 @@ export class SqliteAgentRegistryStore {
   private writerSnapshotStarted = false;
   private snapshotChangeId = 0;
   private readOnlyHotFile: RegistryFile | null = null;
-  private readonly coldReaderRows = new MeasuredCache<number, { stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
+  private readonly coldReaderRows = new MeasuredCache<string, { key: string; stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
   /** Normalized archived rows whose reading depends on nothing but their
-      immutable version and, for a grant-bearing row, the decision pinned on
-      it. They outlive commits, which the stamped cache above cannot: one
+      immutable version and the pinned grant decision or delivery version.
+      They outlive commits, which the stamped cache above cannot: one
       writer committing every few dozen milliseconds left every pass over the
       history parsing all of it again (#2761). Bounded by stored bytes. */
   private coldStable = {
-    rows: new MeasuredCache<number, { identity: string | null; pinned: (string[] | undefined)[] | undefined; row: unknown; bytes: number }>("cold-stable", "agent/sqliteRegistryStore", entry => entry.bytes * 2, "source-utf16"),
+    limit: COLD_STABLE_ROW_BYTES,
+    rows: new MeasuredCache<string, { identity: string | null; pinned: (string[] | undefined)[] | undefined; owner?: OwnerDependency; row: unknown; bytes: number }>("cold-stable", "agent/sqliteRegistryStore", entry => entry.bytes, "source-utf16"),
     bytes: 0,
   };
   /** Immutable grant/operation projections only, never archived payloads.
@@ -1003,31 +1947,42 @@ export class SqliteAgentRegistryStore {
       grant decisions are all unchanged (#2761). */
   private coldViewCache: {
     signature: string;
-    headers: readonly { collection: RowCollection; row_key: string; archive_id: number }[];
+    headers: readonly ColdHeader[];
     /** Derived from `headers` once: keys and version ids per collection. */
     coldKeys: Map<RowCollection, Set<string>>;
     coldIds: Map<RowCollection, Map<string, number>>;
     /** The headers of each collection, in archive order. */
-    grouped: Map<RowCollection, { collection: RowCollection; row_key: string; archive_id: number }[]>;
+    grouped: Map<RowCollection, ColdHeader[]>;
     /** Per collection, which archive versions it holds: a mapping change in
         one collection leaves the others' built views reusable. */
     coldSignatures: Map<RowCollection, string>;
     forgets: number;
     /** Operation owners synthesized from archived deliveries that no stored owner names. */
     syntheticOwners: Map<string, string>;
+    /** Immutable hot collections used to build this generation's row maps. */
+    hotSources: Map<RowCollection, object>;
     /** `built` yields the merged collection, making it on first use when only
-        its hot rows changed; `cold` is the accessors of its archived rows,
+        its hot rows changed; `cold` is the reader of its archived rows,
         carried from build to build while its versions and decisions stand. */
     collections: Map<RowCollection, {
       hot: Map<string, unknown>; deliveries?: Map<string, unknown>; synthetic: string;
-      built: () => Record<string, unknown>; cold?: Map<string, PropertyDescriptor>;
+      built: () => Record<string, unknown>; cold?: ArchivedRows;
+      /** The stored key order the collection was built with. */
+      order?: readonly string[];
     }>;
   } | null = null;
+  /** The key list each merged collection was last made with, for the next
+      build to share. It holds no view and no database state, so the writer
+      and every prepared reader share one: a new reader's first view, and the
+      writer's after a preparation, take over the accessors already made. */
+  private mergedShapes = new Map<RowCollection, MergedKeyShape>();
   /** Counts forgotten cold grant decisions; a change rebuilds the grant-bearing collections. */
   private coldGrantForgets = 0;
-  /** Per projector, its result for each current archived version. */
-  private readonly coldRowProjectionResults = new Map<string, Map<number, unknown>>();
+  /** Per projector and version, results normalized under each mapped key. */
+  private readonly coldRowProjectionResults = new Map<string, Map<number, ReadonlyMap<string, { value: unknown } | null>>>();
   private coldGrantCursor: { changeId: number; stamp: string } | null = null;
+  private processlessArchiveEntries = new Map<string, number>();
+  private processlessArchiveSchemaVersion: number | null = null;
   private coldKeys = new Set<string>();
   private coldKeysStamp = "";
   /** The change journal position the cold key set was read at; 0 forces a full read. */
@@ -1035,6 +1990,8 @@ export class SqliteAgentRegistryStore {
   private changesReady = false;
   /** Whether this connection's file has the ending change queue; read on first use. */
   private endingQueueReady: boolean | undefined;
+  /** Whether `registry_antigravity_agent_states` exists in this connection's DB. */
+  private antigravityStatesTableReady: boolean | undefined;
   private recordsSource = "registry_rows";
   private readonly localRows = new Map<string, { dataVersion: string; valueJson: string | null }>();
   /** Frozen copies of rows for the shared view. Keyed by what a row was
@@ -1047,6 +2004,7 @@ export class SqliteAgentRegistryStore {
       sixty such rows cost startup half a minute of blocked event loop. */
   private grantDecisions: GrantDecisions | null = null;
   private grantJournalReady = false;
+  private pendingDeliveryOwnerOriginIndexReady = false;
   /* What each hot row's grant decision read: the rows and the identity
      lookups that attested to it, absent ones included. A refresh after another
      writer's commit decides again only the rows a journalled change can reach
@@ -1104,15 +2062,24 @@ export class SqliteAgentRegistryStore {
     this.writerClock = options.writerClock ?? (() => performance.now());
     this.onSnapshotLoad = options.onSnapshotLoad;
     this.onRowPayloadRead = options.onRowPayloadRead;
+    this.onWorktreeProtectionQuery = options.onWorktreeProtectionQuery;
     this.onRowPayloadParse = options.onRowPayloadParse;
     this.onRevisionQuery = options.onRevisionQuery;
     this.mcpGrantPolicy = options.mcpGrantPolicy;
-    if (options.readOnly) {
+    if (options.readOnly || options.existingWriter) {
       /* Bound to the file at its name like the writer below, so a preview
          held across a fallback restore reads the registry that now carries it. */
       this.db = openCurrentDatabase(filename, () => {
-        const db = observeSqlite(new Database(filename, { readonly: true, strict: true }), "registry");
+        const db = observeSqlite(new Database(filename, options.existingWriter
+          ? { readwrite: true, create: false, strict: true }
+          : { readonly: true, strict: true }), "registry");
         db.exec("PRAGMA busy_timeout = 0");
+        if (options.existingWriter) {
+          db.exec("PRAGMA synchronous = FULL");
+          db.exec("PRAGMA foreign_keys = ON");
+          return observeRegistryWriter(db, filename);
+        }
+        applySqliteMemoryMap(db);
         return db;
       }, { reopened: (db, previous) => this.onDatabaseReopened(db, previous) });
       try {
@@ -1121,7 +2088,9 @@ export class SqliteAgentRegistryStore {
         this.recordsSource = this.db.query("SELECT 1 FROM sqlite_master WHERE name='registry_records'").get() ? "registry_records" : "registry_rows";
         this.changesReady = Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE name='registry_changes'").get());
         this.endingQueueReady = undefined;
+        this.antigravityStatesTableReady = undefined;
         this.grantJournalReady = Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_grant_changes'").get());
+        this.pendingDeliveryOwnerOriginIndexReady = Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'registry_pending_delivery_owner_origin'").get());
         this.generationIdentitiesReady = this.generationIdentitiesInstalled(this.db);
         return;
       } catch (error) { this.db.close(); throw error; }
@@ -1131,7 +2100,16 @@ export class SqliteAgentRegistryStore {
     this.db = openCurrentDatabase(filename, () => {
       const db = observeRegistryWriter(observeSqlite(new Database(filename, { create: true, strict: true }), "registry"), filename);
       try {
-        db.exec(`PRAGMA busy_timeout = ${options.deferColdKeyInitialization ? 0 : 5000}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA auto_vacuum = INCREMENTAL;`);
+        db.exec(`PRAGMA busy_timeout = ${options.deferColdKeyInitialization ? 0 : 5000};`);
+        /* An existing registry is opened without asking for its write lock
+           (docs/design/viewer-stalls-root-cause.md, section 4.3): a process
+           that started while another writer held the lock failed after the
+           busy timeout before it could read one row. Setting `auto_vacuum`
+           opens a write transaction, and on a database that already has
+           tables it changes nothing, so only a new database is given it. */
+        const existing = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_meta'").get());
+        db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON;${existing ? "" : " PRAGMA auto_vacuum = INCREMENTAL;"}`);
+        applySqliteMemoryMap(db);
         db.exec(`
         CREATE TABLE IF NOT EXISTS registry_meta (
           key TEXT PRIMARY KEY,
@@ -1145,6 +2123,15 @@ export class SqliteAgentRegistryStore {
           PRIMARY KEY(collection, row_key)
         );
         `);
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'registry_legatus_reserve'").get()) {
+          for (const sql of legatusReservationSchema) db.exec(sql);
+        }
+        // The current connection may reopen a database restored from a
+        // predecessor that had no launch-setup index.
+        if (options.allowArchiveMigration !== false) registryLaunchSetupIndexes.install(db, path.dirname(filename));
+        if (options.allowArchiveMigration !== false) db.exec(
+          `CREATE INDEX IF NOT EXISTS registry_operator_launch_wakes ON registry_rows(${operatorLaunchWakeOrder}) WHERE ${pendingOperatorLaunch}`,
+        );
         // A restored pre-upgrade database can arrive under a held connection.
         // Install the journal on each connection, including one opened after a
         // file replacement, before any mutation can use it.
@@ -1167,24 +2154,9 @@ export class SqliteAgentRegistryStore {
           INSERT INTO registry_grant_changes(collection, row_key) VALUES (OLD.collection, OLD.row_key);
         END;
         `);
-        if (options.allowArchiveMigration !== false) {
+        if (options.allowArchiveMigration !== false && !registryArchiveSchemaInstalled(db, Database)) {
           assertStateStartupMutation(path.dirname(filename),"agent registry archive schema");
-          withStartupTransaction(db, () => {
-            installRegistryArchive(db);
-            // Older normalizers omit this field. Keep active namespace authority
-            // until a current writer has proved and recorded its retirement.
-            db.exec(`CREATE TRIGGER IF NOT EXISTS registry_signal_domain_update BEFORE UPDATE ON registry_rows
-            WHEN OLD.collection='entries'
-              AND json_type(OLD.value_json,'$.structuredHost.signalDomain')='object'
-              AND COALESCE(json_extract(OLD.value_json,'$.structuredHost.signalDomain.retired'),0)!=1
-              AND COALESCE(json_type(NEW.value_json,'$.structuredHost.signalDomain'),'missing')!='object'
-            BEGIN SELECT RAISE(ABORT,'agent signal domain metadata requires a current reader'); END`);
-            db.exec(`CREATE TRIGGER IF NOT EXISTS registry_signal_domain_delete BEFORE DELETE ON registry_rows
-            WHEN OLD.collection='entries'
-              AND json_type(OLD.value_json,'$.structuredHost.signalDomain')='object'
-              AND COALESCE(json_extract(OLD.value_json,'$.structuredHost.signalDomain.retired'),0)!=1
-            BEGIN SELECT RAISE(ABORT,'agent signal domain metadata requires a current reader'); END`);
-          });
+          withStartupTransaction(db, () => installRegistryArchiveSchema(db));
         }
         return db;
       } catch (error) {
@@ -1196,6 +2168,7 @@ export class SqliteAgentRegistryStore {
     this.grantJournalReady = true;
     this.changesReady = Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE name='registry_changes'").get());
     this.endingQueueReady = undefined;
+    this.antigravityStatesTableReady = undefined;
     this.recordsSource = this.changesReady ? "registry_records" : "registry_rows";
     const columns = this.db.query<{ name: string }, []>("PRAGMA table_info(registry_rows)").all();
     if (!columns.some((column) => column.name === "row_order")) {
@@ -1212,17 +2185,23 @@ export class SqliteAgentRegistryStore {
       ]);
     }
     registryRowIndexes.install(this.db, path.dirname(filename));
+    this.pendingDeliveryOwnerOriginIndexReady = Boolean(this.db.query(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'registry_pending_delivery_owner_origin'",
+    ).get());
     // Recovery indexes are prepared separately with a yield between each
     // build; the remaining constructor indexes share the startup fence.
-    registryLookupIndexes().install(this.db, path.dirname(filename));
+    registryLookupIndexes(options.allowArchiveMigration !== false).install(this.db, path.dirname(filename));
     /* A receipt's grant decision selects the lineage edges its launch created.
        The archive indexes that field; without the hot half each decision parsed
        every edge, about 6 ms apiece over a retained registry (#2761). */
-    registryEvidenceIndexes.install(this.db, path.dirname(filename));
+    if (options.allowArchiveMigration !== false) registryEvidenceIndexes.install(this.db, path.dirname(filename));
     const livenessProjectionReady = this.meta("liveness_projection_version") === "2";
+    /* An installed projection at the current version needs nothing, and a
+       transaction that would create nothing still takes the write lock. */
+    const livenessInstalled = livenessProjectionReady && sqliteObjectsExist(this.db, LIVENESS_PROJECTION_OBJECTS);
     // Replace the previous predicates and backfill under one startup lock.
     // A dead host can still own a scope after its live process is cleared.
-    this.runAtomically([
+    if (!livenessInstalled) this.runAtomically([
       `CREATE TABLE IF NOT EXISTS registry_liveness_entries (
         row_key TEXT PRIMARY KEY, row_order INTEGER NOT NULL
       )`,
@@ -1309,6 +2288,7 @@ export class SqliteAgentRegistryStore {
       );
     `);
     registryConversationPathIndexes.install(this.db, path.dirname(filename));
+    registryInventoryIndexes.install(this.db, path.dirname(filename));
     // The outer UPSERT's conflict policy overrides a trigger's OR IGNORE.
     // Explicit UPSERT clauses keep overlapping generation/continuity paths
     // harmless, including writes from a predecessor release during handover.
@@ -1380,19 +2360,87 @@ export class SqliteAgentRegistryStore {
     if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_generation_identities'").get()) {
       registryGenerationIndexes.install(this.db, path.dirname(filename));
     }
+    if (options.allowArchiveMigration !== false && this.meta("termination_projection_version") !== "4") {
+      assertStateStartupMutation(path.dirname(filename), "agent registry termination projection");
+      withStartupTransaction(this.db, () => installTerminationProjection(this.db, this.recordsSource));
+    }
     this.generationIdentitiesReady = this.generationIdentitiesInstalled(this.db);
     this.secureFiles();
-    this.importFirstBoot(options.initialSnapshot, options.verifyImport);
-    if (options.allowArchiveMigration !== false) this.prepareCallerIndexes();
+    /* The import decides again under its own write lock; an imported
+       registry never becomes unimported, so this read spares the lock. */
+    if (!this.imported()) this.importFirstBoot(options.initialSnapshot, options.verifyImport);
+    if (options.allowArchiveMigration !== false) this.migrateLegacyAntigravityAccountIds();
+    if (options.allowArchiveMigration !== false) {
+      this.prepareCallerIndexes();
+      if (this.meta("native_caller_artifacts_version") !== NATIVE_CALLER_ARTIFACTS_V1_VERSION
+        || this.meta("native_caller_artifacts_revision") !== NATIVE_CALLER_ARTIFACTS_REVISION) {
+        assertStateStartupMutation(path.dirname(filename), "native MCP caller artifacts");
+        withStartupTransaction(this.db, () => {
+          if (this.meta("native_caller_artifacts_version") !== NATIVE_CALLER_ARTIFACTS_V1_VERSION
+            || this.meta("native_caller_artifacts_revision") !== NATIVE_CALLER_ARTIFACTS_REVISION) {
+            installNativeCallerArtifacts(this.db);
+          }
+        });
+      }
+    }
     if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_caller_roots'").get()) {
       registryCallerIndexes.install(this.db, path.dirname(filename));
     }
     registryFailureRepairIndexes.install(this.db, path.dirname(filename));
     if (this.changesReady && !options.deferColdKeyInitialization) this.refreshColdKeys();
+    if (!options.readOnly && options.allowArchiveMigration !== false) {
+      const hasMissingCwdIndex = registryArchiveCwdIndexes.statements.some(sql => {
+        const name = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(sql)?.[1];
+        return !name || !this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name);
+      });
+      if (hasMissingCwdIndex && this.db.query("SELECT 1 FROM registry_archive LIMIT 1 OFFSET 9999").get()) {
+        // A large archive is indexed cooperatively after open; first reads stay
+        // correct on the records view while the background indexes are absent.
+        void this.prepareWorktreeProtectionIndexes().catch(error => {
+        if (!this.closed) console.error("[agent registry] cwd index preparation deferred", error instanceof Error ? error.message : String(error));
+        });
+      } else registryArchiveCwdIndexes.install(this.db, path.dirname(filename));
+    }
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the initialization failure */ }
       throw error;
     }
+  }
+
+  /** Build archive cwd indexes after the archive schema transaction, with a
+   * cooperative yield between each index so concurrent registry writers get
+   * separate admission windows. The lookup itself remains valid before these
+   * optional indexes exist. */
+  async prepareWorktreeProtectionIndexes(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.options.readOnly || this.options.allowArchiveMigration === false || this.closed) return;
+    if (this.cwdIndexesPreparation) return this.cwdIndexesPreparation;
+    const run = async () => {
+      const deadline = performance.now() + 30_000;
+      for (const sql of registryArchiveCwdIndexes.statements) {
+        signal?.throwIfAborted();
+        if (this.closed) return;
+        const name = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(sql)?.[1];
+        if (!name) throw new Error("cwd index declaration requires a name");
+        if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name)) continue;
+        await yieldToRuntime(signal);
+        signal?.throwIfAborted();
+        if (this.closed) return;
+        if (performance.now() >= deadline) throw new Error("registry cwd index preparation deadline exceeded");
+        assertStateStartupMutation(path.dirname(this.filename), "registry cwd indexes");
+        const result = await this.withWriter(() => {
+          signal?.throwIfAborted();
+          performanceSpans.sync("registry.prepare.index", () => this.db.exec(sql));
+          this.db.exec("COMMIT");
+          this.writerHeld = false;
+        }, { deadlineMs: Math.max(0, deadline - performance.now()) });
+        if (!result.acquired) throw new Error("registry cwd index preparation could not acquire its writer");
+      }
+    };
+    const preparation = run();
+    this.cwdIndexesPreparation = preparation;
+    try { await preparation; }
+    finally { if (this.cwdIndexesPreparation === preparation) this.cwdIndexesPreparation = null; }
   }
 
   /** Only the legacy root-role fallback needs a cross-conversation ordering.
@@ -1429,77 +2477,249 @@ export class SqliteAgentRegistryStore {
     registryCallerIndexes.install(this.db, path.dirname(this.filename));
   }
 
-  /** One capability's generations, plus any independent ancestry evidence.
-      Raw identity fields do not consult grants or materialize their dependencies. */
-  mcpCallerSnapshot(conversationId: string, ancestry: readonly number[], configuredRootId: string | null): {
-    snapshot: Pick<RegistryFile, "conversations" | "entries">; rootConversationId: string | null;
-  } {
-    this.db.exec("BEGIN");
-    try {
-      const read = (collection: "conversations" | "entries", key: string) => {
-        const row = this.db.query<{ value_json: string; row_order: number }, [string, string]>(
-          "SELECT value_json,row_order FROM registry_rows WHERE collection=? AND row_key=?").get(collection, key);
-        this.onRowPayloadRead?.(collection, row ? 1 : 0);
-        return row ? { value: this.parseRow(collection, key, row.value_json, true), order: row.row_order } : null;
-      };
-      const ids = new Set([conversationId]);
-      const ancestryEntries = new Map<string, { path: string; owners: Set<string> }>();
+  /** The capability's role, plus independent ancestry evidence by artifact.
+      Both selectors read the same registry transaction. */
+  mcpCallerSnapshot(conversationId: string | null, ancestry: readonly number[], configuredRootId: string | null) {
+    return this.readMcpCallerSnapshot(configuredRootId, () => {
+      const ids = new Set(conversationId ? [conversationId] : []);
+      const ancestryEntries = new Map<string, string>();
+      const selectedPaths = new Set<string>();
+      let candidatesLeft = MCP_CALLER_CANDIDATE_LIMIT;
       for (const pid of new Set(ancestry)) {
-        for (const field of ["host.agent.pid", "structuredHost.process.pid"]) {
-          const entries = this.db.query<{ row_key: string; path: string }, [number]>(`SELECT row_key,json_extract(value_json,'$.artifactPath') AS path
-            FROM registry_rows WHERE collection='entries' AND json_extract(value_json,'$.${field}')=? ORDER BY row_order`).all(pid);
-          for (const { row_key, path } of entries) {
-            const owners = new Set<string>();
-            for (const row of this.db.query<{ conversation_id: string }, [string]>(
-              "SELECT DISTINCT conversation_id FROM registry_generation_identities WHERE path=?").all(path)) {
-              ids.add(row.conversation_id);
-              owners.add(row.conversation_id);
-            }
-            if (owners.size) ancestryEntries.set(row_key, { path, owners });
-          }
+        // Normalization can use exitProcess for a host with a retained scope
+        // or memory unit. Treat its PID as a candidate until normalization
+        // and the process identity probe confirm it.
+        const entries = this.db.query<{ row_key: string; path: string | null }, [number, number, number]>(`
+          SELECT row_key,json_extract(value_json,'$.artifactPath') AS path FROM registry_rows
+            WHERE collection='entries' AND json_extract(value_json,'$.structuredHost.process.pid')=?
+          UNION ALL
+          SELECT row_key,json_extract(value_json,'$.artifactPath') AS path FROM registry_rows
+            WHERE collection='entries' AND json_extract(value_json,'$.structuredHost.exitProcess.pid')=?
+              AND (json_extract(value_json,'$.structuredHost.scope.unit') IS NOT NULL
+                OR json_extract(value_json,'$.structuredHost.memory.unit') IS NOT NULL)
+              AND COALESCE(json_type(value_json,'$.structuredHost.process.pid'),'null') NOT IN ('integer','real')
+          LIMIT ?`).all(pid, pid, candidatesLeft + 1);
+        if (entries.length > candidatesLeft) return null;
+        candidatesLeft -= entries.length;
+        for (const { row_key, path } of entries) {
+          if (typeof path !== "string") continue;
+          ancestryEntries.set(row_key, path);
+          if (selectedPaths.has(path)) continue;
+          selectedPaths.add(path);
+          const owners = this.db.query<{ conversation_id: string }, [string, number]>(
+            "SELECT conversation_id FROM registry_generation_identities WHERE path=? LIMIT ?").all(path, candidatesLeft + 1);
+          if (owners.length > candidatesLeft) return null;
+          candidatesLeft -= owners.length;
+          for (const owner of owners) ids.add(owner.conversation_id);
         }
       }
-      const selected = [...ids].flatMap(id => { const row = read("conversations", id); return row ? [{ id, ...row }] : []; })
-        .sort((a, b) => a.order - b.order);
-      const snapshot: Pick<RegistryFile, "conversations" | "entries"> = { conversations: {}, entries: {} };
-      for (const { id, value } of selected) {
+      const snapshot: McpCallerRegistryRows = { conversations: {}, entries: {} };
+      const generationPaths = new Set<string>();
+      for (const id of ids) {
+        const value = this.readMcpCallerRow("conversations", id);
+        if (!value) continue;
         const conversation = this.normalizePartial({ version: 2, entries: {}, receipts: {}, conversations: { [id]: value } }).conversations[id];
         if (!conversation) continue;
         snapshot.conversations[id] = conversation;
-        for (const generation of conversation.generations) {
-          const key = sessionKeyId({ engine: conversation.engine, sessionId: generation.id });
-          if (snapshot.entries[key]) continue;
-          const entry = read("entries", key);
-          if (entry) {
-            const normalized = this.normalizePartial({ version: 2, entries: { [key]: entry.value }, receipts: {} }).entries[key];
-            if (normalized && normalized.artifactPath === generation.path) snapshot.entries[key] = normalized;
-          }
-        }
-        const generationPaths = new Set(conversation.generations.map(generation => generation.path));
-        for (const [entryKey, evidence] of ancestryEntries) {
-          if (!evidence.owners.has(id) || !generationPaths.has(evidence.path) || snapshot.entries[entryKey]) continue;
-          const entry = read("entries", entryKey);
-          if (!entry) continue;
-          const normalized = this.normalizePartial({ version: 2, entries: { [entryKey]: entry.value }, receipts: {} }).entries[entryKey];
-          if (normalized && normalized.artifactPath === evidence.path) snapshot.entries[entryKey] = normalized;
-        }
+        for (const generation of conversation.generations) generationPaths.add(generation.path);
       }
-      const configured = configuredRootId && this.db.query("SELECT 1 FROM registry_rows WHERE collection='conversations' AND row_key=?").get(configuredRootId);
-      const rootConversationId = configured ? configuredRootId : this.db.query<{ conversation_id: string }, []>(
+      for (const [entryKey, artifact] of ancestryEntries) {
+        if (!generationPaths.has(artifact)) continue;
+        const entry = this.readMcpCallerRow("entries", entryKey);
+        if (!entry) continue;
+        const normalized = this.normalizePartial({ version: 2, entries: { [entryKey]: entry }, receipts: {} }).entries[entryKey];
+        if (normalized?.artifactPath === artifact) snapshot.entries[entryKey] = normalized;
+      }
+      return snapshot;
+    });
+  }
+
+  private resetNativeArtifacts(): void {
+    const previous = this.nativeArtifactRead;
+    this.nativeArtifactRead = null;
+    previous?.index.close();
+  }
+
+  // Caller of each slice pins the SQL projection and its journal together.
+  private advanceNativeArtifacts(): boolean {
+    const { db } = this;
+    if (!this.nativeArtifactRead) {
+      const sequence = db.query<{ seq: number }, []>(
+        "SELECT COALESCE(MAX(seq),0) AS seq FROM registry_native_host_path_changes").get()!.seq;
+      this.nativeArtifactRead = { index: new NativeCallerArtifacts(), after: "", sequence };
+    }
+    const state = this.nativeArtifactRead;
+    if (state.after !== null) {
+      const paths = db.query<{ path: string }, [string, number]>(
+        "SELECT path FROM registry_native_host_paths WHERE path>? ORDER BY path LIMIT ?").all(state.after, NATIVE_ARTIFACT_BATCH);
+      for (const { path } of paths) state.index.add(path);
+      state.after = paths.length < NATIVE_ARTIFACT_BATCH ? null : paths.at(-1)!.path;
+    }
+    const first = db.query<{ seq: number }, []>(
+      "SELECT COALESCE(MIN(seq),0) AS seq FROM registry_native_host_path_changes").get()!.seq;
+    if (first > state.sequence + 1) throw new Error("native caller artifact journal no longer covers the lookup");
+    const changes = db.query<{ seq: number; path: string; present: number }, [number, number]>(`
+      SELECT c.seq,c.path,EXISTS(SELECT 1 FROM registry_native_host_paths p WHERE p.path=c.path) AS present
+      FROM registry_native_host_path_changes c WHERE seq>? ORDER BY seq LIMIT ?`).all(state.sequence, NATIVE_ARTIFACT_BATCH);
+    for (const { seq, path, present } of changes) {
+      if (present) state.index.add(path);
+      else state.index.delete(path);
+      state.sequence = seq;
+    }
+    const current = state.index.refresh(NATIVE_ARTIFACT_BATCH) || state.index.refresh(NATIVE_ARTIFACT_BATCH);
+    return state.after === null && changes.length < NATIVE_ARTIFACT_BATCH && current;
+  }
+
+  /** Preparation is shared by native calls and yields between fixed-size
+      batches. The synchronous selector always checks new changes itself. */
+  async prepareNativeCallerArtifacts(signal?: AbortSignal, {
+    waitUntilReady = false, onSlice,
+  }: NativeCallerArtifactPreparationOptions = {}): Promise<void> {
+    if (process.platform !== "linux" || this.closed) return;
+    const deadline = waitUntilReady ? Infinity : performance.now() + 5_000;
+    let restarted = false;
+    // Each slice advances the shared index synchronously. Between slices the
+    // caller keeps its own deadline and can withdraw without ending other work.
+    while (!this.closed && performance.now() < deadline) {
+      signal?.throwIfAborted();
+      let ready: boolean | undefined;
+      try {
+        ready = performanceSpans.sync("registry.prepare.slice", () => this.withCallerRead(() => this.advanceNativeArtifacts()));
+      } catch {
+        this.resetNativeArtifacts();
+        if (restarted) {
+          if (waitUntilReady) console.warn("[registry] native caller artifact preparation unavailable");
+          return;
+        }
+        restarted = true;
+      }
+      // An unsuccessful slice may reset the index. Only completed work counts.
+      if (ready !== undefined) onSlice?.();
+      if (ready) return;
+      await yieldToRuntime(signal);
+    }
+    signal?.throwIfAborted();
+  }
+
+  /** A native Claude generation is engine-qualified. Seek the recorded and
+      canonical spellings, including structured reservations without a PID. */
+  mcpNativeCallerSnapshot(sessionId: string, configuredRootId: string | null) {
+    return this.readMcpCallerSnapshot(configuredRootId, () => {
+      const claims = this.db.query<{ conversation_id: string }, [string]>(
+        "SELECT conversation_id FROM registry_generation_identities WHERE entry_key=? LIMIT 2",
+      ).all(sessionKeyId({ engine: "claude", sessionId }));
+      const snapshot: McpCallerRegistryRows = { conversations: {}, entries: {} };
+      if (claims.length > 1) snapshot.nativeGenerationAmbiguous = true;
+      if (claims.length !== 1) return snapshot;
+      const id = claims[0]!.conversation_id;
+      const value = this.readMcpCallerRow("conversations", id);
+      if (!value) return snapshot;
+      snapshot.conversations = this.normalizePartial({ version: 2, entries: {}, receipts: {}, conversations: { [id]: value } }).conversations;
+
+      const artifact = snapshot.conversations[id]?.generations.find(row => row.id === sessionId)?.path;
+      if (!artifact) return snapshot;
+      let canonical: string;
+      try { canonical = fs.realpathSync(artifact); }
+      catch {
+        snapshot.nativeHostsIncomplete = true;
+        return snapshot;
+      }
+      try {
+        if (!this.advanceNativeArtifacts()) {
+          snapshot.nativeHostsIncomplete = true;
+          return snapshot;
+        }
+      } catch {
+        this.resetNativeArtifacts();
+        snapshot.nativeHostsIncomplete = true;
+        return snapshot;
+      }
+      const aliases = this.nativeArtifactRead!.index.aliases(canonical);
+      if (aliases && aliases.size > MCP_CALLER_CANDIDATE_LIMIT) {
+        snapshot.nativeHostsLookupLimitExceeded = true;
+        return snapshot;
+      }
+      const spellings = new Set([artifact, canonical, ...(aliases ?? [])]);
+      const useV2NativeHostIndex = this.meta("native_caller_artifacts_revision") === NATIVE_CALLER_ARTIFACTS_REVISION;
+      const activeIndex = useV2NativeHostIndex ? nativeCallerHostIndex : nativeCallerHostV1Index;
+      const activePredicate = useV2NativeHostIndex ? nativeCallerHost : nativeCallerHostV1;
+      // registry_rows retains the current version of every archived entry.
+      const hosts = this.db.query<{ row_key: string; value_json: string }, [string, number]>(`
+        SELECT row_key,value_json FROM json_each(?) AS alias
+        CROSS JOIN registry_rows INDEXED BY ${activeIndex}
+        WHERE ${activePredicate} AND ${nativeCallerHostPath}=alias.value
+        LIMIT ?`).all(JSON.stringify([...spellings]), MCP_CALLER_CANDIDATE_LIMIT + 1);
+      this.onRowPayloadRead?.("entries", hosts.length);
+      if (hosts.length > MCP_CALLER_CANDIDATE_LIMIT) {
+        snapshot.nativeHostsLookupLimitExceeded = true;
+        return snapshot;
+      }
+      const entries = Object.fromEntries(hosts.map(row => [row.row_key, this.parseRow("entries", row.row_key, row.value_json, true)]));
+      snapshot.entries = this.normalizePartial({ version: 2, receipts: {}, entries }).entries;
+      snapshot.nativeArtifact = canonical;
+      return snapshot;
+    });
+  }
+
+  private readMcpCallerRow(collection: "conversations" | "entries", key: string) {
+    const row = this.db.query<{ value_json: string }, [string, string]>(
+      "SELECT value_json FROM registry_rows WHERE collection=? AND row_key=?").get(collection, key);
+    this.onRowPayloadRead?.(collection, row ? 1 : 0);
+    return row ? this.parseRow(collection, key, row.value_json, true) : null;
+  }
+
+  private readMcpCallerSnapshot(configuredRootId: string | null, select: () => McpCallerRegistryRows | null): {
+    snapshot: McpCallerRegistryRows | null; rootConversationId: string | null;
+  } {
+    return this.withCallerRead(() => {
+      const snapshot = select();
+      const configured = snapshot && configuredRootId
+        && this.db.query("SELECT 1 FROM registry_rows WHERE collection='conversations' AND row_key=?").get(configuredRootId);
+      const rootConversationId = !snapshot ? null : configured ? configuredRootId : this.db.query<{ conversation_id: string }, []>(
         "SELECT conversation_id FROM registry_caller_roots ORDER BY updated_at DESC,row_order DESC LIMIT 1").get()?.conversation_id ?? null;
-      this.db.exec("COMMIT");
       return { snapshot, rootConversationId };
+    });
+  }
+
+  private withCallerRead<T>(read: () => T): T {
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
+    try {
+      const value = read();
+      if (ownsTransaction) this.db.exec("COMMIT");
+      return value;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* already closed */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* already closed */ }
       throw error;
     }
+  }
+
+  /** Project inputs for busy conversations, in registry order. */
+  busyAccountCarriers(): CarrierSource[] {
+    // A legacy registry has only registry_rows. The archive view excludes cold
+    // mappings even if their retained payload still describes a busy turn.
+    const source = this.recordsSource === "registry_records" ? "registry_hot_rows" : "registry_rows";
+    const rows = this.db.query<{
+      engine: CarrierSource["engine"]; accountId: string; path: string;
+      ownershipProject: string | null; ownershipSource: string | null; project: string | null; cwd: string | null;
+    }, []>(`SELECT ${carrierSelect} FROM ${source} WHERE ${busyCarrierRows}
+        AND ${carrierColumns.engine} IN ('claude','codex') AND ${carrierColumns.accountId} IS NOT NULL
+      ORDER BY row_order`).all();
+    return rows.filter(row => row.accountId).map(row => ({
+      engine: row.engine,
+      busy: true,
+      path: row.path,
+      accountId: row.accountId,
+      ownership: normalizeProjectOwnership({ project: row.ownershipProject, source: row.ownershipSource }),
+      launchProfile: { project: row.project, cwd: row.cwd },
+    }));
   }
 
   /** Indexed keys only, including cold history. Payload reads are bounded by
       the caller's page, and a quiet pass reads no receipt payloads. */
   failedLaunchRepairKeys(limit: number, legacy: boolean): string[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256) throw new RangeError("invalid failure repair page size");
-    return performanceSpans.sync("registry.keyed", () => this.db.query<{ row_key: string }, [number]>(
+    return measureRegistryRead("registry.keyed", () => this.db.query<{ row_key: string }, [number]>(
       failedLaunchRepairQuery(legacy)).all(limit).map(row => row.row_key));
   }
 
@@ -1530,8 +2750,10 @@ export class SqliteAgentRegistryStore {
       this.preserveIssuedSnapshots();
     } finally {
       this.closed = true;
+      this.resetNativeArtifacts();
       this.writerSnapshotCache = null;
       this.writerSnapshotStarted = false;
+      this.abandonSliceReplay(new Error("registry closed during journal replay"));
       try { this.preparedReader?.close(); }
       finally { this.db.close(); }
     }
@@ -1545,9 +2767,15 @@ export class SqliteAgentRegistryStore {
       // Archived properties are lazy database readers. Resolve them in the
       // dependency order while the connection is open; afterward each issued
       // mutable snapshot owns ordinary cloned row values.
-      for (const collection of ROW_COLLECTIONS) {
-        const rows = file[collection] as Record<string, unknown>;
-        for (const key of Object.keys(rows)) void rows[key];
+      try {
+        for (const collection of ROW_COLLECTIONS) {
+          const rows = file[collection] as Record<string, unknown>;
+          for (const key of Object.keys(rows)) void rows[key];
+        }
+      } catch (error) {
+        // A retired version leaves this issued snapshot expired. Other
+        // snapshots may still be materialized from the old connection.
+        if (!(error instanceof DatabaseReplacedError)) throw error;
       }
     }
   }
@@ -1561,11 +2789,21 @@ export class SqliteAgentRegistryStore {
   }
 
   private onDatabaseReopened(db: BunDatabase, previousDb?: BunDatabase): void {
-    if (previousDb) {
-      this.snapshotReadDatabase = previousDb;
-      try { this.preserveIssuedSnapshots(); }
-      finally { this.snapshotReadDatabase = null; }
+    this.snapshotReadDatabase = previousDb ?? null;
+    try {
+      if (previousDb) this.preserveIssuedSnapshots();
+    } finally {
+      this.snapshotReadDatabase = null;
+      try { this.resetReopenedDatabase(db); }
+      finally { this.resetNativeArtifacts(); }
     }
+  }
+
+  private resetReopenedDatabase(db: BunDatabase): void {
+    this.fileIdentityRead = null;
+    this.databaseReopens += 1;
+    this.processlessArchiveEntries.clear();
+    this.processlessArchiveSchemaVersion = null;
     // A restored file may have the same revision and counter stamp as the file
     // it replaced. No parsed row or assembled grant from the old inode holds.
     for (const rows of this.rowCache.values()) rows.clear();
@@ -1596,13 +2834,18 @@ export class SqliteAgentRegistryStore {
     this.recordsSource = db.query("SELECT 1 FROM sqlite_master WHERE name='registry_records'").get() ? "registry_records" : "registry_rows";
     this.changesReady = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE name='registry_changes'").get());
     this.endingQueueReady = undefined;
+    this.antigravityStatesTableReady = undefined;
     this.grantJournalReady = Boolean(db.query(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_grant_changes'",
+    ).get());
+    this.pendingDeliveryOwnerOriginIndexReady = Boolean(db.query(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'registry_pending_delivery_owner_origin'",
     ).get());
     this.generationIdentitiesReady = this.generationIdentitiesInstalled(db);
   }
 
   snapshot(): SqliteRegistrySnapshot {
+    this.finishSliceReplay();
     // Preparation transfers ownership to its read connection; keep one cache.
     if (this.preparedReader && !this.writerHeld) return this.preparedReader.snapshot();
     return performanceSpans.sync("registry.writer-snapshot", () => {
@@ -1628,7 +2871,7 @@ export class SqliteAgentRegistryStore {
       for (const collection of ROW_COLLECTIONS) {
         const rows = view[collection] as Record<string, unknown>;
         const cold = this.coldViewCache?.coldKeys.get(collection);
-        const hotKeys = Object.keys(rows).filter(key => !cold?.has(key));
+        const hotKeys = (mergedKeysOf(rows) ?? Object.keys(rows)).filter(key => !cold?.has(key));
         rowCount += hotKeys.length;
         collections.set(collection, { rows, hotKeys });
       }
@@ -1655,8 +2898,8 @@ export class SqliteAgentRegistryStore {
   private loadSnapshot(useRowCache: boolean): StampedSnapshot {
     this.onSnapshotLoad?.();
     // A full read before a mutation borrows the admitted writer transaction.
-    const ownsTransaction = !this.writerHeld;
-    if (ownsTransaction) this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       if (this.changesReady) this.refreshColdKeys();
       const hot = useRowCache && this.coldKeys.size > 0;
@@ -1690,32 +2933,53 @@ export class SqliteAgentRegistryStore {
   }
 
   readOnlySnapshot(): SqliteRegistrySnapshot {
+    this.finishSliceReplay();
     if (this.preparedReader && !this.writerHeld) return this.preparedReader.readOnlySnapshot();
-    return withViewerOperation("registry.read", () => performanceSpans.sync("registry.snapshot", () => this.readOnlySnapshotMeasured()));
+    return measureRegistryRead("registry.snapshot", () => this.readOnlySnapshotMeasured(), true);
   }
+
+  /** Equal stamps mean that nothing was committed between the two reads, so a
+      protection snapshot taken after the first one still holds. */
+  worktreeProtectionStamp(): string { return this.storeStamp(); }
 
   /** Filesystem retention needs current owner evidence, never historical
    * delivery bodies or the complete immutable registry graph. Normalize one
-   * stored row at a time and keep only the fields its existing guard reads. */
-  worktreeProtectionSnapshot(): WorktreeProtection {
-    const admitted = this.writerHeld;
-    if (!admitted) this.db.exec("BEGIN");
+   * stored row at a time and keep only the fields its existing guard reads.
+   * `within` keeps only the entries and conversations that work at or below one
+   * of those directories, for a guard that asks about nothing else: decoding
+   * every row of a large registry takes most of a second. */
+  worktreeProtectionSnapshot(within?: readonly string[]): WorktreeProtection {
+    const admitted = this.db.inTransaction;
+    if (!admitted) beginRegistryTransaction(this.db);
     try {
       const result: WorktreeProtection = { entries: {}, conversations: {}, heldDeliveries: {} };
       for (const collection of ["entries", "conversations", "heldDeliveries"] as const) {
+        // The directory each guard reads from these rows. The character after
+        // the separator closes the range of paths below a directory.
+        const scoped = collection === "heldDeliveries" ? undefined : within;
+        // Separate equality and descendant ranges so SQLite can seek the cwd
+        // expression index in both branches instead of scanning a collection
+        // to evaluate an OR predicate.
+        const cwdLookup = scoped && collection !== "heldDeliveries"
+          ? buildWorktreeProtectionLookupQuery(this.recordsSource, collection, scoped) : undefined;
         // Each state gets its own index seek. Null is the legacy default
         // "held"; the normalizer still rejects corrupt idle/image commands.
         const sql = collection === "heldDeliveries"
           ? ["held", "assigned", "delivery-uncertain", null].map(() =>
             `SELECT row_key,value_json,row_order FROM ${this.recordsSource}
               WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state') IS ?`).join(" UNION ALL ") + " ORDER BY row_order"
-          : `SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection=? ORDER BY row_order`;
+          : cwdLookup ? cwdLookup.sql
+            : `SELECT row_key,value_json,row_order FROM ${this.recordsSource} WHERE collection=? ORDER BY row_order`;
+        const bindings = collection === "heldDeliveries" ? ["held", "assigned", "delivery-uncertain", null]
+          : cwdLookup?.bindings ?? [collection];
+        if (collection !== "heldDeliveries")
+          this.onWorktreeProtectionQuery?.(collection as "entries" | "conversations", sql, bindings);
         // This read owns its statement. An interrupted iterator must not leave
         // a cached Bun statement unusable after the peer repairs the row.
         const statement = this.db.prepare<{ row_key: string; value_json: string }, (string | null)[]>(sql);
         this.onRowPayloadRead?.(collection, 0);
         try {
-          const cursor = statement.iterate(...(collection === "heldDeliveries" ? ["held", "assigned", "delivery-uncertain", null] : [collection]));
+          const cursor = statement.iterate(...bindings);
           for (;;) {
             const next = cursor.next();
             if (next.done) break;
@@ -1744,26 +3008,194 @@ export class SqliteAgentRegistryStore {
   /** Prepare an immutable view without holding the writer connection across
       a yield. One read transaction pins rows, grants and revision together;
       the complete view becomes visible only after validation. */
-  prepareReadOnlySnapshot(signal?: AbortSignal, options: { recoveryIndexes?: boolean } = {}): Promise<SqliteRegistrySnapshot> {
+  prepareReadOnlySnapshot(signal?: AbortSignal, options: RegistrySnapshotPreparationOptions = {}): Promise<SqliteRegistrySnapshot> {
     return withViewerOperation("registry.prepare", async () => {
-      if (options.recoveryIndexes !== false) await this.prepareRecoveryIndexes(signal);
-      return this.prepareReadOnlySnapshotWork(signal);
+      if (options.recoveryIndexes !== false) await this.prepareRecoveryIndexes(signal, options.onSlice);
+      return this.prepareReadOnlySnapshotWork(signal, options.onSlice);
     });
   }
 
-  private prepareReadOnlySnapshotWork(signal?: AbortSignal): Promise<SqliteRegistrySnapshot> {
+  private prepareReadOnlySnapshotWork(signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.preparedReader) {
-      const cached = this.preparedReader.readOnlyCache;
+    const reader = this.preparedReader;
+    /* A sliced replay holds the published reader's read transaction: its
+       stamp and view are those of a replay still running. Join it. */
+    if (this.preparingReader?.sliced) return this.joinPreparation(this.preparingReader, signal, onSlice);
+    if (reader?.readOnlyCache) {
+      // The stamp query can reopen the database and clear the cached view.
+      // A replacement can have the same counters, so take the cache afterward.
+      const stamp = reader.storeStamp();
+      const cached = reader.readOnlyCache;
       /* A warm archive/write invalidation must enter the cooperative reader
          preparation below. Calling readOnlySnapshot here drains its header and
          projection generators synchronously on the serving loop. */
-      if (cached && cached.stamp === this.preparedReader.storeStamp()) {
+      if (cached?.stamp === stamp) {
         return Promise.resolve(cached);
       }
+      /* A few journalled commits are replayed on the published reader, the
+         step every synchronous read between preparations already takes.
+         Opening a reader and assembling the whole view for each of them left
+         one connection and one complete set of row accessors behind for every
+         view a caller still held. */
+      if (cached) {
+        let replayed: StampedSnapshot | null = null;
+        try { replayed = reader.replayBoundedJournal(); }
+        catch (error) {
+          // The cooperative preparation below takes over; the class of the
+          // refusal is logged so a replay that always fails is visible.
+          console.error("[registry prepare] journal replay failed", error instanceof Error ? error.name : typeof error);
+        }
+        if (replayed) return Promise.resolve(replayed);
+        if (!this.preparingReader) {
+          const sliced = this.startSlicedReplayPreparation(reader);
+          if (sliced) return this.joinPreparation(sliced, signal, onSlice);
+        }
+      }
     }
-    const shared = this.preparingReader ?? this.startReaderPreparation();
-    return this.awaitReaderPreparation(shared, signal);
+    return this.joinPreparation(this.preparingReader ?? this.startReaderPreparation(), signal, onSlice);
+  }
+
+  private joinPreparation(shared: NonNullable<SqliteAgentRegistryStore["preparingReader"]>,
+    signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
+    if (!onSlice) return this.awaitReaderPreparation(shared, signal);
+    // Preparation can have started for another caller. Subscribe until this
+    // caller completes or aborts, without changing ownership of the reader.
+    const listener = () => { if (!signal?.aborted) onSlice(); };
+    shared.progressListeners.add(listener);
+    return this.awaitReaderPreparation(shared, signal).finally(() => shared.progressListeners.delete(listener));
+  }
+
+  /** The view brought up to date from the journal when it names a few rows
+      changed since this view, none of them a moved archived version; null
+      otherwise. More rows, a longer or trimmed journal and an archive pass
+      belong to the cooperative preparation. A conversation change is replayed: the replay
+      re-derives the receipts that take their artifact state from it. */
+  private replayBoundedJournal(): StampedSnapshot | null {
+    if (!this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld) return null;
+    /* One read transaction decides and replays: a commit landing between the
+       two would otherwise be replayed without having been judged. */
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
+    try {
+      const cold = this.coldViewCache;
+      const replayed = cold && this.journalIsBounded(cold.coldIds)
+        ? measureRegistryRead("registry.snapshot", () => finishSteps(this.refreshSnapshotSteps(true)), true)
+        : null;
+      if (ownsTransaction) this.db.exec("COMMIT");
+      return replayed;
+    } catch (error) {
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* Transaction already closed. */ }
+      throw error;
+    }
+  }
+
+  private journalIsBounded(coldIds: ReadonlyMap<RowCollection, ReadonlyMap<string, number>>): boolean {
+    // Separate aggregates let SQLite seek each end of the sequence in the pinned transaction.
+    const journal = this.db.query<{ first: number; last: number }, []>(`
+      SELECT (SELECT COALESCE(MIN(seq),0) FROM registry_changes) AS first,
+             (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
+    if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last < this.snapshotChangeId) return false;
+    if (journal.last === this.snapshotChangeId) return true;
+    if (journal.last - this.snapshotChangeId > PREPARED_REPLAY_JOURNAL_ENTRIES) return false;
+    const version = this.db.query<{ archive_id: number }, [string, string]>("SELECT archive_id FROM registry_cold WHERE collection=? AND row_key=?");
+    const changes = this.db.query<{ collection: string; row_key: string }, [number, number]>(
+      "SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>? LIMIT ?").all(this.snapshotChangeId, PREPARED_REPLAY_CHANGES + 1);
+    if (changes.length > PREPARED_REPLAY_CHANGES) return false;
+    for (const change of changes) {
+      if (!ROW_COLLECTION_KEYS.has(change.collection)) continue;
+      const held = coldIds.get(change.collection as RowCollection)?.get(change.row_key);
+      if (held !== version.get(change.collection, change.row_key)?.archive_id) return false;
+    }
+    return true;
+  }
+
+  /** A whole preparation re-reads every hot row; when the published reader's
+      journal still names everything since its view, replay it there in
+      bounded slices instead. The shared preparation runs it to its end even
+      after every caller left, because a replay stopped halfway would leave the
+      reader's bookkeeping ahead of its view; the work is bounded by the
+      journal. A replay that refuses (a trimmed journal, a replaced file) or
+      fails hands over to the whole preparation. Null when the journal is
+      longer than a replay is worth. */
+  private startSlicedReplayPreparation(reader: SqliteAgentRegistryStore): NonNullable<SqliteAgentRegistryStore["preparingReader"]> | null {
+    const replay = reader.startSliceReplay();
+    if (!replay) return null;
+    const abort = new AbortController();
+    const progressListeners = new Set<() => void>();
+    const shared: NonNullable<SqliteAgentRegistryStore["preparingReader"]> = {
+      run: Promise.resolve(null as never), abort, waiters: 0, progressListeners, sliced: true };
+    shared.run = (async (): Promise<SqliteRegistrySnapshot> => {
+      // Like a whole preparation, never run a slice inside the caller's turn.
+      await yieldToRuntime();
+      for (;;) {
+        // Every caller may have left; the replay still finishes (see above).
+        performanceSpans.sync("registry.prepare.slice", () => reader.stepSliceReplay(replay, performance.now() + 8));
+        for (const notify of progressListeners) notify();
+        if (replay.done) break;
+        await yieldToRuntime();
+      }
+      /* The replay is published either way; a caller that left gets its refusal. */
+      abort.signal.throwIfAborted();
+      if (replay.result) return replay.result;
+      if (this.closed) throw new Error("registry closed during preparation");
+      if (replay.error !== undefined) {
+        console.error("[registry prepare] sliced journal replay failed", replay.error instanceof Error ? replay.error.name : typeof replay.error);
+      }
+      if (this.preparingReader === shared) this.preparingReader = null;
+      const whole = this.preparingReader ?? this.startReaderPreparation();
+      for (const notify of progressListeners) whole.progressListeners.add(notify);
+      return this.awaitReaderPreparation(whole, abort.signal);
+    })().finally(() => { if (this.preparingReader === shared) this.preparingReader = null; });
+    shared.run.catch(() => {});
+    this.preparingReader = shared;
+    return shared;
+  }
+
+  /** Begin replaying this published reader's journal in slices, or null when
+      it is not eligible: no view to replay onto, no journal, a write
+      transaction held here, a replay already running, or a journal that no
+      longer reaches this view or names too many entries since it. */
+  private startSliceReplay(): SliceReplay | null {
+    if (this.sliceReplay || !this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld || this.db.inTransaction) return null;
+    const journal = this.db.query<{ first: number; last: number }, []>(`
+      SELECT (SELECT COALESCE(MIN(seq),0) FROM registry_changes) AS first,
+             (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
+    if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last < this.snapshotChangeId) return null;
+    if (journal.last - this.snapshotChangeId > SLICED_REPLAY_JOURNAL_ENTRIES) return null;
+    const replay: SliceReplay = { steps: this.refreshSnapshotSteps(), running: false, done: false, result: null };
+    this.sliceReplay = replay;
+    return replay;
+  }
+
+  /** Run the replay's steps until `deadline` (performance.now() time) or its end. */
+  private stepSliceReplay(replay: SliceReplay, deadline: number): void {
+    if (replay.done || replay.running) return;
+    replay.running = true;
+    try {
+      let next = replay.steps.next();
+      while (!next.done && performance.now() < deadline) next = replay.steps.next();
+      if (next.done) { replay.done = true; replay.result = next.value; }
+    } catch (error) {
+      replay.done = true;
+      replay.error = error;
+    } finally { replay.running = false; }
+    if (replay.done && this.sliceReplay === replay) this.sliceReplay = null;
+  }
+
+  /** A synchronous read of this reader finishes the replay in progress. */
+  private finishSliceReplay(): void {
+    const replay = this.sliceReplay;
+    if (replay) this.stepSliceReplay(replay, Infinity);
+  }
+
+  /** Stop an unfinished replay; its transaction rolls back and its outcome is `error`. */
+  private abandonSliceReplay(error: Error): void {
+    const replay = this.sliceReplay;
+    if (!replay || replay.running) return;
+    this.sliceReplay = null;
+    try { replay.steps.return(null); } catch { /* The transaction is already closed. */ }
+    replay.done = true;
+    replay.error = error;
   }
 
   /** Attach one caller to the shared preparation. A caller without a signal
@@ -1794,6 +3226,10 @@ export class SqliteAgentRegistryStore {
   private startReaderPreparation(): NonNullable<SqliteAgentRegistryStore["preparingReader"]> {
     const abort = new AbortController();
     const signal = abort.signal;
+    const progressListeners = new Set<() => void>();
+    const onSlice = () => {
+      for (const notify of progressListeners) notify();
+    };
     const run = (async () => {
       // Let the tick after constructor/schema work run before opening and
       // materializing the read connection in the next bounded slice.
@@ -1805,6 +3241,11 @@ export class SqliteAgentRegistryStore {
       // archive versions share one budget across those generations; each view
       // still pins its own grant decision and database identity.
       reader.coldStable = this.coldStable;
+      reader.mergedShapes = this.mergedShapes;
+      /* One parse per stored row for the writer and all its readers. A reader
+         with a cache of its own kept a second parse of every hot row next to
+         the writer's, and a third while the next reader prepared. */
+      reader.rowCache = this.rowCache;
       // Reuse the bounded frozen-row cache across preparations. Stored values,
       // normalized receipt defaults and decided grants determine equality.
       const priorReader = this.preparedReader;
@@ -1814,7 +3255,9 @@ export class SqliteAgentRegistryStore {
         if (this.closed) throw new Error("registry closed during preparation");
         for (let attempt = 0; attempt < 3; attempt++) {
           const identity = databaseFileIdentity(this.filename);
-          reader.db.exec("BEGIN");
+          beginRegistryTransaction(reader.db);
+          // Cache entries written after this point postdate the read.
+          const cacheWrites = rowCacheWrites;
           const steps = (function* () {
             // Copy immutable projections inside the same bounded, cancellable
             // slices as the loader. Each builder prunes its own map. A peer
@@ -1828,8 +3271,24 @@ export class SqliteAgentRegistryStore {
                 yield;
               }
               reader.coldRowProjectionIdentity = identity;
+              /* A projector's result for an archived version follows from the
+                 immutable version alone, so it holds for the same file. The
+                 first projection after a preparation otherwise read, parsed
+                 and normalized every archived row of its collection again in
+                 one synchronous call. The view built below drops the results
+                 of versions that have left the archive. */
+              for (const [projector, results] of priorReader.coldRowProjectionResults) {
+                let left = results.size;
+                const kept = new Map<number, ReadonlyMap<string, { value: unknown } | null>>();
+                reader.coldRowProjectionResults.set(projector, kept);
+                for (const [id, result] of results) {
+                  if (left-- <= 0) break;
+                  kept.set(id, result);
+                  yield;
+                }
+              }
             }
-            const hot = yield* reader.loadHotSteps();
+            const hot = yield* reader.loadHotSteps(cacheWrites);
             const stamp = reader.storeStamp();
             const result = yield* reader.rememberReadOnlySteps({ ...hot, stamp }, true, true);
             reader.snapshotChangeId = reader.changeId();
@@ -1848,6 +3307,7 @@ export class SqliteAgentRegistryStore {
                 do { next = steps.next(); stepsInSlice++; }
                 while (!next.done && stepsInSlice < 128 && performance.now() - started < 8);
               });
+              onSlice();
               if (!next.done) await yieldToRuntime();
             }
             prepared = next.value as StampedSnapshot;
@@ -1865,7 +3325,7 @@ export class SqliteAgentRegistryStore {
             // Do not call readOnlySnapshot here: after a peer archive it can
             // synchronously replay the journal and rebuild every cold header
             // before this async preparation returns.
-            const current = await reader.refreshSnapshotForPreparation(signal) ?? prepared;
+            const current = await reader.refreshSnapshotForPreparation(signal, onSlice) ?? prepared;
             signal?.throwIfAborted();
             if (identity !== databaseFileIdentity(this.filename)) {
               reader.onDatabaseReopened(reader.db);
@@ -1901,8 +3361,12 @@ export class SqliteAgentRegistryStore {
                 // Published views own frozen hot rows and lazy archive
                 // readers. The retired connection no longer refreshes its
                 // hot parse cache; retaining it duplicates every generation.
-                for (const rows of previousReader.rowCache.values()) rows.clear();
-                previousReader.rowCache.clear();
+                // The cache it shared with this store stays with the store.
+                if (previousReader.rowCache === this.rowCache) previousReader.rowCache = new Map();
+                else {
+                  for (const rows of previousReader.rowCache.values()) rows.clear();
+                  previousReader.rowCache.clear();
+                }
                 previousReader.coldRowProjections.clear();
                 registerRetiredPreparedReader(previousView.file, previousReader);
               } else previousReader.close();
@@ -1915,7 +3379,7 @@ export class SqliteAgentRegistryStore {
         throw new Error("registry database replaced during three preparation attempts");
       } catch (error) { reader.close(); throw error; }
     })().finally(() => { if (this.preparingReader === shared) this.preparingReader = null; });
-    const shared = { run, abort, waiters: 0 };
+    const shared = { run, abort, waiters: 0, progressListeners };
     // Every caller may have left before the work settles.
     run.catch(() => {});
     this.preparingReader = shared;
@@ -1924,7 +3388,7 @@ export class SqliteAgentRegistryStore {
 
   private recoveryIndexesSignature: string | null = null;
 
-  async prepareRecoveryIndexes(signal?: AbortSignal): Promise<void> {
+  async prepareRecoveryIndexes(signal?: AbortSignal, onSlice?: () => void): Promise<void> {
     signal?.throwIfAborted();
     if (this.options.readOnly || this.options.allowArchiveMigration === false) return;
     const indexSignature = () => `${databaseFileIdentity(this.filename)}:${this.db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version}`;
@@ -1947,30 +3411,10 @@ export class SqliteAgentRegistryStore {
         this.writerHeld = false;
       }, { deadlineMs: Math.max(0, endingDeadline - performance.now()) });
       if (!result.acquired) throw new Error("registry ending preparation could not acquire its writer");
+      onSlice?.();
     }
 
     let indexSliceStarted = performance.now(), indexSliceRows = 0;
-    const recoveryIndexes = [
-      ...["heldDeliveries", "deliveryOperationOwners"].flatMap(collection => [
-        [`registry_lookup_clientMessageId_${collection}`, "registry_rows", "clientMessageId", collection],
-        [`registry_archive_clientMessageId_${collection}`, "registry_archive", "clientMessageId", collection],
-        [`registry_lookup_clientMessageId_conversationId_${collection}`, "registry_rows", "clientMessageId", collection, "conversationId"],
-      ]),
-      ["registry_lookup_launchId", "registry_rows", "launchId", "receipts"],
-      ["registry_archive_launchId", "registry_archive", "launchId", "receipts"],
-      ["registry_lookup_parentConversationId", "registry_rows", "parentConversationId", "receipts"],
-      ["registry_lookup_launchProfile_parentConversationId", "registry_rows", "launchProfile.parentConversationId", "receipts"],
-      ["registry_lookup_pendingSpawnCapability_operationId", "registry_rows", "pendingSpawnCapability.operationId", "receipts"],
-      ["registry_archive_launchProfile_parentConversationId", "registry_archive", "launchProfile.parentConversationId", "receipts"],
-      ["registry_archive_pendingSpawnCapability_operationId", "registry_archive", "pendingSpawnCapability.operationId", "receipts"],
-      ["registry_archive_pendingSpawnCapability_digest", "registry_archive", "pendingSpawnCapability.digest", "receipts"],
-      ["registry_lookup_requestDigest", "registry_rows", "requestDigest", "receipts"],
-      ["registry_lookup_supersedes_conversationId", "registry_rows", "supersedes.conversationId", "receipts"],
-      ["registry_archive_request_digest", "registry_archive", "requestDigest", "receipts"],
-      ["registry_archive_supersedes", "registry_archive", "supersedes.conversationId", "receipts"],
-      ["registry_lookup_structuredHost_kind", "registry_rows", "structuredHost.kind", "entries"],
-      ["registry_archive_structured_host_kind", "registry_archive", "structuredHost.kind", "entries"],
-    ] as [string, string, string, string, string?][];
     for (const [name, table, field, collection, secondField] of recoveryIndexes) {
       signal?.throwIfAborted();
       if (++indexSliceRows >= 16 || performance.now() - indexSliceStarted >= 8) {
@@ -1990,22 +3434,22 @@ export class SqliteAgentRegistryStore {
         this.writerHeld = false;
       });
       if (!result.acquired) throw new Error("registry recovery index preparation could not acquire its writer");
+      onSlice?.();
     }
     const before = indexSignature();
-    const names = recoveryIndexes.map(([name]) => name);
-    const found = this.db.query<{ count: number }, string[]>(`SELECT COUNT(*) AS count FROM sqlite_master
-      WHERE type='index' AND name IN (${names.map(() => "?").join(",")})`).get(...names)!.count;
+    const found = registryRecoveryIndexCount(this.db);
     const after = indexSignature();
-    if (before !== after || found !== names.length) throw new Error("registry recovery indexes changed during preparation");
+    if (before !== after || found !== recoveryIndexes.length) throw new Error("registry recovery indexes changed during preparation");
     this.recoveryIndexesSignature = after;
   }
 
   private readOnlySnapshotMeasured(): SqliteRegistrySnapshot {
     const revision = this.revision();
+    const stamp = this.storeStamp();
     /* The revision alone cannot say the rows are the ones cached: a commit that
        rewrites a row without advancing it would leave the decision over the old
        rows standing in every whole-file read. */
-    if (this.readOnlyCache?.revision === revision && this.readOnlyCache.stamp === this.storeStamp()) return this.readOnlyCache;
+    if (this.readOnlyCache?.revision === revision && this.readOnlyCache.stamp === stamp) return this.readOnlyCache;
     const increment = this.refreshSnapshot();
     if (increment) return increment;
     return this.loadSnapshot(true);
@@ -2013,6 +3457,16 @@ export class SqliteAgentRegistryStore {
 
   private changeId(): number {
     return this.changesReady ? this.db.query<{ seq: number }, []>("SELECT COALESCE(MAX(seq),0) AS seq FROM registry_changes").get()!.seq : 0;
+  }
+
+  /** The journal position of the newest committed change to any of
+      `collections` (0 when none is journalled), or null without a journal.
+      One index seek per collection on `registry_changes(collection,seq)`. */
+  latestChangeIn(collections: readonly RowCollection[]): number | null {
+    if (!this.changesReady || !collections.length) return null;
+    const statement = this.db.query<{ seq: number | null }, string[]>(`SELECT MAX(seq) AS seq FROM (${
+      collections.map(() => "SELECT MAX(seq) AS seq FROM registry_changes WHERE collection=?").join(" UNION ALL ")})`);
+    return statement.get(...collections)?.seq ?? 0;
   }
 
   /** A monotone cursor for delivery compaction; unrelated registry rows do not
@@ -2051,6 +3505,18 @@ export class SqliteAgentRegistryStore {
     finishSteps(this.refreshColdKeySteps());
   }
 
+  /** Cooperative iterators cannot share Bun's cached query statement with a
+      nested reader while suspended. Each owns and finalizes its statement. */
+  private stepStatement<Row, Bindings extends SQLQueryBindings[]>(sql: string): { iterate: (...bindings: Bindings) => IterableIterator<Row> } {
+    const db = this.db;
+    return { *iterate(...bindings) {
+      const statement = db.prepare<Row, SQLQueryBindings[]>(sql);
+      const rows = statement.iterate(...bindings);
+      try { yield* rows; }
+      finally { try { rows.return?.(); } finally { statement.finalize(); } }
+    } };
+  }
+
   private *refreshColdKeySteps(): Generator<void, void> {
     const stamp = this.storeStamp();
     if (stamp === this.coldKeysStamp) return;
@@ -2062,7 +3528,7 @@ export class SqliteAgentRegistryStore {
     const first = this.coldKeysChangeId
       ? this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq),0) AS seq FROM registry_changes").get()!.seq : 0;
     if (this.coldKeysChangeId && first > 0 && first <= this.coldKeysChangeId + 1 && changeId >= this.coldKeysChangeId) {
-      const changed = this.db.query<{ collection: string; row_key: string; cold: number }, [number]>(
+      const changed = this.stepStatement<{ collection: string; row_key: string; cold: number }, [number]>(
         `SELECT j.collection,j.row_key,EXISTS (SELECT 1 FROM registry_cold c WHERE c.collection=j.collection AND c.row_key=j.row_key) AS cold
           FROM registry_changes j WHERE j.seq>? ORDER BY j.seq`).iterate(this.coldKeysChangeId);
       try {
@@ -2079,10 +3545,8 @@ export class SqliteAgentRegistryStore {
       } finally { changed.return?.(); }
     } else {
       this.coldKeys = new Set();
-      const keys = this.db.query<{ collection: string; row_key: string }, []>("SELECT collection,row_key FROM registry_cold").iterate();
-      try {
-        for (const row of keys) { this.coldKeys.add(grantDecisionKey(row.collection,row.row_key)); yield; }
-      } finally { keys.return?.(); }
+      for (const row of yield* headerRowSteps(this.stepStatement<{ collection: string; row_key: string }, []>(
+        "SELECT collection,row_key FROM registry_cold").iterate())) this.coldKeys.add(grantDecisionKey(row.collection,row.row_key));
       for (const [collection,rows] of this.rowCache) {
         for (const key of rows.keys()) {
           if (this.coldKeys.has(grantDecisionKey(collection,key))) rows.delete(key);
@@ -2097,6 +3561,24 @@ export class SqliteAgentRegistryStore {
 
   private loadHotInTransaction(): SqliteRegistrySnapshot {
     return finishSteps(this.loadHotSteps());
+  }
+
+  /** After a whole read of every hot row, drop the parses of rows it did not
+      find. A reader behind the trimmed journal reloads through here, and
+      without this the shared cache kept each generation of rows another store
+      had replaced. It runs in one step once every collection is read, so a
+      read interrupted earlier removes nothing. An entry written after the read
+      began (a commit, another reader's newer view) is kept. Snapshots already
+      handed out hold their own rows and never read the cache. */
+  private pruneRowCache(read: Record<string, unknown>, started: number): void {
+    for (const collection of ROW_COLLECTIONS) {
+      const cache = this.rowCache.get(collection);
+      if (!cache?.size) continue;
+      const live = read[collection] as Record<string, unknown>;
+      for (const [key, entry] of cache) {
+        if (entry.written <= started && !Object.hasOwn(live, key)) cache.delete(key);
+      }
+    }
   }
 
   /** Normalize every hot row except operation owners, at most 64 rows per
@@ -2153,18 +3635,51 @@ export class SqliteAgentRegistryStore {
     return file;
   }
 
-  private *loadHotSteps(): Generator<void, SqliteRegistrySnapshot> {
+  /** The read transaction has proved this collection has no archived rows.
+      Keep the header reader's page boundaries and buffer at most sixteen
+      payloads, stopping the batch as soon as one takes it over 16 Ki chars. */
+  private *fullyHotPayloadSteps(collection: RowCollection): Generator<Pick<StoredRow, "row_key" | "row_order" | "value_json">> {
+    const page = this.db.prepare<Pick<StoredRow, "row_key" | "row_order" | "value_json">, [string, number]>(
+      "SELECT row_key,row_order,value_json FROM registry_rows WHERE collection=? AND row_order>? ORDER BY row_order LIMIT 16");
+    let after = -1;
+    try {
+      for (;;) {
+        let count = 0;
+        for (const batch of payloadBatches(page.iterate(collection, after))) {
+          count += batch.length;
+          after = batch[batch.length - 1]!.row_order;
+          yield* batch;
+        }
+        if (count < 16) return;
+      }
+    } finally { page.finalize(); }
+  }
+
+  /** `cacheWrites` is the parse cache's write position when the read
+      transaction began; a caller that yields before this read passes it. */
+  private *loadHotSteps(cacheWrites = rowCacheWrites): Generator<void, SqliteRegistrySnapshot> {
     yield* this.refreshColdKeySteps();
     const input: Record<string, unknown> = { version: 2,entries: {},receipts: {} };
+    const hasCold = this.db.query("SELECT 1 FROM registry_cold WHERE collection=? LIMIT 1");
     for (const collection of ROW_COLLECTIONS) {
       const values: Record<string, unknown> = {};
       let after = -1;
+      if (!this.coldKeys.size || !hasCold.get(collection)) {
+        for (const row of this.fullyHotPayloadSteps(collection)) {
+          this.onRowPayloadRead?.(collection, 1);
+          values[row.row_key] = this.parseRow(collection, row.row_key, row.value_json, true);
+          yield;
+        }
+        input[collection] = values;
+        continue;
+      }
+      const headerPage = this.db.query<Pick<StoredRow,"row_key"|"row_order">, [string, number]>(
+        "SELECT row_key,row_order FROM registry_rows WHERE collection=? AND row_order>? ORDER BY row_order LIMIT 16");
+      const payload = this.db.query<{ value_json: string }, [string, string]>("SELECT value_json FROM registry_rows WHERE collection=? AND row_key=?");
       for (;;) {
         // A limit on hot results can scan thousands of cold compatibility
         // rows before finding sixteen matches. Bound candidate headers first.
-        const headers = this.db.query<Pick<StoredRow,"row_key"|"row_order">, [string, number]>(
-          "SELECT row_key,row_order FROM registry_rows WHERE collection=? AND row_order>? ORDER BY row_order LIMIT 16").all(collection, after);
-        const payload = this.db.query<{ value_json: string }, [string, string]>("SELECT value_json FROM registry_rows WHERE collection=? AND row_key=?");
+        const headers = headerPage.all(collection, after);
         for (const header of headers) {
           after = header.row_order;
           if (!this.coldKeys.has(grantDecisionKey(collection, header.row_key))) {
@@ -2178,6 +3693,7 @@ export class SqliteAgentRegistryStore {
       }
       input[collection] = values;
     }
+    this.pruneRowCache(input, cacheWrites);
     for (const field of META_FIELDS) {
       const value = this.meta(field);
       if (value !== null) input[field] = parseSqliteJson(value, this.db);
@@ -2243,26 +3759,25 @@ export class SqliteAgentRegistryStore {
   private *orderedKeysSteps(collection: RowCollection): Generator<void, string[]> {
     let order = this.collectionOrders.get(collection);
     if (!order) {
-      const rows = this.db.query<{ row_key: string; row_order: number }, [string]>(
-        "SELECT row_key,row_order FROM registry_rows WHERE collection=? ORDER BY row_order").iterate(collection);
+      const rows = yield* headerRowSteps(this.stepStatement<{ row_key: string; row_order: number }, [string]>(
+        "SELECT row_key,row_order FROM registry_rows WHERE collection=? ORDER BY row_order").iterate(collection));
       const keys: string[] = [], orders = new Map<string, number>();
-      try {
-        for (;;) {
-          const next = performanceSpans.sync("registry.headers", () => rows.next());
-          if (next.done) break;
-          keys.push(next.value.row_key);
-          orders.set(next.value.row_key,next.value.row_order);
-          yield;
-        }
-      } finally { rows.return?.(); }
+      for (const row of rows) {
+        keys.push(row.row_key);
+        orders.set(row.row_key,row.row_order);
+      }
+      yield;
       order = { keys, orders };
       this.collectionOrders.set(collection,order);
     }
     return order.keys;
   }
 
-  /** Drop the kept order of every collection in which a journalled row was
-      added, removed or moved. */
+  /** Bring the kept order of every collection up to the journal. A row
+      appended after the last kept one, the place every new row takes, and a
+      removed row are applied to a copy of the order, because views hold the
+      order they were built with. A row that moved, or one added anywhere
+      else, drops the order of its collection, which is then read again. */
   private *refreshCollectionOrdersSteps(changes: readonly { collection: string; row_key: string }[]): Generator<void, void> {
     const named = new Map<RowCollection, string[]>();
     for (const { collection,row_key: key } of changes) {
@@ -2275,13 +3790,44 @@ export class SqliteAgentRegistryStore {
     for (const [collection,keys] of named) {
       const kept = this.collectionOrders.get(collection)!;
       const position = this.db.query<{ row_order: number }, [string, string]>("SELECT row_order FROM registry_rows WHERE collection=? AND row_key=?");
+      const removed = new Set<string>();
+      const appended: Array<{ key: string; order: number }> = [];
+      let moved = false;
       for (const key of keys) {
         yield;
-        if (position.get(collection,key)?.row_order !== kept.orders.get(key)) {
-          this.collectionOrders.delete(collection);
-          break;
-        }
+        const current = position.get(collection,key)?.row_order;
+        const previous = kept.orders.get(key);
+        if (current === previous) continue;
+        if (current === undefined) removed.add(key);
+        else if (previous === undefined) appended.push({ key, order: current });
+        else { moved = true; break; }
       }
+      if (!moved && !removed.size && !appended.length) continue;
+      appended.sort((a, b) => a.order - b.order);
+      /* Rows that share an order are told apart by the stored row itself, so
+         only a strictly later order is known to follow every kept row. */
+      let last = -Infinity;
+      for (let index = kept.keys.length - 1; index >= 0; index--) {
+        const key = kept.keys[index]!;
+        if (!removed.has(key)) { last = kept.orders.get(key)!; break; }
+      }
+      for (const row of appended) {
+        if (row.order <= last) { moved = true; break; }
+        last = row.order;
+      }
+      if (moved) {
+        this.collectionOrders.delete(collection);
+        continue;
+      }
+      const orders = new Map(kept.orders);
+      for (const key of removed) orders.delete(key);
+      const ordered = removed.size ? kept.keys.filter(key => !removed.has(key)) : [...kept.keys];
+      for (const row of appended) {
+        ordered.push(row.key);
+        orders.set(row.key,row.order);
+      }
+      yield;
+      this.collectionOrders.set(collection,{ keys: ordered, orders });
     }
   }
 
@@ -2316,6 +3862,11 @@ export class SqliteAgentRegistryStore {
       the same read transaction. A missing owner is synthesized just as it is
       by the complete loader; legacy fallback fields must not come from an
       already-normalized previous view. */
+  hasLegatusReservation(operationId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'registry_legatus_reservations'").get()
+      && !!this.db.query("SELECT 1 FROM registry_legatus_reservations WHERE operation = ?").get(operationId);
+  }
+
   private loadOwnerInTransaction(operationId: string): RegistryFile["deliveryOperationOwners"][string] | undefined {
     const stored = this.db.query<{ value_json: string }, [string,string]>(
       `SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get("deliveryOperationOwners",operationId);
@@ -2341,7 +3892,7 @@ export class SqliteAgentRegistryStore {
     return finishSteps(this.refreshSnapshotSteps());
   }
 
-  private async refreshSnapshotForPreparation(signal?: AbortSignal): Promise<StampedSnapshot> {
+  private async refreshSnapshotForPreparation(signal?: AbortSignal, onSlice?: () => void): Promise<StampedSnapshot> {
     const refresh = this.refreshSnapshotSteps();
     let next = refresh.next();
     try {
@@ -2351,34 +3902,36 @@ export class SqliteAgentRegistryStore {
         performanceSpans.sync("registry.prepare.slice", () => {
           do { next = refresh.next(); } while (!next.done && performance.now() - started < 8);
         });
+        onSlice?.();
         if (!next.done) await yieldToRuntime();
       }
     } catch (error) {
       try { refresh.return(undefined as never); } catch { /* Preserve the refusal. */ }
-      try { this.db.exec("ROLLBACK"); } catch { /* Transaction already closed. */ }
       throw error;
     }
     if (next.value) return next.value;
 
     // A trimmed journal or replaced view needs a complete, validated reload.
     // Keep that recovery path cooperative too.
-    const ownsTransaction = !this.writerHeld;
-    if (ownsTransaction) this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
+    const cacheWrites = rowCacheWrites;
     const reload = (function* (store: SqliteAgentRegistryStore) {
       yield* store.refreshColdKeySteps();
-      const hot = yield* store.loadHotSteps();
+      const hot = yield* store.loadHotSteps(cacheWrites);
       const result = yield* store.rememberReadOnlySteps({ ...hot, stamp: store.storeStamp() }, true, true);
       store.snapshotChangeId = store.changeId();
       return result;
     })(this);
-    next = reload.next();
     try {
+      next = reload.next();
       while (!next.done) {
         signal?.throwIfAborted();
         const started = performance.now();
         performanceSpans.sync("registry.prepare.slice", () => {
           do { next = reload.next(); } while (!next.done && performance.now() - started < 8);
         });
+        onSlice?.();
         if (!next.done) await yieldToRuntime();
       }
       if (ownsTransaction) this.db.exec("COMMIT");
@@ -2390,19 +3943,118 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  private *refreshSnapshotSteps(): Generator<void, StampedSnapshot | null> {
-    const previous = this.readOnlyCache;
-    if (!previous || !this.changesReady) return null;
-    const ownsTransaction = !this.writerHeld;
-    if (ownsTransaction) this.db.exec("BEGIN");
+  /** A structured receipt's artifact materialization is derived from the
+      conversation its alias chain reaches (`normalizeHotRowsSteps`), even when
+      the receipt's stored JSON is unchanged. A replay re-derives, from stored
+      rows, every hot receipt whose chain reaches a journalled conversation or
+      alias, and every journalled receipt the rule can still materialize with
+      the conversations it reaches, so the replayed view equals a whole load. Work is one walk over the held
+      receipts plus reads of the receipts and conversations involved. */
+  private *rederiveReceiptArtifactsSteps(
+    file: RegistryFile,
+    conversations: ReadonlySet<string>,
+    receipts: ReadonlySet<string>,
+    changedCollections: Set<RowCollection>,
+    redecide: Set<string>,
+  ): Generator<void> {
+    if (!conversations.size && !receipts.size) return;
+    const aliases = file.conversationAliases as Record<string, string>;
+    const chain = (start: unknown): string[] => {
+      const visited: string[] = [];
+      const seen = new Set<string>();
+      let current = start;
+      while (typeof current === "string" && !seen.has(current)) {
+        seen.add(current);
+        visited.push(current);
+        if (!Object.hasOwn(aliases, current)) break;
+        current = aliases[current];
+      }
+      return visited;
+    };
+    const affected = new Set<string>();
+    /* A journalled receipt was just replayed from its stored row; the rule
+       can change it only from a pending artifact to a materialized one. */
+    for (const key of receipts) {
+      const receipt = Object.hasOwn(file.receipts, key) ? file.receipts[key]! : undefined;
+      if (receipt?.transport === "structured" && receipt.state === "completed"
+        && receipt.artifactLifecycle === "pending" && receipt.artifactPath) affected.add(key);
+    }
+    if (conversations.size) {
+      for (const key in file.receipts) {
+        yield;
+        const receipt = file.receipts[key]!;
+        /* Only these receipts take anything from a conversation. */
+        if (receipt.transport !== "structured" || receipt.state !== "completed" || !receipt.artifactPath) continue;
+        if (chain(receipt.conversationId).some(id => conversations.has(id))) affected.add(key);
+      }
+    }
+    if (!affected.size) return;
+    const hotRow = this.db.query<{ value_json: string }, [string, string]>(
+      "SELECT value_json FROM registry_hot_rows WHERE collection=? AND row_key=?");
+    for (const key of affected) {
+      yield;
+      if (this.coldKeys.has(grantDecisionKey("receipts", key))) continue;
+      const stored = hotRow.get("receipts", key);
+      if (!stored) continue;
+      this.onRowPayloadRead?.("receipts", 1);
+      const parsed = this.parseRow("receipts", key, stored.value_json, true);
+      const reachedAliases: Record<string, unknown> = {};
+      const reachedConversations: Record<string, unknown> = {};
+      for (const id of chain((parsed as { conversationId?: unknown } | null)?.conversationId)) {
+        if (Object.hasOwn(aliases, id)) reachedAliases[id] = aliases[id];
+        if (!Object.hasOwn(file.conversations, id) || this.coldKeys.has(grantDecisionKey("conversations", id))) continue;
+        const conversation = hotRow.get("conversations", id);
+        if (!conversation) continue;
+        this.onRowPayloadRead?.("conversations", 1);
+        reachedConversations[id] = this.parseRow("conversations", id, conversation.value_json, true);
+      }
+      const derived = this.normalizePartial({ version: 2, entries: {}, receipts: { [key]: parsed },
+        conversationAliases: reachedAliases, conversations: reachedConversations }).receipts[key];
+      if (!derived) continue;
+      if (!changedCollections.has("receipts")) {
+        const copy: Record<string, unknown> = {};
+        for (const oldKey in file.receipts) { copy[oldKey] = file.receipts[oldKey]; yield; }
+        file.receipts = copy as RegistryFile["receipts"];
+        changedCollections.add("receipts");
+      }
+      file.receipts[key] = derived;
+      redecide.add(grantDecisionKey("receipts", key));
+    }
+  }
+
+  /** `admitted` says the caller already holds the read transaction the replay runs in. */
+  private *refreshSnapshotSteps(admitted = false): Generator<void, StampedSnapshot | null> {
+    if (!this.readOnlyCache || !this.changesReady) return null;
+    const ownsTransaction = !this.db.inTransaction && !admitted;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
-      const first = this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq),0) AS seq FROM registry_changes").get()!.seq;
-      if (first > this.snapshotChangeId + 1 || this.changeId() < this.snapshotChangeId
-        || (first === 0 && this.storeStamp() !== previous.stamp)) {
+      // BEGIN can reopen the connection and invalidate the previous view.
+      const previous = this.readOnlyCache;
+      if (!previous) {
         if (ownsTransaction) this.db.exec("COMMIT");
         return null;
       }
-      const changeRows = this.db.query<{ collection: string; row_key: string }, [number]>(
+      const first = this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq),0) AS seq FROM registry_changes").get()!.seq;
+      const last = this.changeId();
+      const stamp = this.storeStamp();
+      if (first > this.snapshotChangeId + 1 || last < this.snapshotChangeId
+        || (first === 0 && stamp !== previous.stamp)) {
+        if (ownsTransaction) this.db.exec("COMMIT");
+        return null;
+      }
+      // Row, metadata and cold-map writers all advance the journal. The
+      // retirement pass only changes its own bookkeeping and unmapped rows.
+      if (last === this.snapshotChangeId && previous.stamp.split(":")[2] === stamp.split(":")[2]) {
+        if (ownsTransaction) this.db.exec("COMMIT");
+        if (this.coldKeysStamp === previous.stamp) this.coldKeysStamp = stamp;
+        if (this.coldGrantCursor?.stamp === previous.stamp) this.coldGrantCursor.stamp = stamp;
+        const writer = this.writerSnapshotCache;
+        if (writer && writer.view === previous.file && writer.revision === previous.revision && writer.stamp === previous.stamp) {
+          writer.stamp = stamp;
+        }
+        return this.readOnlyCache = { ...previous, stamp };
+      }
+      const changeRows = this.stepStatement<{ collection: string; row_key: string }, [number]>(
         "SELECT collection,row_key FROM registry_changes WHERE seq>? ORDER BY seq").iterate(this.snapshotChangeId);
       const changes: Array<{ collection: string; row_key: string }> = [];
       const seenChanges = new Set<string>();
@@ -2445,7 +4097,7 @@ export class SqliteAgentRegistryStore {
       const file = { ...this.readOnlyHotFile! };
       yield* this.refreshColdKeySteps();
       yield* this.refreshCollectionOrdersSteps(changes);
-      const dataVersion = this.storeStamp().split(":")[0]!;
+      const dataVersion = stamp.split(":")[0]!;
       const changedCollections = new Set<RowCollection>();
       const affectedOwners = new Set<string>();
       /* Rows whose grant decision a journalled change can reach: the changed
@@ -2456,8 +4108,14 @@ export class SqliteAgentRegistryStore {
         for (const target of this.hotGrantTargets.get(dependency) ?? []) redecide.add(target);
       };
       let attestorsChanged = false;
+      /* Conversations and aliases the journal names, and the receipts it
+         names, for the receipt artifact rule below. */
+      const reachedConversationChanges = new Set<string>();
+      const journalledReceipts = new Set<string>();
       for (const { collection, row_key: key } of changes) {
         yield;
+        if (collection === "conversations" || collection === "conversationAliases") reachedConversationChanges.add(key);
+        else if (collection === "receipts") journalledReceipts.add(key);
         if (collection === "meta") {
           if (!META_FIELDS.includes(key as typeof META_FIELDS[number])) continue;
           const raw = this.meta(key);
@@ -2484,7 +4142,7 @@ export class SqliteAgentRegistryStore {
         if (kind === "heldDeliveries") {
           const previousDelivery = file.heldDeliveries[key];
           if (previousDelivery) affectedOwners.add(previousDelivery.command.operationId);
-          const owners = this.db.query<{ row_key: string }, [string]>(
+          const owners = this.stepStatement<{ row_key: string }, [string]>(
             "SELECT row_key FROM registry_rows WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.deliveryId')=?").iterate(key);
           try {
             for (;;) {
@@ -2534,6 +4192,7 @@ export class SqliteAgentRegistryStore {
           else this.forgetHotGrant(rowIdentity);
         }
       }
+      yield* this.rederiveReceiptArtifactsSteps(file, reachedConversationChanges, journalledReceipts, changedCollections, redecide);
       const decide = function* (store: SqliteAgentRegistryStore, kind: RowCollection, key: string, changed: boolean): Generator<void> {
         const identity = grantDecisionKey(kind,key);
         const held = (file[kind] as Record<string, unknown>)[key];
@@ -2600,6 +4259,16 @@ export class SqliteAgentRegistryStore {
           yield;
         }
         if (kind === "deliveryOperationOwners") {
+          /* An owner with no stored row is synthesized from its delivery and
+             has no stored order. A whole load lists such owners in the order
+             of their deliveries, so a refresh lists them the same way. */
+          for (const id of yield* this.orderedKeysSteps("heldDeliveries")) {
+            const operationId = Object.hasOwn(file.heldDeliveries,id) ? file.heldDeliveries[id]!.command?.operationId : undefined;
+            if (operationId !== undefined && !Object.hasOwn(ordered,operationId) && Object.hasOwn(file.deliveryOperationOwners,operationId)) {
+              ordered[operationId] = file.deliveryOperationOwners[operationId];
+            }
+            yield;
+          }
           for (const key in file.deliveryOperationOwners) {
             const owner = file.deliveryOperationOwners[key];
             if (!Object.hasOwn(ordered,key)) ordered[key] = owner;
@@ -2609,29 +4278,41 @@ export class SqliteAgentRegistryStore {
         (file as unknown as Record<string, unknown>)[kind] = ordered;
       }
       const revision = Number(this.meta("revision") ?? 0);
-      const stamp = this.storeStamp();
       yield* this.refreshGrantDecisionsSteps(revision,stamp);
       /* The archive's mapping is unchanged when every row the journal names
          holds the archived version it held, or none as before. */
       const kept = this.coldViewCache;
       const version = this.db.query<{ archive_id: number }, [string, string]>("SELECT archive_id FROM registry_cold WHERE collection=? AND row_key=?");
+      const versionOrder = this.db.query<{ row_order: number }, [number]>("SELECT row_order FROM registry_archive WHERE id=?");
       let archiveUnchanged = kept !== null;
+      /* The journal names every row whose archived version changed, so the
+         kept mapping is brought up to date from those rows alone. */
+      const coldDelta: ColdMappingDelta = { removed: new Map(), added: [], ownersChanged };
       if (kept) for (const change of changes) {
-        if (ROW_COLLECTION_KEYS.has(change.collection)
-          && version.get(change.collection,change.row_key)?.archive_id !== kept.coldIds.get(change.collection as RowCollection)?.get(change.row_key)) {
-          archiveUnchanged = false;
-          break;
-        }
         yield;
+        if (!ROW_COLLECTION_KEYS.has(change.collection)) continue;
+        const collection = change.collection as RowCollection;
+        const current = version.get(collection,change.row_key)?.archive_id;
+        const previous = kept.coldIds.get(collection)?.get(change.row_key);
+        if (current === previous) continue;
+        archiveUnchanged = false;
+        if (previous !== undefined) {
+          const removed = coldDelta.removed.get(collection) ?? new Set<string>();
+          removed.add(change.row_key);
+          coldDelta.removed.set(collection,removed);
+        }
+        if (current !== undefined) {
+          coldDelta.added.push({ collection, row_key: change.row_key, archive_id: current, row_order: versionOrder.get(current)!.row_order });
+        }
       }
       const ownersUnchanged = archiveUnchanged && !ownersChanged;
-      const remembered = yield* this.rememberReadOnlySteps({ file,revision,stamp },false,false,{ archiveUnchanged,ownersUnchanged });
+      const remembered = yield* this.rememberReadOnlySteps({ file,revision,stamp },false,false,
+        { archiveUnchanged,ownersUnchanged,...(kept && !archiveUnchanged ? { coldDelta } : {}) });
       this.snapshotChangeId = this.changeId();
       if (ownsTransaction) this.db.exec("COMMIT");
       return remembered;
-    } catch (error) {
-      if (ownsTransaction) { try { this.db.exec("ROLLBACK"); } catch { /* closed */ } }
-      throw error;
+    } finally {
+      if (ownsTransaction && this.db.inTransaction) this.db.exec("ROLLBACK");
     }
   }
 
@@ -2689,20 +4370,131 @@ export class SqliteAgentRegistryStore {
     return (file[collection] as Record<string, unknown>)[key];
   }
 
+  private spawnMarkerRow(collection: RowCollection, key: string): SpawnMarkerImage | null {
+    return this.db.query<SpawnMarkerImage, [string, string]>(
+      `SELECT value_json,row_order FROM ${this.recordsSource} WHERE collection=? AND row_key=?`,
+    ).get(collection, key);
+  }
+
+  spawnMarkerMatchesBackup({ key, launchId, backup }: SpawnMarkerRepair): boolean {
+    const before = this.spawnMarkerRow("entries", key);
+    const receipt = this.spawnMarkerRow("receipts", launchId);
+    return Boolean(before && receipt && before.value_json === backup.row("entries", key)
+      && receipt.value_json === backup.row("receipts", launchId));
+  }
+
+  private persistSpawnMarkerRepair(
+    file: DecidedRegistryFile, changes: RegistryChanges, revision: number, repair: SpawnMarkerRepair,
+  ): void {
+    if (this.meta(spawnMarkerJournalKey(repair.launchId))) throw new Error("a retained spawn marker settlement already owns this launch");
+    if (changes.order.size) throw new Error("spawn marker settlement cannot reorder registry collections");
+    const journal: SpawnMarkerJournal = {
+      backup: repair.backup.name, backupRevision: repair.backup.revision, revision: revision - 1, rows: [], meta: [],
+    };
+    for (const [collection, rows] of changes.rows) {
+      for (const key of rows.keys()) {
+        const before = this.spawnMarkerRow(collection, key);
+        if ((before?.value_json ?? null) !== repair.backup.row(collection, key)) throw new SpawnMarkerBackupChangedError();
+        journal.rows.push({ collection, key, before, after: null });
+      }
+    }
+    for (const key of changes.meta) journal.meta.push({ key, before: this.meta(key), after: null });
+    this.persistChanges(file, changes, revision);
+    for (const row of journal.rows) row.after = this.spawnMarkerRow(row.collection, row.key);
+    for (const row of journal.meta) row.after = this.meta(row.key);
+    // The registry and its before-images share the SQLite commit and backup.
+    // An interrupted writer cannot leave either half visible by itself.
+    this.setMeta(spawnMarkerJournalKey(repair.launchId), JSON.stringify(journal));
+  }
+
+  restoreSettledSpawnMarkers(launchId: string): "restored" | "missing-journal" | "changed-since-settlement" {
+    if (!this.writerHeld) throw new Error("spawn marker restore needs an admitted writer");
+    const key = spawnMarkerJournalKey(launchId);
+    const raw = this.meta(key);
+    if (!raw) return "missing-journal";
+    const journal = JSON.parse(raw) as SpawnMarkerJournal;
+    if (journal.rows.some(row => !isDeepStrictEqual(this.spawnMarkerRow(row.collection, row.key), row.after))
+      || journal.meta.some(row => this.meta(row.key) !== row.after)) return "changed-since-settlement";
+    for (const row of journal.rows) {
+      if (row.before) this.upsertRow(row.collection, row.key, row.before.value_json, row.before.row_order);
+      else this.deleteRow(row.collection, row.key);
+    }
+    for (const row of journal.meta) {
+      if (row.key === "conversationRevision" && row.before && row.after) {
+        const before = JSON.parse(row.before) as Record<string, number>;
+        const after = JSON.parse(row.after) as Record<string, number>;
+        for (const [engine, revision] of Object.entries(after)) if (revision !== before[engine]) after[engine] = revision + 1;
+        this.setMeta(row.key, JSON.stringify(after));
+      } else if (row.key === "engineRouting" && row.before && row.after) {
+        const before = JSON.parse(row.before) as Record<string, { revision: number }>;
+        const after = JSON.parse(row.after) as Record<string, { revision: number }>;
+        for (const engine of Object.keys(after)) if (after[engine]?.revision !== before[engine]?.revision) after[engine]!.revision += 1;
+        this.setMeta(row.key, JSON.stringify(after));
+      } else if (row.before === null) this.db.query("DELETE FROM registry_meta WHERE key=?").run(row.key);
+      else this.setMeta(row.key, row.before);
+    }
+    this.db.query("DELETE FROM registry_meta WHERE key=?").run(key);
+    const revision = Number(this.meta("revision") ?? 0) + 1;
+    this.setMeta("revision", String(revision));
+    this.drainEndingChanges();
+    this.db.exec("COMMIT");
+    this.writerHeld = false;
+    this.onDatabaseReopened(this.db);
+    this.rememberRevision(revision);
+    this.onCreditGuardChange?.();
+    return "restored";
+  }
+
+  startupFallbackSweep(journal: string | null): StartupFallbackSweep | null {
+    if (!this.changesReady) return null;
+    const registry = databaseFileIdentity(this.filename);
+    return this.db.transaction(() => {
+      const previous = this.meta(STARTUP_FALLBACK_WATERMARK);
+      let after = 0;
+      if (previous && journal) {
+        try {
+          const saved = JSON.parse(previous) as { journal?: string; archiveId?: number } | null;
+          if (saved?.journal === journal && Number.isSafeInteger(saved.archiveId) && saved.archiveId! >= 0) after = saved.archiveId!;
+        } catch { /* An unrecognized checkpoint requires a complete sweep. */ }
+      }
+      const archiveId = this.db.query<{ id: number }, []>("SELECT COALESCE(MAX(id),0) AS id FROM registry_archive").get()!.id;
+      const keys = this.db.query<{ row_key: string }, [number, number]>(`
+        SELECT c.row_key FROM registry_archive a CROSS JOIN registry_cold c
+        WHERE a.id > ? AND a.id <= ? AND a.collection='entries'
+          AND c.collection=a.collection AND c.row_key=a.row_key AND c.archive_id=a.id
+          AND json_extract(a.value_json,'$.structuredHost.kind') IN ('codex-app-server','claude-broker','copilot-acp','antigravity-acp')
+        ORDER BY a.id`,
+      ).all(after, archiveId).map(row => row.row_key);
+      return { registry, journal, previous, archiveId, keys };
+    })();
+  }
+
+  finishStartupFallbackSweep(sweep: StartupFallbackSweep): boolean {
+    if (!this.writerHeld) throw new Error("startup fallback watermark needs an admitted writer");
+    if (!sweep.journal || databaseFileIdentity(this.filename) !== sweep.registry
+      || this.meta(STARTUP_FALLBACK_WATERMARK) !== sweep.previous) return false;
+    const value = JSON.stringify({ journal: sweep.journal, archiveId: sweep.archiveId });
+    if (value === sweep.previous) return true;
+    this.setMeta(STARTUP_FALLBACK_WATERMARK, value);
+    this.db.exec("COMMIT");
+    this.writerHeld = false;
+    return true;
+  }
+
   /* 250 rows per pass keeps the write lock short: a 1,000-row pass held it for
      about 160 ms on an idle machine and 0.8 s on a loaded one, and every
      writer waits that long synchronously (#2761). */
-  archiveInactive(limit = 250): number {
+  archiveInactive(limit = 250, bounded = false): number {
     if (!this.changesReady) return 0;
     assertStateStartupMutation(path.dirname(this.filename), "agent registry archive");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("invalid registry archive batch limit");
     const held = this.writerHeld;
     /* Found before the lock is taken and confirmed under it: the search is
        most of a pass, and a pass with nothing to move takes no lock at all. */
-    const preselected = held ? undefined : archiveCandidates(this.db,limit);
+    const preselected = bounded ? boundedArchiveCandidates(this.db, limit) : held ? undefined : archiveCandidates(this.db,limit);
     if (preselected && !preselected.length) return 0;
     this.writerHeld = false;
-    if (!held) this.db.exec("BEGIN IMMEDIATE");
+    if (!held) beginRegistryTransaction(this.db, true);
     try {
       const moved = archiveInactiveRegistryRows(this.db,limit,preselected);
       if (moved) {
@@ -2713,7 +4505,7 @@ export class SqliteAgentRegistryStore {
       }
       this.db.exec("COMMIT");
       if (moved) {
-        this.refreshColdKeys();
+        if (!bounded) this.refreshColdKeys();
         this.readOnlyCache = null;
         this.readOnlyHotFile = null;
         this.readerViews.clear();
@@ -2721,6 +4513,39 @@ export class SqliteAgentRegistryStore {
       return moved;
     } catch (error) {
       try { this.db.exec("ROLLBACK"); } catch { /* closed */ }
+      throw error;
+    }
+  }
+
+  prepareArchiveRetirement(): RetirementObservation | undefined {
+    if (!this.changesReady) return;
+    const approval = retirementApproval(this.db);
+    if (approval) return observeSupersededArchive(this.db,approval);
+  }
+
+  archiveRetirementDue(generation: string, now: number) {
+    return retirementDue(this.db,generation,now);
+  }
+
+  retireSupersededArchive(observation?: RetirementObservation, now = Date.now(), batchIndex = 0,
+    generation = observation?.generation, work?: { observed: number; due: number }): number {
+    assertStateStartupMutation(path.dirname(this.filename), "agent registry archive retirement");
+    const held = this.writerHeld;
+    if (!held) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const approval = retirementApproval(this.db);
+      if (!this.changesReady || !approval || (generation && approval.generation !== generation) || batchIndex >= RETIREMENT_CYCLE_BATCHES) {
+        this.writerHeld = false;
+        this.db.exec("ROLLBACK");
+        return 0;
+      }
+      this.writerHeld = false;
+      const retired = retireSupersededArchiveBatch(this.db,approval,now,observation,work);
+      this.db.exec("COMMIT");
+      return retired;
+    } catch (error) {
+      this.writerHeld = false;
+      try { this.db.exec("ROLLBACK"); } catch { /* retain original failure */ }
       throw error;
     }
   }
@@ -2754,6 +4579,28 @@ export class SqliteAgentRegistryStore {
       if (!this.coldRowProjections.has(id)) missing.push(id);
       yield;
     }
+    yield* this.projectColdClaimsSteps(missing);
+  }
+
+  /** The projection pass for a mapping brought up to date from the journal:
+      versions that left the mapping are forgotten and the ones that entered
+      it are projected, as the complete pass does over every header. */
+  private *rememberColdProjectionDeltaSteps(added: readonly ColdHeader[], retired: readonly number[]): Generator<void, void> {
+    for (const id of retired) {
+      this.coldRowProjections.delete(id);
+      this.forgetColdGrant(id);
+      yield;
+    }
+    const missing: number[] = [];
+    for (const header of added) {
+      if ((READER_GRANT_COLLECTIONS.has(header.collection) || header.collection === "heldDeliveries")
+        && !this.coldRowProjections.has(header.archive_id)) missing.push(header.archive_id);
+      yield;
+    }
+    yield* this.projectColdClaimsSteps(missing);
+  }
+
+  private *projectColdClaimsSteps(missing: readonly number[]): Generator<void, void> {
     for (let offset = 0; offset < missing.length; offset += 64) {
       yield;
       const ids = missing.slice(offset,offset+64);
@@ -2764,8 +4611,16 @@ export class SqliteAgentRegistryStore {
         CASE WHEN json_type(value_json,'$.requestDigest')='text' AND json_extract(value_json,'$.requestDigest')!=''
           THEN json_extract(value_json,'$.command.operationId') END AS operation_id
         FROM registry_archive WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids);
+      // Many rows in one page carry identical projected JSON. Share its
+      // decoding, while evaluating each row and recording its own operation.
+      const decodedClaims = new Map<string, unknown>();
       for (const row of claims) {
-        this.coldRowProjections.set(row.id,{ claimsGrant: rowClaimsBeyondBaselineGrant(parseSqliteJson(row.claims, this.db)),operationId: row.operation_id });
+        let decoded = decodedClaims.get(row.claims);
+        if (decoded === undefined) {
+          decoded = parseSqliteJson(row.claims, this.db);
+          decodedClaims.set(row.claims, decoded);
+        }
+        this.coldRowProjections.set(row.id,{ claimsGrant: rowClaimsBeyondBaselineGrant(decoded),operationId: row.operation_id });
         yield;
       }
     }
@@ -2797,7 +4652,7 @@ export class SqliteAgentRegistryStore {
       this.coldGrantForgets += 1;
       return changeId;
     }
-    const changes = this.db.query<{ collection: RowCollection; row_key: string }, [number]>(
+    const changes = this.stepStatement<{ collection: RowCollection; row_key: string }, [number]>(
       "SELECT collection,row_key FROM registry_changes WHERE seq>? ORDER BY seq").iterate(previous.changeId);
     const invalidate = function* (store: SqliteAgentRegistryStore, dependency: string): Generator<void> {
       for (const id of store.coldGrantTargets.get(dependency) ?? []) {
@@ -2813,7 +4668,7 @@ export class SqliteAgentRegistryStore {
         const { collection,row_key: key } = next.value;
         yield* invalidate(this,authorityDependency("row",grantDecisionKey(collection,key)));
         if (collection === "conversations") {
-          const identities = this.db.query<{ entry_key: string; artifact_path: string | null }, [string]>(
+          const identities = this.stepStatement<{ entry_key: string; artifact_path: string | null }, [string]>(
             `SELECT json_extract(r.value_json,'$.engine')||':'||json_extract(g.value,'$.id') AS entry_key,
               json_extract(g.value,'$.path') AS artifact_path FROM ${this.recordsSource} r,json_each(r.value_json,'$.generations') g
               WHERE r.collection='conversations' AND r.row_key=?`).iterate(key);
@@ -2842,144 +4697,241 @@ export class SqliteAgentRegistryStore {
     return () => value;
   }
 
+  /** One function per row key, shared by every view that holds the key. It
+      reads through the collection it is called on, so it captures no view. */
+  private mergedRowGetter(key: string): () => unknown {
+    return function (this: object) { return readMergedRow(this,key); };
+  }
+
+  /** Give every key of a key list its accessor and close the object. The
+      functions of the earlier list are taken over, so a list that differs by a
+      few keys makes a few functions. */
+  private completeMergedShape(shape: MergedKeyShape): Record<string, unknown> {
+    if (shape.getters) return shape.target;
+    const getters = new Map<string, () => unknown>();
+    for (const key of shape.keys) {
+      const get = shape.inherited?.get(key) ?? this.mergedRowGetter(key);
+      getters.set(key,get);
+      Object.defineProperty(shape.target,key,{ enumerable: true,configurable: false,get });
+    }
+    Object.preventExtensions(shape.target);
+    shape.getters = getters;
+    shape.inherited = null;
+    return shape.target;
+  }
+
+  /** A view's merged collection costs one proxy when its keys are the ones
+      the last build of that collection was made with, by this store or by
+      another reader of the same registry. A new key list costs the list
+      itself; its object gets an accessor per key only when a caller first
+      asks for keys or descriptors. Making an accessor, a function and a scope
+      per row for every refresh filled the serving heap with millions of them. */
   private mergedArchiveReader(
-    archived: ReadonlyMap<string, PropertyDescriptor>, order: readonly string[], rows: Record<string, unknown>,
-  ): (() => Record<string, unknown>) & { primeSteps: () => Generator<void> } {
+    collection: RowCollection, archived: ArchivedRows, order: readonly string[], rows: Record<string, unknown>,
+    owners?: OwnerView,
+  ): MergedArchiveReader {
     let merged: Record<string, unknown> | undefined;
-    let primed = false;
-    const target = {} as Record<string, unknown>;
     const reader = (() => {
-      if (merged) return merged;
+      if (!merged) finishSteps(reader.primeSteps());
+      return merged!;
+    }) as MergedArchiveReader;
+    const shapes = this.mergedShapes;
+    const completeShape = (shape: MergedKeyShape) => this.completeMergedShape(shape);
+    reader.primeSteps = function* (): Generator<void> {
+      if (merged) return;
+      const keys: string[] = [];
+      for (const key of order) {
+        if (archivedHas(archived,key) || Object.hasOwn(rows,key)) keys.push(key);
+        yield;
+      }
+      let made = shapes.get(collection);
+      let same = made?.keys.length === keys.length;
+      for (let index = 0; same && index < keys.length; index++) {
+        if (made!.keys[index] !== keys[index]) same = false;
+        if (index % 64 === 63) yield;
+      }
+      if (!same || !made) {
+        /* Only the functions of a complete list are carried: an earlier list
+           that never got its accessors passes on the ones it took over, so no
+           list keeps the list before it. */
+        made = { keys,target: {},getters: null,inherited: made ? made.getters ?? made.inherited : null };
+        shapes.set(collection,made);
+      }
+      const shape = made;
+      const held = shape.keys as string[];
+      const complete = () => completeShape(shape);
       /* A keyed read must stay keyed even when the collection has thousands
          of archived rows. Enumerate only when the caller explicitly requests
-         keys or descriptors. */
-      return merged = new Proxy(target, {
+         keys or descriptors; until then the target has no own property, which
+         the get and has invariants allow while it stays extensible. */
+      const view: Record<string, unknown> = new Proxy(shape.target, {
         get: (target, property, receiver) => {
           if (typeof property !== "string") return Reflect.get(target,property,receiver);
-          const descriptor = archived.get(property);
-          if (descriptor) return descriptor.get ? descriptor.get.call(merged) : descriptor.value;
+          const archivedRow = archived.read(property,view);
+          if (archivedRow !== NOT_ARCHIVED) return archivedRow;
           return Object.hasOwn(rows,property) ? rows[property] : Reflect.get(target,property,receiver);
         },
-        has: (target, property) => (typeof property === "string" && (archived.has(property) || Object.hasOwn(rows,property))) || Reflect.has(target,property),
-        ownKeys: () => order.filter(key => archived.has(key) || Object.hasOwn(rows,key)),
+        has: (target, property) => (typeof property === "string" && (archivedHas(archived,property) || Object.hasOwn(rows,property))) || Reflect.has(target,property),
+        ownKeys: () => { complete(); return held; },
         getOwnPropertyDescriptor: (_target, property) => typeof property === "string"
-          ? Reflect.getOwnPropertyDescriptor(target,property) : undefined,
+          ? Reflect.getOwnPropertyDescriptor(complete(),property) : undefined,
+        isExtensible: () => Object.isExtensible(complete()),
+        preventExtensions: () => !Object.isExtensible(complete()),
         set: () => false,
         defineProperty: () => false,
         deleteProperty: () => false,
       });
-    }) as (() => Record<string, unknown>) & { primeSteps: () => Generator<void> };
-    reader.primeSteps = function* (): Generator<void> {
-      if (primed) return;
-      reader();
-      for (const key of order) {
-        if (!archived.has(key) && !Object.hasOwn(rows,key)) continue;
-        Object.defineProperty(target,key,{
-          enumerable: true,
-          configurable: false,
-          get: () => {
-            const descriptor = archived.get(key);
-            if (descriptor) return descriptor.get ? descriptor.get.call(merged) : descriptor.value;
-            return rows[key];
-          },
-        });
-        yield;
-      }
-      Object.preventExtensions(target);
-      primed = true;
+      mergedRows.set(view,{ archived,rows,keys: held });
+      if (owners) ownerViews.set(view,owners);
+      merged = view;
     };
     return reader;
   }
 
-  /** Archive accessors survive many refreshes. Capture only the immutable
-      version and its grant lists; retaining a whole snapshot here links the
-      next view to every older view whose accessors it reuses. Operation owners
-      additionally retain the delivery collection they normalize against. */
-  private archivedRowReader(
-    collection: RowCollection, key: string, id: number, identity: string | null,
-    stamp: string, pinnedGrants: (string[] | undefined)[] | undefined,
-    deliveries: { read: () => RegistryFile["heldDeliveries"] } | undefined,
-  ): () => unknown {
-    return () => {
-      // The immutable version id pins payload truth for an already-held view.
-      if (!this.snapshotReadDatabase && databaseFileIdentity(this.filename) !== identity) {
-        throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
-      }
-      /* An operation owner normalizes against its delivery, which commits
-         can change; every other archived row reads the same until its
-         pinned grant decision is replaced. */
-      const stable = collection !== "deliveryOperationOwners";
-      if (stable) {
-        const kept = this.coldStable.rows.get(id);
-        if (kept && kept.identity === identity && (kept.pinned === pinnedGrants
-          || kept.pinned?.length === pinnedGrants?.length && kept.pinned?.every((list, index) => {
-            const other = pinnedGrants![index];
-            return list === other || list?.length === other?.length && list?.every((server, at) => server === other![at]);
-          }))) {
-          this.coldStable.rows.delete(id); this.coldStable.rows.set(id,kept);
-          return kept.row;
-        }
-      }
-      const cached = this.coldReaderRows.get(id);
-      if (cached?.stamp === stamp) {
-        this.coldReaderRows.delete(id); this.coldReaderRows.set(id,cached);
-        return cached.row;
-      }
-      const raw = (this.snapshotReadDatabase ?? this.db)
-        .query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?").get(id);
-      if (!raw) throw new Error("registry archive version is missing");
-      this.onRowPayloadRead?.(collection,1);
-      this.onRowPayloadParse?.(collection,1);
-      const value = parseSqliteJson(raw.value_json, this.db) as { deliveryId?: string };
-      const delivery = collection === "deliveryOperationOwners" && value.deliveryId ? deliveries!.read()[value.deliveryId] : undefined;
-      const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: value },
-        ...(delivery ? { heldDeliveries: { [delivery.id]: delivery } } : {}) });
-      let row = (normalized[collection] as Record<string, unknown>)[key];
-      if (row === undefined && collection === "deliveryOperationOwners" && deliveries) {
-        // The complete loader also synthesizes an owner from its delivery
-        // when an archived legacy owner is malformed. Keep that behavior for
-        // a lazy archived read, using the delivery set pinned by this view.
-        const matching = Object.values(deliveries.read()).find(candidate => candidate.command.operationId === key);
-        if (matching) row = this.normalizePartial({ version: 2,entries: {},receipts: {},
-          heldDeliveries: { [matching.id]: matching },
-        }).deliveryOperationOwners[key];
-      }
-      if (pinnedGrants) {
-        const candidate = row as GrantProfileRow;
-        const profiles = collection === "conversations" ? (candidate.generations ?? []).map(generation => generation.launchProfile) : [candidate.launchProfile];
-        for (const [index,profile] of profiles.entries()) {
-          const list = pinnedGrants[index];
-          if (profile && list) profile.mcpServers = [...list];
-        }
-      }
-      row = deepFreeze(row);
-      if (stable) {
-        const previous = this.coldStable.rows.get(id);
-        if (previous) { this.coldStable.bytes -= previous.bytes; this.coldStable.rows.delete(id); }
-        this.coldStable.rows.set(id,{ identity,pinned: pinnedGrants,row,bytes: raw.value_json.length });
-        this.coldStable.bytes += raw.value_json.length;
-        while (this.coldStable.bytes > COLD_STABLE_ROW_BYTES && this.coldStable.rows.size > 1) {
-          const [oldest,evicted] = this.coldStable.rows.entries().next().value!;
-          this.coldStable.rows.delete(oldest);
-          this.coldStable.bytes -= evicted.bytes;
-        }
-        return row;
-      }
-      this.coldReaderRows.delete(id);
-      this.coldReaderRows.set(id,{ stamp,row });
-      while (this.coldReaderRows.size > 128) this.coldReaderRows.delete(this.coldReaderRows.keys().next().value!);
-      return row;
+  private fileIdentityRead: { identity: string | null } | null = null;
+  /** Counts the times this store's connection moved to another file. A read
+      that starts on one count and ends on another ran its statement against
+      the file that replaced the one its view was built from. */
+  private databaseReopens = 0;
+
+  /** The database file's identity, read from the filesystem once for each
+      synchronous run. Every access to an archived row checks that its view's
+      file is still the current one; a traversal of a collection with 20,000
+      archived rows made 20,000 stat calls for one answer. The answer is kept
+      until the run yields, and dropped at once when this store reopens. */
+  private fileIdentityThisTurn(): string | null {
+    if (this.fileIdentityRead) return this.fileIdentityRead.identity;
+    const read = this.fileIdentityRead = { identity: databaseFileIdentity(this.filename) };
+    queueMicrotask(() => { if (this.fileIdentityRead === read) this.fileIdentityRead = null; });
+    return read.identity;
+  }
+
+  /** The reader of one collection's archived rows survives many refreshes.
+      It captures only the immutable versions, the pinned grant lists and the
+      owners synthesized from archived deliveries; retaining a whole snapshot
+      here links the next view to every older view that shares it. Operation
+      owners normalize against the deliveries of the view they are read
+      through. One reader serves every row: a function, a scope and a
+      descriptor per archived row, made again for every collection an archive
+      pass touched and for every prepared reader, was most of the serving heap. */
+  private archivedRows(
+    collection: RowCollection, ids: ReadonlyMap<string, number>, pinned: ReadonlyMap<number, (string[] | undefined)[]>,
+    synthetic: ReadonlyMap<string, string> | null, identity: string | null, builtStamp: string,
+  ): ArchivedRows {
+    const owners = collection === "deliveryOperationOwners";
+    return {
+      ids,
+      synthetic,
+      read: (key, view) => {
+        const deliveryId = synthetic?.get(key);
+        if (deliveryId !== undefined) return this.readSyntheticOwner(key, deliveryId, ownerViewOf(view));
+        const id = ids.get(key);
+        if (id === undefined) return NOT_ARCHIVED;
+        return this.readArchivedVersion(collection, key, id, identity, builtStamp, pinned.get(id), owners ? ownerViewOf(view) : undefined);
+      },
     };
   }
 
-  private syntheticOwnerReader(operationId: string, deliveryId: string,
-    deliveries: { read: () => RegistryFile["heldDeliveries"] }): () => unknown {
-    return () => {
-      const delivery = deliveries.read()[deliveryId];
-      return deepFreeze(this.normalizePartial({ version: 2, entries: {}, receipts: {},
-        heldDeliveries: delivery ? { [deliveryId]: delivery } : {},
-      }).deliveryOperationOwners[operationId]);
-    };
+  private readArchivedVersion(
+    collection: RowCollection, key: string, id: number, identity: string | null,
+    builtStamp: string, pinnedGrants: (string[] | undefined)[] | undefined, view?: OwnerView,
+  ): unknown {
+    const stamp = view?.stamp ?? builtStamp;
+    const deliveries = view?.deliveries;
+    // The immutable version id pins payload truth for an already-held view.
+    if (!this.snapshotReadDatabase && this.fileIdentityThisTurn() !== identity) {
+      throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
+    }
+    const cacheKey = `${id}:${grantDecisionKey(collection, key)}`;
+    // Keep only the delivery version, never a reference to an older view.
+    const kept = this.coldStable.rows.get(cacheKey);
+    if (kept && kept.identity === identity
+      && (kept.owner ? view && kept.owner.operationId === key
+        && ownerDeliveryVersion(view, kept.owner.deliveryId) === kept.owner.version : !view)
+      && (kept.pinned === pinnedGrants
+        || kept.pinned?.length === pinnedGrants?.length && kept.pinned?.every((list, index) => {
+          const other = pinnedGrants![index];
+          return list === other || list?.length === other?.length && list?.every((server, at) => server === other![at]);
+        }))) {
+      this.coldStable.rows.delete(cacheKey); this.coldStable.rows.set(cacheKey,kept);
+      return kept.row;
+    }
+    const cached = this.coldReaderRows.get(cacheKey);
+    if (cached?.stamp === stamp && cached.key === key) {
+      this.coldReaderRows.delete(cacheKey); this.coldReaderRows.set(cacheKey,cached);
+      return cached.row;
+    }
+    /* The identity above may be the answer kept for this synchronous run.
+       The connection makes its own check on every statement and moves to a
+       file that took the name since; the row it then returns, or fails to
+       find, belongs to that other database. */
+    const reopens = this.databaseReopens;
+    const raw = (this.snapshotReadDatabase ?? this.db)
+      .query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?").get(id);
+    if (!this.snapshotReadDatabase && reopens !== this.databaseReopens) {
+      throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
+    }
+    if (!raw) throw new DatabaseReplacedError("registry archive version was retired; request a fresh snapshot");
+    this.onRowPayloadRead?.(collection,1);
+    this.onRowPayloadParse?.(collection,1);
+    const value = parseSqliteJson(raw.value_json, this.db) as { deliveryId?: string };
+    const delivery = collection === "deliveryOperationOwners" && value.deliveryId ? deliveries!.read()[value.deliveryId] : undefined;
+    const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: value },
+      ...(delivery ? { heldDeliveries: { [delivery.id]: delivery } } : {}) });
+    let row = (normalized[collection] as Record<string, unknown>)[key];
+    // The fallback below searches all deliveries and cannot use this key.
+    let owner: OwnerDependency | undefined;
+    if (view && typeof value.deliveryId === "string" && value.deliveryId && row) {
+      const state = (row as RegistryFile["deliveryOperationOwners"][string]).terminalState;
+      if (state === "delivered" || state === "failed") {
+        const version = ownerDeliveryVersion(view, value.deliveryId);
+        if (version !== undefined) owner = { operationId: key, deliveryId: value.deliveryId, version };
+      }
+    }
+    if (row === undefined && collection === "deliveryOperationOwners" && deliveries) {
+      // The complete loader also synthesizes an owner from its delivery
+      // when an archived legacy owner is malformed. Keep that behavior for
+      // a lazy archived read, using the delivery set pinned by this view.
+      const matching = Object.values(deliveries.read()).find(candidate => candidate.command.operationId === key);
+      if (matching) row = this.normalizePartial({ version: 2,entries: {},receipts: {},
+        heldDeliveries: { [matching.id]: matching },
+      }).deliveryOperationOwners[key];
+    }
+    if (pinnedGrants) {
+      const candidate = row as GrantProfileRow;
+      const profiles = collection === "conversations" ? (candidate.generations ?? []).map(generation => generation.launchProfile) : [candidate.launchProfile];
+      for (const [index,profile] of profiles.entries()) {
+        const list = pinnedGrants[index];
+        if (profile && list) profile.mcpServers = [...list];
+      }
+    }
+    row = deepFreeze(row);
+    if (!view || owner) {
+      const cache = this.coldStable;
+      const bytes = raw.value_json.length * 2; // Same UTF-16 charge as the cache metric.
+      if (bytes > cache.limit) return row;
+      const previous = cache.rows.get(cacheKey);
+      if (previous) { cache.bytes -= previous.bytes; cache.rows.delete(cacheKey); }
+      while (cache.bytes + bytes > cache.limit && cache.rows.size) {
+        const [oldest, evicted] = cache.rows.entries().next().value!;
+        cache.rows.delete(oldest);
+        cache.bytes -= evicted.bytes;
+      }
+      cache.rows.set(cacheKey, { identity, pinned: pinnedGrants, owner, row, bytes });
+      cache.bytes += bytes;
+      return row;
+    }
+    this.coldReaderRows.delete(cacheKey);
+    this.coldReaderRows.set(cacheKey,{ key,stamp,row });
+    while (this.coldReaderRows.size > 128) this.coldReaderRows.delete(this.coldReaderRows.keys().next().value!);
+    return row;
+  }
+
+  private readSyntheticOwner(operationId: string, deliveryId: string, view: OwnerView): unknown {
+    const delivery = view.deliveries.read()[deliveryId];
+    return deepFreeze(this.normalizePartial({ version: 2, entries: {}, receipts: {},
+      heldDeliveries: delivery ? { [deliveryId]: delivery } : {},
+    }).deliveryOperationOwners[operationId]);
   }
 
   /** Every snapshot the shared cache holds is the frozen reader view of it.
@@ -2990,7 +4942,7 @@ export class SqliteAgentRegistryStore {
     tracked = false,
     /* What a refresh already read from the journal: whether any archived
        version moved, and whether a stored operation owner did. */
-    journal: { archiveUnchanged: boolean; ownersUnchanged: boolean } = { archiveUnchanged: false, ownersUnchanged: false },
+    journal: { archiveUnchanged: boolean; ownersUnchanged: boolean; coldDelta?: ColdMappingDelta } = { archiveUnchanged: false, ownersUnchanged: false },
   ): StampedSnapshot {
     return finishSteps(this.rememberReadOnlySteps(snapshot, complete, tracked, journal));
   }
@@ -3001,7 +4953,7 @@ export class SqliteAgentRegistryStore {
     tracked = false,
     /* What a refresh already read from the journal: whether any archived
        version moved, and whether a stored operation owner did. */
-    journal: { archiveUnchanged: boolean; ownersUnchanged: boolean } = { archiveUnchanged: false, ownersUnchanged: false },
+    journal: { archiveUnchanged: boolean; ownersUnchanged: boolean; coldDelta?: ColdMappingDelta } = { archiveUnchanged: false, ownersUnchanged: false },
   ): Generator<void, StampedSnapshot> {
     /* A whole load that recorded no dependencies leaves none to trust, and no
        journal position the kept orders could be replayed from. */
@@ -3014,29 +4966,89 @@ export class SqliteAgentRegistryStore {
     const signature = prior && journal.archiveUnchanged ? prior.signature
       : this.changesReady ? snapshot.stamp : "";
     const cache = prior?.signature === signature ? prior : null;
-    const readHeaders: Array<{ collection: RowCollection; row_key: string; archive_id: number; row_order: number }> = [];
-    let headers = cache?.headers ?? readHeaders;
-    if (!cache && this.changesReady) {
-      const rows = this.db.query<{ collection: RowCollection; row_key: string; archive_id: number; row_order: number }, []>(
-        "SELECT c.collection,c.row_key,c.archive_id,a.row_order FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id").iterate();
-      try {
-        for (;;) {
-          const next = performanceSpans.sync("registry.headers", () => rows.next());
-          if (next.done) break;
-          readHeaders.push(next.value);
+    let headers: readonly ColdHeader[] = cache?.headers ?? [];
+    let grouped = cache?.grouped;
+    let coldKeys = cache?.coldKeys;
+    let coldIds = cache?.coldIds;
+    let coldSignatures = cache?.coldSignatures;
+    let keptOwners = cache && journal.ownersUnchanged ? cache.syntheticOwners : null;
+    /* A replayed journal names the archived rows that changed. The kept
+       mapping of every other collection stands as it is, and a changed
+       collection is rebuilt from its kept headers and the named rows; reading
+       the complete mapping again walked every archived row for one of them. */
+    const delta = !cache && prior && journal.coldDelta && this.coldRowProjectionIdentity === identity ? journal.coldDelta : null;
+    if (delta && prior) {
+      grouped = new Map(prior.grouped);
+      coldKeys = new Map(prior.coldKeys);
+      coldIds = new Map(prior.coldIds);
+      coldSignatures = new Map(prior.coldSignatures);
+      const added = new Map<RowCollection, ColdHeader[]>();
+      for (const header of delta.added) {
+        const rows = added.get(header.collection) ?? [];
+        rows.push(header);
+        added.set(header.collection,rows);
+        this.rowCache.get(header.collection)?.delete(header.row_key);
+        this.localRows.delete(grantDecisionKey(header.collection,header.row_key));
+        yield;
+      }
+      const retired: number[] = [];
+      const touched = new Set<RowCollection>([...delta.removed.keys(),...added.keys()]);
+      for (const collection of touched) {
+        const removed = delta.removed.get(collection);
+        const entered = (added.get(collection) ?? []).sort((a, b) => a.row_order - b.row_order);
+        const previousIds = prior.coldIds.get(collection);
+        for (const key of removed ?? []) retired.push(previousIds!.get(key)!);
+        const group: ColdHeader[] = [];
+        const keys = new Set<string>(), ids = new Map<string, number>();
+        let next = 0, total = 0, largest = 0;
+        const hold = (header: ColdHeader) => {
+          group.push(header);
+          keys.add(header.row_key);
+          ids.set(header.row_key,header.archive_id);
+          total += header.archive_id;
+          largest = Math.max(largest,header.archive_id);
+        };
+        for (const header of prior.grouped.get(collection) ?? []) {
           yield;
+          if (removed?.has(header.row_key)) continue;
+          while (next < entered.length && entered[next]!.row_order < header.row_order) hold(entered[next++]!);
+          hold(header);
         }
-      } finally { rows.return?.(); }
+        while (next < entered.length) hold(entered[next++]!);
+        if (group.length) {
+          grouped.set(collection,group);
+          coldKeys.set(collection,keys);
+          coldIds.set(collection,ids);
+          coldSignatures.set(collection,`${group.length}:${total}:${largest}`);
+        } else {
+          grouped.delete(collection);
+          coldKeys.delete(collection);
+          coldIds.delete(collection);
+          coldSignatures.delete(collection);
+        }
+      }
+      headers = [...grouped.values()].flat();
+      yield;
+      yield* this.rememberColdProjectionDeltaSteps(delta.added,retired);
+      for (const results of this.coldRowProjectionResults.values()) {
+        for (const id of retired) results.delete(id);
+        yield;
+      }
+      /* Synthesized owners follow the archived deliveries and the stored
+         owner keys; with neither named by the journal they stand. */
+      if (!delta.ownersChanged && !touched.has("heldDeliveries")) keptOwners = prior.syntheticOwners;
+    } else if (!cache && this.changesReady) {
+      const readHeaders = yield* headerRowSteps(this.stepStatement<ColdHeader, []>(
+        "SELECT c.collection,c.row_key,c.archive_id,a.row_order FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id").iterate());
       headers = yield* orderedHeaderSteps(readHeaders, (a, b) => a.row_order - b.row_order);
     }
     yield;
-    if (!cache) yield* this.rememberColdProjectionSteps(headers);
+    if (!cache && !delta) yield* this.rememberColdProjectionSteps(headers);
     const coldGrantChangeId = yield* this.refreshColdGrantDecisionSteps(snapshot.stamp);
     yield;
     /* The archive's mapping changes rarely and commits often: what is derived
        from the mapping alone is kept with it, so a refresh after another
        writer's commit walks only the collections whose hot rows changed. */
-    let grouped = cache?.grouped;
     if (!grouped) {
       grouped = new Map();
       for (const header of headers) {
@@ -3046,21 +5058,12 @@ export class SqliteAgentRegistryStore {
         else grouped.set(header.collection,[header]);
       }
     }
-    const keptOwners = cache && journal.ownersUnchanged ? cache.syntheticOwners : null;
     const syntheticOwners = keptOwners ?? new Map<string,string>();
     const archivedDeliveries = keptOwners ? undefined : grouped.get("heldDeliveries");
     if (archivedDeliveries) {
       const storedOwners = new Set<string>();
-      const ownerRows = this.db.query<{ row_key: string }, []>(
-        "SELECT row_key FROM registry_rows WHERE collection='deliveryOperationOwners'").iterate();
-      try {
-        for (;;) {
-          const next = ownerRows.next();
-          if (next.done) break;
-          storedOwners.add(next.value.row_key);
-          yield;
-        }
-      } finally { ownerRows.return?.(); }
+      for (const row of yield* headerRowSteps(this.stepStatement<{ row_key: string }, []>(
+        "SELECT row_key FROM registry_rows WHERE collection='deliveryOperationOwners'").iterate())) storedOwners.add(row.row_key);
       for (const header of archivedDeliveries) {
         const operationId = this.coldRowProjections.get(header.archive_id)?.operationId;
         if (operationId && !storedOwners.has(operationId) && !syntheticOwners.has(operationId)) syntheticOwners.set(operationId,header.row_key);
@@ -3068,9 +5071,6 @@ export class SqliteAgentRegistryStore {
       }
     }
     if (headers.length) this.grantDecisions = null;
-    let coldKeys = cache?.coldKeys;
-    let coldIds = cache?.coldIds;
-    let coldSignatures = cache?.coldSignatures;
     if (!coldKeys || !coldIds || !coldSignatures) {
       coldKeys = new Map<RowCollection, Set<string>>();
       coldIds = new Map<RowCollection, Map<string, number>>();
@@ -3106,7 +5106,9 @@ export class SqliteAgentRegistryStore {
       }
     }
     const hot = { ...snapshot.file };
-    if (syntheticOwners.size) {
+    const ownersAlreadyFiltered = prior?.syntheticOwners === syntheticOwners
+      && prior.hotSources.get("deliveryOperationOwners") === hot.deliveryOperationOwners;
+    if (syntheticOwners.size && !ownersAlreadyFiltered) {
       hot.deliveryOperationOwners = { ...hot.deliveryOperationOwners };
       for (const key of syntheticOwners.keys()) {
         delete hot.deliveryOperationOwners[key];
@@ -3114,6 +5116,8 @@ export class SqliteAgentRegistryStore {
       }
     }
     for (const [collection,keys] of coldKeys) {
+      // The previous generation filtered this frozen collection against these keys.
+      if (prior && prior.hotSources.get(collection) === hot[collection] && prior.coldKeys.get(collection) === keys) continue;
       const rows: Record<string, unknown> = {};
       for (const key in hot[collection]) {
         if (Object.hasOwn(hot[collection],key) && !keys.has(key)) rows[key] = hot[collection][key];
@@ -3126,17 +5130,34 @@ export class SqliteAgentRegistryStore {
       ? (collection,key) => this.rowCache.get(collection)?.get(key)?.valueJson : undefined;
     this.readOnlyHotFile = yield* this.readerViews.viewSteps(hot,storedJson);
     const file = { ...this.readOnlyHotFile };
-    const collections = new Map<RowCollection, Map<string, PropertyDescriptor>>();
+    /* Per collection built here, the grant lists pinned on its archived
+       versions that claim more than the baseline. */
+    const collections = new Map<RowCollection, Map<number, (string[] | undefined)[]>>();
     // Bound after all collection descriptors are installed. The narrow cell
     // permits lazy delivery assembly without retaining this view's root.
     const deliveries = { read: this.constantReader(file.heldDeliveries) };
+    const ownerView: OwnerView = { deliveries,stamp: snapshot.stamp };
+    /* Normalization also synthesizes owners for hot legacy deliveries;
+       neither these nor cold synthetic owners have a stored order yet. */
+    const mergedOrder = function* (collection: RowCollection, order: readonly string[], archived: ArchivedRows): Generator<void, readonly string[]> {
+      if (collection !== "deliveryOperationOwners") return order;
+      const ordered = new Set(order);
+      for (const key in file[collection]) {
+        ordered.add(key);
+        yield;
+      }
+      for (const key of archivedKeys(archived)) { ordered.add(key); yield; }
+      return [...ordered];
+    };
     /* A collection is reused only when every input to its getters is the
        same: its cold versions, its hot rows (frozen view rows are shared while
        unchanged), its pinned grant decisions, and for operation owners the
        deliveries they normalize against and the owners synthesized from them. */
     const hotRows = function* (collection: RowCollection): Generator<void, Map<string, unknown>> {
-      const rows = new Map<string, unknown>();
       const source = file[collection] as Record<string, unknown>;
+      const kept = prior?.collections.get(collection);
+      if (kept && prior?.hotSources.get(collection) === source) return kept.hot;
+      const rows = new Map<string, unknown>();
       for (const key in source) {
         if (Object.hasOwn(source,key)) rows.set(key,source[key]);
         yield;
@@ -3144,10 +5165,25 @@ export class SqliteAgentRegistryStore {
       return rows;
     };
     const sameRows = function* (left: Map<string, unknown> | undefined, right: Map<string, unknown>): Generator<void, boolean> {
+      if (left === right) return true;
       if (!left || left.size !== right.size) return false;
+      /* In the same order too: a row deleted and added again with the same
+         content is the same frozen row at a new place. */
+      const keys = left.keys();
       for (const [key,row] of right) {
-        if (left.get(key) !== row) return false;
+        if (keys.next().value !== key || left.get(key) !== row) return false;
         yield;
+      }
+      return true;
+    };
+    /* The hot rows alone do not place a hot row among the archived ones, so a
+       built collection is reused only under the stored order it was built with. */
+    const sameOrder = function* (left: readonly string[] | undefined, right: readonly string[]): Generator<void, boolean> {
+      if (left === right) return true;
+      if (!left || left.length !== right.length) return false;
+      for (let index = 0; index < right.length; index++) {
+        if (left[index] !== right[index]) return false;
+        if (index % 64 === 63) yield;
       }
       return true;
     };
@@ -3157,7 +5193,7 @@ export class SqliteAgentRegistryStore {
       yield;
     }
     const synthetic = syntheticHash.digest("hex");
-    const nextCache: NonNullable<typeof this.coldViewCache> = { signature,headers,coldKeys,coldIds,grouped,coldSignatures,forgets: this.coldGrantForgets,syntheticOwners,collections: new Map() };
+    const nextCache: NonNullable<typeof this.coldViewCache> = { signature,headers,coldKeys,coldIds,grouped,coldSignatures,forgets: this.coldGrantForgets,syntheticOwners,hotSources: new Map(),collections: new Map() };
     const reused = new Set<RowCollection>();
     /* Collections whose archived versions and pinned decisions are the ones
        the previous build held: only their hot rows differ, so the accessors
@@ -3167,9 +5203,11 @@ export class SqliteAgentRegistryStore {
     /* Read every hot side before any collection is replaced by a merged one. */
     const hotSides = new Map<RowCollection, Map<string, unknown>>();
     for (const collection of layered) {
+      nextCache.hotSources.set(collection,file[collection]);
       hotSides.set(collection,yield* hotRows(collection));
     }
-    const hotDeliveries = layered.includes("deliveryOperationOwners") ? yield* hotRows("heldDeliveries") : undefined;
+    const hotDeliveries = layered.includes("deliveryOperationOwners")
+      ? hotSides.get("heldDeliveries") ?? (yield* hotRows("heldDeliveries")) : undefined;
     for (const collection of layered) {
       /* Another writer's archive pass changed the mapping: a collection whose
          own archived versions are the ones it held reuses its build. */
@@ -3182,56 +5220,50 @@ export class SqliteAgentRegistryStore {
       const reusable = previous && sameHot && previous.synthetic === synthetic && sameDeliveries
         && (collection !== "deliveryOperationOwners"
           || source?.coldSignatures.get("heldDeliveries") === coldSignatures.get("heldDeliveries"))
-        && (!READER_GRANT_COLLECTIONS.has(collection) || source!.forgets === this.coldGrantForgets);
+        && (!READER_GRANT_COLLECTIONS.has(collection) || source!.forgets === this.coldGrantForgets)
+        && (yield* sameOrder(previous.order,yield* this.orderedKeysSteps(collection)));
       if (reusable) {
         Object.defineProperty(file,collection,{ enumerable: true,configurable: false,get: previous.built });
         reused.add(collection);
         nextCache.collections.set(collection,previous);
         continue;
       }
-      /* An operation owner's accessor reads this view's deliveries. */
-      const takenOver = previous && collection !== "deliveryOperationOwners" && coldKeys.has(collection)
+      /* An operation owner's accessor reads the deliveries of the view it
+         is called through, so it is taken over like any other; the owners
+         synthesized from archived deliveries are part of the same accessors. */
+      const cold = previous?.cold;
+      const takenOver = cold && coldKeys.has(collection)
+        && (collection !== "deliveryOperationOwners" || previous.synthetic === synthetic)
         && (!READER_GRANT_COLLECTIONS.has(collection) || source!.forgets === this.coldGrantForgets);
       if (!takenOver) {
         nextCache.collections.set(collection,{ hot,...(deliveries ? { deliveries } : {}),synthetic,built: () => ({}) });
         continue;
       }
-      let cold = previous.cold;
-      if (!cold) {
-        const built = previous.built();
-        cold = new Map();
-        for (const key of coldKeys.get(collection)!) {
-          cold.set(key,Object.getOwnPropertyDescriptor(built,key)!);
-          yield;
-        }
-      }
-      /* Everything the merged collection is made of is held here, so it is
-         made when a reader first asks for it: most refreshes change a
-         collection the next read never enumerates, and making nine thousand
-         accessors for each cost every refresh milliseconds (#2761). */
-      const archived = cold;
+      /* The reader of the archived rows and, while no key came or went,
+         the key list of the last build are taken over: the merged collection
+         of this view is then one proxy over them (#2761). */
       const order = yield* this.orderedKeysSteps(collection);
       const rows = file[collection] as Record<string, unknown>;
-      const built = this.mergedArchiveReader(archived, order, rows);
+      const built = this.mergedArchiveReader(collection, cold, yield* mergedOrder(collection,order,cold), rows,
+        collection === "deliveryOperationOwners" ? ownerView : undefined);
       yield* built.primeSteps();
       Object.defineProperty(file,collection,{ enumerable: true,configurable: false,get: built });
       coldReused.add(collection);
-      nextCache.collections.set(collection,{ hot,synthetic,built,cold });
+      nextCache.collections.set(collection,{ hot,...(deliveries ? { deliveries } : {}),synthetic,built,cold,order });
     }
     for (const collection of coldKeys.keys()) {
       if (reused.has(collection) || coldReused.has(collection)) continue;
-      for (const header of grouped.get(collection) ?? []) {
-      yield;
-      let rows = collections.get(header.collection);
-      if (!rows) collections.set(header.collection,rows = new Map());
-      const { collection,row_key: key,archive_id: id } = header;
-      // Resolve authority while this snapshot's transaction is still open.
-      // Only the effective lists escape; the row payload remains evictable.
-      let pinnedGrants: (string[] | undefined)[] | undefined;
-      if (this.coldRowProjections.get(id)?.claimsGrant) {
+      const pinned = new Map<number, (string[] | undefined)[]>();
+      collections.set(collection,pinned);
+      for (const { row_key: key,archive_id: id } of grouped.get(collection) ?? []) {
+        yield;
+        if (!this.coldRowProjections.get(id)?.claimsGrant) continue;
+        // Resolve authority while this snapshot's transaction is still open.
+        // Only the effective lists escape; the row payload remains evictable.
         let decision = this.coldGrantDecisions.get(id);
         if (!decision) {
-          const raw = this.db.query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?").get(id)!;
+          const raw = this.db.query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?").get(id);
+          if (!raw) throw new DatabaseReplacedError("registry archive version was retired; request a fresh snapshot");
           this.onRowPayloadRead?.(collection,1);
           this.onRowPayloadParse?.(collection,1);
           const dependencies = new Set<string>();
@@ -3244,42 +5276,27 @@ export class SqliteAgentRegistryStore {
             this.coldGrantTargets.set(dependency,targets);
           }
         }
-        pinnedGrants = decision.lists;
-      }
-      rows.set(key,{ enumerable: true, configurable: false,
-        get: this.archivedRowReader(collection, key, id, identity, snapshot.stamp, pinnedGrants,
-          collection === "deliveryOperationOwners" ? deliveries : undefined) });
+        pinned.set(id,decision.lists);
       }
     }
-    if (syntheticOwners.size && !reused.has("deliveryOperationOwners")) {
-      let rows = collections.get("deliveryOperationOwners");
-      if (!rows) collections.set("deliveryOperationOwners",rows = new Map());
-      for (const [operationId,deliveryId] of syntheticOwners) {
-        rows.set(operationId,{ enumerable: true,
-          get: this.syntheticOwnerReader(operationId, deliveryId, deliveries) });
-        yield;
-      }
-    }
-    // Initial builds retain descriptors without constructing each collection
-    // twice. Grant decisions above are still pinned inside this transaction.
-    for (const [collection,archived] of collections) {
-      let order = yield* this.orderedKeysSteps(collection);
-      if (collection === "deliveryOperationOwners") {
-        // Normalization also synthesizes owners for hot legacy deliveries;
-        // neither these nor cold synthetic owners have a stored order yet.
-        const ordered = new Set(order);
-        for (const key in file[collection]) {
-          ordered.add(key);
-          yield;
-        }
-        for (const key of archived.keys()) { ordered.add(key); yield; }
-        order = [...ordered];
-      }
-      const built = this.mergedArchiveReader(archived,order,file[collection] as Record<string, unknown>);
+    /* A taken-over reader already includes the owners synthesized here. */
+    if (syntheticOwners.size && !reused.has("deliveryOperationOwners") && !coldReused.has("deliveryOperationOwners")
+      && !collections.has("deliveryOperationOwners")) collections.set("deliveryOperationOwners",new Map());
+    // Initial builds retain one reader per collection without constructing
+    // each collection twice. Grant decisions above are still pinned inside
+    // this transaction.
+    for (const [collection,pinned] of collections) {
+      const order = yield* this.orderedKeysSteps(collection);
+      const archived = this.archivedRows(collection, coldIds.get(collection) ?? NO_ARCHIVED_IDS, pinned,
+        collection === "deliveryOperationOwners" && syntheticOwners.size ? syntheticOwners : null, identity, snapshot.stamp);
+      const built = this.mergedArchiveReader(collection, archived, yield* mergedOrder(collection,order,archived), file[collection] as Record<string, unknown>,
+        collection === "deliveryOperationOwners" ? ownerView : undefined);
       yield* built.primeSteps();
       Object.defineProperty(file,collection,{ enumerable: true,configurable: false,get: built });
-      nextCache.collections.get(collection)!.built = built;
-      nextCache.collections.get(collection)!.cold = archived;
+      const entry = nextCache.collections.get(collection)!;
+      entry.order = order;
+      entry.built = built;
+      entry.cold = archived;
     }
     const deliveryDescriptor = Object.getOwnPropertyDescriptor(file, "heldDeliveries")!;
     deliveries.read = deliveryDescriptor.get as (() => RegistryFile["heldDeliveries"]) | undefined
@@ -3294,41 +5311,68 @@ export class SqliteAgentRegistryStore {
   private bindReadOnlyReaders(file: RegistryFile, snapshot: StampedSnapshot, coldGrantChangeId: number,
     identity: string | null, coldIds: Map<RowCollection, Map<string, number>>, coldKeys: Map<RowCollection, Set<string>>): StampedSnapshot {
     let startupSelectionChecked = coldGrantChangeId;
-    let startupSelectionRefused = false;
     if (this.changesReady) startupSelectionReaders.set(file, () => {
-      if (startupSelectionRefused) return false;
-      if (databaseFileIdentity(this.filename) !== identity) return false;
+      if (databaseFileIdentity(this.filename) !== identity) return null;
       try {
-        const current = this.db.transaction(() => {
+        return this.db.transaction(() => {
           const last = this.changeId();
           const first = this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq),0) AS seq FROM registry_changes").get()!.seq;
-          if (last < startupSelectionChecked || first > startupSelectionChecked + 1) return false;
-          if (last === startupSelectionChecked) return true;
+          if (last < startupSelectionChecked || first > startupSelectionChecked + 1) return null;
+          if (last === startupSelectionChecked) return { identity, revision: last, changes: [] };
           // Progress can rewrite one host many times while a view prepares.
           // Bound the rows to revalidate after deduplicating their journal events.
-          const changes = this.db.query<{ collection: RowCollection; row_key: string }, [number]>(
-            "SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>? LIMIT 129").all(startupSelectionChecked);
-          if (changes.length > 128) return false;
+          const changes = this.db.query<{ collection: StartupSelectionChange["collection"]; row_key: string }, [number, ...string[]]>(
+            `SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>? AND collection IN
+              (${startupSelectionCollections.map(() => "?").join(",")}) LIMIT 129`).all(startupSelectionChecked, ...startupSelectionCollections);
+          if (changes.length > 128) return null;
           const read = this.db.query<{ value_json: string }, [string, string]>(`SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`);
+          const hotStructuredEntry = this.db.query(`SELECT 1 FROM registry_hot_rows
+            WHERE collection='entries' AND row_key=? AND json_extract(value_json,'$.structuredHost.kind')
+              IN ('codex-app-server','claude-broker','copilot-acp','antigravity-acp')`);
+          const pinnedColdEntries = coldKeys.get("entries");
+          const changed: StartupSelectionChange[] = [];
+          const memberships: Record<string, unknown> = Object.create(null);
           for (const change of changes) {
-            if (!startupSelectionCollections.has(change.collection)) continue;
+            if (change.collection === "entries" && pinnedColdEntries?.has(change.row_key)
+              && hotStructuredEntry.get(change.row_key)) {
+              changed.push({ collection: change.collection, key: change.row_key });
+              continue;
+            }
             const raw = read.get(change.collection,change.row_key);
             this.onRowPayloadRead?.(change.collection,raw ? 1 : 0);
             const current = raw ? parseSqliteJson(raw.value_json,this.db) : undefined;
             const previous = (file[change.collection] as Record<string, unknown>)[change.row_key];
-            if (startupSelectionFacts(change.collection,current) !== startupSelectionFacts(change.collection,previous)) return false;
+            if (startupSelectionFacts(change.collection,current) !== startupSelectionFacts(change.collection,previous)) {
+              changed.push({ collection: change.collection, key: change.row_key });
+              if (change.collection === "memberships" && current !== undefined) memberships[change.row_key] = current;
+            }
           }
-          startupSelectionChecked = last;
-          return true;
+          if (changed.length === 0) startupSelectionChecked = last;
+          return { identity, revision: last, changes: changed,
+            membershipRows: () => this.normalize({ version: 2, entries: {}, receipts: {}, memberships }).memberships };
         })();
-        if (!current) startupSelectionRefused = true;
-        return current;
-      } catch { startupSelectionRefused = true; return false; } // Unreadable evidence never validates a selection.
+      } catch { return null; } // Unreadable evidence never validates a selection.
     });
     const pinnedReceipts = this.changesReady ? this.pinnedRowKeys(file, "receipts", coldGrantChangeId, identity, this.collectionOrders.get("receipts")?.orders) : null;
     const pinnedDeliveries = this.changesReady ? this.pinnedRowKeys(file, "heldDeliveries", coldGrantChangeId, identity) : null;
     const pinnedOwners = this.changesReady ? this.pinnedRowKeys(file, "deliveryOperationOwners", coldGrantChangeId, identity) : null;
-    const pinnedEntries = this.changesReady ? this.pinnedRowKeys(file, "entries", coldGrantChangeId, identity) : null;
+    const pinnedEntries = this.changesReady ? this.pinnedRowKeys(file, "entries", coldGrantChangeId, identity, this.collectionOrders.get("entries")?.orders) : null;
+    pageReaders.set(file, (collection, after, limit, filter) => {
+      if (this.changeId() !== coldGrantChangeId || databaseFileIdentity(this.filename) !== identity)
+        throw new DatabaseReplacedError("registry page needs a fresh snapshot");
+      return this.rowKeyPage(collection, after, limit, filter);
+    });
+    latestAgentStateJournalReaders.set(file, (subject) => {
+      if (this.changeId() !== coldGrantChangeId || databaseFileIdentity(this.filename) !== identity)
+        throw new DatabaseReplacedError("registry journal lookup needs a fresh snapshot");
+      const row = this.db.query<{ value_json: string }, [string]>(`
+        SELECT value_json FROM registry_rows
+        WHERE collection='agentStateJournal' AND json_extract(value_json,'$.subject')=?
+        ORDER BY json_extract(value_json,'$.at') DESC, row_order DESC
+        LIMIT 1
+      `).get(subject);
+      return row ? parseSqliteJson(row.value_json, this.db) as AgentStateJournal : undefined;
+    });
     boundedReaders.set(file, (collection, filters, limit) => {
       const holds = (row: unknown) => filters.every(filter => {
         const values = typeof filter.value === "string" ? [filter.value] : filter.value;
@@ -3357,25 +5401,29 @@ export class SqliteAgentRegistryStore {
       for (const { row_key: key } of changed) if (rows[key] && holds(rows[key])) keys.push(key);
       return keys.slice(0, limit);
     });
-    keyedReaders.set(file,(collection,field,value) => {
+    keyedReaders.set(file,(collection,field,value,hotOnly) => {
       const values = typeof value === "string" ? [value] : value;
       if (!values.length) return [];
-      const indexed = () => this.matchingRowKeys(collection, field, values);
+      const indexed = () => this.matchingRowKeys(collection, field, values, false, hotOnly);
       if (collection === "entries" && (field === "structuredHost.kind" || field === "artifactPath")) {
         const holds = (entry: AgentRegistryEntry) => values.includes(field === "artifactPath" ? entry.artifactPath : entry.structuredHost?.kind ?? "");
-        return pinnedEntries ? pinnedEntries(indexed, holds) : Object.keys(file.entries).filter(key => holds(file.entries[key]!));
+        const cold = hotOnly ? coldKeys.get("entries") : undefined;
+        return pinnedEntries ? pinnedEntries(indexed, holds, cold)
+          : Object.keys(file.entries).filter(key => !cold?.has(key) && holds(file.entries[key]!));
       }
       if (collection === "receipts") {
         const holds = (receipt: RegistryFile["receipts"][string]) => values.includes(lookupValue(receipt, field) as string);
         return pinnedReceipts ? pinnedReceipts(indexed, holds) : Object.keys(file.receipts).filter(key => holds(file.receipts[key]!));
       }
-      if (collection === "heldDeliveries" && (field === "conversationId" || field === "clientMessageId")) {
+      if (collection === "heldDeliveries" && (field === "conversationId" || field === "clientMessageId" || field === "state")) {
         const holds = (delivery: RegistryFile["heldDeliveries"][string]) => values.includes(lookupValue(delivery, field) as string);
-        return pinnedDeliveries ? pinnedDeliveries(indexed, holds) : Object.keys(file.heldDeliveries).filter(key => holds(file.heldDeliveries[key]!));
+        const cold = hotOnly ? coldKeys.get("heldDeliveries") : undefined;
+        return pinnedDeliveries ? pinnedDeliveries(indexed, holds, cold) : Object.keys(file.heldDeliveries).filter(key => !cold?.has(key) && holds(file.heldDeliveries[key]!));
       }
-      if (collection === "deliveryOperationOwners" && (field === "conversationId" || field === "clientMessageId")) {
+      if (collection === "deliveryOperationOwners" && (field === "conversationId" || field === "clientMessageId" || field === "custodyState")) {
         const holds = (owner: RegistryFile["deliveryOperationOwners"][string]) => values.includes(lookupValue(owner, field) as string);
-        return pinnedOwners ? pinnedOwners(indexed, holds) : Object.keys(file.deliveryOperationOwners).filter(key => holds(file.deliveryOperationOwners[key]!));
+        const cold = hotOnly ? coldKeys.get("deliveryOperationOwners") : undefined;
+        return pinnedOwners ? pinnedOwners(indexed, holds, cold) : Object.keys(file.deliveryOperationOwners).filter(key => !cold?.has(key) && holds(file.deliveryOperationOwners[key]!));
       }
       return indexed();
     });
@@ -3439,6 +5487,56 @@ export class SqliteAgentRegistryStore {
       const receipts = [...receiptKeys].map(key => file.receipts[key]).filter((row): row is RegistryFile["receipts"][string] => !!row);
       return { entries, receipts };
     });
+    retiredHostReaders.set(file, (limit, cutBoundary) => {
+      // Only rows written during this cut can be its retired-host receipts.
+      // The partial hot/archive indexes keep old payloads out of candidate
+      // discovery before the bound is applied.
+      const cutoff = cutBoundary && Number.isFinite(Date.parse(cutBoundary)) ? cutBoundary : "";
+      const assertCurrent = () => {
+        if (this.changeId() !== coldGrantChangeId)
+          throw new DatabaseReplacedError("registry view changed during retired-host selection; request a fresh snapshot");
+      };
+      const standaloneMerger = (entry: string) => `EXISTS (
+        SELECT 1 FROM registry_generation_identities i
+          JOIN registry_records conversation ON conversation.collection='conversations' AND conversation.row_key=i.conversation_id
+          WHERE i.entry_key=${entry}.row_key AND i.path=json_extract(${entry}.value_json,'$.artifactPath')
+            AND (json_extract(conversation.value_json,'$.agentRole')='merger'
+              OR (json_extract(conversation.value_json,'$.agentRole') IS NULL AND EXISTS (
+                SELECT 1 FROM registry_records receipt
+                  WHERE receipt.collection='receipts'
+                    AND json_extract(receipt.value_json,'$.conversationId')=i.conversation_id
+                    AND json_extract(receipt.value_json,'$.state')='completed'
+                    AND json_extract(receipt.value_json,'$.agentRole')='merger'
+                    AND json_extract(receipt.value_json,'$.key.engine')=json_extract(${entry}.value_json,'$.key.engine')
+                    AND json_extract(receipt.value_json,'$.key.sessionId')=json_extract(${entry}.value_json,'$.key.sessionId')
+                    AND json_extract(receipt.value_json,'$.artifactPath')=i.path
+              )))
+            AND NOT EXISTS (
+              SELECT 1 FROM registry_records membership,json_each(membership.value_json) member
+                WHERE membership.collection='memberships' AND membership.row_key=i.conversation_id
+                  AND json_extract(member.value,'$.kind') IN ('pipeline','flow')
+            )
+      )`;
+      assertCurrent();
+      const rows = this.db.query<{ row_key: string }, [string, string, number]>(
+        `SELECT row_key FROM (
+          SELECT r.row_key,r.row_order FROM registry_rows r INDEXED BY registry_hot_retired_host_cut
+            WHERE r.collection='entries'
+              AND NOT EXISTS (SELECT 1 FROM registry_cold hot WHERE hot.collection='entries' AND hot.row_key=r.row_key)
+              AND json_extract(r.value_json,'$.hostExitProcess.pid') IS NOT NULL
+              AND json_extract(r.value_json,'$.updatedAt')>=?
+              AND ${standaloneMerger("r")}
+          UNION ALL
+          SELECT c.row_key,a.row_order FROM registry_archive a INDEXED BY registry_archive_retired_host_cut
+            JOIN registry_cold c ON a.id=c.archive_id AND a.collection=c.collection AND a.row_key=c.row_key
+            WHERE c.collection='entries' AND a.collection='entries'
+              AND json_extract(a.value_json,'$.hostExitProcess.pid') IS NOT NULL
+              AND json_extract(a.value_json,'$.updatedAt')>=?
+              AND ${standaloneMerger("a")}
+        ) ORDER BY row_order DESC LIMIT ?`).all(cutoff, cutoff, limit + 1);
+      assertCurrent();
+      return { keys: rows.slice(0, limit).map(row => row.row_key), overflow: rows.length > limit, assertCurrent };
+    });
     const ids = coldIds;
     const keys = coldKeys;
     coldKeyReaders.set(file,collection => keys.get(collection));
@@ -3446,7 +5544,7 @@ export class SqliteAgentRegistryStore {
     if (this.changesReady) endedOwnerReaders.set(file,(since, page) => {
       if (page && (!Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 5000)) throw new RangeError("invalid ending page limit");
       // A queued change not yet refreshed leaves the projection behind its rows.
-      const ready = this.db.query<{ value: string }, []>("SELECT value FROM registry_meta WHERE key='owner_endings_cursor'").get()?.value === "complete"
+      const ready = this.db.query<{ value: string }, [string]>("SELECT value FROM registry_meta WHERE key=?").get(OWNER_ENDINGS_CURSOR)?.value === "complete"
         && !registryEndingChangesPending(this.db);
       if (ready) {
         const ms = Date.parse(since);
@@ -3514,7 +5612,7 @@ export class SqliteAgentRegistryStore {
     let seen = changeId;
     let changed: Set<string> | null = new Set();
     let order: ReadonlyMap<string, number> | undefined = originalOrder;
-    return (indexed: () => string[], holds: (row: Row) => boolean): string[] => {
+    return (indexed: () => string[], holds: (row: Row) => boolean, exclude?: ReadonlySet<string>): string[] => {
       /* The index is read before the journal: whatever commits between the
          two reads is in the journal, and is then answered from the view. */
       const current = indexed();
@@ -3527,15 +5625,16 @@ export class SqliteAgentRegistryStore {
         seen = last;
       }
       const rows = file[collection] as Record<string, Row>;
-      if (!changed) return Object.keys(rows).filter(key => holds(rows[key]!));
+      if (!changed) return (mergedKeysOf(rows) ?? Object.keys(rows)).filter(key => !exclude?.has(key) && holds(rows[key]!));
       if (!changed.size) return current;
       const owners = current.filter(key => !changed!.has(key));
       for (const key of changed) {
+        if (exclude?.has(key)) continue;
         const row = rows[key];
         if (row && holds(row)) owners.push(key);
       }
       if (owners.length > 1) {
-        order ??= new Map(Object.keys(rows).map((key,index) => [key,index]));
+        order ??= new Map((mergedKeysOf(rows) ?? Object.keys(rows)).map((key,index) => [key,index]));
         owners.sort((left,right) => (order!.get(left) ?? 0) - (order!.get(right) ?? 0));
       }
       return owners;
@@ -3554,38 +5653,67 @@ export class SqliteAgentRegistryStore {
   ): Array<[string, unknown]> {
     if (collection === "deliveryOperationOwners") throw new Error("operation owners normalize against their deliveries; project them from the rows");
     const rows = file[collection] as Record<string, unknown>;
-    const keys = Object.keys(rows);
+    /* The view's own key list: asking the collection for its keys would give
+       it an accessor per row for one pass over projected values. */
+    const keys = mergedKeysOf(rows) ?? Object.keys(rows);
     if (!cold?.size) return keys.map(key => [key, projector.project(rows[key] as never)]);
+    if (databaseFileIdentity(this.filename) !== identity) throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
     let results = this.coldRowProjectionResults.get(projector.id);
     if (!results) this.coldRowProjectionResults.set(projector.id,results = new Map());
-    const missing: Array<[string, number]> = [];
-    for (const [key,id] of cold) if (!results.has(id)) missing.push([key,id]);
-    if (missing.length) {
-      if (databaseFileIdentity(this.filename) !== identity) throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
-      const keyOf = new Map(missing.map(([key,id]) => [id,key]));
+    const missing = new Map<number, string[]>();
+    for (const [key,id] of cold) {
+      if (results.get(id)?.has(key)) continue;
+      const mapped = missing.get(id);
+      if (mapped) mapped.push(key);
+      else missing.set(id,[key]);
+    }
+    if (missing.size) {
+      const ids = [...missing.keys()];
       const select = (count: number) => this.db.query<{ id: number; value_json: string }, number[]>(
         `SELECT id,value_json FROM registry_archive WHERE id IN (${Array.from({ length: count },() => "?").join(",")})`);
-      for (let offset = 0; offset < missing.length; offset += 500) {
-        const batch = missing.slice(offset,offset+500).map(([,id]) => id);
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const batch = ids.slice(offset,offset+500);
+        const reopens = this.databaseReopens;
         const stored = select(batch.length).all(...batch);
+        const storedIds = new Set(stored.map(({ id }) => id));
+        if (storedIds.size !== batch.length || batch.some(id => !storedIds.has(id))) {
+          throw new DatabaseReplacedError("registry archive version was retired; request a fresh snapshot");
+        }
+        // The statement moved this connection to a file that replaced the view's.
+        if (reopens !== this.databaseReopens) throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
         this.onRowPayloadRead?.(collection,stored.length);
         this.onRowPayloadParse?.(collection,stored.length);
         for (const { id,value_json: json } of stored) {
-          const key = keyOf.get(id)!;
-          const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: parseSqliteJson(json, this.db) } });
-          const row = (normalized[collection] as Record<string, unknown>)[key];
-          results.set(id,row === undefined ? undefined : deepFreeze(projector.project(row as never)));
+          const mapped = missing.get(id)!;
+          const projected = new Map(results.get(id));
+          const value = parseSqliteJson(json, this.db);
+          for (const [index,key] of mapped.entries()) {
+            // Projectors may return a field of the normalized input, which
+            // freezing would otherwise share across two mapped identities.
+            const input = index === mapped.length - 1 ? value : structuredClone(value);
+            const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: input } });
+            const row = (normalized[collection] as Record<string, unknown>)[key];
+            projected.set(key,row === undefined ? null : { value: deepFreeze(projector.project(row as never)) });
+          }
+          results.set(id,projected);
         }
       }
     }
-    return keys.map(key => {
+    const projected: Array<[string, unknown]> = [];
+    for (const key of keys) {
       const id = cold.get(key);
-      return [key, id === undefined ? projector.project(rows[key] as never) : results.get(id)];
-    });
+      if (id === undefined) projected.push([key,projector.project(rows[key] as never)]);
+      else {
+        const result = results.get(id)?.get(key);
+        if (result) projected.push([key,result.value]);
+      }
+    }
+    return projected;
   }
 
   /** The callback must finish inside the transaction; no lazy object escapes. */
-  private matchingRowKeys(collection: RowCollection, field: LookupField, values: readonly string[]): string[] {
+  private matchingRowKeys(collection: RowCollection, field: LookupField, values: readonly string[], exactSpawnAttempt = false, hotOnly = false): string[] {
+    if (field === "custodyState" || field === "migration.custodyState") return this.matchingRowKeysBounded(collection, [{ field, value: values }], Number.MAX_SAFE_INTEGER, true);
     const distinct = [...new Set(values)];
     if (!distinct.length) return [];
     const jsonPath = LOOKUP_PATHS[field];
@@ -3595,63 +5723,571 @@ export class SqliteAgentRegistryStore {
     // With multiple IN bindings plus ORDER BY, SQLite can prefer collection
     // order and inspect every retained payload. Each distinct value gets one
     // field-index seek; merge only its matches in the original collection order.
-    const rows = distinct.flatMap(value => mapped
-      ? this.db.query<{ row_key: string; row_order: number }, string[]>(`SELECT row_key,row_order FROM registry_hot_rows
-          WHERE collection='${collection}' AND json_extract(value_json,'${jsonPath}') IN (?)
-          UNION ALL SELECT a.row_key,a.row_order FROM registry_archive a CROSS JOIN registry_cold c
-          WHERE a.collection='${collection}' AND json_extract(a.value_json,'${jsonPath}') IN (?)
-            AND c.collection=a.collection AND c.row_key=a.row_key AND c.archive_id=a.id
-          ORDER BY row_order`).all(value, value)
-      : this.db.query<{ row_key: string; row_order: number }, string[]>(`SELECT row_key,row_order FROM ${this.recordsSource}
-          WHERE collection=? AND json_extract(value_json,'${jsonPath}') IN (?) ORDER BY row_order`)
-        .all(collection, value));
+    const rows = distinct.flatMap(value => {
+      // SQLite 3.39 compares JSON text keys only through their first NUL.
+      // Decode the complete JSON string on the RHS so the expression index
+      // still gets a scalar equality seek; filter its candidates by the
+      // original JavaScript value below.
+      const parameter = exactSpawnAttempt ? "json_extract(?, '$')" : "?";
+      const bindings = [exactSpawnAttempt ? JSON.stringify(value) : value];
+      const match = (column: string) => {
+        const extracted = `json_extract(${column},'${jsonPath}')`;
+        return exactSpawnAttempt ? `${extracted} = ${parameter}` : `${extracted} IN (${parameter})`;
+      };
+      if (hotOnly && this.changesReady) {
+        // Legacy reservations without a state normalize to held. A separate
+        // null seek keeps the state index usable for each branch.
+        if (collection === "heldDeliveries" && field === "state" && value === "held") {
+          return this.db.query<{ row_key: string; row_order: number }, []>(
+            `SELECT row_key,row_order FROM registry_hot_rows WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state')='held'
+             UNION ALL SELECT row_key,row_order FROM registry_hot_rows WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state') IS NULL
+             ORDER BY row_order`,
+          ).all();
+        }
+        return this.db.query<{ row_key: string; row_order: number }, string[]>(
+          `SELECT row_key,row_order FROM registry_hot_rows WHERE collection='${collection}' AND ${match("value_json")} ORDER BY row_order`,
+        ).all(...bindings);
+      }
+      return mapped
+        ? this.db.query<{ row_key: string; row_order: number }, string[]>(`SELECT row_key,row_order FROM registry_hot_rows
+            WHERE collection='${collection}' AND ${match("value_json")}
+            UNION ALL SELECT a.row_key,a.row_order FROM registry_archive a CROSS JOIN registry_cold c
+            WHERE a.collection='${collection}' AND ${match("a.value_json")}
+              AND c.collection=a.collection AND c.row_key=a.row_key AND c.archive_id=a.id
+            ORDER BY row_order`).all(...bindings, ...bindings)
+        : this.db.query<{ row_key: string; row_order: number }, string[]>(`SELECT row_key,row_order FROM ${this.recordsSource}
+            WHERE collection=? AND ${match("value_json")} ORDER BY row_order`).all(collection, ...bindings);
+    });
     return rows.sort((a, b) => a.row_order - b.row_order).map(row => row.row_key);
+  }
+
+  /** Read inside the caller's keyed transaction. The targeted liveness verdict
+      asks whether any delivery still differs from delivered, including legacy
+      rows whose missing state normalizes to held. One actual row witnesses it. */
+  firstUndeliveredKey(conversationIds: readonly string[]): string | undefined {
+    const statement = this.db.query<{ row_key: string }, [string]>(`SELECT row_key FROM ${this.recordsSource}
+      WHERE collection='heldDeliveries' AND json_extract(value_json,'$.conversationId')=?
+        AND json_extract(value_json,'$.state') IS NOT 'delivered' LIMIT 1`);
+    for (const id of conversationIds) {
+      const hit = statement.get(id);
+      if (hit) return hit.row_key;
+    }
+    return undefined;
+  }
+
+  private inventoryAliasParent(id: string): string | undefined {
+    return this.db.query<{ target: string }, [string]>(`SELECT json_extract(value_json,'$') AS target
+      FROM registry_rows WHERE collection='conversationAliases' AND row_key=?`).get(id)?.target;
+  }
+
+  inventoryCanonicalId(id: string): string {
+    const next = (key: string) => this.inventoryAliasParent(key);
+    let slow = id;
+    let fast = id;
+    for (;;) {
+      const step = next(slow);
+      if (!step) return slow;
+      slow = step;
+      fast = next(next(fast) ?? "") ?? "";
+      if (!fast || fast !== slow) continue;
+      // Match the ordinary resolver's first repeated ID on malformed cycles.
+      while (id !== slow) {
+        id = next(id)!;
+        slow = next(slow)!;
+      }
+      return id;
+    }
+  }
+
+  inventoryLineageParent(id: string): string | undefined {
+    return this.db.query<{ parent: string }, [string]>(`SELECT json_extract(value_json,'$.parentConversationId') AS parent
+      FROM ${this.recordsSource} WHERE collection='lineageEdges' AND row_key=?`).get(id)?.parent;
+  }
+
+  /** Reverse aliases form a tree at a canonical ID. Follow its indexed
+   * child, sibling and parent links with constant space, even at a wide node. */
+  *inventoryIdentities(root: string): Generator<string> {
+    if (this.inventoryAliasParent(root)) return;
+    const childAfter = this.db.query<{ row_key: string }, [string, string]>(`SELECT row_key FROM registry_rows
+      WHERE collection='conversationAliases' AND json_extract(value_json,'$')=? AND row_key>?
+      ORDER BY row_key LIMIT 1`);
+    let current = root;
+    for (;;) {
+      yield current;
+      const child = childAfter.get(current, "");
+      if (child) { current = child.row_key; continue; }
+      while (current !== root) {
+        const parent = this.inventoryAliasParent(current)!;
+        const sibling = childAfter.get(parent, current);
+        current = sibling?.row_key ?? parent;
+        if (sibling) break;
+      }
+      if (current === root) return;
+    }
+  }
+
+  /** Visit only canonical hot rows and the archive versions named by their
+   * current mappings. The compatibility copy can legitimately be stale. */
+  inventoryLastDeliveredAt(conversationId: string): number | null {
+    const statement = this.db.prepare<{ delivered_at: string | null }, [string]>(`
+      SELECT json_extract(value_json,'$.deliveredAt') AS delivered_at FROM ${this.recordsSource}
+      WHERE collection='heldDeliveries' AND json_extract(value_json,'$.conversationId')=?
+        AND json_extract(value_json,'$.state')='delivered'
+    `);
+    try {
+      let latest: number | null = null;
+      for (const id of this.inventoryIdentities(conversationId)) {
+        for (const row of statement.iterate(id)) {
+          const time = row.delivered_at ? Date.parse(row.delivered_at) : NaN;
+          if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
+        }
+      }
+      return latest;
+    } finally { statement.finalize(); }
+  }
+
+  inventoryPathOwner(path: string): string | undefined {
+    return this.db.query<{ conversation_id: string }, [string]>(
+      `${conversationPathSql(this.recordsSource)} LIMIT 1`).get(path)?.conversation_id;
+  }
+
+  inventoryPathAccountId(path: string, engine: string): string | null {
+    const account = this.db.query<{ account_id: string | null; row_order: number }, [string, string, string]>(`
+      SELECT r.row_order, COALESCE((
+        SELECT NULLIF(json_extract(g.value,'$.accountId'),'') FROM json_each(r.value_json,'$.generations') g
+        WHERE json_extract(g.value,'$.path')=?1 LIMIT 1
+      ), CASE WHEN EXISTS (SELECT 1 FROM json_each(r.value_json,'$.continuityPaths') WHERE value=?1)
+        THEN NULLIF(json_extract(r.value_json,'$.generations[#-1].accountId'),'') END) AS account_id
+      FROM ${this.recordsSource} r WHERE r.collection='conversations' AND r.row_key=?2
+        AND json_extract(r.value_json,'$.engine')=?3
+    `);
+    const owners = this.stepStatement<{ conversation_id: string }, [string]>(
+      "SELECT conversation_id FROM registry_conversation_paths WHERE path=?");
+    let first: { account_id: string; row_order: number } | null = null;
+    for (const { conversation_id } of owners.iterate(path)) {
+      const row = account.get(path, conversation_id, engine);
+      if (row?.account_id && (!first || row.row_order < first.row_order)) first = { account_id: row.account_id, row_order: row.row_order };
+    }
+    if (first) return first.account_id;
+    return this.db.query<{ account_id: string | null }, [string, string]>(`
+      SELECT json_extract(value_json,'$.accountId') AS account_id FROM ${this.recordsSource}
+      WHERE collection='receipts' AND json_extract(value_json,'$.artifactPath')=?
+        AND json_extract(value_json,'$.engine')=? ORDER BY row_order LIMIT 1
+    `).get(path, engine)?.account_id ?? null;
+  }
+
+  inventoryPathIsAmbiguous(path: string): boolean {
+    return this.db.query("SELECT 1 FROM registry_conversation_paths WHERE path=? LIMIT 1 OFFSET 1").get(path) !== null;
+  }
+
+  inventoryNativeOwnerIsAmbiguous(entryKey: string): boolean {
+    return this.db.query(`SELECT DISTINCT conversation_id FROM registry_generation_identities
+      WHERE entry_key=? LIMIT 1 OFFSET 1`).get(entryKey) !== null;
+  }
+
+  inventoryForkSource(threadId: string): string | undefined {
+    const nativeKey = `codex:${threadId.toLowerCase()}`;
+    const native = this.db.query<{ conversation_id: string }, [string]>(`
+      SELECT conversation_id FROM (
+        SELECT i.conversation_id, (SELECT r.row_order FROM ${this.recordsSource} r
+          WHERE r.collection='conversations' AND r.row_key=i.conversation_id) AS row_order
+        FROM registry_generation_identities i WHERE i.entry_key=?
+      ) WHERE row_order IS NOT NULL ORDER BY row_order DESC LIMIT 1
+    `).get(nativeKey);
+    if (native) return native.conversation_id;
+    return this.db.query<{ conversation_id: string }, [string]>(`
+      SELECT conversation_id FROM (
+        SELECT p.conversation_id, (SELECT r.row_order FROM ${this.recordsSource} r
+          WHERE r.collection='conversations' AND r.row_key=p.conversation_id
+            AND json_extract(r.value_json,'$.engine')='codex') AS row_order
+        FROM registry_conversation_paths p
+        WHERE lower(substr(p.path,-42,36))=? AND substr(p.path,-6)='.jsonl'
+      ) WHERE row_order IS NOT NULL ORDER BY row_order LIMIT 1
+    `).get(threadId.toLowerCase())?.conversation_id;
+  }
+
+  /** References changed by a provisional adoption. Each cursor advances
+   * while the admitted SQLite transaction keeps the ownership proof stable. */
+  *inventoryAdoptionReferencePages(id: string, target: string) {
+    const conditions = {
+      receipts: "json_extract(value_json,'$.conversationId')=?2 OR json_extract(value_json,'$.parentConversationId')=?2 OR json_extract(value_json,'$.launchProfile.parentConversationId')=?2",
+      lineageEdges: "row_key=?2 OR json_extract(value_json,'$.parentConversationId')=?2 OR json_extract(value_json,'$.reviewsConversationId')=?2",
+      memberships: "row_key=?2 OR EXISTS (SELECT 1 FROM json_each(value_json) WHERE json_extract(value,'$.parentConversationId')=?2)",
+      heldDeliveries: "json_extract(value_json,'$.conversationId')=?2",
+      deliveryOperationOwners: "json_extract(value_json,'$.conversationId')=?2",
+      entries: "json_extract(value_json,'$.launchProfile.parentConversationId')=?2",
+      conversations: "EXISTS (SELECT 1 FROM json_each(value_json,'$.generations') WHERE json_extract(value,'$.launchProfile.parentConversationId')=?2)",
+      conversationAliases: "json_extract(value_json,'$')=?2",
+    };
+    // Merge the two identity rows together before visiting incoming edges.
+    const identityRows = this.db.query<{ row_key: string }, [string, string, string]>(`
+      SELECT row_key FROM ${this.recordsSource} WHERE collection=? AND row_key IN (?,?) ORDER BY row_order
+    `);
+    yield {
+      lineageEdges: identityRows.all("lineageEdges", id, target).map(row => row.row_key),
+      memberships: identityRows.all("memberships", id, target).map(row => row.row_key),
+    };
+    for (const collection of Object.keys(conditions) as (keyof typeof conditions)[]) {
+      const skipIdentity = collection === "lineageEdges" || collection === "memberships" ? "AND row_key NOT IN (?2,?4)" : "AND ?4 IS NOT NULL";
+      const select = this.db.query<{ row_key: string }, [string, string, string, string]>(`
+        SELECT row_key FROM ${this.recordsSource} WHERE collection=?1 AND (${conditions[collection]})
+          AND row_key>?3 ${skipIdentity} ORDER BY row_key LIMIT 32
+      `);
+      let after = "";
+      for (;;) {
+        const keys = select.all(collection, id, after, target).map(row => row.row_key);
+        if (!keys.length) break;
+        yield { [collection]: keys };
+        after = keys.at(-1)!;
+      }
+    }
+  }
+
+  reaperKeys(kind: "uncertain" | "initial" | "structured" | "starting" | "open" | "intents", after: string, limit: number): string[] {
+    const [collection, predicate] = {
+      uncertain: ["heldDeliveries", "json_extract(value_json,'$.state')='delivery-uncertain'"],
+      initial: ["heldDeliveries", `json_extract(value_json,'$.clientMessageId') GLOB 'spawn_*'
+        AND EXISTS (SELECT 1 FROM ${this.recordsSource} s WHERE s.collection='receipts'
+          AND s.row_key=substr(json_extract(r.value_json,'$.clientMessageId'),7)
+          AND json_extract(s.value_json,'$.purpose')='launch'
+          AND ((json_extract(r.value_json,'$.state')='failed'
+            AND json_extract(s.value_json,'$.state') NOT IN ('completed','failed','conflicted'))
+          OR (COALESCE(json_extract(r.value_json,'$.attempts'),0)=0
+            AND json_extract(r.value_json,'$.state') IN ('held','assigned')
+            AND json_extract(s.value_json,'$.state') IN ('failed','conflicted'))))`],
+      structured: ["entries", "json_type(value_json,'$.structuredHost.process')='object'"],
+      starting: ["entries", "json_extract(value_json,'$.status')='starting'"],
+      open: ["receipts", "json_extract(value_json,'$.state') IN ('starting','pane-bound','host-verified','prompt-delivered','path-pending')"],
+      intents: ["migrationIntents", `json_extract(value_json,'$.state') IN ('draining','stopped','complete')
+        AND (json_extract(value_json,'$.state')='draining' OR json_type(value_json,'$.stopSweep')='object'
+          OR EXISTS (SELECT 1 FROM registry_hot_rows c WHERE c.collection='conversations'
+            AND json_extract(c.value_json,'$.migration.intentId')=+r.row_key
+            AND json_extract(c.value_json,'$.migration.phase')='rolled-back'))`],
+    }[kind];
+    return this.db.query<{ row_key: string }, [string, string, number]>(`
+      SELECT row_key FROM ${kind === "initial" ? this.recordsSource : "registry_hot_rows"} r
+      WHERE collection=? AND row_key>? AND (${predicate}) ORDER BY row_key LIMIT ?
+    `).all(collection!, after, limit).map(row => row.row_key);
+  }
+
+  *reaperMatchingKeys(collection: RowCollection, filter: RegistryKeyFilter, states?: readonly string[]): Generator<string> {
+    let after = "";
+    const values = typeof filter.value === "string" ? [filter.value] : filter.value;
+    if (!values.length) return;
+    const page = this.db.query<{ row_key: string }, (string | number)[]>(`
+      SELECT row_key FROM ${this.recordsSource} WHERE collection=? AND row_key>?
+        AND ${lookupSql(filter.field)} IN (${values.map(() => "?").join(",")})
+        ${states ? `AND json_extract(value_json,'${collection === "entries" ? "$.status" : "$.state"}') IN (${states.map(() => "?").join(",")})` : ""}
+      ORDER BY row_key LIMIT 32`);
+    for (;;) {
+      const keys = page.all(collection, after, ...values, ...(states ?? [])).map(row => row.row_key);
+      if (keys.length === 0) return;
+      yield* keys;
+      after = keys.at(-1)!;
+    }
+  }
+
+  reaperReceiptHasLiveness(launchId: string): boolean {
+    return this.db.query("SELECT 1 FROM registry_liveness_receipts WHERE row_key=?").get(launchId) !== null;
+  }
+
+  reaperHasStartingReceipt(artifactPath: string, key: SessionKey): boolean {
+    return this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection='receipts'
+      AND json_extract(value_json,'$.artifactPath')=? LIMIT 1`).get(artifactPath) !== null
+      || this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection='receipts'
+        AND json_extract(value_json,'$.key.sessionId')=? AND json_extract(value_json,'$.key.engine')=? LIMIT 1`)
+        .get(key.sessionId, key.engine) !== null;
+  }
+
+  inventoryHasWorkerLaunchPrompt(path: string): boolean {
+    return this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection='receipts'
+      AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.state')='completed'
+      AND COALESCE(json_extract(value_json,'$.purpose'),'launch')='launch'
+      AND COALESCE(json_extract(value_json,'$.launchProfile.role'),'worker')='worker' LIMIT 1`).get(path) !== null;
+  }
+
+  /** Hygiene probes may visit several witnesses but only the selected row
+   * belongs to the write set. Decode such witnesses outside the write cache. */
+  reaperRow<C extends RowCollection>(collection: C, key: string): RegistryFile[C][string] | undefined {
+    const row = this.db.query<Pick<StoredRow, "row_key" | "value_json">, [string, string]>(`
+      SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get(collection, key);
+    if (!row) return undefined;
+    this.onRowPayloadRead?.(collection, 1);
+    const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
+    input[collection] = { [key]: this.parseRow(collection, key, row.value_json, false) };
+    return this.normalize(input)[collection][key] as RegistryFile[C][string] | undefined;
+  }
+
+  inventoryAwaitsResume(conversationId: string): boolean {
+    const statement = this.db.query(`
+      SELECT 1 FROM ${this.recordsSource}
+      WHERE collection='receipts' AND json_extract(value_json,'$.conversationId')=?
+        AND json_extract(value_json,'$.purpose')='resume-successor'
+        AND json_extract(value_json,'$.state') IS NOT 'failed'
+        AND (json_extract(value_json,'$.state') IS NOT 'completed'
+          OR json_type(value_json,'$.resumeSourcePath') IS NOT 'text'
+          OR json_extract(value_json,'$.artifactPath')=json_extract(value_json,'$.resumeSourcePath'))
+      LIMIT 1
+    `);
+    for (const id of this.inventoryIdentities(conversationId)) {
+      if (statement.get(id)) return true;
+    }
+    return false;
+  }
+
+  inventoryMigrationReceipt(path: string, engine: string): string | undefined {
+    return this.db.query<{ row_key: string }, [string, string]>(`
+      SELECT row_key FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.engine')=?
+        AND json_extract(value_json,'$.purpose')='migration-successor'
+        AND json_extract(value_json,'$.state') IS NOT 'failed'
+        AND json_extract(value_json,'$.state') IS NOT 'conflicted'
+      ORDER BY row_order LIMIT 1
+    `).get(path, engine)?.row_key;
+  }
+
+  inventoryPendingArtifactReceipts(path: string, engine: string, limit: number): string[] {
+    return this.db.query<{ row_key: string }, [string, string, number]>(`
+      SELECT row_key FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.engine')=?
+        AND json_extract(value_json,'$.transport')='structured'
+        AND json_extract(value_json,'$.artifactLifecycle') IS NOT 'materialized'
+      ORDER BY row_order LIMIT ?
+    `).all(path, engine, limit).map(row => row.row_key);
+  }
+
+  inventoryHasActiveHost(path: string): boolean {
+    const statement = this.db.prepare<Pick<StoredRow, "row_key" | "value_json">, [string]>(`
+      SELECT row_key,value_json FROM registry_rows WHERE collection='entries'
+        AND json_extract(value_json,'$.artifactPath')=?
+        AND json_extract(value_json,'$.status') IN ('starting','live','idle','handoff')
+    `);
+    try {
+      for (const row of statement.iterate(path)) {
+        this.onRowPayloadRead?.("entries", 1);
+        this.onRowPayloadParse?.("entries", 1);
+        const entry = this.normalizePartial({ version: 2, receipts: {},
+          entries: { [row.row_key]: parseSqliteJson(row.value_json, this.db) } }).entries[row.row_key];
+        if (entry && ["starting", "live", "idle", "handoff"].includes(entry.status)
+          && (entry.host !== null || entry.structuredHost !== null)) return true;
+      }
+      return false;
+    } finally { statement.finalize(); }
+  }
+
+  *inventoryStopSweeps(engine: string): IterableIterator<RegistryFile["migrationIntents"][string]> {
+    const statement = this.db.prepare<Pick<StoredRow, "value_json">, [string]>(`
+      SELECT value_json FROM registry_rows WHERE collection='migrationIntents'
+        AND json_extract(value_json,'$.state')='stopped'
+        AND json_extract(value_json,'$.engine')=?
+        AND json_type(value_json,'$.stopSweep.optOut')='true'
+      ORDER BY row_order
+    `);
+    try {
+      for (const row of statement.iterate(engine)) {
+        yield parseSqliteJson(row.value_json, this.db) as RegistryFile["migrationIntents"][string];
+      }
+    } finally { statement.finalize(); }
+  }
+
+  inventoryHasRecentPathPending(observedAt: number, windowMs: number): boolean {
+    const statement = this.db.prepare<{ started_at: string | null }, []>(`
+      SELECT json_extract(value_json,'$.pathCorrelation.startedAt') AS started_at
+      FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.state')='path-pending'
+        AND json_extract(value_json,'$.engine')='codex'
+        AND json_type(value_json,'$.artifactPath')='null'
+    `);
+    try {
+      for (const row of statement.iterate()) {
+        const startedAt = row.started_at ? Date.parse(row.started_at) : NaN;
+        if (observedAt >= startedAt - 1_000 && observedAt <= startedAt + windowMs) return true;
+      }
+      return false;
+    } finally { statement.finalize(); }
+  }
+
+  inventoryPathPendingStamp(): string {
+    const statement = this.db.prepare<{ input: string }, []>(`
+      SELECT json_array(row_key, json_extract(value_json,'$.accountId'),
+        json_extract(value_json,'$.pathCorrelation')) AS input
+      FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.state')='path-pending'
+        AND json_extract(value_json,'$.engine')='codex'
+        AND json_type(value_json,'$.artifactPath')='null'
+      ORDER BY row_key
+    `);
+    const digest = crypto.createHash("sha256");
+    try {
+      for (const row of statement.iterate()) digest.update(row.input);
+      return digest.digest("hex");
+    } finally { statement.finalize(); }
   }
 
   /** A bounded indexed selection used where even counting retained rows must
    * stop at the caller's refusal threshold. It reads row keys only. */
-  private matchingRowKeysBounded(collection: RowCollection, filters: readonly RegistryKeyFilter[], limit: number): string[] {
+  private matchingRowKeysBounded(collection: RowCollection, filters: readonly RegistryKeyFilter[], limit: number, unbounded = false): string[] {
     if (limit <= 0) return [];
     const clauses = filters.map(({ field, value }) => {
       const values = typeof value === "string" ? [value] : [...new Set(value)];
       return { field, values };
     }).filter(filter => filter.values.length);
     if (filters.length !== clauses.length) return [];
+    // The partial indexes cover pending custody and return keys only.
+    // Express the null predicate directly so SQLite can use the partial index.
+    if (collection === "deliveryOperationOwners"
+      && clauses.some(({ field, values }) => field === "custodyState" && values.length === 1 && values[0] === "pending")) {
+      // Only use the conversationId-leading partial index for unbounded pending scans:
+      // bounded queries need the row_order index for early stop without a temp B-tree sort.
+      if (unbounded && clauses.length === 1 && this.pendingDeliveryOwnerOriginIndexReady) {
+        return this.db.query<{ row_key: string }, [number]>(`SELECT row_key FROM registry_rows INDEXED BY registry_pending_delivery_owner_origin
+          WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL
+          ORDER BY row_order LIMIT ?`).all(limit).map(row => row.row_key);
+      }
+      if (clauses.length === 2) {
+        const identity = clauses.find(({ field }) => field === "conversationId" || field === "runtimeConversationId");
+        if (identity) {
+          const index = identity.field === "conversationId" ? "registry_pending_delivery_owner_origin" : "registry_pending_delivery_owner_runtime";
+          const placeholders = identity.values.map(() => "?").join(",");
+          return this.db.query<{ row_key: string }, (string | number)[]>(`SELECT row_key FROM registry_rows INDEXED BY ${index}
+            WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL
+              AND ${lookupSql(identity.field)} IN (${placeholders})
+            ORDER BY row_order LIMIT ?`).all(...identity.values, limit).map(row => row.row_key);
+        }
+      }
+    }
     const messageAndRecipient = clauses.some(filter => filter.field === "clientMessageId")
       && clauses.some(filter => filter.field === "conversationId");
     const indexedBy = messageAndRecipient
       ? `registry_lookup_clientMessageId_conversationId_${collection}`
-      : clauses.length
+      : clauses.length && clauses[0]!.field !== "custodyState"
       ? `registry_lookup_${clauses[0]!.field.replaceAll(".", "_")}` + (clauses[0]!.field === "clientMessageId" ? `_${collection}` : "")
       : "registry_rows_collection_order";
     const where = [messageAndRecipient ? `collection='${collection}'` : "collection=?", ...clauses.map(filter =>
-      `json_extract(value_json,'${LOOKUP_PATHS[filter.field]}') IN (${filter.values.map(() => "?").join(",")})`)].join(" AND ");
+      `${lookupSql(filter.field)} IN (${filter.values.map(() => "?").join(",")})`)].join(" AND ");
     const args: (string | number)[] = [...(messageAndRecipient ? [] : [collection]), ...clauses.flatMap(filter => filter.values)];
-    const tableHint = clauses.length ? (messageAndRecipient ? ` INDEXED BY ${indexedBy}` : "") : ` INDEXED BY ${indexedBy}`;
+    const claimOwner = collection === "receipts" && clauses.length === 3
+      && ["conversationId", "engine", "state"].every(field => clauses.some(filter => filter.field === field && filter.values.length === 1));
+    const tableHint = claimOwner ? " INDEXED BY registry_receipt_claim_owner" : clauses.length ? (messageAndRecipient ? ` INDEXED BY ${indexedBy}` : "") : ` INDEXED BY ${indexedBy}`;
     return this.db.query<{ row_key: string }, (string | number)[]>(`SELECT row_key FROM registry_rows${tableHint}
       WHERE ${where} ORDER BY row_order LIMIT ?`).all(...args, limit).map(row => row.row_key);
+  }
+
+  /** One seek per filter value; limit before merging, decoding or sorting.
+   * registry_rows includes current archived rows, so predecessor writers and
+   * hot/archive moves keep this selection complete. */
+  private rowKeyPage(collection: RowCollection, after: string, limit: number, filter?: RegistryKeyFilter): string[] {
+    const values = filter ? typeof filter.value === "string" ? [filter.value] : [...new Set(filter.value)] : [null];
+    const keys = values.flatMap(value => this.db.query<{ row_key: string }, (string | number)[]>(
+      `SELECT row_key FROM registry_rows WHERE collection=?
+       ${filter ? `AND ${lookupSql(filter.field)}=?` : ""}
+       AND row_key>? ORDER BY row_key LIMIT ?`,
+    ).all(collection, ...(value === null ? [] : [value]), after, limit).map(row => row.row_key));
+    return [...new Set(keys)].sort().slice(0, limit);
   }
 
   /** Explicit recovery of a legacy pipeline's lost request counter. Select
       identities from the client-id index before hydrating any receipt bodies.
       registry_rows also retains the current versions of archived receipts. */
   pipelineSpawnHistoryKeys(base: string): string[] {
-    // Spawn keys are clipped at 128 characters. Account for each possible
-    // safe-integer width before choosing the surviving base suffix.
-    const prefix = "handshake_retry_";
-    const patterns = Array.from({ length: 16 }, (_, index) => prefix + "[0-9]".repeat(index + 1)
-      + `_${base}`.slice(0, 128 - prefix.length - index - 1));
-    return this.db.query<{ row_key: string }, string[]>(`SELECT row_key FROM registry_rows
-      WHERE collection='receipts' AND (json_extract(value_json,'$.clientAttemptId')=?
-        ${patterns.map(() => "OR json_extract(value_json,'$.clientAttemptId') GLOB ?").join(" ")})
-      LIMIT 129`).all(base, ...patterns).map(row => row.row_key);
+    const { sql, values } = pipelineSpawnHistorySelection(base);
+    return this.db.query<{ row_key: string }, string[]>(sql).all(...values).map(row => row.row_key);
+  }
+
+  /** Current hot and archived receipts share this index. Callers limit keys
+      before loading bodies, and cursor seeks remain ordered by receipt key. */
+  launchSetupKeys(selection: { after: string; limit: number }): string[] {
+    const index = this.options.readOnly || this.options.allowArchiveMigration === false ? "" : " INDEXED BY registry_launch_setup_by_key_v3";
+    return this.db.query<{ row_key: string }, (string | number)[]>(`SELECT row_key
+      FROM registry_rows${index} WHERE ${launchSetupRows}
+      AND row_key>? ORDER BY row_key LIMIT ?`)
+      .all(selection.after, selection.limit).map(row => row.row_key);
+  }
+
+  /** Exact persisted bytes for an approval or a backup comparison. */
+  resumeSetupRow(launchId: string): string | null {
+    return this.db.query<{ value_json: string }, [string]>(
+      `SELECT value_json FROM ${this.recordsSource} WHERE collection='receipts' AND row_key=?`,
+    ).get(launchId)?.value_json ?? null;
+  }
+
+  /** Uses the same admitted writer and update triggers as the serving registry.
+   *  Housekeeping and unrelated projections belong to the serving writer.
+   */
+  settleAttestedResumeSetup<T>(
+    launchId: string,
+    decide: (current: string | null, revision: number) => { result: T; replacement?: string },
+  ): T {
+    if (!this.options.existingWriter || this.options.readOnly || !this.changesReady)
+      throw new Error("initialized maintenance writer required");
+    const written = this.tryWriter(() => {
+      const revision = Number(this.meta("revision"));
+      if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER)
+        throw new Error("registry revision unavailable");
+      const current = this.resumeSetupRow(launchId);
+      const { result, replacement } = decide(current, revision);
+      if (replacement === undefined) return result;
+      const hot = this.db.query<{ value_json: string }, [string]>(
+        "SELECT value_json FROM registry_rows WHERE collection='receipts' AND row_key=?",
+      ).get(launchId);
+      if (!hot || hot.value_json !== current) throw new Error("expected an active registry receipt");
+      this.upsertRow("receipts", launchId, replacement);
+      this.setMeta("revision", String(revision + 1));
+      this.db.exec("COMMIT");
+      this.writerHeld = false;
+      return result;
+    });
+    if (!written.acquired) throw new Error("agent registry writer busy");
+    return written.value;
+  }
+
+  /** Launch-bound and conversation-bound work must already be terminal. A
+   *  resume receipt can be the durable owner of accepted input even when that
+   *  input was admitted under another operation id or a historical alias. */
+  resumeSetupHasActiveDelivery(launchId: string, conversationId: string): boolean {
+    return !!this.db.query(`WITH RECURSIVE conversation_ids(id) AS (
+        SELECT ?1
+        UNION
+        SELECT a.row_key FROM registry_rows AS a JOIN conversation_ids AS c
+          ON json_extract(a.value_json,'$')=c.id WHERE a.collection='conversationAliases'
+        UNION
+        SELECT json_extract(a.value_json,'$') FROM registry_rows AS a JOIN conversation_ids AS c
+          ON a.row_key=c.id WHERE a.collection='conversationAliases'
+      )
+      SELECT 1 FROM registry_liveness_entries AS e CROSS JOIN registry_rows AS r
+        ON r.collection='entries' AND r.row_key=e.row_key
+      WHERE json_extract(r.value_json,'$.structuredHostOperationId')=?2
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?3
+        AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries'
+        AND json_extract(value_json,'$.command.operationId')=?4
+        AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?4
+        AND COALESCE(json_extract(value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS d WHERE d.collection='heldDeliveries'
+        AND (json_extract(d.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(d.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(d.value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS o WHERE o.collection='deliveryOperationOwners'
+        AND (json_extract(o.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(o.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(o.value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      LIMIT 1`).get(conversationId, launchId, `spawn_${launchId}`, `spawn_message_${launchId}`);
+  }
+
+  pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
+    return this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
+      SELECT row_key AS launchId, json_extract(value_json,'$.conversationId') AS conversationId,
+        json_extract(value_json,'$.operatorLaunchWake.project') AS project
+      FROM registry_rows WHERE ${pendingOperatorLaunch} ORDER BY ${operatorLaunchWakeOrder} LIMIT ?
+    `).all(limit);
   }
 
   /** Diagnostic attribution needs one client id, including a conserving
       owner fallback, without materializing retained receipt bodies. */
   spawnDiagnosticAttempt(launchId?: string, conversationId?: string): string | undefined {
-    const ownsTransaction = !this.writerHeld;
-    if (ownsTransaction) this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       const mapped = this.changesReady && this.db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name='registry_records'")
         .get()?.sql.includes("a.collection=c.collection AND a.row_key=c.row_key");
@@ -3731,11 +6367,174 @@ export class SqliteAgentRegistryStore {
       WHERE row_order IS NOT NULL ORDER BY row_order`).all(entryKey, artifactPath).map(row => row.conversation_id);
   }
 
+  terminationRevision(): string {
+    return `sqlite:${databaseFileIdentity(this.filename)}:${this.revision()}:${this.changeId()}`;
+  }
+
+  /** A scalar predicate for held history; no conversation body or grants are
+   * reconstructed just to discover a parked failure. */
+  conversationMigrationPhase(id: string): string | null {
+    return this.db.query<{ phase: string | null }, [string]>(`SELECT json_extract(value_json,'$.migration.phase') AS phase
+      FROM registry_rows WHERE collection='conversations' AND row_key=?`).get(id)?.phase ?? null;
+  }
+
+  terminationIdentity(target: { conversationId?: string | null; path?: string | null }): {
+    id: string; version: string; aliases: [string, string][];
+  } | null {
+    const aliases: [string, string][] = [];
+    let id = target.conversationId;
+    if (!id && target.path) {
+      const matches = this.db.query<{ id: string }, [string]>(`SELECT conversation_id AS id
+        FROM registry_termination_paths WHERE path=? LIMIT 2`).all(target.path);
+      if (matches.length !== 1) return null;
+      id = matches[0]!.id;
+    }
+    if (!id) return null;
+    const seen = new Set<string>();
+    for (let depth = 0; depth < SNAPSHOT_SPAWN_ALIAS_LIMIT; depth++) {
+      if (seen.has(id)) return null;
+      seen.add(id);
+      const alias = this.db.query<{ value_json: string }, [string]>(`SELECT value_json FROM ${this.recordsSource}
+        WHERE collection='conversationAliases' AND row_key=?`).get(id);
+      if (!alias) {
+        const row = this.db.query<{ version: string }, [string]>("SELECT version FROM registry_termination_versions WHERE id=?").get(id);
+        return row ? { id, version: `sqlite:${databaseFileIdentity(this.filename)}:${row.version}`, aliases } : null;
+      }
+      const next: unknown = parseSqliteJson(alias.value_json, this.db);
+      if (typeof next !== "string") return null;
+      aliases.push([id, next]);
+      id = next;
+    }
+    return null;
+  }
+
+  terminationPage(id: string, offset: number, limit: number): {
+    snapshot: { entries: Record<string, AgentRegistryEntry>; conversations: Record<string, {
+      id: string; engine: RegistryFile["conversations"][string]["engine"]; generations: { id: string; path: string }[];
+    }> }; offset: number; totalGenerations: number; currentEvidence: unknown; nextOffset: number; complete: boolean;
+  } {
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
+    try {
+      const result: ReturnType<SqliteAgentRegistryStore["terminationPage"]>["snapshot"] = { entries: {}, conversations: {} };
+      const metadata = this.db.query<{ engine: "codex" | "claude" | "copilot"; total: number; version: string }, [string]>(
+        "SELECT engine,total,version FROM registry_termination_versions WHERE id=?").get(id);
+      if (!metadata) throw new Error("termination conversation unavailable");
+      const generations = this.db.query<{ id: string; path: string }, [string, number, number]>(
+        `SELECT id,path FROM registry_termination_generations WHERE conversation_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?`).all(id, offset, limit);
+      result.conversations[id] = { id, engine: metadata.engine, generations };
+      const readEntry = (row: { entry_key: string; metadata: string; survivors: number; exits: number }) => {
+        const entry = parseSqliteJson(row.metadata, this.db) as AgentRegistryEntry;
+        const identities = (source: string, length: number, wrap: boolean) => new Proxy([], {
+          get: (_target, key) => {
+            if (key === "length") return length;
+            if (typeof key !== "string" || !/^(0|[1-9]\d*)$/.test(key)) return undefined;
+            const identity = this.db.query<{ identity_json: string | null }, [string, string, number]>(
+              "SELECT identity_json FROM registry_termination_identities WHERE entry_key=? AND source=? AND ordinal=?").get(row.entry_key, source, Number(key));
+            const process = identity?.identity_json ? parseSqliteJson(identity.identity_json, this.db) : undefined;
+            return wrap ? { process } : process;
+          },
+        });
+        entry.structuredTerminationSurvivors = identities("survivors", row.survivors, false);
+        entry.pendingHostExits = identities("exits", row.exits, true);
+        result.entries[row.entry_key] = entry;
+      };
+      for (const generation of generations) {
+        const row = this.db.query<{ entry_key: string; metadata: string; survivors: number; exits: number }, [string]>(
+          "SELECT entry_key,metadata,survivors,exits FROM registry_termination_entries WHERE entry_key=?")
+          .get(`${metadata.engine}:${generation.id}`);
+        if (row) readEntry(row);
+      }
+      const generationEnd = Math.min(metadata.total, offset + generations.length);
+      let nextOffset = generationEnd, complete = false;
+      if (generationEnd === metadata.total) {
+        // Extra path owners have their own indexed ordinal. The same cursor
+        // traverses generations first, then these owners without OFFSET scans.
+        const capacity = limit - generations.length;
+        const owners = this.db.query<{ ordinal: number; entry_key: string }, [string, number, number]>(
+          `SELECT ordinal,entry_key FROM registry_termination_owners
+            WHERE conversation_id=? AND ordinal>? ORDER BY ordinal LIMIT ?`)
+          .all(id, Math.max(0, offset - metadata.total), capacity + 1);
+        for (const owner of owners.slice(0, capacity)) {
+          const row = this.db.query<{ entry_key: string; metadata: string; survivors: number; exits: number }, [string]>(
+            "SELECT entry_key,metadata,survivors,exits FROM registry_termination_entries WHERE entry_key=?").get(owner.entry_key);
+          if (!row) throw new Error("termination owner unavailable");
+          readEntry(row);
+          nextOffset = metadata.total + owner.ordinal;
+        }
+        complete = owners.length <= capacity;
+      }
+      if (ownsTransaction) this.db.exec("COMMIT");
+      return { snapshot: result, offset, totalGenerations: metadata.total,
+        currentEvidence: `sqlite:${databaseFileIdentity(this.filename)}:${metadata.version}`, nextOffset, complete };
+    } catch (error) {
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* preserve the read failure */ }
+      throw error;
+    }
+  }
+
+  terminationPathMatches(id: string, pathname: string): boolean {
+    return Boolean(this.db.query<{ present: number }, [string, string]>(
+      "SELECT 1 AS present FROM registry_termination_paths WHERE conversation_id=? AND path=?").get(id, pathname));
+  }
+
+  /** A processless archive version stays processless after validation. Rows with grant
+   * claims still go through admission each pass because their attestors can change. */
+  readAgentStateProcessEntries(kinds: string[], copy: (entry: AgentRegistryEntry) => AgentRegistryEntry): AgentRegistryEntry[] {
+    const cacheable = this.recordsSource === "registry_records" && !this.db.inTransaction;
+    const reopens = this.databaseReopens;
+    const next = new Map<string, number>();
+    let schemaVersion: number | null = null;
+    const entries = this.read(file => {
+      // A migration can rewrite archive bodies while retaining their IDs. Pin the
+      // schema generation to the same read transaction as the mappings and entries.
+      if (cacheable) schemaVersion = this.db.query<{ schema_version: number }, []>("PRAGMA main.schema_version").get()!.schema_version;
+      const previous = schemaVersion === this.processlessArchiveSchemaVersion ? this.processlessArchiveEntries : null;
+      const keys = registryKeysMatching(file, "entries", "structuredHost.kind", kinds);
+      const versions = new Map<string, number>();
+      if (cacheable) {
+        for (const row of this.db.query<{ row_key: string; archive_id: number }, []>(
+          "SELECT row_key, archive_id FROM registry_cold WHERE collection='entries'").all()) {
+          versions.set(row.row_key, row.archive_id);
+        }
+      }
+      const selected: AgentRegistryEntry[] = [];
+      for (const key of keys) {
+        const id = versions.get(key);
+        // Keep the first eligible keys in scan order. Overflow takes the ordinary row path.
+        if (id !== undefined && next.size < PROCESSLESS_ARCHIVE_ENTRY_LIMIT
+          && (previous?.get(key) === id || this.archivedEntryWithoutProcess(key, id))) {
+          next.set(key, id);
+          continue;
+        }
+        const entry = file.entries[key];
+        if (entry?.structuredHost?.process) selected.push(entry);
+      }
+      return selected.map(copy);
+    });
+    if (cacheable && this.databaseReopens === reopens) {
+      this.processlessArchiveEntries = next;
+      this.processlessArchiveSchemaVersion = schemaVersion;
+    }
+    return entries;
+  }
+
+  private archivedEntryWithoutProcess(key: string, id: number): boolean {
+    const stored = this.db.query<{ value_json: string }, [number, string]>(
+      "SELECT value_json FROM registry_archive WHERE id=? AND collection='entries' AND row_key=?").get(id, key);
+    if (!stored) return false;
+    this.onRowPayloadRead?.("entries", 1);
+    const raw = this.parseRow("entries", key, stored.value_json, false);
+    if (rowClaimsBeyondBaselineGrant(raw)) return false;
+    const entry = this.normalizePartial({ version: 2, entries: { [key]: raw }, receipts: {} }).entries[key];
+    return !!entry && !entry.structuredHost?.process && !rowClaimsBeyondBaselineGrant(entry);
+  }
+
   read<T>(reader: (file: RegistryFile) => T, options: { skipColdKeyInitialization?: boolean } = {}): T {
     // A mutation consumes writer admission before calling its guard. Nested
     // readers borrow the open transaction; only its owner may end it.
     const ownsTransaction = !this.db.inTransaction;
-    if (ownsTransaction) this.db.exec("BEGIN");
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       const skipColdKeyInitialization = options.skipColdKeyInitialization === true;
       if (this.changesReady && !skipColdKeyInitialization) this.refreshColdKeys();
@@ -3752,7 +6551,8 @@ export class SqliteAgentRegistryStore {
       component. Keep this projection out of the generic lazy reader: an MCP
       grant on a selected row otherwise triggers its whole-registry fallback. */
   conversationRetentionSnapshot(conversationId: string): Pick<RegistryFile, "conversations" | "entries" | "receipts" | "conversationAliases"> {
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       if (this.changesReady) this.refreshColdKeys();
       const result: Pick<RegistryFile, "conversations" | "entries" | "receipts" | "conversationAliases"> = {
@@ -3785,7 +6585,7 @@ export class SqliteAgentRegistryStore {
         const next = read("conversationAliases", canonical);
         if (typeof next !== "string") break;
         aliases[canonical] = next;
-        if (seen.has(canonical)) { this.db.exec("COMMIT"); return result; }
+        if (seen.has(canonical)) { if (ownsTransaction) this.db.exec("COMMIT"); return result; }
         seen.add(canonical);
         canonical = next;
       }
@@ -3815,10 +6615,10 @@ export class SqliteAgentRegistryStore {
         const receipt = read("receipts", key);
         if (receipt) receipts[key] = receipt;
       }
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* closed */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* closed */ }
       throw error;
     }
   }
@@ -3826,7 +6626,8 @@ export class SqliteAgentRegistryStore {
   /** One transaction and keyed row reads for the at-most-bounded spawn paths in
       a Viewer snapshot. No collection enumeration or whole snapshot occurs. */
   snapshotSpawns(launchIds: readonly string[]): SnapshotSpawnProjection {
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       if (this.changesReady) this.refreshColdKeys();
       const readRow = (collection: RowCollection, key: string): unknown => {
@@ -3888,10 +6689,10 @@ export class SqliteAgentRegistryStore {
             : null,
         };
       }
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       return projection;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
       throw error;
     }
   }
@@ -3908,10 +6709,22 @@ export class SqliteAgentRegistryStore {
    * and one that is gone restarts the sweep, which is idempotent for the
    * caller. `keys` reads the named edges instead, for a re-projection.
    */
+  temporaryDataReceiptKeys(after: string, limit: number): string[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32) throw new RangeError("invalid retention receipt page");
+    // The records view includes current archived values. Seek each indexed
+    // key source separately so ORDER BY never expands retained payloads.
+    const hot = this.db.query<{ row_key: string }, [string, number]>(
+      "SELECT row_key FROM registry_rows WHERE collection='receipts' AND row_key>? ORDER BY row_key LIMIT ?").all(after, limit);
+    const cold = this.changesReady ? this.db.query<{ row_key: string }, [string, number]>(
+      "SELECT row_key FROM registry_cold WHERE collection='receipts' AND row_key>? ORDER BY row_key LIMIT ?").all(after, limit) : [];
+    return [...new Set([...hot, ...cold].map(row => row.row_key))].sort().slice(0, limit);
+  }
+
   pageSeatChildren(parentId: string, after: SeatChildrenAnchor | null, limit: number, keys?: readonly string[]): SeatChildrenPage {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 60) throw new Error("invalid child page limit");
     if (keys && keys.length > limit) throw new Error("child key budget exceeded");
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       if (this.changesReady) this.refreshColdKeys();
       const file = this.normalize({ version: 2, entries: {}, receipts: {} });
@@ -3973,7 +6786,7 @@ export class SqliteAgentRegistryStore {
           if (key) read("entries", sessionKeyId(key));
         }
       }
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       const last = rows.at(-1);
       return {
         file,
@@ -3984,7 +6797,7 @@ export class SqliteAgentRegistryStore {
         evidenceGap,
       };
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* No open transaction. */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* No open transaction. */ }
       throw error;
     }
   }
@@ -3992,7 +6805,8 @@ export class SqliteAgentRegistryStore {
   /** Advisory worker inventory. This reads indexed live hosts and their own
       lineage only; the general lazy registry reader inventories historical keys. */
   liveWorkerChildren(): { conversationId: string; parentConversationId: string; pipeline: boolean; deputy: boolean }[] {
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       const rows = this.db.query<{ artifactPath: string }, []>(`
         SELECT json_extract(value_json, '$.artifactPath') AS artifactPath
@@ -4029,10 +6843,10 @@ export class SqliteAgentRegistryStore {
         this.onRowPayloadRead?.("memberships", stored ? 1 : 0);
         children.set(conversationId, { conversationId, parentConversationId: canonicalParent(edge.parent), pipeline: memberships.some(item => item.kind === "pipeline"), deputy: memberships.some(item => item.kind === "orchestrator") });
       }
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       return [...children.values()];
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* already closed */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* already closed */ }
       throw error;
     }
   }
@@ -4058,7 +6872,7 @@ export class SqliteAgentRegistryStore {
     this.db.exec("PRAGMA busy_timeout=0");
     try { return stateLockAttempt("orchestrator.authority", () => {
       const ownsTransaction = !this.db.inTransaction;
-      if (ownsTransaction) this.db.exec("BEGIN");
+      if (ownsTransaction) beginRegistryTransaction(this.db);
       try {
         const canonical = this.workerConversationId(id);
         const row = this.db.query<{ superseded: string | null; generations: number | null; project: string | null }, [string]>(
@@ -4082,7 +6896,8 @@ export class SqliteAgentRegistryStore {
   }
 
   workerSeatContexts(ids: readonly string[]): Map<string, { conversationId: string; directories: string[] }> {
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       const result = new Map<string, { conversationId: string; directories: string[] }>();
       for (const id of new Set(ids)) {
@@ -4092,17 +6907,17 @@ export class SqliteAgentRegistryStore {
         const generations = row?.generations ? parseSqliteJson(row.generations, this.db) as { launchProfile?: { cwd?: string } }[] : [];
         result.set(id, { conversationId, directories: generations.toReversed().flatMap(generation => generation.launchProfile?.cwd ? [generation.launchProfile.cwd] : []) });
       }
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* already closed */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* already closed */ }
       throw error;
     }
   }
 
   seatTickConversation(id: string): SeatTickConversation | null {
     const ownsTransaction = !this.db.inTransaction;
-    if (ownsTransaction) this.db.exec("BEGIN");
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       if (this.changesReady) this.refreshColdKeys();
       const read = (collection: "conversationAliases" | "conversations" | "entries", key: string) => {
@@ -4157,7 +6972,8 @@ export class SqliteAgentRegistryStore {
     conversation: RegistryFile["conversations"][string] | null;
     entry: RegistryFile["entries"][string] | null;
   } {
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       const read = (collection: "conversations" | "entries", id: string): unknown => {
         const row = this.db.query<{ value_json: string | null }, [string, string]>(
@@ -4173,10 +6989,10 @@ export class SqliteAgentRegistryStore {
       const normalized = this.normalize({ version: 2, receipts: {},
         conversations: rawConversation === null ? {} : { [conversationId]: rawConversation },
         entries: rawEntry === null ? {} : { [key]: rawEntry } });
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       return { conversation: normalized.conversations[conversationId] ?? null, entry: normalized.entries[key] ?? null };
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* No open transaction. */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* No open transaction. */ }
       throw error;
     }
   }
@@ -4204,7 +7020,8 @@ export class SqliteAgentRegistryStore {
       most one alias chain and one conversation row per title record; it never
       enumerates a registry collection. */
   snapshotTitleConversations(conversationIds: readonly string[]): SnapshotTitleConversationProjection {
-    this.db.exec("BEGIN");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       if (this.changesReady) this.refreshColdKeys();
       const readRow = (collection: "conversationAliases" | "conversations", key: string): unknown => {
@@ -4256,31 +7073,37 @@ export class SqliteAgentRegistryStore {
           ...[...conversation.continuityPaths].reverse(),
         ])].slice(0, SNAPSHOT_TITLE_OWNED_PATH_LIMIT),
       }));
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
       return projection;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
+      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
       throw error;
     }
   }
 
-  /** Keep one admitted writer through a synchronous group. Each successful
-   * mutation keeps its existing durability semantics if a later step throws;
-   * a failed mutation rolls back only its own savepoint. No callback is replayed. */
-  withMutationBatch<T>(operation: () => T): T {
+  /** Keep one admitted writer through a synchronous group. Ordinary groups
+   * preserve successful members on failure. Inventory groups roll back all
+   * members together and avoid caching the slice they just persisted. */
+  withMutationBatch<T>(operation: () => T, inventory = false): T {
     if (this.mutationBatch) return operation();
     if (!this.writerHeld) throw new Error("registry mutation batch needs an admitted writer");
-    this.mutationBatch = true;
-    try { return operation(); }
+    this.mutationBatch = inventory ? "inventory" : "ordinary";
+    let completed = false;
+    try {
+      const result = operation();
+      completed = true;
+      return result;
+    }
     finally {
       this.mutationBatch = false;
-      try { this.db.exec("COMMIT"); }
+      try { this.db.exec(completed || !inventory ? "COMMIT" : "ROLLBACK"); }
       catch (error) {
         try { this.db.exec("ROLLBACK"); } catch { /* SQLite may already have ended the transaction. */ }
         // Batch reads may have cached drafts of earlier successful members.
         this.onDatabaseReopened(this.db);
         throw error;
       } finally { this.writerHeld = false; }
+      if (inventory) this.localRows.clear();
       this.rememberRevision(Number(this.meta("revision") ?? 0));
     }
   }
@@ -4293,10 +7116,12 @@ export class SqliteAgentRegistryStore {
     let revision: number;
     const stamps = { before: "", after: "" };
     try {
-      current = this.loadLazyInTransaction();
+      const bounded = this.mutationBatch === "inventory";
+      current = this.loadLazyInTransaction(true, !bounded, false, bounded);
       result = operation(current.file);
       changes = current.changes();
-      const changed = changes.rows.size > 0 || changes.meta.size > 0 || changes.order.size > 0;
+      const changed = changes.rows.size > 0 || changes.meta.size > 0 || changes.order.size > 0
+        || changes.antigravityStates.size > 0;
       revision = changed ? current.revision + 1 : current.revision;
       if (changed) {
         stamps.before = this.storeStamp();
@@ -4305,15 +7130,17 @@ export class SqliteAgentRegistryStore {
       }
       this.db.exec("RELEASE registry_admitted_mutation");
     } catch (error) {
+      this.antigravityStatesTableReady = undefined;
       this.db.exec("ROLLBACK TO registry_admitted_mutation");
       this.db.exec("RELEASE registry_admitted_mutation");
       throw error;
     }
-    if (stamps.after) {
+    if (stamps.after && this.mutationBatch !== "inventory") {
       this.secureFiles();
-      this.updateCachesAfterCommit(current.file, changes, revision, stamps);
+      this.updateCachesAfterCommit(changes, revision, stamps);
       this.rememberRevision(revision);
     }
+    if (stamps.after && this.mutationBatch === "inventory") this.localRows.clear();
     const guardChanged = changes.meta.has("quotaObservations") || [...changes.rows.keys(), ...changes.order]
       .some(collection => ["entries", "conversations", "conversationAliases", "heldDeliveries", "deliveryOperationOwners", "memberships"].includes(collection));
     if (guardChanged) this.onCreditGuardChange?.();
@@ -4324,7 +7151,12 @@ export class SqliteAgentRegistryStore {
     return { result, file: null, revision };
   }
 
-  mutate<T>(operation: (file: RegistryFile) => T, includeSnapshot = true, options: { operationName?: string; noWait?: boolean } = {}): SqliteRegistryMutation<T> {
+  mutate<T>(operation: (file: RegistryFile) => T, includeSnapshot = true, options: {
+    operationName?: string; noWait?: boolean; skipColdKeyInitialization?: boolean; spawnMarkerRepair?: SpawnMarkerRepair;
+  } = {}): SqliteRegistryMutation<T> {
+    if (options.spawnMarkerRepair && (!this.writerHeld || this.mutationBatch)) {
+      throw new Error("spawn marker settlement needs its own admitted writer");
+    }
     if (this.mutationBatch) return this.mutateBatchMember(operation, includeSnapshot);
     let operationName = options.operationName ?? operation.name;
     /* {@link withWriter} already opened the write transaction for this call. */
@@ -4335,13 +7167,16 @@ export class SqliteAgentRegistryStore {
       const waitStartedAt = performance.now();
       if (writerHeld) { /* the lock is held and the transaction is open */ }
       else if (pessimistic) this.beginMutationWrite(options.noWait);
-      else this.db.exec("BEGIN");
+      else beginRegistryTransaction(this.db);
       let current: LazyRegistrySnapshot;
       let changes: RegistryChanges;
       let result: T;
       try {
         if (pessimistic && !writerHeld) this.noteWriterWait(performance.now() - waitStartedAt, operationName, options.noWait);
-        current = this.loadLazyInTransaction();
+        // A keyed sweep already selected its candidates. Read each payload
+        // directly from the admitted revision without refreshing the archive
+        // index or filling the hot cache with historical rows.
+        current = this.loadLazyInTransaction(true, !options.skipColdKeyInitialization, false, options.skipColdKeyInitialization);
         result = operation(current.file);
         changes = current.changes();
         if (!pessimistic) this.db.exec("COMMIT");
@@ -4353,7 +7188,8 @@ export class SqliteAgentRegistryStore {
       if (!pessimistic) this.beginMutationWrite(options.noWait);
       let revision: number;
       let stamps = { before: "", after: "" };
-      const changed = changes.rows.size > 0 || changes.meta.size > 0 || changes.order.size > 0;
+      const changed = changes.rows.size > 0 || changes.meta.size > 0 || changes.order.size > 0
+        || changes.antigravityStates.size > 0;
       try {
         if (!pessimistic) this.noteWriterWait(performance.now() - optimisticWaitStartedAt, operationName, options.noWait);
         if (!pessimistic && Number(this.meta("revision") ?? 0) !== current.revision) {
@@ -4381,11 +7217,13 @@ export class SqliteAgentRegistryStore {
         if (changed) {
           // Inside the write lock, so no other connection commits in between.
           const before = this.storeStamp();
-          this.persistChanges(current.file, changes, revision);
+          if (options.spawnMarkerRepair) this.persistSpawnMarkerRepair(current.file, changes, revision, options.spawnMarkerRepair);
+          else this.persistChanges(current.file, changes, revision);
           stamps = { before, after: this.storeStamp() };
         }
         this.db.exec("COMMIT");
       } catch (error) {
+        this.antigravityStatesTableReady = undefined;
         try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
         throw error;
       }
@@ -4398,7 +7236,7 @@ export class SqliteAgentRegistryStore {
            costs nothing measurable, and an account switch interleaves dozens
            of such commits with such readers on the Viewer's main thread
            (2026-10-07: every request stalled 3 to 6 s as a switch started). */
-        this.updateCachesAfterCommit(current.file, changes, revision, stamps);
+        this.updateCachesAfterCommit(changes, revision, stamps);
         this.rememberRevision(revision);
       }
       const guardChanged = changes.meta.has("quotaObservations") || [...changes.rows.keys(), ...changes.order]
@@ -4508,9 +7346,10 @@ export class SqliteAgentRegistryStore {
 
   /** One request for the write lock that never waits. */
   private tryBeginWrite(): boolean {
+    if (this.db.inTransaction) return false;
     this.db.exec("PRAGMA busy_timeout = 0");
     try {
-      this.db.exec("BEGIN IMMEDIATE");
+      beginRegistryTransaction(this.db, true);
       return true;
     } catch (error) {
       if (error instanceof Error && (error as { code?: string }).code === "SQLITE_BUSY") return false;
@@ -4523,7 +7362,7 @@ export class SqliteAgentRegistryStore {
   private beginMutationWrite(noWait = false): void {
     if (noWait) {
       this.db.exec("PRAGMA busy_timeout = 0");
-      try { this.db.exec("BEGIN IMMEDIATE"); }
+      try { beginRegistryTransaction(this.db, true); }
       finally { this.db.exec("PRAGMA busy_timeout = 5000"); }
       return;
     }
@@ -4535,7 +7374,7 @@ export class SqliteAgentRegistryStore {
     try {
       for (;;) {
         try {
-          this.db.exec("BEGIN IMMEDIATE");
+          beginRegistryTransaction(this.db, true);
           return;
         } catch (error) {
           if (!(error instanceof Error)
@@ -4556,7 +7395,7 @@ export class SqliteAgentRegistryStore {
        failing to compile. */
     const decided = this.decideAssembled(file);
     if (options.noWait) this.beginMutationWrite(true);
-    else this.db.exec("BEGIN IMMEDIATE");
+    else beginRegistryTransaction(this.db, true);
     try {
       const current = this.loadInTransaction();
       if (expectedRevision !== undefined && current.revision !== expectedRevision) {
@@ -4583,7 +7422,7 @@ export class SqliteAgentRegistryStore {
     initialSnapshot: SqliteRegistryStoreOptions["initialSnapshot"],
     verifyImport: SqliteRegistryStoreOptions["verifyImport"],
   ): void {
-    this.db.exec("BEGIN IMMEDIATE");
+    beginRegistryTransaction(this.db, true);
     try {
       const complete = this.meta("migration_complete");
       if (complete !== "1") {
@@ -4750,13 +7589,106 @@ export class SqliteAgentRegistryStore {
       decideGrants();
       return row;
     };
+    pageReaders.set(file, (collection, after, limit, filter) => {
+      const keys = new Set(this.rowKeyPage(collection, after, limit, filter));
+      const values = filter && (typeof filter.value === "string" ? [filter.value] : filter.value);
+      for (const key of dirtyRows.get(collection) ?? []) {
+        const row = (file[collection] as Record<string, unknown>)[key];
+        if (key > after && row && (!filter || values!.includes(lookupValue(row, filter.field) as string))) keys.add(key); else keys.delete(key);
+      }
+      return [...keys].sort().slice(0, limit);
+    });
+    latestAgentStateJournalReaders.set(file, (subject) => {
+      const dirty = dirtyRows.get("agentStateJournal");
+      let best: AgentStateJournal | undefined;
+      for (const key of dirty ?? []) {
+        const row = file.agentStateJournal[key];
+        if (row && row.subject === subject && isLaterJournalRowInWriteOrder(row, best)) best = row;
+      }
+      if (reorderedCollections.has("agentStateJournal")) {
+        for (const row of Object.values(file.agentStateJournal)) {
+          if (row.subject === subject && isLaterJournalRowInWriteOrder(row, best)) best = row;
+        }
+        return best;
+      }
+      const rows = this.db.query<{ row_key: string; value_json: string }, [string, number]>(`
+        SELECT row_key, value_json FROM registry_rows
+        WHERE collection='agentStateJournal' AND json_extract(value_json,'$.subject')=?
+        ORDER BY json_extract(value_json,'$.at') DESC, row_order DESC
+        LIMIT ?
+      `).all(subject, 1 + (dirty?.size ?? 0));
+      for (const candidate of rows) {
+        if (dirty?.has(candidate.row_key)) continue;
+        const parsed = parseSqliteJson(candidate.value_json, this.db) as AgentStateJournal;
+        // A dirty row written in the current transaction is newer in write order
+        // than any previously persisted SQLite row with the same `at`.
+        if (!best || parsed.at > best.at) best = parsed;
+        break;
+      }
+      return best;
+    });
+    openDeliveryReaders.set(file, (conversationId, states, after, limit) => {
+      const dirty = dirtyRows.get("heldDeliveries");
+      const keys = new Set([...new Set(states)].flatMap(state => {
+        // Removed/changed candidates cannot hide the next persisted match.
+        const { sql, values } = openDeliverySelection(conversationId, state, after, limit + (dirty?.size ?? 0));
+        return this.db.query<{ row_key: string }, (string | number)[]>(sql).all(...values).map(row => row.row_key);
+      }));
+      for (const key of dirty ?? []) {
+        const row = file.heldDeliveries[key];
+        if (key > after && row && row.conversationId === conversationId && states.includes(row.state)) keys.add(key);
+        else keys.delete(key);
+      }
+      return [...keys].sort().slice(0, limit);
+    });
+    deliveryPredecessorReaders.set(file, (identities, delivery) => {
+      const dirty = dirtyRows.get("heldDeliveries");
+      for (const key of dirty ?? []) {
+        const row = file.heldDeliveries[key];
+        if (row && row.id !== delivery.id && row.state === "assigned" && row.generationId === delivery.generationId
+          && identities.includes(row.conversationId) && compareDeliveryAdmission(row, delivery) < 0) return true;
+      }
+      for (const identity of identities) for (const { sql, values } of deliveryPredecessorSelections(identity, delivery)) {
+        const statement = this.db.prepare<Admission & { row_key: string; admissionSeq: number | undefined }, (string | number)[]>(sql);
+        try {
+          for (const row of statement.iterate(...values)) {
+            if (dirty?.has(row.row_key) || row.id === delivery.id) continue;
+            if (compareDeliveryAdmission({ ...row, admissionSeq: row.admissionSeq ?? undefined }, delivery) < 0) return true;
+          }
+        } finally { statement.finalize(); }
+      }
+      return false;
+    });
+    structuredProcessReaders.set(file, pids => {
+      // A writer may already have installed another process in this view.
+      // Refuse vacancy while entry changes have yet to reach the index.
+      if (dirtyRows.get("entries")?.size || reorderedCollections.has("entries")) return true;
+      const occupied = this.db.query<{ present: number }, [number, number]>(`
+        SELECT 1 AS present FROM registry_rows
+          WHERE collection='entries' AND json_extract(value_json,'$.structuredHost.process.pid')=?
+        UNION ALL
+        SELECT 1 AS present FROM registry_rows
+          WHERE collection='entries' AND json_extract(value_json,'$.structuredHost.exitProcess.pid')=?
+            AND (json_extract(value_json,'$.structuredHost.scope.unit') IS NOT NULL
+              OR json_extract(value_json,'$.structuredHost.memory.unit') IS NOT NULL)
+        LIMIT 1`);
+      return pids.some(pid => occupied.get(pid, pid) !== null);
+    });
     boundedReaders.set(file, (collection, filters, limit) => this.matchingRowKeysBounded(collection, filters, limit));
     keyedReaders.set(file, (collection, field, value) => {
       const values = typeof value === "string" ? [value] : value;
       if (values.length === 0) return [];
       if (reorderedCollections.has(collection)) return Object.entries(file[collection])
         .filter(([, row]) => values.includes(lookupValue(row, field) as string)).map(([key]) => key);
-      const keys = new Set(this.matchingRowKeys(collection, field, values));
+      const exactSpawnAttempt = trackMutations && collection === "receipts" && field === "clientAttemptId";
+      const keys = new Set(this.matchingRowKeys(collection, field, values, exactSpawnAttempt));
+      if (exactSpawnAttempt) {
+        // The index supplies candidates. The stored receipt carries the full key.
+        for (const key of keys) {
+          const attempt = file.receipts[key]?.clientAttemptId;
+          if (typeof attempt !== "string" || !values.includes(attempt)) keys.delete(key);
+        }
+      }
       for (const key of dirtyRows.get(collection) ?? []) {
         const row = (file[collection] as Record<string, unknown>)[key];
         if (values.includes(lookupValue(row, field) as string)) keys.add(key); else keys.delete(key);
@@ -4797,24 +7729,26 @@ export class SqliteAgentRegistryStore {
         const baseline = new Map<string, string | null>();
         if (!trackMutations) {
           const storedValue = {} as typeof value;
-          const storedRows = this.db.query<Pick<StoredRow, "row_key" | "value_json">, [string]>(
-            `SELECT row_key, value_json FROM ${this.recordsSource} WHERE collection = ? ORDER BY row_order`,
-          ).all(collection);
-          this.onRowPayloadRead?.(collection, storedRows.length);
-          for (const row of storedRows) {
-            const parsed = this.parseRow(collection, row.row_key, row.value_json, useRowCache);
-            (storedValue as Record<string, unknown>)[row.row_key] = trackMutations
-              ? structuredClone(parsed)
-              : parsed;
-            if (trackMutations) baseline.set(row.row_key, row.value_json);
-          }
+          // With no cold mappings, the collection-order index can stream the hot table directly.
+          const source = this.changesReady && !this.coldKeys.size ? "registry_rows" : this.recordsSource;
+          const statement = this.db.prepare<Pick<StoredRow, "row_key" | "value_json">, [string]>(
+            `SELECT row_key, value_json FROM ${source} WHERE collection = ? ORDER BY row_order`);
+          const storedKeys = useRowCache ? new Set<string>() : undefined;
+          try {
+            for (const batch of payloadBatches(statement.iterate(collection))) {
+              this.onRowPayloadRead?.(collection, batch.length);
+              for (const row of batch) {
+                (storedValue as Record<string, unknown>)[row.row_key] = this.parseRow(collection, row.row_key, row.value_json, useRowCache);
+                storedKeys?.add(row.row_key);
+              }
+            }
+          } finally { statement.finalize(); }
           /* Every stored row is cached by now, so a larger cache holds rows
              this complete read proved gone. Without this a deleted row's parsed
              JSON stayed in the process for its lifetime. */
           const parsedRows = useRowCache ? this.rowCache.get(collection) : undefined;
-          if (parsedRows && parsedRows.size > storedRows.length) {
-            const stored = new Set(storedRows.map((row) => row.row_key));
-            for (const key of parsedRows.keys()) if (!stored.has(key)) parsedRows.delete(key);
+          if (parsedRows && storedKeys && parsedRows.size > storedKeys.size) {
+            for (const key of parsedRows.keys()) if (!storedKeys.has(key)) parsedRows.delete(key);
           }
           const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
           input[collection] = storedValue;
@@ -4899,7 +7833,9 @@ export class SqliteAgentRegistryStore {
               const stored = readBaseline(key);
               if (stored === null && collection !== "deliveryOperationOwners") return undefined;
               const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
-              input[collection] = stored === null ? {} : { [key]: structuredClone(this.parseRow(collection, key, stored, useRowCache)) };
+              // Uncached parses already belong to this read; cached rows must stay isolated.
+              const parsed = stored === null ? undefined : this.parseRow(collection, key, stored, useRowCache);
+              input[collection] = stored === null ? {} : { [key]: useRowCache ? structuredClone(parsed) : parsed };
               if (stored === null && collection === "deliveryOperationOwners") {
                 const delivery = registryRowsMatching(file, "heldDeliveries", "command.operationId", key)[0];
                 if (!delivery) return undefined;
@@ -4924,12 +7860,13 @@ export class SqliteAgentRegistryStore {
             const unloaded: Record<string, unknown> = {};
             for (const row of stored) {
               if (!Object.hasOwn(rows, row.row_key) && !deleted.has(row.row_key)) {
-                unloaded[row.row_key] = structuredClone(this.parseRow(
+                const parsed = this.parseRow(
                   collection,
                   row.row_key,
                   row.value_json,
                   useRowCache,
-                ));
+                );
+                unloaded[row.row_key] = useRowCache ? structuredClone(parsed) : parsed;
               }
             }
             const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
@@ -5058,22 +7995,97 @@ export class SqliteAgentRegistryStore {
         },
       });
     }
+    const antigravityLoaded = new Map<string, AgentProjection | undefined>();
+    const antigravityBaseline = new Map<string, string>();
+    const antigravityDirty = new Map<string, AgentProjection | null>();
+    const antigravityStatesHandle: AntigravityAgentStatesMutable = {
+      get: (subject: string) => {
+        if (antigravityDirty.has(subject)) return antigravityDirty.get(subject) ?? undefined;
+        if (antigravityLoaded.has(subject)) return antigravityLoaded.get(subject);
+        const valueJson = this.readAntigravityAgentStateBySubjectInTransaction(subject);
+        if (valueJson === null) {
+          antigravityLoaded.set(subject, undefined);
+          return undefined;
+        }
+        if (trackMutations) antigravityBaseline.set(subject, valueJson);
+        const parsed = parseSqliteJson(valueJson, this.db) as AgentProjection;
+        antigravityLoaded.set(subject, parsed);
+        return parsed;
+      },
+      page: (after: string, limit: number) => {
+        if (limit <= 0) return [];
+        const combined = new Map<string, AgentProjection>();
+        const storedRows = this.readAntigravityAgentStatesPageInTransaction(after, limit + antigravityDirty.size);
+        for (const [subject, valueJson] of storedRows) {
+          if (antigravityDirty.has(subject)) continue;
+          let parsed = antigravityLoaded.get(subject);
+          if (parsed === undefined && !antigravityLoaded.has(subject)) {
+            if (trackMutations) antigravityBaseline.set(subject, valueJson);
+            parsed = parseSqliteJson(valueJson, this.db) as AgentProjection;
+            antigravityLoaded.set(subject, parsed);
+          }
+          if (parsed) combined.set(subject, parsed);
+        }
+        for (const [subject, value] of antigravityDirty) {
+          if (value !== null && subject > after) combined.set(subject, value);
+        }
+        return [...combined.entries()]
+          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+          .slice(0, limit);
+      },
+      set: (subject: string, projection: AgentProjection) => {
+        if (trackMutations && !antigravityBaseline.has(subject) && !antigravityLoaded.has(subject)) {
+          const existingJson = this.readAntigravityAgentStateBySubjectInTransaction(subject);
+          if (existingJson !== null) antigravityBaseline.set(subject, existingJson);
+        }
+        antigravityDirty.set(subject, projection);
+      },
+      delete: (subject: string) => {
+        if (trackMutations && !antigravityBaseline.has(subject) && !antigravityLoaded.has(subject)) {
+          const existingJson = this.readAntigravityAgentStateBySubjectInTransaction(subject);
+          if (existingJson !== null) antigravityBaseline.set(subject, existingJson);
+        }
+        antigravityDirty.set(subject, null);
+      },
+    };
+    Object.defineProperty(file, ANTIGRAVITY_AGENT_STATES_ACCESS, {
+      configurable: true,
+      enumerable: false,
+      value: antigravityStatesHandle,
+    });
     return {
       file,
       revision,
       changes: () => {
-        const changes: RegistryChanges = { rows: new Map(), meta: new Set(), order: new Set() };
+        const changes: RegistryChanges = { rows: new Map(), meta: new Set(), order: new Set(), antigravityStates: new Map() };
         for (const [collection, value] of loadedCollections) {
           const baseline = baselineCollections.get(collection)!;
           const current = value as Record<string, unknown>;
           const candidates = reorderedCollections.has(collection)
             ? new Set([...baseline.keys(), ...Object.keys(current)])
             : dirtyRows.get(collection)!;
-          const changed = new Set([...candidates].filter((key) => {
-            if (!Object.hasOwn(current, key)) return baseline.has(key);
+          const changed = new Map<string, string | null>();
+          for (const key of candidates) {
             const previous = baseline.get(key);
-            return previous === undefined || JSON.stringify(current[key]) !== previous;
-          }));
+            if (!Object.hasOwn(current, key)) {
+              if (baseline.has(key)) changed.set(key, null);
+              continue;
+            }
+            const row = current[key];
+            let json = JSON.stringify(collection === "entries" || collection === "conversations"
+              ? rowForStorage(collection, row)
+              : row);
+            if (json === previous) continue;
+            if (collection === "agentStateMetrics") {
+              json = JSON.stringify(agentStateMetricsForStorage(row as AgentStateMetricsRow));
+              // Keep the original payload when only the in-memory counter
+              // or the representation of a zero bucket changed.
+              if (json === previous || previous != null && json === JSON.stringify(agentStateMetricsForStorage(
+                parseSqliteJson(previous, this.db) as AgentStateMetricsRow,
+              ))) continue;
+            }
+            changed.set(key, json);
+          }
           if (changed.size > 0) changes.rows.set(collection, changed);
           if (reorderedCollections.has(collection)) {
             changes.order.add(collection);
@@ -5081,6 +8093,15 @@ export class SqliteAgentRegistryStore {
         }
         for (const [field, value] of loadedMeta) {
           if (!isDeepStrictEqual(baselineMeta.get(field), value)) changes.meta.add(field);
+        }
+        for (const [subject, value] of antigravityDirty) {
+          const previous = antigravityBaseline.get(subject);
+          if (value === null) {
+            if (previous !== undefined) changes.antigravityStates.set(subject, null);
+            continue;
+          }
+          const json = JSON.stringify(value);
+          if (json !== previous) changes.antigravityStates.set(subject, json);
         }
         return changes;
       },
@@ -5093,7 +8114,7 @@ export class SqliteAgentRegistryStore {
     valueJson: string,
     useCache: boolean,
   ): unknown {
-    if (!useCache || this.coldKeys.has(grantDecisionKey(collection,key))) {
+    if (!useCache || this.options.retainRowParses === false || this.coldKeys.has(grantDecisionKey(collection,key))) {
       this.onRowPayloadParse?.(collection, 1);
       return parseSqliteJson(valueJson, this.db);
     }
@@ -5104,14 +8125,13 @@ export class SqliteAgentRegistryStore {
     }
     const cached = collectionCache.get(key);
     if (cached?.valueJson === valueJson) return cached.parsed;
-    const parsed = parseSqliteJson(valueJson, this.db);
+    const parsed = cachedRowParse(parseSqliteJson(valueJson, this.db));
     this.onRowPayloadParse?.(collection, 1);
-    collectionCache.set(key, { valueJson, parsed });
+    collectionCache.set(key, { valueJson, parsed, written: ++rowCacheWrites });
     return parsed;
   }
 
   private updateCachesAfterCommit(
-    file: RegistryFile,
     changes: RegistryChanges,
     revision: number,
     stamps: { before: string; after: string },
@@ -5119,16 +8139,14 @@ export class SqliteAgentRegistryStore {
     // Both local and external writers use the same durable delta on the next
     // read. Never advance the snapshot cursor past an interleaved writer.
     this.refreshGrantDecisions(revision,stamps.after);
-    for (const [collection,keys] of changes.rows) {
+    for (const [collection, rows] of changes.rows) {
       const cache = this.rowCache.get(collection);
-      const rows = file[collection] as Record<string, unknown>;
-      for (const key of keys) {
-        const valueJson = Object.hasOwn(rows,key) ? JSON.stringify(rows[key]) : null;
+      for (const [key, valueJson] of rows) {
         this.localRows.delete(grantDecisionKey(collection,key));
         this.localRows.set(grantDecisionKey(collection,key),{ dataVersion: stamps.after.split(":")[0]!,valueJson });
         while (this.localRows.size > 128) this.localRows.delete(this.localRows.keys().next().value!);
         if (valueJson === null) { cache?.delete(key); continue; }
-        cache?.set(key,{ valueJson,parsed: parseSqliteJson(valueJson, this.db) });
+        cache?.set(key,{ valueJson,parsed: cachedRowParse(parseSqliteJson(valueJson, this.db)),written: ++rowCacheWrites });
       }
     }
   }
@@ -5199,7 +8217,7 @@ export class SqliteAgentRegistryStore {
     if (!this.grantJournalReady) { this.grantDecisions = null; return; }
     const first = this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq), 0) AS seq FROM registry_grant_changes").get()!.seq;
     if (first > previous.changeId + 1) { this.grantDecisions = null; return; }
-    const changed = this.db.query<{ seq: number; collection: RowCollection; row_key: string }, [number]>(
+    const changed = this.stepStatement<{ seq: number; collection: RowCollection; row_key: string }, [number]>(
       "SELECT seq, collection, row_key FROM registry_grant_changes WHERE seq > ? ORDER BY seq",
     ).iterate(previous.changeId);
     const rows = previous.rows;
@@ -5272,9 +8290,12 @@ export class SqliteAgentRegistryStore {
     if (this.changesReady) this.db.exec("DELETE FROM registry_cold");
     for (const collection of ROW_COLLECTIONS) {
       for (const [order, [key, value]] of Object.entries(file[collection]).entries()) {
-        this.upsertRow(collection, key, value, order);
+        this.upsertRow(collection, key, JSON.stringify(rowForStorage(collection, value)), order);
       }
     }
+    this.syncAntigravityJsonStatesInTransaction(
+      (file as RegistryFile & { [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection> })[ANTIGRAVITY_JSON_STATES],
+    );
     for (const field of META_FIELDS) this.setMeta(field, JSON.stringify(file[field]));
     this.setMeta("revision", String(revision));
   }
@@ -5291,10 +8312,13 @@ export class SqliteAgentRegistryStore {
           continue;
         }
         if (key in previous && isDeepStrictEqual(previous[key], next[key])) continue;
-        this.upsertRow(collection, key, next[key]);
+        this.upsertRow(collection, key, JSON.stringify(rowForStorage(collection, next[key])));
       }
       this.persistRowOrder(collection, Object.keys(next));
     }
+    this.syncAntigravityJsonStatesInTransaction(
+      (after as RegistryFile & { [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection> })[ANTIGRAVITY_JSON_STATES],
+    );
     for (const field of META_FIELDS) {
       if (isDeepStrictEqual(before[field], after[field])) continue;
       this.setMeta(field, JSON.stringify(after[field]));
@@ -5302,13 +8326,186 @@ export class SqliteAgentRegistryStore {
     this.setMeta("revision", String(revision));
   }
 
+  /** Reads all persisted Antigravity projections for JSON `dual-write` recovery
+   * when an older release rewrote `agent-registry.json` without top-level
+   * `antigravityAgentStates`. Not called on SQLite hot paths. */
+  readAllAntigravityAgentStates(): Record<string, AgentProjection> {
+    try {
+      if (!this.antigravityAgentStatesTableExists()) return {};
+      const rows = this.db.query<{ subject: string; value_json: string }, []>(
+        "SELECT subject, value_json FROM registry_antigravity_agent_states ORDER BY subject",
+      ).all();
+      const out: Record<string, AgentProjection> = {};
+      for (const row of rows) {
+        out[row.subject] = parseSqliteJson(row.value_json, this.db) as AgentProjection;
+      }
+      return out;
+    } catch {
+      this.antigravityStatesTableReady = undefined;
+      return {};
+    }
+  }
+
+  /** Idempotently converts historical Antigravity `entries` and `conversations`
+   * written with a string `accountId` into `{ accountId: null, antigravityAccountId }`
+   * so rollback to prior 3-engine releases (which index `quotaObservations[engine][accountId]`)
+   * never throws HTTP 500 even for conversations created before this change.
+   * Performs zero write locks when no legacy Antigravity rows exist. */
+  private migrateLegacyAntigravityAccountIds(): void {
+    const tables: Array<"registry_rows" | "registry_archive"> = this.changesReady
+      ? ["registry_rows", "registry_archive"]
+      : ["registry_rows"];
+    const findPending = (table: "registry_rows" | "registry_archive"): Array<{ collection: "entries" | "conversations"; row_key: string; nextJson: string }> => {
+      const candidates = this.db.query<{ collection: "entries" | "conversations"; row_key: string; value_json: string }, []>(`
+        SELECT collection, row_key, value_json FROM ${table}
+        WHERE (collection = 'entries' AND row_key LIKE 'antigravity:%')
+           OR (collection = 'conversations' AND value_json LIKE '%"antigravity"%')
+      `).all();
+      const updates: Array<{ collection: "entries" | "conversations"; row_key: string; nextJson: string }> = [];
+      for (const row of candidates) {
+        let parsed: unknown;
+        try { parsed = parseSqliteJson(row.value_json, this.db); } catch { continue; }
+        const converted = rowForStorage(row.collection, parsed);
+        if (converted === parsed) continue;
+        const nextJson = JSON.stringify(converted);
+        if (nextJson !== row.value_json) {
+          updates.push({ collection: row.collection, row_key: row.row_key, nextJson });
+        }
+      }
+      return updates;
+    };
+
+    try {
+      let anyPending = false;
+      for (const table of tables) {
+        if (findPending(table).length > 0) { anyPending = true; break; }
+      }
+      if (!anyPending) return;
+      beginRegistryTransaction(this.db, true);
+      try {
+        let updated = 0;
+        for (const table of tables) {
+          const pending = findPending(table);
+          if (pending.length === 0) continue;
+          const stmt = this.db.query(`UPDATE ${table} SET value_json = ? WHERE collection = ? AND row_key = ?`);
+          for (const item of pending) {
+            stmt.run(item.nextJson, item.collection, item.row_key);
+            this.rowCache.get(item.collection)?.delete(item.row_key);
+            this.localRows.delete(grantDecisionKey(item.collection, item.row_key));
+            updated += 1;
+          }
+        }
+        this.db.exec("COMMIT");
+        if (updated > 0) this.readOnlyCache = null;
+      } catch (error) {
+        try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
+        throw error;
+      }
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === "SQLITE_READONLY" || code === "SQLITE_READONLY_DBMOVED") return;
+      throw error;
+    }
+  }
+
+  private antigravityAgentStatesTableExists(): boolean {
+    if (this.antigravityStatesTableReady === true) return true;
+    const exists = this.db.query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'registry_antigravity_agent_states'",
+    ).get();
+    if (!exists) return false;
+    this.antigravityStatesTableReady = true;
+    return true;
+  }
+
+  private ensureAntigravityAgentStatesTable(): void {
+    if (this.antigravityStatesTableReady) return;
+    this.db.exec(`CREATE TABLE IF NOT EXISTS registry_antigravity_agent_states (
+      subject TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL
+    )`);
+    this.antigravityStatesTableReady = true;
+  }
+
+  private syncAntigravityJsonStatesInTransaction(states: Record<string, AgentProjection> | undefined): void {
+    // Only synchronize when the caller explicitly carries a JSON projection map;
+    // `undefined` means a file read without `antigravityAgentStates` (e.g. after
+    // an older release rewrote `agent-registry.json`), which must never wipe the
+    // preserved SQLite projection rows.
+    if (states === undefined) return;
+    const entries = Object.entries(states);
+    if (entries.length === 0) {
+      if (this.antigravityAgentStatesTableExists()) {
+        this.db.exec("DELETE FROM registry_antigravity_agent_states");
+      }
+      return;
+    }
+    this.ensureAntigravityAgentStatesTable();
+    const existing = new Set(
+      this.db.query<{ subject: string }, []>("SELECT subject FROM registry_antigravity_agent_states").all().map((row) => row.subject),
+    );
+    const keep = new Set<string>();
+    for (const [subject, projection] of entries) {
+      keep.add(subject);
+      this.db.query(`
+        INSERT INTO registry_antigravity_agent_states(subject, value_json) VALUES (?, ?)
+        ON CONFLICT(subject) DO UPDATE SET value_json = excluded.value_json
+      `).run(subject, JSON.stringify(projection));
+    }
+    for (const subject of existing) {
+      if (!keep.has(subject)) {
+        this.db.query("DELETE FROM registry_antigravity_agent_states WHERE subject = ?").run(subject);
+      }
+    }
+  }
+
+  private readAntigravityAgentStateBySubjectInTransaction(subject: string): string | null {
+    try {
+      if (!this.antigravityAgentStatesTableExists()) return null;
+      return this.db.query<{ value_json: string }, [string]>(
+        "SELECT value_json FROM registry_antigravity_agent_states WHERE subject = ? LIMIT 1",
+      ).get(subject)?.value_json ?? null;
+    } catch (error) {
+      this.antigravityStatesTableReady = undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("no such table")) return null;
+      throw error;
+    }
+  }
+
+  private readAntigravityAgentStatesPageInTransaction(after: string, limit: number): Array<[string, string]> {
+    try {
+      if (limit <= 0 || !this.antigravityAgentStatesTableExists()) return [];
+      return this.db.query<{ subject: string; value_json: string }, [string, number]>(
+        "SELECT subject, value_json FROM registry_antigravity_agent_states WHERE subject > ? ORDER BY subject LIMIT ?",
+      ).all(after, limit).map((row) => [row.subject, row.value_json]);
+    } catch (error) {
+      this.antigravityStatesTableReady = undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("no such table")) return [];
+      throw error;
+    }
+  }
+
   private persistChanges(file: DecidedRegistryFile, changes: RegistryChanges, revision: number): void {
     this.assertDecided(file);
-    for (const [collection, keys] of changes.rows) {
-      const rows = file[collection] as Record<string, unknown>;
-      for (const key of keys) {
-        if (key in rows) this.upsertRow(collection, key, rows[key]);
-        else this.deleteRow(collection,key);
+    for (const [collection, rows] of changes.rows) {
+      for (const [key, valueJson] of rows) {
+        if (valueJson === null) this.deleteRow(collection, key);
+        else this.upsertRow(collection, key, valueJson);
+      }
+    }
+    if (changes.antigravityStates.size > 0) {
+      this.ensureAntigravityAgentStatesTable();
+      for (const [subject, valueJson] of changes.antigravityStates) {
+        if (valueJson === null) {
+          this.db.query("DELETE FROM registry_antigravity_agent_states WHERE subject = ?").run(subject);
+        } else {
+          this.db.query(`
+            INSERT INTO registry_antigravity_agent_states(subject, value_json) VALUES (?, ?)
+            ON CONFLICT(subject) DO UPDATE SET value_json = excluded.value_json
+          `).run(subject, valueJson);
+        }
       }
     }
     for (const collection of changes.order) this.persistRowOrder(collection, Object.keys(file[collection]));
@@ -5334,14 +8531,19 @@ export class SqliteAgentRegistryStore {
     if (collection === "conversations") this.db.query("DELETE FROM registry_conversation_paths WHERE conversation_id=?").run(key);
   }
 
-  private upsertRow(collection: RowCollection, key: string, value: unknown, order?: number): void {
+  private upsertRow(collection: RowCollection, key: string, valueJson: string, order?: number): void {
     if (order !== undefined) {
       this.db.query(`
         INSERT INTO registry_rows(collection, row_key, value_json, row_order) VALUES (?, ?, ?, ?)
         ON CONFLICT(collection, row_key) DO UPDATE SET value_json = excluded.value_json, row_order = excluded.row_order
-      `).run(collection, key, JSON.stringify(value), order);
+      `).run(collection, key, valueJson, order);
       return;
     }
+    // Existing rows, including the compatibility copy of archived rows,
+    // retain their position. Their update triggers promote cold payloads.
+    // Skip the archive and ordering lookups on this common write path.
+    if (this.db.query("UPDATE registry_rows SET value_json=? WHERE collection=? AND row_key=?")
+      .run(valueJson, collection, key).changes) return;
     /* The next position comes from the two order indexes. Aggregating over
        registry_records expanded every cold row of the collection on each
        insert, under the writer lock (#2761). */
@@ -5352,7 +8554,7 @@ export class SqliteAgentRegistryStore {
       SELECT ?1, ?2, ?3, COALESCE((SELECT row_order FROM ${this.recordsSource} WHERE collection=?4 AND row_key=?5),
         MAX(COALESCE((SELECT MAX(row_order) FROM registry_rows WHERE collection=?6),-1), COALESCE(${archived},-1)) + 1) WHERE true
       ON CONFLICT(collection, row_key) DO UPDATE SET value_json = excluded.value_json
-    `).run(collection, key, JSON.stringify(value), collection, key, collection);
+    `).run(collection, key, valueJson, collection, key, collection);
   }
 
   private persistRowOrder(collection: RowCollection, keys: string[]): void {
@@ -5366,17 +8568,17 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** Names the stored database as this connection sees it, in two O(1)
+  /** Names the stored database as this connection sees it, in O(1)
       counters: `data_version` moves on every commit by any other connection,
       in this process or another, whatever it wrote and whether or not it
       advanced the revision; `total_changes()` moves on every row this
-      connection writes, including writes a rollback discarded. Read inside a
-      transaction, it is fixed for the transaction's snapshot. */
+      connection writes, including writes a rollback discarded. The schema
+      version also fences the logical journal proof across schema edits. */
   private storeStamp(): string {
-    const stamp = this.db.query<{ dataVersion: number; changes: number }, []>(
-      "SELECT (SELECT data_version FROM pragma_data_version) AS dataVersion, total_changes() AS changes",
+    const stamp = this.db.query<{ dataVersion: number; changes: number; schema: number }, []>(
+      "SELECT (SELECT data_version FROM pragma_data_version) AS dataVersion, total_changes() AS changes, (SELECT schema_version FROM pragma_schema_version) AS schema",
     ).get()!;
-    return `${stamp.dataVersion}:${stamp.changes}`;
+    return `${stamp.dataVersion}:${stamp.changes}:${stamp.schema}`;
   }
 
   /** Runs a startup migration as one immediate transaction, one statement

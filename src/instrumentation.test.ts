@@ -539,6 +539,65 @@ test("automatic host retirement starts with the release that owns traffic, not w
   expect(started).toEqual(["pipelines", "host-retirement"]);
 });
 
+test("switching account migration off keeps the held-delivery drain and loads no account controller", async () => {
+  /* 2026-12-16: the switch took the account controller's held-delivery pass
+     with it, and that pass was the only thing claiming a send its own request
+     left assigned. Every later send to one idle, deliverable seat then waited
+     behind it and was fenced at its settlement deadline. */
+  const started: string[] = [];
+  const loaders = {
+    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
+    loadAccountMigrationController: async () => {
+      started.push("account-loaded");
+      return { startAccountMigrationController: async () => { started.push("account"); } };
+    },
+    loadHeldDeliveryDrain: async () => ({ startHeldDeliveryDrain: async () => { started.push("held-delivery-drain"); } }),
+    loadAccountQuotaObserver: async () => ({ startAccountQuotaObserver: () => { started.push("quota-observer"); } }),
+  };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual(["pipelines", "held-delivery-drain", "quota-observer"]);
+
+  // With the controller on, its own pass drains and starts the quota sidecar itself.
+  started.length = 0;
+  await startCurrentReleaseControllers({}, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual(["pipelines", "account-loaded", "account"]);
+});
+
+test("switching account migration off keeps every account's usage readings on their cadence", async () => {
+  /* 2026-12-15 to 12-19: the switch was set to stop automatic account
+     switching and it also stopped the quota sidecar, the only loop that read
+     every account. Each Claude account's limits history then ended; only the
+     account the footer read was sampled, until it too stopped answering. */
+  const started: string[] = [];
+  const loaders = {
+    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+    loadAccountQuotaObserver: async () => ({ startAccountQuotaObserver: () => { started.push("quota-observer"); } }),
+  };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual(["quota-observer"]);
+
+  // A capture or performance harness that asks for no provider probes gets none.
+  started.length = 0;
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1", LLV_ACCOUNT_QUOTA_DISABLED: "1" }, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual([]);
+
+  // A failed observer load leaves the rest of startup running.
+  const failing = { ...loaders, loadAccountQuotaObserver: async () => { throw new Error("observer module unavailable"); } };
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    started.length = 0;
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, failing);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(started).toEqual([]);
+    expect(logged.mock.calls.some(call => String(call[0]).includes("[account quota] observer start failed"))).toBeTrue();
+  } finally { logged.mockRestore(); }
+});
+
 test("the seat tick starts with the release that owns traffic — one clock, one process", async () => {
   /* #1245: the thing that drove orchestrator sessions was a prompt an agent
      scheduled for itself, so it died with the session and every rotation
@@ -1144,31 +1203,36 @@ test("the role mapping retirement pass runs with the serving release, first, and
   expect(started).toEqual(["pipelines"]);
 });
 
-test("release readiness waits for board preparation and stays refused on failure", async () => {
+test("release readiness waits for essential activation and stays refused on failure", async () => {
   for (const fail of [false, true]) {
     let release!: () => void;
+    let entered!: () => void;
     let ready = false;
     const held = new Promise<void>(resolve => { release = resolve; });
+    const enteredControllers = new Promise<void>(resolve => { entered = resolve; });
     const activation = completeViewerRuntimeActivation({
       initializeOperatorCapability: async () => undefined,
       publishHotStateActivation: () => undefined,
       startStructuredHosts: null,
-      startControllers: async () => undefined,
-      prepareBoard: async () => { await held; if (fail) throw new Error("fixture board unavailable"); },
+      startControllers: async () => {
+        entered();
+        await held;
+        if (fail) throw new Error("fixture controller unavailable");
+      },
       publishViewerReleaseReady: () => { ready = true; },
     });
     const settled = activation.then(() => null, error => error);
-    await Bun.sleep(10);
+    await enteredControllers;
     expect(ready).toBe(false);
     release();
     const error = await settled;
     expect(ready).toBe(!fail);
-    if (fail) expect(error.message).toContain("board unavailable");
+    if (fail) expect(error.message).toContain("controller unavailable");
     else expect(error).toBeNull();
   }
 });
 
-test("saved-board readiness precedes attention refinement and retirement still awaits it", async () => {
+test("release readiness precedes board refinement and retirement still awaits it", async () => {
   const { createViewerStartupBarrier } = await import("@/lib/viewerInstrumentation");
   const barrier = createViewerStartupBarrier(new AbortController());
   let finish!: () => void;
@@ -1179,12 +1243,11 @@ test("saved-board readiness precedes attention refinement and retirement still a
     initializeOperatorCapability: async () => undefined,
     publishHotStateActivation: () => undefined,
     startStructuredHosts: null,
-    prepareBoard: async () => { events.push("saved-board"); },
     startControllers: async () => undefined,
     publishViewerReleaseReady: () => { events.push("ready"); },
     refineBoard: () => barrier.run(async () => { events.push("refine"); await held; }),
   });
-  expect(events).toEqual(["saved-board", "ready", "refine"]);
+  expect(events).toEqual(["ready", "refine"]);
   const retirement = barrier.quiesce(new Error("retired")).then(() => { retired = true; });
   await Promise.resolve();
   expect(retired).toBe(false);

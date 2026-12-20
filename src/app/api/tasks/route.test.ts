@@ -61,6 +61,8 @@ test("GET derives pipelineIds including closed history and filters stale task id
   const body = await response.json() as { tasks: Array<BoardTask & { pipelineIds: string[] }> };
 
   expect(body.tasks).toEqual([{ ...task, pipelineIds: [pipeline.id] }]);
+  const single = await route.GET(new NextRequest("http://localhost/api/tasks?id=task-read-1"));
+  expect(await single.json()).toEqual(body);
   /* The read model is derived per answer; neither store is written with it. */
   expect((loadTasks()[0] as BoardTask & { pipelineIds?: string[] }).pipelineIds).toBeUndefined();
   expect((loadPipelines()[0] as Pipeline).taskIds).toEqual([task.id, "deleted-task"]);
@@ -81,12 +83,17 @@ test("GET answers from the shared frozen list without writing into it, and a wri
   const read = async (url: string) => (await (await route.GET(new NextRequest(url))).json()) as { tasks: Array<BoardTask & { pipelineIds: string[] }> };
   const first = await read("http://localhost/api/tasks?project=viewer");
   expect(first.tasks.map((task) => [task.id, task.pipelineIds])).toEqual([["shared-1", []]]);
+  expect(await read("http://localhost/api/tasks?id=shared-1")).toEqual(first);
+  expect((await read("http://localhost/api/tasks?id=missing")).tasks).toEqual([]);
+  expect((await read("http://localhost/api/tasks?id=shared-2&project=viewer")).tasks).toEqual([]);
+  expect((await read("http://localhost/api/tasks?id=shared-1&status=done")).tasks).toEqual([]);
   expect(loadTasksForList()).toBe(shared);
   expect(JSON.stringify(loadTasksForList())).toBe(snapshot);
 
   mutateTasks((current) => ({ tasks: current.map((task) => task.id === "shared-1" ? { ...task, text: "Written between reads" } : task), result: null }));
   const second = await read("http://localhost/api/tasks?project=viewer");
   expect(second.tasks[0]?.text).toBe("Written between reads");
+  expect(await read("http://localhost/api/tasks?id=shared-1")).toEqual(second);
   expect(shared[0]?.text).toBe("Shared shared-1");
 });
 
@@ -120,7 +127,7 @@ test("REST creates, patches, lists and undoes a hold without changing another hi
   const createdResponse = await route.POST(new NextRequest("http://localhost/api/tasks", { method: "POST", headers: { "content-type": "application/json", host: "localhost" }, body: JSON.stringify({ project: "motion-fixture", text: "Wait for capacity", placement: "unplaced", hold: { kind: "worker", note: "After a worker is free" } }) }));
   expect(createdResponse.status).toBe(200);
   const created = (await createdResponse.json()).task as BoardTask & { revision: string };
-  expect(created.status).toBe("blocked");
+  expect(created.status).toBe("inbox");
   expect(created.hold?.kind).toBe("worker");
   const hidden: BoardTask = { ...created, id: "hidden-hold-fixture", text: "Hidden older work", hold: undefined, groupHidden: { at: created.createdAt, by: "operator", admitted: [] } };
   saveTasks([...loadTasks(), hidden]);
@@ -131,10 +138,16 @@ test("REST creates, patches, lists and undoes a hold without changing another hi
   expect(moved.hold).toBeUndefined();
   const restoredResponse = await send(moved, { status: "blocked", restoreHold: created.hold });
   expect(restoredResponse.status).toBe(200);
-  expect((await restoredResponse.json()).task.hold).toEqual(created.hold);
+  const restored = (await restoredResponse.json()).task;
+  expect(restored.hold).toEqual(created.hold);
+  expect(restored.status).toBe("inbox");
+  const editedResponse = await send(restored, { hold: { kind: "external", note: "I will check the prerequisite" } });
+  expect(editedResponse.status).toBe(200);
+  const edited = (await editedResponse.json()).task as BoardTask;
+  expect(edited).toMatchObject({ status: "inbox", hold: { kind: "external", by: "operator" } });
   const listed = await route.GET(new NextRequest("http://localhost/api/tasks"));
   const rows = (await listed.json()).tasks as BoardTask[];
-  expect(rows.find(row => row.id === created.id)?.hold).toEqual(created.hold);
+  expect(rows.find(row => row.id === created.id)?.hold).toEqual(edited.hold);
   expect(rows.find(row => row.id === hidden.id)?.hold).toBeUndefined();
   expect(rows.find(row => row.id === hidden.id)?.groupHidden).toEqual(hidden.groupHidden);
 });

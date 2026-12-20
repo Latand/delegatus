@@ -39,6 +39,22 @@ export function linkSeverity(code: string, localVouches: boolean | undefined): L
   return "error";
 }
 
+/** Codes a first sync ends with, once the link itself was made. */
+export const SYNC_ERRORS: ReadonlySet<string> = new Set(["malformed", "busy", "peer-failed", "local-busy", "local-failed", "sharing-changed"]);
+
+/** The sentence for a link proposal that could not be made or did not end in a link. */
+export function proposalErrorMessage(t: TFunction, error: string): string {
+  switch (error) {
+    case "peer-old": return t("links.proposeError.peerOld");
+    case "peer-not-ready": return t("links.proposeError.peerNotReady");
+    case "rate-limited": return t("links.proposeError.rateLimited");
+    case "cannot-share": return t("links.cannotShare");
+    case "interrupted": return t("links.proposeError.interrupted");
+    case "request-lost": return t("links.proposeError.requestLost");
+    default: return connectErrorMessage(t, error);
+  }
+}
+
 /** The sentence for a failed connect. An unknown code is named, never swallowed. */
 export function connectErrorMessage(t: TFunction, error: string): string {
   switch (error) {
@@ -72,11 +88,30 @@ export function requestErrorMessage(t: TFunction, error: string): string {
   return REQUEST_ANSWERS.includes(error) ? connectErrorMessage(t, error) : t("links.state.unavailable");
 }
 
-/** The sentence under a peer row. The raw code never stands alone. */
-export function peerErrorMessage(t: TFunction, error: string, name: string): string {
+/** The limit or field a board exchange failed, in words, with the field's own
+    name where there are no better ones. */
+export function syncLimitName(t: TFunction, detail: string | null | undefined): string {
+  if (!detail || detail === "peer-refusal") return t("links.syncLimit.unnamed");
+  if (detail === "reply-bytes") return t("links.syncLimit.replyBytes");
+  if (detail === "request-bytes") return t("links.syncLimit.requestBytes");
+  if (detail === "task-rows") return t("links.syncLimit.taskRows");
+  if (detail === "sync-calls") return t("links.syncLimit.syncCalls");
+  if (detail === "shared" || detail.startsWith("shared-")) return t("links.syncLimit.shared", { field: detail });
+  if (detail.startsWith("task-row.")) return t("links.syncLimit.taskRow", { field: detail.slice("task-row.".length) });
+  return t("links.syncLimit.field", { field: detail });
+}
+
+/** The sentence under a peer row. The raw code never stands alone. `grant` is
+    the accepting side, where the same code describes a request it served. */
+export function peerErrorMessage(t: TFunction, error: string, name: string, detail?: string | null, side: "peer" | "grant" = "peer"): string {
   switch (error) {
     case "revoked": return t("links.error.revoked");
-    case "malformed":
+    case "malformed": return t(side === "grant" ? "links.grantError.malformed" : "links.peerError.malformed", { name, limit: syncLimitName(t, detail) });
+    case "busy": return t(side === "grant" ? "links.grantError.busy" : "links.peerError.busy", { name });
+    case "local-busy": return t("links.peerError.localBusy");
+    case "peer-failed": return t(side === "grant" ? "links.grantError.failed" : "links.peerError.peerFailed", { name, cause: detail ?? "internal" });
+    case "local-failed": return t("links.peerError.localFailed", { cause: detail ?? "internal" });
+    case "sharing-changed": return t("links.peerError.sharingChanged", { name });
     case "not-delegatus":
     case "version": return t("links.peerError.version", { name });
     case "unreachable": return t("links.peerError.unreachable", { name });

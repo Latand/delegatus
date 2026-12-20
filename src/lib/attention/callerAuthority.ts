@@ -27,8 +27,7 @@ import { nativeCallerRefusal, type NativeCallerRefusal, type NativeCallerVerdict
 /** Every conversation the registry has a live host process id for. */
 export interface HostedConversation {
   conversationId: string;
-  /** Recorded host pids — the tmux-hosted agent, the structured host process,
-      or both across generations. */
+  /** Recorded host pids — the structured host process of each generation. */
   pids: readonly number[];
   /** The role stamped on the launch profile. `root` is the operator's own
       session; a preset id (`builder`, `reviewer`, …) is a worker; null is a
@@ -41,7 +40,10 @@ export interface AttentionCallerSources {
   ancestry(): readonly number[];
   capabilityPresented?(): boolean;
   nativeCaller?(): NativeCallerVerdict;
-  hosted(): readonly HostedConversation[];
+  /** The conversation from the snapshot that corroborated native admission. */
+  nativeConversation?(conversationId: string): HostedConversation | null;
+  /** Null when the available evidence cannot be resolved within its bound. */
+  hosted(): readonly HostedConversation[] | null;
   /** The conversation the root lineage currently names, when one is adopted. */
   rootConversationId(): string | null;
   /** The conversation named by the spawn capability the Viewer minted at
@@ -51,6 +53,10 @@ export interface AttentionCallerSources {
       change. Null when no capability is present or it resolves to nothing;
       the operator's own terminals are launched by nobody and carry none. */
   capabilityCallerConversationId?(): string | null;
+  /** The member behind an OAuth grant on the external MCP endpoint, when that
+      route made this call. Such a caller names no conversation and presents no
+      capability; the route verified the person. */
+  oauthMember?(): { memberId: string } | null;
 }
 
 export type AttentionCallerAuthority =
@@ -72,21 +78,25 @@ export type AttentionCallerAuthority =
  * native admission reason and the route to continue under a Delegatus host.
  */
 export function attentionCallerAuthority(sources: AttentionCallerSources): AttentionCallerAuthority {
+  /* A person acting through the external OAuth endpoint, as they act in the
+     UI: the operator's own authority with no conversation behind it. Their
+     workspace reach is applied by the workspace fence, never here. */
+  if (sources.oauthMember?.()) return { kind: "root", conversationId: null };
   const capabilityConversationId = sources.capabilityCallerConversationId?.() ?? null;
   if (sources.capabilityPresented?.() && !capabilityConversationId) {
     return { kind: "unidentified", admission: nativeCallerRefusal("capability-unresolved") };
   }
   const hosted = sources.hosted();
+  if (!hosted) return { kind: "unidentified", admission: nativeCallerRefusal("ancestry-ambiguous") };
 
-  const byPid = new Map<number, HostedConversation>();
+  const byPid = new Map<number, HostedConversation | null>();
   const byId = new Map<string, HostedConversation>();
   for (const conversation of hosted) {
     byId.set(conversation.conversationId, conversation);
     for (const pid of conversation.pids) {
-      /* First writer wins: the nearest generation to have claimed a pid is the
-         one hosting it, and a pid reused across conversations would otherwise
-         resolve to whichever happened to be enumerated last. */
-      if (!byPid.has(pid)) byPid.set(pid, conversation);
+      const prior = byPid.get(pid);
+      if (prior === undefined) byPid.set(pid, conversation);
+      else if (prior?.conversationId !== conversation.conversationId) byPid.set(pid, null);
     }
   }
 
@@ -96,6 +106,7 @@ export function attentionCallerAuthority(sources: AttentionCallerSources): Atten
   let pidMatch: HostedConversation | null = null;
   for (const pid of sources.ancestry()) {
     const candidate = byPid.get(pid);
+    if (candidate === null) return { kind: "unidentified", admission: nativeCallerRefusal("ancestry-ambiguous") };
     if (!candidate) continue;
     pidMatch = candidate;
     break;
@@ -121,7 +132,9 @@ export function attentionCallerAuthority(sources: AttentionCallerSources): Atten
   if (!conversation && sources.nativeCaller) {
     const native = sources.nativeCaller();
     if (native.kind === "refused") return { kind: "unidentified", admission: native };
-    conversation = byId.get(native.conversationId) ?? null;
+    conversation = sources.nativeConversation
+      ? sources.nativeConversation(native.conversationId)
+      : byId.get(native.conversationId) ?? null;
     evidence = { evidence: "native-session", nativeProof: native.proof };
   }
   if (!conversation) return { kind: "unidentified" };

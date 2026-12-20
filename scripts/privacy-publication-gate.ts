@@ -8,6 +8,7 @@ import { domainToASCII } from "node:url";
 import { inflateSync } from "node:zlib";
 import { readSafeRegularFile } from "./privacy-safe-path";
 
+import { compilePrivacyLiterals } from "./privacy-literal-matcher";
 import { preparedPrivacyText } from "./privacy-text-preparation";
 import { privacyMarkupSpans, stripPrivacyHtml } from "./privacy-markup";
 import { fingerprintNegativeCache } from "./privacy-fingerprint-cache";
@@ -21,7 +22,7 @@ export { canonicalSensitiveText };
 import {
   compactSensitiveText,
   fingerprintKey,
-  knownValueFingerprint,
+  fingerprintOfNormalizedValue,
   parseKnownValues,
   type KnownValue,
   type KnownValueFingerprint,
@@ -82,7 +83,6 @@ const textExtensions = new Set([
 ]);
 const textBasenames = new Set(["CODEOWNERS", "Dockerfile", "LICENSE", "Makefile", "README"]);
 const maxPublicationBytes = 32 * 1024 * 1024;
-const maxVideoStreams = 16;
 const supportedGeneratorRuntime = "bun-1.3.3";
 // Reviewed public forms, stored without publication-sensitive literals.
 // Identity normalization preserves case, punctuation and every raw code point.
@@ -1026,7 +1026,8 @@ function safePath(path: string): SafePathResult {
   return { metadata, status: "safe" };
 }
 
-type PreparedKnownValue = Readonly<KnownValue & {
+type PreparedKnownValue = Readonly<{
+  exactOnly?: boolean;
   primary: string;
   fingerprintNeedle: string;
   fingerprint?: KnownValueFingerprint;
@@ -1048,15 +1049,19 @@ function loadKnownValues(): { error: boolean; fingerprints: KnownValueFingerprin
   const fingerprints = new Map<string, KnownValueFingerprint>();
   const preparedValues: PreparedKnownValue[] = [];
   for (const value of values) {
-    const fingerprint = knownValueFingerprint(value);
-    if (fingerprint) fingerprints.set(fingerprintKey(fingerprint), fingerprint);
     // Ordinary primary lookup historically lowercases without NFKC. Exact
     // lookup and fingerprint lookup have their own normalization policies.
     const primary = (value.exactOnly ? value.value.normalize("NFKC") : value.value).toLocaleLowerCase("en-US");
-    preparedValues.push({ ...value, primary, fingerprint,
-      fingerprintNeedle: value.exactOnly ? primary : compactSensitiveText(value.value) });
+    const fingerprintNeedle = value.exactOnly ? primary : compactSensitiveText(value.value);
+    const fingerprint = fingerprintOfNormalizedValue(fingerprintNeedle, value.exactOnly);
+    if (fingerprint) fingerprints.set(fingerprintKey(fingerprint), fingerprint);
+    preparedValues.push({ exactOnly: value.exactOnly, primary, fingerprint, fingerprintNeedle });
   }
-  const fingerprintFile = process.env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE;
+  // Only the command supplies a default. Importers keep their existing
+  // environment-driven policy, and an explicit empty value disables it.
+  const fingerprintFile = process.env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE
+    ?? (import.meta.main && process.argv.includes("--require-known-values")
+      ? join(import.meta.dir, "privacy-known-value-fingerprints.json") : undefined);
   if (fingerprintFile) {
     try {
       const catalog = JSON.parse(readSafeRegularFile(fingerprintFile).toString("utf8")) as {
@@ -1093,16 +1098,23 @@ function loadKnownValues(): { error: boolean; fingerprints: KnownValueFingerprin
   };
 }
 
-const knownValues = loadKnownValues();
+function compileKnownValues() {
+  const known = loadKnownValues();
+  return {
+    error: known.error,
+    hasFingerprints: known.fingerprints.length > 0,
+    compactFingerprints: compileFingerprintPlan(known, false),
+    exactFingerprints: compileFingerprintPlan(known, true),
+    primary: compilePrivacyLiterals(known.values.filter(entry => !entry.exactOnly).map(entry => entry.primary)),
+    exact: compilePrivacyLiterals(known.values.filter(entry => entry.exactOnly).map(entry => entry.primary)),
+  };
+}
+
+let knownValues: ReturnType<typeof compileKnownValues>;
 // A file finding is checked once during inspection and again while producing
 // per-line notices. The prepared text is shared across those views; cache the
 // config-specific match so fingerprint windows are not hashed twice.
 const knownValueMatches = new WeakMap<object, boolean>();
-
-function configuredOcrLanguages(): string | undefined {
-  const languages = (process.env.LLV_PRIVACY_OCR_LANGUAGES ?? "eng").trim();
-  return /^[a-z0-9_]+(?:\+[a-z0-9_]+)*$/i.test(languages) ? languages : undefined;
-}
 
 function extensionMediaKind(path: string): MediaKind | undefined {
   const extension = extname(path).toLowerCase();
@@ -1133,9 +1145,9 @@ function signatureMediaKind(bytes: Buffer): MediaKind | undefined {
   return undefined;
 }
 
-function mediaKind(path: string): MediaKind | undefined {
+function mediaKind(path: string, readContents: () => Buffer): MediaKind | undefined {
   try {
-    const signature = signatureMediaKind(readFileSync(path));
+    const signature = signatureMediaKind(readContents());
     if (signature === "audio" && !audioExtensions.has(extname(path).toLowerCase())) return undefined;
     return signature ?? extensionMediaKind(path);
   } catch {
@@ -1248,13 +1260,45 @@ function changedPaths(arguments_: string[], repository: string, resolvedBase?: s
   return { error: false, paths: [...paths] };
 }
 
-function commitInputGit(repository: string, args: string[], env: Record<string, string | undefined> = withoutUnsupportedApiCredentials(process.env), stdin?: Buffer): Buffer {
-  const result = Bun.spawnSync({
+function spawnCommitInputGit(repository: string, args: string[], env: Record<string, string | undefined> = withoutUnsupportedApiCredentials(process.env), stdin?: Buffer) {
+  return Bun.spawnSync({
     cmd: ["git", "--no-replace-objects", "--literal-pathspecs", "-C", repository, ...args],
     env, stdin, stdout: "pipe", stderr: "pipe",
   });
+}
+
+function commitInputGit(repository: string, args: string[], env?: Record<string, string | undefined>, stdin?: Buffer): Buffer {
+  const result = spawnCommitInputGit(repository, args, env, stdin);
   if (result.exitCode !== 0) throw new Error("commit input unreadable");
   return result.stdout;
+}
+
+function isolatedCommitGitEnvironment(): Record<string, string | undefined> {
+  const env = Object.fromEntries(Object.entries(withoutUnsupportedApiCredentials(process.env)).filter(([name]) => !name.startsWith("GIT_")));
+  return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+}
+
+function commitDiffAttributes(repository: string, commit: string, paths: Buffer, supportsSource: boolean): Buffer {
+  const args = ["-z", "diff", "--stdin"];
+  if (supportsSource) return commitInputGit(repository, ["check-attr", "--source", commit, ...args], undefined, paths);
+
+  // Git 2.39 reads historical attributes through --cached. Build the index
+  // in a scratch repository to keep index writes and hooks isolated.
+  const scratch = mkdtempSync(join(tmpdir(), "llv-privacy-index-"));
+  try {
+    const snapshot = join(scratch, "repository");
+    const index = join(scratch, "index");
+    const snapshotEnv = isolatedCommitGitEnvironment();
+    commitInputGit(scratch, ["clone", "--quiet", "--bare", "--shared", "--template=", "--", repository, snapshot], snapshotEnv);
+    commitInputGit(snapshot, ["read-tree", "--no-sparse-checkout", "--no-recurse-submodules", commit], { ...snapshotEnv, GIT_INDEX_FILE: index });
+    // Attribute precedence outside the tree remains that of the inspection repository.
+    const attributeEnv = { ...withoutUnsupportedApiCredentials(process.env), GIT_ATTR_SOURCE: undefined, GIT_INDEX_FILE: index };
+    // Git 2.39 can hide committed attributes outside a cone-mode sparse
+    // checkout even when the scratch index contains the complete tree.
+    return commitInputGit(repository, ["-c", "core.sparseCheckout=false", "check-attr", "--cached", ...args], attributeEnv, paths);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 /** New-side text from changed hunks, including three context lines, without removed text or diff syntax. */
@@ -1296,19 +1340,38 @@ type CommitInput = { commit: string; path: string; blob: string } & (
 );
 
 /** Read immutable commit objects. Checkout, index and untracked bytes cannot enter this selection. */
-function* commitInputs(repository: string, base: string): Generator<CommitInput> {
+export function* commitInputs(repository: string, base: string): Generator<CommitInput> {
   const commits = commitInputGit(repository, ["rev-list", "--parents", `${base}..HEAD`]).toString().trim();
-  const binaryBlobs = new Set<string>();
-  for (const row of commits ? commits.split("\n") : []) {
+  if (!commits) return;
+  const help = spawnCommitInputGit(repository, ["check-attr", "-h"]);
+  const supportsSource = /(?:^|\s)--source[ =]/m.test(help.stdout.toString() + help.stderr.toString());
+  // Only successful size checks enter this map. Retain the classification,
+  // never the blob bytes. Path attributes can still promote text to binary.
+  const blobs = new Map<string, { binary?: boolean }>();
+  for (const row of commits.split("\n")) {
     const [commit, ...parents] = row.split(" ");
     if (![commit, ...parents].every(hash => COMMIT_HASH.test(hash))) throw new Error("invalid commit input");
-    // A merge can add a resolution which appears in neither parent's own diff.
     const endpoints = parents.length ? [parents[0], commit] : [commit];
     const options = ["diff-tree", "--root", "--no-commit-id", "--no-renames", "--no-abbrev", "--no-ext-diff", "--no-textconv", "-r", "-z"];
+    // Git's combined diff selects paths whose result differs from every
+    // parent, including octopus merges. A path inherited unchanged from a
+    // parent is already covered: that parent is either in base or is scanned
+    // separately in this complete base..HEAD traversal. Keep first-parent
+    // hunks for the selected paths so new merge resolutions retain context.
+    let mergePaths: Set<string> | undefined;
+    if (parents.length > 1) {
+      const paths = new TextDecoder("utf-8", { fatal: true }).decode(commitInputGit(repository,
+        [...options, "--name-only", "-c", commit])).split("\0");
+      if (paths.pop() !== "") throw new Error("unframed merge paths");
+      mergePaths = new Set(paths);
+      if (mergePaths.size === 0) continue;
+    }
     const raw = new TextDecoder("utf-8", { fatal: true }).decode(commitInputGit(repository, [...options, "--raw", ...endpoints])).split("\0");
     if (raw.pop() !== "") throw new Error("unframed commit paths");
-    const attributeOutput = commitInputGit(repository, ["check-attr", "--source", commit, "-z", "diff", "--stdin"], undefined,
-      Buffer.from(raw.filter((_, index) => index % 2 === 1).map(path => `${path}\0`).join(""))).toString().split("\0");
+    if (raw.length === 0) continue;
+    const paths = raw.filter((path, index) => index % 2 === 1 && (!mergePaths || mergePaths.has(path)));
+    const attributeOutput = commitDiffAttributes(repository, commit, Buffer.from(paths.map(path => `${path}\0`).join("")), supportsSource)
+      .toString().split("\0");
     if (attributeOutput.pop() !== "" || attributeOutput.length % 3 !== 0) throw new Error("invalid commit attributes");
     const diffAttributes = new Map<string, string>();
     for (let index = 0; index < attributeOutput.length; index += 3) {
@@ -1319,6 +1382,7 @@ function* commitInputs(repository: string, base: string): Generator<CommitInput>
       const metadata = /^:(\d{6}) (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) [AMDT]$/.exec(raw[index]);
       const path = raw[index + 1];
       if (!metadata || !path) throw new Error("invalid commit path");
+      if (mergePaths && !mergePaths.has(path)) continue;
       const [, oldMode, mode, oldBlob, blob] = metadata;
       if (mode === "000000") continue;
       const input = { commit, path, blob };
@@ -1326,20 +1390,25 @@ function* commitInputs(repository: string, base: string): Generator<CommitInput>
       const oldWasRegular = oldMode === "100644" || oldMode === "100755";
       const changedFromNonRegular = oldMode !== "000000" && !oldWasRegular;
       if (oldBlob === blob && oldWasRegular) continue;
-      const size = Number(commitInputGit(repository, ["cat-file", "-s", blob]).toString().trim());
-      if (!Number.isSafeInteger(size) || size < 0 || size > maxPublicationBytes) throw new Error("commit blob too large");
+      let checked = blobs.get(blob);
+      if (!checked) {
+        const size = Number(commitInputGit(repository, ["cat-file", "-s", blob]).toString().trim());
+        if (!Number.isSafeInteger(size) || size < 0 || size > maxPublicationBytes) throw new Error("commit blob too large");
+        checked = {};
+        blobs.set(blob, checked);
+      }
       // A symlink blob stores its target as bytes. Materializing those same
       // bytes as a regular file publishes content the old-side diff omits.
       if (changedFromNonRegular) { yield { ...input, kind: "blob" }; continue; }
-      let binary = binaryBlobs.has(blob) || diffAttributes.get(path) === "unset" || extensionMediaKind(path) !== undefined;
-      if (!binary) {
+      if (diffAttributes.get(path) === "unset" || extensionMediaKind(path) !== undefined) checked.binary = true;
+      if (checked.binary === undefined) {
         const bytes = commitInputGit(repository, ["cat-file", "blob", blob]);
-        binary = signatureMediaKind(bytes) !== undefined || bytes.some(byte => byte < 32 && ![9, 10, 13].includes(byte));
-        if (!binary) {
-          try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { binary = true; }
+        checked.binary = signatureMediaKind(bytes) !== undefined || bytes.some(byte => byte < 32 && ![9, 10, 13].includes(byte));
+        if (!checked.binary) {
+          try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { checked.binary = true; }
         }
       }
-      if (binary) { binaryBlobs.add(blob); yield { ...input, kind: "blob" }; continue; }
+      if (checked.binary) { yield { ...input, kind: "blob" }; continue; }
       const patch = commitInputGit(repository, ["diff-tree", "--root", "--no-commit-id", "--no-renames", "-r",
         "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--unified=3", "-p", ...endpoints, "--", path]);
       yield { ...input, kind: "text", hunks: addedHunks(new TextDecoder("utf-8", { fatal: true }).decode(patch)) };
@@ -1468,8 +1537,10 @@ export function fingerprintWindowDigest(window: string): string {
 
 /** Read every UTF-16 window, reusing only proven negative windows/blocks. */
 export function matchesFingerprintWindows(text: string, length: number, hashes: ReadonlySet<string>): boolean {
-  const lastStart = text.length - length;
-  if (lastStart < 0) return false;
+  return scanFingerprintWindows(text, length, compileFingerprintHashes(hashes));
+}
+
+function compileFingerprintHashes(hashes: ReadonlySet<string>) {
   const byFirstByte = new Map<number, Buffer[]>();
   for (const hash of hashes) {
     // The original lookup compared lowercase hex strings exactly. Keep that
@@ -1480,6 +1551,12 @@ export function matchesFingerprintWindows(text: string, length: number, hashes: 
     group.push(bytes);
     byFirstByte.set(bytes[0], group);
   }
+  return byFirstByte;
+}
+
+function scanFingerprintWindows(text: string, length: number, byFirstByte: Map<number, Buffer[]>): boolean {
+  const lastStart = text.length - length;
+  if (lastStart < 0) return false;
   const digest = Buffer.alloc(32);
   const rejected = new Set<string>();
   const blocks = new Set<string>();
@@ -1517,48 +1594,51 @@ export function matchesFingerprintWindows(text: string, length: number, hashes: 
   return false;
 }
 
-const negativeFingerprintCache = fingerprintNegativeCache(import.meta.path, matchesFingerprintWindows.toString());
-const fingerprintPlans = new Map<boolean, { raw: string[]; hashed: Map<number, Set<string>>; policy: string }>();
+const negativeFingerprintCache = fingerprintNegativeCache(import.meta.path, compileFingerprintHashes.toString() + scanFingerprintWindows.toString());
 
-function matchesKnownFingerprint(text: string, exactOnly = false): boolean {
-  let plan = fingerprintPlans.get(exactOnly);
-  if (!plan) {
-    const fingerprintsByLength = new Map<number, Set<string>>();
-    const plaintext = new Map<string, string>();
-    const rawValues: string[] = [];
-    for (const entry of knownValues.values) {
-      if ((entry.exactOnly === true) !== exactOnly) continue;
-      const value = entry.fingerprintNeedle;
-      // UTF-8 is injective for well-formed UTF-16 without replacement bytes.
-      // A lone surrogate can hash like U+FFFD, so those values retain hashing.
-      if (!value.isWellFormed() || value.includes("\ufffd")) continue;
-      const fingerprint = entry.fingerprint;
-      if (fingerprint) plaintext.set(fingerprintKey(fingerprint), value);
-    }
-    for (const fingerprint of knownValues.fingerprints) {
-      if ((fingerprint.exactOnly === true) !== exactOnly) continue;
-      // When verified plaintext behind a fingerprint is already supplied,
-      // substring search covers precisely its windows without hashing each one.
-      const raw = plaintext.get(fingerprintKey(fingerprint));
-      if (raw !== undefined) {
-        rawValues.push(raw);
-        continue;
-      }
-      const hashes = fingerprintsByLength.get(fingerprint.length) ?? new Set<string>();
-      hashes.add(fingerprint.sha256);
-      fingerprintsByLength.set(fingerprint.length, hashes);
-    }
-    const policy = JSON.stringify([exactOnly, [...fingerprintsByLength]
-      .sort(([left], [right]) => left - right).map(([length, hashes]) => [length, [...hashes].sort()])]);
-    plan = { raw: rawValues, hashed: fingerprintsByLength, policy };
-    fingerprintPlans.set(exactOnly, plan);
+function compileFingerprintPlan(known: ReturnType<typeof loadKnownValues>, exactOnly: boolean) {
+  const fingerprintsByLength = new Map<number, Set<string>>();
+  const plaintext = new Map<string, string>();
+  const rawValues: string[] = [];
+  for (const entry of known.values) {
+    if ((entry.exactOnly === true) !== exactOnly) continue;
+    const value = entry.fingerprintNeedle;
+    // UTF-8 is injective for well-formed UTF-16 without replacement bytes.
+    // A lone surrogate can hash like U+FFFD, so those values retain hashing.
+    if (!value.isWellFormed() || value.includes("\ufffd")) continue;
+    const fingerprint = entry.fingerprint;
+    if (fingerprint) plaintext.set(fingerprintKey(fingerprint), value);
   }
-  if (plan.raw.some((raw) => text.includes(raw))) return true;
+  for (const fingerprint of known.fingerprints) {
+    if ((fingerprint.exactOnly === true) !== exactOnly) continue;
+    // When verified plaintext behind a fingerprint is already supplied,
+    // substring search covers precisely its windows without hashing each one.
+    const raw = plaintext.get(fingerprintKey(fingerprint));
+    if (raw !== undefined) {
+      // The exact primary matcher already searches this identical literal.
+      if (!exactOnly) rawValues.push(raw);
+      continue;
+    }
+    const hashes = fingerprintsByLength.get(fingerprint.length) ?? new Set<string>();
+    hashes.add(fingerprint.sha256);
+    fingerprintsByLength.set(fingerprint.length, hashes);
+  }
+  const policy = JSON.stringify([exactOnly, [...fingerprintsByLength]
+    .sort(([left], [right]) => left - right).map(([length, hashes]) => [length, [...hashes].sort()])]);
+  return {
+    raw: compilePrivacyLiterals(rawValues),
+    hashed: new Map([...fingerprintsByLength].map(([length, hashes]) => [length, compileFingerprintHashes(hashes)])),
+    policy,
+  };
+}
+
+function matchesKnownFingerprint(text: string, plan: ReturnType<typeof compileFingerprintPlan>): boolean {
+  if (plan.raw(text)) return true;
   if (plan.hashed.size === 0) return false;
   const cacheKey = negativeFingerprintCache?.key(text, plan.policy);
   if (cacheKey && negativeFingerprintCache?.has(cacheKey)) return false;
   for (const [length, hashes] of plan.hashed) {
-    if (matchesFingerprintWindows(text, length, hashes)) return true;
+    if (scanFingerprintWindows(text, length, hashes)) return true;
   }
   if (cacheKey) negativeFingerprintCache?.add(cacheKey);
   return false;
@@ -1707,10 +1787,10 @@ function pngMetadata(bytes: Buffer): { animated?: boolean; error: boolean; liveS
   return { animated, error: false, liveSource, text: values.join("\n") };
 }
 
-function inspectRasterMetadata(path: string, kind: MediaKind | undefined): Set<FindingClass> {
-  if (kind !== "png" && kind !== "raster") return new Set();
+function inspectMediaMetadata(readContents: () => Buffer, kind: MediaKind | undefined): Set<FindingClass> {
+  if (kind !== "png" && kind !== "raster" && kind !== "animated") return new Set();
   try {
-    const bytes = readFileSync(path);
+    const bytes = readContents();
     if (kind === "png") {
       const metadata = pngMetadata(bytes);
       if (metadata.error) return new Set(["inspection_error"]);
@@ -1720,6 +1800,24 @@ function inspectRasterMetadata(path: string, kind: MediaKind | undefined): Set<F
       return findings;
     }
     if (bytes.length > 32 * 1024 * 1024) return new Set(["inspection_error"]);
+    if (kind === "animated") {
+      // Container tags can be UTF-8 even when adjacent frame bytes are binary.
+      const strings: string[] = bytes.toString("utf8").match(/[^\x00-\x1f\x7f-\x9f\ufffd]{4,}/gu) ?? [];
+      // ISO-BMFF metadata data boxes declare their encoding and byte extent.
+      // Type 2 stores UTF-16. Scan both alignments and byte orders just as
+      // for PNG metadata, without decoding any frame or launching a tool.
+      if (bytes.toString("ascii", 4, 8) === "ftyp") {
+        for (let pos = bytes.indexOf("data", 4); pos !== -1; pos = bytes.indexOf("data", pos + 4)) {
+          if (pos + 12 > bytes.length || bytes.readUInt32BE(pos + 4) !== 2) continue;
+          const size = bytes.readUInt32BE(pos - 4);
+          if (size < 16 || size > bytes.length - pos + 4) continue;
+          const end = pos - 4 + size;
+          for (const text of metadataStrings(bytes.subarray(pos + 12, end))) strings.push(text);
+          pos = end - 4;
+        }
+      }
+      return sensitiveClasses(strings.join("\n"));
+    }
     const printableMetadata = bytes.toString("latin1").match(/[\x20-\x7e]{4,}/g)?.join("\n") ?? "";
     return sensitiveClasses(printableMetadata);
   } catch {
@@ -1921,6 +2019,10 @@ function matchesContextualIdentity(text: string, sourceViews: string): boolean {
 }
 
 export function sensitiveClasses(text: string): Set<FindingClass> {
+  return inspectSensitiveText(text, true);
+}
+
+function inspectSensitiveText(text: string, checkKnownValue: boolean): Set<FindingClass> {
   const prepared = preparedPrivacyText(text, () => {
     const normalized = normalizedSensitiveText(text);
     const masked = maskApprovedPublicValues(text);
@@ -1937,13 +2039,13 @@ export function sensitiveClasses(text: string): Set<FindingClass> {
     for (const finding of staticSensitiveClasses(searchableText)) findings.add(finding);
     prepared.staticFindings = [...findings];
   }
+  if (!checkKnownValue) return findings;
   let matchesKnownValue = knownValueMatches.get(prepared);
   if (matchesKnownValue === undefined) {
     const normalizedText = known.searchable.toLocaleLowerCase("en-US");
-    matchesKnownValue = knownValues.values.some((entry) => entry.exactOnly
-      ? known.exactSearchable.includes(entry.primary)
-      : normalizedText.includes(entry.primary))
-      || matchesKnownFingerprint(known.compact) || matchesKnownFingerprint(known.exactSearchable, true)
+    matchesKnownValue = knownValues.primary(normalizedText) || knownValues.exact(known.exactSearchable)
+      || matchesKnownFingerprint(known.compact, knownValues.compactFingerprints)
+      || matchesKnownFingerprint(known.exactSearchable, knownValues.exactFingerprints)
       || matchesContextualIdentity(known.searchable, known.exactSearchable);
     knownValueMatches.set(prepared, matchesKnownValue);
   }
@@ -1957,10 +2059,10 @@ function isTextLikePath(path: string): boolean {
   return textExtensions.has(extname(path).toLowerCase()) || textBasenames.has(basename(path));
 }
 
-function inspectText(path: string, kind: MediaKind | undefined): Set<FindingClass> {
+function inspectText(path: string, kind: MediaKind | undefined, readContents: () => Buffer): Set<FindingClass> {
   if (kind) return new Set();
   try {
-    const contents = readFileSync(path);
+    const contents = readContents();
     const utf8 = contents.toString("utf8");
     const views = [utf8];
     const startsUtf32LittleEndian = contents.subarray(0, 4).equals(Buffer.from([0xff, 0xfe, 0x00, 0x00]));
@@ -2026,135 +2128,6 @@ function inspectText(path: string, kind: MediaKind | undefined): Set<FindingClas
   } catch {
     return new Set(["inspection_error"]);
   }
-}
-
-function inspectRaster(path: string, kind: MediaKind | undefined): Set<FindingClass> {
-  if (kind !== "png" && kind !== "raster") return new Set();
-  if (!Bun.which("tesseract")) return new Set(["tool_unavailable"]);
-  const languages = configuredOcrLanguages();
-  if (!languages) return new Set(["configuration_error"]);
-  const result = Bun.spawnSync({
-    cmd: ["tesseract", path, "stdout", "-l", languages],
-    env: withoutUnsupportedApiCredentials(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-  });
-  if (result.exitCode !== 0) return new Set(["inspection_error"]);
-  return sensitiveClasses(result.stdout.toString());
-}
-
-function inspectAnimated(path: string, kind: MediaKind | undefined): Set<FindingClass> {
-  if (kind !== "animated") return new Set();
-  if (!Bun.which("ffprobe") || !Bun.which("ffmpeg") || !Bun.which("tesseract")) {
-    return new Set(["tool_unavailable"]);
-  }
-  const languages = configuredOcrLanguages();
-  if (!languages) return new Set(["configuration_error"]);
-  const probe = Bun.spawnSync({
-    cmd: [
-      "ffprobe",
-      "-v",
-      "error",
-      "-count_frames",
-      "-select_streams",
-      "v",
-      "-show_entries",
-      "format=duration:format_tags:stream=duration,nb_frames,nb_read_frames:stream_tags",
-      "-of",
-      "json",
-      path,
-    ],
-    env: withoutUnsupportedApiCredentials(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-  });
-  if (probe.exitCode !== 0) return new Set(["inspection_error"]);
-  const findings = sensitiveClasses(probe.stdout.toString());
-  let formatDuration = 0;
-  let streams: Array<{ duration?: unknown; nb_frames?: unknown; nb_read_frames?: unknown }>;
-  try {
-    const metadata = JSON.parse(probe.stdout.toString()) as {
-      format?: { duration?: unknown };
-      streams?: unknown;
-    };
-    formatDuration = Number(metadata.format?.duration);
-    if (!Number.isFinite(formatDuration) || formatDuration < 0) formatDuration = 0;
-    if (!Array.isArray(metadata.streams) || metadata.streams.length === 0 || metadata.streams.length > maxVideoStreams
-      || metadata.streams.some((stream) => typeof stream !== "object" || stream === null || Array.isArray(stream))) {
-      findings.add("inspection_error");
-      return findings;
-    }
-    streams = metadata.streams as Array<{ duration?: unknown; nb_frames?: unknown; nb_read_frames?: unknown }>;
-  } catch {
-    return new Set([...findings, "inspection_error"]);
-  }
-  const fractions = [0, 0.25, 0.5, 0.75, 0.95];
-  for (const [streamOrdinal, stream] of streams.entries()) {
-    let duration = Number(stream.duration);
-    if (!Number.isFinite(duration) || duration < 0) duration = formatDuration;
-    let frameCount = 0;
-    for (const candidate of [stream.nb_read_frames, stream.nb_frames]) {
-      const count = Number(candidate);
-      if (!Number.isSafeInteger(count) || count < 1) continue;
-      frameCount = count;
-      break;
-    }
-    if (duration === 0 && frameCount === 0) {
-      findings.add("inspection_error");
-      continue;
-    }
-    const samples = duration > 0
-      ? fractions.map((fraction) => ({ kind: "time" as const, value: (duration * fraction).toFixed(3) }))
-      : fractions.map((fraction) => ({
-        kind: "frame" as const,
-        value: Math.floor((frameCount - 1) * fraction).toString(),
-      }));
-    const uniqueSamples = new Map(samples.map((sample) => [`${sample.kind}:${sample.value}`, sample]));
-    for (const sample of uniqueSamples.values()) {
-      const inputArguments = sample.kind === "time"
-        ? ["-ss", sample.value, "-i", path]
-        : ["-i", path];
-      const filterArguments = sample.kind === "frame" ? ["-vf", `select=eq(n\\,${sample.value})`] : [];
-      const frame = Bun.spawnSync({
-        cmd: [
-          "ffmpeg",
-          "-v",
-          "error",
-          ...inputArguments,
-          "-map",
-          `0:v:${streamOrdinal}`,
-          ...filterArguments,
-          "-frames:v",
-          "1",
-          "-f",
-          "image2pipe",
-          "-vcodec",
-          "png",
-          "pipe:1",
-        ],
-        env: withoutUnsupportedApiCredentials(process.env),
-        stderr: "pipe",
-        stdout: "pipe",
-      });
-      if (frame.exitCode !== 0 || frame.stdout.length === 0) {
-        findings.add("inspection_error");
-        continue;
-      }
-      const ocr = Bun.spawnSync({
-        cmd: ["tesseract", "stdin", "stdout", "-l", languages],
-        env: withoutUnsupportedApiCredentials(process.env),
-        stdin: frame.stdout,
-        stderr: "pipe",
-        stdout: "pipe",
-      });
-      if (ocr.exitCode !== 0) {
-        findings.add("inspection_error");
-        continue;
-      }
-      for (const finding of sensitiveClasses(ocr.stdout.toString())) findings.add(finding);
-    }
-  }
-  return findings;
 }
 
 type ProvenanceResult = {
@@ -2314,7 +2287,7 @@ function currentRepositoryRoot(): string | undefined {
 
 const repositoryRoot = currentRepositoryRoot();
 
-function provenanceFor(path: string, inspectionRoot = repositoryRoot, trustedBase?: string): ProvenanceResult {
+function provenanceFor(path: string, readContents: () => Buffer, inspectionRoot = repositoryRoot, trustedBase?: string): ProvenanceResult {
   const manifestPath = join(dirname(path), "privacy-manifest.json");
   const invalid: ProvenanceResult = { expectedFindingClasses: new Set(), status: "invalid" };
   const manifestPathResult = safePath(manifestPath);
@@ -2355,7 +2328,7 @@ function provenanceFor(path: string, inspectionRoot = repositoryRoot, trustedBas
     const expectedSource = asset.classification === "redacted-placeholder" ? "redacted-live-capture" : "deterministic-generator";
     if (asset.source !== expectedSource) return invalid;
     if (typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256)) return invalid;
-    const actualHash = createHash("sha256").update(readFileSync(path)).digest("hex");
+    const actualHash = createHash("sha256").update(readContents()).digest("hex");
     if (actualHash !== asset.sha256) return invalid;
     if (!Array.isArray(asset.sourceDigests) || asset.sourceDigests.length === 0 || asset.sourceDigests.length > 16) return invalid;
     const sourceDigests = new Set<string>();
@@ -2464,10 +2437,9 @@ function trustedVendorExemptions(path: string, inspectionRoot: string | undefine
     : new Set();
 }
 
-function inspectFileContents(path: string, kind: MediaKind | undefined): Set<FindingClass> {
+function inspectFileContents(path: string, kind: MediaKind | undefined, readContents: () => Buffer): Set<FindingClass> {
   return new Set([
-    ...inspectRasterMetadata(path, kind), ...inspectRaster(path, kind),
-    ...inspectAnimated(path, kind), ...inspectText(path, kind),
+    ...inspectMediaMetadata(readContents, kind), ...inspectText(path, kind, readContents),
   ]);
 }
 
@@ -2477,11 +2449,11 @@ export function inspectPaths(
   requireKnownValues = false,
   inspectionRoot = repositoryRoot,
   trustedBase?: string,
-  attributionNotices: string[] = [],
+  attributionNotices?: string[],
   inspectContents = inspectFileContents,
 ): Map<FindingClass, number> {
   const findings = new Map<FindingClass, number>();
-  if (knownValues.error || configurationError || (requireKnownValues && knownValues.fingerprints.length === 0)) {
+  if (knownValues.error || configurationError || (requireKnownValues && !knownValues.hasFingerprints)) {
     addFinding(findings, "configuration_error");
   }
   for (const path of paths) {
@@ -2498,10 +2470,12 @@ export function inspectPaths(
       addFinding(findings, "inspection_error");
       continue;
     }
-    const kind = mediaKind(path);
-    const pathFindings = new Set(inspectContents(path, kind));
+    let contents: Buffer | undefined;
+    const readContents = () => contents ??= readFileSync(path);
+    const kind = mediaKind(path, readContents);
+    const pathFindings = new Set(inspectContents(path, kind, readContents));
     if (kind && kind !== "audio") {
-      const provenance = provenanceFor(path, inspectionRoot, trustedBase);
+      const provenance = provenanceFor(path, readContents, inspectionRoot, trustedBase);
       if (provenance.status === "missing") pathFindings.add("provenance_missing");
       if (provenance.status === "invalid") pathFindings.add("provenance_invalid");
       if (provenance.status === "valid" && provenance.expectedFindingClasses.size > 0) {
@@ -2517,18 +2491,27 @@ export function inspectPaths(
     }
     const vendorExemptions = trustedVendorExemptions(path, inspectionRoot);
     for (const finding of vendorExemptions) pathFindings.delete(finding);
+    for (const finding of pathFindings) addFinding(findings, finding);
+    if (!attributionNotices || !pathFindings.size) continue;
+    const repositoryPath = relative(inspectionRoot ?? resolve("."), path).split(sep).join("/");
+    if (!repositoryPath || repositoryPath.startsWith("../") || isAbsolute(repositoryPath)) continue;
+    const linesByClass = new Map<FindingClass, number[]>();
+    if (!kind) {
+      try {
+        const lines = readContents().toString("utf8").split(/\r?\n/);
+        for (const [index, line] of lines.entries()) {
+          for (const finding of inspectSensitiveText(line, pathFindings.has("known_value"))) {
+            if (!pathFindings.has(finding)) continue;
+            const locations = linesByClass.get(finding);
+            if (locations) locations.push(index + 1);
+            else linesByClass.set(finding, [index + 1]);
+          }
+        }
+      } catch { linesByClass.clear(); /* Retain path-only notices. */ }
+    }
+    const pathDigest = createHash("sha256").update(repositoryPath).digest("hex");
     for (const finding of pathFindings) {
-      addFinding(findings, finding);
-      const repositoryPath = relative(inspectionRoot ?? resolve("."), path).split(sep).join("/");
-      if (!repositoryPath || repositoryPath.startsWith("../") || isAbsolute(repositoryPath)) continue;
-      let lines: number[] = [];
-      if (!kind) {
-        try {
-          lines = readFileSync(path, "utf8").split(/\r?\n/)
-            .flatMap((line, index) => sensitiveClasses(line).has(finding) ? [index + 1] : []);
-        } catch { /* The aggregate finding still carries a path-only notice. */ }
-      }
-      const pathDigest = createHash("sha256").update(repositoryPath).digest("hex");
+      const lines = linesByClass.get(finding) ?? [];
       if (lines.length) {
         attributionNotices.push(...lines.map((line) => `file-sha256:${pathDigest}:${line} ${finding}`));
       } else {
@@ -2539,15 +2522,14 @@ export function inspectPaths(
   return findings;
 }
 
-function inspectCommitAdditions(repository: string, base: string, requireKnownValues: boolean, notices: string[], deferMedia: boolean): Map<FindingClass, number> {
+function inspectCommitAdditions(repository: string, base: string, requireKnownValues: boolean, notices: string[]): Map<FindingClass, number> {
   const findings = inspectPaths([], false, requireKnownValues, repository, base, notices);
   let scratch: string | undefined, snapshot: string | undefined, snapshotCommit: string | undefined;
   // Cache detector results, never provenance: a copied blob still needs the
   // manifest and generator at its own path and commit. Kinds can depend on the
   // extension, so an opaque blob renamed to an image cannot inherit a text pass.
   const content = new Map<string, Set<FindingClass>>();
-  const snapshotEnv = Object.fromEntries(Object.entries(withoutUnsupportedApiCredentials(process.env)).filter(([name]) => !name.startsWith("GIT_")));
-  Object.assign(snapshotEnv, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+  const snapshotEnv = isolatedCommitGitEnvironment();
   const snapshotAt = (commit: string): string => {
     if (!scratch) {
       scratch = mkdtempSync(join(tmpdir(), "llv-privacy-commits-"));
@@ -2588,15 +2570,14 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         continue;
       }
       const root = snapshotAt(input.commit);
-      const detected = inspectPaths([join(root, input.path)], false, false, root, base, [], (path, kind) => {
+      const detected = inspectPaths([join(root, input.path)], false, false, root, base, undefined, (path, kind, readContents) => {
         // inspectText's refusal depends on whether this particular filename
         // is classified as text, even when the blob bytes and media kind match.
         const key = `${input.blob}:${kind ?? "text"}:${isTextLikePath(path) ? "text-like" : "other"}`;
         let result = content.get(key);
-        if (!result) { result = inspectFileContents(path, kind); content.set(key, result); }
+        if (!result) { result = inspectFileContents(path, kind, readContents); content.set(key, result); }
         return result;
       });
-      if (deferMedia && detected.delete("tool_unavailable")) notices.push(`${location} media OCR deferred to required hosted check (tool unavailable)`);
       for (const [finding, count] of detected) {
         findings.set(finding, (findings.get(finding) ?? 0) + count); notices.push(`${location} ${finding}`);
       }
@@ -2660,6 +2641,7 @@ function isMachineAttributionAddress(occurrence: EmailOccurrence): boolean {
      mailbox as the plain form would mean unquoting RFC 5322 inside a gate that
      has to fail closed, so a quoted role name stays attributable. */
   if (occurrence.localPart.startsWith('"')) return false;
+  if (isForgeAccountAddress(occurrence.address)) return false;
   const localPart = occurrence.localPart.toLowerCase();
   if (localPart === "noreply" || localPart === "no-reply") return true;
   return localPart === FORGE_ROLE_LOCAL_PART && occurrence.domain.toLowerCase() === FORGE_DOMAIN;
@@ -2693,11 +2675,17 @@ const EMBEDDED_MESSAGE_RULE = /^-{3,}[ \t]*$/;
 
 type MessageParagraph = { end: number; start: number };
 
+/* Git separates paragraphs only at a line holding nothing but its own ASCII
+   whitespace: space, tab and carriage return. `String.trim()` also blanks
+   U+00A0, U+FEFF, vertical tab and form feed, and a line holding one of them
+   would let body prose read as a trailer block git never parses. */
+const GIT_BLANK_LINE = /^[ \t\r]*$/;
+
 function messageParagraphs(lines: string[]): MessageParagraph[] {
   const found: MessageParagraph[] = [];
   let start: number | undefined;
   for (let index = 0; index <= lines.length; index += 1) {
-    if (index < lines.length && lines[index].trim() !== "") {
+    if (index < lines.length && !GIT_BLANK_LINE.test(lines[index])) {
       if (start === undefined) start = index;
       continue;
     }
@@ -2758,18 +2746,73 @@ function* addressLines(
 }
 
 export type CommitAddressReview = { attributable: string[]; exempt: string[] };
+/** `signedCommits` are the protected push's first-parent commits that git
+ * records as committed by the forge and whose GitHub signature was confirmed.
+ * `squashAddresses` maps each first-parent squash of the pushed range to every
+ * author and committer address GitHub recorded on the commits of the pull
+ * request it landed, read only after that commit's own GitHub signature and
+ * that pull request's merge were confirmed. */
+export type LandedPushEvidence = { signedCommits: readonly string[]; squashAddresses?: Readonly<Record<string, readonly string[]>> };
+
+function landedSquashAddresses(landed: LandedPushEvidence | undefined, commit: string): readonly string[] | undefined {
+  const addresses = landed?.squashAddresses;
+  return addresses && Object.hasOwn(addresses, commit) ? addresses[commit] : undefined;
+}
+
+/* Git ends a message for trailer parsing at its scissors line, written with the
+   comment character: the cut line and everything after it are never trailers.
+   This is the default comment character's line. A cut line under any other
+   character is git's only when configured so, and neither reading may grant an
+   exemption, so its presence leaves the message without one. */
+const GIT_CUT_LINE = "------------------------ >8 ------------------------";
+
+function gitTrailerParseEnd(message: string): number | undefined {
+  const scissors = `# ${GIT_CUT_LINE}\n`;
+  const at = message.indexOf("\n" + scissors);
+  const end = message.startsWith(scissors) ? 0 : at === -1 ? message.length : at + 1;
+  return message.slice(0, end).includes(GIT_CUT_LINE) ? undefined : end;
+}
+
+const COMPOSED_TRAILER_LINE = /^Co-authored-by: [^<>\r\n]+ <([^<>\s]+)>$/;
+
+/** The raw offset of each forge-account mailbox that a `Co-authored-by` line
+ * of the message's final trailer block carries and that GitHub recorded on a
+ * commit of the landed pull request. A repeated mailbox is ambiguous and maps
+ * to -1. Views of the message can expose more addresses; none of them can
+ * create a trailer, so only the raw position is exempt. */
+function squashTrailerOffsets(message: string, addresses: readonly string[]): Map<string, number> {
+  const offsets = new Map<string, number>();
+  const end = gitTrailerParseEnd(message);
+  if (end === undefined) return offsets;
+  const lines = message.slice(0, end).split("\n");
+  const paragraphs = messageParagraphs(lines);
+  const last = paragraphs.at(-1);
+  if (!last || paragraphs.length < 2 || !lines.slice(last.start, last.end).every(isTrailerLine)) return offsets;
+  const recorded = new Set(addresses.filter(isForgeAccountAddress));
+  let offset = 0;
+  for (let line = 0; line < last.end; line += 1) {
+    const text = lines[line];
+    const email = line >= last.start ? COMPOSED_TRAILER_LINE.exec(text)?.[1] : undefined;
+    if (email && recorded.has(email)) {
+      offsets.set(email, offsets.has(email) ? -1 : offset + text.length - email.length - 1);
+    }
+    offset += text.length + 1;
+  }
+  return offsets;
+}
 
 /**
- * Every address detected in a commit message, split by the one exemption.
+ * Every address detected in a commit message, split by exemption.
  *
  * Detection reads the whole message, in the same views of it the gate reads
  * for any other publication surface, and the split happens afterwards on what
  * detection reported. An address the exemption does not name stays
  * attributable wherever it sits, including on the same line as an exempt one.
  */
-export function commitMessageAddressReview(message: string): CommitAddressReview {
+export function commitMessageAddressReview(message: string, squashAddresses?: readonly string[]): CommitAddressReview {
   const attributable = new Set<string>();
   const exempt = new Set<string>();
+  const squashOffsets = squashAddresses && squashTrailerOffsets(message, squashAddresses);
   for (const { text: view, source } of emailTextViews(message)) {
     const lines = view.split("\n");
     const block = trailerBlockLines(lines);
@@ -2777,7 +2820,10 @@ export function commitMessageAddressReview(message: string): CommitAddressReview
       const attributed = !block.has(line)
         || !MACHINE_ATTRIBUTION_TRAILER.test(lines[line])
         || !isMachineAttributionAddress(occurrence);
-      (attributed ? attributable : exempt).add(occurrence.address);
+      const rawOffset = source ? source.raw.offsets[occurrence.index] : occurrence.index;
+      const squashOffset = squashOffsets?.get(occurrence.address);
+      const composedTrailer = squashOffset !== undefined && squashOffset >= 0 && squashOffset === rawOffset;
+      (attributed && !composedTrailer ? attributable : exempt).add(occurrence.address);
     }
   }
   return { attributable: [...attributable], exempt: [...exempt] };
@@ -2806,7 +2852,7 @@ function branchCommitHashes(repository: string, base: string): string[] | undefi
 function branchCommitMessages(repository: string, commits: string[]): Map<string, string> | undefined {
   if (commits.length === 0) return new Map();
   const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, "cat-file", "--batch"],
+    cmd: ["git", "--no-replace-objects", "-C", repository, "cat-file", "--batch"],
     stdin: Buffer.from(commits.join("\n") + "\n"),
     env: withoutUnsupportedApiCredentials(process.env), stderr: "pipe", stdout: "pipe",
   });
@@ -2862,6 +2908,7 @@ export function commitMessageFindings(
   repository: string,
   base: string,
   notices?: string[],
+  landed?: LandedPushEvidence,
 ): Map<FindingClass, number> {
   const findings = new Map<FindingClass, number>();
   const commits = branchCommitHashes(repository, base);
@@ -2880,7 +2927,7 @@ export function commitMessageFindings(
     const message = messages.get(commit)!;
     const messageFindings = sensitiveClasses(message);
     if (messageFindings.has("email_address")) {
-      const { attributable, exempt } = commitMessageAddressReview(message);
+      const { attributable, exempt } = commitMessageAddressReview(message, landedSquashAddresses(landed, commit));
       if (exempt.length > 0 && attributable.length === 0) messageFindings.delete("email_address");
     }
     const reported: FindingClass[] = [];
@@ -2956,8 +3003,9 @@ function isForgeComposerIdentityAddress(address: string, identity: CommitIdentit
     && isForgeComposerMailbox(address);
 }
 
-function isForgeComposerAddress(address: string, identity: CommitIdentity): boolean {
-  return identity.parentCount > 1 && isForgeComposerIdentityAddress(address, identity);
+function isForgeComposerAddress(address: string, identity: CommitIdentity, signedLanded: readonly string[] = []): boolean {
+  const composed = identity.parentCount > 1 || (signedLanded.includes(identity.commit) && identity.name === "GitHub");
+  return composed && isForgeComposerIdentityAddress(address, identity);
 }
 
 /** Each distinct identity git recorded on the commits the merge will squash. */
@@ -3021,7 +3069,7 @@ function composedAttributionMessage(identity: CommitIdentity): string {
  * its body, keeps the narrow reading the trailer rule gives it — this is the
  * merge-boundary identity path, and it widens nothing else.
  */
-export function mergeBoundaryReview(repository: string, base: string): MergeBoundaryReview {
+export function mergeBoundaryReview(repository: string, base: string, signedLanded?: readonly string[]): MergeBoundaryReview {
   const findings = new Map<FindingClass, number>();
   const notices: string[] = [];
   const identities = branchIdentities(repository, base);
@@ -3045,12 +3093,12 @@ export function mergeBoundaryReview(repository: string, base: string): MergeBoun
     const { attributable } = commitMessageAddressReview(attribution);
     /* The composed trailer rules classify any exact `noreply` local part as
        machine attribution. For the forge's web-flow mailbox, the commit graph
-       is the additional proof: a zero- or one-parent commit did not come from
-       the forge's merge composer and remains attributable. */
+       identifies a merge. A protected push can also verify GitHub's signature
+       on each forge-committed first-parent commit it just published. */
     const unverifiedForgeComposer = isForgeComposerIdentityAddress(identity.address, identity)
-      && !isForgeComposerAddress(identity.address, identity);
+      && !isForgeComposerAddress(identity.address, identity, signedLanded);
     const publishes = unverifiedForgeComposer || attributable.some((address) => {
-      return !isForgeAccountAddress(address) && !isForgeComposerAddress(address, identity);
+      return !isForgeAccountAddress(address) && !isForgeComposerAddress(address, identity, signedLanded);
     });
     if (!publishes) continue;
     addFinding(findings, "email_address");
@@ -3072,8 +3120,11 @@ export function reportPrivacyFindings(findings: Map<FindingClass, number>, notic
   process.exitCode = 1;
 }
 
-if (import.meta.main) {
-  const arguments_ = process.argv.slice(2);
+export function runPublicationGate(arguments_: string[], landed?: LandedPushEvidence): void {
+  if (arguments_.includes("--require-known-values") && !knownValues.hasFingerprints
+    && (!knownValues.error || process.env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE === undefined)) {
+    console.error("Known-value catalog unavailable. Set LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE to the committed scripts/privacy-known-value-fingerprints.json, or pass LLV_PRIVACY_KNOWN_VALUES_FILE or LLV_PRIVACY_KNOWN_VALUES.");
+  }
   const repositoryArgument = argumentValue(arguments_, "--repository");
   const inspectionRoot = repositoryArgument ? resolve(repositoryArgument) : (repositoryRoot ?? resolve("."));
   const requestedBase = argumentValue(arguments_, "--base") ?? "origin/main";
@@ -3093,7 +3144,7 @@ if (import.meta.main) {
     };
   const notices: string[] = [...range.notices];
   const pathFindings = addedLines && !range.error && !repositoryError
-    ? inspectCommitAdditions(inspectionRoot, trustedBase, arguments_.includes("--require-known-values"), notices, arguments_.includes("--defer-unavailable-media"))
+    ? inspectCommitAdditions(inspectionRoot, trustedBase, arguments_.includes("--require-known-values"), notices)
     : inspectPaths(
     selection.paths,
     false,
@@ -3106,13 +3157,13 @@ if (import.meta.main) {
     pathFindings.set("inspection_error", (pathFindings.get("inspection_error") ?? 0) + 1);
   }
   if (arguments_.includes("--check-commits")) {
-    for (const [finding, count] of commitMessageFindings(inspectionRoot, trustedBase, notices)) {
+    for (const [finding, count] of commitMessageFindings(inspectionRoot, trustedBase, notices, landed)) {
       pathFindings.set(finding, (pathFindings.get(finding) ?? 0) + count);
     }
     /* The branch commits publish their messages when they are pushed; the merge
        publishes a commit composed from their identities. Both are the commit
        surface, so one flag reads both. */
-    const boundary = mergeBoundaryReview(inspectionRoot, trustedBase);
+    const boundary = mergeBoundaryReview(inspectionRoot, trustedBase, landed?.signedCommits);
     for (const [finding, count] of boundary.findings) {
       pathFindings.set(finding, (pathFindings.get(finding) ?? 0) + count);
     }
@@ -3120,3 +3171,26 @@ if (import.meta.main) {
   }
   reportPrivacyFindings(pathFindings, notices);
 }
+
+async function runCli() {
+  const args = process.argv.slice(2);
+  const localCommitGate = process.env.CI === undefined && args.includes("--check-commits");
+  let release: (() => void) | undefined;
+  if (localCommitGate) {
+    try {
+      const slot = await (await import("./privacy-publication-slot")).acquirePrivacyPublicationSlot();
+      release = slot.release;
+    } catch {
+      console.error("privacy publication slot unavailable");
+      process.exitCode = 75;
+      return;
+    }
+  }
+  try {
+    knownValues = compileKnownValues();
+    runPublicationGate(args);
+  } finally { release?.(); }
+}
+
+if (import.meta.main) void runCli();
+else knownValues = compileKnownValues();

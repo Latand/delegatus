@@ -1,10 +1,12 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "classification": "synthetic",
+  "runId": "llv-readme-Ws0TsG",
+  "capturedAt": "2026-12-10T12:46:24.730Z",
   "generator": "scripts/capture-readme-media.ts",
-  "generatorSha256": "f2a648f1432981695147581c59219a9903c84b2b09f8e4d7b4771091fc87303a",
+  "generatorSha256": "7e3cdba6b687662c4e7ef692719ac36208de578bf7aa7b6dd8b8720e2155395a",
   "seed": "scripts/readme-demo-state.ts",
-  "seedSha256": "a87949b4f1615a6a66fa13611b07548a7fd2fb33a331f422fc29538981151710",
+  "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
   "command": "bun run build && bun scripts/capture-readme-media.ts",
   "assets": [
     {
@@ -21,14 +23,14 @@
         "height": 418
       },
       "colorScheme": "dark",
-      "rasterTiles": 17,
+      "rasterTiles": 18,
       "renderBack": {
         "worstTileMean": 4.296,
         "changedTileShare": 0,
-        "meanDifference": 0.199,
-        "ringsClipped": 0
+        "meanDifference": 0.228,
+        "ringsClipped": 1
       },
-      "sha256": "43593129573406daa6f629357cc24ae7fe58adb16a9f1873e60b2e59d473b017"
+      "sha256": "878c4ee722d23997404a830fe47519b0d1948786d3a0ad94127643b5b90b5e34"
     },
     {
       "path": "orchestrator.svg",
@@ -44,14 +46,14 @@
         "height": 898
       },
       "colorScheme": "dark",
-      "rasterTiles": 14,
+      "rasterTiles": 17,
       "renderBack": {
         "worstTileMean": 13.513,
-        "changedTileShare": 0.033,
-        "meanDifference": 0.626,
+        "changedTileShare": 0.034,
+        "meanDifference": 0.621,
         "ringsClipped": 1
       },
-      "sha256": "bad8538a2be948c59d50abebddf4d06b31248b2d6dab69171357b1713b072e3f"
+      "sha256": "543a24b0b6dec98827f8f878b8b51892b621baad07b9e7be544791a3cbf31688"
     },
     {
       "path": "conversation.svg",
@@ -67,60 +69,60 @@
         "height": 1016
       },
       "colorScheme": "dark",
-      "rasterTiles": 16,
+      "rasterTiles": 19,
       "renderBack": {
         "worstTileMean": 14.152,
-        "changedTileShare": 0.007,
-        "meanDifference": 0.368,
+        "changedTileShare": 0.006,
+        "meanDifference": 0.351,
         "ringsClipped": 2
       },
-      "sha256": "27a3bd3182c579cffc654243aaea974329f44d99d3fc4c2762c3d0aaa54a075f"
+      "sha256": "23c8fde127ed812bae37a81b6a1feab2ff235ecac435e961831dcc891d9a72ac"
     },
     {
       "path": "pipeline.svg",
-      "description": "A pipeline opened from its card: the stage graph with its fail edge, and each stage's conversation side by side.",
+      "description": "A pipeline opened from its card: the stage tabs with the fail rule under them, and the selected stage's conversation.",
       "viewport": {
-        "width": 1728,
+        "width": 1272,
         "height": 944
       },
       "crop": {
-        "x": 124,
+        "x": 12,
         "y": 12,
-        "width": 1480,
+        "width": 1248,
         "height": 920
       },
       "colorScheme": "dark",
-      "rasterTiles": 31,
+      "rasterTiles": 23,
       "renderBack": {
-        "worstTileMean": 9.363,
-        "changedTileShare": 0.001,
-        "meanDifference": 0.271,
-        "ringsClipped": 0
+        "worstTileMean": 8.39,
+        "changedTileShare": 0,
+        "meanDifference": 0.164,
+        "ringsClipped": 1
       },
-      "sha256": "f7872efe9820b9e4af6c4f0f95afea4cd7e491fd0a92cacafdca45f13c4cfb79"
+      "sha256": "5be5d4cd8eb8407949c17a9e38749660c239556c45edc6ff60f671f83e814cf3"
     },
     {
       "path": "card-menu.svg",
       "description": "A task card's ⋯ menu: the columns in a row, icon actions with what hiding leaves running, the priorities, and the sections that open in place.",
       "viewport": {
-        "width": 1728,
+        "width": 2560,
         "height": 944
       },
       "crop": {
-        "x": 562,
+        "x": 706,
         "y": 106,
-        "width": 837,
+        "width": 936,
         "height": 418
       },
       "colorScheme": "dark",
-      "rasterTiles": 21,
+      "rasterTiles": 22,
       "renderBack": {
-        "worstTileMean": 4.934,
+        "worstTileMean": 4.588,
         "changedTileShare": 0,
-        "meanDifference": 0.312,
-        "ringsClipped": 0
+        "meanDifference": 0.282,
+        "ringsClipped": 1
       },
-      "sha256": "8178bf023121d893e80dd8b712c469414b13106b05e2e31c1551d5e6d3e65a7f"
+      "sha256": "3f7d0501dd530ab6d2a09b0ac838a59e13e464ad8cd51b94188d948d3b495026"
     },
     {
       "path": "accounts.svg",
@@ -131,19 +133,19 @@
       },
       "crop": {
         "x": 255,
-        "y": 313,
+        "y": 461,
         "width": 400,
-        "height": 495
+        "height": 321
       },
       "colorScheme": "dark",
-      "rasterTiles": 19,
+      "rasterTiles": 20,
       "renderBack": {
-        "worstTileMean": 4.862,
+        "worstTileMean": 2.702,
         "changedTileShare": 0,
-        "meanDifference": 0.293,
-        "ringsClipped": 0
+        "meanDifference": 0.216,
+        "ringsClipped": 1
       },
-      "sha256": "9a451bc7fec5f6edefa4cd3ce5ef57a3f9c86d8344d1730fc622e6e74ea1dfd3"
+      "sha256": "21ee997ead4007b4034c74dc91c53f82dd600abba27b224a1cf0477adca44314"
     },
     {
       "path": "phone-conversation.svg",
@@ -155,12 +157,12 @@
       "colorScheme": "dark",
       "rasterTiles": 1,
       "renderBack": {
-        "worstTileMean": 11.912,
-        "changedTileShare": 0.02,
-        "meanDifference": 0.745,
+        "worstTileMean": 11.718,
+        "changedTileShare": 0.018,
+        "meanDifference": 0.735,
         "ringsClipped": 0
       },
-      "sha256": "aa2c5bd6504a490ee7dfe572fe339dd1fcf235ecb00d03ebf51fa958e99586ef"
+      "sha256": "6ac6d8bca50e366e197057fc1f93825cf276c548295fca9eb24b9d3b2b673f6a"
     },
     {
       "path": "phone-board.svg",
@@ -173,11 +175,11 @@
       "rasterTiles": 10,
       "renderBack": {
         "worstTileMean": 12.37,
-        "changedTileShare": 0.02,
-        "meanDifference": 0.397,
+        "changedTileShare": 0.022,
+        "meanDifference": 0.42,
         "ringsClipped": 0
       },
-      "sha256": "277c9db117e52c20403635522556c8c4954ae239c3a34054130bef56e896170e"
+      "sha256": "1aa62cad8ce3f501e3cd44c0c4eaa609aad59d510d80998be5a5176d2e4d525e"
     }
   ]
 }

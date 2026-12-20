@@ -1,12 +1,16 @@
-import { registryReceiptsForConversation } from "@/lib/agent/registry";
+import { checkpointControlFacts } from "@/lib/agentState/control";
+import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
+import { fencePendingSends } from "./sendSettlement";
+import { ownsItsSettlement, registryReceiptsForConversation } from "@/lib/agent/registry";
 import { cancelSeatQuotaOnControl } from "@/lib/monitor/seatQuotaRecovery";
 import { structuredHostsEnabled } from "./flags";
-import { agentRegistry, type AgentRegistry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
 import { reconfigurationFromBody, type AgentReconfiguration } from "@/lib/agent/reconfigure";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { listCopilotAccounts } from "@/lib/accounts/copilot";
 import { copilotModelCatalog } from "@/lib/agent/copilotModels";
+import { antigravityModelCatalog, resolveAntigravityModelAndEffort } from "@/lib/agent/antigravityModels";
 import {
   attributeNamedAccountChoice,
   type AccountChoiceActor,
@@ -16,16 +20,23 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { HistorySecurityError, MissingSourceAncestorError, sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import { headCwd } from "@/lib/agent/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
+import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 
 import { isRuntimeHostTransportFailure, runtimeHostClient, type RuntimeHostClient } from "./client";
-import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability, type RuntimeOperationCommand } from "./contracts";
-import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
+import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
+import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability, type RuntimeKillTarget, type RuntimeOperationCommand } from "./contracts";
+import { recordedAgentScope, recordedScopeProcess } from "./agentScope";
+import { republishStructuredDeliveryHost, structuredDeliveryRegistration } from "./structuredDeliveryController";
+import { processLaunchedAt } from "./liveness";
+import { turnSilenceProgress } from "./turnSilence";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { recoverDeadStructuredConversation, structuredHostProcessAlive } from "./structuredRecovery";
 
 export type StructuredControlResult =
   | { status: 200; body: { ok: true; structured: true; target: string; outcome: "delivered" } }
-  | { status: 200; body: { ok: true; structured: true; target: string; outcome: "resumed" | "held"; spawned: boolean } }
+  | { status: 200; body: { ok: true; structured: true; target: string; outcome: "resumed" | "held"; spawned: boolean; reason?: "claude-delivery-unresolved" } }
   /** Picking the account the conversation runs on while another pick waits (#1846): the waiting pick is
       withdrawn, nothing was ever moved, and no new operation was needed. */
   | { status: 200; body: { ok: true; structured: true; target: string; outcome: "withdrawn"; withdrawn: string | null } }
@@ -46,6 +57,9 @@ export type StructuredControlResult =
       caller can tell "this engine cannot" from "this attempt failed", and no
       prompt-based fallback is ever offered in its place. */
   | { status: 409; body: { error: string; code: "unsupported-capability"; capability: RuntimeControlCapability } }
+  /** Provider recovery proved that admission changed before the command reached
+      the runtime journal. The caller may refresh custody and retry safely. */
+  | { status: 409; body: { ok: false; outcome: "failed"; code: "provider_recovery_admission_refused"; error: string } }
   /** Picking the account it runs on once a message engaged the pick (#1846): too late to take back here. */
   | { status: 409; body: { error: string; code: "switch-applying"; applying: string } }
   /** The calling process has no structured control channel at all (no
@@ -61,6 +75,14 @@ export const RUNTIME_HOST_UNAVAILABLE_CODE = "runtime-host-unavailable";
 
 const STRUCTURED_CONTROL_ACTIONS = new Set(["interrupt", "kill", "reconfigure", "compact"]);
 
+function entryForProviderLaunch(entries: Record<string, AgentRegistryEntry>, engine: AgentRegistryEntry["key"]["engine"],
+  generationId: string, launchId?: string, sessionId?: string, transcriptPath?: string): boolean {
+  if (!launchId && !sessionId && !transcriptPath) return true;
+  const entry = entries[sessionKeyId({ engine, sessionId: generationId })];
+  return Boolean(entry && (!launchId || entry.structuredHostOperationId === launchId)
+    && (!sessionId || generationId === sessionId) && (!transcriptPath || entry.artifactPath === transcriptPath));
+}
+
 export interface StructuredControlRequest {
   path: string;
   conversationId: string;
@@ -68,6 +90,8 @@ export interface StructuredControlRequest {
   operationId?: string;
   onlyIfIdle?: import("./contracts").RuntimeIdleKillFence;
   providerRecovery?: import("./contracts").RuntimeProviderRecoveryRef;
+  /** Rechecks caller-owned native turn and delivery proof at command admission. */
+  admissionGuard?: () => Promise<boolean>;
   reconfiguration?: Partial<AgentReconfiguration>;
   /** The caller compared a full fenced profile, including fields outside the legacy shape. */
   profileChanged?: boolean;
@@ -169,7 +193,8 @@ async function answerPermissionRequest(
   if (decision !== "allow" && decision !== "deny") {
     return { status: 400, body: { error: "permission needs decision allow or deny" } };
   }
-  const pending = host.pendingPermissions ?? [];
+  const attention = checkpointControlFacts(host);
+  const pending = attention.attentionVerified ? host.pendingPermissions ?? [] : [];
   const requestId = request.requestId
     ? (pending.some((candidate) => candidate.id === request.requestId) ? request.requestId : null)
     : pending[0]?.id ?? null;
@@ -224,7 +249,8 @@ async function answerNativeRequest(
 ): Promise<StructuredControlResult> {
   if (request.resolution === undefined) return { status: 400, body: { error: "answer needs a resolution" } };
   if (!request.requestId) return { status: 400, body: { error: "answer names the tool use it answers" } };
-  const open = new Set(host.pendingAttention ?? []);
+  const attention = checkpointControlFacts(host);
+  const open = new Set(attention.attentionVerified ? attention.attentionIds : []);
   const bound = (host.pendingToolUses ?? [])
     .find((candidate) => candidate.toolUseId === request.requestId && open.has(candidate.id));
   if (!bound) {
@@ -271,7 +297,12 @@ export async function dispatchStructuredControl(
     republish?: typeof republishStructuredDeliveryHost;
     onResumed?: (conversationId: string) => void | Promise<void>;
     hostProcessAlive?: (identity: ProcessIdentity | null) => boolean;
+    now?: () => number;
     preflightSource?: typeof import("@/lib/accounts/migration/provider").preflightCodexSource;
+    /** Automatic switches recheck their durable authority before admission. */
+    authorizeReconfigure?: () => void;
+    /** A caller with durable custody can reconcile under its own deadline. */
+    recoverTransportReceipt?: false;
   } = {},
 ): Promise<StructuredControlResult | null> {
   if (request.providerRecovery && (request.action !== "kill" || !request.onlyIfIdle)) {
@@ -280,61 +311,123 @@ export async function dispatchStructuredControl(
   if (!request.action) return null;
   if (!(dependencies.enabled ?? (() => structuredHostsEnabled()))()) return null;
   const registry = dependencies.registry ?? agentRegistry();
-  const conversation = request.path
+  const selectedConversation = request.path
     ? registry.conversationForPath(request.path)
     : request.conversationId.startsWith("conversation_")
       ? registry.conversation(request.conversationId as `conversation_${string}`)
       : null;
-  const generation = conversation?.generations.at(-1);
-  if (!conversation || !generation) return null;
+  if (!selectedConversation?.generations.length) return null;
   if (!request.onlyIfIdle && request.controlOrigin?.kind !== "agent" && request.actor?.kind !== "agent"
     && (STRUCTURED_CONTROL_ACTIONS.has(request.action) || request.action === "resume")) {
-    await cancelSeatQuotaOnControl(conversation.id);
+    await cancelSeatQuotaOnControl(selectedConversation.id);
   }
-  const snapshot = registry.readOnlySnapshot();
-  const entry = snapshot.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
-  if (!entry) return null;
-  // Current legacy ownership wins over retained structured adapter metadata.
-  // The legacy executor revalidates its process fence immediately before acting.
-  if (entry.host) return null;
   /* Host teardown clears the structuredHost column before terminal kill
      projection or reconfigure recovery finishes. Durable conversation state
      keeps those controls on the structured channel throughout that gap. */
-  const structuredKill = request.action === "kill" && !entry.host;
+  const structuredKill = request.action === "kill";
+  const explicitKill = structuredKill && !request.onlyIfIdle;
+  const snapshot = explicitKill ? registry.livenessConversationSnapshot(selectedConversation.id)
+    : dependencies.authorizeReconfigure ? registry.conversationDeliverySnapshot({ conversationId: selectedConversation.id })
+    : registry.readOnlySnapshot();
+  // Use one snapshot for the generation, custody and send cohort.
+  const conversation = snapshot.conversations[selectedConversation.id];
+  const generation = conversation?.generations.at(-1);
+  const providerLaunchCurrent = () => !request.providerRecovery
+    || Boolean(generation && entryForProviderLaunch(snapshot.entries, conversation?.engine, generation.id,
+      request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath));
+  if (!explicitKill && generation?.id !== selectedConversation.generations.at(-1)?.id) {
+    return { status: 409, body: { error: "conversation generation changed before control admission" } };
+  }
+  if (!conversation || !generation) return null;
+  if (!providerLaunchCurrent()) return request.providerRecovery
+    ? { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+      error: "provider recovery launch changed before command admission" } }
+    : { status: 409, body: { error: "provider recovery launch changed before command admission" } };
+  let targets: RuntimeKillTarget[] | undefined;
+  if (explicitKill) {
+    targets = [];
+    const seen = new Set<string>();
+    for (const native of [...conversation.generations].reverse()) {
+      if (seen.has(native.id)) continue;
+      seen.add(native.id);
+      const row = snapshot.entries[sessionKeyId({ engine: conversation.engine, sessionId: native.id })];
+      const process = recordedScopeProcess(row?.structuredHost);
+      if (native === generation || process || row?.claimOwner || recordedAgentScope(row?.structuredHost)
+        || (row?.structuredTerminationSurvivors?.length ?? 0) > 0
+        || (row?.structuredHost?.signalDomain && !row.structuredHost.signalDomain.retired)) {
+        targets.push({ sessionId: native.id, claimEpoch: row?.claimEpoch ?? null, process });
+      }
+    }
+  }
+  const entry = snapshot.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
+  if (!entry && (!targets || targets.length === 1)) return null;
+  // Capture before command admission: a later send is outside this kill's cohort.
+  const pendingSendIds = structuredKill ? [...new Set([
+    ...hotRegistryRows(snapshot, "heldDeliveries").filter(([, row]) => row.conversationId === conversation.id
+      && row.state !== "failed" && row.state !== "delivered").map(([, row]) => row.command.operationId),
+    ...hotRegistryRows(snapshot, "deliveryOperationOwners").filter(([, row]) => row.conversationId === conversation.id
+      && ownsItsSettlement(row) && row.terminalState === null).map(([id]) => id),
+  ])] : [];
+  const pendingSendSet = new Set(pendingSendIds);
+  const fenceSends = (ids = pendingSendIds) => fencePendingSends(ids.filter(id => pendingSendSet.has(id)), { registry,
+    client: dependencies.client === undefined ? runtimeHostClient() : dependencies.client });
   const completedStructuredOwnership = request.action === "reconfigure"
-    && !entry.host
     && registryReceiptsForConversation(snapshot, conversation.id).some((receipt) =>
       receipt.transport === "structured"
         && receipt.state === "completed"
         && registry.canonicalConversationId(receipt.conversationId) === conversation.id);
   const structuredReconfigureRestart = request.action === "reconfigure"
-    && !entry.host
     && (conversation.reconfigure?.status === "applying" || completedStructuredOwnership);
-  if (!entry.structuredHost && !structuredKill && !structuredReconfigureRestart) return null;
+  if (!entry?.structuredHost && !structuredKill && !structuredReconfigureRestart) return null;
 
   if (request.action === "permission") {
-    return await answerPermissionRequest(request, conversation.id, entry.structuredHost!, dependencies);
+    return await answerPermissionRequest(request, conversation.id, entry!.structuredHost!, dependencies);
   }
   if (request.action === "answer") {
-    return await answerNativeRequest(request, conversation.id, entry.structuredHost!, dependencies);
+    return await answerNativeRequest(request, conversation.id, entry!.structuredHost!, dependencies);
   }
 
   if (!STRUCTURED_CONTROL_ACTIONS.has(request.action)) {
     if (request.action === "resume") {
-      if (entry.status === "dead" || entry.status === "unhosted") return null;
+      if (!entry || entry.status === "dead" || entry.status === "unhosted") return null;
+      const key = { engine: conversation.engine, sessionId: generation.id };
       const resumed = (spawned: boolean, held = false): StructuredControlResult => {
+        const host = conversation.engine === "claude" ? structuredDeliveryRegistration(registry, key)?.host : null;
+        const unresolved = host?.resumeDeliveryUnresolved === true;
+        held ||= unresolved;
         if (!held) void Promise.resolve().then(async () => {
           const notify = dependencies.onResumed ?? (await import("@/lib/monitor/resumedSeatTick")).requestResumedSeatTick;
           await notify(conversation.id);
         }).catch(error => console.warn("[structured resume] seat recheck deferred", error instanceof Error ? error.message : String(error)));
-        return { status: 200, body: { ok: true, structured: true, target: conversation.id, outcome: held ? "held" : "resumed", spawned } };
+        return { status: 200, body: { ok: true, structured: true, target: conversation.id, outcome: held ? "held" : "resumed", spawned,
+          ...(unresolved ? { reason: "claude-delivery-unresolved" as const } : {}) } };
       };
       try {
         if ((dependencies.hostProcessAlive ?? structuredHostProcessAlive)(entry.structuredHost?.process ?? null)) {
-          const republished = await (dependencies.republish ?? republishStructuredDeliveryHost)({
-            engine: conversation.engine,
-            sessionId: generation.id,
-          });
+          if (conversation.engine === "claude" && entry.structuredHost?.kind === "claude-broker") {
+            const evidence = await readLivenessTranscriptEvidence("claude", generation.path);
+            const open = evidence?.claudeApiRequest;
+            const now = dependencies.now ?? Date.now;
+            const launchedAt = processLaunchedAt(entry.structuredHost.process?.startIdentity ?? null);
+            const turnRef = entry.structuredHost.activeTurnRef;
+            if (open && evidence?.identity && evidence.nativeTail && (launchedAt === null || open.at >= launchedAt)
+              && !entry.structuredHost.pendingAttention.length && !hostProviderRetryAt(entry.structuredHost.providerRetry, now())
+              && now() - open.at >= DEFAULT_STALL_AFTER_MS
+              && (!turnRef || (turnSilenceProgress("claude", generation.id, turnRef) ?? open.at) <= open.at)
+              && !await claudeApiRequestHasTerminalReceipt(generation.id, entry.structuredHost.process, turnRef, evidence.nativeTail, open)) {
+              const recovered = await (dependencies.recover ?? recoverDeadStructuredConversation)({
+                path: generation.path, conversationId: conversation.id, operationId: request.operationId,
+                ...(request.actor?.kind === "agent" ? { origin: { kind: "agent", conversationId: request.actor.conversationId } } : {}),
+                stalledClaudeRequest: { id: open.id, at: open.at, transcriptIdentity: evidence.identity, claimEpoch: entry.claimEpoch },
+              }, { registry, now });
+              if (!recovered || recovered.conversationId !== conversation.id) {
+                return { status: 503, body: { error: "structured recovery ownership is unavailable" } };
+              }
+              (dependencies.kick ?? kickStructuredDeliveryQueue)();
+              return resumed(recovered.spawned, Boolean(recovered.hold));
+            }
+          }
+          const republished = await (dependencies.republish ?? republishStructuredDeliveryHost)(key);
           if (!republished) {
             // A native Codex process can survive its Viewer connection. Reclaim
             // that verified socket before reporting the conversation resumed.
@@ -375,7 +468,7 @@ export async function dispatchStructuredControl(
        `thread/compact/start`, claude-broker by typing `/compact` into the
        conversation. The 409 is left for a host kind that has neither. */
     const capability = runtimeCompactCapability(conversation.engine);
-    const hostKind = entry.structuredHost?.kind;
+    const hostKind = entry?.structuredHost?.kind;
     if (!capability.supported || (hostKind !== "codex-app-server" && hostKind !== "claude-broker")) {
       return {
         status: 409,
@@ -395,12 +488,16 @@ export async function dispatchStructuredControl(
   const reconfigurableEngine = conversation.engine;
 
   const pipelineStage = snapshot.memberships[conversation.id]?.some(membership => membership.kind === "pipeline");
-  if (structuredKill && ((request.controlOrigin?.kind ?? request.actor?.kind) === "agent" || !pipelineStage)
-    && !entry.structuredHost?.process
+  if (structuredKill && !request.operationId && ((request.controlOrigin?.kind ?? request.actor?.kind) === "agent" || !pipelineStage)
+    && (!targets || targets.length === 1 && !targets[0]?.process)
+    && entry && !entry.structuredHost?.process && !entry.claimOwner
+    && !entry.structuredTerminationSurvivors?.length
+    && (!entry.structuredHost?.signalDomain || entry.structuredHost.signalDomain.retired)
     && (entry.status === "dead" || entry.status === "unhosted")) {
     /* The durable projection already records this session as torn down, so a
        retirement replays the terminal outcome. Pipeline operator stops still
        need durable admission to fence recovery of the dead stage. */
+    await fenceSends();
     return { status: 200, body: { ok: true, structured: true, target: conversation.id, outcome: "delivered" } };
   }
 
@@ -417,15 +514,21 @@ export async function dispatchStructuredControl(
   let attributeSwitch: (() => AccountOverrideNotice | undefined) | null = null;
   let assertSwitchCurrent: (() => void) | null = null;
   try {
-    const requestedCopilotModel = typeof request.reconfiguration?.model === "string" ? request.reconfiguration.model.trim() : "";
+    const requestedModel = typeof request.reconfiguration?.model === "string" ? request.reconfiguration.model.trim() : "";
     const copilotAccount = conversation.engine === "copilot"
       ? listCopilotAccounts().find((account) => account.id === generation.accountId)
       : undefined;
-    const copilotModelEfforts = copilotAccount && requestedCopilotModel
-      ? copilotModelCatalog(copilotAccount.id, copilotAccount.sessionStateDir).models.find((model) => model.id === requestedCopilotModel)?.efforts
-      : undefined;
+    const catalogModelEfforts = copilotAccount && requestedModel
+      ? copilotModelCatalog(copilotAccount.id, copilotAccount.sessionStateDir).models.find((model) => model.id === requestedModel)?.efforts
+      : conversation.engine === "antigravity" && requestedModel
+        ? (() => {
+            const resolved = resolveAntigravityModelAndEffort(requestedModel, null);
+            return antigravityModelCatalog(generation.accountId ?? "default").models
+              .find((model) => model.id === (resolved.baseModel ?? requestedModel))?.efforts;
+          })()
+        : undefined;
     const reconfiguration = request.action === "reconfigure"
-      ? reconfigurationFromBody(reconfigurableEngine!, request.reconfiguration ?? {}, copilotModelEfforts)
+      ? reconfigurationFromBody(reconfigurableEngine!, request.reconfiguration ?? {}, catalogModelEfforts)
       : null;
     if (reconfiguration && !reconfiguration.value) {
       return { status: 400, body: { error: reconfiguration.error ?? "invalid configuration" } };
@@ -437,7 +540,14 @@ export async function dispatchStructuredControl(
       if (conversation.engine === "copilot" && named && named !== generation.accountId) {
         return { status: 409, body: { error: "a Copilot session stays in its account's COPILOT_HOME; account changes require a new conversation", code: "unsupported-capability" } };
       }
+      if (conversation.engine === "antigravity" && named && named !== (generation.accountId ?? "default")) {
+        return { status: 409, body: { error: "an Antigravity session uses the host's signed-in account; account changes are not supported", code: "unsupported-capability" } };
+      }
       const unsettled = await waitingSwitch(client, registry, conversation.id);
+      dependencies.authorizeReconfigure?.();
+      if (dependencies.authorizeReconfigure && unsettled && unsettled.operationId !== operationId) {
+        return { status: 409, body: { error: "an earlier account switch still owns the conversation" } };
+      }
       const waiting = unsettled?.phase === "waiting" ? unsettled : null;
       /* A message already engaged the pick and the conversation is moving: taking it back here would answer
          success while the move carries on. Too late for this route; a claimed switch is cancelled through
@@ -500,7 +610,7 @@ export async function dispatchStructuredControl(
     if (reconfiguration?.value?.accountId) {
       const accountExists = dependencies.accountExists ?? ((engine: "claude" | "codex", accountId: string) =>
         (engine === "claude" ? listClaudeAccounts() : listCodexAccounts()).some((account) => account.id === accountId));
-      if (conversation.engine !== "copilot" && !accountExists(reconfigurableEngine as "claude" | "codex", reconfiguration.value.accountId)) {
+      if (conversation.engine !== "copilot" && conversation.engine !== "antigravity" && !accountExists(reconfigurableEngine as "claude" | "codex", reconfiguration.value.accountId)) {
         return { status: 400, body: { error: `account is not available for ${conversation.engine}` } };
       }
       if (conversation.engine === "codex" && reconfiguration.value.accountId !== generation.accountId) {
@@ -508,6 +618,7 @@ export async function dispatchStructuredControl(
         const assertSource = captureCodexSourceAuthority(registry, conversation.id, generation);
         const intent = JSON.stringify([conversation.reconfigure, conversation.migration]);
         assertSwitchCurrent = () => {
+          dependencies.authorizeReconfigure?.();
           assertSource();
           const current = registry.conversation(conversation.id);
           const owner = registry.conversationDeliverySnapshot({ conversationId: conversation.id }).entries[sessionKeyId({ engine: "codex", sessionId: generation.id })];
@@ -535,7 +646,7 @@ export async function dispatchStructuredControl(
          re-states the account it is already on moves nothing, and the two
          paths answering the same gesture differently is the shape of the
          defect this seam is fixing. */
-      if (reconfiguration.value.accountId !== generation.accountId) {
+      if (reconfiguration.value.accountId !== generation.accountId && !dependencies.authorizeReconfigure) {
         const accountId = reconfiguration.value.accountId;
         attributeSwitch = () => (dependencies.attributeAccountChoice ?? attributeNamedAccountChoice)({
           engine: reconfigurableEngine as "claude" | "codex",
@@ -554,7 +665,8 @@ export async function dispatchStructuredControl(
     }
     const sessionKey = { engine: conversation.engine, sessionId: generation.id };
     const command: RuntimeOperationCommand = request.action === "kill"
-      ? { kind: "kill", operationId, idempotencyKey: operationId, conversationId: conversation.id, sessionKey,
+      ? { kind: "kill", operationId, idempotencyKey: operationId, conversationId: conversation.id, sessionKey, pendingSendIds,
+          ...(targets ? { targets } : {}),
           origin: request.controlOrigin ?? (request.actor?.kind === "agent" ? { kind: "agent", conversationId: request.actor.conversationId } : { kind: "operator" }),
           ...(request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
           ...(request.providerRecovery ? { providerRecovery: request.providerRecovery } : {}) }
@@ -586,10 +698,38 @@ export async function dispatchStructuredControl(
               operationId,
               idempotencyKey: operationId,
               conversationId: conversation.id,
-              turnId: entry.structuredHost?.activeTurnRef ?? null,
+              turnId: checkpointControlFacts(entry?.structuredHost).turnId,
             };
+    dependencies.authorizeReconfigure?.();
     assertSwitchCurrent?.();
+    if (request.providerRecovery) {
+      if (request.admissionGuard && !(await request.admissionGuard())) {
+        return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+          error: "provider recovery turn or delivery proof changed before command dispatch" } };
+      }
+      // The caller's proof can yield while registry ownership changes.
+      const latest = registry.readOnlySnapshot();
+      const latestConversation = latest.conversations[conversation.id];
+      const latestGeneration = latestConversation?.generations.at(-1);
+      if (latestGeneration?.id !== generation.id || !entryForProviderLaunch(latest.entries, conversation.engine, generation.id,
+        request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath)) {
+        return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+          error: "provider recovery launch changed before command dispatch" } };
+      }
+      if (request.admissionGuard) {
+        const latestEntry = latest.entries[sessionKeyId(sessionKey)];
+        if (!latestEntry || latestEntry.claimOwner !== entry?.claimOwner || latestEntry.claimEpoch !== entry?.claimEpoch
+          || latestEntry.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch) {
+          return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+            error: "provider recovery writer changed before command dispatch" } };
+        }
+      }
+    }
     const result = await client.command(command);
+    if (structuredKill && (!request.onlyIfIdle || result.receipt.status === "delivered")
+      && ["pending", "queued", "delivering", "applying", "delivered"].includes(result.receipt.status)) {
+      await fenceSends(result.receipt.pendingSendIds ?? (result.replayed ? [] : pendingSendIds));
+    }
     /* The host holds a durable receipt for this reconfigure, so the switch is a
        thing that happened and the record describes it. */
     assertSwitchCurrent?.();
@@ -611,12 +751,17 @@ export async function dispatchStructuredControl(
       const safe = sanitizeProviderError(error);
       return { status: 409, body: { error: safe.message, code: error instanceof HistorySecurityError ? error.code : "source-ancestor-missing" } };
     }
-    if ((request.action === "kill" || request.action === "reconfigure" || request.action === "compact")
+    if (dependencies.recoverTransportReceipt !== false
+      && (request.action === "kill" || request.action === "reconfigure" || request.action === "compact")
       && isRuntimeHostTransportFailure(error)) {
       /* The socket failed after the command may have reached the journal. The
          durable receipt decides whether structured control owns the response. */
       const durable = await client.operationStatus(operationId).catch(() => null);
       if (durable) {
+        if (structuredKill && (!request.onlyIfIdle || durable.receipt.status === "delivered")
+          && ["pending", "queued", "delivering", "applying", "delivered"].includes(durable.receipt.status)) {
+          await fenceSends(durable.receipt.pendingSendIds ?? []);
+        }
         /* The socket failed, the receipt did not: the command was accepted, so
            this is the same acceptance the success path attributes. */
         try { assertSwitchCurrent?.(); } catch { return { status: 409, body: { error: "account switch ownership changed" } }; }

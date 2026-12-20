@@ -6,6 +6,7 @@ import type { AutoView } from "@/lib/selfUpdate/auto";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { prototypeReviewNotices } from "@/lib/prototypeReview/model";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
+import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -33,7 +34,8 @@ export type MobileAttentionEntry =
   | { kind: "pipeline"; id: string; row: MobileBoardPipelineRow }
   | { kind: "update"; id: string; decision: NonNullable<AutoView["decision"]> }
   /** A task's prototype review that waits for the operator's choice. */
-  | { kind: "prototype"; id: string; notice: PrototypeReviewNotice };
+  | { kind: "prototype"; id: string; notice: PrototypeReviewNotice }
+  | { kind: "secret-request"; id: string; notice: SecretRequestNotice };
 
 /** Conversations first in queue order, then the pipelines — the board's
     Needs-you order (`buildMobileBoard`), so the sheet and the section under
@@ -67,12 +69,44 @@ export function buildNeedsYouQueue(
   tasks: readonly BoardTask[] = [],
   /** The orchestrators' own open questions, which no task carries. */
   seatDecisions: readonly PrototypeReviewNotice[] = [],
+  secretRequests: readonly SecretRequestNotice[] = [],
 ): MobileAttentionEntry[] {
+  return prepareNeedsYouQueue(tasks, pipelines)(files, now, closing, decision, seatDecisions, secretRequests);
+}
+
+/** A file heartbeat changes the live reasons but leaves the task and lane
+ * indexes intact. Re-evaluate deadlines and dismissals on each reading. */
+export function prepareNeedsYouQueue(tasks: readonly BoardTask[], pipelines: readonly Pipeline[]) {
   const finished = finishedWorkIndex(tasks, pipelines);
-  const queue = buildMobileAttentionQueue(buildAttentionQueue(files.map(file => withFinishedAttention(file, now, finished)), now), overviewPipelineRows(pipelines, now, closing));
-  for (const notice of prototypeReviewNotices(tasks, seatDecisions)) queue.push({ kind: "prototype", id: notice.id, notice });
-  if (decision) queue.push({ kind: "update", id: `auto-update:${decision.id}`, decision });
-  return queue;
+  const reviews = tasks.filter(task => task.prototypeReview || task.prototypeReviews?.length || task.prototypeReviewReplica?.summary);
+  return (
+    files: readonly FileEntry[], now: number, closing: readonly string[], decision?: AutoView["decision"],
+    seatDecisions: readonly PrototypeReviewNotice[] = [], secretRequests: readonly SecretRequestNotice[] = [],
+  ): MobileAttentionEntry[] => {
+    const queue = buildMobileAttentionQueue(buildAttentionQueue(files.map(file => withFinishedAttention(file, now, finished)), now), overviewPipelineRows(pipelines, now, closing));
+    /* A seat's round on a task arrives both with the task and with the seat's
+       own questions: one form, one entry, one count. */
+    const forms = new Set<string>();
+    for (const notice of prototypeReviewNotices(reviews, seatDecisions)) if (!forms.has(notice.id)) { forms.add(notice.id); queue.push({ kind: "prototype", id: notice.id, notice }); }
+    for (const notice of secretRequests) queue.push({ kind: "secret-request", id: notice.id, notice });
+    if (decision) queue.push({ kind: "update", id: `auto-update:${decision.id}`, decision });
+    return queue;
+  };
+}
+
+/**
+ * Whether «Needs you» holds an entry (operator, 2026-12-04): only the forms
+ * that wait for the operator's answer, a delivered decision or prototype round
+ * and an open secret request. Everything else waits on someone else: a lane
+ * that stopped and a failed launch wake their project's seat, a worker's
+ * question goes to its seat or stays on its card, and the update decision has
+ * its own dialog. An answered form whose delivery needs attention waits on
+ * nobody: its record, where Retry lives, stands in «Reports» and leaves both the
+ * count and the list. A round another installation answers is no form here.
+ */
+export function needsYouHolds(entry: MobileAttentionEntry): boolean {
+  if (entry.kind === "prototype") return !entry.notice.undelivered;
+  return entry.kind === "secret-request";
 }
 
 /** The board key a lane is focused by: the card that holds the pipeline, the
@@ -84,6 +118,6 @@ export const laneFocusId = (path: string): string | null => (path.startsWith(LAN
 /** The project an entry belongs to. */
 export function attentionEntryProject(entry: MobileAttentionEntry): string {
   if (entry.kind === "update") return entry.decision.project;
-  if (entry.kind === "prototype") return entry.notice.project;
+  if (entry.kind === "prototype" || entry.kind === "secret-request") return entry.notice.project;
   return entry.kind === "conversation" ? entry.item.project : entry.row.pipeline.project;
 }

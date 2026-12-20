@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import dns from "node:dns/promises";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -9,6 +10,7 @@ import {
   ExternalRelayError,
   fetchRelayTargets,
   relayCall,
+  readRelayBytesUrl,
   readRelayJsonUrl,
 } from "./client";
 import {
@@ -123,6 +125,23 @@ test("descriptor refuses cross origin and public HTTP", async () => {
     );
   } finally {
     await server.close();
+  }
+});
+
+test("paired media refuses HTTPS when a cross-origin host also resolves to loopback", async () => {
+  const relay = await startTestRelay(() => ({ status: 404 }));
+  const lookup = spyOn(dns, "lookup").mockImplementation((async () => [
+    { address: "127.0.0.1", family: 4 },
+    { address: "93.184.216.34", family: 4 },
+  ]) as unknown as typeof dns.lookup);
+  try {
+    const port = new URL(relay.origin).port;
+    await expect(readRelayBytesUrl(`https://assets.example:${port}/portrait.jpg`, 1024, { pairedOrigin: relay.origin }))
+      .rejects.toMatchObject({ code: "invalid_address" });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  } finally {
+    lookup.mockRestore();
+    await relay.close();
   }
 });
 
@@ -413,5 +432,95 @@ test("streamed sends retain length, authority, redirect refusal and error key st
     expect(calls).toBe(2); expect(opened).toBe(2);
     await expect(relayCall(`${server.origin}/v1`, "/send", "POST", undefined, undefined, { upload, signal: AbortSignal.abort() })).rejects.toThrow();
     expect(calls).toBe(2); expect(opened).toBe(2);
+  } finally { await server.close(); }
+});
+
+test("an upload answered mid-body keeps the status and marks the answer as given before the body ended", async () => {
+  // A raw port-0 front end: read the headers and a little of the body,
+  // answer without Relay's envelope and close the connection.
+  let answered: () => void = () => {};
+  const served = new Promise<void>(resolve => { answered = resolve; });
+  const status = { value: 400 }, sockets = new Set<net.Socket>();
+  const front = net.createServer(socket => {
+    sockets.add(socket);
+    let seen = Buffer.alloc(0), done = false;
+    socket.on("error", () => {});
+    socket.on("data", chunk => {
+      if (done) return;
+      seen = Buffer.concat([seen, typeof chunk === "string" ? Buffer.from(chunk, "latin1") : chunk]);
+      const head = seen.indexOf("\r\n\r\n");
+      if (head < 0 || seen.length - head - 4 < 1024) return;
+      done = true;
+      const html = "<html>refused</html>";
+      socket.end(`HTTP/1.1 ${status.value} Refused\r\nContent-Type: text/html\r\nContent-Length: ${html.length}\r\nConnection: close\r\n\r\n${html}`,
+        () => { socket.destroy(); answered(); });
+    });
+  });
+  await new Promise<void>(resolve => front.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(front.address() as net.AddressInfo).port}`;
+  const chunk = Buffer.alloc(16384, 1);
+  // The upload withholds its last chunk until the call has settled, so the
+  // answer necessarily arrives while the body is still being produced.
+  let settle!: () => void;
+  const settled = new Promise<void>(resolve => { settle = resolve; });
+  const upload = () => ({ byteLength: chunk.length * 3, contentType: "application/octet-stream",
+    body: async function* () { yield chunk; yield chunk; await settled; yield chunk; } });
+  try {
+    const early = await relayCall(`${origin}/v1`, "/send", "POST", undefined, undefined, { upload: upload() })
+      .then(() => null, (error: unknown) => error);
+    settle();
+    await served;
+    expect(early).toBeInstanceOf(ExternalRelayError);
+    expect({ status: (early as ExternalRelayError).status, beforeBodyEnd: (early as ExternalRelayError).beforeBodyEnd })
+      .toEqual({ status: 400, beforeBodyEnd: true });
+    // A request whose whole body was out before the answer carries no such mark.
+    status.value = 400;
+    const small = Buffer.alloc(2048, 2);
+    await expect(relayCall(`${origin}/v1`, "/send", "POST", undefined, undefined,
+      { upload: { byteLength: small.length, contentType: "application/octet-stream", body: async function* () { yield small; } } }))
+      .rejects.toMatchObject({ status: 400, beforeBodyEnd: false });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => front.close(() => resolve()));
+  }
+});
+
+test("detailed claim errors preserve timeout and DNS classes without copying transport details", async () => {
+  const server = await startTestRelay(async () => { await Bun.sleep(80); return { status: 204 }; });
+  try {
+    await expect(relayCall(`${server.origin}/v1`, "/requests/claim", "POST", {}, secret,
+      { detailedErrors: true, timeoutMs: 10 })).rejects.toMatchObject({ code: "timeout", status: 0 });
+    // Existing callers retain the generic timeout contract.
+    await expect(relayCall(`${server.origin}/v1`, "/requests/claim", "POST", {}, secret,
+      { timeoutMs: 10 })).rejects.toMatchObject({ code: "unreachable", status: 0 });
+  } finally { await server.close(); }
+  const lookup = spyOn(dns, "lookup").mockRejectedValue(new Error("private DNS detail"));
+  try {
+    await expect(relayCall("https://relay.invalid/v1", "/requests/claim", "POST", {}, secret,
+      { detailedErrors: true })).rejects.toMatchObject({ code: "dns_error", status: 0 });
+  } finally { lookup.mockRestore(); }
+});
+
+
+test("claim, heartbeat and completion refusals retain 409 and only allowlisted body reasons", async () => {
+  const { relayHttpRefusal } = await import("./httpDiagnostics");
+  let payload: unknown = { error: { code: "lease_lost", message: "private response detail" } };
+  const server = await startTestRelay(() => ({ status: 409, body: payload }));
+  try {
+    for (const route of ["/requests/claim", "/requests/private-request/heartbeat", "/requests/private-request/complete"]) {
+      for (const [body, expected] of [[{ error: { code: "lease_lost", message: "private response detail" } }, "lease_lost"],
+        [{ error: [{ code: "lease_lost" }] }, "lease_lost"], [{ reason: "lease_lost" }, "lease_lost"],
+        [{ error: { code: "private_response_detail" } }, "other"]] as const) {
+        payload = body;
+        const records: unknown[] = [];
+        const pending = relayCall(`${server.origin}/v1`, route, "POST", {}, secret,
+          { onHttpRefusal: record => { records.push(record); } });
+        await expect(pending).rejects.toMatchObject({ status: 409 });
+        expect(records).toEqual([relayHttpRefusal(route, 409, body)]);
+        const text = JSON.stringify(records);
+        for (const excluded of [server.origin, "private-request", "private response detail", "private_response_detail", secret]) expect(text).not.toContain(excluded);
+        expect(records[0]).toMatchObject({ status: 409, reason: expected });
+      }
+    }
   } finally { await server.close(); }
 });

@@ -5,13 +5,102 @@ import fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import path from "node:path";
 import tailwind from "@tailwindcss/postcss";
-import { chromium, type Browser, type ConnectOptions, type Page } from "playwright-core";
+import { chromium, type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
 import postcss from "postcss";
 import sharp from "sharp";
 
+import { operatorMessageCopy, reviewCopy } from "@/components/conversation/operatorMessageCopy";
 import { translate } from "@/lib/i18n";
+import type { Pipeline } from "@/lib/pipelines/types";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
+import { stubVoiceDevices as stubVoiceDevicesForSettings } from "@/test-helpers/voiceDevicesStub";
 import { createGateSandbox } from "../../../scripts/local-gate";
+
+/** Native transport evidence projected through the production composer in
+ * both canonical browser drivers. Operation IDs are preserved from capture. */
+export async function captureNativeReceiptFrames(browser: Browser, out: string, input: string, widths: number[]) {
+  fs.mkdirSync(out, { recursive: true });
+  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx");
+    type Observation = { phase: string; admission: string; entries: {
+      text: string; images: unknown[]; receipt: import("@/components/runtime/runtimeModel").RuntimeReceipt;
+    }[] };
+    const evidence: Record<string, unknown> = {};
+    try {
+      for (const admission of ["native-seat-adjacent", "contained", "contained-seat", "native-ambiguous"]) {
+        const observations = JSON.parse(fs.readFileSync(path.join(input, admission + ".json"), "utf8")) as Observation[];
+        expect(observations).toHaveLength(2);
+        for (const width of widths) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=lifecycle&lang=${lang}`,
+            { width, height: 844 }, theme, lang, "no-preference", width === 390, 1,
+            new Date(Math.max(...observations.flatMap(observation => observation.entries.map(entry => Date.parse(entry.receipt.at)))) + 1000));
+          try {
+            await page.waitForSelector('[data-evidence-case="lifecycle"]');
+            for (const observation of observations) {
+              await page.evaluate(entries => {
+                (window as unknown as { llvHost: { nativeReceipts(rows: typeof entries): void } }).llvHost.nativeReceipts(entries);
+              }, observation.entries);
+              await page.waitForFunction(count => document.querySelectorAll("[data-outbox-entry]").length === count, observation.entries.length);
+              const expected = observation.entries.map(entry => ({ id: entry.receipt.idempotencyKey,
+                state: observation.phase === "completed" ? "delivered" : "delivering",
+                wait: entry.receipt.status === "uncertain" ? "uncertain"
+                  : entry.receipt.status === "queued" ? "awaiting-turn" : observation.phase === "completed" ? null : "handing-over" }));
+              await page.waitForFunction(expected => expected.every(entry => {
+                const row = Array.from(document.querySelectorAll("[data-outbox-entry]")).find(row => row.getAttribute("data-outbox-entry") === entry.id);
+                return row?.getAttribute("data-outbox-state") === entry.state && row.getAttribute("data-outbox-wait") === entry.wait;
+              }), expected).catch(async error => {
+                const rows = await page.locator("[data-outbox-entry]").evaluateAll(elements => elements.map(element => ({
+                  id: element.getAttribute("data-outbox-entry"), state: element.getAttribute("data-outbox-state"),
+                  wait: element.getAttribute("data-outbox-wait"), text: element.textContent,
+                })));
+                fs.writeFileSync(path.join(out, "receipt-state-failure.json"), JSON.stringify({ admission, width, theme, lang, phase: observation.phase, expected, rows }, null, 2));
+                throw error;
+              });
+              // Show the existing delivery disclosure so queued and unknown
+              // outcomes are readable in the retained frame, including phone.
+              for (const button of await page.locator('[data-outbox-progress]').all()) {
+                if (await button.getAttribute("aria-expanded") === "false") await button.click();
+              }
+              if (observation.phase !== "completed") {
+                await page.waitForFunction(count => document.querySelectorAll("[data-outbox-detail]").length === count, observation.entries.length);
+              }
+              const rows = await page.locator("[data-outbox-entry]").evaluateAll(elements => elements.map(element => ({
+                id: element.getAttribute("data-outbox-entry"), state: element.getAttribute("data-outbox-state"),
+                wait: element.getAttribute("data-outbox-wait"),
+                text: element.textContent, buttons: element.querySelectorAll("button").length,
+              })));
+              expect(rows.map(row => row.id)).toEqual(observation.entries.map(entry => entry.receipt.idempotencyKey));
+              for (const [i, row] of rows.entries()) {
+                expect(row.text).toContain(observation.entries[i]!.text);
+                if (observation.phase === "completed") expect(row.state).toBe("delivered");
+                else expect(row.state).not.toBe("delivered");
+              }
+              if (admission === "contained" && observation.phase === "waiting") {
+                expect(observation.entries[1]!.receipt.status).toBe("queued");
+              }
+              if (admission === "contained-seat" && observation.phase === "waiting") {
+                expect(observation.entries.every(entry => entry.receipt.status === "queued")).toBe(true);
+              }
+              if (admission === "native-ambiguous" && observation.phase === "unconfirmed") {
+                expect(observation.entries.every(entry => entry.receipt.status === "uncertain")).toBe(true);
+                expect(await page.locator("[data-outbox-retry]").count()).toBe(0);
+              }
+              expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+              await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 0; } });
+              const name = `${admission}-${observation.phase}-${width}-${theme}-${lang}`;
+              evidence[name] = { original: observation, rows };
+              await page.screenshot({ path: path.join(out, name + ".png"), fullPage: true });
+              for (const button of await page.locator('[data-outbox-progress]').all()) {
+                if (await button.getAttribute("aria-expanded") === "true") await button.click();
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, widths.join("-") + "-receipts.json"), JSON.stringify(evidence, null, 2));
+    return Object.keys(evidence).length;
+  } finally { served.stop(); }
+}
 
 /** Chrome's singleton socket must fit the platform's short Unix socket path. */
 export async function withAppConnectBrowserTemp<T>(run: () => Promise<T>): Promise<T> {
@@ -289,7 +378,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
         catalogs++;
         return Response.json({ files: [], pipelines: showStored ? loadPipelines() : controls, tasks: [controlTask], flows: [], workflows: [],
           projectCatalog: [{ project, displayName: "Atlas", conversations: 0, smt: 1 }], projectCwds: { [project]: repo },
-          systemHealth: { tmux: { status: "healthy" } } }, { headers: { ETag: `"catalog-${catalogs}"` } });
+          systemHealth: {} }, { headers: { ETag: `"catalog-${catalogs}"` } });
       },
       "/api/pipelines": async (request: Request) => {
         if (request.method !== "POST") return Response.json({ pipelines: showStored ? loadPipelines() : [] });
@@ -577,12 +666,168 @@ export function ownedBrowserSocketEnvironment() {
     close: () => fs.rmSync(directory, { recursive: true, force: true }) };
 }
 
-export async function serveEvidenceFixture(
-  outDir: string,
-  entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
-  responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean } = {},
-): Promise<{ base: string; stop: () => void }> {
+export async function captureProvisioningStepGeometry(browser: Browser, out: string, widths: number[]) {
+  const { buildPipeline, savePipelines } = await import("@/lib/pipelines/store");
+  const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
+  const { GET } = await import("@/app/api/pipelines/route");
+  const { NextRequest } = await import("next/server");
+  const now = Date.parse("2026-11-24T10:00:15Z");
+  const at = new Date(now - 8000).toISOString();
+  const id = "provision-geometry";
+  const task = { id: "provision-task", text: "Prepare the release checkout", project: "atlas",
+    status: "assigned", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at };
+  const role = { roleId: "builder" as const };
+  const resolved = resolvePipelineRole({ role }, "run", pipelineRoleLookup);
+  if (!resolved.role) throw new Error(resolved.error);
+  const lane = buildPipeline({ id, task: task.text, taskIds: [task.id], project: "atlas", repoDir: "/fixture/atlas",
+    srcPath: null, srcConversationId: null, now: at,
+    stages: [{ id: "build", kind: "run", role, effectiveRole: resolved.role, next: null, prompt: "{{task}}" }] });
+  const update = (phase: "checking" | "timed-out" | "retrying" | "running") => {
+    lane.state = phase === "running" ? "running" : "provisioning";
+    if (phase === "running") delete lane.provisioningJob;
+    else lane.provisioningJob = { version: 1, kind: "provision", token: "fixture-provision-owner",
+      subject: "a".repeat(64), planSubject: "b".repeat(64), generation: phase === "retrying" ? 2 : 1,
+      owner: { pid: 17, bootEpoch: "fixture-epoch", startIdentity: "fixture-start", instance: "fixture-instance", release: "fixture" },
+      step: phase === "retrying" ? "verifyingCheckout" : "checkingDependencies", since: now - (phase === "retrying" ? 1000 : 8000),
+      deadlineAt: now + 2000, executionDeadlineAt: now + 360_000, status: phase === "timed-out" ? "waiting" : "running",
+      ...(phase === "retrying" ? { interruption: { step: "checkingDependencies", since: now - 13_000,
+        deadlineAt: now - 5_000, observedAt: now - 5_000, reason: "provision-step-timeout" } } : {}),
+      ...(phase === "timed-out" ? { retryAt: now + 5000, interruption: {
+        step: "checkingDependencies", since: now - 8000, deadlineAt: now, observedAt: now, reason: "provision-step-timeout",
+      }, blockingOwnerToken: "4f3a9c21-owner-fixture" } : {}),
+    };
+    savePipelines([lane]);
+  };
+  let sequence = 0;
+  const server = await serveEvidenceFixture(path.join(process.env.TMPDIR!, "provision-geometry"), undefined, {
+    "/api/team": { mode: "solo", me: null, members: [], methods: {} },
+    "/api/tasks": { tasks: [task] },
+    "/api/files": async () => {
+      const answer = await GET(new NextRequest("http://127.0.0.1/api/pipelines"));
+      if (!answer.ok) throw new Error("fixture pipeline list is unavailable");
+      const value = await answer.json() as { pipelines: Pipeline[] };
+      expect(value.pipelines).toHaveLength(1);
+      expect(value.pipelines[0]?.provisioningJob).toBeUndefined();
+      if (lane.state === "provisioning") {
+        expect(value.pipelines[0]?.provisioningStep?.since).toBe(now - (lane.provisioningJob?.step === "verifyingCheckout" ? 1000 : 8000));
+        if (lane.provisioningJob?.step === "verifyingCheckout") expect(value.pipelines[0]?.provisioningStep?.retrying).toBe(true);
+      }
+      return Response.json({ ...value, files: [], tasks: [task], flows: [], workflows: [],
+        projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+        projectCwds: { atlas: "/fixture/atlas" }, systemHealth: {} }, { headers: { ETag: `"catalog-${++sequence}"` } });
+    },
+  });
+  const frames = [];
+  const reading = async (reason: Locator) => reason.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const rectangles = [...range.getClientRects()];
+    const clippedBy: string[] = [];
+    const whole = rectangles.every(rect => {
+      if (rect.left < -1 || rect.right > innerWidth + 1 || rect.top < -1 || rect.bottom > innerHeight + 1) {
+        clippedBy.push("viewport");
+        return false;
+      }
+      for (let parent: Element | null = element; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent), box = parent.getBoundingClientRect();
+        if ((/(clip|hidden|scroll|auto)/.test(style.overflowX) && (rect.left < box.left - 1 || rect.right > box.right + 1))
+          || (/(clip|hidden|scroll|auto)/.test(style.overflowY) && (rect.top < box.top - 1 || rect.bottom > box.bottom + 1))) {
+          clippedBy.push(parent.className?.toString() ?? "");
+          return false;
+        }
+      }
+      return true;
+    });
+    const rgb = (value: string) => (value.match(/[\d.]+/g) ?? []).map(Number);
+    const luminance = (color: number[]) => color.slice(0, 3).map(value => {
+      const channel = value / 255;
+      return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+    }).reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index]!, 0);
+    const foreground = luminance(rgb(getComputedStyle(element).color));
+    let contrast = 0;
+    for (let parent: Element | null = element; parent; parent = parent.parentElement) {
+      const background = rgb(getComputedStyle(parent).backgroundColor);
+      if (background.length !== 3 && background[3] !== 1) continue;
+      const light = luminance(background);
+      contrast = (Math.max(foreground, light) + .05) / (Math.min(foreground, light) + .05);
+      break;
+    }
+    return { whole: rectangles.length > 0 && whole, clippedBy, contrast, text: element.textContent };
+  });
+  fs.mkdirSync(out, { recursive: true });
+  try {
+    for (const width of widths) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      update("checking");
+      const phone = width === 390;
+      const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", phone);
+      try {
+        page.setDefaultTimeout(8_000);
+        await context.addInitScript(theme => {
+          localStorage.setItem("llv-theme", theme);
+          localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null }));
+        }, theme);
+        await page.clock.install({ time: new Date(now) });
+        await page.goto(`${server.base}?scenario=board-timeline#p=atlas`);
+        if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+        const selector = `[data-pipeline-reason="${id}"]`;
+        const reason = page.locator(selector).first();
+        const refresh = async () => {
+          await page.evaluate(() => {
+            window.dispatchEvent(new Event("llv:files-changed"));
+            window.dispatchEvent(new Event("llv:pipelines-changed"));
+          });
+          await page.clock.runFor(500);
+        };
+        const phaseTexts = lang === "en" ? ["Checking dependency inputs", "Retry pending · Checking dependency inputs", "Retrying · Verifying the worktree"]
+          : ["Перевірка вхідних даних залежностей", "Очікування повтору · Перевірка вхідних даних залежностей", "Повторна перевірка · Перевірка робочої копії"];
+        for (const [index, phase] of (["checking", "timed-out", "retrying"] as const).entries()) {
+          update(phase);
+          if (index) await refresh();
+          await reason.waitFor();
+          await page.waitForFunction(({ selector, expected }) => document.querySelector(selector)?.textContent?.startsWith(expected),
+            { selector, expected: phaseTexts[index]! });
+          const geometry = await reading(reason);
+          const name = `${width}-${lang}-${theme}-${phase}`;
+          await page.screenshot({ path: path.join(out, name + ".png") });
+          expect(geometry.whole, JSON.stringify(geometry)).toBe(true);
+          expect(geometry.contrast).toBeGreaterThanOrEqual(4.5);
+          if (phase === "timed-out") {
+            expect(geometry.text).toMatch(lang === "en"
+              ? / · \d+ s · Waiting: the step deadline expired · Owner token 4f3a9c21$/
+              : / · \d+ с · Очікування: сплив строку кроку · Токен власника 4f3a9c21$/);
+          } else expect(geometry.text).toMatch(lang === "en" ? / · \d+ s$/ : / · \d+ с$/);
+          frames.push({ name, ...geometry });
+          if (index === 0) {
+            await page.clock.runFor(31_000);
+            await page.waitForFunction(({ selector, text }) => document.querySelector(selector)?.textContent !== text,
+              { selector, text: geometry.text });
+          }
+        }
+        update("running");
+        await refresh();
+        await reason.waitFor({ state: "hidden" });
+        await page.locator(`[data-pipeline="${id}"][data-lane-state="running"]`).first().waitFor();
+        const name = `${width}-${lang}-${theme}-running`;
+        await page.screenshot({ path: path.join(out, name + ".png") });
+        frames.push({ name, cleared: true });
+        expect(pageErrors).toEqual([]);
+      } catch (error) {
+        await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-failure.png`) });
+        throw error;
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(frames, null, 2) + "\n");
+    return frames.length;
+  } finally { server.stop(); }
+}
+
+const evidenceHtml = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head>'
+        + '<body><div id="root" style="height:100dvh;display:flex;flex-direction:column"></div><script type="module" src="/app.js"></script></body></html>';
+
+export async function buildEvidenceAssets(
+  outDir: string, entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
+  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; isolationCounters?: boolean } = {},
+) {
   /* Bundled in a separate process: inside the `bun test` process,
      `Bun.build` resolves the `@/` alias for some module graphs and not for
      others, and the fixture's graph is one of the others. The builder stubs
@@ -590,13 +835,24 @@ export async function serveEvidenceFixture(
   const bundle = path.join(outDir, "bundle");
   const build = Bun.spawnSync([
     process.execPath, path.resolve("src/components/kanban/buildEvidenceFixture.ts"), path.resolve(entryFixture), bundle,
+    ...(options.isolationCounters ? ["--isolation-counters"] : []),
     ...(options.serialComposerPrerequisites ? ["--serial-composer-prerequisites"] : []),
   ], { stdout: "pipe", stderr: "pipe", env: { ...process.env, LLV_DERIVATION_TIMING: options.derivationTiming ? "1" : "0" } });
   if (build.exitCode !== 0) throw new Error(`fixture bundle failed: ${build.stderr.toString()}${build.stdout.toString()}`);
   const entry = path.join(bundle, `${path.basename(entryFixture).replace(/\.tsx?$/, "")}.js`);
   const css = await postcss([tailwind()]).process(fs.readFileSync("src/app/globals.css", "utf8"), { from: path.resolve("src/app/globals.css") });
+  return { entry, css: css.css, html: evidenceHtml };
+}
+
+export async function serveEvidenceFixture(
+  outDir: string,
+  entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
+  responses: Record<string, unknown> = {},
+  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1" } = {},
+): Promise<{ base: string; stop: () => void }> {
+  const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
   const server = Bun.serve({
-    hostname: "127.0.0.1",
+    hostname: options.hostname ?? "127.0.0.1",
     port: 0,
     // Browser Stop aborts an in-flight HTTP response. Bun's fixture adapter
     // needs the same aborted-request boundary the Next adapter supplies.
@@ -612,18 +868,20 @@ export async function serveEvidenceFixture(
         return typeof response === "function" ? response(request) : Response.json(response);
       }
       if (pathname === "/api/task-icons") return Response.json({ icons: await taskIconNodes((searchParams.get("names") ?? "").split(",")) });
+      /* The memory window asks for the profile kept on this machine; a case about something else has none. */
+      if (pathname === "/api/memory-profile") return Response.json({ state: "none", profile: null, pausedBy: null });
       if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
       if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
-      if (pathname === "/style.css") return new Response(css.css, { headers: { "content-type": "text/css" } });
+      if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });
       return new Response(
-        '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head>'
-        + '<body><div id="root" style="height:100dvh;display:flex;flex-direction:column"></div><script type="module" src="/app.js"></script></body></html>',
+        evidenceHtml,
         { headers: { "content-type": "text/html" } },
       );
     },
   });
   adopt(() => server.stop(true));
-  return { base: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) };
+  const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
+  return { base: `http://${hostname}:${server.port}/`, stop: () => server.stop(true) };
 }
 
 export async function openFixture(
@@ -647,6 +905,7 @@ export async function openFixture(
      an operator's screen draws it; everything else is measured at 1. */
   deviceScaleFactor = 1,
   now?: Date,
+  frozenAt?: Date,
 ) {
   const context = await browser.newContext({
     viewport, deviceScaleFactor, colorScheme: scheme, reducedMotion: motion,
@@ -656,10 +915,738 @@ export async function openFixture(
   if (lang) await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(lang)}); } catch {}`);
   const page = await context.newPage();
   if (now) await page.clock.setFixedTime(now);
+  if (frozenAt) {
+    await page.clock.install({ time: frozenAt });
+    await page.clock.pauseAt(frozenAt);
+  }
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto(url);
   return { context, page, pageErrors };
+}
+
+export async function captureSecretRequestCards(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-fixture-"));
+  const server = await serveEvidenceFixture(bundle);
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  const envId = `sr_${"2".repeat(32)}`;
+  const dummy = "demo-value-only";
+  const changedPath = "/workspace/atlas/integrations/report-service/local/.env";
+  try {
+    for (const width of phone ? [390] : [800, 1440]) {
+      for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${width}-${language}-${scheme}`;
+        const fixture = `${server.base}?decisions=secrets&lang=${language}`;
+        const { context, page, pageErrors } = await openFixture(browser, fixture, { width, height: phone ? 844 : 900 }, scheme,
+          language, "reduce", phone, 1, new Date("2026-11-26T18:00:00Z"));
+        const frame = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
+        const strip = page.locator('[data-decision-strip="3"]');
+        try {
+          if (phone) await page.locator("[data-mobile2-seat-open]").click();
+          else {
+            const seat = page.locator("[data-kanban-seat]");
+            await seat.waitFor();
+            for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+              await page.locator("[data-attention-toast-dismiss]").first().click();
+            }
+            if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+            await page.locator('[data-decision-strip="3"], [data-decision-tab-count="3"]').first().waitFor();
+            if (!await strip.isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+          }
+          await strip.waitFor();
+          expect((await strip.textContent())?.trim()).toBe(translate(language, "decisions.waiting", { count: 3 }));
+          await frame("01-strip");
+          await strip.click();
+          const scope = page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
+          const card = scope.locator("[data-secret-request]");
+          const field = card.locator("input");
+          const save = card.locator("[data-secret-save]");
+          const heights = new Map<string, number>();
+          const geometry = async (state: string) => {
+            await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+            const reading = await card.evaluate(node => {
+              const boundary = node.closest("[data-decision-list]")!.getBoundingClientRect();
+              const box = node.getBoundingClientRect();
+              const decline = node.parentElement!.querySelector("[data-secret-decline]")!.getBoundingClientRect();
+              const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+              let clipped = 0;
+              for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                if (!text.textContent?.trim()) continue;
+                /* A line cut short on purpose ends in an ellipsis inside its own box. */
+                const owner = text.parentElement!;
+                const style = getComputedStyle(owner);
+                if (style.textOverflow === "ellipsis" && style.overflowX === "hidden") {
+                  const own = owner.getBoundingClientRect();
+                  if (own.left < box.left - 1 || own.right > box.right + 1) clipped++;
+                  continue;
+                }
+                const range = document.createRange();
+                range.selectNode(text);
+                for (const line of range.getClientRects()) {
+                  if (line.left < box.left - 1 || line.right > box.right + 1) clipped++;
+                }
+              }
+              /* The header says what it writes to on one line (operator, 2026-11-26). */
+              const titleLines = new Set([...node.querySelectorAll("[data-secret-title] > span")].map(part => Math.round(part.getBoundingClientRect().top))).size;
+              return { width: box.width, height: box.height, clipped, titleLines, overflow: node.scrollWidth - node.clientWidth,
+                top: box.top, declineBottom: decline.bottom, listTop: boundary.top, listBottom: boundary.bottom,
+                actionsVisible: box.top >= boundary.top - 1 && decline.bottom <= Math.min(boundary.bottom, innerHeight) + 1 };
+            });
+            readings.push({ tag, state, ...reading });
+            expect(reading.titleLines, `${tag} ${state}: header on one line`).toBe(1);
+            heights.set(state, reading.height);
+            expect(reading.clipped).toBe(0);
+            expect(reading.overflow).toBeLessThanOrEqual(1);
+            expect(reading.actionsVisible, JSON.stringify({ tag, state, ...reading })).toBe(true);
+          };
+          /* A request stands as its short card until the operator opens it. */
+          await scope.locator(`[data-decision-row="sr_${"1".repeat(32)}"]`).click();
+          await card.waitFor();
+          expect(await card.getAttribute("data-secret-request")).toBe(`sr_${"1".repeat(32)}`);
+          expect(await scope.locator("[data-decision-tab-count]").textContent()).toBe("3");
+          await geometry("file");
+          await frame("02-file");
+          await scope.locator(`[data-decision-row="${envId}"]`).click();
+          await scope.locator(`[data-secret-request="${envId}"]`).waitFor();
+          await geometry("env");
+          expect(Math.abs(heights.get("env")! - heights.get("file")!), `${tag}: the env card is as tall as the file card`).toBeLessThanOrEqual(1);
+          await frame("03-env");
+          await field.fill(dummy);
+          await card.locator('button[aria-pressed="false"]').click();
+          expect(await field.getAttribute("type")).toBe("text");
+          await frame("04-revealed-demo");
+
+          const received = Promise.withResolvers<{ type: string | undefined; revision: string | undefined; intact: boolean }>();
+          const respond = Promise.withResolvers<void>();
+          await page.route(`**/api/secret-requests/${envId}/value`, async route => {
+            const request = route.request();
+            received.resolve({ type: request.headers()["content-type"], revision: request.headers()["x-llv-secret-revision"],
+              intact: request.postDataBuffer()?.equals(Buffer.from(dummy)) ?? false });
+            await respond.promise;
+            await route.fulfill({ status: 409, json: { code: "secret_destination_changed", secretRequests: await page.evaluate(async () => {
+              window.dispatchEvent(new Event("fixture-secret-destination-changed"));
+              const response = await fetch("/api/projects/decisions?project=atlas");
+              return (await response.json()).secretRequests;
+            }) } });
+          });
+          try {
+            await save.click();
+            expect(await received.promise).toEqual({ type: "application/octet-stream", revision: "b".repeat(64), intact: true });
+            expect(await field.inputValue()).toBe("");
+            expect(await field.getAttribute("type")).toBe("password");
+            expect(await save.isDisabled()).toBe(true);
+            await frame("05-saving");
+          } finally { respond.resolve(); }
+          await card.getByRole("alert").waitFor();
+          expect(await card.locator("[data-secret-destination]").textContent()).toBe(changedPath);
+          /* The alert asks to review the new destination, so the path stands beside it, not under Details. */
+          const changed = card.locator("[role=alert] [data-secret-changed-destination]");
+          expect(await changed.isVisible()).toBe(true);
+          expect(await changed.textContent()).toBe(changedPath);
+          expect(await field.inputValue()).toBe("");
+          expect((await card.innerHTML()).includes(dummy)).toBe(false);
+          await geometry("refused");
+          await frame("06-refused");
+          expect(pageErrors).toEqual([]);
+          if (language === "en" && scheme === "light") {
+            await page.goto(`${fixture}&project=atlas&secretRequest=${envId}`);
+            await page.locator(`[data-secret-request="${envId}"] input[type="password"]`).waitFor();
+          }
+        } catch (error) {
+          await frame("failed").catch(() => {});
+          failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+    }
+    fs.writeFileSync(path.join(out, `${phone ? "phone" : "desktop"}-geometry.json`), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
+}
+
+/** The secret request's outcomes and its Needs-you entry, drawn through the same fixture as the cards above:
+ *  the ordinary decision beside the request, the saved, declined and expired answers, and the entry in the
+ *  Needs-you panel (desktop) or sheet (phone) with the link that opens the request. Each frame is measured
+ *  from text ranges inside the list's own box. */
+export async function captureSecretRequestOutcomes(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-outcomes-"));
+  const server = await serveEvidenceFixture(bundle);
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  const first = `sr_${"1".repeat(32)}`;
+  const second = `sr_${"2".repeat(32)}`;
+  const value = "demo-value-only";
+  const sizes = phone ? [{ width: 390, height: 844 }] : [{ width: 1000, height: 700 }, { width: 1440, height: 900 }];
+  try {
+    for (const size of sizes) for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+      const tag = `${size.width}-${language}-${scheme}`;
+      const fixture = `${server.base}?decisions=secrets&lang=${language}`;
+      const open = async () => {
+        const opened = await openFixture(browser, fixture, size, scheme, language, "reduce", phone, 1, new Date("2026-11-26T18:00:00Z"));
+        const { page } = opened;
+        if (phone) await page.locator("[data-mobile2-seat-open]").click();
+        else {
+          const seat = page.locator("[data-kanban-seat]");
+          await seat.waitFor();
+          for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+            await page.locator("[data-attention-toast-dismiss]").first().click();
+          }
+          if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+          await page.locator('[data-decision-strip="3"], [data-decision-tab-count="3"]').first().waitFor();
+          if (!await page.locator('[data-decision-strip="3"]').isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+        }
+        return opened;
+      };
+      const scopeOf = (page: Page) => page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
+      const showDecisions = async (page: Page) => {
+        await page.locator('[data-decision-strip="3"]').click();
+        await scopeOf(page).locator(`[data-decision-row="${first}"]`).click();
+        await scopeOf(page).locator(`[data-secret-request="${first}"]`).waitFor();
+      };
+      /* Whole text lines of `selector` inside the list's own box: no line cut by its top or bottom edge. */
+      const whole = (page: Page, selector: string) => page.evaluate((query) => {
+        const list = document.querySelector("[data-decision-list]")!.getBoundingClientRect();
+        const node = document.querySelector(query);
+        if (!node) return { found: false, whole: false, lines: 0 };
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        let lines = 0;
+        let whole = true;
+        for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+          if (!text.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNode(text);
+          for (const line of range.getClientRects()) {
+            lines++;
+            if (line.top < list.top - 0.5 || line.bottom > list.bottom + 0.5) whole = false;
+          }
+        }
+        return { found: true, whole, lines };
+      }, selector);
+      const wait = async (page: Page) => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      const answerWith = async (page: Page, kind: "value" | "decline", status: number, code?: string) => {
+        await page.route(`**/api/secret-requests/*/${kind}`, async route => {
+          const id = new URL(route.request().url()).pathname.split("/")[3]!;
+          const remaining = await page.evaluate(async (closed) => {
+            window.dispatchEvent(new CustomEvent("fixture-secret-closed", { detail: closed }));
+            return (await (await fetch("/api/projects/decisions?project=atlas")).json()).secretRequests;
+          }, id);
+          await route.fulfill({ status, json: { ...(code ? { code } : {}), secretRequests: remaining } });
+        });
+      };
+      const outcome = async (name: string, kind: "value" | "decline", status: number, text: string, code?: string) => {
+        const { context, page, pageErrors } = await open();
+        const frame = (suffix: string) => page.screenshot({ path: path.join(out, `${tag}-${name}${suffix}.png`) });
+        try {
+          await showDecisions(page);
+          const scope = scopeOf(page);
+          await answerWith(page, kind, status, code);
+          if (kind === "value") {
+            await scope.locator(`[data-secret-request="${first}"] input`).fill(value);
+            await scope.locator("[data-secret-save]").click();
+          } else await scope.locator("[data-secret-decline]").click();
+          await scope.locator("[data-decision-feedback]").waitFor();
+          await scope.locator(`[data-decision-row="${second}"]`).waitFor();
+          await wait(page);
+          expect((await scope.locator("[data-decision-feedback]").textContent())?.trim()).toBe(text);
+          const status_ = await whole(page, "[data-decision-feedback]");
+          const title = await whole(page, `[data-decision-row="${second}"] [data-wait-reason]`);
+          readings.push({ tag, state: name, status: status_, title });
+          expect(status_, JSON.stringify({ tag, name, status_ })).toMatchObject({ found: true, whole: true });
+          expect(title, JSON.stringify({ tag, name, title })).toMatchObject({ found: true, whole: true });
+          expect(pageErrors).toEqual([]);
+          await frame("");
+        } catch (error) {
+          await frame("-failed").catch(() => {});
+          failures.push(`${tag} ${name}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      };
+      const target = (id: string) => id === first ? "report-token.txt" : "REPORT_SERVICE_TOKEN → .env";
+      const t = (key: Parameters<typeof translate>[1], values?: Record<string, string>) => translate(language, key, values);
+      /* The words a surface reads as: a line may break before the arrow, never between it and the file. */
+      const arrow = (text: string) => text.replace(" → ", " →\u00a0");
+      await outcome("c02-saved", "value", 200, t("secretRequest.saved", { target: arrow(target(first)) }));
+      await outcome("c03-expired", "value", 409, t("secretRequest.closed.secret_expired", { target: arrow(target(first)) }), "secret_expired");
+      await outcome("c06-declined", "decline", 200, t("secretRequest.declined", { target: arrow(target(first)) }));
+
+      /* The ordinary decision beside the request: one open-card treatment. */
+      {
+        const { context, page } = await open();
+        try {
+          await showDecisions(page);
+          const scope = scopeOf(page);
+          const secretStyle = await scope.locator("[data-secret-request]").evaluate(node => ({
+            border: getComputedStyle(node).borderTopColor, head: getComputedStyle(node.querySelector("header")!).backgroundColor,
+            time: Boolean(node.querySelector("header time")) }));
+          const title = scope.locator("[data-secret-title]");
+          const env = scope.locator(`[data-decision-row="${second}"]`);
+          await env.click();
+          await scope.locator(`[data-secret-request="${second}"]`).waitFor();
+          const together = await scope.locator("[data-secret-title]").evaluate(node => {
+            const tops = new Set<number>();
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              const range = document.createRange();
+              range.selectNode(text);
+              for (const line of range.getClientRects()) tops.add(Math.round(line.top));
+            }
+            return tops.size;
+          });
+          expect(together, `${tag}: "KEY → file" shares one line`).toBe(1);
+          /* The open title is one line of two spans, so both its spaces are unbreakable. */
+          expect(await title.textContent()).toBe(target(second).replace(" → ", "\u00a0→\u00a0"));
+          expect(await scope.locator(`[data-secret-request="${second}"] [data-decision-collapse]`).getAttribute("aria-label")).toContain(t("secretRequest.titleFor", { target: arrow(target(second)) }));
+          const requester = (await scope.locator("[data-secret-request] dl dd").first().textContent()) ?? "";
+          expect(requester, `${tag}: requester line`).not.toMatch(/codex|configure|\bintegration\b/);
+          const ordinary = scope.locator("[data-decision-row]:not([data-decision-row^='sr_'])").first();
+          await ordinary.click();
+          await scope.locator('[data-decision-card="open"]').waitFor();
+          const decisionStyle = await scope.locator('[data-decision-card="open"]').evaluate(node => ({
+            border: getComputedStyle(node).borderTopColor, head: getComputedStyle(node.querySelector("header")!).backgroundColor,
+            time: Boolean(node.querySelector("header time")) }));
+          expect(secretStyle.border).toBe(decisionStyle.border);
+          expect(secretStyle.head).toBe(decisionStyle.head);
+          expect([secretStyle.time, decisionStyle.time]).toEqual([true, true]);
+          await wait(page);
+          await page.screenshot({ path: path.join(out, `${tag}-c01-ordinary-decision.png`) });
+          await scope.locator(`[data-decision-row="${second}"]`).click();
+          await scope.locator(`[data-secret-request="${second}"]`).waitFor();
+          await wait(page);
+          /* By default the card says one line of reason over the field, Save and Decline; the rest is folded. */
+          const card = scope.locator(`[data-secret-request="${second}"]`);
+          expect(await card.locator("[data-secret-details]").evaluate(node => (node as HTMLDetailsElement).open)).toBe(false);
+          expect(await card.locator("[data-secret-hint]").count()).toBe(0);
+          expect(await card.locator("[data-secret-reason]").evaluate(node => node.getClientRects().length)).toBe(1);
+          await page.screenshot({ path: path.join(out, `${tag}-c01b-open-secret-request.png`) });
+          await card.locator("input").fill("short$");
+          await card.locator('[data-secret-hint="env"]').waitFor();
+          await wait(page);
+          await page.screenshot({ path: path.join(out, `${tag}-c01c-invalid-value.png`) });
+          await card.locator("input").fill("");
+          await card.locator("[data-secret-details] summary").click();
+          await card.locator("[data-secret-destination]").waitFor({ state: "visible" });
+          await card.locator("[data-secret-details]").scrollIntoViewIfNeeded();
+          await wait(page);
+          await page.screenshot({ path: path.join(out, `${tag}-c01d-details-open.png`) });
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-c01-failed.png`) }).catch(() => {});
+          failures.push(`${tag} c01: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+
+      /* The Needs-you entry, and the link from it to the request. */
+      {
+        const { context, page } = await open();
+        try {
+          await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
+          /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; a request is a row there. */
+          /* Both stand as short cards, told apart by what each asks the secret for. */
+          const list = `${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list]`;
+          const rows = page.locator(`${list} :is([data-decision-row^="sr_"], [data-secret-request])`);
+          await rows.first().waitFor();
+          expect(await rows.count()).toBe(2);
+          const texts = await rows.evaluateAll(nodes => nodes.map(node => node.textContent ?? ""));
+          expect(new Set(texts).size, `${tag}: two requests read differently: ${JSON.stringify(texts)}`).toBe(2);
+          await rows.first().scrollIntoViewIfNeeded();
+          await wait(page);
+          await page.screenshot({ path: path.join(out, `${tag}-${phone ? "c04" : "c07"}-needs-you.png`) });
+          /* The folded request opens in place: its card takes the row's place. */
+          const folded = page.locator(`${list} [data-decision-row^="sr_"]`).first();
+          const opening = await folded.getAttribute("data-decision-row");
+          await folded.click();
+          await page.locator(`${list} [data-decision-row="${opening}"]`).waitFor({ state: "detached" });
+          await page.locator(`${list} [data-secret-request]`).first().waitFor();
+          await wait(page);
+          await page.screenshot({ path: path.join(out, `${tag}-c05-opened-from-needs-you.png`) });
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-c04-failed.png`) }).catch(() => {});
+          failures.push(`${tag} needs-you: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+    }
+    fs.writeFileSync(path.join(out, `${phone ? "phone" : "desktop"}-outcomes.json`), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
+}
+
+/** The secret request cards with long names (`&decisions=secrets-long`): a 54-character file and a 57-character variable
+ *  written to `.env`. Read from rendered boxes and text ranges: the title ends left of the time, the short file name
+ *  stays whole in the card, the folded row and the saved status, a folded row keeps room above and below its wrapped
+ *  title, the saved status stays inside the list, and the last line of the open Details has room under it. */
+export async function captureSecretRequestLongNames(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-long-"));
+  const server = await serveEvidenceFixture(bundle);
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  const file = `sr_${"3".repeat(32)}`;
+  const env = `sr_${"4".repeat(32)}`;
+  try {
+    for (const width of phone ? [320, 390, 600] : [1000, 1440]) for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+      const tag = `${width}-${language}-${scheme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=secrets-long&lang=${language}`,
+        { width, height: phone ? 844 : 900 }, scheme, language, "reduce", phone, 1, new Date("2026-11-26T18:00:00Z"));
+      const frame = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
+      try {
+        if (phone) await page.locator("[data-mobile2-seat-open]").click();
+        else {
+          const seat = page.locator("[data-kanban-seat]");
+          await seat.waitFor();
+          for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+            await page.locator("[data-attention-toast-dismiss]").first().click();
+          }
+          if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+          await page.locator('[data-decision-strip="5"], [data-decision-tab-count="5"]').first().waitFor();
+          if (!await page.locator('[data-decision-strip="5"]').isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+        }
+        await page.locator('[data-decision-strip="5"]').click();
+        const scope = page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
+        await scope.locator("[data-secret-request]").waitFor();
+        const settle = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        /* How many lines «→ .env» takes, read from its own characters: 1 when the arrow and the file stay together. */
+        const arrowLines = (selector: string) => scope.locator(selector).evaluate(node => {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const at = text.textContent!.indexOf("→");
+            if (at < 0) continue;
+            const range = document.createRange();
+            range.setStart(text, at);
+            range.setEnd(text, text.textContent!.indexOf(".env", at) + 4);
+            return new Set([...range.getClientRects()].filter(r => r.width > 0.5).map(r => Math.round(r.top))).size;
+          }
+          return 0;
+        });
+        /* A wrapped folded row keeps at least 8 px between its text and each border, and a one-line row stays 44 px. */
+        const row = await scope.locator(`[data-decision-row="${file}"]`).evaluate(node => {
+          const box = node.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(node.querySelector(":scope > span")!);
+          const lines = [...range.getClientRects()].filter(r => r.width > 0.5);
+          const top = Math.min(...lines.map(r => r.top));
+          const bottom = Math.max(...lines.map(r => r.bottom));
+          return { above: top - box.top, below: box.bottom - bottom, lines: new Set(lines.map(r => Math.round(r.top))).size, height: box.height };
+        });
+        readings.push({ tag, state: "folded-long", ...row });
+        if (row.lines > 1) {
+          expect(row.above, `${tag}: room above the wrapped title`).toBeGreaterThanOrEqual(8);
+          expect(row.below, `${tag}: room below the wrapped title`).toBeGreaterThanOrEqual(8);
+        } else expect(row.height, `${tag}: a one-line row stays 44 px`).toBeGreaterThanOrEqual(44);
+        await frame("01-folded");
+        for (const [id, state] of [[file, "file"], [env, "env"]] as const) {
+          if (await scope.locator(`[data-secret-request="${id}"]`).count() === 0) {
+            await scope.locator(`[data-decision-row="${id}"]`).click();
+            await scope.locator(`[data-secret-request="${id}"]`).waitFor();
+          }
+          await settle();
+          if (state === "file") expect(await arrowLines(`[data-decision-row="${env}"]`), `${tag}: «→ .env» on one line in the folded row`).toBe(1);
+          const card = scope.locator(`[data-secret-request="${id}"]`);
+          const head = await card.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            const title = node.querySelector<HTMLElement>("[data-secret-title]")!;
+            const time = node.querySelector("header time")!.getBoundingClientRect();
+            const chevron = node.querySelector("[data-decision-collapse] > svg:last-child")!.getBoundingClientRect();
+            const last = title.lastElementChild as HTMLElement;
+            return { titleRight: title.getBoundingClientRect().right, timeLeft: time.left, timeRight: time.right,
+              chevronRight: chevron.right, cardRight: box.right, fileCut: last.scrollWidth > last.clientWidth + 0.5, text: title.textContent ?? "" };
+          });
+          readings.push({ tag, state, ...head });
+          expect(head.titleRight, `${tag} ${state}: the title ends left of the time`).toBeLessThanOrEqual(head.timeLeft + 0.5);
+          expect(head.chevronRight, `${tag} ${state}: time and chevron stay inside the card`).toBeLessThanOrEqual(head.cardRight + 0.5);
+          if (state === "env") {
+            expect(head.fileCut, `${tag}: «→ .env» stays whole`).toBe(false);
+            expect(head.text).toContain(" → .env");
+          }
+          if (state === "file") expect(head.text).toContain("remote-desktop");
+          /* The last line of the open Details has room under it. */
+          await card.locator("[data-secret-details] summary").click();
+          await settle();
+          const gap = await card.evaluate(node => {
+            const bottoms: number[] = [];
+            const walker = document.createTreeWalker(node.querySelector("[data-secret-details] dl")!, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              if (!text.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNode(text);
+              for (const line of range.getClientRects()) bottoms.push(line.bottom);
+            }
+            return node.getBoundingClientRect().bottom - Math.max(...bottoms);
+          });
+          readings.push({ tag, state: `${state}-details`, gap });
+          expect(gap, `${tag} ${state}: room under the last Details line`).toBeGreaterThanOrEqual(8);
+          await frame(`02-${state}-details`);
+          await card.locator("[data-secret-details] summary").click();
+        }
+
+        /* Answering the long variable's request: the status line stays inside the list. */
+        await page.route("**/api/secret-requests/*/value", async route => {
+          const closed = new URL(route.request().url()).pathname.split("/")[3]!;
+          const remaining = await page.evaluate(async (id) => {
+            window.dispatchEvent(new CustomEvent("fixture-secret-closed", { detail: id }));
+            return (await (await fetch("/api/projects/decisions?project=atlas")).json()).secretRequests;
+          }, closed);
+          await route.fulfill({ status: 200, json: { secretRequests: remaining } });
+        });
+        await scope.locator(`[data-secret-request="${env}"] input`).fill("demo-value-only");
+        await scope.locator(`[data-secret-request="${env}"] [data-secret-save]`).click();
+        await scope.locator("[data-decision-feedback]").waitFor();
+        await settle();
+        const status = await page.evaluate(() => {
+          const list = document.querySelector("[data-decision-list]")!.getBoundingClientRect();
+          const node = document.querySelector("[data-decision-feedback]")!;
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          let outside = 0;
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const range = document.createRange();
+            range.selectNode(text);
+            for (const line of range.getClientRects()) if (line.left < list.left - 0.5 || line.right > list.right + 0.5) outside++;
+          }
+          return { outside, text: node.textContent ?? "" };
+        });
+        readings.push({ tag, state: "saved-long", ...status });
+        expect(status.outside, `${tag}: every line of the status is inside the list`).toBe(0);
+        expect(await arrowLines("[data-decision-feedback]"), `${tag}: «→ .env» on one line in the status`).toBe(1);
+        await frame("03-saved");
+        expect(pageErrors).toEqual([]);
+      } catch (error) {
+        await frame("failed").catch(() => {});
+        failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, `${phone ? "phone" : "desktop"}-long-names.json`), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
+}
+
+/** A finger that starts on a card of a «Needs you» list scrolls what holds the list: the body of either phone
+ *  sheet, or the phone Legatus screen. On a short phone screen that is the only way to Save, to the end of Details
+ *  and to Answer. Only real touch events move anything here, with no `scrollIntoView` or `scrollTop`. The desktop
+ *  column and the desktop Legatus list scroll themselves and keep their containment. */
+export async function captureSecretRequestDrag(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-drag-"));
+  const server = await serveEvidenceFixture(bundle);
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  /* The second request: opened under the first one's folded row, its card reaches furthest down the sheet. */
+  const envId = `sr_${"2".repeat(32)}`;
+  const goals = {
+    save: [{ width: 320, height: 312 }, { width: 360, height: 352 }, { width: 390, height: 365 }],
+    details: [{ width: 320, height: 568 }, { width: 360, height: 640 }, { width: 390, height: 664 }],
+  } as const;
+  /* Two frames and a scroll offset that holds across them: a finger lifted at rest leaves no fling behind. */
+  const settled = (page: Page) => page.evaluate(async () => {
+    const offsets = () => [...document.querySelectorAll("*")].map(node => node.scrollTop).join();
+    for (let last = "", now = offsets(); last !== now; now = offsets()) {
+      last = now;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  });
+  /* A finger on `root`, whose `scroller` holds the «Needs you» list. */
+  const finger = async (context: BrowserContext, page: Page, root: Locator, scroller: string, tag: string) => {
+    const cdp = await context.newCDPSession(page);
+    const touch = async (x: number, from: number, to: number) => {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: from }] });
+      for (let step = 1; step <= 10; step++) {
+        await Bun.sleep(16);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: from + ((to - from) * step) / 10 }] });
+      }
+      await Bun.sleep(120);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+    };
+    /* The target inside what the scroller shows: whole when no edge cuts it, tappable when every point of it
+       answers a hit test with itself. A `line` target is read by the last line of its text. */
+    const read = (selector: string, line = false) => root.evaluate((element, wanted) => {
+      const body = element.querySelector(wanted.scroller)!;
+      const view = body.getBoundingClientRect();
+      const top = Math.max(view.top, 0), bottom = Math.min(view.bottom, innerHeight);
+      /* The next drag starts on the card or folded card that shows most of itself. */
+      const [card] = [...element.querySelectorAll("[data-decision-list] > *")].map(node => {
+        const box = node.getBoundingClientRect();
+        return { x: (box.left + box.right) / 2, top: Math.max(top, box.top), bottom: Math.min(bottom, box.bottom) };
+      }).sort((a, b) => (b.bottom - b.top) - (a.bottom - a.top));
+      const target = element.querySelector(wanted.selector)!;
+      let box: { top: number; bottom: number; left: number; right: number } = target.getBoundingClientRect();
+      if (wanted.line) {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        box = [...range.getClientRects()].at(-1)!;
+      }
+      /* Inside the control's rounded corners, which answer no hit test. */
+      const dx = Math.min(8, (box.right - box.left) / 4), dy = Math.min(8, (box.bottom - box.top) / 4);
+      const points = [box.left + dx, (box.left + box.right) / 2, box.right - dx].flatMap(x => [box.top + dy, (box.top + box.bottom) / 2, box.bottom - dy].map(y => [x, y] as const));
+      return {
+        scrolled: Math.round(body.scrollTop),
+        whole: box.top >= top - 0.5 && box.bottom <= bottom + 0.5 && box.left >= -0.5 && box.right <= innerWidth + 0.5,
+        hit: points.every(([x, y]) => target.contains(document.elementFromPoint(x, y))),
+        height: Math.round(box.bottom - box.top), top: box.top, bottom: box.bottom,
+        x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2,
+        cardX: card!.x, cardTop: card!.top, cardBottom: card!.bottom, viewTop: top, viewBottom: bottom,
+      };
+    }, { scroller, selector, line });
+    const reach = async (what: string, selector: string, line = false) => {
+      let reading = await read(selector, line);
+      let drags = 0;
+      while (!(reading.whole && reading.hit) && drags < 20) {
+        expect(reading.cardBottom - reading.cardTop, `a card to start the drag on: ${JSON.stringify(reading)}`).toBeGreaterThan(12);
+        /* Toward the target: the finger goes up for what lies below, down after a drag that passed it. */
+        const up = reading.top >= reading.viewTop;
+        const travel = Math.min(90, 24 + Math.max(0, up ? reading.bottom - reading.viewBottom : reading.viewTop - reading.top));
+        const from = up ? reading.cardBottom - 6 : reading.cardTop + 6;
+        const before = reading.scrolled;
+        await touch(reading.cardX, from, up ? Math.max(reading.viewTop + 4, from - travel) : Math.min(reading.viewBottom - 4, from + travel));
+        drags++;
+        reading = await read(selector, line);
+        if (reading.scrolled === before) break;
+      }
+      readings.push({ tag, target: what, drags, ...reading });
+      expect(reading, `${what} whole and tappable after ${drags} drags`).toMatchObject({ whole: true, hit: true });
+      return reading;
+    };
+    const tap = async (what: string, selector: string) => {
+      const { x, y } = await reach(what, selector);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+    };
+    return { touch, read, reach, tap };
+  };
+  try {
+    for (const surface of ["decisions", "attention"] as const) for (const goal of ["save", "details"] as const) for (const size of goals[goal]) {
+      for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${surface}-${size.width}x${size.height}-${language}-${scheme}-${goal}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=secrets&lang=${language}`, size, scheme,
+          language, "reduce", true, 1, new Date("2026-11-26T18:00:00Z"));
+        try {
+          if (surface === "decisions") {
+            await page.locator("[data-mobile2-seat-open]").click();
+            await page.locator('[data-decision-strip="3"]').click();
+          } else await page.locator('[data-mobile2-open="attention"]').first().click();
+          const sheet = page.locator(`[data-mobile2-sheet="${surface}"]`);
+          await sheet.locator("[data-secret-request]").waitFor();
+          await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+          await settled(page);
+          const { reach, tap } = await finger(context, page, sheet, "[data-mobile2-sheet-body]", tag);
+          /* Details are read by the last line of their text. */
+          const targets = {
+            /* The field is read with the eye that stands over its right edge. */
+            row: `[data-decision-row="${envId}"]`, field: `[data-secret-request="${envId}"] form > div:first-child`,
+            save: `[data-secret-request="${envId}"] [data-secret-save]`, summary: `[data-secret-request="${envId}"] summary`,
+            line: `[data-secret-request="${envId}"] [data-secret-details] dl > div:last-child dd`,
+          };
+          await page.screenshot({ path: path.join(out, `${tag}-1-open.png`) });
+          await tap("row", targets.row);
+          await sheet.locator(`[data-secret-request="${envId}"]`).waitFor();
+          if (goal === "save") {
+            await tap("field", targets.field);
+            await page.keyboard.type("demo-value-only");
+            await settled(page);
+            expect((await reach("save", targets.save)).height).toBeGreaterThanOrEqual(44);
+            expect(await sheet.locator(targets.save).isEnabled()).toBe(true);
+          } else {
+            await tap("summary", targets.summary);
+            await sheet.locator("[data-secret-details][open]").waitFor();
+            await reach("line", targets.line, true);
+          }
+          await page.screenshot({ path: path.join(out, `${tag}-2-dragged.png`) });
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-failed.png`) }).catch(() => {});
+          failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+    }
+    const legatus = fs.mkdtempSync(path.join(bundle, "legatus-"));
+    const screens = await serveEvidenceFixture(legatus, "src/components/attention/needsYouPanel.fixture.tsx");
+    const needs = (language: string) => `${screens.base}?lang=${language}&legatus=normal&scenario=forms&forms=2`;
+    const legatusList = "[data-legatus-column] [data-decision-list]";
+    try {
+      for (const size of [{ width: 320, height: 568 }, { width: 390, height: 365 }, { width: 390, height: 664 }]) {
+        for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+          const tag = `legatus-${size.width}x${size.height}-${language}-${scheme}`;
+          const { context, page, pageErrors } = await openFixture(browser, needs(language), size, scheme, language, "reduce", true);
+          try {
+            await page.locator('[data-mobile2-open="projects"]').click();
+            await page.locator("[data-mobile2-legatus]").click();
+            const answer = '[data-legatus-screen] [data-decision-card="open"] [data-decision-send]';
+            await page.locator(answer).waitFor();
+            await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+            await settled(page);
+            const { touch, read, reach } = await finger(context, page, page.locator("body"), "[data-legatus-screen]", tag);
+            await page.screenshot({ path: path.join(out, `${tag}-1-open.png`) });
+            /* The shortest screen opens with Legatus's own card alone: a finger on it first brings a card up. */
+            let first = await read(answer);
+            for (let drags = 0; drags < 6 && first.cardBottom - first.cardTop <= 40; drags++) {
+              await touch(first.viewBottom / 2, first.viewBottom - 12, first.viewBottom - 102);
+              first = await read(answer);
+            }
+            expect((await reach("answer", answer)).height).toBeGreaterThanOrEqual(44);
+            expect(await page.locator(answer).isEnabled()).toBe(true);
+            await page.screenshot({ path: path.join(out, `${tag}-2-dragged.png`) });
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await page.screenshot({ path: path.join(out, `${tag}-failed.png`) }).catch(() => {});
+            failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+          } finally { await context.close(); }
+        }
+      }
+      /* The desktop Legatus list scrolls itself and keeps containment. */
+      for (const language of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, needs(language), { width: 1440, height: 900 }, "light", language, "reduce");
+        try {
+          const list = page.locator(legatusList);
+          await page.locator("[data-attention-count]").first().waitFor();
+          if (!await list.isVisible()) await page.locator("[data-attention-count]").first().click();
+          await list.waitFor();
+          expect(await list.evaluate(node => getComputedStyle(node).overscrollBehaviorY)).toBe("contain");
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `legatus-desktop-${language}-failed.png`) }).catch(() => {});
+          failures.push(`desktop legatus ${language}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+    } finally { screens.stop(); }
+    /* The desktop column's list scrolls itself, so it keeps containment too. */
+    const desktop = await openFixture(browser, `${server.base}?decisions=secrets&lang=en`, { width: 1440, height: 900 }, "light",
+      "en", "reduce", false, 1, new Date("2026-11-26T18:00:00Z"));
+    try {
+      const { page } = desktop;
+      const seat = page.locator("[data-kanban-seat]");
+      await seat.waitFor();
+      for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+        await page.locator("[data-attention-toast-dismiss]").first().click();
+      }
+      if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+      await page.locator('[data-decision-strip="3"], [data-decision-tab-count="3"]').first().waitFor();
+      const strip = page.locator('[data-decision-strip="3"]');
+      if (!await strip.isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+      await strip.click();
+      const list = page.locator('[data-decision-column="decisions"] [data-decision-list]');
+      await list.waitFor();
+      expect(await list.evaluate(node => getComputedStyle(node).overscrollBehaviorY)).toBe("contain");
+    } catch (error) {
+      await desktop.page.screenshot({ path: path.join(out, "desktop-column-failed.png") }).catch(() => {});
+      failures.push(`desktop column: ${error instanceof Error ? error.message : String(error)}`);
+    } finally { await desktop.context.close(); }
+    fs.writeFileSync(path.join(out, "drag-readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
 }
 
 /** Finished-frame lifetime, shared by the existing board and phone drivers.
@@ -687,15 +1674,19 @@ export async function captureDoneFrames(browser: Browser, phone: boolean) {
     });
     for (const width of phone ? [390] : [800,1440]) for (const lang of ["en","uk"] as const) for (const theme of ["light","dark"] as const) for (const state of ["retained","missing","error"] as const) {
       const name = `${width}-${lang}-${theme}-${state}`;
-      const { page,context,pageErrors } = await openFixture(browser,`${server.base}?${new URLSearchParams({lang,open:"1",done:"1",doneframes:state,"done-frame-src":saved.src})}`,{width,height:phone?844:900},theme,lang,"reduce",phone);
+      /* «Готово» lives above the orchestrator's report log (docs/design/legatus/build-plan.md, slice 1). */
+      const { page,context,pageErrors } = await openFixture(browser,`${server.base}?${new URLSearchParams({lang,done:"1",...(phone ? {} : {seat:"beside"}),doneframes:state,"done-frame-src":saved.src})}`,{width,height:phone?844:900},theme,lang,"reduce",phone);
       try {
         if (phone) {
-          await page.waitForFunction(()=>Number(document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count"))>1);
-          await page.locator('[data-mobile2-open="attention"]').click();
+          await page.locator("[data-mobile2-seat-open]").click({timeout:20_000});
+          await page.locator('[data-mobile2-open="reports"]').click({timeout:10_000});
+        } else {
+          const toggle = page.locator("[data-report-log-toggle]").first();
+          await toggle.waitFor({timeout:15_000});
+          if (await toggle.getAttribute("data-report-log-toggle") === "closed") await toggle.click();
         }
-        const section = page.locator(`[data-done-section="${phone ? "phone" : "desktop"}"][data-done-place="needs-you"]`);
+        const section = page.locator(`[data-report-log] [data-done-section="${phone ? "phone" : "desktop"}"][data-done-place="reports"]`);
         await section.waitFor();
-        if (!phone) await page.waitForFunction(()=>document.querySelectorAll("[data-needs-you-section]").length >= 3);
         if (state === "retained") {
           await page.waitForFunction(()=>{const image=document.querySelector<HTMLImageElement>("[data-done-thumb] img");return Boolean(image?.complete && image.naturalWidth);});
           const loaded=await section.locator("[data-done-thumb] img").evaluate((image)=>({width:(image as HTMLImageElement).naturalWidth,src:image.getAttribute("src")}));
@@ -729,7 +1720,7 @@ export async function captureDoneFrames(browser: Browser, phone: boolean) {
   return failures;
 }
 
-type WorkersRowReading = { icon: number; titleSize: number; titleWeight: number; titleColor: string; titleX: number; stateWeight: number; stateColor: string;
+type WorkersRowReading = { titleSize: number; titleWeight: number; titleColor: string; titleX: number; stateWeight: number; stateColor: string;
   inputWeight: number; inputAlign: string; inputX: number; inputY: number; inputH: number; stateRight: number; stateTop: number; stateBottom: number };
 
 /** Worker-limit frames shared by the board and phone drivers. The fixture
@@ -788,11 +1779,11 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
         if (/hidden|clip|auto|scroll/.test(style.overflowX)) { left = Math.max(left, rect.left); right = Math.min(right, rect.right); }
         if (/hidden|clip|auto|scroll/.test(style.overflowY)) { top = Math.max(top, rect.top); bottom = Math.min(bottom, rect.bottom); }
       }
-      const titleEl = element.querySelector("[data-worker-limit-title]"), stateEl = element.querySelector("[data-worker-limit-state]"), iconEl = element.querySelector("[data-worker-limit-icon]");
-      const row = titleEl && stateEl && iconEl && input ? (() => {
+      const titleEl = element.querySelector("[data-worker-limit-title]"), stateEl = element.querySelector("[data-worker-limit-state]");
+      const row = titleEl && stateEl && input ? (() => {
         const title = getComputedStyle(titleEl), state = getComputedStyle(stateEl), field = getComputedStyle(input);
         const stateBox = stateEl.getBoundingClientRect(), inputBox = input.getBoundingClientRect();
-        return { icon: iconEl.getBoundingClientRect().width, titleSize: parseFloat(title.fontSize), titleWeight: Number(title.fontWeight), titleColor: title.color,
+        return { titleSize: parseFloat(title.fontSize), titleWeight: Number(title.fontWeight), titleColor: title.color,
           titleX: titleEl.getBoundingClientRect().left - box.left, stateWeight: Number(state.fontWeight), stateColor: state.color,
           inputWeight: Number(field.fontWeight), inputAlign: field.textAlign, inputX: inputBox.left, inputY: inputBox.top, inputH: inputBox.height,
           stateRight: stateBox.right, stateTop: stateBox.top, stateBottom: stateBox.bottom };
@@ -818,10 +1809,10 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
     if (selector === "[data-header-menu-workers]") {
       if (Math.abs((measurement.inputWidth ?? 0) - 48) > .5) failures.push(`${name}: wrong field width ${measurement.inputWidth}`);
       const row = measurement.row as WorkersRowReading | null;
-      const want = phone ? { icon: 18, title: 13, titleX: 46, stateWeight: 500 } : { icon: 16, title: 12, titleX: 32, stateWeight: 500 };
+      /* The Settings window's row recipe: no icon, a 13 px title at the rows' inset, the muted line in the body weight. */
+      const want = phone ? { title: 13, titleX: 16, stateWeight: 400 } : { title: 13, titleX: 20, stateWeight: 400 };
       if (!row) failures.push(`${name}: row geometry missing`);
       else {
-        if (Math.abs(row.icon - want.icon) > .5) failures.push(`${name}: icon ${row.icon}px, siblings ${want.icon}px`);
         if (Math.abs(row.titleSize - want.title) > .5 || row.titleWeight !== 600) failures.push(`${name}: title ${row.titleSize}px/${row.titleWeight}`);
         if (Math.abs(row.titleX - want.titleX) > .5) failures.push(`${name}: label x ${row.titleX}, siblings ${want.titleX}`);
         if (row.stateWeight !== want.stateWeight || row.stateColor === row.titleColor) failures.push(`${name}: state line ${row.stateWeight}/${row.stateColor} is not the muted sibling word`);
@@ -856,7 +1847,17 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
       step = "open worker-limit popover";
       await chip.click();
       await frame(page, "[data-worker-limit-popover]", `${name}-popover`);
-      await page.keyboard.press("Escape");
+      if (scene === "own") {
+        const field = page.locator('[data-worker-limit-input="project"]');
+        const value = Number(await field.inputValue());
+        await field.fill(String(value));
+        await field.press("Enter");
+        const project = await chip.getAttribute("data-worker-limit-chip");
+        await page.waitForFunction(({ project, value }) => {
+          const body = JSON.parse(document.documentElement.dataset.workerConfirmation ?? "{}");
+          return body.project === project && body.value === value;
+        }, { project, value });
+      } else await page.keyboard.press("Escape");
       await page.locator("[data-worker-limit-popover]").waitFor({ state: "detached" });
       if (!phone && scene === "machine") {
         // Exercise the production side dock, whose width owns the incumbent
@@ -887,15 +1888,71 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
         await page.locator("[data-rail-menu]").first().click();
         await page.locator("[data-rail-menu-settings]").click();
       }
+      await page.locator('[data-settings-section-row="roles"]').click();
       await page.locator("[data-header-menu-workers] input").waitFor();
       await frame(page, "[data-header-menu-workers]", `${name}-settings-row`);
-      /* The 232 px panel wraps the override line («7 here (own limit 10) · 19 on machine») onto a second state line: 14 px more than the machine scene. */
-      await frame(page, phone ? "[data-mobile2-sheet='menu']" : "[data-rail-menu-panel]", `${name}-settings`, phone ? 743 : 436);
+      await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings`);
+      if (scene === "own") {
+        const field = page.locator('[data-worker-limit-input="machine"]');
+        const value = Number(await field.inputValue());
+        await field.fill(String(value));
+        await field.press("Enter");
+        await page.waitForFunction(value => {
+          const body = JSON.parse(document.documentElement.dataset.workerConfirmation ?? "{}");
+          return body.project === undefined && body.value === value;
+        }, value);
+      }
+      if (scene === "machine") {
+        /* The installation's Legatus switch under the worker limit (docs/design/legatus/build-plan.md, slice 9):
+           off until turned on, its state first in words, its label on the sibling rows' inset, a whole phone target. */
+        step = "Legatus switch";
+        const row = page.locator('[data-legatus-setting="settings"]');
+        await row.locator('[role="switch"]:not([disabled])').waitFor();
+        const legatus = async (state: "off" | "on") => {
+          const reading = await row.evaluate((element) => {
+            const label = element.querySelector("[data-settings-line]")!.getBoundingClientRect();
+            const sibling = document.querySelector("[data-worker-limit-title]")!.getBoundingClientRect();
+            const control = element.querySelector('[role="switch"]')!.getBoundingClientRect();
+            return { labelX: label.left, siblingX: sibling.left, switchW: control.width, switchH: control.height,
+              checked: element.querySelector('[role="switch"]')!.getAttribute("aria-checked"), text: element.textContent ?? "" };
+          });
+          readings.push({ name: `${name}-legatus-${state}`, ...reading });
+          if (reading.checked !== String(state === "on")) failures.push(`${name}: Legatus switch reads ${reading.checked}, wanted ${state}`);
+          if (!reading.text.startsWith(translate(lang, "settings.legatus.label") + translate(lang, state === "on" ? "settings.legatus.on" : "settings.legatus.off"))) failures.push(`${name}: Legatus row reads ${reading.text}`);
+          if (Math.abs(reading.labelX - reading.siblingX) > .5) failures.push(`${name}: Legatus label x ${reading.labelX}, sibling ${reading.siblingX}`);
+          if (phone && (reading.switchW < 44 || reading.switchH < 44)) failures.push(`${name}: Legatus switch target ${reading.switchW}x${reading.switchH}`);
+          await frame(page, '[data-legatus-setting="settings"]', `${name}-legatus-${state}`);
+        };
+        await legatus("off");
+        await row.locator('[role="switch"]').click();
+        await page.locator('[data-legatus-setting="settings"][data-legatus-enabled="true"] [role="switch"]:not([disabled])').waitFor();
+        await row.evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
+        await legatus("on");
+        await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings-legatus-on`);
+        await page.locator(phone ? "[data-settings-back]" : '[data-settings-section-row="general"]').click();
+        await row.waitFor({ state: "detached" });
+        await page.evaluate(() => document.documentElement.setAttribute("data-fail-legatus-reads", ""));
+        await page.locator('[data-settings-section-row="roles"]').click();
+        const unread = row.getByRole("alert");
+        await unread.waitFor();
+        const unavailable = await row.innerText();
+        const retry = row.getByRole("button", { name: translate(lang, "settings.privacy.retry"), exact: true });
+        if (unavailable.includes(translate(lang, "settings.legatus.off")) || unavailable.includes(translate(lang, "settings.legatus.on"))
+          || await row.getByRole("switch").count() || await unread.innerText() !== translate(lang, "settings.legatus.unread")) {
+          failures.push(`${name}: unavailable Legatus setting reads ${unavailable}`);
+        }
+        if (phone && (await retry.boundingBox())!.height < 44) failures.push(`${name}: Legatus retry target is under 44px`);
+        await frame(page, '[data-legatus-setting="settings"]', `${name}-legatus-unavailable`);
+        await page.evaluate(() => document.documentElement.removeAttribute("data-fail-legatus-reads"));
+        await retry.click();
+        await row.locator('[role="switch"][aria-checked="true"]:not([disabled])').waitFor();
+      }
       if (!phone && scene === "machine") {
         await page.keyboard.press("Escape");
         await page.locator("[data-rail-overview]").click();
         await page.locator("[data-rail-menu]").first().click();
         await page.locator("[data-rail-menu-settings]").click();
+        await page.locator('[data-settings-section-row="roles"]').click();
         await page.locator("[data-header-menu-workers] input").waitFor();
         await frame(page, "[data-header-menu-workers]", `${name}-overview`);
       }
@@ -905,6 +1962,7 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
         await page.locator("[data-mobile2-project='__overview__']").click();
         await page.locator("[data-mobile2-open='menu']").first().click();
         await page.locator("[data-mobile2-menu-row='settings']").click();
+        await page.locator('[data-settings-section-row="roles"]').click();
         await page.locator("[data-header-menu-workers] input").waitFor();
         const overview = await frame(page, "[data-header-menu-workers]", `${name}-overview`);
         if (overview.text?.includes(lang === "en" ? " here" : " тут")) failures.push(`${name}: overview names a project's running count`);
@@ -1402,7 +2460,7 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
     });
     /* A button is as tall as its words need (44 at least): the recommended pill adds nothing. */
     const heightExcess = Math.max(...options.map(button => {
-      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("span:not([data-prototype-mark])")!.getBoundingClientRect().height;
+      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("[data-prototype-label]")!.getBoundingClientRect().height;
       const need = words + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
       return button.getBoundingClientRect().height - Math.max(44, need);
     }));
@@ -1419,126 +2477,30 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
       actionsWidth: frame.querySelector<HTMLElement>("[data-prototype-actions]")?.getBoundingClientRect().width ?? null,
       readonly: options.every(o => (o as HTMLButtonElement).disabled), skipped: Boolean(frame.querySelector("[data-prototype-skipped]")) };
   }, phone);
-  return { ...reading, skipRows };
+  const alignment = await capturePrototypeAlignment(page, phone ? "[data-mobile2-sheet=prototype-review]" : "[data-prototype-review] [role=dialog]");
+  return { ...reading, skipRows, alignment };
 }
 
-
-/** Fish Audio model choices in the real message controls, without provider calls. */
-export async function captureFishAudioMenu(browser: Browser, mobile: boolean): Promise<void> {
-  const { expect } = await import("bun:test");
-  const os = await import("node:os");
-  const out = path.join(os.homedir(), "Pictures/delegatus-review/fish-audio");
-  fs.mkdirSync(out, { recursive: true });
-  const fish = { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeUntil: "2026-11-30", freeEnded: false };
-  const speech = { backend: "fishaudio", lockedByEnv: false, options: [
-    { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
-    { id: "elevenlabs", available: false, keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: "default", cap: 4000 },
-    { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 }, fish,
-  ] };
-  const server = await serveEvidenceFixture(path.resolve(".artifacts/fish-audio", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, { "/api/tts/backend": speech });
-  const readings: unknown[] = [];
-  try {
-    for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
-      const height = width === 320 ? 640 : mobile ? 844 : width === 1000 ? 700 : 900;
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${mobile ? "fast-tts=1&runtime=structured#c=conversation_running" : "scenario=fast-tts#c=conversation_export-impl"}`, { width, height }, scheme, locale, "reduce", mobile);
-      try {
-        const current = structuredClone(speech);
-        const saves: unknown[] = [];
-        await page.route("**/api/tts/backend", async (route) => {
-          if (route.request().method() === "POST") {
-            const body = route.request().postDataJSON(); saves.push(body);
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: body.model } : option);
-          }
-          await route.fulfill({ json: current });
-        });
-        await page.route("**/api/tts/voices?*", async (route) => route.fulfill({ json: { backend: "fishaudio", voices: [], truncated: false, selected: { id: "default", name: null, known: true } } }));
-        await page.route("**/api/tts", async (route) => {
-          if (route.request().method() !== "POST") { await route.fallback(); return; }
-          await route.fulfill({ status: 403, json: { error: "provider refused", code: "fishaudio-free-refused" } });
-        });
-        const control = page.locator(mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
-        await control.waitFor({ timeout: 20000 });
-        // The first navigation may already have read the fixture response; the menu refresh is authoritative.
-        await control.click({ button: "right" });
-        const menu = page.locator("[data-tts-menu]"); await menu.waitFor();
-        const group = menu.getByRole("group").filter({ hasNot: page.locator("input") });
-        expect(await group.getByRole("menuitemradio").count()).toBe(2);
-        expect(await menu.locator("[data-tts-provider]").count()).toBe(4);
-        expect(await menu.textContent()).toContain(locale === "en" ? "free until" : "безкоштовно до");
-        expect(await menu.textContent()).not.toMatch(/left click|лівий клік/);
-        expect(await menu.getByRole("menuitemradio").filter({ hasText: "Fish Audio" }).first().textContent()).toBe("Fish Audio");
-        const prefix = `${mobile ? "phone" : "desktop"}-${width}-${locale}-${scheme}`;
-        const readGeometry = () => menu.evaluate((node) => {
-          const menu = node.getBoundingClientRect();
-          const controls = [...node.querySelectorAll<HTMLButtonElement>("button")].map((button) => { const box = button.getBoundingClientRect(); return { label: button.textContent?.trim(), left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height, width: box.width }; });
-          return { left: menu.left, right: menu.right, top: menu.top, bottom: menu.bottom, background: getComputedStyle(node).backgroundColor, sideways: node.scrollWidth > node.clientWidth, controls };
-        });
-        for (const state of ["free", "paid", "ended"] as const) {
-          const models = group.getByRole("menuitemradio");
-          if (state === "paid") {
-            await models.nth(1).click(); await menu.waitFor({ state: "hidden" });
-            expect(saves).toEqual([{ backend: "fishaudio", model: "s2.1-pro" }]);
-            await control.click({ button: "right" }); await menu.waitFor();
-            expect(await models.nth(1).getAttribute("aria-checked")).toBe("true");
-            expect(await menu.textContent()).toContain(locale === "en" ? "Cyrillic letters cost about twice" : "вдвічі дорожче");
-            expect(await menu.textContent()).not.toContain("UTF-8");
-          }
-          if (state === "ended") {
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: "s2.1-pro-free", freeEnded: true } : option);
-            await page.keyboard.press("Escape"); await control.click({ button: "right" }); await menu.waitFor();
-            await page.waitForFunction((label) => document.querySelector("[data-tts-menu]")?.textContent?.includes(label), locale === "en" ? "free period ended" : "безкоштовний період закінчився");
-          }
-          await models.nth(1).scrollIntoViewIfNeeded();
-          const geometry = await readGeometry();
-          expect(geometry.left).toBeGreaterThanOrEqual(0); expect(geometry.right).toBeLessThanOrEqual(width);
-          expect(geometry.top).toBeGreaterThanOrEqual(0); expect(geometry.bottom).toBeLessThanOrEqual(height);
-          expect(geometry.sideways).toBe(false); expect(geometry.background).not.toBe("rgba(0, 0, 0, 0)");
-          const modelBoxes = geometry.controls.slice(-2);
-          expect(modelBoxes[0]!.bottom).toBeLessThanOrEqual(modelBoxes[1]!.top);
-          expect(modelBoxes[1]!.bottom).toBeLessThanOrEqual(geometry.bottom);
-          if (mobile) for (const box of modelBoxes) { expect(box.height).toBeGreaterThanOrEqual(44); expect(box.width).toBeGreaterThanOrEqual(44); }
-          await page.screenshot({ path: path.join(out, `${prefix}-${state}.png`) });
-          const text = (await menu.textContent()) ?? "";
-          // The selection is marked on the chosen model row only, the ended state promises no free read, and the provider has one name.
-          expect(text).not.toMatch(/\.\./); expect(text).not.toContain("fishaudio ·");
-          expect(await menu.getByRole("menuitemradio").first().evaluate((node) => node.className.includes("bg-accent/10"))).toBe(false);
-          if (state === "ended") { expect(text).not.toMatch(/No charge|Без оплати/); expect(text).not.toMatch(/Right-click|правою кнопкою/); }
-          const alertFrame = state === "free" ? "alert-refused" : state === "ended" ? "alert-ended" : null;
-          let alertReading: unknown = null;
-          if (alertFrame) {
-            await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-            await control.click();
-            const alert = page.locator("[data-tts-alert]"); await alert.first().waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-            expect(await alert.count()).toBe(1);
-            const words = await alert.evaluate((node) => ({ text: node.textContent ?? "", wordBreak: getComputedStyle(node).wordBreak, overflowWrap: getComputedStyle(node).overflowWrap, sideways: node.scrollWidth > node.clientWidth }));
-            expect(words.wordBreak).not.toBe("break-all"); expect(words.sideways).toBe(false); expect(words.text).not.toMatch(/HTTP|\.\./);
-            expect(words.text).toMatch(mobile ? /Press and hold|Затисніть/ : /Right-click|правою кнопкою/);
-            if (mobile) expect(words.text).not.toMatch(/Right-click|правою кнопкою/);
-            await page.screenshot({ path: path.join(out, `${prefix}-${alertFrame}.png`) });
-            alertReading = words;
-            await page.keyboard.press("Escape"); await alert.waitFor({ state: "detached" });
-            if (state === "free") { await control.click({ button: "right" }); await menu.waitFor(); }
-          }
-          readings.push({ width, height, locale, scheme, state, geometry, alert: alertReading });
-        }
-        if (mobile) {
-          current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, available: false } : option);
-          const prefix = `phone-${width}-${locale}-${scheme}`;
-          await control.click({ button: "right" }); await menu.waitFor();
-          await page.waitForFunction(() => /Fish Audio API|API-ключ Fish Audio/.test(document.querySelector("[data-tts-menu]")?.textContent ?? ""));
-          await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-          await control.click();
-          const alert = page.locator("[data-tts-alert]"); await alert.waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-          expect(await alert.count()).toBe(1); expect(await alert.textContent()).toContain("fishaudio-api-key");
-          await page.screenshot({ path: path.join(out, `${prefix}-alert-missing.png`) });
-        }
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    }
-    fs.mkdirSync("evidence/fish-audio", { recursive: true });
-    fs.writeFileSync(`evidence/fish-audio/${mobile ? "phone" : "desktop"}.json`, JSON.stringify({ driver: mobile ? "src/components/mobile/issue1671Evidence.browser.test.tsx" : "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
-  } finally { server.stop(); }
+/** Where each option, «Інше» and skip row puts its first line of words, measured from the text range: a one-line row is centred, a wrapped one starts at the top. The mark and the pill are read against the first line. */
+export async function capturePrototypeAlignment(page: Page, scope: string) {
+  return page.locator(scope).evaluate(frame => [...frame.querySelectorAll<HTMLElement>("[data-prototype-option], [data-prototype-other], [data-prototype-question-skip]")].map(button => {
+    const label = button.querySelector<HTMLElement>("[data-prototype-label]")!;
+    const range = document.createRange(); range.selectNodeContents(label.firstChild!);
+    const textLines = new Set([...range.getClientRects()].map(rect => Math.round(rect.top)));
+    const first = range.getClientRects()[0]!; const row = button.getBoundingClientRect(); const style = getComputedStyle(button);
+    const mark = button.querySelector<HTMLElement>("[data-prototype-mark], [data-prototype-skip-mark]")!.getBoundingClientRect();
+    const pill = button.querySelector<HTMLElement>("[data-prototype-recommended]")?.getBoundingClientRect();
+    const centre = (box: { top: number; height: number }) => box.top + box.height / 2;
+    /* An inline pill that wraps under a one-line text makes the row two lines tall: it counts as a line and is not read against the first one. */
+    const pillWrapped = Boolean(pill) && centre(pill!) > first.bottom;
+    const lines = [...textLines, ...(pillWrapped ? [Infinity] : [])];
+    const inner = { top: row.top + parseFloat(style.borderTopWidth), bottom: row.bottom - parseFloat(style.borderBottomWidth) };
+    return { option: button.getAttribute("data-prototype-option") ?? button.getAttribute("data-prototype-other") ?? `skip:${button.getAttribute("data-prototype-question-skip")}`, lines: lines.length,
+      padding: parseFloat(style.paddingTop), above: first.top - inner.top, below: inner.bottom - first.bottom,
+      textOffset: centre(first) - (inner.top + inner.bottom) / 2, markOffset: centre(mark) - centre(first), pillOffset: pill && !pillWrapped ? centre(pill) - centre(first) : null };
+  }));
 }
+
 
 /** Read-aloud provider voice choices, rendered by both existing surface drivers. */
 export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolean): Promise<void> {
@@ -1548,7 +2510,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(path.resolve(".artifacts/read-aloud-voice", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined);
   const readings: unknown[] = [];
-  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "fish-jarvis", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
+  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
   try {
     for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
       const height = mobile ? (width === 320 ? 640 : 844) : width === 1000 ? 700 : 900;
@@ -1559,11 +2521,10 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
       let listCalls = 0; let synthesisCalls = 0; const saves: unknown[] = [];
       let release: (() => void) | undefined;
       let controlsReachable: { provider: boolean; voiceInput: boolean } | undefined;
-      const speech = () => ({ backend: state === "fish-jarvis" ? "fishaudio" : "elevenlabs", lockedByEnv: false, options: [
+      const speech = () => ({ backend: "elevenlabs", lockedByEnv: false, options: [
         { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
         { id: "elevenlabs", available: state !== "unconfigured", keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: state === "selected-unknown" || state === "alert-voice-not-found" ? "unknown-voice" : "voice-0", voiceLockedByEnv: state === "locked", cap: 4000 },
         { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 },
-        { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro", voice: "public-jarvis", cap: 4000 },
       ] });
       try {
         await page.route("**/api/tts/backend", async (route) => {
@@ -1574,8 +2535,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           listCalls++;
           if (state === "loading") await new Promise<void>((resolve) => { release = resolve; });
           if (state === "failed") { await route.fulfill({ status: 502, json: { error: "Missing voices_read permission", code: "provider-refused" } }); return; }
-          const fish = state === "fish-jarvis";
-          await route.fulfill({ json: { backend: fish ? "fishaudio" : "elevenlabs", voices: fish ? [{ id: "public-jarvis", name: "Jarvis", own: false }] : voices(), truncated: false, selected: { id: fish ? "public-jarvis" : state === "selected-unknown" ? "unknown-voice" : "voice-0", name: fish ? "Jarvis" : state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
+          await route.fulfill({ json: { backend: "elevenlabs", voices: voices(), truncated: false, selected: { id: state === "selected-unknown" ? "unknown-voice" : "voice-0", name: state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
         });
         await page.route("**/api/tts", async (route) => {
           if (route.request().method() !== "POST") { await route.fallback(); return; }
@@ -1650,7 +2610,6 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           }
           if (state === "unconfigured") expect(listCalls).toBe(beforeCalls);
           if (state === "locked") expect(await input.count()).toBe(0);
-          if (state === "fish-jarvis") { expect(await menu.textContent()).toContain("s2.1-pro · Jarvis"); expect(reading.providerRows.join(" ")).not.toContain("voice-0"); }
           if (state === "loaded") expect(reading.providerRows.join(" ")).not.toContain("Delegatus ·");
           if (state === "selected-unknown") expect(await group.getByRole("alert").textContent()).toContain("unknown-voice");
           await page.screenshot({ path: path.join(out, `${prefix}.png`) });
@@ -1852,6 +2811,7 @@ export async function captureTelegramMultiBot(browser: Browser, base: string, ou
     for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
       for (const scene of ["multi-one", "multi-kicked", "multi-refused", "multi-ready"]) {
         const context = await browser.newContext({ viewport: { width, height }, colorScheme: scheme, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+        let railDot: { dot: number[]; opens: boolean } | null = null;
         try {
           await context.addInitScript(({ lang, scheme }) => { localStorage.setItem("llv_lang", lang); localStorage.setItem("llv_theme", scheme); }, { lang, scheme });
           const page = await context.newPage();
@@ -1860,31 +2820,28 @@ export async function captureTelegramMultiBot(browser: Browser, base: string, ou
             await page.locator('[data-mobile2-open="menu"]').first().click();
             await page.locator('[data-mobile2-menu-row="accounts"]').click();
             await page.locator("[data-mobile2-telegram] button").first().click();
+            /* The panel's status dot is a 44 px target of its own, and a tap on the row's button still reaches the button. */
+            await page.locator("[data-telegram-bot-entry] [data-settings-dot]").waitFor();
+            const entry = await page.locator("[data-telegram-bot-entry]").evaluate((section) => {
+              const dot = section.querySelector<HTMLElement>("[data-settings-dot]")!.getBoundingClientRect();
+              const open = section.querySelector<HTMLElement>("[data-telegram-bot-open]")!;
+              const box = open.getBoundingClientRect();
+              return { dot: [Math.round(dot.width), Math.round(dot.height)], opens: open.contains(document.elementFromPoint(box.left + 4, box.top + box.height / 2)) };
+            });
+            if (entry.dot[0]! < 44 || entry.dot[1]! < 44 || !entry.opens) throw new Error(`rail Telegram dot ${JSON.stringify(entry)}`);
+            railDot = entry;
           } else {
             const footer = page.locator("[data-rail-footer]").first();
             await footer.waitFor();
             if (await footer.getAttribute("data-rail-footer") === "folded") await page.click("[data-rail-footer-toggle]");
             await page.locator(`button[aria-label="${lang === "uk" ? "Підключення Telegram" : "Telegram connection"}"]`).click();
           }
-          const panel = page.locator(`[role="dialog"][aria-label="Telegram"] section[aria-label="${lang === "uk" ? "Бот" : "Bot"}"]`);
-          await panel.waitFor();
-          const add = panel.locator("details").filter({ has: page.locator("summary", { hasText: lang === "uk" ? "Додати ще одного бота" : "Add another bot" }) });
-          const row = panel.locator("li").filter({ hasText: "Team Reports" }).first();
+          /* The panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
+          await page.locator("[data-telegram-bot-open]").click();
+          const panel = page.locator("[data-settings-window], [data-mobile2-sheet='settings']");
+          await panel.locator("[data-telegram-settings]").waitFor();
+          const row = panel.locator("[data-telegram-chat-row]").filter({ hasText: "Team Reports" }).first();
           await row.waitFor();
-          await row.scrollIntoViewIfNeeded();
-          if (scene === "multi-kicked") {
-            const states = await row.locator("[data-telegram-bot-posting-state]").allTextContents();
-            const removed = lang === "uk" ? "видалено з чату" : "removed from the chat";
-            const mayPost = lang === "uk" ? "Агентам можна писати" : "Agents may post";
-            const frame = `${phone ? "phone" : "desktop"}-${width}-${lang}-${scheme}`;
-            if (states.length !== 2 || !states[0]?.includes(removed) || !states[1]?.includes(mayPost)) {
-              throw new Error(`${frame}: bot posting states are not visible in words: ${JSON.stringify(states)}`);
-            }
-            const overflow = await row.evaluate(el => el.scrollWidth > el.clientWidth
-              || [...el.querySelectorAll<HTMLElement>("[data-telegram-bot-posting-state]")].some(state => state.getBoundingClientRect().right > el.getBoundingClientRect().right + 1));
-            if (overflow) throw new Error(`${frame}: bot posting states overflow the chat row`);
-          }
-          if (scene === "multi-refused" && !await row.locator('[data-telegram-delivery="refused"]').isVisible()) throw new Error("refused chat is hidden");
           const key = `${phone ? "phone" : "desktop"}-${width}-${lang}-${scheme}-${scene}`;
           const frames: string[] = [];
           const capture = async (suffix = "") => {
@@ -1892,44 +2849,913 @@ export async function captureTelegramMultiBot(browser: Browser, base: string, ou
             await page.screenshot({ path: path.join(out, name) });
             frames.push(name);
           };
+          await capture();
           const before = await panel.evaluate(el => ({ panelWidth: el.getBoundingClientRect().width, overflow: el.scrollWidth - el.clientWidth,
             controls: [...el.querySelectorAll<HTMLElement>("button,input,select")].map(c => ({ label: c.getAttribute("aria-label"), disabled: (c as HTMLButtonElement).disabled })) }));
-          if (before.overflow > 1) throw new Error(`${key}: panel overflows horizontally`);
-          const clipping = await row.evaluate(el => {
-            const card = el.getBoundingClientRect();
-            const dialog = el.closest('[role="dialog"]')!.getBoundingClientRect();
-            return card.top < dialog.top || card.bottom > dialog.bottom || card.left < dialog.left || card.right > dialog.right;
-          });
-          if (clipping) throw new Error(`${key}: chat card is clipped`);
-          await capture();
-          if (scene === "multi-ready") {
-            await row.locator("select").selectOption("release_fixture_bot");
-            await page.waitForFunction(() => (document.querySelector('select[aria-label$=": Team Reports"]') as HTMLSelectElement)?.value === "release_fixture_bot");
-            const remove = panel.getByRole("button", { name: lang === "uk" ? "Видалити" : "Remove", exact: true }).first();
-            await remove.click();
-            const confirm = panel.getByRole("button", { name: lang === "uk" ? "Підтвердити" : "Confirm", exact: true });
-            await confirm.locator("..").scrollIntoViewIfNeeded();
-            const confirmationOverflows = await confirm.evaluate(el => [...el.parentElement!.children].some(child => child.scrollWidth > child.clientWidth + 1));
-            if (confirmationOverflows) throw new Error(`${key}: remove confirmation overflows`);
-            await capture("-remove");
-            await confirm.click();
-            await page.waitForFunction(() => (window as unknown as { evidence: { botPosts: Array<{action: string}> } }).evidence.botPosts.some(p => p.action === "remove_bot"));
-          }
+          if (before.overflow > 1) throw new Error(`${key}: window overflows horizontally`);
           if (scene === "multi-one") {
-            await add.locator("summary").click();
-            await add.scrollIntoViewIfNeeded();
+            await panel.locator("[data-telegram-add-bot] [data-settings-row='link']").click();
+            await panel.locator("[data-telegram-add-bot-page]").waitFor();
             await capture("-add");
-            await add.locator('input[type="password"]').fill("12345:" + "not-a-real-token-".repeat(2) + "fake");
-            await add.locator('button[type="submit"]').click();
+            await panel.locator('input[type="password"]').fill("12345:" + "not-a-real-token-".repeat(2) + "fake");
+            await panel.locator('button[type="submit"]').click();
             await page.waitForFunction(() => (window as unknown as { evidence: { botPosts: Array<{action: string}> } }).evidence.botPosts.some(p => p.action === "add_bot"));
+          } else {
+            await row.locator("[data-settings-row='link']").first().click();
+            await panel.locator("[data-telegram-chat-page]").waitFor();
+            await capture("-chat");
+            if (scene === "multi-kicked") {
+              const states = await panel.locator("[data-telegram-bot-posting-state]").allTextContents();
+              const removed = lang === "uk" ? "видалено з чату" : "removed from the chat";
+              const mayPost = translate(lang, "settings.telegram.bot.canPost");
+              if (states.length !== 2 || !states[0]?.includes(removed) || !states[1]?.includes(mayPost)) throw new Error(`${key}: bot posting states are not visible in words: ${JSON.stringify(states)}`);
+            }
+            if (scene === "multi-refused" && !await panel.locator('[data-telegram-delivery="refused"]').isVisible()) throw new Error("refused chat is hidden");
+            if (scene === "multi-ready") {
+              await panel.locator("[data-telegram-posts-as]").selectOption("release_fixture_bot");
+              await page.waitForFunction(() => (document.querySelector("[data-telegram-posts-as]") as HTMLSelectElement)?.value === "release_fixture_bot");
+              await page.locator("[data-settings-back]").click();
+              await panel.locator("[data-telegram-sending-bot] [data-settings-row='link']").first().click();
+              await panel.getByRole("button", { name: lang === "uk" ? "Видалити" : "Remove", exact: true }).click();
+              const confirm = panel.getByRole("button", { name: lang === "uk" ? "Підтвердити" : "Confirm", exact: true });
+              await capture("-remove");
+              await confirm.click();
+              await page.waitForFunction(() => (window as unknown as { evidence: { botPosts: Array<{action: string}> } }).evidence.botPosts.some(p => p.action === "remove_bot"));
+            }
           }
           const actions = await page.evaluate(() => (window as unknown as { evidence: { botPosts: Array<{action: string}> } }).evidence.botPosts.map(p => p.action));
-          readings.push({ key, width, height, ...before, actions, frames });
+          readings.push({ key, width, height, ...before, actions, frames, ...(railDot ? { railDot } : {}) });
         } finally { await context.close(); }
       }
     }
   }
   return readings;
+}
+
+/* ---- The one Settings window (docs/design/settings-redo/build-brief.md §7) ---- */
+
+type SettingsSurfaceName = "window" | "privacy" | "telegram" | "voice";
+interface SettingsFrame {
+  surface: SettingsSurfaceName;
+  name: string;
+  /** `?settings=<scene>` on the fixture; `&dev=` picks the voice devices. */
+  scene: string;
+  query?: string;
+  section?: string;
+  /** The page is opened at a public name instead of loopback. */
+  remote?: boolean;
+  /** The row to press, then what else to do: every step runs through the product's own controls. */
+  steps?: (page: Page, phone: boolean) => Promise<unknown>;
+  /** The state's defining element, in view at the frame. */
+  defining?: string;
+  details?: boolean;
+  /** Text that must be absent from the surface, Details opened. */
+  absent?: RegExp;
+  /** The window scrolled itself to this state: where it stopped falls between lines too. */
+  landed?: boolean;
+  desktopOnly?: boolean;
+  phoneOnly?: boolean;
+}
+
+const rowButton = (page: Page, attr: string) => page.locator(`[${attr}] [data-settings-row="link"]`).first();
+const pressRow = async (page: Page, attr: string) => { await rowButton(page, attr).scrollIntoViewIfNeeded(); await rowButton(page, attr).click(); };
+const openDot = async (page: Page, attr: string) => {
+  const dot = page.locator(`[${attr}] [data-settings-dot]`).first();
+  await dot.scrollIntoViewIfNeeded();
+  await dot.click();
+  await page.locator("[data-settings-dot-popover]").waitFor();
+};
+const NO_KEY_OR_SPEND = /\bkeys?\b|\bcap\b|spend|\$|ключ|витрат|межа/i;
+const OPEN_MENU = async (page: Page, phone: boolean) => {
+  await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+  await page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").click();
+};
+const toolPage = (name: string) => async (page: Page) => pressRow(page, `data-voice-tool-server="${name}"`);
+const openFeature = (feature: string) => async (page: Page) => {
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("delegatus:open-keys", { detail: { key: "openai" } })));
+  const row = page.locator(`[data-openai-service="${feature}"]`);
+  await row.scrollIntoViewIfNeeded();
+  await row.click();
+  await page.locator(`[data-openai-feature-page="${feature}"]`).waitFor();
+};
+const removeTool = (name: string) => async (page: Page) => {
+  await toolPage(name)(page);
+  await page.locator("[data-voice-tool-action='remove']").click();
+  await page.waitForFunction(() => document.activeElement?.matches("[data-voice-tools]"), undefined, { timeout: 10_000 });
+};
+
+const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>, remote = false): SettingsFrame => ({
+  ...(remote ? { remote } : {}),
+  surface: "window", name: `chatgpt-plan-${scene}`, scene: "voice-file", query: `chatgptplan=${scene}`, section: "keys",
+  steps: async page => {
+    const row = page.locator("[data-keys-row='chatgpt-plan']");
+    await row.waitFor();
+    if (await row.evaluate(element => element.previousElementSibling?.getAttribute("data-keys-row")) !== "openai")
+      throw new Error("ChatGPT plan must follow the OpenAI key");
+    await interact?.(row);
+    const read = await row.evaluate(element => {
+      const left = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return range.getClientRects()[0]!.left; };
+      const input = element.querySelector<HTMLInputElement>("[data-chatgpt-plan-paste] input");
+      let clipped = 0;
+      if (input) {
+        const style = getComputedStyle(input);
+        const pen = document.createElement("canvas").getContext("2d")!;
+        pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        clipped = pen.measureText(input.placeholder).width - (input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+      }
+      return { offColumn: left(element.querySelector("span.font-semibold")!) - left(element.previousElementSibling!.querySelector("span.font-semibold")!), clipped };
+    });
+    if (Math.abs(read.offColumn) > 1) throw new Error(`The plan row starts ${read.offColumn.toFixed(1)} px off the key names`);
+    if (read.clipped > 0) throw new Error(`The address placeholder is cut by ${read.clipped.toFixed(1)} px`);
+  },
+  defining: `[data-keys-row='chatgpt-plan']${selector}`,
+});
+const noPlanAction = async (row: Locator) => {
+  if (await row.locator("button").count()) throw new Error("A read-only plan row offered an action");
+};
+const PLAN_FRAMES = [
+  planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
+  planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
+  planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  /* Opened at a public address: pressing the button opens no tab. The row says what will happen, with the link, the field and this attempt's tunnel. */
+  planKeys("remote", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-tunnel='53682']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-open]").waitFor();
+    if (row.page().context().pages().length !== 1) throw new Error("A remote sign-in opened a tab before its guidance was on screen");
+    for (const part of ["remote", "clipboard", "paste-submit"]) await row.locator(`[data-chatgpt-plan-${part}]`).waitFor();
+  }, true),
+  /* Reloaded while it waited: the same link and tunnel, with nothing pressed. */
+  planKeys("remote-returned", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-open]", undefined, true),
+  planKeys("remote-denied", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-clipboard-state='denied']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-clipboard]").click();
+  }, true),
+  planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+  }),
+  planKeys("ended", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-paste-refusal='paste_no_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+    // The field goes with the attempt and the list moves up under the pointer: no row is framed hovered.
+    await row.locator("[data-chatgpt-plan-paste]").waitFor({ state: "detached" });
+    await row.page().mouse.move(0, 0);
+  }),
+  planKeys("connected", " [data-keys-menu][role=menu]", async row => {
+    await row.locator("[data-chatgpt-plan-menu]").click();
+    const menu = row.getByRole("menu");
+    await menu.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
+    await menu.locator("[data-keys-menu-item='plan-sign-out'][role=menuitem]").waitFor();
+  }),
+  planKeys("firstUse", "[data-chatgpt-plan-state='connected'] button"),
+  planKeys("missingModel", "[data-chatgpt-plan-state='connected']"),
+  planKeys("disabled", "[data-chatgpt-plan-state='plan_disabled'] [data-chatgpt-plan-start]"),
+  planKeys("notEligible", "[data-chatgpt-plan-state='plan_disabled']", async row => {
+    await row.locator("[role=status]").nth(1).waitFor();
+    await row.locator("[data-chatgpt-plan-start]").waitFor();
+  }),
+  planKeys("requestInvalid", "[data-chatgpt-plan-state='plan_disabled']", async row => {
+    await row.locator("[role=status]").nth(1).waitFor();
+    await row.locator("[data-chatgpt-plan-start]").waitFor();
+  }),
+  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]", async row => {
+    const actions = await row.locator("button:not([data-chatgpt-plan-menu])").count();
+    if (actions !== 1) throw new Error(`A rejected registration offered ${actions} actions`);
+  }),
+  planKeys("limit", "[data-chatgpt-plan-state='plan_limit'] [data-keys-menu]", async row => {
+    await row.locator("[data-chatgpt-plan-menu]").click();
+    await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
+  }),
+  planKeys("retry-later", "[data-chatgpt-plan-state='retry_later'] [data-keys-menu]", async row => {
+    await row.locator("[data-chatgpt-plan-menu]").click();
+    await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
+  }),
+  planKeys("staging", "[data-chatgpt-plan-state='off_staging']", noPlanAction),
+  planKeys("unsupported", "[data-chatgpt-plan-state='off_unsupported_platform']", noPlanAction),
+  planKeys("declined", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
+  planKeys("unconfirmed", " a[href='https://chatgpt.com/settings']"),
+  planKeys("connected-unconfirmed", " a[href='https://chatgpt.com/settings']", async row => {
+    if (!(await row.innerText()).includes("OpenAI did not confirm sign-out")
+      && !(await row.innerText()).includes("OpenAI не підтвердив вихід")) throw new Error("The connected account lost its revocation warning");
+  }),
+  planKeys("error", "[data-chatgpt-plan-state='error']", noPlanAction),
+  planKeys("member", "[data-chatgpt-plan-state='connected']", async row => {
+    await noPlanAction(row);
+    if ((await row.innerText()).includes("Example account")) throw new Error("A member saw the plan owner's account");
+  }),
+  { surface: "voice", name: "chatgpt-plan-billing", scene: "voice-file", section: "voice",
+    query: "chatgptplan=billing&dev=default", details: true, defining: "[data-chatgpt-plan-billing='plan']" },
+  { surface: "voice", name: "chatgpt-plan-fallback", scene: "voice-file", section: "voice",
+    query: "chatgptplan=fallback&dev=default", details: true, defining: "[data-chatgpt-plan-billing='key']" },
+  { surface: "voice", name: "chatgpt-plan-blocked", scene: "voice-file", section: "voice",
+    query: "chatgptplan=blocked&dev=default", details: true, defining: "[data-chatgpt-plan-billing='blocked']",
+    steps: async page => {
+      const text = await page.locator("[data-chatgpt-plan-billing='blocked']").innerText();
+      if (!/No backend request was charged to the API key|Запит до бекенда не оплачувався ключем API/.test(text))
+        throw new Error("Blocked billing does not explain that the API key was not charged");
+    } },
+] satisfies SettingsFrame[];
+
+const SETTINGS_FRAMES: SettingsFrame[] = [
+  /* The window. */
+  { surface: "window", name: "from-menu", scene: "telegram-rest", steps: OPEN_MENU, defining: "[data-settings-title], [data-settings-section-row='general']" },
+  { surface: "window", name: "keys-on-key", scene: "voice-file", steps: async (page) => page.evaluate(() => window.dispatchEvent(new CustomEvent("delegatus:open-keys", { detail: { key: "openai" } }))), defining: "[data-header-menu-page='keys'] [data-keys-row='openai']" },
+  /* A feature the OpenAI key serves, opened from its row under «Keys»: its choices are rows of the page, with no box around them. */
+  { surface: "window", name: "keys-feature", scene: "voice-file", steps: openFeature("dictation"), defining: "[data-openai-feature-page='dictation'] [role=radiogroup]", absent: /Now [A-Z]|Зараз / },
+  { surface: "window", name: "keys-feature-no-key", scene: "voice-missing", steps: openFeature("read"), defining: "[data-openai-feature-page='read'] [data-openai-add-key]" },
+  /* An option without its key lands on that key, whichever key it is. */
+  { surface: "window", name: "keys-feature-add-soniox", scene: "voice-missing", steps: async (page) => { await openFeature("read")(page); await page.locator("[data-openai-add-key='soniox']").click(); }, defining: "[data-header-menu-page='keys'] [data-keys-row='soniox']" },
+  { surface: "window", name: "keys-feature-chosen", scene: "voice-file", steps: async (page) => { await openFeature("memory")(page); await page.locator("[data-openai-option='openai'] input").check(); }, defining: "[data-openai-option='openai'][data-selected]" },
+  { surface: "window", name: "notice-opens-privacy", scene: "privacy-notice", steps: async (page) => { await page.locator("[data-telemetry-notice] button").first().click(); }, defining: "[data-telemetry-settings]" },
+  /* First run: the setup guide fills the screen, and the install notice's button still opens a window a person can reach. */
+  { surface: "window", name: "over-onboarding", scene: "privacy-notice", steps: async (page) => {
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: null } })));
+    await page.locator("[data-onboarding-dialog]").waitFor();
+    /* While the guide is open the notice is the guide's own line (docs/design/onboarding-v2.md §12.2). */
+    await page.locator("[data-onboarding-dialog] [data-telemetry-guide-notice] button").first().click();
+  }, defining: "[data-telemetry-settings]" },
+  { surface: "window", name: "memory", scene: "telegram-rest", section: "memory", defining: "[data-memory-page]" },
+  { surface: "window", name: "roles", scene: "telegram-rest", section: "roles", defining: "[data-header-menu-workers]" },
+  { surface: "window", name: "general", scene: "telegram-rest", section: "general", defining: "[data-header-menu-page='settings']" },
+  { surface: "window", name: "back-from-page", scene: "telegram-rest", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-settings-back]").click(); }, defining: '[data-telegram-chat-row="-1000000000101"]' },
+  /* Privacy. */
+  { surface: "privacy", name: "rest", scene: "privacy-rest", section: "privacy", defining: "[data-swarm-setting]" },
+  { surface: "privacy", name: "swarm-on", scene: "privacy-swarm", section: "privacy", defining: "[data-swarm-setting] [role=switch][aria-checked=true]" },
+  { surface: "privacy", name: "locked", scene: "privacy-locked", section: "privacy", defining: "[data-telemetry-ping]:disabled" },
+  { surface: "privacy", name: "consent-failed", scene: "privacy-consent-failed", section: "privacy", defining: "[data-subscription-api-retry]" },
+  /* From the read failure one control reads the setting again. */
+  { surface: "privacy", name: "consent-retry", scene: "privacy-consent-failed", section: "privacy", steps: async (page) => { await page.locator("[data-subscription-api-retry]").click(); }, defining: "[data-subscription-api-retry]" },
+  { surface: "privacy", name: "ping-refused", scene: "privacy-rest", query: "refuse=1", section: "privacy", steps: async (page) => page.locator("[data-telemetry-ping]").click(), defining: "[role=alert]" },
+  { surface: "privacy", name: "direct-refused", scene: "privacy-rest", query: "refuse=1", section: "privacy", steps: async (page) => page.locator("[data-subscription-api] [role=switch]").click(), defining: "[data-subscription-api] [role=alert]" },
+  { surface: "privacy", name: "swarm-refused", scene: "privacy-rest", query: "refuse=1", section: "privacy", steps: async (page) => page.locator("[data-swarm-setting] [role=switch]").click(), defining: "[data-swarm-setting] [role=alert]" },
+  { surface: "privacy", name: "commit-account-resolved", scene: "privacy-rest", section: "privacy",
+    defining: "[data-commit-account=resolved]" },
+  { surface: "privacy", name: "commit-account-unresolved", scene: "privacy-commit-account-unresolved", section: "privacy",
+    defining: "[data-commit-account=unresolved]" },
+  { surface: "privacy", name: "commit-attribution-off", scene: "privacy-rest", section: "privacy",
+    steps: async page => page.locator("[data-commit-attribution] [role=switch]").click(),
+    defining: "[data-commit-attribution] [role=switch][aria-checked=false]" },
+  { surface: "privacy", name: "details", scene: "privacy-rest", section: "privacy", details: true, defining: "[data-settings-details]" },
+  /* Telegram. */
+  { surface: "telegram", name: "no-bot", scene: "telegram-none", section: "telegram", defining: "[data-telegram-bot-token='missing']" },
+  { surface: "telegram", name: "clone-only", scene: "telegram-clone", section: "telegram", defining: '[data-telegram-chat-row="-1000000000202"]' },
+  { surface: "telegram", name: "rest", scene: "telegram-rest", section: "telegram", defining: "[data-telegram-bot-row]" },
+  { surface: "telegram", name: "popover-bot", scene: "telegram-rest", section: "telegram", steps: async (page) => openDot(page, "data-telegram-bot-row"), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "popover-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => openDot(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "popover-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => openDot(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-settings-dot-popover]" },
+  { surface: "telegram", name: "bot-page", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-bot-row"), defining: "[data-telegram-bot-token='saved']", absent: /Atlas support|Release notes|Підтримка Atlas|Реліз-нотатки|Last checked|Перевірено/ },
+  { surface: "telegram", name: "token-rejected", scene: "telegram-rejected", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-bot-row"), defining: "[data-telegram-bot-token='rejected']", absent: /Atlas team|Atlas support|Release notes|Підтримка Atlas|Реліз-нотатки|Last checked|Перевірено/ },
+  { surface: "telegram", name: "webhook-elsewhere", scene: "telegram-webhook", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-bot-row"), defining: "[data-telegram-bot-page] [role=status]" },
+  { surface: "telegram", name: "sending-rejected", scene: "telegram-sending-rejected", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-sending-bot="atlas_reports_bot"'), defining: "[data-telegram-sending-bot-page] [role=status]" },
+  /* A sender removed from its own page: the section again, and the keyboard on its first control. */
+  { surface: "telegram", name: "sender-removed", scene: "telegram-sending-rejected", section: "telegram", steps: async (page) => {
+    await pressRow(page, 'data-telegram-sending-bot="atlas_reports_bot"');
+    const actions = page.locator("[data-telegram-sending-bot-page] [data-settings-row='actions'] button");
+    await actions.first().click();
+    await actions.first().click();
+    await page.waitForFunction(() => document.activeElement?.closest("[data-settings-scroller], [data-mobile2-sheet-body]") && !document.querySelector("[data-settings-back]")?.textContent?.includes("Atlas Reports"), undefined, { timeout: 10_000 });
+  }, defining: "[data-telegram-bot-row]", absent: /atlas_reports_bot/ },
+  { surface: "telegram", name: "nine-bots", scene: "telegram-nine", section: "telegram", defining: '[data-telegram-sending-bot="atlas_sender_8_bot"]' },
+  { surface: "telegram", name: "add-bot", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-add-bot"), defining: "[data-telegram-add-bot-page] input[type=password]" },
+  { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
+  { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
+  { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },
+  /* Storing a group's messages through its paired clone: off, on with its last read, refused, and refused at the switch. */
+  { surface: "telegram", name: "chat-intake-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=false]" },
+  { surface: "telegram", name: "chat-intake-on", scene: "telegram-intake", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=true]", absent: /intake_|rate_limited/ },
+  { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
+  { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
+  { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
+  { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
+  { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
+  { surface: "telegram", name: "add-chat", scene: "telegram-rest", section: "telegram", steps: async (page) => { await pressRow(page, "data-telegram-add-chat-row"); await page.locator("[data-telegram-add-chat-input]").fill("-1000000000808"); await page.locator("[data-telegram-add-chat-submit]").click(); await page.locator("[data-telegram-add-chat-added]").waitFor(); }, defining: "[data-telegram-add-chat-added]" },
+  { surface: "telegram", name: "inactive-fold", scene: "telegram-rest", section: "telegram", steps: async (page) => { await page.locator("[data-telegram-inactive-fold]").scrollIntoViewIfNeeded(); await page.locator("[data-telegram-inactive-fold]").click(); }, defining: '[data-telegram-chat-row="-1000000000606"]' },
+  { surface: "telegram", name: "reports", scene: "telegram-rest", section: "telegram", steps: async (page) => page.locator("[data-telegram-project-reports-warning]").scrollIntoViewIfNeeded(), defining: "[data-telegram-project-reports-warning]" },
+  { surface: "telegram", name: "reports-name-needed", scene: "telegram-rest", section: "telegram", steps: async (page) => { await page.locator('[data-telegram-project-report="forge"] select').selectOption("atlas-team"); }, defining: '[data-telegram-project-report="forge"] input' },
+  { surface: "telegram", name: "reports-link-error", scene: "telegram-rest", section: "telegram", steps: async (page) => { const row = page.locator('[data-telegram-project-report="atlas"]'); await row.locator("select").waitFor({ state: "attached" }); await row.locator("select").selectOption({ index: (await row.locator("option").count()) - 1 }); await row.locator("input").first().fill("https://t.me/bad"); await row.locator("button[type=submit]").click(); await row.locator("[role=alert]").waitFor(); }, defining: '[data-telegram-project-report="atlas"] [role=alert]' },
+  { surface: "telegram", name: "folders-custom", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-folders-row"), defining: "[data-telegram-document-root] [data-settings-literal]" },
+  { surface: "telegram", name: "folders-default", scene: "telegram-default-folder", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-folders-row"), defining: "[data-telegram-document-root]" },
+  { surface: "telegram", name: "details", scene: "telegram-rest", section: "telegram", details: true, defining: "[data-settings-details]" },
+  { surface: "telegram", name: "chat-details", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), details: true, defining: "[data-settings-details]" },
+  /* Voice. */
+  { surface: "voice", name: "off", scene: "voice-off", section: "voice", query: "dev=default", defining: "[data-voice-companion-enable][aria-checked=false]" },
+  { surface: "voice", name: "codex-plan", scene: "voice-codex", section: "voice", query: "dev=chosen", defining: "[data-voice-companion-plan]", absent: NO_KEY_OR_SPEND },
+  { surface: "voice", name: "codex-details", scene: "voice-codex", section: "voice", query: "dev=default", details: true, defining: "[data-settings-details]", absent: NO_KEY_OR_SPEND },
+  { surface: "voice", name: "codex-no-call", scene: "voice-nocall", section: "voice", query: "dev=default", defining: "[data-voice-companion-codex]", absent: NO_KEY_OR_SPEND },
+  { surface: "voice", name: "codex-limit", scene: "voice-limit", section: "voice", query: "dev=default", defining: "[data-voice-companion-plan]" },
+  { surface: "voice", name: "api-file", scene: "voice-file", section: "voice", query: "dev=default", defining: "[data-voice-companion-key]" },
+  { surface: "voice", name: "api-env", scene: "voice-env", section: "voice", query: "dev=default", defining: "[data-key-source='env']" },
+  { surface: "voice", name: "api-missing", scene: "voice-missing", section: "voice", query: "dev=default", defining: "[data-key-source='missing']" },
+  { surface: "voice", name: "popover-key", scene: "voice-missing", section: "voice", query: "dev=default", steps: async (page) => openDot(page, "data-voice-companion-key"), defining: "[data-settings-dot-popover]" },
+  { surface: "voice", name: "cap-usage", scene: "voice-file", section: "voice", query: "dev=default", steps: async (page) => pressRow(page, "data-voice-companion-cap-row"), defining: "[data-voice-companion-usage]" },
+  { surface: "voice", name: "cap-reserved", scene: "voice-reserved", section: "voice", query: "dev=default", steps: async (page) => pressRow(page, "data-voice-companion-cap-row"), defining: "[data-voice-companion-usage]" },
+  { surface: "voice", name: "cap-reached", scene: "voice-reached", section: "voice", query: "dev=default", steps: async (page) => pressRow(page, "data-voice-companion-cap-row"), defining: "[data-voice-companion-usage]" },
+  { surface: "voice", name: "cap-incomplete", scene: "voice-incomplete", section: "voice", query: "dev=default", steps: async (page) => pressRow(page, "data-voice-companion-cap-row"), defining: "[data-voice-companion-last-call]" },
+  { surface: "voice", name: "cap-refused", scene: "voice-file", query: "dev=default&refuse=1", section: "voice", steps: async (page) => { await pressRow(page, "data-voice-companion-cap-row"); const field = page.locator("[data-voice-companion-cap-input]"); await field.fill("35"); await field.press("Enter"); }, defining: "[data-voice-companion-setting-error]" },
+  { surface: "voice", name: "held", scene: "voice-held", section: "voice", query: "dev=default", defining: "[data-voice-companion-stay]" },
+  /* The held line's key action lands on «Keys» at the OpenAI key. */
+  { surface: "voice", name: "held-opens-keys", scene: "voice-held", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-voice-companion-held-key]").click(), defining: "[data-header-menu-page='keys'] [data-keys-row='openai']" },
+  { surface: "voice", name: "uncertain", scene: "voice-uncertain", section: "voice", query: "dev=default", defining: "[data-voice-companion-uncertain]" },
+  { surface: "voice", name: "devices-permission", scene: "voice-codex", section: "voice", query: "dev=noperm", steps: async (page) => page.locator("[data-voice-devices]").scrollIntoViewIfNeeded(), defining: "[data-voice-devices-allow]" },
+  { surface: "voice", name: "devices-denied", scene: "voice-codex", section: "voice", query: "dev=denied", steps: async (page) => page.locator("[data-voice-devices]").scrollIntoViewIfNeeded(), defining: "[data-voice-device-hint='input']" },
+  { surface: "voice", name: "devices-missing", scene: "voice-codex", section: "voice", query: "dev=gone", steps: async (page) => page.locator("[data-voice-devices]").scrollIntoViewIfNeeded(), defining: "[data-device-state='missing']" },
+  /* A chosen device's long name reads whole: in the window's wide select, and on the sheet in the line under it. */
+  { surface: "voice", name: "devices-chosen", scene: "voice-codex", section: "voice", query: "dev=chosen", steps: async (page) => page.locator("[data-voice-devices]").scrollIntoViewIfNeeded(), defining: "[data-voice-device='input'] select" },
+  { surface: "voice", name: "devices-no-speakers", scene: "voice-codex", section: "voice", query: "dev=nosink", steps: async (page) => page.locator("[data-voice-devices]").scrollIntoViewIfNeeded(), defining: "[data-voice-device-hint='output']" },
+  { surface: "voice", name: "timer-on", scene: "voice-timer", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-timer-telegram]").scrollIntoViewIfNeeded(), defining: "[data-timer-telegram] [role=switch][aria-checked=true]" },
+  { surface: "voice", name: "memory-empty", scene: "voice-codex", section: "voice", query: "dev=default&calls=empty", steps: async (page) => page.locator("[data-call-memory-row-open]").scrollIntoViewIfNeeded(), defining: "[data-call-memory-row-open]" },
+  { surface: "voice", name: "memory-list", scene: "voice-codex", section: "voice", query: "dev=default", steps: async (page) => pressRow(page, "data-call-memory-row-open"), defining: "[data-call-memory-list]" },
+  { surface: "voice", name: "memory-error", scene: "voice-memory-error", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-call-memory-status]").scrollIntoViewIfNeeded(), defining: "[data-call-memory-status]" },
+  { surface: "voice", name: "tools-empty", scene: "voice-tools-empty", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-voice-tool-add]").scrollIntoViewIfNeeded(), defining: "[data-voice-tools-status]" },
+  { surface: "voice", name: "tools-load-error", scene: "voice-tools-error", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-voice-tools-status]").scrollIntoViewIfNeeded(), defining: "[data-voice-tools-status]" },
+  { surface: "voice", name: "tools-sign-in", scene: "voice-tools-signin", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-voice-tools-status]").scrollIntoViewIfNeeded(), defining: "[data-voice-tools-status]" },
+  { surface: "voice", name: "tools-list", scene: "voice-codex", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-voice-tool-add]").scrollIntoViewIfNeeded(), defining: "[data-voice-tool-add]" },
+  /* A tool whose dry run passed is told in words from one still waiting. */
+  { surface: "voice", name: "tools-ready-word", scene: "voice-codex", section: "voice", query: "dev=default", steps: async (page) => page.locator("[data-voice-tool-ready]").first().scrollIntoViewIfNeeded(), defining: "[data-voice-tool-ready]" },
+  { surface: "voice", name: "popover-tool", scene: "voice-codex", section: "voice", query: "dev=default", steps: async (page) => openDot(page, 'data-voice-tool-server="calendar"'), defining: "[data-settings-dot-popover]" },
+  { surface: "voice", name: "tool-pending-secret", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("spotify-needs"), defining: "[data-voice-tool-reference]" },
+  { surface: "voice", name: "tool-containment", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("spotify-contained"), defining: "[data-voice-tool-uncontained]" },
+  { surface: "voice", name: "tool-passed", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("spotify-passed"), defining: "[data-voice-tool-action='approve']:enabled" },
+  { surface: "voice", name: "tool-enabled-filter", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("calendar"), defining: "[data-voice-tool-filter]" },
+  { surface: "voice", name: "tool-filter-empty", scene: "voice-codex", section: "voice", query: "dev=default", steps: async (page) => { await toolPage("calendar")(page); await page.locator("[data-voice-tool-filter]").fill("zzzz-no-such-tool"); }, defining: "[data-voice-tool-filter-none]" },
+  { surface: "voice", name: "tool-changed", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("notes"), defining: "[data-voice-tool-state='changed']" },
+  { surface: "voice", name: "tool-rejected", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("drive"), defining: "[data-voice-tool-state='rejected']" },
+  { surface: "voice", name: "tool-refused", scene: "voice-codex", query: "dev=default&refuse=1", section: "voice", steps: async (page) => { await toolPage("calendar")(page); await page.locator("[data-voice-tool-ask]").click(); }, defining: "[data-voice-tools-refused]" },
+  { surface: "voice", name: "tool-details", scene: "voice-codex", section: "voice", query: "dev=default", steps: toolPage("spotify-contained"), details: true, defining: "[data-settings-details]" },
+  /* Remove on a tool's page: the section again, the list without the tool or its «No tools» line, and the keyboard on it. */
+  { surface: "voice", name: "tool-removed", scene: "voice-codex", section: "voice", query: "dev=default", steps: removeTool("drive"), landed: true, defining: "[data-voice-tools-list]", absent: /Reads shared files|Читає спільні файли/ },
+  { surface: "voice", name: "tool-removed-last", scene: "voice-tools-one", section: "voice", query: "dev=default", steps: removeTool("drive"), landed: true, defining: "[data-voice-tools-status]" },
+  { surface: "voice", name: "details-api", scene: "voice-file", section: "voice", query: "dev=default", details: true, defining: "[data-settings-details]" },
+];
+
+/* «Agent mapping» as a page of «Roles and workers» (2026-12-02): the accounts read while it is out, after it failed,
+   answered with every engine signed in, and answered with Codex signed out (its banner); the section before the page
+   opens and after back; the Accounts page its sign-in opens and the return from it to a lower row; Dictation as a section of its own. Each mapping frame also
+   asserts the table fits the window's width (nothing scrolls sideways) and, from 900 px, that every role name takes one
+   line. A delayed answer is measured against the loading screen: no row moves or changes height. */
+const MAPPING_ROW = "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']";
+const NOT_CONNECTED = /is not connected|не підключено/;
+async function noSidewaysScroll(page: Page) {
+  const over = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]");
+    const table = document.querySelector<HTMLElement>("[data-agent-mapping]");
+    if (!scroller) return -1;
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-mapping-row]")].map((row) => row.getBoundingClientRect().right - scroller.getBoundingClientRect().right);
+    return Math.max(scroller.scrollWidth - scroller.clientWidth, table ? table.scrollWidth - table.clientWidth : 0, ...rows);
+  });
+  if (over > 1) throw new Error(`the mapping runs ${over.toFixed(1)} px past the window's width`);
+  /* No role name ends in an ellipsis: a name wider than its cell takes a second line. */
+  const cut = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")]
+    .filter((name) => name.scrollWidth > name.clientWidth + 1).map((name) => name.textContent ?? ""));
+  if (cut.length) throw new Error(`role names cut: ${cut.join(" | ")}`);
+  const wrapped = await page.evaluate(() => innerWidth < 900 ? [] : [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")].filter((name) => {
+    const range = document.createRange();
+    range.selectNodeContents(name);
+    return new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top))).size > 1;
+  }).map((name) => name.textContent ?? ""));
+  if (wrapped.length) throw new Error(`role names wrap: ${wrapped.join(" | ")}`);
+}
+/* Where every line above the rows and every row stands, in the scroller's own coordinates. */
+const mappingGeometry = (page: Page) => page.evaluate(() => {
+  const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+  const origin = scroller.getBoundingClientRect().top - scroller.scrollTop;
+  return Object.fromEntries([...scroller.querySelectorAll<HTMLElement>("[data-mapping-legend], [data-mapping-head], [data-mapping-group] > :first-child, [data-mapping-row]")].map((element, index) => {
+    const box = element.getBoundingClientRect();
+    return [element.getAttribute("data-mapping-row") ?? `line ${index}`, { top: box.top - origin, height: box.height }];
+  }));
+});
+const settled = (page: Page) => page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
+/* The accounts answer while the table is on screen, every engine signed in: nothing above or inside the rows moves. */
+const mappingArrive = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-accounts='loading']").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  await page.evaluate(() => { document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]")!.scrollTop = 0; });
+  await settled(page);
+  const before = await mappingGeometry(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("mapping-answer")));
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]") && document.querySelector("[data-mapping-headroom]"), undefined, { timeout: 20_000 });
+  await settled(page);
+  const after = await mappingGeometry(page);
+  const moved = Object.entries(before).flatMap(([key, was]) => {
+    const now = after[key];
+    return !now || Math.abs(now.top - was.top) > 1 || Math.abs(now.height - was.height) > 1 ? [`${key} ${was.top.toFixed(1)}/${was.height.toFixed(1)} -> ${now ? `${now.top.toFixed(1)}/${now.height.toFixed(1)}` : "gone"}`] : [];
+  });
+  if (!before.builder || !before["issue-reporter"]) throw new Error("the measurement reads no rows");
+  if (moved.length) throw new Error(`the answer moved ${moved.length}: ${moved.slice(0, 4).join("; ")}`);
+  await noSidewaysScroll(page);
+};
+/* A stale reading draws nothing on the rows: no headroom, and no danger colour beyond a «very heavy» cost chip. */
+const mappingStale = async (page: Page) => {
+  await mappingAnswered(page);
+  const marks = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] *")]
+    .filter((element) => element.matches("[data-mapping-headroom]") || (element.classList.contains("text-danger") && !element.matches("[data-cost-class='very-heavy']")))
+    .map((element) => element.textContent ?? ""));
+  if (marks.length) throw new Error(`a stale reading draws ${marks.length} marks: ${marks.slice(0, 3).join(" | ")}`);
+};
+const openMapping = async (page: Page) => {
+  const row = page.locator(MAPPING_ROW).first();
+  await row.scrollIntoViewIfNeeded();
+  const name = (await row.innerText()).trim();
+  await row.click();
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-agent-mapping]").waitFor();
+  /* The row and the page it opens have one name. */
+  const title = (await page.locator("[data-settings-back] [data-settings-title]").innerText()).trim();
+  if (name !== title) throw new Error(`the row «${name}» opens a page titled «${title}»`);
+};
+const mappingAnswered = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-row='builder']").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await noSidewaysScroll(page);
+};
+/* The sign-in detour from a lower row, by keyboard: the rare group opened, a Codex row's «Sign in», the Accounts page,
+   Escape. The mapping must stand at the scroll it was left at, that row's «Sign in» focused and on the screen. */
+const mappingReturn = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-banner]").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  const buttons = page.locator("[data-mapping-row] [data-mapping-connect='codex']");
+  const button = buttons.nth(await buttons.count() - 3);
+  await button.scrollIntoViewIfNeeded();
+  await button.focus();
+  const read = () => page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+    const active = document.activeElement as HTMLElement;
+    const box = active.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+    /* The lines the screen's two edges cut here. */
+    const cut: string[] = [];
+    const walk = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if ((rect.top < view.top - 0.5 && rect.bottom > view.top + 0.5) || (rect.top < view.bottom - 0.5 && rect.bottom > view.bottom + 0.5)) cut.push((node.textContent ?? "").trim().slice(0, 40));
+    }
+    return { top: scroller.scrollTop, row: active.closest("[data-mapping-row]")?.getAttribute("data-mapping-row") ?? null, connect: active.getAttribute("data-mapping-connect"), inView: box.top >= view.top - 1 && box.bottom <= view.bottom + 1, cut };
+  });
+  const before = await read();
+  await page.keyboard.press("Enter");
+  await page.locator("[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-banner]").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await read();
+  if (before.top < 100) throw new Error(`the row left is not below the first screen: scroll ${before.top}`);
+  if (after.row !== before.row || after.connect !== "codex" || !after.inView) throw new Error(`back lands on ${JSON.stringify(after)}, left ${JSON.stringify(before)}`);
+  /* Back lands at the scroll that was left. Where that screen cut a line, the window lands on the whole rows just above
+     it, within one line, as it does wherever it lands mid-scroll. */
+  const kept = before.cut.length ? after.top <= before.top + 2 && before.top - after.top <= 24 && !after.cut.length : Math.abs(after.top - before.top) <= 2;
+  if (!kept) throw new Error(`back lands at scroll ${after.top} (cuts ${after.cut.join(" | ") || "nothing"}), left at ${before.top} (cut ${before.cut.join(" | ") || "nothing"})`);
+  /* The focus ring of that action stays inside its row and off the row's selects: the ring is drawn inside the box on a
+     phone, whose 44 px target is the box. */
+  const ring = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement;
+    const row = active.closest<HTMLElement>("[data-mapping-row]")!;
+    const box = active.getBoundingClientRect(), own = row.getBoundingClientRect();
+    const border = parseFloat(getComputedStyle(row).borderBottomWidth);
+    const spread = getComputedStyle(active).boxShadow.includes("inset") ? 0 : 2;
+    const over = [...row.querySelectorAll<HTMLElement>("select, [data-engine-segments]")].filter((control) => {
+      const other = control.getBoundingClientRect();
+      return other.left < box.right + spread && other.right > box.left - spread && other.top < box.bottom + spread - 0.5 && other.bottom > box.top - spread + 0.5;
+    }).length;
+    return { top: box.top - spread - own.top, bottom: own.bottom - border - box.bottom - spread, over };
+  });
+  if (ring.top < -0.5 || ring.bottom < -0.5 || ring.over) throw new Error(`the focus ring leaves its place: ${JSON.stringify(ring)}`);
+  await noSidewaysScroll(page);
+};
+const MAPPING_FRAMES: SettingsFrame[] = [
+  { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='loading']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='loading']" },
+  { surface: "window", name: "agent-mapping-failed", scene: "mapping-failed", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='failed']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='failed']" },
+  { surface: "window", name: "agent-mapping-connected", scene: "mapping-connected", section: "roles", absent: /is not connected|не підключено|Checking which|Перевіряємо|Couldn't read|Не вдалося прочитати/,
+    steps: mappingStale, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-arrive", scene: "mapping-arrive", section: "roles", absent: NOT_CONNECTED,
+    steps: mappingArrive, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  /* The banner is withheld while the reading behind it is stale: the same Codex sign-out as the frame above, with Claude's
+     quota reading stale. The rows still say Codex is not connected, and the way to connect it stays on them. */
+  { surface: "window", name: "agent-mapping-stale-no-banner", scene: "mapping-codex-absent-stale", section: "roles",
+    steps: async (page) => { await mappingAnswered(page); if (await page.locator("[data-mapping-banner], [data-mapping-move]").count()) throw new Error("the banner is offered on a stale reading"); await page.locator("[data-mapping-row] [data-mapping-connect='codex']").first().waitFor(); },
+    defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  /* A row moves onto Antigravity only after the person confirms: the step names the row and Gemini, takes the focus on
+     «Keep as is», and writes nothing until «Move to Gemini». */
+  { surface: "window", name: "agent-mapping-antigravity-confirm", scene: "mapping-connected", section: "roles",
+    steps: async (page) => {
+      await mappingAnswered(page);
+      await page.locator("[data-mapping-row='builder'] [data-engine-segment='antigravity']").click();
+      const confirm = page.locator("[data-mapping-agy-confirm]");
+      await confirm.waitFor();
+      await confirm.scrollIntoViewIfNeeded();
+      if (!(await page.locator("[data-mapping-agy-no]").evaluate((node) => node === document.activeElement))) throw new Error("Keep as is does not hold the focus");
+      if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
+      await noSidewaysScroll(page);
+    }, defining: "[data-mapping-agy-confirm]" },
+  { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
+    steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
+    defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-accounts", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner-connect='codex']").click(); await page.locator("[data-header-menu-page='mapping-accounts']").waitFor(); },
+    defining: "[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']" },
+  { surface: "window", name: "agent-mapping-return", scene: "mapping-codex-absent", section: "roles", steps: mappingReturn,
+    defining: "[data-mapping-row] [data-mapping-connect='codex']:focus" },
+  { surface: "window", name: "agent-mapping-dictation", scene: "mapping-connected", section: "dictation", defining: "[data-header-menu-page='dictation'] [data-onboarding-voice]" },
+];
+
+/** The agent mapping's frames, in both languages, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
+export async function captureAgentMappingFrames(browser: Browser, base: string, out: string, phone: boolean) {
+  const only = (process.env.LLV_AGENT_MAPPING_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  /* The phone at 390 px; the landscape sheet keeps the guide's own desktop recipes for these hosted steps, as the plan's
+     frames do. The desktop adds a width between each named pair: 1200, and 700, where the rows are cards. */
+  return captureSettingsWindowFrames(browser, base, out, phone, (key) => (!phone || key.includes("-phone-")) && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES,
+    phone ? ["phone"] : ["desktop", "wide", "short", "mid", "narrow"]);
+}
+
+const SETTINGS_COMBOS = [
+  { lang: "uk", theme: "light" }, { lang: "en", theme: "dark" }, { lang: "en", theme: "light" }, { lang: "uk", theme: "dark" },
+] as const;
+/* A landscape phone is short: the sheet opens there too (MOBILE_LAYOUT_QUERY), with the sheet's 44 px targets. */
+const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
+
+/** Measures the open surface: the brief's §5 numbers, the rules of a settings surface, and what a person would see cut. */
+function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean }) {
+  const { phone, defining, absent, landed } = args;
+  const failures: string[] = [];
+  const surface = document.querySelector<HTMLElement>("[data-settings-window], [data-mobile2-sheet='settings']");
+  if (!surface) return { failures: ["no settings surface"], end: null, scrolls: false };
+  const scroller = surface.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+  const vw = innerWidth, vh = innerHeight;
+  const inView = (r: DOMRect) => r.width > 0 && r.height > 0 && r.left >= -0.5 && r.right <= vw + 0.5 && r.top >= -0.5 && r.bottom <= vh + 0.5;
+  /* The title and × stay on screen. */
+  const close = surface.querySelector<HTMLElement>("[data-settings-close], [data-mobile2-close]");
+  if (!close || !inView(close.getBoundingClientRect())) failures.push("close is off the screen");
+  /* Nothing lies over the window: a press on its × reaches it. */
+  else {
+    const box = close.getBoundingClientRect();
+    if (!surface.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))) failures.push("the window is covered");
+  }
+  /* The defining element is on the first screen or scrolled whole. */
+  if (defining) {
+    const element = document.querySelector<HTMLElement>(defining);
+    /* Its top and bottom are read from its text where it has any, so a padding above the first line is no cut line; its sides
+       from its box, since a truncated line's range runs past the clip. */
+    const textBox = (target: HTMLElement): DOMRect => {
+      const rects: DOMRect[] = [];
+      const walk = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+        if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        rects.push(...[...range.getClientRects()].filter((rect) => rect.width > 0));
+      }
+      const own = target.getBoundingClientRect();
+      if (!rects.length) return own;
+      const top = Math.min(...rects.map((rect) => rect.top));
+      return new DOMRect(own.left, top, own.width, Math.max(...rects.map((rect) => rect.bottom)) - top);
+    };
+    const box = element ? textBox(element) : undefined;
+    const scrollerBox = scroller.getBoundingClientRect();
+    /* One about as tall as the scroller (a short landscape sheet) cannot stand whole, since the end of the scroll starts on a row's
+       top and keeps up to 64 px under the last row: its start or its end is on the screen, or it fills it. */
+    const tall = scroller.contains(element!) && box !== undefined && box.height > scrollerBox.height - 64;
+    const fills = tall && box!.top <= scrollerBox.top + 1 && box!.bottom >= scrollerBox.bottom - 1;
+    const starts = tall && ((box!.top >= scrollerBox.top - 1 && box!.top < scrollerBox.bottom - 16) || (box!.bottom <= scrollerBox.bottom + 1 && box!.bottom > scrollerBox.top + 16));
+    if (!box) failures.push(`defining element missing: ${defining}`);
+    else if (tall ? !(fills || starts) || box.left < -0.5 || box.right > vw + 0.5 : !inView(box) || (scroller.contains(element!) && (box.top < scrollerBox.top - 1 || box.bottom > scrollerBox.bottom + 1))) failures.push(`defining element not in view: ${defining} at ${Math.round(box.top)}-${Math.round(box.bottom)}, scroller ${Math.round(scrollerBox.top)}-${Math.round(scrollerBox.bottom)}`);
+  }
+  /* No bordered box in the surface's flow beyond its controls, and no control inside a control. */
+  for (const element of scroller.querySelectorAll<HTMLElement>("*")) {
+    if (element.matches("[data-keys-menu][role=menu]")) continue;
+    /* The mapping's engine segments are one control: their frame is the control's own face. */
+    if (element.closest("button, select, input, textarea, a, [data-engine-segments], [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
+    const style = getComputedStyle(element);
+    if (["Top", "Right", "Bottom", "Left"].every((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)) > 0) && element.getBoundingClientRect().height > 44) failures.push(`bordered box: ${element.tagName} ${element.className}`);
+  }
+  if (surface.querySelector("button button, button a, a button, button input, button select, label button")) failures.push("a control inside a control");
+  /* Text is never cut sideways, and no line stands apart from its name. */
+  const ranges: { text: string; rects: DOMRect[]; face: boolean }[] = [];
+  const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    /* A select's face truncates as a native select does; the row's own line names the device whole. */
+    ranges.push({ text: (node.textContent ?? "").trim().slice(0, 48), rects: [...range.getClientRects()], face: Boolean(node.parentElement?.closest("[data-settings-choice-face], .truncate")) });
+  }
+  const scrollerBox = scroller.getBoundingClientRect();
+  for (const { text, rects, face } of ranges) if (!face) for (const rect of rects) if (rect.right > scrollerBox.right + 0.5 || rect.left < scrollerBox.left - 0.5) failures.push(`cut sideways: ${text}`);
+  /* In the window a select's chosen value reads whole: its text fits inside the face beside the native arrow. */
+  if (!phone) {
+    const context = document.createElement("canvas").getContext("2d")!;
+    for (const select of scroller.querySelectorAll<HTMLSelectElement>("[data-settings-row='choice'] select")) {
+      const text = select.selectedOptions[0]?.textContent ?? "";
+      const style = getComputedStyle(select);
+      context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 20;
+      const needs = context.measureText(text).width;
+      if (needs > room) failures.push(`select cuts its value: ${text.slice(0, 48)} needs ${Math.ceil(needs)} px, has ${Math.floor(room)}`);
+    }
+  }
+  /* A landscape phone's wide select reads the device whole. */
+  if (phone && vw > vh) for (const face of scroller.querySelectorAll<HTMLElement>("[data-voice-device] [data-settings-choice-face]")) if (face.scrollWidth > face.clientWidth) failures.push(`device select cuts: ${face.textContent}`);
+  /* A select drawn over its face stays invisible, disabled or not: the face alone shows the value once. */
+  for (const select of scroller.querySelectorAll<HTMLSelectElement>("[data-settings-choice-face]")) {
+    const native = select.parentElement?.querySelector("select");
+    if (native && getComputedStyle(native).opacity !== "0") failures.push(`native select is painted over its face (opacity ${getComputedStyle(native).opacity}): ${select.textContent}`);
+  }
+  /* A hint's lines keep the muted line's step, whatever stands inline in them: a link does not grow its line. */
+  for (const hint of scroller.querySelectorAll<HTMLElement>("[data-voice-device-hint]")) {
+    const tops: number[] = [];
+    const lineWalk = document.createTreeWalker(hint, NodeFilter.SHOW_TEXT);
+    for (let node = lineWalk.nextNode(); node; node = lineWalk.nextNode()) {
+      if (!(node.textContent ?? "").trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if (rect.width > 0 && !tops.some((top) => Math.abs(top - rect.top) < 2)) tops.push(rect.top);
+    }
+    tops.sort((a, b) => a - b);
+    for (let index = 1; index < tops.length; index += 1) if (tops[index] - tops[index - 1] > 18.5) failures.push(`hint line step ${(tops[index] - tops[index - 1]).toFixed(1)} px: ${hint.getAttribute("data-voice-device-hint")}`);
+  }
+  /* A name field and its Save button beside a select wear that select's height and type. */
+  for (const report of scroller.querySelectorAll<HTMLElement>("[data-telegram-project-report]")) {
+    const face = report.querySelector<HTMLElement>("[data-settings-choice-face]")?.parentElement;
+    if (!phone || !face) continue;
+    const reference = face.getBoundingClientRect().height;
+    const field = report.querySelector<HTMLElement>("form [data-settings-field-face]");
+    if (field && Math.abs(field.getBoundingClientRect().height - reference) > 2) failures.push(`reports field ${field.getBoundingClientRect().height} px beside a select ${reference} px`);
+    const save = report.querySelector<HTMLElement>("form [data-settings-button-face]");
+    if (save && Math.abs(save.getBoundingClientRect().height - reference) > 2) failures.push(`reports Save ${save.getBoundingClientRect().height} px beside a select ${reference} px`);
+    const faceSize = parseFloat(getComputedStyle(face).fontSize);
+    if (save && Math.abs(parseFloat(getComputedStyle(save).fontSize) - faceSize) > 0.5) failures.push(`reports Save type ${getComputedStyle(save).fontSize} beside a select's ${faceSize}px`);
+  }
+  /* A chat page's field and select wear one height, and what stands under a field is the field's own. */
+  const field = scroller.querySelector<HTMLElement>("[data-settings-field-face]");
+  const choice = scroller.querySelector<HTMLElement>("[data-settings-row='choice'] [data-settings-choice-face]")?.parentElement;
+  if (field && choice && Math.abs(field.getBoundingClientRect().height - choice.getBoundingClientRect().height) > 2) failures.push(`field ${field.getBoundingClientRect().height} px beside a select ${choice.getBoundingClientRect().height} px`);
+  if (scroller.querySelector("[data-telegram-chat-page] [data-settings-row='field'] + [data-settings-row='text']")) failures.push("a line stands under the alias as its hint");
+  /* The reset's words stay with its date. */
+  for (const reset of scroller.querySelectorAll<HTMLElement>("[data-plan-reset]")) if (new Set([...reset.getClientRects()].map((rect) => Math.round(rect.top))).size > 1) failures.push(`plan reset splits: ${reset.textContent}`);
+  if (scroller.querySelector("[data-voice-companion-settings]") && /·\s\d+:\d{2}/.test(scroller.innerText)) failures.push("a duration reads as a clock time");
+  /* The cap once on its row, and one red line at the cap. */
+  const capRow = scroller.querySelector<HTMLElement>("[data-voice-companion-cap-row]");
+  if (capRow && (capRow.innerText.match(/\$20\.00/g) ?? []).length > 1) failures.push("the cap reads twice on its row");
+  const capPage = scroller.querySelector<HTMLElement>("[data-voice-companion-cap]");
+  if (capPage && capPage.querySelectorAll(".text-danger, [style*='danger']").length > 1) failures.push("two red lines on the cap page");
+  /* One main action in the held state. */
+  const heldKey = scroller.querySelector<HTMLElement>("[data-voice-companion-held-key]");
+  const stay = scroller.querySelector<HTMLElement>("[data-voice-companion-stay]");
+  if (heldKey && stay && getComputedStyle(heldKey).backgroundColor === getComputedStyle(stay).backgroundColor) failures.push("the held state's two actions look alike");
+  /* Neighbouring tool states differ in words. */
+  const ready = scroller.querySelector("[data-voice-tool-ready]")?.textContent;
+  const waiting = scroller.querySelector("[data-voice-tool-state='pending']:not([data-voice-tool-ready])")?.textContent;
+  if (ready && ready === waiting) failures.push("a passed tool and a waiting one read alike");
+  /* A literal breaks only between its parts. */
+  for (const part of scroller.querySelectorAll<HTMLElement>("[data-settings-literal] > span.whitespace-nowrap")) {
+    const tops = new Set([...part.getClientRects()].map((rect) => Math.round(rect.top)));
+    if (tops.size > 1) failures.push(`literal part broken: ${part.textContent}`);
+  }
+  /* The first screen and the end of the scroll fall between lines. */
+  const cutByEdge = () => {
+    const box = scroller.getBoundingClientRect();
+    const cut: string[] = [];
+    const walk = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select, [data-settings-dot-popover]")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if ((rect.top < box.top - 0.5 && rect.bottom > box.top + 0.5) || (rect.top < box.bottom - 0.5 && rect.bottom > box.bottom + 0.5)) cut.push((node.textContent ?? "").trim().slice(0, 40));
+    }
+    return [...new Set(cut)];
+  };
+  const held = scroller.scrollTop;
+  if (landed) for (const text of cutByEdge()) failures.push(`where it landed cuts: ${text}`);
+  scroller.scrollTop = 0;
+  for (const text of cutByEdge()) failures.push(`first screen cuts: ${text}`);
+  const scrolls = scroller.scrollHeight > scroller.clientHeight + 1;
+  /* While more follows, the hairline stands above the window's own edge; a landscape phone keeps no wide blank band under it. */
+  if (scrolls) {
+    const band = Math.min(surface.getBoundingClientRect().bottom, vh) - scroller.getBoundingClientRect().bottom;
+    if (band < (phone && vw > vh ? 3.5 : 8)) failures.push(`hairline ${band.toFixed(1)} px above the window's edge`);
+    if (phone && vw > vh && band >= 48) failures.push(`blank band of ${Math.round(band)} px under the first screen`);
+  }
+  scroller.scrollTop = scroller.scrollHeight;
+  for (const text of cutByEdge()) failures.push(`end of scroll cuts: ${text}`);
+  /* The foot under the last text at the end of a surface. */
+  let lastBottom = 0;
+  const foot = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+  for (let node = foot.nextNode(); node; node = foot.nextNode()) {
+    if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) lastBottom = Math.max(lastBottom, rect.bottom);
+  }
+  const under = scroller.getBoundingClientRect().bottom - lastBottom;
+  const details = scroller.querySelector("[data-settings-details]");
+  if (details && under < 16 - 0.5 && scroller.scrollHeight > scroller.clientHeight) failures.push(`foot under open Details is ${under.toFixed(1)} px`);
+  /* One right edge at 390: a switch's track, a select's face, a chevron. */
+  if (phone) {
+    const edges = new Set<number>();
+    for (const track of scroller.querySelectorAll<HTMLElement>("[data-settings-row='switch'] [role=switch] > span")) edges.add(Math.round(track.getBoundingClientRect().right));
+    for (const face of scroller.querySelectorAll<HTMLElement>("[data-settings-row='choice'] select")) edges.add(Math.round(face.getBoundingClientRect().right));
+    for (const chevron of scroller.querySelectorAll<SVGElement>("[data-settings-chevron]")) edges.add(Math.round(chevron.getBoundingClientRect().right));
+    const list = [...edges];
+    if (list.length && Math.max(...list) - Math.min(...list) > 1) failures.push(`right edges differ: ${list.join(",")}`);
+    /* A 44 px target for each control, read from the point a thumb lands on. */
+    scroller.scrollTop = held;
+    for (const control of surface.querySelectorAll<HTMLElement>("button, select, input")) {
+      /* A radio's target is the label it sits in. */
+      const box = (control.matches("input[type=radio]") ? control.closest("label") ?? control : control).getBoundingClientRect();
+      /* Keys, Memory and the worker limit are hosted unchanged, with their own recipes. */
+      if (box.width === 0 || control.closest("[data-keys-page], [data-memory-page], [data-telegram-add-chat], [data-header-menu-workers]")) continue;
+      if (box.height < 43.5 || (box.width < 43.5 && !control.matches("input"))) {
+        /* A button may draw a smaller face over a 44 px target (a pseudo-element around it): the target is proven from the points a thumb lands on, 44 by 44 around its centre. */
+        let missed = "";
+        if (control.matches("button")) {
+          control.scrollIntoView({ block: "center" });
+          const now = control.getBoundingClientRect();
+          const cx = now.left + now.width / 2, cy = now.top + now.height / 2;
+          const reach = (dx: number, dy: number) => { let n = 0; while (n < 40 && control.contains(document.elementFromPoint(cx + dx * (n + 1), cy + dy * (n + 1)))) n += 1; return n; };
+          const tall = reach(0, -1) + reach(0, 1) + 1, wide = reach(-1, 0) + reach(1, 0) + 1;
+          if (tall < 43.5 || wide < 43.5) missed = ` (a thumb reaches it over ${tall}x${wide} px)`;
+        } else missed = " ";
+        if (missed) failures.push(`target ${Math.round(box.width)}x${Math.round(box.height)}: ${control.getAttribute("aria-label") ?? control.textContent?.slice(0, 30)}${missed}`);
+      }
+    }
+    scroller.scrollTop = held;
+    for (const dot of surface.querySelectorAll<HTMLElement>("[data-settings-dot]")) {
+      const box = dot.getBoundingClientRect();
+      const scrollBox = scroller.getBoundingClientRect();
+      if (box.top < scrollBox.top || box.bottom > scrollBox.bottom) continue;
+      /* Three pixels in from each corner, inside the button's rounding. */
+      for (const [x, y] of [[box.left + 3, box.top + 3], [box.right - 3, box.top + 3], [box.left + 3, box.bottom - 3], [box.right - 3, box.bottom - 3]]) {
+        const hit = document.elementFromPoint(x, y);
+        /* An open popover may lie over a target's corners: the glyph stays pressable, and a press outside it closes it. */
+        if (!dot.contains(hit) && !hit?.closest("[data-settings-dot-popover]")) failures.push(`dot's target covered at ${Math.round(x)},${Math.round(y)} by ${hit?.tagName} ${hit?.getAttribute("class")?.slice(0, 60)}`);
+      }
+    }
+  }
+  scroller.scrollTop = held;
+  /* The popover stays inside the window and leaves its dot in view. */
+  const popover = document.querySelector<HTMLElement>("[data-settings-dot-popover]");
+  if (popover) {
+    const box = popover.getBoundingClientRect();
+    if (!inView(box)) failures.push("popover leaves the window");
+    const own = document.querySelector<HTMLElement>("[data-settings-dot][aria-expanded=true]")?.closest<HTMLElement>("[data-settings-unit]");
+    const ownBox = own?.getBoundingClientRect();
+    /* Wider than its 240 px only to lie over its own row's muted line. */
+    if (box.width > 241 && !(ownBox && box.left >= ownBox.left && box.right <= ownBox.right)) failures.push(`popover is ${Math.round(box.width)} px wide`);
+    const lines = new Set<number>();
+    for (const node of popover.childNodes) { const range = document.createRange(); range.selectNodeContents(node); for (const rect of range.getClientRects()) lines.add(Math.round(rect.top)); }
+    if (lines.size > 2) failures.push(`popover takes ${lines.size} lines`);
+    const background = getComputedStyle(popover).backgroundColor;
+    if (/rgba\(.*, 0\)|transparent/.test(background)) failures.push("popover is not opaque");
+    /* It covers no words of another row, and of its own row a line whole or not at all. */
+    const under: string[] = [];
+    const cutWords: string[] = [];
+    if (own) {
+      const ownWords = document.createTreeWalker(own, NodeFilter.SHOW_TEXT);
+      for (let node = ownWords.nextNode(); node; node = ownWords.nextNode()) {
+        if (!(node.textContent ?? "").trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          const touches = rect.width > 0 && rect.left < box.right - 0.5 && rect.right > box.left + 0.5 && rect.top < box.bottom - 0.5 && rect.bottom > box.top + 0.5;
+          const whole = rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+          if (touches && !whole) cutWords.push((node.textContent ?? "").trim().slice(0, 40));
+        }
+      }
+    }
+    if (cutWords.length) failures.push(`popover leaves a fragment of its own row: ${[...new Set(cutWords)].join(" | ")}`);
+    /* It says what the row does not. */
+    const word = own?.querySelector("[data-settings-row-value]")?.textContent?.trim().toLowerCase();
+    if (word && (popover.textContent ?? "").toLowerCase().includes(word)) failures.push(`popover repeats its row's word: ${word}`);
+    const words = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+    for (let node = words.nextNode(); node; node = words.nextNode()) {
+      if (!(node.textContent ?? "").trim() || own?.contains(node) || node.parentElement?.closest("option, select")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if (rect.width > 0 && rect.left < box.right - 0.5 && rect.right > box.left + 0.5 && rect.top < box.bottom - 0.5 && rect.bottom > box.top + 0.5) under.push((node.textContent ?? "").trim().slice(0, 40));
+    }
+    if (under.length) failures.push(`popover covers another row's words: ${[...new Set(under)].join(" | ")}`);
+  }
+  /* What a page must not mention. */
+  if (absent) {
+    const pattern = new RegExp(absent, "i");
+    const text = scroller.innerText ?? "";
+    const hit = text.match(pattern);
+    if (hit) failures.push(`mentions "${text.slice(Math.max(0, hit.index! - 40), hit.index! + 40)}"`);
+  }
+  return { failures: [...new Set(failures)], end: under, scrolls };
+}
+
+/* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
+const REMOTE_ORIGIN = "https://delegatus.example.net";
+
+export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
+  only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
+  devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
+  fs.mkdirSync(out, { recursive: true });
+  const jobs: { frame: SettingsFrame; device: keyof typeof SETTINGS_DEVICES; lang: "en" | "uk"; theme: "light" | "dark"; key: string }[] = [];
+  for (const device of devices) for (const { lang, theme } of SETTINGS_COMBOS) for (const frame of frames) {
+    /* Every state in all four combinations at the named widths; the between and short heights read in two, at rest and with Details open. */
+    const key = `${frame.surface}-${device}-${frame.name}-${lang}-${theme}`;
+    if (only && !only(key)) continue;
+    jobs.push({ frame, device, lang, theme, key });
+  }
+  const readings: { key: string; failures: string[]; end: number | null; scrolls: boolean; frames: string[] }[] = [];
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const job = jobs[next++];
+      if (!job) return;
+      const { frame, device, lang, theme, key } = job;
+      const origin = frame.remote ? REMOTE_ORIGIN : new URL(base).origin;
+      const url = `${origin}${new URL(base).pathname}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
+      const context = await browser.newContext({ viewport: SETTINGS_DEVICES[device], colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+      const reading: (typeof readings)[number] = { key, failures: [], end: null, scrolls: false, frames: [] };
+      try {
+        await context.addInitScript(({ lang, theme }) => { localStorage.setItem("llv_lang", lang); localStorage.setItem("llv_theme", theme); }, { lang, theme });
+        await context.addInitScript(stubVoiceDevicesForSettings);
+        if (frame.remote) await context.route(`${REMOTE_ORIGIN}/**`, async (route) => {
+          const asked = new URL(route.request().url());
+          await route.fulfill({ response: await route.fetch({ url: `${new URL(base).origin}${asked.pathname}${asked.search}` }) });
+        });
+        const page = await context.newPage();
+        page.on("pageerror", (error) => reading.failures.push(`page error: ${error.message}`));
+        await page.goto(url);
+        await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().waitFor({ timeout: 120_000 });
+        if (frame.section) {
+          await page.evaluate((section) => window.dispatchEvent(new CustomEvent("delegatus:open-settings-window", { detail: { section } })), frame.section);
+          await page.locator("[data-settings-window], [data-mobile2-sheet='settings']").waitFor();
+        }
+        if (frame.details) {
+          const toggle = page.locator("[data-settings-details-toggle]").last();
+          await toggle.scrollIntoViewIfNeeded();
+          await toggle.click();
+          await page.locator("[data-settings-details]").waitFor();
+          await page.evaluate(() => { const scroller = document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]"); if (scroller) scroller.scrollTop = scroller.scrollHeight; });
+        }
+        if (frame.steps) await frame.steps(page, phone);
+        if (frame.defining) await page.locator(frame.defining).first().waitFor({ timeout: 20_000 }).catch(() => reading.failures.push(`never appeared: ${frame.defining}`));
+        await page.evaluate(() => document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+        /* The fold's own height moved the scroller's end, and the whole-rows fit can answer after the first scroll: the frame reads the end as it settled. */
+        if (frame.details) await page.evaluate(() => { const scroller = document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]"); if (scroller) scroller.scrollTop = scroller.scrollHeight; });
+        /* A defining element below the first screen is scrolled whole, as the person pressing its row sees it; where the
+           window scrolled itself, the frame reads the screen it landed on. */
+        if (frame.defining && !frame.details && !frame.landed) await page.locator(frame.defining).first().scrollIntoViewIfNeeded().catch(() => undefined);
+        const read = await page.evaluate(readSettingsSurface, { phone, defining: frame.defining ?? null, absent: frame.absent?.source ?? null, landed: frame.landed === true });
+        reading.failures.push(...read.failures);
+        reading.end = read.end;
+        reading.scrolls = read.scrolls;
+        await page.screenshot({ path: path.join(out, `${key}.png`) });
+        reading.frames.push(`${key}.png`);
+        /* Scrolled to its end, the page's last screen. */
+        if (read.scrolls && !frame.details && !page.isClosed()) {
+          await page.evaluate(() => { const scroller = document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]"); if (scroller) scroller.scrollTop = scroller.scrollHeight; });
+          await page.screenshot({ path: path.join(out, `${key}-end.png`) });
+          reading.frames.push(`${key}-end.png`);
+        }
+      } catch (error) {
+        reading.failures.push(`driver: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+      } finally {
+        await context.close();
+      }
+      readings.push(reading);
+    }
+  };
+  await Promise.all(Array.from({ length: Number(process.env.LLV_SETTINGS_WINDOW_PAGES ?? 4) }, worker));
+  readings.sort((a, b) => a.key.localeCompare(b.key));
+  const failures = readings.flatMap((reading) => reading.failures.map((failure) => `${reading.key}: ${failure}`));
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2));
+  /* The record: how many frames were read, what failed, and the shallowest foot under an open «Details». */
+  const feet = readings.filter((reading) => reading.key.includes("details") && reading.scrolls && reading.end !== null).map((reading) => reading.end!);
+  if (frames === SETTINGS_FRAMES) fs.mkdirSync("evidence/settings-window", { recursive: true });
+  if (frames === SETTINGS_FRAMES) fs.writeFileSync(`evidence/settings-window/${phone ? "phone" : "desktop"}.json`, `${JSON.stringify({ driver: phone ? "src/components/mobile/issue1671Evidence.browser.test.tsx" : "src/components/kanban/kanbanBoard.browser.test.tsx", states: frames.length, frames: readings.flatMap((reading) => reading.frames).length, readings: readings.length, failures, shallowestFootUnderDetails: feet.length ? Math.min(...feet) : null }, null, 2)}\n`);
+  return { readings, failures };
+}
+
+/** `LLV_SETTINGS_WINDOW_ONLY=<substring,…>` reruns a subset of the states. */
+export async function captureChatGPTPlanFrames(phone: boolean) {
+  const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  const frames = PLAN_FRAMES.filter((frame) => !subset.length || subset.some((part) => frame.name.includes(part)));
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "chatgpt-plan", phone ? "phone" : "desktop");
+  fs.mkdirSync(out, { recursive: true });
+  const server = await serveEvidenceFixture(out);
+  const sockets = ownedBrowserSocketEnvironment();
+  try {
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, phone,
+        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), frames);
+      expect(readings).toHaveLength(frames.length * (phone ? 4 : 8));
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); }
+  } finally { sockets.close(); server.stop(); }
 }
 
 /** The setup states the evidence fixture draws, and what each must read. */
@@ -2969,7 +4795,7 @@ export function taskSummaryResponse(lang: "en" | "uk", now = TASK_SUMMARY_NOW) {
   ];
   return {
     tasks,
-    body: { files: [], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/repo/atlas" }, systemHealth: { tmux: { status: "healthy" } } },
+    body: { files: [], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/repo/atlas" }, systemHealth: {} },
     texts: { ...data, longHeadline, longText },
   };
 }
@@ -3902,4 +5728,479 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   const files = fs.readdirSync(out, { recursive: true }).map(String).filter((file) => /\.png$/.test(file)).sort();
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", sourceDigests, files, readings, failures }, null, 2) + "\n");
   expect(failures).toEqual([]);
+}
+
+/**
+ * A blocked seat recovery in the browser, on the surfaces the operator reads it
+ * on, over `needsYouPanel.fixture.tsx?alarm=`: the delegatus project's seat
+ * (`project`), Legatus's own screen (`legatus`) and Legatus's alarm on the
+ * delegatus project's board (`board`) and on the Overview (`overview`), desktop or phone, both languages and
+ * themes. Each frame records the exact visible text, the control labels and
+ * sizes, and whether the alarm and its button lie whole on the first screen.
+ * Then its action is clicked and the RESULT is read where the operator would
+ * see it: Replace must leave the rotate draft drawn, on screen and not covered
+ * (a draft present in the page but hidden by a folded seat fails), on the seat
+ * the alarm names; Review must list exactly the fixture's unconfirmed messages
+ * by their operation ids, whole on the screen. Nothing may be written (no
+ * rotate, send or designation request). The clock is fixed at 2026-12-05
+ * 10:00 UTC. A second set renders the Ukrainian counts 1 and 5 (`alarmCount=`),
+ * the plural forms the default fixture's 2 and 3 never reach. A third renders,
+ * in both languages, the review's rest past its three rows: none of it kept,
+ * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
+ * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
+ * while its recovery is lost: the incident section stays drawn and the seat's
+ * word says «unresponsive», never the incident's word above the alarm.
+ * A fifth (`alarmDelivery=1`) opens the review whose operator rows carry their
+ * delivery evidence (accepted, unknown, confirmed, lost) beside an agent's row,
+ * at 390 px on the phone and 1280 px on the desktop, both languages and themes:
+ * the title counts only the unconfirmed rows, each row names its state and
+ * evidence, and every row lies whole and uncut, none over another.
+ */
+export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
+  only: string[] = []) {
+  fs.mkdirSync(out, { recursive: true });
+  const readings: Record<string, unknown> = {};
+  const failures: string[] = [];
+  const alarms = ["unfinished", "failed", "recovered"] as const;
+  const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
+  /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
+  const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean; delivery?: boolean };
+  const cases: Case[] = [];
+  for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
+      cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
+  for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
+  for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
+  for (const lang of ["uk", "en"] as const)
+    cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
+  for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+    const width = phone ? 390 : 1280;
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-delivery-${width}-${lang}-${theme}`, alarm: "recovered", seat: "project", width, lang, theme, count: 5, delivery: true });
+  }
+  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident, delivery } of cases) {
+    if (only.length && !only.some((term) => name.includes(term))) continue;
+    const alarmSeat = seat === "project" ? "project" : "legatus";
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}${delivery ? "&alarmDelivery=1" : ""}`,
+      { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
+    const fail = (what: string) => failures.push(`${name}: ${what}`);
+    try {
+      const page = opened.page;
+      if (phone) {
+        await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+        if (seat === "legatus") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click('[data-mobile2-project="__overview__"]');
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
+      } else {
+        await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+        const toast = page.locator("[data-attention-toast-dismiss]");
+        if (await toast.count()) await toast.first().click();
+        if (seat === "legatus") {
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click("[data-rail-overview]");
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+      }
+      await page.waitForTimeout(600);
+      const read = () => page.evaluate(() => {
+        const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
+        const box = alarm.getBoundingClientRect();
+        const button = alarm.querySelector<HTMLElement>("[data-seat-recovery-action]");
+        const buttonBox = button?.getBoundingClientRect();
+        /* Each text node's own line boxes, against the alarm's frame, the viewport and the button. */
+        const ranges: DOMRect[] = [];
+        const walker = document.createTreeWalker(alarm, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (button?.contains(node) || !node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          ranges.push(...range.getClientRects());
+        }
+        const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        /* The seat's own status word, where the surface draws one: it must not contradict the alarm. */
+        const word = (alarm.closest("[data-mobile2-seat-card]") ?? alarm.closest("[data-orchestrator-panel]"))
+          ?.querySelector<HTMLElement>("[data-orchestrator-badge], [data-mobile2-seat-badge], [data-mobile2-seat-state-word]");
+        return {
+          role: alarm.getAttribute("role"), kind: alarm.getAttribute("data-seat-recovery-alarm"), seatRole: alarm.getAttribute("data-seat-recovery-role"),
+          onLegatusScreen: Boolean(alarm.closest("[data-legatus-screen]")),
+          title: alarm.querySelector("[data-seat-recovery-title]")?.textContent ?? null,
+          lines: [...alarm.querySelectorAll("[data-seat-recovery-line]")].map((line) => line.textContent),
+          statusWord: word?.textContent?.trim() ?? null,
+          action: button ? { kind: button.getAttribute("data-seat-recovery-action"), label: button.textContent?.trim() ?? "", width: Math.round(buttonBox!.width), height: Math.round(buttonBox!.height), disabled: (button as HTMLButtonElement).disabled } : null,
+          viewport: { width: innerWidth, height: innerHeight },
+          frame: { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) },
+          wholeOnFirstScreen: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+          buttonWholeOnFirstScreen: !buttonBox || (buttonBox.top >= 0 && buttonBox.bottom <= innerHeight && buttonBox.left >= box.left - 0.5 && buttonBox.right <= box.right + 0.5),
+          textCut: ranges.some((range) => range.left < box.left - 0.5 || range.right > box.right + 0.5 || range.top < box.top - 0.5 || range.bottom > box.bottom + 0.5),
+          textUnderButton: !!buttonBox && ranges.some((range) => overlaps(range, buttonBox)),
+          /* Nothing drawn over the button: what a press at its centre would hit. */
+          buttonUncovered: !buttonBox || (() => {
+            const hit = document.elementFromPoint(buttonBox.left + buttonBox.width / 2, buttonBox.top + buttonBox.height / 2);
+            return !!hit && (hit === button || button!.contains(hit));
+          })(),
+          alarms: document.querySelectorAll("[data-seat-recovery-alarm]").length,
+        };
+      });
+      const reading = await read();
+      await page.screenshot({ path: path.join(out, `${name}.png`) });
+      /* The incident and the lost recovery together: both stay drawn on Legatus's screen. */
+      const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
+      if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
+      if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
+      const wantsKind = action[alarm];
+      const subject = seat === "project" ? "orchestrator" : "legatus";
+      if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
+      if (reading.role !== "alert") fail(`role ${reading.role}`);
+      if (reading.seatRole !== subject) fail(`the alarm is ${reading.seatRole}'s, wanted ${subject}'s`);
+      if ((seat === "board" || seat === "overview") && reading.onLegatusScreen) fail(`the ${seat} case is drawn on Legatus's screen, not on the board`);
+      if (seat === "overview") {
+        /* The Overview names itself: the rail's row is current (desktop), or the phone bar's title says so. */
+        const onOverview = await page.evaluate((word) => document.querySelector("[data-rail-overview]")?.getAttribute("aria-current") === "page"
+          || (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes(word), translate(lang, "rail.overview"));
+        if (!onOverview) fail("the overview case is not drawn on the Overview board");
+      }
+      if (!reading.wholeOnFirstScreen) fail(`the alarm is not whole on the first screen ${JSON.stringify(reading.frame)} in ${JSON.stringify(reading.viewport)}`);
+      if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
+      if (reading.textCut) fail("a text line is cut by the alarm's frame");
+      if (reading.textUnderButton) fail("text runs under the button");
+      if (!reading.buttonUncovered) fail("something is drawn over the button");
+      if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
+      if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
+      const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
+        : translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+      if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
+      /* The status word beside a lost seat says so; a working or finished word there contradicts the alarm. */
+      const unresponsive = translate(lang, "orchPanel.badgeUnresponsive");
+      if (alarm !== "recovered" && reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
+      if (count) {
+        const want = alarm === "recovered" ? translate(lang, "seatAlarm.unconfirmed", { count }) : translate(lang, "seatAlarm.queue", { count });
+        if (!reading.lines.includes(want)) fail(`the count ${count} does not read «${want}»: ${JSON.stringify(reading.lines)}`);
+      }
+      // The click: open the existing flow and send nothing.
+      await page.click("[data-seat-recovery-action]");
+      if (wantsKind === "review") await page.waitForSelector('[data-seat-unconfirmed-review="read"], [data-seat-unconfirmed-review="failed"]', { timeout: 10_000 }).catch(() => undefined);
+      await page.waitForTimeout(900);
+      const after = await page.evaluate(() => {
+        const visible = (element: Element | null) => {
+          if (!element) return null;
+          const box = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const shown = box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+          const x = Math.min(innerWidth - 1, Math.max(0, box.left + box.width / 2));
+          const y = Math.min(innerHeight - 1, Math.max(0, box.top + Math.min(box.height / 2, 12)));
+          const hit = document.elementFromPoint(x, y);
+          return { shown, top: Math.round(box.top), bottom: Math.round(box.bottom), onScreen: shown && box.top >= 0 && box.top < innerHeight && box.bottom > 0,
+            uncovered: shown && !!hit && (element === hit || element.contains(hit)) };
+        };
+        const confirm = document.querySelector("[data-orchestrator-confirm]");
+        const form = confirm?.closest("form") ?? null;
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
+        return {
+          draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
+          /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
+          draftWord: (form?.closest('[data-testid="mobile-orchestrator-sheet"], [data-orchestrator-panel]'))
+            ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
+          draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
+          alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
+          review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
+          rows: rows.map((row) => {
+            const acknowledge = row.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]");
+            return { id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row),
+              acknowledge: acknowledge && { label: acknowledge.textContent?.trim(), height: acknowledge.getBoundingClientRect().height, shown: visible(acknowledge)?.shown } };
+          }),
+          notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
+          notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
+          notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
+          notKeptText: document.querySelector("[data-seat-unconfirmed-not-kept]")?.textContent ?? null,
+          writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
+        };
+      });
+      await page.screenshot({ path: path.join(out, `${name}-after.png`) });
+      if (wantsKind === "replace") {
+        if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
+        else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
+        if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+        if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
+      } else {
+        const tag = seat === "project" ? "delegatus" : "legatus";
+        const total = count ?? 3;
+        const want = Array.from({ length: delivery ? 5 : Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
+        if (after.review !== "read") fail(`the review did not read: ${after.review}`);
+        if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
+        const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
+        if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
+        const label = translate(lang, "seatAlarm.list.acknowledge");
+        for (const row of after.rows) {
+          if (!row.acknowledge?.shown || row.acknowledge.label !== label || (phone && row.acknowledge.height < 44))
+            fail(`the acknowledgement for ${row.id} is missing, mistranslated or below the touch target`);
+        }
+        /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
+        const notListed = delivery ? 0 : Math.min(beyond ?? 0, Math.max(0, total - 3));
+        const notKept = delivery ? 0 : Math.max(0, total - 3) - notListed;
+        const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
+        const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
+        if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
+        if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
+        for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
+          if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
+        if (delivery) {
+          /* Each row brought into view in turn: its whole box on the screen, nothing over it, its text inside its frame. */
+          const deliveryRows: Array<{ id: string | null; meta: string; whole: boolean; uncovered: boolean; cut: boolean; box: { top: number; bottom: number } }> = [];
+          for (const id of want) {
+            await page.evaluate((rowId) => document.querySelector(`[data-seat-unconfirmed-row="${rowId}"]`)?.scrollIntoView({ block: "center" }), id);
+            await page.waitForTimeout(120);
+            await page.screenshot({ path: path.join(out, `${name}-row-${want.indexOf(id) + 1}.png`) });
+            deliveryRows.push(await page.evaluate((rowId) => {
+              const row = document.querySelector<HTMLElement>(`[data-seat-unconfirmed-row="${rowId}"]`)!;
+              const box = row.getBoundingClientRect();
+              const ranges: DOMRect[] = [];
+              const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                ranges.push(...range.getClientRects());
+              }
+              const hit = document.elementFromPoint(box.left + box.width / 2, box.top + Math.min(box.height / 2, 12));
+              return { id: rowId, meta: row.querySelector(".text-label")?.textContent ?? "",
+                whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+                uncovered: !!hit && (hit === row || row.contains(hit)),
+                cut: ranges.some((r) => r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5),
+                box: { top: Math.round(box.top + scrollY), bottom: Math.round(box.bottom + scrollY) } };
+            }, id));
+          }
+          const review = await page.evaluate(() => {
+            const title = document.querySelector<HTMLElement>("[data-seat-unconfirmed-review] > strong");
+            title?.scrollIntoView({ block: "center" });
+            const box = title?.getBoundingClientRect();
+            return { title: title?.textContent ?? null, whole: !!box && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+              rows: [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")].map((row) => {
+                const box = row.getBoundingClientRect();
+                return { top: box.top, bottom: box.bottom };
+              }) };
+          });
+          const wantTitle = reviewCopy(lang, 2);
+          if (review.title !== wantTitle) fail(`the review title reads «${review.title}», wanted «${wantTitle}»`);
+          if (!review.whole) fail("the review title is not whole on the screen");
+          for (let index = 1; index < review.rows.length; index++)
+            if (review.rows[index]!.top < review.rows[index - 1]!.bottom - 0.5) fail(`row ${index + 1} overlaps row ${index}`);
+          const states = [{ state: "accepted", wait: "awaiting-turn" }, null, { state: "unknown" },
+            { state: "confirmed", proof: "codex-queue" }, { state: "lost", proof: "rejected" }] as const;
+          deliveryRows.forEach((row, index) => {
+            const state = states[index];
+            const label = state ? Object.values(operatorMessageCopy(lang, state as Parameters<typeof operatorMessageCopy>[1])).filter(Boolean).join(" · ")
+              : translate(lang, "seatAlarm.list.ended");
+            if (!row.meta.endsWith(` · ${label}`)) fail(`row ${row.id} reads «${row.meta}», wanted it to end with «${label}»`);
+            if (!row.whole || !row.uncovered || row.cut) fail(`row ${row.id} is not whole, is covered or has cut text ${JSON.stringify(row)}`);
+          });
+          readings[`${name}-delivery`] = { title: review.title, rows: deliveryRows };
+        }
+      }
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
+      if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
+      if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+    } catch (error) {
+      fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+      /* What the page showed when it failed, and the whole error, for the reader of the failure. */
+      readings[name] = { error: error instanceof Error ? error.message.slice(0, 2_000) : String(error) };
+      await opened.page.screenshot({ path: path.join(out, `${name}-error.png`) }).catch(() => undefined);
+    }
+    finally { await opened.context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");
+  expect(failures).toEqual([]);
+}
+
+/** The Update dialog's verified-version and recovery states
+ * (docs/design/update-newest-verified-agent-fallback.md), driven through the
+ * real Viewer by both browser drivers at the widths each one owns. The dialog's
+ * stream is spoken by the driver, and the agent route is answered here, so
+ * nothing is updated or launched. `agent` is a conversation the driver's own
+ * fixture lists, so opening it is a real navigation. */
+export async function captureUpdateRecoveryFrames(browser: Browser, base: string, out: string, widths: readonly number[], agent: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const { CHECKOUT_STEPS, MANAGED_STEPS, idleCheck, idleUpdate, pendingSteps, stoppedProcess } = await import("@/lib/selfUpdate/types");
+  const OLD = "7fb7345".padEnd(40, "1"), VERIFIED = "2fda8a4".padEnd(40, "e"), TIP = "c81d03f".padEnd(40, "5");
+  const at = "2026-12-07T09:00:00.000Z", nextAt = "2026-12-07T10:00:00.000Z";
+  const rev = (sha: string, version: string) => ({ sha, short: sha.slice(0, 7), version, date: "2026-12-07T08:00:00.000Z" });
+  const proc = (pid: number, revision: string) => ({ ...stoppedProcess(), state: "healthy" as const, pid, startedAt: "2026-12-07T07:00:00.000Z", lastHealthAt: at, lastHealthOk: true, revision, tail: [] });
+  const delta = { commits: [{ short: VERIFIED.slice(0, 7), subject: "Show stalled-seat alerts and their actions on project boards" }],
+    summary: { commitCount: 9, entryCount: 1, counts: [{ type: "Fixed", count: 1 }], groups: [{ type: "Fixed", items: ["The composer keeps a draft on reconnect."], more: 0 }] } };
+  const compared = {
+    mode: "managed", unsupportedReason: null, installed: rev(OLD, "1.9.1"), serving: { web: rev(OLD, "1.9.1"), runtimeHost: rev(OLD, "1.9.1") },
+    available: rev(TIP, "1.9.3"), check: { ...idleCheck(), state: "update-available", at, nextPollAt: nextAt, relation: "behind", behind: 12 },
+    update: idleUpdate(MANAGED_STEPS), busy: null, processes: { web: { ...proc(4141, OLD.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, OLD.slice(0, 7)) },
+    meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
+  };
+  const ready = { state: "ready", target: rev(VERIFIED, "1.9.2"), newer: { revision: rev(TIP, "1.9.3"), state: "measuring" }, delta, behind: 9 };
+  const nothing = (state: string, detail?: string) => ({ state, ...(detail ? { detail } : {}), delta: null, behind: 0 });
+  const failure = (reason: string, rolledBack = true) => ({ ...idleUpdate(MANAGED_STEPS), state: "failed", target: VERIFIED, targetShort: VERIFIED.slice(0, 7), targetVersion: "1.9.2",
+    deploymentId: "deploy_fixture", rolledBack, startedAt: "2026-12-07T08:58:00.000Z", finishedAt: "2026-12-07T08:59:30.000Z",
+    steps: pendingSteps(MANAGED_STEPS).map((step, index) => ({ ...step, state: index < 3 ? "done" as const : index === 3 ? "failed" as const : "pending" as const, durationMs: index <= 3 ? 12_000 : null, tail: index === 3 ? [reason] : [] })) });
+  const offered = { updateId: "deploy_fixture", live: false };
+  /* The record earlier code left for a chosen revision still being measured. */
+  const held = { ...failure("candidate artifact evidence is still being measured", false), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3", retryReason: "artifact-evidence" };
+  const checkoutFailure = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: VERIFIED, targetShort: VERIFIED.slice(0, 7),
+    attemptId: "attempt_checkout", steps: pendingSteps(CHECKOUT_STEPS).map((step, index) => ({ ...step,
+      state: index === 2 ? "failed" as const : index < 2 ? "done" as const : "pending" as const,
+      tail: index === 2 ? ["checkout recovery fixture"] : [] })) };
+  const states = [
+    { name: "ready-newer-measuring", defining: "[data-newer='measuring']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready } },
+    { name: "measuring", defining: "[data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring") } },
+    { name: "none-verified", defining: "[data-selection='none']", actions: [], snapshot: { ...compared, managedUpdate: nothing("none", "typecheck failed on the newest revision") } },
+    { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
+      managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), source: "github", nextAt: "2026-12-07T10:20:00.000Z" } } },
+    { name: "legacy-explicit", defining: "[data-held] ~ [data-selection='ready']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready, update: held } },
+    { name: "legacy-explicit-measuring", defining: "[data-held] ~ [data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring"), update: held } },
+    { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
+      available: null, check: { ...compared.check, state: "up-to-date", relation: "equal" },
+      managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
+    { name: "up-to-date", defining: "[data-selection='up-to-date']", actions: [], snapshot: { ...compared, installed: rev(TIP, "1.9.3"), available: null,
+      serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },
+    { name: "failed", defining: "[data-agent='offered']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: offered } },
+    { name: "failed-other-verified", defining: "[data-selection='ready']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: { ...failure("candidate health gate failed: GET / answered 500"), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3" }, updateAgent: offered } },
+    { name: "failed-nothing-verified", defining: "[data-selection='measuring']", actions: ["update-agent"], snapshot: { ...compared, managedUpdate: nothing("measuring"),
+      update: failure("candidate health gate failed: GET / answered 500", false), updateAgent: offered } },
+    { name: "failed-agent-live", defining: "[data-agent='live']", actions: ["update-agent", "update"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: agent } } },
+  ];
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of widths) {
+    const phone = width < 640, height = phone ? 844 : 900;
+    const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+    try {
+      await context.addInitScript(({ lang, theme, agent }) => {
+        localStorage.setItem("llv_lang", lang);
+        localStorage.setItem("llv-theme", theme);
+        const streams: Record<string, ((event: { data: string }) => void)[]>[] = [];
+        let Source = window.EventSource;
+        Object.defineProperty(window, "EventSource", { configurable: true, get: () => Source, set: (Base: typeof EventSource) => {
+          Source = class extends Base {
+            constructor(url: string | URL) {
+              super(url);
+              if (String(url).startsWith("/api/self-update/events") && !String(url).includes("readOnly")) {
+                const listeners: Record<string, ((event: { data: string }) => void)[]> = {};
+                streams.push(listeners);
+                Object.assign(this, { addEventListener: (type: string, listener: (event: { data: string }) => void) => { (listeners[type] ??= []).push(listener); } });
+              }
+            }
+          } as typeof EventSource;
+        } });
+        const posts: string[] = [];
+        let fetcher = window.fetch;
+        Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+          fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
+            if (!String(input).startsWith("/api/self-update/agent")) return next(input, init);
+            posts.push(String(init?.body ?? ""));
+            return Promise.resolve(new Response(JSON.stringify({ state: "live", conversationId: agent }), { status: 200, headers: { "content-type": "application/json" } }));
+          }) as typeof fetch;
+        } });
+        Object.assign(window, { updateEmit: (data: unknown) => { for (const listeners of streams) for (const listener of listeners.state ?? []) listener({ data: JSON.stringify(data) }); return streams.length; }, updatePosts: () => posts });
+      }, { lang, theme, agent });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.goto(base);
+      await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
+      await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 30_000 });
+      await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+      const dialog = page.locator("[data-self-update-dialog]");
+      await dialog.waitFor();
+      for (const state of states) {
+        const tag = `${width}-${lang}-${theme}-${state.name}`;
+        await page.evaluate((data) => (window as unknown as { updateEmit(data: unknown): number }).updateEmit(data), state.snapshot);
+        const card = dialog.locator("[data-section='update']");
+        await card.locator(state.defining).waitFor();
+        /* The first screen: the dialog scrolled to its top. */
+        await dialog.locator("[data-section='header']").evaluate((element) => { for (let node = element.parentElement; node; node = node.parentElement) node.scrollTop = 0; });
+        const status = await dialog.locator("[data-status]").evaluate((element) => {
+          const range = document.createRange(); range.selectNodeContents(element);
+          const rects = [...range.getClientRects()];
+          return { text: element.textContent ?? "", bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+        });
+        if (status.bottom > height || status.right > width) failures.push(`${tag}: the header status is off the first screen`);
+        if (state.name.startsWith("legacy")) {
+          const reason = await card.locator("[data-held]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            return Math.max(...[...range.getClientRects()].map((rect) => rect.bottom));
+          });
+          if (reason > height) failures.push(`${tag}: the old request's reason is off the first screen`);
+        }
+        if (state.name.startsWith("failed")) {
+          const recovery = await card.locator("[data-agent]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = [...range.getClientRects()];
+            return { bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+          });
+          const button = await card.locator("[data-action='update-agent']").evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return { bottom: rect.bottom, right: rect.right, left: rect.left };
+          });
+          if (recovery.bottom > height || recovery.right > width || button.bottom > height || button.left < 0 || button.right > width)
+            failures.push(`${tag}: recovery status or action is outside the opening phone view`);
+        }
+        await page.screenshot({ path: path.join(out, `${tag}-first-screen.png`) });
+        await card.locator(state.defining).scrollIntoViewIfNeeded();
+        const measured = await card.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          const cut: string[] = [];
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            /* A step's own title truncates with its full text in `title`. */
+            if (!node.textContent?.trim() || node.parentElement?.closest(".truncate")) continue;
+            const range = document.createRange(); range.selectNodeContents(node);
+            for (const rect of range.getClientRects()) if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5) cut.push(node.textContent.trim());
+          }
+          const scroller = element.closest("[data-self-update-dialog]")!.querySelector<HTMLElement>(".overflow-y-auto")!;
+          return {
+            text: (element as HTMLElement).innerText,
+            cut,
+            overflow: [element.scrollWidth - element.clientWidth, scroller.scrollWidth - scroller.clientWidth, document.documentElement.scrollWidth - window.innerWidth],
+            buttons: [...element.querySelectorAll<HTMLButtonElement>("button[data-action]")].filter((button) => button.dataset.action !== "toggle-log").map((button) => {
+              const rect = button.getBoundingClientRect();
+              return { action: button.dataset.action!, label: button.textContent ?? "", disabled: button.disabled, height: Math.round(rect.height),
+                inside: rect.left >= bounds.left && rect.right <= bounds.right, clipped: button.scrollWidth > button.clientWidth + 1 };
+            }),
+            untranslated: /selfUpdate\.[A-Za-z]/.test(element.textContent ?? ""),
+          };
+        });
+        if (measured.cut.length) failures.push(`${tag}: text leaves the card: ${measured.cut.join(" | ")}`);
+        if (measured.overflow.some((value) => value > 1)) failures.push(`${tag}: horizontal overflow ${measured.overflow.join("/")}`);
+        if (measured.untranslated) failures.push(`${tag}: an untranslated key is drawn`);
+        if (measured.buttons.map((button) => button.action).join(",") !== state.actions.join(",")) failures.push(`${tag}: actions are ${measured.buttons.map((button) => button.action).join(",") || "none"}`);
+        for (const button of measured.buttons) {
+          if (!button.inside || button.clipped || button.disabled) failures.push(`${tag}: ${button.action} is clipped, outside or disabled`);
+          if (phone && button.height < 44) failures.push(`${tag}: ${button.action} is ${button.height}px tall on a phone`);
+        }
+        await card.screenshot({ path: path.join(out, `${tag}.png`) });
+        readings.push({ lang, theme, width, state: state.name, status: status.text, card: measured.text, buttons: measured.buttons });
+      }
+      /* «Open the agent» posts the failed update, leaves the dialog and opens that conversation. */
+      await dialog.locator("[data-action='update-agent']").click();
+      await dialog.waitFor({ state: "detached" });
+      await page.waitForFunction((id) => location.hash.includes(id), agent, { timeout: 10_000 }).catch(() => failures.push(`${width}-${lang}-${theme}: the agent's conversation was not opened`));
+      await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-agent-opened.png`) });
+      const posts = await page.evaluate(() => (window as unknown as { updatePosts(): string[] }).updatePosts());
+      if (posts.length !== 1 || posts[0] !== JSON.stringify({ updateId: "deploy_fixture" })) failures.push(`${width}-${lang}-${theme}: agent posts were ${JSON.stringify(posts)}`);
+      if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+    } finally { await context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
 }

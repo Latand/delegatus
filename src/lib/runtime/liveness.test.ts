@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 
 import {
   conversationTurnLiveness,
+  backgroundWorkAwaitedAtCut,
   decideTurnLiveness,
   engineRecordSince,
   LIVENESS_CPU_PROGRESS_WINDOW_MS,
@@ -24,9 +25,47 @@ import {
 } from "./liveness";
 import type { HostTurnRecord } from "./eventStore";
 import type { StableTailRead } from "@/lib/scanner/activity";
+import { openClaudeApiRequest } from "./claudeApiRequest";
 
 const NOW = Date.parse("2026-08-29T04:02:00.000Z");
 const MINUTE = 60_000;
+
+test.each([
+  ["tools-used", [{ type: "tools-used", tools: ["Read"] }]],
+  ["last-prompt and session metadata", [
+    { type: "last-prompt", lastPrompt: "Fixture prompt." }, { type: "session-owner" }, { type: "atis-latch" },
+  ]],
+  ["route and data-flow metadata", [
+    { type: "api-request-route", route: "messages" }, { type: "data-flow-records", records: [] },
+    { type: "queue-operation", operation: "enqueue" },
+  ]],
+] as const)("Claude API request remains open after %s metadata", (_name, metadata) => {
+  const at = "2026-11-25T07:46:31.000Z";
+  const request = { type: "api-request", id: "fixture-request", timestamp: at };
+  const tail: StableTailRead = { integrity: "complete", prefixTruncated: false, records: [request, ...metadata] };
+  expect(openClaudeApiRequest(tail)).toEqual({ id: "fixture-request", at: Date.parse(at), index: 0 });
+  expect(openClaudeApiRequest({ ...tail, records: [...tail.records, { type: "assistant", timestamp: "2026-11-25T07:47:00.000Z" }] })).toBeNull();
+});
+
+test.each([
+  ["assistant response", { type: "assistant" }],
+  ["user tool result", { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "fixture-tool" }] } }],
+  ["API error", { type: "system", subtype: "api_error" }],
+  ["API retry", { type: "system", subtype: "api_retry" }],
+  ["retry record", { type: "retry" }],
+] as const)("Claude API %s supersedes the open request", (_name, response) => {
+  const tail: StableTailRead = { integrity: "complete", prefixTruncated: false, records: [
+    { type: "api-request", id: "fixture-request", timestamp: "2026-11-25T07:46:31.000Z" }, response,
+  ] };
+  expect(openClaudeApiRequest(tail)).toBeNull();
+});
+
+test("a newer Claude API request replaces the previous open request", () => {
+  expect(openClaudeApiRequest({ integrity: "complete", prefixTruncated: false, records: [
+    { type: "api-request", id: "older", timestamp: "2026-11-25T07:46:31.000Z" },
+    { type: "api-request", id: "newer", timestamp: "2026-11-25T07:47:31.000Z" },
+  ] })).toMatchObject({ id: "newer", index: 1 });
+});
 
 test("delivery liveness reads only its conversation and agrees with the complete reservation ledger", async () => {
   const { AgentRegistry, normalizeRegistry } = await import("@/lib/agent/registry");
@@ -706,6 +745,21 @@ test.each([
 ] as const)("background work that cannot be read whole leaves a $host.state host over a $record record undecided (row 2)", ({ host, record }) => {
   expect(restartCutDecision({ host, record, row: liveRow, stage: false, backgroundWork: "unreadable" }))
     .toEqual({ decision: "undecided", row: 2 });
+});
+
+test("a Claude background task remains part of an open turn's succession cut", async () => {
+  const evidence = transcriptCutEvidenceFromRecords([
+    claudeUser("prompt", "work"),
+    claudeUser("task", NOTIFICATION),
+    claudeTool("assistant", "task-tool"),
+  ], "claude");
+  let reads = 0;
+  const result = await backgroundWorkAwaitedAtCut("claude", "/unused", evidence, NOW, false, async () => {
+    reads++;
+    return { state: "read", names: ["background task gatetask1"] };
+  });
+  expect(reads).toBe(1);
+  expect(result).toEqual({ state: "read", names: ["background task gatetask1"] });
 });
 
 test.each([

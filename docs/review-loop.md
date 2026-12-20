@@ -39,11 +39,9 @@ The number of rounds is fixed when the pipeline is created, on the reviewer's
 (`src/lib/reviewHistory/limits.ts`, `src/lib/pipelines/limits.ts`). What the
 number buys depends on `onExhausted` below: under `advance` and
 `stop-after-fix` N rounds are N reviews and N fixes, the last fix repairing the
-final review's findings. A terminal `advance` gate then checks that fix once;
-under `park` N rounds are N fixes and N + 1 reviews.
-No additional fix rounds are granted afterwards: `continue-review` and the **One more round**
-action are always refused (`src/components/kanban/stagesModel.ts`), so a budget
-that was too small needs a new pipeline.
+final review's findings. Under `park`, N rounds are N fixes and N + 1 reviews.
+`continue-review` cannot extend the budget. File remaining findings as board
+tasks after merge.
 
 ## When the budget is spent
 
@@ -52,11 +50,9 @@ The edge's `onExhausted` decides (`src/lib/pipelines/types.ts`). With
 
 - `advance`, the default: two reviews, and the last review's findings go to
   the fix stage once more. When that fix passes the pipeline follows the
-  reviewer's own pass edge without a re-review, marking the fix as not
-  re-reviewed. A terminal gate (`next: null`) re-checks the last fix's head
-  once before completion. A pass completes; a fail parks in `needs_decision`
-  with a budget-spent detail and the remaining findings. Retries and restarts
-  preserve that decision and never add another automatic fix.
+  reviewer's pass edge. A terminal gate (`next: null`) completes on the final
+  fix's head. The last review's findings stay on its attempt record. A lane
+  parked by an older terminal re-check can complete with `accept-head`.
 - `stop-after-fix`: two reviews and the same last fix. If that fix wrote a new
   head, nobody reviewed it, and the pipeline waits in `needs_review` on that
   head until you press **Accept as is**. If the fix left the head unchanged
@@ -72,10 +68,9 @@ line says the last fix was not re-reviewed. The current result precedes the
 original description, preserving the producer's text and attribution footer;
 it supersedes earlier head, checks and review-status statements. The refreshed
 text passes the publication privacy gates and is read back from the forge.
-A failed refresh is reported on the lane. A terminal gate's final re-check
-still has to pass before the lane can complete and reach automatic merging.
-Completed records from older releases whose terminal budget fix was never
-re-checked also fail automatic merge admission.
+A failed PR refresh is reported on the lane. A completed lane with a passed
+final budget fix meets the review bar. With automatic merging enabled, the
+project’s required hosted checks must settle green before merge.
 
 ## Defining one
 
@@ -127,12 +122,13 @@ Before pipelines, Delegatus ran implement and review rounds as a **flow**,
 started from the **Flow** chip of the scheme view. Flows are retired
 ([docs/design/retire-flows.md](design/retire-flows.md)): nothing in the
 interface starts one, the desktop has a single view, the board, and the phone
-shows old flow rounds as history only. Stored flows stay readable:
-`GET /api/flows` and the MCP tools `list_flows` and `get_flow` serve existing
-flows as history, and their artifacts live under the state directory's
-`flows/<id>/`; the server refuses to start or drive one. `flow_action` reads
-no archive: it refuses every action with `FLOW_RETIRED`, except that an
-`agent-decision` repeating the owner's already accepted request under the
-same `clientRequestId` replays that stored receipt. The
-`.claude/skills/review-loop/` skill is a short pointer to this page for the
-compatibility window.
+shows old flow rounds as history only. The flow and workflow engines are
+removed. Stored flows stay readable: `GET /api/review-history?project=<project>`
+lists them, `GET /api/review-history/<id>` reads one, and their artifacts live
+under the state directory's `flows/<id>/`. `/api/flows` and `/api/workflows`
+answer 410 `FLOW_RETIRED` for every method, naming `/api/pipelines` as the
+replacement and `/api/review-history` as the archive. The MCP tools
+`list_flows`, `get_flow` and `flow_action` are gone from the tool list; a
+caller that still names one gets `FLOW_RETIRED` with the pipeline tools to use
+instead. The `.claude/skills/review-loop/` skill is a short pointer to this
+page.

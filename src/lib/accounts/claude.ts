@@ -8,7 +8,7 @@ import path from "node:path";
 import { stateDir, statePath } from "@/lib/configDir";
 import { hotStateSqliteWriterReady } from "@/lib/state/hotStateAuthority";
 import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
-import { claudeCredentialFileState, readClaudeCredentials, type ClaudeCredentialRead } from "./claudeCredentials";
+import { claudeCredentialFileState, readClaudeCredentials, readClaudeCredentialsAsync, type ClaudeCredentialRead } from "./claudeCredentials";
 import { AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { providerSecretsAtHome, retainProviderRedactionSecrets } from "./providerSecretRedaction";
 import { AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountHistoryInventory, accountRemovalBlockers, accountRemovalInFlight, cleanupAccountProviderSidecars, normalizeAccountRemovalJournal, recoverManagedAccountRemoval, removeHistoryFreeAccountHome, removeManagedAccountIntoArchive, AccountArchiveUnavailableError, retireAccountInPlace, retiredAccountArchive, withAccountRemovalJournal, type AccountArchiveRemovalReport, type AccountHistoryInventoryReport, type AccountOrphanCleanupReport, type AccountRemovalJournalEntry, type AccountRemovalJournalPhase } from "./removal";
@@ -318,8 +318,30 @@ function credentialPresence(home: string): Pick<ClaudeAccount, "authPresent" | "
   const read = readClaudeCredentials(home);
   return { authPresent: read.state === "present", credentialState: read.state };
 }
-function account(stored: StoredAccount): ClaudeAccount { const home = managedHome(stored.id); return { ...stored, home, projectsDir: projectsDirFor(home), ...(stored.provider ? { authPresent: readClaudeProviderToken(home) !== null } : credentialPresence(home)) }; }
-function main(): ClaudeAccount { const home = legacyClaudeHome(); return { id: DEFAULT_ID, label: "Main", kind: "legacy", home, projectsDir: projectsDirFor(home), ...credentialPresence(home), createdAt: 0 }; }
+type ClaudeAccountLocation = Omit<ClaudeAccount, "authPresent" | "credentialState">;
+
+function accountLocation(stored?: StoredAccount): ClaudeAccountLocation {
+  if (stored) {
+    const home = managedHome(stored.id);
+    return { ...stored, home, projectsDir: projectsDirFor(home) };
+  }
+  const home = legacyClaudeHome();
+  return { id: DEFAULT_ID, label: "Main", kind: "legacy", home, projectsDir: projectsDirFor(home), createdAt: 0 };
+}
+
+function withCredentialState(item: ClaudeAccountLocation): ClaudeAccount {
+  return { ...item, ...(item.provider
+    ? { authPresent: readClaudeProviderToken(item.home) !== null } : credentialPresence(item.home)) };
+}
+async function withCredentialStateAsync(item: ClaudeAccountLocation): Promise<ClaudeAccount> {
+  if (item.provider) return { ...item, authPresent: readClaudeProviderToken(item.home) !== null };
+  const credentials = await readClaudeCredentialsAsync(item.home);
+  return { ...item, authPresent: credentials.state === "present", credentialState: credentials.state };
+}
+
+function account(stored: StoredAccount): ClaudeAccount {
+  return withCredentialState(accountLocation(stored));
+}
 /** Complete stored names for publication checks, including retained history.
     This read neither recovers removals nor discovers credentials. */
 export function claudeAccountsForPrivacy(): readonly { id: string; label: string }[] {
@@ -329,10 +351,25 @@ export function claudeAccountsForPrivacy(): readonly { id: string; label: string
     ...loaded.registry.removals.map((item) => ({ id: item.id, label: "" }))];
 }
 
-export function listClaudeAccounts(): ClaudeAccount[] {
+/** Scanner and transcript ownership reads need the registered locations in
+    routing order. A credential rotation cannot change that ordering. */
+function listedClaudeLocations(only?: ReadonlySet<string>): ClaudeAccountLocation[] {
   recoverRemovalsAtStartup();
-  const loaded = readRegistry();
-  return [...(loaded.registry.legacyHidden ? [] : [main()]), ...loaded.registry.accounts.map(account)];
+  const { registry } = readRegistry();
+  return [
+    ...(registry.legacyHidden || (only && !only.has(DEFAULT_ID)) ? [] : [accountLocation()]),
+    ...registry.accounts.filter(stored => !only || only.has(stored.id)).map(stored => accountLocation(stored)),
+  ];
+}
+
+/** Apply the caller's account filter before reading any credential state. */
+export function listClaudeAccounts(only?: ReadonlySet<string>): ClaudeAccount[] {
+  return listedClaudeLocations(only).map(withCredentialState);
+}
+/** Credential-aware catalog for event-loop paths that may traverse every
+ * account. Keychain access is asynchronous and each lookup has a hard timeout. */
+export async function listClaudeAccountsAsync(only?: ReadonlySet<string>): Promise<ClaudeAccount[]> {
+  return Promise.all(listedClaudeLocations(only).map(withCredentialStateAsync));
 }
 /** True once the operator removed Main from Delegatus. */
 export function claudeLegacyAccountHidden(): boolean { return readRegistry().registry.legacyHidden === true; }
@@ -360,7 +397,16 @@ export function activeClaudeAccountId(): string {
   return fallbackAccountId(registry, DEFAULT_ID) ?? DEFAULT_ID;
 }
 export function claudeAccountsMutationLocked(): boolean { return readRegistry().corrupt; }
-export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> { const found = listClaudeAccounts().find((item) => item.id === (requested ?? activeClaudeAccountId())); if (!found) throw new UnknownClaudeAccountError(requested ?? ""); if (found.kind === "managed" && (!managedClaudeHomeIsSafe(found.id, true) || (found.provider ? !found.authPresent : !managedClaudeCredentialIsSafe(found.home)))) throw new UnsafeClaudeHomeError(); return { id: found.id, kind: found.kind, home: found.home, projectsDir: found.projectsDir, provider: found.provider }; }
+export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> {
+  const id = requested ?? activeClaudeAccountId();
+  const found = listedClaudeLocations(new Set([id]))[0];
+  if (!found) throw new UnknownClaudeAccountError(id);
+  if (found.kind === "managed" && (!managedClaudeHomeIsSafe(found.id, true)
+    || (found.provider ? readClaudeProviderToken(found.home) === null : !managedClaudeCredentialIsSafe(found.home)))) {
+    throw new UnsafeClaudeHomeError();
+  }
+  return { id: found.id, kind: found.kind, home: found.home, projectsDir: found.projectsDir, provider: found.provider };
+}
 export function setActiveClaudeAccount(id: string): void {
   withAccountMutationLock(() => {
     const registry = mutable();
@@ -381,7 +427,7 @@ export function retiredClaudeProjectRoots(): string[] {
 /** Every Claude transcript root the scanner reads: live accounts first,
  * then the shared store and retained archives. The shared store survives the
  * last account's projects link being removed during archive cleanup. */
-export function claudeProjectRoots(): string[] { return [...new Set([...listClaudeAccounts().map((item) => item.projectsDir), sharedClaudeProjectsRoot(), ...retiredClaudeProjectRoots()])]; }
+export function claudeProjectRoots(): string[] { return [...new Set([...listedClaudeLocations().map((item) => item.projectsDir), sharedClaudeProjectsRoot(), ...retiredClaudeProjectRoots()])]; }
 
 /** Why a transcript names no owning Claude account, or which one it names. */
 export type ClaudeTranscriptOwnership =
@@ -413,7 +459,7 @@ export type ClaudeTranscriptOwnership =
  */
 export function claudeTranscriptOwnership(pathname: string, recordedAccountId?: string | null): ClaudeTranscriptOwnership {
   let real: string; try { real = fs.realpathSync(pathname); } catch { return { kind: "unreadable" }; }
-  const accounts = listClaudeAccounts();
+  const accounts = listedClaudeLocations();
   let shared: string | null = null;
   try { shared = fs.realpathSync(sharedClaudeProjectsRoot()); } catch { /* store not provisioned */ }
   for (const item of accounts) {
@@ -970,13 +1016,13 @@ export function claudeAccountEnvironment(account: Pick<ClaudeAccount, "home" | "
   return env;
 }
 export function claudeProviderForHome(home: string): ClaudeProviderConfig | null {
-  const account = listClaudeAccounts().find((item) => item.home === home);
-  if (account?.provider && !account.authPresent) throw new UnsafeClaudeHomeError();
+  const account = listedClaudeLocations().find((item) => item.home === home);
+  if (account?.provider && readClaudeProviderToken(account.home) === null) throw new UnsafeClaudeHomeError();
   return account?.provider ?? null;
 }
 /** Publish the secret-free launcher into the account home shared by host and Viewer. */
 export function claudeProviderLauncherPath(home: string): string {
-  const owner = listClaudeAccounts().find((item) => item.home === home && item.provider);
+  const owner = listedClaudeLocations().find((item) => item.home === home && item.provider);
   if (!owner || !managedClaudeHomeIsSafe(owner.id, true)) throw new UnsafeClaudeHomeError();
   const directory = path.join(home, ".llv");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -993,4 +1039,4 @@ export function claudeProviderLauncherPath(home: string): string {
   }
   return path.join(directory, "claude-provider-launch.mjs");
 }
-export function isManagedClaudeHome(home: string): boolean { return listClaudeAccounts().some((item) => item.kind === "managed" && item.home === home && managedClaudeHomeIsSafe(item.id, true)); }
+export function isManagedClaudeHome(home: string): boolean { return listedClaudeLocations().some((item) => item.kind === "managed" && item.home === home && managedClaudeHomeIsSafe(item.id, true)); }

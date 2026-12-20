@@ -1,3 +1,4 @@
+import { textLengthError } from "@/lib/textLimits";
 import { memoryImportDrainSignal } from "./importStatus";
 import { createHash } from "node:crypto";
 import { canonicalProject } from "@/lib/projects/aliases";
@@ -5,27 +6,48 @@ import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { redactBounded } from "@/lib/monitor/redact";
 import type { SeatTickSignalInput } from "@/lib/monitor/types";
 import { roleMemoryCollection, RoleMemoryRefusal } from "./roleStore";
+import { roleProblemRowKeys } from "./roleViewSource";
 import { lessonText, lessonTextLength, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_CHARS, type ProblemInput, type ScopeKind, type RoleMemoryRow, type LessonRequestRow, type RoleMemoryRule } from "./roleTypes";
 
-/** Structural hints catch concrete paths and defect statements. The agent and
-    curator still judge whether the remaining imperative holds on other tasks. */
+/** The other way out of a LESSON_IS_PROBLEM refusal, so a working way is kept. */
+export const WORKING_WAY_STEER = "If an attempt failed and another way then worked, put the way that works in rule as an instruction, which may name the script or file it uses, and put what failed in why.";
+
+/** Check both source wording and wording joined across inline Markdown markers. */
+export function machineRuleNamesProject(rule: string): boolean {
+  const normalized = rule.normalize("NFKC");
+  const namesProject = (text: string) => /\b(?:this|our|the current)\s+(?:project|repository|repo)\b/iu.test(text)
+    || /(?<!\p{L})(?:цей|цього|цьому|цим)\s+(?:про[єе]кт(?:у|і|ом|ові|а)?|репозиторі(?:й|ю|ї|єм|єві))(?!\p{L})/iu.test(text)
+    || /(?:у|в)\s+этом\s+проекте/iu.test(text);
+  return namesProject(normalized) || namesProject(normalized.replaceAll(/[*_`~]/gu, ""));
+}
+
+/** Structural hints catch statements about a file, home paths and defect
+    statements; a file named as the instrument of an instruction passes. The agent
+    and curator still judge whether the remaining imperative holds on other tasks. */
 export function assertGenericRule(rule: string, scope: ScopeKind): void {
   const normalized = rule.normalize("NFKC");
   const file = /(?:^|[\s`"'(])((?:[A-Z]:)?[\\/]*(?:[\w.@~-]+[\\/])*[\w.@~-]+\.(?:[cm]?[jt]sx?|json|ya?ml|toml|mdx?|ftl|py|sh|sql|go|rs|css|html|xml))(?=[:\s`"'),;.!?]|$)/gu;
-  // Keep known runtime names generic without exempting arbitrary component files.
-  const concreteFile = [...normalized.matchAll(file)].some(([, reference]) =>
-    /[\\/]/u.test(reference!) || !/^(?:Node|Next)\.js$/u.test(reference!),
-  );
+  // A closed class of determiners and pronouns opens a statement about a subject.
+  const statement = /^(?:the|this|that|these|those|our|its|their|it|they|we|a|an|цей|ця|це|ці|наш[аеіи]?|этот|эта|это|эти)\s/iu.test(normalized);
+  const aboutFile = [...normalized.matchAll(file)].some(match => {
+    const reference = match[1]!;
+    // Keep known runtime names generic without exempting arbitrary component files.
+    if (!/[\\/]/u.test(reference) && /^(?:Node|Next)\.js$/u.test(reference)) return false;
+    return statement
+      || normalized.replace(/^[\s`"'(]+/u, "").startsWith(reference)
+      // A line number points into one revision of the file.
+      || /^:\d/u.test(normalized.slice(match.index! + match[0].length));
+  });
   const home = /(?:\/(?:home|Users)\/|[A-Z]:\\Users\\)/iu;
   const conditional = /^(?:when|whenever|if|unless|before|after|коли|якщо|когда|если)(?=\s|$)/iu.test(normalized)
     || /^(?:check|verify|validate|test|measure|keep|retain|use|run|read|write|preserve|require|ensure|confirm|always|never)\s.+\b(?:when|whenever|if|unless|while|before|after)\s/iu.test(normalized);
   const defect = !conditional && (/\b(?:is|are|was|were)\s+(?:broken|mismatched|missing|incorrect|inconsistent|failing|wrong)\b/iu.test(normalized)
     || /^(?:the|this|our)\s.+\b(?:fails?|omits?|accepts?|rejects?|disagrees?|requires?|uses?|supports?|lists?)\b/iu.test(normalized)
     || /(?:зламан|не\s+збіга|несумісн|сломан|не\s+совпада)/iu.test(normalized));
-  if (concreteFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", "this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact");
-  if (scope === "machine" && /\b(?:in|for|on|within)\s+(?:this|our|the current)\s+(?:project|repository|repo)\b|\b(?:this|our)\s+(?:project|repository|repo)(?:['’]s)?\s+(?:uses|requires|has|runs|supports|is)\b|(?:у|в)\s+(?:цьому|этом)\s+(?:проєкті|проекте)/iu.test(normalized)) {
+  if (scope === "machine" && machineRuleNamesProject(normalized)) {
     throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "a machine rule must hold across projects; use the narrowest role/project level for a generic check, or problem {statement, evidence} for a concrete inconsistency");
   }
+  if (aboutFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", `this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
 }
 
 /** Concrete evidence belongs to the seat's agenda; it never becomes a rule. */
@@ -34,12 +56,19 @@ export function problemInput(value: unknown): ProblemInput {
   const input = value as Record<string, unknown>;
   const field = (key: string, limit: number) => {
     const raw = input[key];
-    if (typeof raw !== "string" || !lessonTextLength(raw) || lessonTextLength(raw) > limit) throw new RoleMemoryRefusal("LESSON_INVALID", `problem.${key} must be 1–${limit} characters`);
+    if (typeof raw !== "string") throw new RoleMemoryRefusal("LESSON_INVALID", `problem.${key} must be text`);
+    const actual = lessonTextLength(raw);
+    if (!actual || actual > limit) throw new RoleMemoryRefusal("LESSON_INVALID", textLengthError(`problem.${key}`, actual, limit, "normalized Unicode code points", 1));
     return lessonText(raw);
   };
   return { statement: field("statement", PROBLEM_MAX_CHARS), evidence: field("evidence", PROBLEM_EVIDENCE_MAX_CHARS) };
 }
 
+/** The rule and request rows that carry a problem, and no other row. */
+function problemRows(): RoleMemoryRow[] {
+  const collection = roleMemoryCollection();
+  return collection ? roleProblemRowKeys().flatMap(key => { const row = collection.get(key); return row ? [row] : []; }) : [];
+}
 function reportedProblem(row: RoleMemoryRow): row is (LessonRequestRow | RoleMemoryRule) & { problem: ProblemInput } {
   return row.kind !== "scope" && !!row.problem
     && (row.kind === "request" || !row.versionOf && row.state === "archived" && row.reason === "problem");
@@ -68,7 +97,7 @@ function problemSignal(row: (LessonRequestRow | RoleMemoryRule) & { problem: Pro
     another report in its place. Delivery keeps the full record readable. */
 export function readMemoryProblem(project: string, id: string): ProblemInput | null {
   const canonical = canonicalProject(project);
-  const row = roleMemoryCollection()?.snapshot().filter(reportedProblem).find(row => problemId(row) === id
+  const row = problemRows().filter(reportedProblem).find(row => problemId(row) === id
     && canonicalProject(row.kind === "request" ? row.project : row.source.project) === canonical);
   return row ? { ...row.problem } : null;
 }
@@ -77,9 +106,8 @@ export function readMemoryProblem(project: string, id: string): ProblemInput | n
 let preparingMemoryProblemRead: Promise<void> | undefined;
 export async function prepareMemoryProblemRead(): Promise<void> {
   if (!preparingMemoryProblemRead) {
-    preparingMemoryProblemRead = Promise.resolve().then(async () => {
-      await roleMemoryCollection()?.loadReadonlyAsync();
-    }).finally(() => { preparingMemoryProblemRead = undefined; });
+    // The read takes only the rows that carry a problem; nothing is filled ahead of it.
+    preparingMemoryProblemRead = Promise.resolve().finally(() => { preparingMemoryProblemRead = undefined; });
   }
   await preparingMemoryProblemRead;
 }
@@ -90,7 +118,7 @@ export function memoryProblemSignals(project: string, shown: readonly string[], 
   const collection = roleMemoryCollection();
   if (!collection) return memoryImportDrainSignal(project);
   const canonical = canonicalProject(project);
-  const pending = collection.loadReadonly().filter(pendingProblem).filter(row => canonicalProject(row.kind === "request" ? row.project : row.source.project) === canonical);
+  const pending = problemRows().filter(pendingProblem).filter(row => canonicalProject(row.kind === "request" ? row.project : row.source.project) === canonical);
   const versions = new Set(shown);
   const delivered = pending.filter(row => versions.has(seatTickSignalVersion(problemSignal(row), recipient)));
   if (delivered.length) collection.boundedPatch(4096, tx => {

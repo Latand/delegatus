@@ -354,3 +354,88 @@ describe("a project made from a name alone", () => {
     expect(fs.existsSync(PARENT)).toBe(false);
   });
 });
+
+describe("Windows drives under WSL 2", () => {
+  /* A fake automount root: C is mounted and readable and holds a project
+     folder, D is mounted and unreadable. The mount table names both. */
+  const MOUNT_ROOT = path.join(SANDBOX, "win") + "/";
+  const DRIVE_C = MOUNT_ROOT + "c";
+  const DRIVE_D = MOUNT_ROOT + "d";
+  const ON_C = path.join(DRIVE_C, "projects", "atlas");
+  const MOUNTS_FILE = path.join(SANDBOX, "wsl-mounts");
+  /* A wslpath that always fails, first on PATH, so the route's fallback to the
+     manual rule is what converts here on every machine. */
+  const BIN = path.join(SANDBOX, "wsl-bin");
+  const ORIGINAL_PATH = process.env.PATH;
+  let wsl: typeof import("@/lib/projects/wslEnvironment");
+
+  beforeEach(async () => {
+    wsl = await import("@/lib/projects/wslEnvironment");
+    fs.mkdirSync(ON_C, { recursive: true });
+    fs.mkdirSync(DRIVE_D, { recursive: true });
+    fs.chmodSync(DRIVE_D, 0o000);
+    fs.writeFileSync(MOUNTS_FILE, `C:\\134 ${DRIVE_C} 9p rw 0 0\nD:\\134 ${DRIVE_D} 9p rw 0 0\n`);
+    fs.mkdirSync(BIN, { recursive: true });
+    fs.writeFileSync(path.join(BIN, "wslpath"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    process.env.PATH = `${BIN}${path.delimiter}${ORIGINAL_PATH ?? ""}`;
+    wsl.setWslContextForTests({ mountRoot: MOUNT_ROOT, distro: "Ubuntu", mountsFile: MOUNTS_FILE });
+  });
+  afterAll(() => {
+    wsl?.setWslContextForTests(undefined);
+    process.env.PATH = ORIGINAL_PATH;
+    if (fs.existsSync(DRIVE_D)) fs.chmodSync(DRIVE_D, 0o755);
+  });
+
+  const answer = async (query: string) => {
+    const response = await GET(new NextRequest("http://127.0.0.1/api/projects/directories?q=" + encodeURIComponent(query)));
+    return await response.json() as { dirs: string[]; wsl?: unknown };
+  };
+
+  test("off WSL the answer carries no WSL part and a Windows path is not converted", async () => {
+    wsl.setWslContextForTests(null);
+    const plain = await answer("C:\\projects\\");
+    expect(Object.keys(plain)).toEqual(["dirs"]);
+    expect(plain.dirs).toEqual([]);
+    expect(Object.keys(await answer(""))).toEqual(["dirs"]);
+    const refused = await create({ name: "Atlas", root: "C:\\projects\\atlas" });
+    expect(refused.payload.error).toBe("RELATIVE_ROOT");
+  });
+
+  test("the answer names the mounted, readable drives, and a browse does not list a drive's top level", async () => {
+    const browse = await answer("");
+    expect(browse.wsl).toEqual({ mountRoot: MOUNT_ROOT, distro: "Ubuntu", drives: [DRIVE_C] });
+    expect(browse.dirs.some((dir) => dir.startsWith(MOUNT_ROOT))).toBe(false);
+    expect(browse.dirs).toContain(HOME_IDEA);
+    /* A prefix reaching down to the mount root offers the drive itself. */
+    expect((await answer(MOUNT_ROOT)).dirs).toEqual([DRIVE_C]);
+  });
+
+  test("a typed Windows path completes inside its mounted drive", async () => {
+    expect((await answer("C:\\")).dirs).toEqual([path.join(DRIVE_C, "projects")]);
+    expect((await answer("C:\\projects\\")).dirs).toEqual([ON_C]);
+    expect((await answer("c:/projects/at")).dirs).toEqual([ON_C]);
+    expect((await answer("D:\\")).dirs).toEqual([]);
+  });
+
+  test("create takes a Windows path on a readable drive and refuses the rest", async () => {
+    const created = await create({ name: "Atlas", root: "C:\\projects\\atlas" });
+    expect(created.status).toBe(200);
+    expect(created.payload.root).toBe(ON_C);
+    const unreadable = await create({ name: "Hidden", root: "D:\\work" });
+    expect(unreadable.status).toBe(400);
+    expect(unreadable.payload.error).toBe("OUTSIDE_ROOTS");
+    const otherDistro = await create({ name: "Elsewhere", root: `\\\\wsl$\\Debian${HOME_IDEA.replace(/\//g, "\\")}` });
+    expect(otherDistro.payload.error).toBe("RELATIVE_ROOT");
+    /* A drive path that climbs out of the drive is held to the same bound as any other path:
+       `<mount root>c/../..` is the sandbox, so this names `<sandbox>/beyond/escaped`. */
+    const escaped = await create({ name: "Escaped", root: "C:\\..\\..\\beyond\\escaped", createRoot: true });
+    expect(escaped.payload.error).toBe("OUTSIDE_ROOTS");
+    expect(fs.existsSync(path.join(SANDBOX, "beyond", "escaped"))).toBe(false);
+    for (const query of ["C:\\..\\..\\", "C:\\..\\..\\etc\\", "\\\\wsl$\\Ubuntu\\..\\..\\etc\\"]) {
+      for (const dir of (await answer(query)).dirs) expect(dir.startsWith(SANDBOX + path.sep)).toBe(true);
+    }
+    const ownShare = await create({ name: "Home idea", root: `\\\\wsl.localhost\\ubuntu${HOME_IDEA.replace(/\//g, "\\")}` });
+    expect(ownShare.status).toBe(200);
+    expect(ownShare.payload.root).toBe(HOME_IDEA);
+  });
+});

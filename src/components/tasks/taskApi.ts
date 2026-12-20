@@ -1,6 +1,8 @@
 "use client";
 
+import { uploadRefusalText } from "@/lib/client/uploadRefusal";
 import { getLocale, translate } from "@/lib/i18n";
+import { MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
 import type { AssignmentRef, BoardTask, TaskAttachment, TaskBoardVisibility, TaskStatus } from "@/lib/tasks/types";
 
 /** Fired after any successful task mutation so pollers refresh immediately. */
@@ -23,20 +25,6 @@ export interface TaskSendResult {
   results: TaskSendTargetOutcome[];
   delivered: number;
   failed: number;
-}
-
-export interface TaskSpawnResult {
-  task: BoardTask;
-  target: string | null;
-  path: string | null;
-  panePid: number | null;
-  launchId: string;
-  conversationId: string;
-  initialMessage: "pending" | "queued" | "delivered" | "failed";
-  state: "starting" | "path-pending" | "settled" | "failed" | "conflict";
-  retrySafe: boolean;
-  assignment: "delivered" | "failed" | "spawning" | "handoff" | "linked";
-  error?: string;
 }
 
 type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
@@ -91,22 +79,23 @@ export async function createTask(input: CreateTaskInput): Promise<{ task: BoardT
 }
 
 /** The GET URL that serves a stored attachment's bytes — used for draft/card
-    thumbnails that must survive reload from the durable ref alone. */
-export function attachmentPreviewUrl(att: TaskAttachment): string {
-  return `/api/task-attachments?sha=${encodeURIComponent(att.sha256)}&ext=${encodeURIComponent(att.ext)}`;
+    thumbnails that must survive reload from the durable ref alone. A teammate
+    is admitted to the route by `project`. */
+export function attachmentPreviewUrl(att: TaskAttachment, project: string): string {
+  return `/api/task-attachments?sha=${encodeURIComponent(att.sha256)}&ext=${encodeURIComponent(att.ext)}&project=${encodeURIComponent(project)}`;
 }
 
 /** Uploads one image to the content-addressed store and returns its durable
     ref, which a later create attaches to the task (the task then owns the bytes
     for every delivery — no post-send hop that can silently drop them). */
-export async function uploadTaskAttachment(file: File): Promise<{ attachment: TaskAttachment } | { error: string }> {
+export async function uploadTaskAttachment(file: File, project: string): Promise<{ attachment: TaskAttachment } | { error: string }> {
   const form = new FormData();
   form.set("file", file);
   try {
-    const res = await fetch("/api/task-attachments", { method: "POST", body: form });
-    const json = (await res.json().catch(() => null)) as { attachment?: TaskAttachment; error?: string } | null;
+    const res = await fetch(`/api/task-attachments?project=${encodeURIComponent(project)}`, { method: "POST", body: form });
+    const json = (await res.json().catch(() => null)) as { attachment?: TaskAttachment } | null;
     if (!res.ok || !json?.attachment) {
-      return { error: json?.error ?? translate(getLocale(), "tasks.failed", { status: res.status }) };
+      return { error: uploadRefusalText(res.status, MAX_INBOX_IMAGE_BYTES) };
     }
     return { attachment: json.attachment };
   } catch {
@@ -222,42 +211,5 @@ export async function sendTask(id: string, paths: string[], clientRequestId?: st
     paths,
     ...(clientRequestId ? { clientRequestId } : {}),
   });
-  return res.ok ? res.data : { error: res.error };
-}
-
-/** Everything a fresh task agent can be launched with; effort/fast omitted
-    means the CLI keeps its own defaults. */
-export interface SpawnAgentInput {
-  engine: "claude" | "codex";
-  model?: string;
-  cwd: string;
-  effort?: string;
-  fast?: boolean;
-  clientAttemptId: string;
-}
-
-/** Creates one launch identity for a user gesture. Keep the returned value
-    through retries whose response may have been lost. */
-export function createTaskSpawnGesture(input: Omit<SpawnAgentInput, "clientAttemptId">): SpawnAgentInput {
-  return { ...input, clientAttemptId: newClientRequestId() };
-}
-
-/** Spawns an agent with the task text as the brief; same stale-text guard
-    as sendTask, since the server reads the persisted text as the prompt. */
-export async function spawnTaskAgent(id: string, input: SpawnAgentInput): Promise<TaskSpawnResult | { error: string }> {
-  const textError = await pendingTextError(id);
-  if (textError) return { error: textError };
-  const res = await request<TaskSpawnResult>(`/api/tasks/${encodeURIComponent(id)}/spawn`, "POST", input);
-  return res.ok ? res.data : { error: res.error };
-}
-
-/** Relaunches a failed assignment from its durable receipt shape (#334):
-    engine, directory, model, and pinned account replay server-side, so no
-    transcript path is needed. The server mints a fresh attempt id — a
-    terminal receipt is never replayed. Same stale-text guard as spawn. */
-export async function retryTaskSpawn(id: string, launchId: string): Promise<TaskSpawnResult | { error: string }> {
-  const textError = await pendingTextError(id);
-  if (textError) return { error: textError };
-  const res = await request<TaskSpawnResult>(`/api/tasks/${encodeURIComponent(id)}/spawn`, "POST", { retryOfLaunchId: launchId });
   return res.ok ? res.data : { error: res.error };
 }

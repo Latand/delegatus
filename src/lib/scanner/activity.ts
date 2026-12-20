@@ -1,7 +1,8 @@
 import fs from "node:fs";
 
 import type { TurnState } from "@/lib/accounts/migration/contracts";
-import type { Activity, RootKey, TranscriptEngine } from "../types";
+import { touchCacheEntry } from "@/lib/cacheTelemetry";
+import type { Activity, ConversationRoot, RootKey, TranscriptEngine } from "../types";
 import { globalCache } from "./caches";
 import { readHead } from "./head";
 import { outputHolders } from "./process";
@@ -22,7 +23,11 @@ globalCache<unknown>("turn-evidence-v1").clear();
 /* v3 replaces the entry's `codex: boolean` discriminator with the engine, so a
    v2 entry surviving a hot reload can no longer be matched by identity. */
 globalCache<unknown>("turn-evidence-v2").clear();
-const turnEvidenceCache = globalCache<CachedTurnEvidence>("turn-evidence-v3");
+const turnEvidenceCache = globalCache<CachedTurnEvidence>(
+  "turn-evidence-v3",
+  (entry, key) => key.length * 2 + 128 + (entry.turn.terminalAt?.length ?? 0) * 2,
+  "estimated-bytes",
+);
 const TURN_EVIDENCE_CACHE_CAP = 4_096;
 
 /** Shared tail read+parse, keyed by path and file identity. Within one
@@ -37,10 +42,25 @@ type CachedTailRecords = {
   mtimeMs: number;
   nbytes: number;
   prefixTruncated: boolean;
+  sourceBytes: number;
   records: Record<string, unknown>[];
 };
-const tailCache = globalCache<CachedTailRecords>("tail-v3");
+const tailCache = globalCache<CachedTailRecords>(
+  "tail-v3",
+  (entry, key) => key.length * 2 + entry.sourceBytes,
+  "source-utf16",
+);
 const TAIL_CACHE_CAP = 64;
+/* The weight is `sourceBytes`, the decoded tail's UTF-16 size. It is a payload
+   estimate for the budget and telemetry, not a resident-memory measurement.
+   A default 128 KiB window decodes to at most 131 072 code units, so it weighs
+   at most 256 KiB; 64 of them fit in 16 MiB. The widest production read (the
+   spawn notice's 8 MiB + 128 KiB tail) weighs at most 16.25 MiB, the per-entry
+   cap, so one settled child polled repeatedly still hits. The total leaves room
+   for two such windows beside a full set of default ones. */
+const TAIL_NORMAL_ENTRY_BYTES = 2 * 131_072;
+const TAIL_ENTRY_BYTE_CAP = 2 * (8 * 1_048_576 + 128 * 1_024);
+const TAIL_CACHE_BYTE_CAP = TAIL_CACHE_CAP * TAIL_NORMAL_ENTRY_BYTES + 2 * TAIL_ENTRY_BYTE_CAP;
 type CachedHeadRecords = {
   size: number;
   mtimeMs: number;
@@ -49,7 +69,11 @@ type CachedHeadRecords = {
   sourceBytes: number;
   records: Record<string, unknown>[];
 };
-const headCache = globalCache<CachedHeadRecords>("head-records-v2");
+const headCache = globalCache<CachedHeadRecords>(
+  "head-records-v2",
+  (entry, key) => key.length * 2 + entry.sourceBytes * 2,
+  "source-utf16",
+);
 const HEAD_CACHE_CAP = 64;
 const HEAD_CACHE_BYTE_CAP = 16 * 1024 * 1024;
 export const HEAD_RECORD_BYTES = 4 * 1024 * 1024;
@@ -120,6 +144,8 @@ export interface TailRecordsResult {
   records: Record<string, unknown>[];
   complete: boolean;
   prefixTruncated: boolean;
+  /** UTF-16 byte estimate of the decoded tail window used for O(1) cache accounting. */
+  sourceBytes?: number;
   /** Stable unreadable content is local to this transcript; I/O and changing
       identities still leave the scanner's observation incomplete. */
   failure?: "content" | "changed" | "io";
@@ -161,6 +187,7 @@ export function transcriptEngineForRoot(root: RootKey): TranscriptEngine {
   if (root === "codex-sessions") return "codex";
   if (root === "openclaw-sessions") return "openclaw";
   if (root === "copilot-sessions") return "copilot";
+  if (root === "antigravity-sessions") return "antigravity";
   return "claude";
 }
 
@@ -177,7 +204,7 @@ export function transcriptTurnResult(
   const key = `${authoritative ? "authoritative" : "activity"}:${pathname}`;
   const cached = turnEvidenceCache.get(key);
   if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.engine === engine) {
-    storeTurnEvidence(pathname, cached);
+    touchCacheEntry(turnEvidenceCache, key);
     return {
       turn: { ...cached.turn },
       complete: true,
@@ -358,14 +385,58 @@ export function tailRecordsResult(pathname: string, size: number, mtimeMs: numbe
   }
   const result = readTail(pathname, size, nbytes);
   if (!result.complete) return result;
-  if (tailCache.size >= TAIL_CACHE_CAP && !tailCache.has(pathname)) {
-    const oldest = tailCache.keys().next().value;
-    if (oldest !== undefined) tailCache.delete(oldest);
+  if (result.sourceBytes === undefined || !admitTailEntry(pathname, result.sourceBytes)) {
+    /* Returned whole and never retained. An entry of an older revision of this
+       file can never hit again, so it goes; another window of this revision stays. */
+    if (cached && (cached.size !== size || cached.mtimeMs !== mtimeMs)) tailCache.delete(pathname);
+    return { records: result.records, complete: true, prefixTruncated: result.prefixTruncated };
   }
-  tailCache.set(pathname, { size, mtimeMs, nbytes, prefixTruncated: result.prefixTruncated, records: result.records });
+  tailCache.set(pathname, {
+    size,
+    mtimeMs,
+    nbytes,
+    prefixTruncated: result.prefixTruncated,
+    sourceBytes: result.sourceBytes ?? 0,
+    records: result.records,
+  });
   /* Hand out a fresh copy every call: consumers reverse() the result in place,
      which must never reorder the shared cached array under the next consumer. */
   return { records: result.records.slice(), complete: true, prefixTruncated: result.prefixTruncated };
+}
+
+/** Makes room for `pathname` at `weight` and says whether it may be cached.
+    The count and the total weight are both bounded. Pressure evicts the oldest
+    entries above the default-window weight first, so a wide read never pushes
+    out a default window of another file; a wide read that would need to is
+    refused instead. A default window may then evict the oldest default window,
+    as the count-only cache did. The entry being replaced is not charged. */
+function admitTailEntry(pathname: string, weight: number): boolean {
+  if (!(weight >= 0 && weight <= TAIL_ENTRY_BYTE_CAP)) return false;
+  const isNormal = (bytes: number) => bytes <= TAIL_NORMAL_ENTRY_BYTES;
+  // An entry a hot reload kept from before weights were recorded counts as the widest.
+  const weightOf = (entry: CachedTailRecords) => Number.isFinite(entry.sourceBytes) ? entry.sourceBytes : TAIL_ENTRY_BYTE_CAP;
+  let count = 1;
+  let bytes = weight;
+  let normalCount = 0;
+  for (const [key, entry] of tailCache) {
+    if (key === pathname) continue;
+    count++;
+    bytes += weightOf(entry);
+    if (isNormal(weightOf(entry))) normalCount++;
+  }
+  const wide = !isNormal(weight);
+  if (wide && normalCount >= TAIL_CACHE_CAP) return false;
+  const over = () => count > TAIL_CACHE_CAP || bytes > TAIL_CACHE_BYTE_CAP;
+  for (const evictNormal of wide ? [false] : [false, true]) {
+    for (const [key, entry] of tailCache) {
+      if (!over()) return true;
+      if (key === pathname || isNormal(weightOf(entry)) !== evictNormal) continue;
+      tailCache.delete(key);
+      count--;
+      bytes -= weightOf(entry);
+    }
+  }
+  return !over();
 }
 
 export function tailRecords(pathname: string, size: number, mtimeMs: number, nbytes = 131_072): Record<string, unknown>[] {
@@ -429,7 +500,7 @@ function readTail(pathname: string, size: number, nbytes: number): TailRecordsRe
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { records: [], complete: false, prefixTruncated: seek > 0, failure: "content" };
     out.push(parsed as Record<string, unknown>);
   }
-  return { records: out, complete, prefixTruncated: seek > 0 };
+  return { records: out, complete, prefixTruncated: seek > 0, sourceBytes: data.length * 2 };
 }
 
 /** Compatibility projection retained for scanner callers. */
@@ -448,12 +519,17 @@ export interface ActivityVerdict {
 }
 
 export function activityVerdict(
-  root: RootKey,
+  root: ConversationRoot,
   pathname: string,
   mtime: number,
   size: number,
 ): ActivityVerdict {
   const age = Date.now() / 1000 - mtime;
+  if (root === "opencode-sessions") {
+    return age < 900
+      ? { state: "recent", reason: "mtime_recent", complete: true }
+      : { state: "idle", reason: "mtime_old", complete: true };
+  }
   if (root === "claude-tasks" && pathname.endsWith(".output")) {
     if (outputHolders().has(pathname)) return { state: "live", reason: "output_held", complete: true };
     return { state: age < 900 ? "recent" : "idle", reason: "output_released", complete: true };

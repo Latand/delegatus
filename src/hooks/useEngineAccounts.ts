@@ -482,6 +482,8 @@ export interface EngineAccountsSnapshot {
   /** Changes for each optimistic, confirmed, or reverted account identity. */
   identityVersion: number;
   status: AccountLoadState;
+  /** Whether the engine's command resolves, as the last answered read said; absent before it. */
+  cli?: "found" | "missing" | null;
   notice: AccountNotice | null;
   challenge: DeviceAuth | null;
   mutation: AccountOperation | null;
@@ -577,6 +579,7 @@ const INITIAL_SNAPSHOT: EngineAccountsSnapshot = {
 
 interface EngineResponse {
   active: string;
+  cli: "found" | "missing" | null;
   accounts: AccountOption[];
   hidden: HiddenAccount[];
   migration: EngineMigration | null;
@@ -584,7 +587,7 @@ interface EngineResponse {
 }
 
 function accountResponse(body: unknown, engine: Engine): EngineResponse {
-  const section = (body as Record<string, unknown> | null)?.[engine] as { active?: unknown; accounts?: unknown; hidden?: unknown; migration?: unknown; autoBalance?: unknown } | undefined;
+  const section = (body as Record<string, unknown> | null)?.[engine] as { active?: unknown; cli?: unknown; accounts?: unknown; hidden?: unknown; migration?: unknown; autoBalance?: unknown } | undefined;
   if (typeof section?.active !== "string" || !Array.isArray(section.accounts)) throw new Error("accounts response invalid");
   const accounts = section.accounts.map((raw): AccountOption => {
     const account = raw as AccountOption & { login?: unknown };
@@ -596,6 +599,7 @@ function accountResponse(body: unknown, engine: Engine): EngineResponse {
   });
   return {
     active: section.active,
+    cli: section.cli === "found" || section.cli === "missing" ? section.cli : null,
     accounts,
     hidden: hiddenAccountsOf(section.hidden),
     migration: parseEngineMigration(section.migration),
@@ -783,7 +787,7 @@ export function createEngineAccountsStore(
     try {
       const response = await fetcher("/api/accounts", { signal: controller.signal });
       if (!response.ok) throw new Error("accounts request failed");
-      const { active, accounts, hidden, migration, autoBalance } = accountResponse(await response.json(), engine);
+      const { active, cli, accounts, hidden, migration, autoBalance } = accountResponse(await response.json(), engine);
       if (generation !== requestGeneration) return false;
       activeRequest = null;
       const loginSucceeded = accounts.some((account) => {
@@ -796,6 +800,7 @@ export function createEngineAccountsStore(
       setSnapshot({
         ...snapshot,
         active,
+        cli,
         accounts: spendingOverlay(currentLogins(accounts)),
         limitsVersion: snapshot.limitsVersion + (loginSucceeded ? 1 : 0),
         hidden,

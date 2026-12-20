@@ -31,6 +31,23 @@ path, and `bun run build` with an isolated config root.
 
 Everything below was read on `main` at the merge of #2107.
 
+> **«Needs you» holds forms only (operator, 2026-12-04).** The operator's one
+> way to interact there is a form that waits for an answer: a delivered
+> decision or prototype round, and an open secret request, which opens into
+> its entry form and has no hide button (`needsYouHolds` in
+> `src/components/attention/attentionQueue.ts`). The header, the column and
+> its tab, the tab title, the rail and the phone's ⚠ count that list. A lane
+> that stopped wakes its project's seat when it parks, a lane the operator
+> created by hand included (`laneRoute` in `src/lib/attention/routing.ts`); a
+> worker's question goes to its seat; a failed launch, an operator's undelivered
+> message and the update decision stay on their own card or dialog. On the
+> board a stopped lane's card says its stop in grey («Lane on hold: …»,
+> `laneState` in `src/components/kanban/cardState.ts`) and asks nothing: its
+> column draws no ⚠, the card offers no «Answer» and no need badge, and the N
+> key and the F filter pass it by; its lane actions stay in the card's ⋯. The
+> stop cards, their hide button and the «Asks you» classifier described below
+> are gone; the sections that describe them record the design as it was built.
+
 ## 1. How "needs you" is decided today
 
 There are two independent authorities and several readers.
@@ -69,7 +86,7 @@ desktop board since #1695) and the phone kanban card (#2072).
 | 2 | Pending question (`AskUserQuestion`) | `attention.ts:130` | Desktop: bare "needs you". Phone: "Question" badge. Toast: the question's header (`decision.ts:80`). |
 | 3 | Pending plan (`ExitPlanMode`) | `attention.ts:130` (`pendingQuestion.kind === "plan"`) | Desktop: bare "needs you". Phone: "Plan" badge. Toast: "Plan to approve" (`decision.ts:77`). |
 | 4 | Rate-limit wall, scraped from a tmux pane | `attention.ts:131`, set only by `src/lib/scanner/waitingInput.ts:70` | Desktop: bare "needs you". Phone: "Limit" badge with the reset time (`mobileBoardModel.ts:145-155`). |
-| 5 | Waiting input: a permission or choice prompt scraped from a tmux pane | `attention.ts:134`, set only by `src/lib/scanner/index.ts:336` and `observe.ts:98` | Desktop: bare "needs you". Phone: "Question" badge. Toast: "Permission prompt" (`decision.ts:83`). |
+| 5 | Waiting input: a permission or choice prompt scraped from a tmux pane | `attention.ts:134` | Desktop: bare "needs you". Phone: "Question" badge. Toast: "Permission prompt" (`decision.ts:83`). |
 | 6 | Owed message delivery older than 5 minutes (`DELIVERY_WAIT_ATTENTION_MS`) | `attention.ts:60,138`; projected from the registry's held deliveries at `src/app/api/files/response.ts:398-409,555-557` | Desktop: bare "needs you". Phone: "Needs attention" badge. Toast: "Message not delivered" (`decision.ts:84`). |
 | 7 | Stalled: turn open, no transcript write for 180 s, process running, under 2 h old | `attention.ts:68,140`; the 180 s rule is `src/lib/scanner/activity.ts:443-445` | Desktop: red card edge (`KanbanCard.tsx:271-272`) and bare "needs you". Phone: red "Stalled" badge (`mobileBoardModel.ts:143`). |
 | 8 | Lane parked in `needs_decision` | `park()` at `src/lib/pipelines/engine.ts:1457`, 47 call sites (stage verdict `needs_decision`, fail-edge budget spent, spawn failures, rate-limit park, missing verdict, review flow paused, …) | Desktop: amber lane block with the state word and `stateDetail`; the foot's "needs you" is suppressed while a lane says it (`KanbanCard.tsx:270,278`). Phone: pipeline state chip (`MobileKanban.tsx:219-220`). |
@@ -386,11 +403,11 @@ shows the Back chip. The phone gets a notice and never a move:
   `superseded`, each as `{ id, reason, target, raisedBy.role, createdAt }`.
   That includes ones a desktop followed, because presence cannot tell which
   screen the operator is looking at. No new poll is added.
-- **Phone UI.** There is no banner and nothing in flow. The bar's ⚠ badge gets
-  a small accent dot while an unseen notice exists, and the badge shows the dot
-  alone when nothing needs the operator. Its count stays the needs count. The ⚠
-  sheet (`MobileAttentionSheet`) lists notices in a "From your agents" section
-  above the queue: the reason, the target's title, the age and who asked. A tap
+- **Phone UI.** There is no banner and nothing in flow. «Needs you» holds open
+  question forms only (operator, 2026-12-04), so a notice never lights the ⚠
+  badge. While an uncleared notice exists the bar shows a notices button, with
+  a small accent dot while one is unseen; it opens its own "From your agents"
+  sheet (`MobileNoticesSheet`): the reason, the target's title, the age and who asked. A tap
   goes there through the handlers the sheet's rows already use
   (`Viewer.tsx:1190-1203`: `openOverOverview`, `jumpToItem`,
   `mobileNav.push({ kind: "pipeline" })`, plus the task screen). × clears a
@@ -399,6 +416,32 @@ shows the Back chip. The phone gets a notice and never a move:
   notices it shows as seen, and the dot goes out.
 
 The phone never posts to the request, so a desktop can still follow it.
+
+### A request never carries the operator out of their project
+
+`request_attention` moves the operator's view only inside the project the
+operator is in. An orchestrator's request for a card in another project would
+otherwise take the screen from someone typing or dictating there.
+
+- **Server.** `resolveDirectedAttentionView` also returns the project the chosen
+  tab has open. When it is set and its canonical key differs from the target's,
+  `request_attention` records the same `delivery: "notice"` request the phone
+  gets, directs it at no view and answers `delivered: "notice"` at once. A view
+  with no project open (the overview) keeps the move. No view at all stays
+  `NO_ACTIVE_VIEW`, or the phone notice when one is open.
+- **Browser, where the move takes effect.** `AttentionHost` asks
+  `requestCrossesProject` (`src/lib/attention/projectBoundary.ts`) with the
+  project open on the view bus at that moment and the alias table the board
+  polls. An agent's request for another project is neither accepted nor
+  followed; a notice no view was directed at is also held when no project is
+  open, so a view that opens later is never taken. A directed move the operator
+  has left behind in flight posts `stand-down`: the record returns to a pending
+  notice, the blocked call answers as the notice, and nothing moved. The
+  operator's own commands are never held.
+- **The notification** is the existing «An agent asks you to look» sound caption.
+  Its click opens the card the request named (a conversation, or a lane for a
+  pipeline or stage) and the project for any other target kind. It rings once per
+  request id, wherever it is raised from.
 
 ## 7. The slice
 
@@ -534,6 +577,9 @@ timeout; an unattended conversation still gets an immediate deny, because
 nobody could answer it there.
 
 ## Asks you: an agent that asks in prose
+
+> Retired 2026-12-04: the sweep, the switch and its routes are removed; see the
+> note at the top and `docs/research/attention-classifier.md` §7.
 
 Most agents that need the operator say so in words ("say go and I'll merge")
 and raise no structured signal. `docs/research/attention-classifier.md`

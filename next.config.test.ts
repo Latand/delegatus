@@ -12,6 +12,11 @@ import configureNext from "./next.config";
 
 const nextConfig = configureNext(PHASE_DEVELOPMENT_SERVER);
 
+test("the browser bundle and the same-origin audio processor use the same program", () => {
+  const source = fs.readFileSync(new URL("./public/audio/dictation-capture.js", import.meta.url), "utf8");
+  expect(configureNext(PHASE_PRODUCTION_BUILD).env?.NEXT_PUBLIC_DICTATION_WORKLET_SOURCE).toBe(source);
+});
+
 test("development reads the config without relying on truncated showConfig stdout", async () => {
   const probe = fs.mkdtempSync(path.join(tmpdir(), "dev-types-"));
   try {
@@ -68,6 +73,23 @@ test("the production config gives Next's TypeScript child enough heap", () => {
     fs.rmSync(probe, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("only an explicit opt-out drops the production build's own type pass", () => {
+  const previous = process.env.LLV_NEXT_BUILD_TYPES;
+  try {
+    for (const [value, skipped] of [[undefined, false], ["", false], ["on", false], ["1", false], ["off", true]] as const) {
+      if (value === undefined) delete process.env.LLV_NEXT_BUILD_TYPES;
+      else process.env.LLV_NEXT_BUILD_TYPES = value;
+      const typescript = configureNext(PHASE_PRODUCTION_BUILD).typescript;
+      expect(Boolean(typescript?.ignoreBuildErrors)).toBe(skipped);
+      expect(typescript?.tsconfigPath).toBe("tsconfig.production.json");
+      expect(configureNext(PHASE_DEVELOPMENT_SERVER).typescript?.ignoreBuildErrors).toBeUndefined();
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_NEXT_BUILD_TYPES;
+    else process.env.LLV_NEXT_BUILD_TYPES = previous;
+  }
+});
 
 test("production checks every source root while tooling retains the full repository check", () => {
   expect(nextConfig.typescript?.tsconfigPath).toBeUndefined();
@@ -131,6 +153,7 @@ test("every library worker is bundled and traced into standalone output", async 
     { entry: {} },
     { isServer: true, nextRuntime: "nodejs" } as Parameters<NonNullable<typeof nextConfig.webpack>>[1],
   );
+  expect(configured.plugins).toHaveLength(1);
   if (typeof configured.entry !== "function") throw new Error("webpack entries are not configurable");
   const entries = await configured.entry();
   const tracingIncludes = nextConfig.outputFileTracingIncludes?.["/*"] ?? [];

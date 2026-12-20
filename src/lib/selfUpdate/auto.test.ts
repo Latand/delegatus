@@ -32,6 +32,21 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 const TARGET = "a".repeat(40);
 const OLD = "b".repeat(40);
 
+test("installation policy releases an unadmitted checkout hold without changing the saved preference", async () => {
+  const h = scenario(); h.setTurn(true);
+  let service = h.service();
+  try {
+    await service.autoTick();
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).not.toBeNull();
+    service.stop(); h.deps.env = { ...h.deps.env, LLV_DISABLE_SELF_UPDATE: "1" }; service = h.service();
+    await service.autoTick(); h.setTurn(false); h.advance(60_000); await service.autoTick();
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).toBeNull();
+    expect(h.pending()).toBeNull();
+    expect(readAuto(join(h.dir, "auto.json")).enabled).toBe(true);
+    expect(await service.setAuto(true)).toMatchObject({ ok: false, code: "updates-disabled" });
+  } finally { service.stop(); }
+});
+
 test("a busy checkout survives reconstruction and protects turns until they finish", async () => {
   const h = scenario(); h.setTurn(true);
   let service = h.service();
@@ -238,7 +253,7 @@ test("checkout drain holds through web and host restarts and releases only when 
   service.stop();
 });
 
-test.each(["pending-web", "between-roles"] as const)("switch-off at %s retains early checkout custody through cold recovery and both roles", async (point) => {
+test.each([["pending-web", "dialog"], ["between-roles", "dialog"], ["pending-web", "installation"], ["between-roles", "installation"]] as const)("switch-off at %s via %s retains early checkout custody through cold recovery and both roles", async (point, policy) => {
   const h = scenario();
   let service = h.service();
   const lease = () => activeDrain(join(h.dir, "auto-drain.json"), h.deps.now());
@@ -247,14 +262,20 @@ test.each(["pending-web", "between-roles"] as const)("switch-off at %s retains e
   await service.autoTick();
   expect(h.pending()?.role).toBe("web");
   expect(lease()).not.toBeNull();
-  if (point === "pending-web") expect(await service.setAuto(false)).toEqual({ ok: true });
+  const disable = async () => {
+    if (policy === "dialog") expect(await service.setAuto(false)).toEqual({ ok: true });
+    else {
+      service.stop(); h.deps.env = { ...h.deps.env, LLV_DISABLE_SELF_UPDATE: "1" }; service = h.service();
+    }
+  };
+  if (point === "pending-web") await disable();
   let watcher = watchRestartRequests(h.record.requestFile, async ({ requestId }) => {
     h.record.web = { ...h.record.web, requestId, revision: TARGET.slice(0, 7) };
   }, { intervalMs: 60_000, admitAuto: ({ requestId, autoGateId }) => service.admitAutoRestart(requestId, autoGateId) });
   try { await watcher.poll(); } finally { watcher.stop(); }
   await service.autoTick();
   expect(h.pending()).toBeNull();
-  if (point === "between-roles") expect(await service.setAuto(false)).toEqual({ ok: true });
+  if (point === "between-roles") await disable();
   expect(lease()).not.toBeNull();
   service.stop();
   h.advance(DRAIN_LEASE_MS + 1);
@@ -274,7 +295,8 @@ test.each(["pending-web", "between-roles"] as const)("switch-off at %s retains e
   await service.autoTick();
   await service.autoTick();
   expect(lease()).toBeNull();
-  expect(readAuto(join(h.dir, "auto.json")).enabled).toBe(false);
+  expect(readAuto(join(h.dir, "auto.json")).enabled).toBe(policy === "installation");
+  if (policy === "installation") expect(await service.setAuto(true)).toMatchObject({ ok: false, code: "updates-disabled" });
   service.stop();
 });
 
@@ -388,6 +410,94 @@ test("checkout advances an unaccepted red target to a green build under the orig
     expect(readAuto(join(h.dir, "auto.json")).waitingSince).toBe(original.since);
     expect(h.pending()).toBeNull();
   } finally { finishBuild?.(); service.stop(); }
+});
+
+// Owner request 2026-11-22: updates take the newest commit whose CI passed.
+// A red or unfinished tip neither blocks that update nor turns updates off.
+test("a red tip neither blocks nor disables automatic updates: the newest green revision builds, across a restart", async () => {
+  const h = scenario();
+  const revision = (sha: string) => ({ sha, short: sha.slice(0, 7), version: "1", date: "" });
+  const tip = "e".repeat(40);
+  const unfinished = "d".repeat(40);
+  const green = "c".repeat(40);
+  const history = [tip, unfinished, green];
+  const verdicts: Record<string, "red" | "pending" | "green"> = { [tip]: "red", [unfinished]: "pending", [green]: "green" };
+  const reads: [string, string][] = [];
+  const builds: string[] = [];
+  writeAuto(join(h.dir, "auto.json"), { ...initialAuto(), enabled: true });
+  h.deps.green = { read: async (_remote: string, _branch: string, sha: string, _checkout: string, _first?: string, _fresh?: boolean, policy = "automatic") => {
+    reads.push([sha.slice(0, 1), policy]);
+    return { state: verdicts[sha] };
+  } } as unknown as ServiceDeps["green"];
+  // The check's own walk (git.test.ts) is replaced by its contract: each
+  // judge the service hands over picks the newest revision it calls green.
+  const newest = async (judge?: (sha: string) => Promise<{ state: string }>) => {
+    if (!judge) return undefined;
+    for (const sha of history) if ((await judge(sha)).state === "green") return sha;
+    return null;
+  };
+  h.deps.check = async (input) => {
+    const manual = await newest(input.green?.manual);
+    const auto = await newest(input.green?.auto);
+    return { ok: true, installed: revision(OLD), available: revision(manual ?? tip), relation: "behind", ahead: 0, behind: 3, delta: null,
+      ...(auto !== undefined ? { autoTarget: auto ? revision(auto) : null } : {}) };
+  };
+  let finishBuild!: () => void;
+  h.deps.createRunner = () => ({ state: idleUpdate(), restore: () => {}, retry: async () => {}, logPath: () => "",
+    start: async target => { builds.push(target); await new Promise<void>(resolve => { finishBuild = resolve; }); } });
+  const createService = () => {
+    const instance = h.service();
+    const snapshot = instance.snapshot.bind(instance);
+    instance.snapshot = async () => ({ ...await snapshot(), installed: revision(OLD), busy: builds.length ? "update" : null });
+    return instance;
+  };
+  let service = createService();
+  try {
+    await service.check();
+    // Update offers what its own policy calls green; automatic updates judge
+    // with theirs, and neither stops at the red tip.
+    expect(reads).toEqual([["e", "manual-update"], ["d", "manual-update"], ["c", "manual-update"], ["e", "automatic"], ["d", "automatic"], ["c", "automatic"]]);
+    const saved = JSON.parse(readFileSync(join(h.dir, "state.json"), "utf8")).slice;
+    expect(saved).toMatchObject({ available: { sha: green }, autoTarget: { sha: green }, check: { state: "update-available" } });
+    // The selection survives a new Viewer process.
+    service.stop();
+    service = createService();
+    await service.autoTick();
+    expect(builds).toEqual([green]);
+    expect(readAuto(join(h.dir, "auto.json"))).toMatchObject({ enabled: true, off: null });
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())?.target).toBe(green);
+  } finally { finishBuild?.(); service.stop(); }
+});
+
+test("automatic updates hold nothing and stay on when no scanned revision is green", async () => {
+  const h = scenario();
+  const revision = (sha: string) => ({ sha, short: sha.slice(0, 7), version: "1", date: "" });
+  const tip = "e".repeat(40);
+  const builds: string[] = [];
+  writeAuto(join(h.dir, "auto.json"), { ...initialAuto(), enabled: true });
+  let judged: string | undefined;
+  h.deps.green = { read: async () => ({ state: "red" }) } as unknown as ServiceDeps["green"];
+  h.deps.check = async (input) => {
+    judged = input.green?.auto ? (await input.green.auto(tip)).state : undefined;
+    return { ok: true, installed: revision(OLD), available: revision(tip), relation: "behind", ahead: 0, behind: 1, delta: null,
+      ...(judged ? { autoTarget: null } : {}) };
+  };
+  h.deps.createRunner = () => ({ state: idleUpdate(), restore: () => {}, retry: async () => {}, logPath: () => "",
+    start: async target => { builds.push(target); } });
+  const service = h.service();
+  const snapshot = service.snapshot.bind(service);
+  // As the real snapshot does, it offers what the check found.
+  service.snapshot = async () => ({ ...await snapshot(), installed: revision(OLD), available: revision(tip) });
+  try {
+    await service.check();
+    expect(judged).toBe("red");
+    await service.autoTick();
+    h.advance(20 * 60_000);
+    await service.autoTick();
+    expect(builds).toEqual([]);
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).toBeNull();
+    expect(readAuto(join(h.dir, "auto.json"))).toMatchObject({ enabled: true, off: null });
+  } finally { service.stop(); }
 });
 
 test("six hours names blockers for an operator decision while admission reopens", async () => {
@@ -1193,6 +1303,7 @@ test.each(["failure", "pending"] as const)("a latest %s status with a tied times
         { id: 20, context: "build", state: latest, created_at: "2026-01-01T00:00:00Z" },
         { id: 10, context: "build", state: "success", created_at: "2026-01-01T00:00:00Z" },
       ]
+      : url.includes("/rules/branches/") ? []
       : url.includes("/branches/") ? { protected: true, protection: { required_status_checks: { contexts: ["build"] } } }
       : { commit: { tree: { sha: "c".repeat(40) } } };
     return Response.json(body);

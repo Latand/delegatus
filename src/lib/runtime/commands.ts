@@ -2,7 +2,7 @@ import { modelFromBody } from "@/lib/agent/models";
 import { parseSelectedContextRef } from "@/lib/selection/selectedContext";
 import { parseMessageOrigin } from "./messageOrigin";
 
-import type { RuntimeOperationCommand, RuntimeOperationKind, RuntimeReconfigureCommand, RuntimeSendSettings } from "./contracts";
+import type { RuntimeKillTarget, RuntimeOperationCommand, RuntimeOperationKind, RuntimeReconfigureCommand, RuntimeSendSettings } from "./contracts";
 import { parseStructuredImageRefs, structuredContent } from "./structuredContent";
 
 const MAX_OPERATION_BYTES = 256 * 1024;
@@ -61,10 +61,13 @@ function optionalNullableId(value: unknown, name: string): string | null | undef
 export function parseRuntimeIdleKillFence(value: unknown): import("./contracts").RuntimeIdleKillFence {
   const fence = object(value);
   if (!Number.isSafeInteger(fence.revision) || (fence.revision as number) < 1
-    || typeof fence.writerClaim !== "string" || !fence.writerClaim.trim()) {
+    || typeof fence.writerClaim !== "string" || !fence.writerClaim.trim()
+    || fence.releasedSession !== undefined && fence.releasedSession !== true
+    || fence.releasedSession === true && fence.writerClaim !== "released-session") {
     throw new Error("idle kill fence is invalid");
   }
-  return { revision: fence.revision as number, writerClaim: fence.writerClaim };
+  return { revision: fence.revision as number, writerClaim: fence.writerClaim,
+    ...(fence.releasedSession === true ? { releasedSession: true as const } : {}) };
 }
 
 export function parseRuntimeProviderRecoveryRef(value: unknown): import("./contracts").RuntimeProviderRecoveryRef {
@@ -72,22 +75,50 @@ export function parseRuntimeProviderRecoveryRef(value: unknown): import("./contr
   if (!Number.isSafeInteger(ref.attempt) || (ref.attempt as number) < 1
     || !Number.isFinite(ref.turnTs) || (ref.turnTs as number) <= 0
     || ref.controlGeneration === undefined) throw new Error("provider recovery reference is invalid");
+  if (ref.transcriptPath !== undefined && (typeof ref.transcriptPath !== "string" || !ref.transcriptPath || ref.transcriptPath.length > 4096)) {
+    throw new Error("transcriptPath is invalid");
+  }
   return {
     pipelineId: requiredId(ref.pipelineId, "pipelineId"),
     stageId: requiredId(ref.stageId, "stageId"),
     attempt: ref.attempt as number,
     turnTs: ref.turnTs as number,
     controlGeneration: ref.controlGeneration === null ? null : requiredId(ref.controlGeneration, "controlGeneration"),
+    ...(ref.launchId === undefined ? {} : { launchId: requiredId(ref.launchId, "launchId") }),
+    ...(ref.sessionId === undefined ? {} : { sessionId: requiredId(ref.sessionId, "sessionId") }),
+    ...(ref.transcriptPath === undefined ? {} : { transcriptPath: ref.transcriptPath as string }),
   };
 }
 
-function runtimeSessionKey(value: unknown): { engine: "codex" | "claude" | "copilot"; sessionId: string } {
+function runtimeSessionKey(value: unknown): { engine: "codex" | "claude" | "copilot" | "antigravity"; sessionId: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("sessionKey is invalid");
   const candidate = value as Record<string, unknown>;
-  const engine = candidate.engine === "codex" || candidate.engine === "claude" || candidate.engine === "copilot" ? candidate.engine : null;
+  const engine = candidate.engine === "codex" || candidate.engine === "claude" || candidate.engine === "copilot" || candidate.engine === "antigravity" ? candidate.engine : null;
   const sessionId = typeof candidate.sessionId === "string" ? candidate.sessionId.trim() : "";
   if (!engine || !sessionId || sessionId.includes(":") || /\s/.test(sessionId)) throw new Error("sessionKey is invalid");
   return { engine, sessionId };
+}
+
+export function parseRuntimeKillTargets(value: unknown, key: ReturnType<typeof runtimeSessionKey>): RuntimeKillTarget[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error("kill targets are invalid");
+  const seen = new Set<string>();
+  const targets = value.map((item: unknown): RuntimeKillTarget => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("kill target is invalid");
+    const { sessionId, claimEpoch, process } = item as Record<string, unknown>;
+    const native = runtimeSessionKey({ engine: key.engine, sessionId });
+    if (seen.has(native.sessionId) || (claimEpoch !== null
+      && (!Number.isSafeInteger(claimEpoch) || (claimEpoch as number) < 0))) throw new Error("kill target is invalid");
+    seen.add(native.sessionId);
+    if (process === null) return { sessionId: native.sessionId, claimEpoch: claimEpoch as number | null, process };
+    if (claimEpoch === null || !process || typeof process !== "object" || Array.isArray(process)) throw new Error("kill target process is invalid");
+    const { pid, startIdentity, bootEpoch } = process as Record<string, unknown>;
+    if (!Number.isSafeInteger(pid) || (pid as number) <= 1 || (startIdentity !== null && typeof startIdentity !== "string")
+      || (bootEpoch !== undefined && bootEpoch !== null && typeof bootEpoch !== "string")) throw new Error("kill target process is invalid");
+    return { sessionId: native.sessionId, claimEpoch: claimEpoch as number,
+      process: { pid: pid as number, startIdentity, ...(bootEpoch !== undefined ? { bootEpoch } : {}) } };
+  });
+  if (!seen.has(key.sessionId)) throw new Error("kill targets omit the current generation");
+  return targets;
 }
 
 function idempotency(body: Record<string, unknown>, operationId: string | undefined, durableReplay = false): string {
@@ -99,6 +130,20 @@ function idempotency(body: Record<string, unknown>, operationId: string | undefi
   const id = typeof value === "string" ? value.trim() : "";
   if (!id || /\s/.test(id) || id.length > 200) throw new Error("idempotencyKey is invalid");
   return id;
+}
+
+/** The conversation and key of a message-bearing request body, validated as
+    {@link parseRuntimeCommand} validates them, or null. Read before the body's
+    attachments are checked, so a refusal of those still has a key to be
+    recorded under (2026-11-09). */
+export function parseRuntimeCommandSubject(value: unknown): { conversationId: string; idempotencyKey: string } | null {
+  try {
+    const body = object(value);
+    const conversationId = requiredId(body.conversationId, "conversationId");
+    return { conversationId, idempotencyKey: idempotency(body, optionalId(body.operationId, "operationId")) };
+  } catch {
+    return null;
+  }
 }
 
 export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, options: { durableReplay?: boolean } = {}): RuntimeOperationCommand {
@@ -248,16 +293,24 @@ export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, 
   }
 
   if (kind === "kill") {
+    if (body.pendingSendIds !== undefined && (!Array.isArray(body.pendingSendIds)
+      || body.pendingSendIds.some(id => typeof id !== "string" || !id || id.length > 200))) {
+      throw new Error("pending send cohort is invalid");
+    }
     if (body.providerRecovery !== undefined && body.onlyIfIdle === undefined) {
       throw new Error("provider recovery requires an idle-only kill");
     }
+    if (body.targets !== undefined && body.onlyIfIdle !== undefined) throw new Error("idle-only kill cannot have conversation targets");
+    const sessionKey = runtimeSessionKey(body.sessionKey);
     return {
       kind,
       conversationId,
       ...(operationId ? { operationId } : {}),
       idempotencyKey,
-      sessionKey: runtimeSessionKey(body.sessionKey),
+      sessionKey,
+      ...(body.targets !== undefined ? { targets: parseRuntimeKillTargets(body.targets, sessionKey) } : {}),
       ...(parseMessageOrigin(body.origin) ? { origin: parseMessageOrigin(body.origin)! } : {}),
+      ...(body.pendingSendIds !== undefined ? { pendingSendIds: [...new Set(body.pendingSendIds as string[])] } : {}),
       ...(body.onlyIfIdle !== undefined ? { onlyIfIdle: parseRuntimeIdleKillFence(body.onlyIfIdle) } : {}),
       ...(body.providerRecovery !== undefined ? { providerRecovery: parseRuntimeProviderRecoveryRef(body.providerRecovery) } : {}),
     };
@@ -322,7 +375,7 @@ export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, 
     };
   }
 
-  const engine = body.engine === "codex" || body.engine === "claude" || body.engine === "copilot" ? body.engine : null;
+  const engine = body.engine === "codex" || body.engine === "claude" || body.engine === "copilot" || body.engine === "antigravity" ? body.engine : null;
   if (!engine) throw new Error("engine is invalid");
   const cwd = typeof body.cwd === "string" ? body.cwd.trim() : "";
   if (!cwd) throw new Error("spawn cwd is required");

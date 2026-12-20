@@ -2,6 +2,8 @@ import { afterAll, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
+import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 
 /* leave_lesson and the lesson request on stage_report, through the MCP service
    with the server's own attribution stubbed; the state directory is private. */
@@ -17,6 +19,7 @@ const { learnedRulesBlock, lessonRequest, stageLessons, projectView } = await im
 const { parseLessons } = await import("@/lib/memory/roleStage");
 const { lessonRequestLines } = await import("@/lib/memory/roleRender");
 const { memoryProblemSignals } = await import("@/lib/memory/roleProblems");
+const { ADMITTED_LESSONS, REFUSED_LESSONS } = await import("@/lib/memory/lessonCases.fixture");
 type Pipeline = import("@/lib/pipelines/types").Pipeline;
 type McpToolResult = import("./server").McpToolResult;
 
@@ -92,7 +95,7 @@ test("leave_lesson is a registered, mutating tool with a bounded schema", () => 
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "team", rule: RULE, why: "w" } }).success).toBe(false);
 });
 
-test("applied and misled accept only rules this attempt received, including on a none answer", async () => {
+test("a stage reports applied and misled from a legacy delivery for its own attempt", async () => {
   const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
   const { roleMemoryCollection, lessonRequest } = await import("@/lib/memory/roleStore");
   const record = pipeline();
@@ -102,7 +105,14 @@ test("applied and misled accept only rules this attempt received, including on a
     for (const id of ids) tx.put({ kind: "rule", id, scope, rule: `Check durable ownership before replaying persisted receipts for ${id.at(-1)}.`, why: "An earlier replay accepted a receipt from another owner.", state: "active", hints: [], source: { project: PROJECT, pipelineId: "seed", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "seed" }, createdAt: "2026-10-22T00:00:00.000Z", changedAt: "2026-10-22T00:00:00.000Z" });
     tx.put({ kind: "scope", scope, revision: 1, active: ids, history: [] });
   });
-  await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId: "builder" } }, { engine: "codex", conversationId: "conversation_fix", cwd: process.env.LLV_STATE_DIR!, nativeMemoryEnabled: false, attempt: { pipelineId: record.id, stageId: "fix", attempt: 1 } });
+  let receipt: MemoryDeliveryReceipt | undefined;
+  const block = await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId: "builder" } }, { engine: "codex", conversationId: "conversation_fix", cwd: process.env.LLV_STATE_DIR!, nativeMemoryEnabled: false, attempt: { pipelineId: record.id, stageId: "fix", attempt: 1 } }, value => { receipt = value; });
+  for (const id of ids) expect(block).toContain(id);
+  const ledger = new Database(path.join(process.env.LLV_STATE_DIR!, "role-memory", "delivery.sqlite"));
+  try {
+    expect(ledger.query("UPDATE deliveries SET body=json_remove(body,'$.confirmed','$.receiptToken') WHERE sequence=?")
+      .run(receipt!.sequence).changes).toBe(1);
+  } finally { ledger.close(); }
   const api = serviceAs("conversation_fix", false, record);
   await api.callTool("stage_report", { clientRequestId: "usage-report", verdict: "pass" });
   const none = "The existing guidance covers this task.";
@@ -112,7 +122,9 @@ test("applied and misled accept only rules this attempt received, including on a
     tx.put({ ...current, id: "r_00000000000000ff" });
     tx.put({ kind: "scope", scope, revision: 2, active: [...ids, "r_00000000000000ff"], history: [] });
   });
-  await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId: "builder" } }, { engine: "codex", conversationId: "conversation_fix", cwd: process.env.LLV_STATE_DIR!, nativeMemoryEnabled: false, attempt: { pipelineId: record.id, stageId: "fix", attempt: 2 } });
+  const laterBlock = await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId: "builder" } }, { engine: "codex", conversationId: "conversation_fix", cwd: process.env.LLV_STATE_DIR!, nativeMemoryEnabled: false, attempt: { pipelineId: record.id, stageId: "fix", attempt: 2 } }, value => { receipt = value; });
+  expect(laterBlock).toContain("r_00000000000000ff");
+  await confirmMemoryDelivery(receipt);
   for (const [index, invalid] of [
     { applied: ids[0] }, { applied: [ids[0], ids[0]] }, { misled: Array(6).fill(ids[1]) }, { applied: [0] },
   ].entries()) expect(await api.callTool("leave_lesson", { clientRequestId: `usage-invalid-${index}`, none, ...invalid })).toMatchObject({ ok: false });
@@ -131,7 +143,9 @@ test.each(["lesson", "rewrite", "problem"] as const)("a %s answer preserves opti
   const added = leaveLessons({ source, request: source, lessons: [{ scope: "role", rule: "Verify all persisted owner fields before replaying an acknowledgement.", why: "An earlier replay accepted the wrong owner." }], none: null }).left[0];
   const id = added.mergedInto ?? added.id;
   const record = pipeline();
-  await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId: "builder" } }, { engine: "codex", conversationId: "conversation_fix", cwd: process.env.LLV_STATE_DIR!, nativeMemoryEnabled: false, attempt: { pipelineId: record.id, stageId: "fix", attempt: 1 } });
+  let receipt: MemoryDeliveryReceipt | undefined;
+  await learnedRulesForLaunchProfile({ learnedRules: { project: PROJECT, roleId: "builder" } }, { engine: "codex", conversationId: "conversation_fix", cwd: process.env.LLV_STATE_DIR!, nativeMemoryEnabled: false, attempt: { pipelineId: record.id, stageId: "fix", attempt: 1 } }, value => { receipt = value; });
+  await confirmMemoryDelivery(receipt);
   const api = serviceAs("conversation_fix", false, record);
   await api.callTool("stage_report", { clientRequestId: "usage-kind-report", verdict: "pass" });
   const answer = kind === "problem" ? { problem: { statement: "A retained operation is missing its ownership record.", evidence: "The isolated fixture reproduced the missing owner." } }
@@ -238,7 +252,7 @@ test("a concrete problem answer is retained for the seat and never stored as a r
 
 test("path-specific and defective rules are steered to problem without consuming the request", async () => {
   await call("conversation_fix", "stage_report", { verdict: "pass" });
-  for (const rule of ["Size translation work from config/supported-locales.js before editing translations.", "The locale list is mismatched with the instructions.", "The persistence endpoint accepts requests without their required field."]) {
+  for (const rule of ["config/supported-locales.js sets the size of every translation task.", "The locale list is mismatched with the instructions.", "The persistence endpoint accepts requests without their required field."]) {
     const result = await call("conversation_fix", "leave_lesson", { lesson: { scope: "project", rule, why: "The locale gate rejected a missing language." } });
     expect(result).toMatchObject({ ok: false, details: { code: "LESSON_IS_PROBLEM" } });
   }
@@ -413,4 +427,33 @@ test("a registered role outside a pipeline can leave an operator correction with
   const rows = projectView(PROJECT).scopes.flatMap(scope => [...scope.active, ...scope.left]);
   expect(rows.find(row => row.id === (result.left as { id: string }[])[0].id)).toMatchObject({ operatorCorrection: true, stageId: "conversation" });
   expect(await serviceAs("conversation_scheduled", false, pipeline(), "curator").callTool("leave_lesson", { clientRequestId: "scheduled-ordinary", lesson: args.lesson })).toMatchObject({ ok: false, details: { code: "LESSON_NOT_AN_ATTEMPT" } });
+});
+
+test.each(ADMITTED_LESSONS)("%s: the stage MCP closing answer stores its working rule", async (id, rule, scope) => {
+  const record = pipeline();
+  const service = serviceAs("conversation_fix", false, record);
+  expect(await service.callTool("stage_report", { clientRequestId: `stage-report-${id}`, verdict: "pass" })).toMatchObject({ ok: true, lessonRequest: expect.any(Array) });
+  const answer = await service.callTool("leave_lesson", {
+    clientRequestId: `stage-answer-${id}`, lesson: { scope, rule, why: "The first attempt failed; this method worked." },
+  });
+  expect(answer).toMatchObject({ ok: true, left: [{ state: "active" }] });
+  const storedId = (answer.left as { id: string }[])[0].id;
+  const expectedScope = scope === "machine" ? "machine" : scope === "project" ? `project:${PROJECT}` : `role:${PROJECT}:builder`;
+  const holder = projectView(PROJECT).scopes.find(entry => entry.active.some(rule => rule.id === storedId));
+  expect(holder?.scope).toBe(expectedScope);
+  expect(holder!.active.find(entry => entry.id === storedId)).toMatchObject({ rule, state: "active" });
+  expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ ruleIds: [storedId] });
+});
+
+test.each(REFUSED_LESSONS)("%s: stage MCP refusal preserves the fresh closing request and stores no rule", async (_id, rule, scope, code) => {
+  const record = pipeline();
+  const service = serviceAs("conversation_fix", false, record);
+  expect(await service.callTool("stage_report", { clientRequestId: `refusal-report-${_id}`, verdict: "pass" })).toMatchObject({ ok: true, lessonRequest: expect.any(Array) });
+  const before = projectView(PROJECT).scopes.flatMap(entry => [...entry.active, ...entry.left]).map(entry => entry.id).sort();
+  const refusal = await service.callTool("leave_lesson", {
+    clientRequestId: `refusal-answer-${_id}`, lesson: { scope, rule, why: "The first attempt failed." },
+  });
+  expect(refusal).toMatchObject({ ok: false, details: { code } });
+  expect(lessonRequest(record.id, "fix", 1)).toBeTruthy();
+  expect(projectView(PROJECT).scopes.flatMap(entry => [...entry.active, ...entry.left]).map(entry => entry.id).sort()).toEqual(before);
 });

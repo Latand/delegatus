@@ -467,7 +467,6 @@ export function describeMcpCall(
       kill: ["mcp.verb.killing", "mcp.call.conversation.kill"],
       resume: ["mcp.verb.resuming", "mcp.call.conversation.resume"],
       compact: ["mcp.verb.compacting", "mcp.call.conversation.compact"],
-      "dialog-key": ["mcp.verb.answeringDialog", "mcp.call.conversation.dialogKey"],
       permission: ["mcp.verb.answeringPermission", "mcp.call.conversation.permission"],
       archive: ["mcp.verb.archiving", "mcp.call.conversation.archive"],
       unarchive: ["mcp.verb.unarchiving", "mcp.call.conversation.unarchive"],
@@ -608,7 +607,7 @@ export function describeMcpCall(
   }
 
   if (toolName === "dismiss_attention") {
-    if (args.target === undefined) return { icon: "task", verb: t("mcp.verb.reading"), title: t("mcp.call.waitingForYou"), subtitle: replaySubtitle(result, `${typeof result.count === "number" ? result.count : 0} rows · ${typeof result.staleCount === "number" ? result.staleCount : 0} with stale evidence`), links: [] };
+    if (args.target === undefined) return { icon: "task", verb: t("mcp.verb.reading"), title: t("mcp.call.waitingForYou"), subtitle: replaySubtitle(result, `${typeof result.rowCount === "number" ? result.rowCount : typeof result.count === "number" ? result.count : 0} rows · ${typeof result.staleCount === "number" ? result.staleCount : 0} with stale evidence`), links: [] };
     /* A needs-you flag cleared off the operator's board, or brought back: what
        kind of thing, and whether anything actually moved. */
     const target = record(args.target);

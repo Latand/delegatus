@@ -13,6 +13,27 @@ import { RegistryMutationRetryLimitError, SqliteAgentRegistryStore } from "./sql
 
 const CHILD = path.join(import.meta.dir, "registry.sqliteChild.ts");
 
+test("a single alias decision sees one generation across a peer commit and the next decision sees the new chain", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-seat-alias-"));
+  const filename = path.join(directory, "registry.json");
+  const reader = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  const writer = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    writer.agentStateWrite(file => { file.conversationAliases.conversation_old = "conversation_current"; });
+    reader.withConversationAliases(resolve => {
+      expect(resolve("conversation_old")).toBe("conversation_current");
+      writer.agentStateWrite(file => { file.conversationAliases.conversation_current = "conversation_next"; });
+      expect(resolve("conversation_old")).toBe("conversation_current");
+      expect(resolve("conversation_current")).toBe("conversation_current");
+    });
+    expect(reader.withConversationAliases(resolve => resolve("conversation_old"))).toBe("conversation_next");
+  } finally {
+    writer.close();
+    reader.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("compaction preserves unverified delivery evidence and blocks exact-key replay after reopen", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-owner-compaction-"));
   const filename = path.join(directory, "registry.json");
@@ -40,6 +61,41 @@ test("compaction preserves unverified delivery evidence and blocks exact-key rep
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("native caller snapshot marks a completed host lookup over the candidate cap as hard evidence incomplete", async () => {
+  if (process.platform !== "linux") return;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-native-host-cap-"));
+  const artifact = path.join(directory, `${crypto.randomUUID()}.jsonl`);
+  fs.writeFileSync(artifact, "{}");
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const conversation = registry.ensureConversation("claude", artifact, "default");
+    const sessionId = conversation.generations[0]!.id;
+    const host = {
+      kind: "codex-app-server" as const, endpoint: "stdio:native-cap",
+      process: { pid: 71, startIdentity: "native-cap-process" }, eventCursor: 0,
+      protocolVersion: "v2", writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+    };
+    for (let index = 0; index < 257; index++) {
+      registry.upsert({
+        key: { engine: "codex", sessionId: `native-cap-${index}` }, artifactPath: artifact, cwd: directory,
+        accountId: "default", launchProfile: emptyLaunchProfile({ cwd: directory }), status: "unhosted",
+        host: null, structuredHost: host, claimEpoch: 0, claimOwner: null, pendingAction: null,
+      });
+    }
+    await registry.prepareNativeCallerArtifacts();
+    const snapshot = registry.mcpNativeCallerSnapshot(sessionId, null);
+    const rows = snapshot?.snapshot;
+    if (!rows || !("nativeHostsLookupLimitExceeded" in rows)) {
+      throw new Error("expected the SQLite native caller snapshot shape");
+    }
+    expect(rows.nativeHostsLookupLimitExceeded).toBeTrue();
+    expect(rows.nativeHostsIncomplete).toBeUndefined();
+  } finally {
+    registry.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("lazy owner enumeration retains loaded, modified, inserted and deleted transaction rows", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-owner-enumeration-"));
@@ -126,6 +182,63 @@ test("a keyed SQLite mutation reads only the targeted row payload", () => {
 
   expect(receiptPayloadReads).toBe(1);
   expect(store.snapshot().file.receipts["row-read-1000"]?.error).toBe("updated");
+});
+
+test("cwd protection lookup uses its index and reads only matching rows as unrelated registry rows grow", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-registry-cwd-index-"));
+  const filename = path.join(directory, "agent-registry.json"), sqliteFilename = path.join(directory, "agent-registry.sqlite");
+  const seed = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename });
+  for (let index = 0; index < 400; index++) {
+    seed.upsert({ key: { engine: "codex", sessionId: `cwd-unrelated-${String(index).padStart(4, "0")}` },
+      artifactPath: path.join(directory, `conversation-${index}.jsonl`), cwd: `/unrelated/${index}`, accountId: null,
+      status: "live", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null, structuredHost: null });
+  }
+  seed.upsert({ key: { engine: "codex", sessionId: "cwd-index-target" }, artifactPath: path.join(directory, "target.jsonl"),
+    cwd: "/worktree/target/child", accountId: null, status: "live", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null, structuredHost: null });
+  const initialSnapshot = seed.snapshot();
+  seed.close();
+  const reads = new Map<string, number>();
+  const queries = new Map<string, { sql: string; bindings: readonly (string | null)[] }>();
+  const onWorktreeProtectionQuery = (collection: "entries" | "conversations", sql: string, bindings: readonly (string | null)[]) => {
+    if (bindings.length) queries.set(collection, { sql, bindings });
+  };
+  let store = new SqliteAgentRegistryStore(sqliteFilename, { initialSnapshot, normalize: normalizeRegistry,
+    onRowPayloadRead: (collection, count) => reads.set(collection, (reads.get(collection) ?? 0) + count), onWorktreeProtectionQuery });
+  const scratchNamespaces = ["/worktree/target", "/stage-config/target"];
+  try {
+    reads.clear();
+    const snapshot = store.worktreeProtectionSnapshot(scratchNamespaces);
+    expect(Object.values(snapshot.entries)).toHaveLength(1);
+    expect(reads.get("entries")).toBeLessThanOrEqual(1);
+    expect(reads.get("conversations") ?? 0).toBe(0);
+    await store.prepareWorktreeProtectionIndexes();
+    reads.clear();
+    expect(Object.values(store.worktreeProtectionSnapshot([]).entries)).toHaveLength(0);
+    expect(reads.get("entries") ?? 0).toBe(0);
+    store.close();
+    const existingDb = new Database(sqliteFilename, { readwrite: true });
+    existingDb.exec("DROP INDEX registry_entries_cwd; DROP INDEX registry_conversations_launch_cwd; "
+      + "DROP INDEX registry_archive_entries_cwd; DROP INDEX registry_archive_conversations_launch_cwd");
+    existingDb.close();
+    store = new SqliteAgentRegistryStore(sqliteFilename, { initialSnapshot, normalize: normalizeRegistry,
+      onRowPayloadRead: (collection, count) => reads.set(collection, (reads.get(collection) ?? 0) + count), onWorktreeProtectionQuery });
+    reads.clear();
+    expect(Object.values(store.worktreeProtectionSnapshot(scratchNamespaces).entries)).toHaveLength(1);
+    expect(reads.get("entries")).toBeLessThanOrEqual(1);
+    await store.prepareWorktreeProtectionIndexes();
+
+    const db = new Database(sqliteFilename, { readonly: true });
+    try {
+      const entryLookup = queries.get("entries")!;
+      const plan = db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${entryLookup.sql}`).all(...entryLookup.bindings);
+      expect(plan.some(row => row.detail.includes("registry_entries_cwd") && row.detail.includes("<expr>")), JSON.stringify(plan)).toBeTrue();
+      const conversationLookup = queries.get("conversations")!;
+      const conversationPlan = db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${conversationLookup.sql}`).all(...conversationLookup.bindings);
+      expect(conversationPlan.some(row => row.detail.includes("registry_conversations_launch_cwd") && row.detail.includes("<expr>")), JSON.stringify(conversationPlan)).toBeTrue();
+      expect(conversationPlan.some(row => row.detail.includes("registry_archive_conversations_launch_cwd") && row.detail.includes("<expr>")), JSON.stringify(conversationPlan)).toBeTrue();
+      expect(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='index' AND name='registry_entries_cwd'").get()).toBeTruthy();
+    } finally { db.close(); }
+  } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("a compact spawn lookup reads only requested receipts and their alias chain", () => {

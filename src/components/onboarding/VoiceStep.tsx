@@ -112,13 +112,16 @@ function KeyArea({ provider, option }: { provider: LiveProvider; option: Transcr
   );
 }
 
-export function VoiceStep({ onSkip, onGoEngines }: {
+export function VoiceStep({ onSkip, onGoEngines, framed = true }: {
   /** In the guide: "Keep the local default" marks the step skipped and moves on.
    *  Offered only while local is selected: a pick of another backend is saved at
    *  once, so the label would promise what the press no longer does. */
   onSkip?: () => void;
   /** In the guide: the ChatGPT row's "sign in to Codex first" points at step 1. */
   onGoEngines?: () => void;
+  /** The choices in their bordered list. Settings' Dictation section draws no box inside its surface, only the dividers,
+      with the choices' words in line with the page's own. */
+  framed?: boolean;
 }) {
   const { t } = useLocale();
   const [info, setInfo] = useState<TranscribeBackendInfo | null>(null);
@@ -202,7 +205,7 @@ export function VoiceStep({ onSkip, onGoEngines }: {
           {t("onboarding.voice.locked")}
         </p>
       ) : null}
-      <div role="radiogroup" aria-label={t("onboarding.voice.heading")} className="flex flex-col overflow-hidden rounded-[12px] border border-border">
+      <div role="radiogroup" aria-label={t("onboarding.voice.heading")} className={`flex flex-col overflow-hidden ${framed ? "rounded-[12px] border border-border" : "-mx-3"}`}>
         {ORDER.map((id) => {
           const option = optionOf(id);
           const selected = info.backend === id;
@@ -233,7 +236,7 @@ export function VoiceStep({ onSkip, onGoEngines }: {
               : null;
           return (
             <div key={id} data-voice-backend={id} data-selected={selected ? "" : undefined} className={`flex flex-col gap-2 border-b border-border px-3 py-2.5 last:border-b-0 ${selected ? "bg-accent-soft/40" : "bg-card"}`}>
-              <label className={`flex min-h-6 items-start gap-2.5 max-sm:min-h-9 ${info.lockedByEnv || keyless ? "cursor-default" : "cursor-pointer"}`}>
+              <label className={`flex min-h-6 items-start gap-2.5 max-sm:min-h-9 settings-sheet:min-h-11 ${info.lockedByEnv || keyless ? "cursor-default" : "cursor-pointer"}`}>
                 <input
                   type="radio"
                   name="onboarding-voice-backend"

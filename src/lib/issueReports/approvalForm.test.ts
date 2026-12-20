@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { PrototypeDecision, PrototypeReviewRound } from "@/lib/prototypeReview/types";
 
-import { ISSUE_REPORT_QUESTION_ID, issueReportApprovalForm, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "./approvalForm";
+import { ISSUE_REPORT_CHOICES, ISSUE_REPORT_QUESTION_ID, issueReportApprovalForm, issueReportApprovalReplies, issueReportChosenLabel, issueReportDecisionApproves, issueReportFixReplies, issueReportFixRequested, issueReportFormLanguage, issueReportOptionDigest, issueReportOptions } from "./approvalForm";
 
 /*
  * #2518: the operator approves one bug report in a decision form. The form
@@ -37,9 +37,78 @@ test("the approving option carries the whole digest, in either language", () => 
     expect(question).toMatchObject({ id: ISSUE_REPORT_QUESTION_ID, other: true });
     expect(question!.text).toContain(PREVIEW.title);
     expect(question!.options[0]).toEqual({ label: replies[language], recommended: true });
+    expect(question!.options[1]!.label).toBe(issueReportFixReplies(PREVIEW.digest)[language]);
     expect(question!.options.filter((option) => option.recommended)).toHaveLength(1);
-    expect(question!.options).toHaveLength(3);
+    expect(question!.options).toHaveLength(5);
   }
+});
+
+test("the seat's recommendation marks exactly its option, and each recommended form is still this preview's form", () => {
+  const LONGEST = { digest: PREVIEW.digest, title: "t".repeat(160) };
+  for (const language of ["en", "uk"] as const) {
+    const expected = { publish: 0, "publish-and-fix": 1, "fix-locally": 2, decline: 4 } as const;
+    for (const choice of ISSUE_REPORT_CHOICES) {
+      const form = issueReportApprovalForm(PREVIEW, language, choice);
+      const options = form.questions[0]!.options;
+      expect(options.flatMap((option, index) => option.recommended ? [index] : [])).toEqual([expected[choice]]);
+      /* Only the recommendation moves: the labels and their order stay. */
+      expect(options.map((option) => option.label)).toEqual(issueReportApprovalForm(PREVIEW, language).questions[0]!.options.map((option) => option.label));
+      expect(issueReportFormLanguage(round(form), PREVIEW)).toBe(language);
+      expect(issueReportFormLanguage(round(form), OTHER)).toBeNull();
+    }
+    /* The longest title a preview accepts still fits the form's bounds. */
+    const [question] = issueReportApprovalForm(LONGEST, language).questions;
+    expect([...question!.text].length).toBeLessThanOrEqual(300);
+    for (const option of question!.options) expect([...option.label].length).toBeLessThanOrEqual(120);
+  }
+});
+
+test("both publishing options name the report, and only the fix option asks for the fix", () => {
+  for (const language of ["en", "uk"] as const) {
+    const [publish, fix, local, edit, decline] = issueReportApprovalForm(PREVIEW, language).questions[0]!.options.map((option) => option.label);
+    expect(issueReportOptionDigest(publish)).toBe(PREVIEW.digest);
+    expect(issueReportOptionDigest(fix)).toBe(PREVIEW.digest);
+    for (const label of [local, edit, decline]) expect(issueReportOptionDigest(label)).toBeUndefined();
+    expect(issueReportFixRequested(fix)).toBe(true);
+    for (const label of [publish, local, edit, decline, undefined]) expect(issueReportFixRequested(label)).toBe(false);
+  }
+  /* A label that only resembles the fix option names nothing. */
+  expect(issueReportOptionDigest(`Yes, publish report ${PREVIEW.digest} and open a fix PR now`)).toBeUndefined();
+});
+
+test("with its options, a person's choice of either publishing option approves; the other choices never do", () => {
+  const form = issueReportApprovalForm(PREVIEW, "en", "publish-and-fix");
+  const options = issueReportOptions(form);
+  expect(issueReportDecisionApproves(decision({}, [0]), ISSUE_REPORT_QUESTION_ID, options)).toBe(true);
+  expect(issueReportDecisionApproves(decision({}, [1]), ISSUE_REPORT_QUESTION_ID, options)).toBe(true);
+  for (const index of [2, 3, 4]) expect(issueReportDecisionApproves(decision({}, [index]), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  expect(issueReportDecisionApproves(decision({}, [0, 1]), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  expect(issueReportDecisionApproves(decision({ decidedBy: { kind: "agent", conversationId: "conversation_seat" } }, [1]), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  expect(issueReportDecisionApproves(decision({ skipped: true }, [1]), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  expect(issueReportDecisionApproves(decision({}, [1], { customText: "fix it later" }), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  /* Without the options only the first option approves, as other forms reusing the check expect. */
+  expect(issueReportDecisionApproves(decision({}, [1]))).toBe(false);
+  /* The chosen label is what the publication records. */
+  expect(issueReportChosenLabel({ ...form, decision: decision({}, [1]) })).toBe(issueReportFixReplies(PREVIEW.digest).en);
+  expect(issueReportChosenLabel({ ...form, decision: decision({}, [0, 1]) })).toBeUndefined();
+});
+
+test("a form asked before the fix options existed still publishes on its first option, and its second option never approves", () => {
+  const uk = "uk" as const;
+  const legacy = { title: "Publish the bug report?", questions: [{
+    id: ISSUE_REPORT_QUESTION_ID, other: true,
+    text: `File the report «${PREVIEW.title}» exactly as previewed in chat as a public issue in the Delegatus repository?`,
+    options: [{ label: issueReportApprovalReplies(PREVIEW.digest).en, recommended: true }, { label: "No, change the text first" }, { label: "No, do not publish it" }],
+  }] };
+  expect(issueReportFormLanguage(round(legacy), PREVIEW)).toBe("en");
+  const options = issueReportOptions(legacy);
+  expect(issueReportDecisionApproves(decision({}, [0]), ISSUE_REPORT_QUESTION_ID, options)).toBe(true);
+  expect(issueReportDecisionApproves(decision({}, [1]), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  expect(issueReportDecisionApproves(decision({}, [2]), ISSUE_REPORT_QUESTION_ID, options)).toBe(false);
+  /* Recommending a later option of the old form makes it another form. */
+  const moved = { ...legacy, questions: [{ ...legacy.questions[0]!, options: legacy.questions[0]!.options.map((option, index) => ({ label: option.label, ...(index === 2 ? { recommended: true } : {}) })) }] };
+  expect(issueReportFormLanguage(round(moved), PREVIEW)).toBeNull();
+  expect(issueReportFormLanguage(round(issueReportApprovalForm(PREVIEW, uk)), PREVIEW)).toBe(uk);
 });
 
 test("a round is this preview's form only when it asks exactly that form", () => {

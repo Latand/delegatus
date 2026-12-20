@@ -1,3 +1,4 @@
+import { isLegatusProject } from "./serviceProject";
 import { projectAliasStore, projectRemoteStore, worktreeMapStore, readProjectDocument } from "./persistence";
 import fs from "node:fs";
 
@@ -63,21 +64,38 @@ function withRecoveredAliases(legacy: ProjectAliasSnapshot): ProjectAliasSnapsho
 }
 
 function resolveAlias(project: string, aliases: Readonly<Record<string, string>>): string {
+  if (isLegatusProject(project)) return project;
   let current = project;
   const seen = new Set<string>();
   while (Object.hasOwn(aliases, current) && aliases[current] && !seen.has(current)) {
+    const target = aliases[current]!;
+    if (isLegatusProject(target)) break;
     seen.add(current);
-    current = aliases[current]!;
+    current = target;
   }
   return seen.has(current) ? project : current;
 }
 
+const aliasScope = globalThis as typeof globalThis & { __delegatusSynchronousAliasSnapshotV1?: ProjectAliasSnapshot };
+
+/** A synchronous leased operation already pins the alias revision in SQLite.
+ * Predicates in that operation reuse its snapshot without probing the database
+ * and WAL for each row. The scope is restored before any asynchronous work. */
+export function withProjectAliasSnapshot<R>(snapshot: ProjectAliasSnapshot, operation: () => R): R {
+  const previous = aliasScope.__delegatusSynchronousAliasSnapshotV1;
+  aliasScope.__delegatusSynchronousAliasSnapshotV1 = snapshot;
+  try { return operation(); }
+  finally { aliasScope.__delegatusSynchronousAliasSnapshotV1 = previous; }
+}
+
 export function canonicalProject(project: string): string {
-  return resolveAlias(project, readSnapshot().aliases);
+  if (isLegatusProject(project)) return project;
+  return resolveAlias(project, (aliasScope.__delegatusSynchronousAliasSnapshotV1 ?? readSnapshot()).aliases);
 }
 
 /** Canonical key and its predecessors, resolved against one durable snapshot. */
 export function projectAliasKeys(project: string): string[] {
+  if (isLegatusProject(project)) return [project];
   const { aliases } = readSnapshot();
   const current = resolveAlias(project, aliases);
   return [current, ...Object.keys(aliases).filter(key => key !== current && resolveAlias(key, aliases) === current)];
@@ -277,7 +295,7 @@ function mergeRegistrations(
     const source = registration.source.trim();
     const target = resolveAlias(registration.target.trim(), aliases);
     const displayName = registration.displayName.trim();
-    if (!source || !target || !displayName) return null;
+    if (!source || !target || !displayName || isLegatusProject(source) || isLegatusProject(target)) return null;
     const held = aliases[source] ? resolveAlias(aliases[source]!, aliases) : null;
     if (held && held !== target) return null;
     if (source !== target) aliases[source] = target;

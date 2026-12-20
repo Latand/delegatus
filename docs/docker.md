@@ -28,11 +28,11 @@ ownership model: the `runtime-host` profile owns the stable listener, journal,
 deployment coordinator, and socket configured below. CLI supervision does not
 change this profile.
 
-The Docker image is built on Node 22, pins Bun 1.4.0, and builds the Next.js app inside the image from a clean environment. The Viewer and the runtime host both run under that Bun, installed in the image as `bun-container`. It keeps the viewer host-coupled by design: Compose uses the host network, host PID namespace, privileged `nsenter` shims, the runtime user's home tree, and the host tmux socket.
+The Docker image is built on Node 22, pins Bun 1.4.0, and builds the Next.js app inside the image from a clean environment. The Viewer and the runtime host both run under that Bun, installed in the image as `bun-container`. It keeps the viewer host-coupled by design: Compose uses the host network, host PID namespace, privileged `nsenter` shims, and the runtime user's home tree.
 
 Runtime tools are split by coupling. The image owns stable runtimes: Node 22, Bun 1.4.0 (`bun-container`), Git, GitHub CLI, OpenSSH client, curl, CA certificates, Python 3, util-linux, and a faster-whisper venv at `/opt/llv-whisper-venv`. Compose mounts the full host home at its original path, so SSH keys, Git config, GitHub CLI auth, Claude/Codex state, app cache, Hugging Face cache, and workspace roots line up with host paths.
 
-Host developer CLIs run through `nsenter` shims in `/usr/local/bin`, ahead of mounted user bins in `PATH`. The shims enter the host mount, PID and cgroup namespaces, use the caller uid/gid, preserve host-visible cwd values, and fall back to `$HOME` for container-only paths such as `/app`. They execute the exact host paths: `claude`, `codex`, `copilot`, and `bun` from `$HOME/.bun/bin`; `uv` from `$HOME/.local/bin`; `just`, `tmux` and `tailscale` from `/usr/bin`. A `docker` wrapper enters the host namespaces the same way and runs `/usr/bin/docker`. `LLV_DOCKER_NSENTER_SHIMS=1` also makes direct Claude/Codex resolver calls, and the Setup guide's phone step, choose `/usr/local/bin` shims. The image contains the app, Node dependencies, the local transcription helper script, and the prebuilt `.next` output.
+Host developer CLIs run through `nsenter` shims in `/usr/local/bin`, ahead of mounted user bins in `PATH`. The shims enter the host mount, PID and cgroup namespaces, use the caller uid/gid, preserve host-visible cwd values, and fall back to `$HOME` for container-only paths such as `/app`. They execute the exact host paths: `claude`, `codex`, `copilot`, and `bun` from `$HOME/.bun/bin`; `uv` from `$HOME/.local/bin`; `just` and `tailscale` from `/usr/bin`. A `docker` wrapper enters the host namespaces the same way and runs `/usr/bin/docker`. `LLV_DOCKER_NSENTER_SHIMS=1` also makes direct Claude/Codex resolver calls, and the Setup guide's phone step, choose `/usr/local/bin` shims. The image contains the app, Node dependencies, the local transcription helper script, and the prebuilt `.next` output.
 
 Managed agent launches establish their signal boundary after this host
 transition and UID/GID drop, where the host supports it: `bwrap`, Python 3,
@@ -40,7 +40,7 @@ util-linux, unprivileged user namespaces and a systemd user manager with
 delegated cpu, memory and pids controllers. Each launch checks the actual
 service context. Where the boundary cannot be established, the engine launches
 without it and the launch reports the boundary off with the cause. Docker and
-the shared tmux server stay reachable from a boundary, as does the systemd user
+a tmux server of the same user stay reachable from a boundary, as does the systemd user
 manager. The launcher is copied into a cache beneath the mounted home, so the
 host executes the same policy as the Viewer release. Its receipt and scratch
 stay beneath the mounted home, which both sides see: in a stage's scratch, or
@@ -198,19 +198,34 @@ one container it will stop. It also states what it never stops: Viewer release
 containers, the structured and engine hosts inside them, and every live agent
 session, pipeline, and orchestrator they own.
 
-Read the plan, then choose how far to go:
+The plan lists changed environment keys and keeps their values private. It
+compares the predecessor with the current service file and the candidate
+image's defaults. If the image needs building, the plan marks that comparison
+as pending and prints the final list before staging.
+
+Bootstrap uses the env file recorded by the install. A recorded relative path
+resolves against the original Compose project directory, including when the
+bootstrap runs from another checkout. Set `DELEGATUS_ENV_FILE` or
+`LLV_ENV_FILE` to select another file for the successor. An explicit selection
+must exist. The default `service.env` remains optional on a fresh install.
+
+The successor keeps the install's telemetry overrides, transcription backend,
+and deployment settings. Removing a file setting restores the candidate image
+default when one exists. Bootstrap checks that the effective socket and fence
+still match the serving host before staging.
 
 ```bash
-bun scripts/bootstrap-runtime-host.ts --stage      # build and stage; stop nothing
-bun scripts/bootstrap-runtime-host.ts --hand-over  # also stop the predecessor
+bun scripts/bootstrap-runtime-host.ts <sha> --stage
+bun scripts/bootstrap-runtime-host.ts <sha> --hand-over
 ```
 
-`--stage` builds the image from a clean canonical worktree and creates the
-successor container. The successor is *parked* on the singleton fence — it
-waits there with no deadline, so it neither times out nor restart-loops — while
-the predecessor keeps serving and the durable release record is repointed.
-Nothing is stopped and there is no window to beat: the hand-over can follow
-minutes or hours later and resumes that same container.
+`--stage` builds the image from a clean canonical worktree and parks the
+successor on the singleton fence. The predecessor continues serving until
+hand-over. If the service file changes after staging, hand-over reports the
+differing keys. Run `--stage` again with the same revision to replace the
+parked successor, then run `--hand-over`. Staging verifies the container's
+generation, predecessor label and fence ownership before replacing it. An
+interrupted replacement can be retried with the same command.
 
 A successor staged by a *deployment* keeps the bounded #518 wait instead. There
 the predecessor has already been asked to exit, so a bound on the wait is what
@@ -222,11 +237,35 @@ the length of that exit; the run waits for the fence and names what it saw if
 it never arrives. A managed predecessor remains stopped as the bounded rollback
 target after the successor proves its startup and framed serving evidence.
 
-After a host-only bootstrap the runtime host runs a newer revision than the
-published Viewer release, so its boot-time MCP reconcile logs
-`runtime-host MCP revision differs from the active Viewer release` and leaves
-the published runtime unchanged. That is expected; the next successful
-`scripts/rebuild.sh` brings the Viewer release up to the same revision.
+A controller ahead of the active Viewer logs
+`runtime-host MCP revision differs from the active Viewer release` during
+boot-time MCP reconciliation. The published MCP runtime stays with the Viewer.
+
+When a controller fix must promote an exact Viewer revision, use this sequence
+from the authorized installation host:
+
+1. Plan the reviewed controller SHA with `bun scripts/bootstrap-runtime-host.ts <fixed-sha>`.
+   Run the same command with `--hand-over`. Record the serving generation,
+   image, container and framed listener proof for the fixed controller.
+2. Submit the exact Viewer SHA through the approved deployment entry point.
+   Wait for terminal `succeeded` on that deployment. Its host succession
+   installs the controller from the candidate image. Verify that generation's
+   serving proof and record the active Viewer target, image ID and managed MCP
+   release ID, revision and artifact digest from the promoted health evidence.
+3. Render `bun scripts/rollback-runtime-host.ts`. Verify that no deployment
+   or host handover is active, the plan's active generation is the exact
+   candidate's controller and the stopped retained generation matches the
+   fixed controller recorded in step 1. With those identities still current,
+   run `bun scripts/rollback-runtime-host.ts --execute`.
+4. Verify the fixed generation owns the singleton fence and answers its framed
+   socket probe. Check the stable Viewer endpoint against the exact candidate
+   container and image and repeat the MCP probe against the recorded managed
+   runtime identity. Completion requires all three serving observations.
+
+Both host-only commands require the installation host's state and Docker
+authority. The Delegatus deploy grant exposes `deploy_exact_sha` and
+`deployment_status` for step 2. It has no host-only bootstrap or rollback
+operation. The installation's authorized host operator owns steps 1 and 3.
 
 The Compose `viewer` service exists only for the one-time listener migration. Its
 `legacy-viewer-migration` profile and `LLV_ALLOW_LEGACY_VIEWER=1` launch grant
@@ -436,8 +475,7 @@ file is still in `~/.config/systemd/user`, the `delegatus` CLI prints this
 migration at start and then starts as usual; it never stops a unit itself.
 
 Stopping `agent-log-viewer-legacy-tmux.service` ends every tmux session it
-hosts, so finish the agents in those panes first. Then stop and remove the
-units:
+hosts; no current release runs agents there. Stop and remove the units:
 
 ```bash
 systemctl --user disable --now agent-log-viewer.service agent-log-viewer-legacy-tmux.service
@@ -449,22 +487,6 @@ Then start Delegatus any current way (see
 [Choose how to install](guide/getting-started.md#choose-how-to-install)), or
 follow [Production instance](#production-instance) for a long-running Docker
 service.
-
-## Attach to a Viewer pane
-
-Use the attach command Delegatus copies for a live pane. It includes the configured endpoint and the pane's current display target. For example:
-
-```bash
-TMUX_TMPDIR='/tmp' tmux attach-session -t 'agents:2.0'
-```
-
-For an observation-only terminal, use the read-only form:
-
-```bash
-TMUX_TMPDIR='/tmp' tmux attach-session -r -t 'agents:2.0'
-```
-
-Detach with `Ctrl-b d`; the pane and its agent continue running. The endpoint prefix is required because an unqualified `tmux attach-session` can select another tmux server. If the Viewer reports that the pane changed or the tmux server restarted, refresh the page and copy a newly resolved command. Window renumbering is handled when the command is copied.
 
 ## Test instance
 
@@ -497,11 +519,10 @@ This gives the scanner and spawn validation the same paths the host service sees
 
 Additional runtime mounts keep host sockets and evidence reachable:
 
-- `/tmp/tmux-1000`
 - `/tmp/claude-1000`
 - `/var/tmp`, read-only, where agents on the host render evidence
 
-If the host uid differs, run with `DELEGATUS_UID` and `DELEGATUS_GID` set (`LLV_UID` and `LLV_GID` are accepted) and make sure the matching `/tmp/tmux-$DELEGATUS_UID` and `/tmp/claude-$DELEGATUS_UID` paths exist.
+If the host uid differs, run with `DELEGATUS_UID` and `DELEGATUS_GID` set (`LLV_UID` and `LLV_GID` are accepted) and make sure the matching `/tmp/claude-$DELEGATUS_UID` path exists.
 
 ## Agent memory limits
 
@@ -520,3 +541,18 @@ score of at least 500; the container restart policy still handles a dead core.
 drop-in needed by an existing host user-service install is in
 [Agent memory](guide/operations.md#agent-memory-and-cpu); the
 [agent memory design](design/agent-memory-isolation.md) has the reasoning.
+
+### Managed release disk retention
+
+The runtime host builds release and gate images with a private Buildx
+docker-container builder for the install. After the promoted Viewer passes
+health checks, retention asks BuildKit to trim unused cache last accessed
+before the successful build started. Set `LLV_RELEASE_BUILD_CACHE_BYTES` in
+the runtime host service environment to change the 8 GiB cache target. Zero
+removes all eligible records. Records used by the latest build can exceed
+the target. The default builder's pre-upgrade cache remains visible in the
+system disk report.
+
+Retention removes older deployment and gate tags linked to local deployment
+directories. The current and rollback image IDs and tags are protected.
+The latest result is in `state/deployments/docker-retention.json`.

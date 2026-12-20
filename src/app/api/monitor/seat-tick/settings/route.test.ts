@@ -1,5 +1,5 @@
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
-import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -36,16 +36,20 @@ const RESTORE = {
   LLV_SEAT_TICK_STATE_FILE: process.env.LLV_SEAT_TICK_STATE_FILE,
   LLV_SEAT_TICK_AUDIT_FILE: process.env.LLV_SEAT_TICK_AUDIT_FILE,
   LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET,
+  DELEGATUS_RUNTIME_HOST_SOCKET: process.env.DELEGATUS_RUNTIME_HOST_SOCKET,
   LLV_CODEX_HOME: process.env.LLV_CODEX_HOME,
+  DELEGATUS_CODEX_HOME: process.env.DELEGATUS_CODEX_HOME,
+  CODEX_HOME: process.env.CODEX_HOME,
 };
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 process.env.HOME = SANDBOX;
 process.env.XDG_CONFIG_HOME = path.join(SANDBOX, "config");
 process.env.TMPDIR = path.join(SANDBOX, "tmp");
-process.env.LLV_CODEX_HOME = path.join(SANDBOX, "codex");
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = path.join(SANDBOX, "codex");
 /* A Viewer-spawned session inherits the live runtime host's socket; nothing
    here may reach outside this process. */
 delete process.env.LLV_RUNTIME_HOST_SOCKET;
+delete process.env.DELEGATUS_RUNTIME_HOST_SOCKET;
 fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
 
@@ -55,11 +59,11 @@ const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { appendSeatTickRecord } = await import("@/lib/monitor/journalStore");
 const { readSeatTickSettings, readSeatTickSettingsFile, writeSeatTickSettings, SEAT_TICK_PROMPT_LIMIT, SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES } = await import("@/lib/monitor/seatTickSettings");
-const { readStateCollectionRevision } = await import("@/lib/state/sqliteStateStore");
+const { readStateCollectionRevision, readStateCollectionRows } = await import("@/lib/state/sqliteStateStore");
 const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
 const { emptySeatTickState } = await import("@/lib/monitor/types");
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
-import type { SeatTickRunRecord } from "@/lib/monitor/types";
+import type { SeatTickProjectState, SeatTickRunRecord } from "@/lib/monitor/types";
 
 const PROJECT = "viewer";
 /** A 43-character capability is the only shape the resolver is asked about. */
@@ -129,6 +133,101 @@ test("Turbo cannot be enabled by an anonymous script even without paid credits",
   expectNothingStored();
 });
 
+test("episode-linked Turbo follows the authorized settings route through extension and exact expiry", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  const script = { host: browser.host, "content-type": "application/json" };
+  setSystemTime(new Date(start));
+  const initial = { project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } };
+  expect((await put(initial, script)).status).toBe(403);
+  expectNothingStored();
+
+  const enabled = await put(initial);
+  expect(enabled.status).toBe(200);
+  expect((await enabled.json()).turbo).toMatchObject({
+    active: true, episode: { startedAt: start, until: "2026-10-23T18:00:00.000Z",
+      autonomyEpisode: { project: PROJECT, startedAt: start }, credits: { approved: false } },
+  });
+
+  const summary = async () => (await get(`?project=${PROJECT}&view=summary`)).json();
+  const extension = { project: PROJECT, autonomy: { hours: 8 } };
+  setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+  expect((await put(extension, script)).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({
+    autonomy: { until: "2026-10-23T19:00:00.000Z" }, turbo: { until: "2026-10-23T18:00:00.000Z" },
+  });
+  setSystemTime(new Date("2026-10-23T12:00:00.000Z"));
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: true }, turbo: { active: true } });
+  expect((await put(extension)).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({
+    autonomy: { startedAt: start, until: "2026-10-23T20:00:00.000Z" },
+    turbo: { startedAt: start, until: "2026-10-23T20:00:00.000Z", autonomyEpisode: { startedAt: start } },
+  });
+  setSystemTime(new Date("2026-10-23T19:59:59.999Z"));
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: true }, turbo: { active: true } });
+  setSystemTime(new Date("2026-10-23T20:00:00.000Z"));
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: false }, turbo: { active: false, paid: false } });
+  expect((await put({ project: PROJECT, autonomy: { enabled: true } })).status).toBe(200);
+  expect((await summary()).switchState).toMatchObject({ autonomy: { active: true }, turbo: { active: false } });
+});
+
+test("episode-linked Turbo requires explicit selection to replace a running fixed choice", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, turbo: { enabled: true, hours: "episode" } })).status).toBe(400);
+  expectNothingStored();
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true, hours: 2 } })).status).toBe(200);
+  expect((await put({ project: PROJECT, turbo: { enabled: true } })).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT).turbo?.until).toBe("2026-10-23T12:00:00.000Z");
+  expect(readSeatTickSettings(PROJECT).turbo?.autonomyEpisode).toBeUndefined();
+  expect((await put({ project: PROJECT, turbo: { hours: "episode" } })).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT).turbo).toMatchObject({
+    startedAt: start, until: "2026-10-23T18:00:00.000Z", autonomyEpisode: { project: PROJECT, startedAt: start },
+  });
+
+  expect((await put({ project: PROJECT, turbo: { enabled: false } })).status).toBe(200);
+  expect((await put({ project: PROJECT, turbo: { hours: "episode" } })).status).toBe(400);
+  expect((await put({ project: PROJECT, autonomy: { hours: 10 } })).status).toBe(200);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({ autonomy: { enabled: true }, turbo: { enabled: false, endReason: "turned-off" } });
+});
+
+test("a combined autonomy stop and fixed Turbo edit keeps the running Turbo episode", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } })).status).toBe(200);
+  setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+  const edit = { project: PROJECT, autonomy: { enabled: false }, turbo: { hours: 1 } };
+  expect((await put(edit, { host: browser.host, "content-type": "application/json" })).status).toBe(403);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({ autonomy: { enabled: true }, turbo: { until: "2026-10-23T18:00:00.000Z" } });
+  expect((await put(edit)).status).toBe(200);
+  const saved = readSeatTickSettings(PROJECT);
+  expect(saved).toMatchObject({ autonomy: { enabled: false }, turbo: { enabled: true, startedAt: start, until: "2026-10-23T12:00:00.000Z" } });
+  expect(saved.turbo?.autonomyEpisode).toBeUndefined();
+  expect(saved.turboHistory).toBeUndefined();
+});
+
+test.each(["expired", "turned-off"])("standalone Turbo starts fresh after linked Turbo %s", async reason => {
+  const start = "2026-10-23T10:00:00.000Z";
+  const restart = "2026-10-23T18:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } })).status).toBe(200);
+  if (reason === "turned-off") {
+    setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+    expect((await put({ project: PROJECT, autonomy: { enabled: false } })).status).toBe(200);
+  }
+  setSystemTime(new Date(restart));
+  expect((await put({ project: PROJECT, turbo: { enabled: true } })).status).toBe(200);
+  expect((await put({ project: PROJECT, reason: "Update the wake instructions" })).status).toBe(200);
+  const saved = readSeatTickSettings(PROJECT);
+  expect(saved.turboHistory).toMatchObject([{ startedAt: start, endReason: reason }]);
+  expect(saved.turbo).toMatchObject({ enabled: true, startedAt: restart, until: "2026-10-23T20:00:00.000Z" });
+  expect(saved.turbo?.autonomyEpisode).toBeUndefined();
+  const summary = async () => (await get(`?project=${PROJECT}&view=summary`)).json();
+  setSystemTime(new Date("2026-10-23T19:59:59.999Z"));
+  expect((await summary()).switchState.turbo.active).toBe(true);
+  setSystemTime(new Date("2026-10-23T20:00:00.000Z"));
+  expect((await summary()).switchState.turbo.active).toBe(false);
+});
+
 test.each([{ change: { enabled: false }, active: false }, { change: { credits: false }, active: true }])("Turbo revocation ignores unreadable account bindings: %j", async ({ change, active }) => {
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "turbo-revocation-"));
@@ -157,9 +256,12 @@ test.each([{ change: { enabled: false }, active: false }, { change: { credits: f
 
 test("Turbo operator confirmation stores a separate finite paid approval and off withdraws it", async () => {
   const home = fs.mkdtempSync(path.join(SANDBOX, "turbo-catalog-"));
-  const previous = process.env.LLV_CODEX_HOME;
-  process.env.LLV_CODEX_HOME = home;
+  const previous = process.env.CODEX_HOME!;
+  process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = home;
+  setSystemTime(new Date("2026-10-23T10:00:00.000Z"));
   try {
+    const { listCodexAccounts } = await import("@/lib/accounts/codex");
+    expect(listCodexAccounts(new Set(["default"])).map(account => account.home)).toEqual([home]);
     fs.writeFileSync(path.join(home, "auth.json"), "{}");
     fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.1-sol", service_tiers: [{ id: "priority" }] }] }));
     const response = await put({ project: PROJECT, turbo: { enabled: true, hours: 2, credits: true, creditAccounts: ["default"] } });
@@ -170,8 +272,32 @@ test("Turbo operator confirmation stores a separate finite paid approval and off
     const off = await put({ project: PROJECT, turbo: { enabled: false } });
     expect(off.status).toBe(200);
     expect((await off.json()).turbo).toMatchObject({ active: false, episode: { credits: { approved: false } } });
+
+    const bound = await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true, credits: true, creditAccounts: ["default"] } });
+    expect(bound.status).toBe(200);
+    expect((await bound.json()).turbo).toMatchObject({ active: true, episode: {
+      until: "2026-10-23T18:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
+    } });
+    setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+    const extended = await put({ project: PROJECT, autonomy: { hours: 8 } });
+    expect(extended.status).toBe(200);
+    expect((await extended.json()).turbo).toMatchObject({ active: true, episode: {
+      until: "2026-10-23T19:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
+    } });
+    // Both rollback readers use the stored enable and approval flags.
+    expect(readStateCollectionRows(path.join(path.dirname(settingsFile), "state.sqlite"), "seat_tick_settings"))
+      .toMatchObject([{ value: { turbo: { enabled: false, until: "2026-10-23T19:00:00.000Z", credits: { approved: false } } } }]);
+    const { turboCreditExempt } = await import("@/lib/monitor/turbo");
+    const { readTurboSettings } = await import("@/lib/monitor/seatTickSettings");
+    const capped = readTurboSettings(PROJECT).turbo;
+    expect(turboCreditExempt(capped, "default", Date.parse("2026-10-23T11:59:59.999Z"))).toBe(true);
+    expect(turboCreditExempt(capped, "other", Date.parse("2026-10-23T11:59:59.999Z"))).toBe(false);
+    expect(turboCreditExempt(capped, "default", Date.parse("2026-10-23T12:00:00.000Z"))).toBe(false);
+    setSystemTime(new Date("2026-10-23T12:00:00.000Z"));
+    const summary = await (await get(`?project=${PROJECT}&view=summary`)).json();
+    expect(summary.switchState.turbo).toMatchObject({ active: true, paid: false });
   } finally {
-    if (previous === undefined) delete process.env.LLV_CODEX_HOME; else process.env.LLV_CODEX_HOME = previous;
+    process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = previous;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
@@ -208,6 +334,7 @@ test("HTTP and seat_tick_settings report maintenance paused while wakes are off"
   const tool = await viewerMcpBindings(undefined, undefined, {
     callerAttribution: () => ({ kind: "gateway", conversationId: null }), callerProject: () => PROJECT, authorizedSeats: () => [{ project: PROJECT, conversationId: SEAT_CONVERSATION, path: null }],
   } as never).seat_tick_settings({ clientRequestId: "fixture-paused-maintenance-read", project: PROJECT, verbose: true });
+  if (!http.maintenance) throw new Error("Full settings response omitted maintenance");
   expect(tool.maintenance).toMatchObject(http.maintenance);
 });
 
@@ -373,7 +500,7 @@ test("the module's rules hold verbatim, and a refusal stores nothing", async () 
     [{ project: PROJECT, enabled: false }, "instructions (reason) are required when the tick is disabled or its wake interval changes"],
     [{ project: PROJECT, wakeIntervalMinutes: -5, reason: "why" }, "wakeIntervalMinutes must be a positive number of minutes, or null for the default"],
     [{ project: PROJECT, wakeIntervalMinutes: SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES + 1, reason: "far too long" }, `must be at most ${SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES}`],
-    [{ project: PROJECT, monitorPrompt: "x".repeat(SEAT_TICK_PROMPT_LIMIT + 1) }, `the limit is ${SEAT_TICK_PROMPT_LIMIT}`],
+    [{ project: PROJECT, monitorPrompt: "x".repeat(SEAT_TICK_PROMPT_LIMIT + 1) }, `monitorPrompt must be at most ${SEAT_TICK_PROMPT_LIMIT} UTF-16 code units; actual length is ${SEAT_TICK_PROMPT_LIMIT + 1}`],
     [{ project: PROJECT, enabled: false, reason: "quiet", untilMinutes: 0 }, "untilMinutes must be a positive number of minutes"],
     [{ enabled: false, reason: "no project named" }, "project is required"],
   ] as const;
@@ -468,6 +595,45 @@ test("the actual state is the tick's own record and the journal, with the dispat
   expect(body.lastRun).toMatchObject({ at: "2026-09-18T09:00:00.000Z", verdict: "quiet", detail: "nothing owed" });
   expect(body.lastDelivery).toEqual({ at: "2026-09-18T08:00:00.000Z", outcome: "landed" });
   expect(JSON.stringify(body)).not.toContain("DISPATCH-TOKEN-SENTINEL");
+});
+
+test("only the matching queued operation has a confirmation window on the panel, switch and compact seat poll", async () => {
+  const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+  const { DEFAULT_SEAT_TICK_POLICY } = await import("@/lib/monitor/seatTick");
+  const preparedAt = "2026-09-18T09:00:00.000Z";
+  setSystemTime(new Date("2026-09-18T09:00:27.000Z"));
+  const queued = record(preparedAt, "wake", "queued");
+  const wake = {
+    clientMessageId: queued.delivery!.clientMessageId, conversationId: SEAT_CONVERSATION, seatEpoch: 7,
+    operationId: "operation-sentinel", preparedAt, dispatch: { token: "dispatch-sentinel", state: "returned" as const },
+    commit: { proposal: false, reasons: ["interval" as const], fingerprint: "fp", eventsThrough: 3, children: [] },
+  };
+  const row = { ...emptySeatTickState(), seatEpoch: 7, lastCheckAt: preparedAt, outstandingWake: wake };
+  writeSeatTickState(PROJECT, row);
+  appendSeatTickRecord(queued);
+  const actor = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+  const compact = seatTickSettingsAnswer(PROJECT, false, actor, { summary: true, skipJournal: true });
+  expect(compact.lastRun).toBeNull();
+  expect(compact.lastDelivery).toBeNull();
+  for (const value of [compact, await (await get(`?project=${PROJECT}`)).json(), await (await get(`?project=${PROJECT}&view=summary`)).json()]) {
+    expect(value.state.outstandingWake).toEqual({ preparedAt, dispatch: "returned", confirmingUntil: "2026-09-18T09:05:00.000Z" });
+    expect(JSON.stringify(value)).not.toContain("sentinel");
+    expect(JSON.stringify(value)).not.toContain(wake.clientMessageId);
+  }
+  const deadline = (state: SeatTickProjectState = row, records = [queued], policy: typeof DEFAULT_SEAT_TICK_POLICY | null = DEFAULT_SEAT_TICK_POLICY) =>
+    seatTickSettingsAnswer(PROJECT, false, actor, { summary: true, readState: () => state, records: () => records, policy: () => policy })
+      .state?.outstandingWake?.confirmingUntil;
+  expect(deadline(row, [])).toBeUndefined();
+  expect(deadline(row, [{ ...queued, delivery: { clientMessageId: "other", outcome: "queued" } }])).toBeUndefined();
+  expect(deadline(row, [queued, record(preparedAt, "uncertain", "uncertain")])).toBeUndefined();
+  expect(deadline(row, [record(preparedAt, "uncertain", "uncertain"), queued])).toBeUndefined();
+  expect(deadline(row, [record(preparedAt, "wake", "failed")])).toBeUndefined();
+  expect(deadline({ ...row, outstandingWake: { ...wake, dispatch: { ...wake.dispatch, uncertain: true } } })).toBeUndefined();
+  expect(deadline(row, [queued], null)).toBeUndefined();
+  expect(deadline(row, [queued], { ...DEFAULT_SEAT_TICK_POLICY, checkIntervalMs: 60_000 })).toBe("2026-09-18T09:01:00.000Z");
+  expect(deadline({ ...row, wakeDecidedSince: "2026-09-18T08:46:00.000Z" })).toBe("2026-09-18T09:01:00.000Z");
+  setSystemTime(new Date("2026-09-18T09:05:00.000Z"));
+  expect(deadline()).toBeUndefined();
 });
 
 test("the answer agrees with the seat_tick_settings tool over the same record", async () => {
@@ -574,7 +740,7 @@ test("curation has its own bounded timer, HTTP/MCP parity and no maintenance cas
   expect(written.status).toBe(200);
   const http = await written.json();
   expect(http.curation).toMatchObject({ enabled: false, intervalHours: 168, nextRunAt: null, waitingOn: "off" });
-  expect(http.maintenance).toMatchObject({ enabled: false, intervalHours: 3 });
+  expect(http.maintenance).toMatchObject({ enabled: true, intervalHours: 3 });
   const api = viewerMcpBindings(undefined, undefined, { callerProject: () => project, callerAttribution: () => ({ kind: "gateway", conversationId: null }), authorizedSeats: () => [] } as never);
   const tool = await api.seat_tick_settings({ clientRequestId: "curation-read", verbose: true });
   expect(tool.curation).toEqual(http.curation);
@@ -770,7 +936,10 @@ test("the operator browser edits lines with no known author and removes seat not
   seatFile({ project: PROJECT, conversationId: SEAT_CONVERSATION, seatEpoch: 12 });
   writeSeatTickSettings(PROJECT, { ...readSeatTickSettings(PROJECT, settingsFile), reason: "Older line.\nOlder line to edit." }, settingsFile);
   setCallerConversationResolverForTests(() => SEAT_CONVERSATION);
-  await put({ project: PROJECT, reason: "First seat note.\nSecond seat note." }, { ...browser, [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY });
+  /* The active seat's replacement includes the unattributed lines it inherits. */
+  const seededBySeat = await put({ project: PROJECT, reason: "Older line.\nOlder line to edit.\nFirst seat note.\nSecond seat note." },
+    { ...browser, [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY });
+  expect(seededBySeat.status).toBe(200);
   setCallerConversationResolverForTests(() => null);
   const seeded = readSeatTickSettings(PROJECT, settingsFile).instructionLines!;
   expect(seeded.map(line => line.author?.kind ?? null)).toEqual([null, null, "manager", "manager"]);
@@ -798,4 +967,49 @@ test("the operator browser edits lines with no known author and removes seat not
   const last = await put({ project: PROJECT, removeSeatNotes: [{ index: 2, text: "Second seat note.", at: seeded[3]!.at }] });
   expect(last.status).toBe(200);
   expect(readSeatTickSettings(PROJECT, settingsFile).instructionLines).toEqual([afterEdit[0]!, afterEdit[1]!]);
+});
+
+
+test("the closed switch reads persisted state without any panel computation or episode history", async () => {
+  setSystemTime(new Date("2026-11-12T10:00:00Z"));
+  writeSeatTickSettings(PROJECT, { ...readSeatTickSettings(PROJECT), enabled: true, wakeIntervalMinutes: 10,
+    reason: "Review queued work", updatedAt: "2026-11-12T09:00:00Z", monitorPrompt: "Monitor note. ".repeat(1000) });
+  const expected = await (await get(`?project=${PROJECT}`)).json();
+  const curation = await import("@/lib/memory/curation/answer");
+  const turbo = await import("@/lib/monitor/turboRuntime");
+  const panel = spyOn(curation, "readCurationPanel").mockImplementation(async () => { throw Error("panel must stay deferred"); });
+  const accounts = spyOn(turbo, "turboAnswer").mockImplementation(async () => { throw Error("accounts must stay deferred"); });
+  try {
+    const response = await get(`?project=${PROJECT}&view=summary&turboPreview=1`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const compact = await response.json();
+    expect(compact.view).toBe("summary");
+    expect(compact.effective).toEqual({ ...expected.effective, monitorPrompt: null });
+    for (const key of ["state", "stateError", "policy", "lastRun", "lastDelivery", "journalError"]) expect(compact[key]).toEqual(expected[key]);
+    for (const key of ["curation", "maintenance", "release", "autoRotate", "turbo", "autonomy"]) expect(compact[key]).toBeUndefined();
+    expect(compact.settings.monitorPrompt).toBeNull();
+    expect(compact.monitorPromptLength).toBe(14000);
+    expect(compact.switchState).toMatchObject({ autonomy: { active: false }, turbo: { active: false, paid: false } });
+    expect(JSON.stringify(compact).length).toBeLessThan(4000);
+    expect(panel).not.toHaveBeenCalled();
+    expect(accounts).not.toHaveBeenCalled();
+    expect(readSeatTickSettings(PROJECT).monitorPrompt).toHaveLength(14000);
+    const write = await PUT(new NextRequest(`${URL_BASE}?view=summary`, { method: "PUT", headers: { ...browser, cookie: `llv_operator=${soloBrowserSession()}` },
+      body: JSON.stringify({ project: PROJECT, enabled: false, reason: "Wait for queued work" }) }));
+    const saved = await write.json();
+    expect(saved.error ?? write.status).toBe(200);
+    expect(saved.effective.enabled).toBe(false);
+    expect(readSeatTickSettings(PROJECT).enabled).toBe(false);
+    expect(panel).not.toHaveBeenCalled();
+    expect(accounts).not.toHaveBeenCalled();
+    const hostile = await PUT(new NextRequest(`${URL_BASE}?view=summary`, { method: "PUT",
+      headers: { ...browser, origin: "https://untrusted.invalid" }, body: JSON.stringify({ project: PROJECT, enabled: true }) }));
+    expect(hostile.status).toBe(403);
+    expect(readSeatTickSettings(PROJECT).enabled).toBe(false);
+    const failedPanel = await get(`?project=${PROJECT}`);
+    expect(failedPanel.status).toBe(500);
+    expect((await failedPanel.json()).error).toBe("panel must stay deferred");
+    expect((await get("?view=summary")).status).toBe(400);
+  } finally { panel.mockRestore(); accounts.mockRestore(); }
 });

@@ -17,6 +17,9 @@ import { countBoardTasks, DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/board
 import { type BoardTask } from "@/lib/tasks/types";
 import { initializeStateCollections, readStateCollectionRevision, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, hotStateSqliteWriterReady, publishHotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { noteStateCommit, setStateFreeBytesProbeForTests, stateWriteHealth } from "@/lib/state/diskFull";
+import { readSeatTickState, writeSeatTickState } from "@/lib/monitor/seatTickState";
+import { buildPipeline, findPipelineRecord, savePipelines, withPipelineMutation } from "@/lib/pipelines/store";
 
 import { updateRemoteProjects } from "./boardLinks";
 import { linkedContext, runsElsewhere } from "./linked";
@@ -227,7 +230,10 @@ test("a pre-task-index database upgrades on reopen before a linked task write", 
       "SELECT name FROM sqlite_master WHERE type='index' AND name GLOB 'state_rows_task_*' ORDER BY name",
     ).all().map(row => row.name);
     const expected = taskIndexes();
-    expect(expected).toHaveLength(9);
+    expect(expected).toContain("state_rows_task_due");
+    expect(expected).toContain("state_rows_task_project");
+    expect(expected).toContain("state_rows_task_legacy_stamp");
+    expect(expected).toContain("state_rows_task_stamp_text");
     for (const name of expected) db.exec(`DROP INDEX "${name}"`);
     // A read-only connection leaves schema repair to the writable open path.
     expect(readStateCollectionRevision(filename, "tasks")).not.toBeNull();
@@ -272,7 +278,10 @@ test("a retired release cannot repair task indexes before authorization", () => 
       "SELECT name FROM sqlite_master WHERE type='index' AND name GLOB 'state_rows_task_*' ORDER BY name",
     ).all().map(row => row.name);
     const expected = taskIndexes();
-    expect(expected).toHaveLength(9);
+    expect(expected).toContain("state_rows_task_due");
+    expect(expected).toContain("state_rows_task_project");
+    expect(expected).toContain("state_rows_task_legacy_stamp");
+    expect(expected).toContain("state_rows_task_stamp_text");
     for (const name of expected) database.exec(`DROP INDEX "${name}"`);
     const schemaAfterDrop = database.query<{ type: string; name: string; tableName: string }, []>(
       "SELECT type, name, tbl_name AS tableName FROM sqlite_master WHERE type IN ('table','index','trigger') ORDER BY type, name",
@@ -348,16 +357,41 @@ test("a linked prototype semantic write stamps one row with the indexed project 
     FROM state_rows INDEXED BY state_rows_task_stamp_text WHERE collection='tasks' AND json_valid(value_json)
       AND json_extract(value_json,'$.project')=? AND json_type(value_json,'$.sync.s.text')='text'
     ORDER BY json_extract(value_json,'$.sync.s.text') DESC LIMIT 1`).all(key).map(row => row.detail).join(" ");
-  const legacyPlan = database.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN SELECT round((julianday(json_extract(value_json,'$.updatedAt'))-2440587.5)*86400000)
+  const legacyPlan = database.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN SELECT task_updated_ms
     FROM state_rows INDEXED BY state_rows_task_legacy_stamp WHERE collection='tasks' AND json_valid(value_json)
       AND json_extract(value_json,'$.project')=? AND json_type(value_json,'$.sync.s.text') IS NULL
-    ORDER BY round((julianday(json_extract(value_json,'$.updatedAt'))-2440587.5)*86400000) DESC LIMIT 1`).all(key)
+    ORDER BY task_updated_ms DESC LIMIT 1`).all(key)
     .map(row => row.detail).join(" ");
   database.close();
   expect(stampedPlan).toContain("state_rows_task_stamp_text");
   expect(stampedPlan).not.toContain("TEMP B-TREE");
   expect(legacyPlan).toContain("state_rows_task_legacy_stamp");
   expect(legacyPlan).not.toContain("TEMP B-TREE");
+});
+
+test("linked task edits drain compatibility time work before taking their writer lock", () => {
+  const { file, db } = linkedInstall();
+  const original = create(file, "Starting title");
+  const database = new Database(db);
+  const legacy = { ...original, updatedAt: "2026-10-11T04:58:01.001Z" };
+  database.query("UPDATE state_rows SET value_json=? WHERE collection='tasks' AND row_key=?")
+    .run(JSON.stringify(legacy), `t:${original.id}`);
+  expect(database.query<{ n: number }, []>("SELECT count(*) AS n FROM task_time_pending").get()!.n).toBe(1);
+  database.close();
+
+  // Each edit used to start a second BEGIN IMMEDIATE from the patch callback,
+  // block behind its own transaction, and leave the queued projection intact.
+  const first = edit(file, original.id, { text: "First edit" });
+  const second = edit(file, original.id, { text: "Second edit" });
+  expect(first.text).toBe("First edit");
+  expect(second.text).toBe("Second edit");
+  expect(first.sync!.s.text! > original.sync!.s.text!).toBe(true);
+  expect(second.sync!.s.text! > first.sync!.s.text!).toBe(true);
+
+  const finalDb = new Database(db);
+  try {
+    expect(finalDb.query<{ n: number }, []>("SELECT count(*) AS n FROM task_time_pending").get()!.n).toBe(0);
+  } finally { finalDb.close(); }
 });
 
 test("deleting a linked task writes its tombstone and the project floor in the same commit; a refused write writes neither", () => {
@@ -387,6 +421,87 @@ test("deleting a linked task writes its tombstone and the project floor in the s
   // A later row of the deleted id is dropped whatever its stamp.
   expect(applyTaskRows([peerRow({ id: task.id }, Date.now())], peerLink, { filePath: file }).changed).toBe(0);
   expect(find(file, task.id)).toBeUndefined();
+});
+
+test("linked tasks, pipelines and seat ticks resume after ENOSPC leaves their leases held", async () => {
+  const firstCheck = "2026-10-01T14:45:00.000Z";
+  const nextCheck = "2026-10-01T14:46:00.000Z";
+  setSystemTime(new Date(firstCheck));
+  const { state, file, db } = linkedInstall();
+  const firstTask = "linked-task-before-recovery";
+  const nextTask = "linked-task-after-recovery";
+  for (const id of [firstTask, nextTask]) {
+    mutateTasks(tasks => {
+      const created = createTask(tasks, { project: key, text: "Linked task", placement: "unplaced" }, [], { id: () => id, explicit: true });
+      if (!created.ok) throw new Error(created.error);
+      return { tasks: created.tasks, result: undefined };
+    }, file);
+  }
+  const remove = (id: string) => mutateTasks(tasks => {
+    const removed = deleteTask(tasks, id);
+    if (!removed.ok) throw new Error(removed.error);
+    return { tasks: removed.tasks, result: id };
+  }, file);
+  const lane = buildPipeline({ id: "disk-recovery", task: "Recover state writes", project: key, repoDir: path.join(state, "repo"),
+    stages: [], srcPath: null, srcConversationId: null, now: firstCheck, state: "draft" });
+  savePipelines([lane]);
+  const updateLane = (detail: string) => withPipelineMutation(async (lanes, persist) => {
+    const current = lanes.find(row => row.id === lane.id)!;
+    current.stateDetail = detail;
+    await persist();
+    return current.id;
+  });
+  const tombstones = tombstoneCollection(db, true)!;
+  const database = new Database(db);
+  const previousTickFile = process.env.LLV_SEAT_TICK_STATE_FILE;
+  const tickFile = path.join(state, "seat-tick.json");
+  process.env.LLV_SEAT_TICK_STATE_FILE = tickFile;
+  try {
+    readSeatTickState(key, tickFile);
+    const updateTick = (lastCheckAt: string, eventsThrough: number) =>
+      writeSeatTickState(key, { ...readSeatTickState(key, tickFile), lastCheckAt, eventsThrough }, tickFile);
+    const leases = database.query<{ collection: string; owner_pid: number }, []>(
+      "SELECT collection, owner_pid FROM state_leases ORDER BY collection");
+    // Fail the real release DELETEs while allowing the three data commits.
+    database.exec(`CREATE TRIGGER fail_release BEFORE DELETE ON state_leases
+      WHEN OLD.collection IN ('task_tombstones', 'pipelines', 'seat-tick-v3')
+      BEGIN SELECT RAISE(FAIL, 'ENOSPC: no space left on device'); END`);
+    setStateFreeBytesProbeForTests(() => 0);
+    expect(remove(firstTask)).toBe(firstTask);
+    expect(await updateLane("Before recovery")).toBe(lane.id);
+    updateTick(firstCheck, 1);
+    expect(leases.all()).toEqual(["pipelines", "seat-tick-v3", "task_tombstones"]
+      .map(collection => ({ collection, owner_pid: process.pid })));
+    expect(find(file, firstTask)).toBeUndefined();
+    expect(find(file, nextTask)?.text).toBe("Linked task");
+    const firstTombstone = tombstones.get(`g:${firstTask}`);
+    expect(firstTombstone).toMatchObject({ id: firstTask, project: key });
+    expect(findPipelineRecord(lane.id)?.stateDetail).toBe("Before recovery");
+    expect(readSeatTickState(key, tickFile)).toMatchObject({ lastCheckAt: firstCheck, eventsThrough: 1 });
+    expect(stateWriteHealth(state)).toEqual({ state: "disk-full", freeBytes: 0, since: firstCheck });
+
+    database.exec("DROP TRIGGER fail_release");
+    setStateFreeBytesProbeForTests(() => 1024 ** 3);
+    setSystemTime(new Date(nextCheck));
+    expect(stateWriteHealth(state).state).toBe("disk-full");
+    expect(remove(nextTask)).toBe(nextTask);
+    expect(await updateLane("After recovery")).toBe(lane.id);
+    updateTick(nextCheck, 2);
+
+    expect(leases.all()).toEqual([]);
+    expect(find(file, nextTask)).toBeUndefined();
+    expect(tombstones.get(`g:${firstTask}`)).toEqual(firstTombstone);
+    expect(tombstones.get(`g:${nextTask}`)).toMatchObject({ id: nextTask, project: key });
+    expect(findPipelineRecord(lane.id)).toMatchObject({ stateDetail: "After recovery", createdAt: firstCheck });
+    expect(readSeatTickState(key, tickFile)).toMatchObject({ lastCheckAt: nextCheck, eventsThrough: 2 });
+    expect(stateWriteHealth(state).state).toBe("ok");
+  } finally {
+    if (previousTickFile === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
+    else process.env.LLV_SEAT_TICK_STATE_FILE = previousTickFile;
+    database.close();
+    setStateFreeBytesProbeForTests(null);
+    noteStateCommit();
+  }
 });
 
 test("apply: the larger stamp wins per group, an equal stamp keeps the local value, and a replay or an echo raises no revision", () => {

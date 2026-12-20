@@ -35,7 +35,8 @@ import path from "node:path";
 /** Files that change what every path below resolves to, or how it runs. */
 export const ALWAYS_IN_SCOPE = ["package.json", "bun.lock", "bunfig.toml", "tsconfig.json", "tsconfig.production.json", "scripts/ci-platform-scope.ts"];
 
-const SOURCE_EXTENSIONS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js"];
+const SOURCE_EXTENSIONS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
+  `${path.sep}index.ts`, `${path.sep}index.tsx`, `${path.sep}index.js`];
 const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)["'`]([^"'`$]+)["'`]/g;
 const PATH_LITERAL = /["'`]([\w@.\-/]+\.(?:ts|tsx|mts|cts|js|mjs|cjs|json|py|sh))["'`]/g;
 /** `path.join(import.meta.dir, "fixtures", "child.ts")`: a chain of literals
@@ -50,7 +51,7 @@ const TYPE_ONLY_IMPORT = /\bimport\s*\(\s*["'`][^"'`$]+["'`]\s*\)\s*\.(?!then\b|
 const WORKFLOW_PATH = /(?:^|[\s"'`=(:,])\.?\/?((?:src|bin|scripts|docs|evidence)\/[\w@.\-/]+\.(?:ts|tsx|mts|cts|js|mjs|cjs|json|py|sh))/gm;
 
 function isFile(file: string): boolean {
-  try { return fs.statSync(file).isFile(); } catch { return false; }
+  try { return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false; } catch { return false; }
 }
 
 /** Every repo path a file may resolve `specifier` to, existing or not: a
@@ -61,22 +62,41 @@ function candidates(root: string, from: string, specifier: string): string[] {
   if (bare.startsWith("@/")) base = path.join(root, "src", bare.slice(2));
   else if (bare.startsWith("./") || bare.startsWith("../")) base = path.resolve(path.dirname(from), bare);
   else return [];
-  return SOURCE_EXTENSIONS.map((extension) => base + extension);
+  const files = SOURCE_EXTENSIONS.map((extension) => base + extension);
+  // path.join preserves a trailing separator on aliases like "@/utilities/".
+  // Resolve those candidates before using them as discovery and fingerprint keys.
+  return base.endsWith(path.sep) ? files.map((file) => path.resolve(file)) : files;
 }
 
 /** Repo-relative paths the given entry files execute, followed transitively
     through static and dynamic imports and through file paths they name. */
-export function executedPaths(root: string, entries: readonly string[]): Set<string> {
-  const reached = new Set<string>();
-  const queue = entries.map((entry) => path.resolve(root, entry));
-  const visited = new Set<string>();
-  while (queue.length > 0) {
-    const file = queue.pop()!;
-    if (visited.has(file)) continue;
-    visited.add(file);
-    reached.add(path.relative(root, file));
-    if (!isFile(file)) continue;
-    const source = fs.readFileSync(file, "utf8").replace(TYPE_ONLY_STATEMENT, "").replace(TYPE_ONLY_IMPORT, "");
+export function executedPaths(root: string, entries: readonly string[], onRead?: (file: string, contents: Buffer | null) => void): Set<string> {
+  return executedPathGroups(root, [entries], onRead)[0]!;
+}
+
+/** Keep each selection's reachability while probing and parsing shared files
+ * once in this discovery. The caller can validate the observed bytes later. */
+export function executedPathGroups(root: string, groups: readonly (readonly string[])[],
+  onRead?: (file: string, contents: Buffer | null) => void): Set<string>[] {
+  const prefix = root + path.sep;
+  const relative = (file: string) => file.startsWith(prefix) ? file.slice(prefix.length) : path.relative(root, file);
+  const fileStatus = new Map<string, boolean>();
+  const fileTargets = new Map<string, string[]>();
+  const exists = (file: string) => {
+    let present = fileStatus.get(file);
+    if (present === undefined) {
+      present = isFile(file);
+      fileStatus.set(file, present);
+      if (!present) onRead?.(relative(file), null);
+    }
+    return present;
+  };
+  const targetsOf = (file: string) => {
+    const cached = fileTargets.get(file);
+    if (cached) return cached;
+    const raw = fs.readFileSync(file);
+    onRead?.(relative(file), raw);
+    const source = raw.toString("utf8").replace(TYPE_ONLY_STATEMENT, "").replace(TYPE_ONLY_IMPORT, "");
     const targets: string[] = [];
     for (const match of source.matchAll(IMPORT_SPECIFIER)) targets.push(...candidates(root, file, match[1]!));
     for (const match of source.matchAll(ANCHORED_PATH)) {
@@ -97,16 +117,30 @@ export function executedPaths(root: string, entries: readonly string[]): Set<str
         targets.push(path.join(path.dirname(file), literal));
       }
     }
-    for (const target of targets) {
-      if (!target.startsWith(root + path.sep)) continue;
-      if (isFile(target)) {
-        if (!visited.has(target)) queue.push(target);
-      } else {
-        reached.add(path.relative(root, target));
+    const local = targets.filter(target => target.startsWith(prefix));
+    fileTargets.set(file, local);
+    return local;
+  };
+  return groups.map(entries => {
+    const reached = new Set<string>();
+    const queue = entries.map(entry => path.resolve(root, entry));
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const file = queue.pop()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      reached.add(relative(file));
+      if (!exists(file)) continue;
+      for (const target of targetsOf(file)) {
+        if (exists(target)) {
+          if (!visited.has(target)) queue.push(target);
+        } else {
+          reached.add(relative(target));
+        }
       }
     }
-  }
-  return reached;
+    return reached;
+  });
 }
 
 /** The repo paths a workflow file names in its steps. */
@@ -124,7 +158,9 @@ export function platformScope(input: {
   workflow: string;
   prefixes: readonly string[];
   changed: readonly string[] | null;
+  always?: boolean;
 }): PlatformScope {
+  if (input.always) return { run: true, reason: "the workflow invocation requires an unconditional build" };
   if (input.changed === null) return { run: true, reason: "the pull request's changed files could not be read" };
   if (input.changed.length === 0) return { run: true, reason: "the pull request's diff is empty" };
   const workflowText = fs.readFileSync(path.join(input.root, input.workflow), "utf8");
@@ -155,19 +191,21 @@ export function changedSinceBase(root: string, base: string): string[] | null {
 function main(argv: readonly string[]): void {
   let base: string | undefined;
   let workflow: string | null = null;
+  let always = false;
   const prefixes: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--base") {
       base = argv[++index];
       if (!base || base.startsWith("--")) throw new Error("--base needs a revision");
     }
+    else if (argv[index] === "--always") always = argv[++index] === "true";
     else if (argv[index] === "--workflow") workflow = argv[++index] ?? null;
     else if (argv[index] === "--prefix") prefixes.push(argv[++index] ?? "");
     else throw new Error(`unknown argument ${argv[index]}`);
   }
   if (!workflow) throw new Error("--workflow is required");
   const root = path.resolve(import.meta.dir, "..");
-  const scope = platformScope({ root, workflow, prefixes: prefixes.filter(Boolean), changed: base ? changedSinceBase(root, base) : changedInMergeCommit(root) });
+  const scope = platformScope({ root, workflow, prefixes: prefixes.filter(Boolean), changed: base ? changedSinceBase(root, base) : changedInMergeCommit(root), always });
   console.log(`${scope.run ? "run" : "skip"}: ${scope.reason}`);
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `run=${scope.run}\n`);
 }

@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { RuntimeHostUnavailableError } from "@/lib/runtime/client";
@@ -16,11 +17,43 @@ import { updateOperatorSettings } from "@/lib/operator/settings";
 import { UNRESOLVED_TURN_GRACE_MS } from "./quiet";
 import { owners } from "./quietTestFixtures";
 
-const root = mkdtempSync("/var/tmp/self-update-managed-auto-");
+const root = mkdtempSync(join(tmpdir(), "self-update-managed-auto-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
-const OLD = "b".repeat(40);
-const TARGET = "a".repeat(40);
+const manualHistory = join(root, "operator-history");
+mkdirSync(manualHistory);
+function historyGit(...args: string[]): string {
+  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+    cwd: manualHistory, env: { ...process.env, GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" },
+  });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+  return result.stdout.toString().trim();
+}
+
+historyGit("init", "-q", "--initial-branch=main");
+historyGit("commit", "-q", "--allow-empty", "-m", "Serving");
+const OLD = historyGit("rev-parse", "HEAD");
+historyGit("commit", "-q", "--allow-empty", "-m", "Frozen automatic target");
+const TARGET = historyGit("rev-parse", "HEAD");
+historyGit("commit", "-q", "--allow-empty", "-m", "Newer operator target");
+const NEWER = historyGit("rev-parse", "HEAD");
+
+function admitManualTarget(deps: ServiceDeps): void {
+  deps.prepareCheckRepo = async () => manualHistory;
+  deps.green!.readArtifact = async () => ({ state: "green" });
+}
 const revision = (sha: string): Revision => ({ sha, short: sha.slice(0, 7), version: "1", date: "" });
+
+test("installation policy prevents a saved managed automatic preference from deploying", async () => {
+  const h = scenario();
+  h.deps.env = { ...h.deps.env, LLV_DISABLE_SELF_UPDATE: "1" };
+  const service = h.service();
+  try {
+    await service.autoTick(); h.advance(60_000); await service.autoTick();
+    expect(h.requests).toHaveLength(0);
+    expect(readAuto(join(h.dir, "auto.json")).enabled).toBe(true);
+    expect((await service.snapshot()).auto).toMatchObject({ enabled: false, availability: "disabled-by-admin", decision: null });
+  } finally { service.stop(); }
+});
 
 test("automatic waiting admits launches at the ten-minute bound and persists its deferral", async () => {
   const h = scenario();
@@ -277,13 +310,80 @@ function scenario(enabled = true) {
     setGreen: (value: typeof green) => { green = value; }, greenReads: () => greenReads,
     setRemote: (value: string) => { remote = value; }, setRelease: (value: string | null) => { release = value; },
     setModeReadHook: (hook: ((read: number) => Promise<void>) | null) => { modeReadHook = hook; },
-    finish: (phase: "succeeded" | "rolled-back" | "failed", error: string | null = null) => {
+    finish: (phase: "succeeded" | "rolled-back" | "failed", error: string | null = null, retry?: Pick<ViewerDeploymentStatus, "retryReason" | "retryAfter">) => {
       if (!status) throw new Error("deployment was not requested");
-      status = { ...status, phase, terminal: true, error, updatedAt: new Date(now).toISOString(), revisionNumber: status.revisionNumber + 1 };
+      status = { ...status, phase, terminal: true, error, ...retry, updatedAt: new Date(now).toISOString(), revisionNumber: status.revisionNumber + 1 };
       if (phase === "succeeded") release = TARGET;
     },
   };
 }
+
+test("waiting for artifact evidence leaves launches and builds open", async () => {
+  const h = scenario();
+  let pending = true;
+  h.deps.green!.readArtifact = async () => pending ? { state: "pending", detail: "waiting for evidence" } : { state: "green" };
+  const service = h.service();
+  try {
+    await service.autoTick();
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).toBeNull();
+    expect(h.requests).toHaveLength(0);
+    pending = false;
+    h.advance(15 * 60_000);
+    await service.autoTick();
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())?.target).toBe(TARGET);
+    h.advance(60_000);
+    await service.autoTick();
+    expect(h.requests).toHaveLength(1);
+  } finally { service.stop(); }
+});
+
+test("retryable candidate failure defers three times across service reconstruction", async () => {
+  const h = scenario();
+  let service = h.service();
+  try {
+    for (let index = 0; index < 4; index++) {
+      await service.autoTick();
+      h.advance(60_000);
+      await service.autoTick();
+      expect(h.requests).toHaveLength(index + 1);
+      h.finish("failed", "outside CPU did not clear", {
+        retryReason: "candidate-rehearsal", retryAfter: new Date(h.deps.now() + 30 * 60_000).toISOString(),
+      });
+      await service.snapshot();
+      const saved = readAuto(join(h.dir, "auto.json"));
+      expect(saved.managedPending).toBeNull();
+      expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).toBeNull();
+      if (index === 3) {
+        expect(saved).toMatchObject({ enabled: false, off: { reason: "outside CPU did not clear" } });
+        break;
+      }
+      expect(saved).toMatchObject({ enabled: true, deferred: { reason: "candidate-retry" }, candidateRetries: { target: TARGET, count: index + 1 } });
+      service.stop();
+      service = h.service();
+      await service.autoTick();
+      expect(h.requests).toHaveLength(index + 1);
+      h.advance(30 * 60_000);
+    }
+  } finally { service.stop(); }
+});
+
+test("artifact measurement refusal does not start a candidate retry cooldown", async () => {
+  const h = scenario();
+  const service = h.service();
+  try {
+    await service.autoTick();
+    h.advance(60_000);
+    await service.autoTick();
+    expect(h.requests).toHaveLength(1);
+    h.finish("failed", "artifact evidence is still being measured", {
+      retryReason: "artifact-evidence", retryAfter: new Date(h.deps.now() + 30 * 60_000).toISOString(),
+    });
+    await service.snapshot();
+    const saved = readAuto(join(h.dir, "auto.json"));
+    expect(saved).toMatchObject({ managedPending: null, deferred: null });
+    expect(saved.candidateRetries ?? null).toBeNull();
+  } finally { service.stop(); }
+});
 
 test.each(["succeeded", "rolled-back", "failed"] as const)("accepted receipt persistence failure retains custody through reconstruction and healthy %s", async (phase) => {
   const h = scenario();
@@ -793,6 +893,34 @@ test("managed green merge waits for a quiet minute and requests the manual deplo
   service.stop();
 });
 
+// Owner request 2026-11-22: a red tip neither blocks the update to the newest
+// green revision nor turns automatic updates off.
+test("managed automatic updates deploy the newest green revision below a red tip", async () => {
+  const h = scenario();
+  const verdicts: Record<string, "red" | "green"> = { [NEWER]: "red", [TARGET]: "green" };
+  h.deps.green = { read: async (_remote: string, _branch: string, sha: string) => ({ state: verdicts[sha] }) } as unknown as ServiceDeps["green"];
+  // The check's walk (git.test.ts) is replaced by its contract: the judge the
+  // service hands over picks the newest revision it calls green.
+  h.deps.check = async (input) => {
+    let auto: string | null | undefined;
+    if (input.green?.auto) for (const sha of [NEWER, TARGET]) if ((await input.green.auto(sha)).state === "green") { auto = sha; break; }
+    if (input.green?.auto && auto === undefined) auto = null;
+    return { ok: true, installed: revision(OLD), available: revision(NEWER), relation: "behind", ahead: 0, behind: 2, delta: null,
+      ...(auto !== undefined ? { autoTarget: auto ? revision(auto) : null } : {}) };
+  };
+  let service = h.service();
+  await service.check();
+  service.stop();
+  service = h.service();
+  await service.autoTick();
+  h.advance(60_000);
+  await service.autoTick();
+  expect(h.requests).toHaveLength(1);
+  expect(h.requests[0]).toMatchObject({ revision: TARGET });
+  expect(readAuto(join(h.dir, "auto.json"))).toMatchObject({ enabled: true, off: null });
+  service.stop();
+});
+
 test("a drain whose journal holds only dead-host and unresolved turns deploys and releases launches (#2515)", async () => {
   const h = scenario();
   const held = () => activeDrain(join(h.dir, "auto-drain.json"), h.deps.now());
@@ -1289,6 +1417,7 @@ test("an interrupted unaccepted request waits for fresh green and quiet admissio
 test.each(["hot", "cold"] as const)("manual managed completion releases an unaccepted drain during %s recovery", async (recovery) => {
   const cold = recovery === "cold";
   const h = scenario();
+  admitManualTarget(h.deps);
   h.setTurns(1);
   let service = h.service();
   let ticks = 0;
@@ -1435,7 +1564,8 @@ test.each(["ancestor", "removed"] as const)("managed admission fetches real main
 
 test.each(["hot", "cold", "admitted-hot", "admitted-cold"] as const)("a successful manual newer target settles the frozen cohort during %s recovery", async (recovery) => {
   const h = scenario();
-  const newer = "c".repeat(40);
+  admitManualTarget(h.deps);
+  const newer = NEWER;
   let service = h.service();
   let deployed = false;
   let hostRevision = OLD;
@@ -1446,7 +1576,7 @@ test.each(["hot", "cold", "admitted-hot", "admitted-cold"] as const)("a successf
   h.deps.hostHealth = async () => ({ pid: 102, startIdentity: "fixture", hostEpoch: 1, generation: { revision: hostRevision } });
   h.deps.check = async () => deployed
     ? { ok: true, installed: revision(newer), available: null, relation: "equal", ahead: 0, behind: 0, delta: null }
-    : { ok: true, installed: revision(OLD), available: revision(newer), relation: "behind", ahead: 0, behind: 2, delta: null };
+    : { ok: true, installed: revision(h.deps.web.revision!), available: revision(newer), relation: "behind", ahead: 0, behind: 2, delta: null };
   h.deps.requestDeployment = async body => {
     if (body.revision === TARGET) return automaticRequest(body);
     h.requests.push(body);

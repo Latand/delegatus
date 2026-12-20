@@ -9,7 +9,8 @@ import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 
 import { AccountsPanel, type ProjectAccountContext } from "./AccountsPanel";
-import { formatQuotaAsOf, formatResetClock, formatResetEta } from "./rateLimit";
+import { SPARKLINE_AREA_OPACITY, SPARKLINE_GUIDE_OPACITY, SPARKLINE_LINE_OPACITY, sparklineGeometry } from "./AccountSparkline";
+import { formatCheckedClock, formatQuotaAsOf, formatResetClock } from "./rateLimit";
 
 /** An archive under an invented home, composed so the `~` fold is exercised
     without a home path written out in a published source. */
@@ -118,12 +119,12 @@ test.each(["en", "uk"] as const)("Claude and Codex account rows show their own s
       mounted.push(view);
       const block = view.host.querySelector('[data-account-limits="window-fixture"]')!;
       for (const [key, reset] of [["session", sessionReset], ["weekly", weeklyReset], ...(engine === "claude" ? [["tier:opus", tierReset] as const] : [])] as const) {
-        expect(block.querySelector(`[data-limit-row="${key}"]`)?.textContent).toContain(translate(locale, "limits.reset", {
-          eta: formatResetEta(reset, now), at: formatResetClock(reset, now),
-        }));
+        expect(block.querySelector(`[data-limit-row="${key}"]`)?.textContent).toContain(formatResetClock(reset, now));
       }
-      expect(block.textContent).toContain(translate(locale, "accounts.limitsChecked"));
-      expect(block.querySelectorAll('[data-account-refresh-limits]')).toHaveLength(1);
+      // The check time and Refresh are in the open row, once.
+      openRow(view.host, "window-fixture");
+      expect(view.host.textContent).toContain(translate(locale, "accounts.limitsChecked"));
+      expect(view.host.querySelectorAll('[data-account-refresh-limits]')).toHaveLength(1);
     }
   } finally { setLocale(previous); }
 });
@@ -161,8 +162,10 @@ test.each(["en", "uk"] as const)("desktop panel marks and leads with the reset-a
     const rows = [...view.host.querySelectorAll("[data-account-row]")];
     expect(rows.map((row) => row.getAttribute("data-account-row"))).toEqual(["b", "a"]);
     expect(rows[0]?.getAttribute("data-account-next-chosen")).toBe("true");
-    expect(rows[0]?.textContent).toContain(translate(locale, "accounts.nextForUnpinned"));
-    expect(rows[1]?.querySelector("button")?.getAttribute("aria-current")).toBe("true");
+    // The note is the status popover's: a press or focus on the dot opens it.
+    flushSync(() => { (rows[0]?.querySelector("[data-account-status]") as HTMLButtonElement).click(); });
+    expect(document.body.querySelector('[data-account-status-popover="b"]')?.textContent).toContain(translate(locale, "accounts.nextForUnpinned"));
+    expect(rows[1]?.querySelector("[data-account-toggle]")?.getAttribute("aria-current")).toBe("true");
   } finally { setLocale(previous); }
 });
 
@@ -172,11 +175,13 @@ test("provider account controls render on the account row without exposing its t
     active: "provider",
   }));
   mounted.push(view);
-  const editor = view.host.querySelector('[data-claude-provider-editor="provider"]') as HTMLElement;
-  expect(editor).not.toBeNull();
   expect(view.host.textContent).toContain("Provider limits unknown");
   expect(view.host.textContent).not.toContain("Authorization code");
-  flushSync(() => dispatch(editor.querySelector("button")!, new dom.MouseEvent("click", { bubbles: true })));
+  expect(view.host.querySelector('[data-claude-provider-editor="provider"]')).toBeNull();
+  openRow(view.host, "provider");
+  flushSync(() => dispatch(view.host.querySelector('[data-account-provider-edit="provider"]')!, new dom.MouseEvent("click", { bubbles: true })));
+  const editor = view.host.querySelector('[data-claude-provider-editor="provider"]') as HTMLElement;
+  expect(editor).not.toBeNull();
   expect((editor.querySelector('input[aria-label="Provider token"]') as HTMLInputElement).type).toBe("password");
   expect((editor.querySelector('input[aria-label="Default model ID"]') as HTMLInputElement).value).toBe("large");
   expect(editor.innerHTML).not.toContain("local-provider-fixture-token");
@@ -189,15 +194,21 @@ test("desktop provider credential damage shows repair without OAuth sign-in", as
     login: null, provider }], active: "provider" }));
   mounted.push(view);
   const row = view.host.querySelector('[data-account-row="provider"]') as HTMLElement;
-  expect(row.textContent).toContain("Provider credential error");
+  expect(row.querySelector("[data-account-status]")?.getAttribute("aria-label")).toBe("Provider: Provider credential error");
+  // The problem is words on the closed row, not only a coloured dot.
+  expect(row.querySelector("[data-account-note='credential']")?.textContent).toBe("Provider credential error");
+  openRow(view.host, "provider");
   expect(row.textContent).toContain("Edit provider");
   expect(row.textContent).not.toContain("Needs sign-in");
   expect(row.textContent).not.toContain("Not logged in");
-  expect((row.querySelector("button") as HTMLButtonElement).disabled).toBe(true);
+  // Repair is the provider form; there is no OAuth sign-in and nothing to make default.
+  expect(row.querySelector("[data-account-signin-start]")).toBeNull();
+  expect(row.querySelector("[data-account-make-default]")).toBeNull();
+  expect(row.querySelector("[data-account-default-mark]")).toBeNull();
   await view.rerender(state(login(), { accounts: [{ id: "provider", label: "Provider", kind: "managed",
     authPresent: true, authHealth: "unknown", loginPending: false, loginState: "authenticated", deviceAuth: null,
     login: null, provider }], active: "provider" }));
-  expect((row.querySelector("button") as HTMLButtonElement).disabled).toBe(false);
+  expect(row.querySelector("[data-account-default-mark]")).not.toBeNull();
 });
 
 test("keyboard Submit code restores focus to the Claude sign-in row after it enters verifying", async () => {
@@ -229,7 +240,11 @@ test("keyboard Submit code restores focus to the Claude sign-in row after it ent
 });
 
 const managedAcc = { id: "acc", label: "Acc", kind: "managed" as const, authPresent: true, loginPending: false, loginState: "authenticated" as const, deviceAuth: null, login: null };
+/** A note starts a line: the reading's age is capitalised there. */
+const asOfNote = (observedAt: number) => { const text = formatQuotaAsOf(observedAt)!; return text.charAt(0).toUpperCase() + text.slice(1); };
 const buttonNamed = (host: HTMLElement, text: string) => [...host.querySelectorAll("button")].find((button) => button.textContent === text);
+/** A press on a row's name opens it in place. */
+const openRow = (host: HTMLElement, id: string) => flushSync(() => { host.querySelector<HTMLButtonElement>(`[data-account-toggle="${id}"]`)!.click(); });
 
 test("removing a managed account arms on the first click and only removes on an explicit confirm", async () => {
   let removed: string | null = null;
@@ -239,6 +254,7 @@ test("removing a managed account arms on the first click and only removes on an 
   });
   const view = await mount(initial);
   mounted.push(view);
+  openRow(view.host, "acc");
   flushSync(() => { buttonNamed(view.host, "Remove")!.click(); });
   expect(removed).toBeNull();
   const armed = view.host.querySelector('[data-account-remove-armed="acc"]')!;
@@ -258,6 +274,7 @@ test("canceling an armed removal backs out without removing the account", async 
   });
   const view = await mount(initial);
   mounted.push(view);
+  openRow(view.host, "acc");
   flushSync(() => { buttonNamed(view.host, "Remove")!.click(); });
   flushSync(() => { buttonNamed(view.host, "Cancel")!.click(); });
 
@@ -275,6 +292,7 @@ test("Escape disarms an armed removal without closing the panel, and the arm tim
   flushSync(() => { root.render(<AccountsPanel state={initial} onClose={() => { closed += 1; }} />); });
   mounted.push({ unmount: async () => { flushSync(() => { root.unmount(); }); host.remove(); } });
 
+  openRow(host, "acc");
   flushSync(() => { buttonNamed(host, "Remove")!.click(); });
   const confirm = buttonNamed(host.querySelector("[data-account-remove-armed]") as HTMLElement, "Remove")!;
   flushSync(() => { dispatch(confirm, new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
@@ -304,6 +322,7 @@ test("a removal in flight dims its row and says Removing…", async () => {
   const row = view.host.querySelector('[data-account-row="acc"]')!;
   expect(row.getAttribute("aria-busy")).toBe("true");
   expect(row.className).toContain("opacity-60");
+  openRow(view.host, "acc");
   expect(row.textContent).toContain("Removing…");
   expect(buttonNamed(view.host, "Remove")).toBeUndefined();
 });
@@ -504,7 +523,7 @@ test("clicking Sign in on a signed-out legacy Main starts an in-place login reco
   expect(retried as unknown as string).toBe("default");
 });
 
-test("signed-out and pending account rows cannot be selected", async () => {
+test("signed-out and pending account rows offer no Make default", async () => {
   const initial = state(login(), {
     accounts: [
       { id: "signed-out", label: "Signed out", kind: "managed", authPresent: false, loginPending: false, loginState: "idle", deviceAuth: null, login: null },
@@ -514,31 +533,72 @@ test("signed-out and pending account rows cannot be selected", async () => {
   });
   const view = await mount(initial);
   mounted.push(view);
-  const signedOut = [...view.host.querySelectorAll("button")].find((button) => button.textContent?.includes("Signed out"))!;
-  const pending = [...view.host.querySelectorAll("button")].find((button) => button.textContent?.includes("Pending"))!;
-
-  expect(signedOut.disabled).toBeTrue();
-  expect(pending.disabled).toBeTrue();
+  openRow(view.host, "signed-out");
+  openRow(view.host, "pending");
+  expect(view.host.querySelector("[data-account-make-default]")).toBeNull();
+  expect(view.host.querySelector('[data-account-toggle="signed-out"]')?.hasAttribute("disabled")).toBe(false);
 });
 
-test("an account row directly selects the account", async () => {
-  let selected: string | null = null;
-  const initial = state(login({ phase: "authenticated" }), {
+test("a press on a row opens it and selects nothing; Make default selects, and the row leads with focus on its toggle", async () => {
+  const selected: string[] = [];
+  const accounts = [
+    { id: "main", label: "Main", kind: "legacy" as const, authPresent: true, loginPending: false, loginState: "authenticated" as const, deviceAuth: null, login: null },
+    { id: "work", label: "Work", kind: "managed" as const, authPresent: true, loginPending: false, loginState: "authenticated" as const, deviceAuth: null, login: null },
+  ];
+  const select = async (id: string) => { selected.push(id); return true; };
+  const view = await mount(state(login({ phase: "authenticated" }), { accounts, active: "main", select }));
+  mounted.push(view);
+  const work = () => view.host.querySelector<HTMLButtonElement>('[data-account-toggle="work"]')!;
+
+  expect(work().getAttribute("aria-expanded")).toBe("false");
+  flushSync(() => { work().click(); });
+  await Promise.resolve();
+  expect(work().getAttribute("aria-expanded")).toBe("true");
+  expect(selected).toEqual([]);
+  expect(view.host.querySelector('[data-account-toggle="main"]')?.getAttribute("aria-current")).toBe("true");
+
+  // Opening another row closes this one.
+  openRow(view.host, "main");
+  expect(work().getAttribute("aria-expanded")).toBe("false");
+  expect(view.host.querySelector('[data-account-toggle="main"]')?.getAttribute("aria-expanded")).toBe("true");
+  expect(view.host.querySelector('[data-account-make-default="main"]')).toBeNull();
+  openRow(view.host, "work");
+
+  const make = view.host.querySelector<HTMLButtonElement>('[data-account-make-default="work"]')!;
+  expect(make.getAttribute("aria-label")).toBe("Make Work the default account");
+  flushSync(() => { make.click(); });
+  await Promise.resolve();
+  expect(selected).toEqual(["work"]);
+  expect(view.host.textContent).not.toContain("Migrate all");
+
+  // The store answers: Work is the default, leads the list, and focus is on its toggle.
+  await view.rerender(state(login({ phase: "authenticated" }), { accounts, active: "work", select }));
+  expect([...view.host.querySelectorAll("[data-account-row]")].map((row) => row.getAttribute("data-account-row"))).toEqual(["work", "main"]);
+  expect(work().getAttribute("aria-current")).toBe("true");
+  expect(document.activeElement).toBe(work());
+  expect(view.host.querySelector('[data-account-make-default="work"]')).toBeNull();
+});
+
+test("the chevron is not a second keyboard stop, and the dot, toggle and default control are separately named", async () => {
+  const view = await mount(state(login({ phase: "authenticated" }), {
     accounts: [
-      { id: "main", label: "Main", kind: "legacy", authPresent: true, loginPending: false, loginState: "authenticated", deviceAuth: null, login: null },
-      { id: "work", label: "Work", kind: "managed", authPresent: true, loginPending: false, loginState: "authenticated", deviceAuth: null, login: null },
+      { id: "main", label: "Main", kind: "legacy", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null, login: null },
+      { id: "work", label: "Work", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null, login: null },
     ],
     active: "main",
-    select: async (id) => { selected = id; return true; },
-  });
-  const view = await mount(initial);
+  }));
   mounted.push(view);
-  const work = [...view.host.querySelectorAll("button")].find((button) => button.textContent?.includes("Work"))!;
-
-  flushSync(() => { work.click(); });
-  await Promise.resolve();
-  expect(selected as unknown as string).toBe("work");
-  expect(view.host.textContent).not.toContain("Migrate all");
+  openRow(view.host, "work");
+  const row = view.host.querySelector('[data-account-row="work"]')!;
+  const chevron = row.querySelector<HTMLButtonElement>("[data-account-chevron]")!;
+  expect(chevron.tabIndex).toBe(-1);
+  expect(chevron.getAttribute("aria-hidden")).toBe("true");
+  expect(row.querySelector("[data-account-status]")?.getAttribute("aria-label")).toBe("Work: Authenticated");
+  expect(row.querySelector("[data-account-toggle]")?.textContent).toBe("Work");
+  expect(row.querySelector("[data-account-make-default]")?.textContent).toBe("Make default");
+  // The chevron still opens and closes the row for a pointer.
+  flushSync(() => { chevron.click(); });
+  expect(row.querySelector("[data-account-toggle]")?.getAttribute("aria-expanded")).toBe("false");
 });
 
 test("a switch mutation renders a clear live operation status", async () => {
@@ -584,6 +644,7 @@ test("each authenticated account row exposes a one-click tmux agent launch", asy
   });
   const view = await mount(initial);
   mounted.push(view);
+  openRow(view.host, "acc");
   const launch = view.host.querySelector<HTMLButtonElement>('button[aria-label="Copy the agent command for Acc"]')!;
   expect(launch).not.toBeNull();
   expect(launch.disabled).toBe(false);
@@ -602,10 +663,10 @@ test("the tmux launch stands down for signed-out and pending accounts", async ()
   });
   const view = await mount(initial);
   mounted.push(view);
-  const out = view.host.querySelector<HTMLButtonElement>('button[aria-label="Copy the agent command for Out"]')!;
-  const pending = view.host.querySelector<HTMLButtonElement>('button[aria-label="Copy the agent command for Pending"]')!;
-  expect(out.disabled).toBe(true);
-  expect(pending.disabled).toBe(true);
+  openRow(view.host, "out");
+  openRow(view.host, "pending");
+  expect(view.host.querySelector('button[aria-label="Copy the agent command for Out"]')).toBeNull();
+  expect(view.host.querySelector('button[aria-label="Copy the agent command for Pending"]')).toBeNull();
 });
 
 test("a switch-failure notice shows the server's real error text beside Retry", async () => {
@@ -633,9 +694,9 @@ test("quota windows render as labeled meters with remaining capacity", async () 
   expect(detail.textContent).toContain("Week");
   expect(detail.textContent).toContain("67%");
   expect(detail.textContent).toContain("20%");
-  const activeRow = view.host.querySelector('button[aria-current="true"]')!;
-  expect(activeRow.textContent).toContain("20%");
-  expect(activeRow.textContent).not.toContain("54%");
+  // Each percentage once: no summary figure repeats a window's.
+  expect(view.host.querySelector('[data-account-row="acc"]')!.textContent!.match(/20%/g)).toHaveLength(1);
+  expect(view.host.querySelector('[data-account-row="acc"]')!.textContent).not.toContain("54%");
 });
 
 test("an aged account quota snapshot renders a visible as-of hint", async () => {
@@ -653,7 +714,7 @@ test("an aged account quota snapshot renders a visible as-of hint", async () => 
   const view = await mount(initial);
   mounted.push(view);
 
-  expect(view.host.querySelector('[aria-label="Quota windows for Acc"]')?.textContent).toContain("as of");
+  expect(view.host.querySelector('[data-account-row="acc"]')?.textContent).toContain("As of");
 });
 
 test("a header-opened panel ages quota hints and reset ETAs while it remains mounted", async () => {
@@ -683,16 +744,16 @@ test("a header-opened panel ages quota hints and reset ETAs while it remains mou
         },
       }],
     }), "header");
-    const detail = () => view!.host.querySelector('[aria-label="Quota windows for Acc"]')!;
+    const detail = () => view!.host.querySelector('[data-account-row="acc"]')!;
 
-    expect(detail().textContent).not.toContain("as of");
-    expect(detail().textContent).toContain(formatResetEta(resetsAt, now));
+    expect(detail().textContent).not.toContain("As of");
+    expect(detail().textContent).toContain(formatResetClock(resetsAt, now));
 
     setSystemTime(new Date((now + 2 * 60) * 1000));
     flushSync(() => tick!());
 
-    expect(detail().textContent).toContain(formatQuotaAsOf(observedAt)!);
-    expect(detail().textContent).toContain(formatResetEta(resetsAt, now + 2 * 60));
+    expect(detail().textContent).toContain(asOfNote(observedAt));
+    expect(detail().textContent).toContain(formatResetClock(resetsAt, now + 2 * 60));
   } finally {
     await view?.unmount();
     globalThis.setInterval = realSetInterval;
@@ -700,7 +761,7 @@ test("a header-opened panel ages quota hints and reset ETAs while it remains mou
   }
 });
 
-test("distinct stale quota windows retain their own as-of hints", async () => {
+test("stale windows read once: the row names the oldest reading, not one hint per window", async () => {
   const sessionObservedAt = Date.parse("2020-01-01T09:00:00.000Z") / 1000;
   const weeklyObservedAt = Date.parse("2020-01-01T09:10:00.000Z") / 1000;
   const initial = state(login({ phase: "authenticated" }), {
@@ -716,11 +777,11 @@ test("distinct stale quota windows retain their own as-of hints", async () => {
   });
   const view = await mount(initial);
   mounted.push(view);
-  const detail = view.host.querySelector('[aria-label="Quota windows for Acc"]')!;
+  const row = view.host.querySelector('[data-account-row="acc"]')!;
 
-  expect(detail.textContent).toContain(formatQuotaAsOf(sessionObservedAt)!);
-  expect(detail.textContent).toContain(formatQuotaAsOf(weeklyObservedAt)!);
-  expect(detail.textContent?.match(/as of/g)).toHaveLength(2);
+  expect(row.textContent).toContain(asOfNote(sessionObservedAt));
+  expect(row.textContent).not.toContain(asOfNote(weeklyObservedAt));
+  expect(row.textContent?.match(/As of/g)).toHaveLength(1);
 });
 
 test("stale quota windows without timestamps retain a visible last-known label", async () => {
@@ -738,10 +799,10 @@ test("stale quota windows without timestamps retain a visible last-known label",
   const view = await mount(initial);
   mounted.push(view);
 
-  expect(view.host.querySelector('[aria-label="Quota windows for Acc"]')?.textContent).toContain("Last known values");
+  expect(view.host.querySelector('[data-account-row="acc"]')?.textContent).toContain("Last known values");
 });
 
-// ── Issues #1418 / #1373 — the two card actions fire on click, no confirm ─────
+// ── Issues #1418 / #1373 — Refresh fires on click; a reset arms a confirmation first ─────
 
 const codexCard = (over: Record<string, unknown> = {}) => ({
   id: "account-a", label: "Account A", kind: "managed" as const, authPresent: true, authHealth: "authenticated" as const, plan: "pro",
@@ -759,6 +820,7 @@ test("Refresh re-reads that account's limits on click, with no confirmation step
     refreshLimits: async (id) => { refreshed.push(id); return true; },
   }));
   mounted.push(view);
+  openRow(view.host, "account-a");
   const refresh = view.host.querySelector<HTMLButtonElement>('button[data-account-refresh-limits="account-a"]')!;
   expect(refresh.disabled).toBeFalse();
   flushSync(() => { refresh.click(); });
@@ -767,7 +829,19 @@ test("Refresh re-reads that account's limits on click, with no confirmation step
   expect(view.host.textContent).not.toContain("Confirm");
 });
 
-test("Use one reset fires on the first click and the card shows the new window once the store answers (#1373)", async () => {
+const resetCard = async (calls: string[], over: Record<string, unknown> = {}) => {
+  const view = await mount(state(login({ phase: "authenticated" }), {
+    engine: "codex",
+    accounts: [codexCard(over)],
+    useResetCredit: async (id) => { calls.push(id); return true; },
+  }));
+  mounted.push(view);
+  return view;
+};
+const useButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('button[data-account-use-reset="account-a"]')!;
+const armedLine = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-account-reset-armed="account-a"]');
+
+test("Use one reset arms a confirmation on the first press and spends nothing until the explicit confirm (#1373)", async () => {
   const redeemed: string[] = [];
   const initial = state(login({ phase: "authenticated" }), {
     engine: "codex",
@@ -776,15 +850,26 @@ test("Use one reset fires on the first click and the card shows the new window o
   });
   const view = await mount(initial);
   mounted.push(view);
-  const block = () => view.host.querySelector('[data-account-limits="account-a"]')!;
+  const block = () => view.host.querySelector('[data-account-row="account-a"]')!;
   expect(block().textContent).toContain("0%");
   expect(block().textContent).toContain("1 reset available");
-  const use = view.host.querySelector<HTMLButtonElement>('button[data-account-use-reset="account-a"]')!;
-  expect(use.disabled).toBeFalse();
-  flushSync(() => { use.click(); });
+  expect(useButton(view.host).disabled).toBeFalse();
+  flushSync(() => { useButton(view.host).click(); });
+  await Promise.resolve();
+  expect(redeemed).toEqual([]);
+  const armed = armedLine(view.host)!;
+  expect(armed.textContent).toContain("One reset is spent for this account and cannot be taken back.");
+  // The armed line replaces the reset line, and the confirm takes focus.
+  expect(useButton(view.host)).toBeNull();
+  const confirm = view.host.querySelector<HTMLButtonElement>('[data-account-reset-confirm="account-a"]')!;
+  expect(confirm.textContent).toBe("Use one reset");
+  expect(document.activeElement).toBe(confirm);
+
+  flushSync(() => { confirm.click(); });
   await Promise.resolve();
   expect(redeemed).toEqual(["account-a"]);
-  expect(view.host.textContent).not.toContain("Confirm");
+  expect(armedLine(view.host)).toBeNull();
+  expect(useButton(view.host)).not.toBeNull();
 
   // The store answers with the new window: zero used, a later reset, no credit left.
   const later = Math.floor(Date.now() / 1000) + 7 * 86_400;
@@ -797,9 +882,76 @@ test("Use one reset fires on the first click and the card shows the new window o
     useResetCredit: initial.useResetCredit,
   }));
   expect(block().textContent).toContain("100%");
-  expect(block().textContent).toContain("No resets available");
   expect(block().textContent).not.toContain("rate-limited");
-  expect(view.host.querySelector<HTMLButtonElement>('button[data-account-use-reset="account-a"]')!.disabled).toBeTrue();
+  // With no reset left the line is gone from the row; the open row says so.
+  expect(view.host.querySelector('button[data-account-use-reset="account-a"]')).toBeNull();
+  openRow(view.host, "account-a");
+  expect(block().textContent).toContain("No resets available");
+});
+
+test("Cancel on an armed reset spends nothing and puts the Use one reset line back", async () => {
+  const redeemed: string[] = [];
+  const view = await resetCard(redeemed);
+  flushSync(() => { useButton(view.host).click(); });
+  flushSync(() => { buttonNamed(armedLine(view.host)!, "Cancel")!.click(); });
+  await Promise.resolve();
+  expect(redeemed).toEqual([]);
+  expect(armedLine(view.host)).toBeNull();
+  expect(useButton(view.host)).not.toBeNull();
+});
+
+test("Escape disarms an armed reset without closing the panel, and the arm times out after ten seconds, spending nothing", async () => {
+  const redeemed: string[] = [];
+  let closed = 0;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root: Root = createRoot(host);
+  const initial = state(login({ phase: "authenticated" }), {
+    engine: "codex",
+    accounts: [codexCard()],
+    useResetCredit: async (id) => { redeemed.push(id); return true; },
+  });
+  flushSync(() => { root.render(<AccountsPanel state={initial} onClose={() => { closed += 1; }} />); });
+  mounted.push({ unmount: async () => { flushSync(() => { root.unmount(); }); host.remove(); } });
+
+  flushSync(() => { useButton(host).click(); });
+  const confirm = host.querySelector<HTMLButtonElement>('[data-account-reset-confirm="account-a"]')!;
+  flushSync(() => { dispatch(confirm, new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+  expect(armedLine(host)).toBeNull();
+  expect(closed).toBe(0);
+
+  const timers: Array<() => void> = [];
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, ms?: number) => {
+    if (ms === 10_000) { timers.push(callback); return 0 as unknown as ReturnType<typeof setTimeout>; }
+    return realSetTimeout(callback, ms);
+  }) as typeof setTimeout;
+  try {
+    flushSync(() => { useButton(host).click(); });
+    expect(armedLine(host)).not.toBeNull();
+    expect(timers).toHaveLength(1);
+    flushSync(() => { timers[0]!(); });
+    expect(armedLine(host)).toBeNull();
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+  await Promise.resolve();
+  expect(redeemed).toEqual([]);
+});
+
+test("an armed reset in Ukrainian says the reset cannot be taken back, in natural words", async () => {
+  const previous = getLocale();
+  setLocale("uk");
+  try {
+    const view = await mount(state(login({ phase: "authenticated" }), { engine: "codex", accounts: [codexCard()] }));
+    mounted.push(view);
+    flushSync(() => { useButton(view.host).click(); });
+    expect(armedLine(view.host)!.textContent).toContain("Для цього акаунта буде витрачено один скид, його не можна повернути.");
+    expect(buttonNamed(armedLine(view.host)!, "Скасувати")).toBeDefined();
+    expect(buttonNamed(armedLine(view.host)!, "Використати скид")).toBeDefined();
+  } finally {
+    setLocale(previous);
+  }
 });
 
 test("an action in flight marks its button busy and holds the other action until it settles (#1418)", async () => {
@@ -809,6 +961,7 @@ test("an action in flight marks its button busy and holds the other action until
     limitsBusy: { accountId: "account-a", operation: "resetCredit" },
   }));
   mounted.push(view);
+  openRow(view.host, "account-a");
   const use = view.host.querySelector<HTMLButtonElement>('button[data-account-use-reset="account-a"]')!;
   const refresh = view.host.querySelector<HTMLButtonElement>('button[data-account-refresh-limits="account-a"]')!;
   expect(use.getAttribute("aria-busy")).toBe("true");
@@ -824,6 +977,7 @@ test("Main arms and confirms through the same remove control, saying its folder 
   let removed: string | null = null;
   const view = await mount(state(login({ phase: "authenticated" }), { accounts: [mainAcc, managedAcc], active: "acc", remove: async (id) => { removed = id; return true; } }));
   mounted.push(view);
+  openRow(view.host, "default");
   flushSync(() => { (view.host.querySelector('[data-account-remove="default"]') as HTMLButtonElement).click(); });
   const armed = view.host.querySelector('[data-account-remove-armed="default"]')!;
   expect(armed.textContent).toContain("Remove Main from Delegatus? Nothing in its own folder is deleted");
@@ -841,13 +995,39 @@ test("a live-session refusal names each conversation as a link that opens it", a
   };
   const view = await mount(state(login({ phase: "authenticated" }), { accounts: [managedAcc], removal: { kind: "refused", refusal } }));
   mounted.push(view);
-  const links = [...view.host.querySelectorAll("[data-account-refusal-sessions] a")] as HTMLAnchorElement[];
+  const links = [...view.host.querySelectorAll("a[data-account-refusal-session]")] as HTMLAnchorElement[];
   expect(links.map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
     ["Fix the login form", "#c=conversation_one"],
     ["rollout-two.jsonl", "#f=%2Fsessions%2F2026%2F10%2Frollout-two.jsonl"],
   ]);
-  expect(view.host.querySelector("[data-account-refusal-sessions]")!.textContent).toContain("Open each one to stop it or move it to another account");
-  expect(view.host.querySelector("[data-account-refusal-sessions]")!.textContent).toContain("and 2 more");
+  expect(view.host.querySelector("[data-account-refusal]")!.textContent).toContain("Open each one to stop it or move it to another account");
+  expect(view.host.querySelector("[data-account-refusal]")!.textContent).toContain("and 2 more");
+});
+
+test("a live-session refusal keeps its \"and N more\" right after the last link, ahead of Close", async () => {
+  const refusal: AccountRemovalRefusal = {
+    accountId: "acc", label: "Acc", reasons: ["live_sessions"], sessionCount: 4,
+    sessions: [
+      { conversationId: "conversation_one", path: null, title: "Fix the login form" },
+      { conversationId: "conversation_two", path: null, title: "Second" },
+    ],
+  };
+  const view = await mount(state(login({ phase: "authenticated" }), { accounts: [managedAcc], removal: { kind: "refused", refusal } }));
+  mounted.push(view);
+  const links = [...view.host.querySelectorAll("a[data-account-refusal-session]")];
+  const more = view.host.querySelector("[data-account-refusal-more]")!;
+  const close = view.host.querySelector("[data-account-refusal-close]")!;
+  expect(more.textContent).toBe("and 2 more");
+  expect(links.at(-1)!.nextElementSibling).toBe(more);
+  expect(more.nextElementSibling).toBe(close);
+});
+
+test("the Claude sign-in Cancel in a row is a plain text action like the Codex one", async () => {
+  const view = await mount(state(login({ phase: "awaiting_browser" })));
+  mounted.push(view);
+  const cancel = [...view.host.querySelectorAll("button")].find((button) => button.textContent === "Cancel")!;
+  expect(cancel.className.split(/\s+/)).not.toEqual(expect.arrayContaining(["border"]));
+  expect(cancel.className.split(/\s+/)).not.toContain("bg-canvas");
 });
 
 test("Main's summary says its files stay in place and offers Show again", async () => {
@@ -926,7 +1106,7 @@ test("a hidden Main is shown again from account setup after the summary is close
   const reloaded = createEngineAccountsStore("claude", { fetcher });
   await reloaded.refresh();
   await view.rerender(reloaded);
-  expect(view.host.querySelector('[data-account-remove="default"]')).toBeNull();
+  expect(view.host.querySelector('[data-account-row="default"]')).toBeNull();
   const offer = view.host.querySelector('[data-account-restore="default"]') as HTMLButtonElement;
   expect(offer.textContent).toBe("Show Main again");
   const restoreSettled = mutationSettled(reloaded);
@@ -936,6 +1116,8 @@ test("a hidden Main is shown again from account setup after the summary is close
 
   expect(calls).toContain('POST /api/accounts/claude {"action":"restore","id":"default"}');
   expect(hidden).toBeFalse();
+  expect(view.host.querySelector('[data-account-row="default"]')).not.toBeNull();
+  openRow(view.host, "default");
   expect(view.host.querySelector('[data-account-remove="default"]')).not.toBeNull();
   expect(view.host.querySelector("[data-account-hidden-offer]")).toBeNull();
 });
@@ -960,14 +1142,14 @@ test("a watched retry clears an old login error and shows live limits without a 
     const view = await mount(store);
     mounted.push(view);
     // A sign-in in flight shows no result of the attempt before it.
-    expect(view.host.textContent).toContain("signing in…");
+    expect(view.host.querySelector("[data-account-status]")?.getAttribute("aria-label")).toBe("Main: signing in…");
     expect(view.host.textContent).not.toContain("Auth error");
-    expect(view.host.textContent).not.toContain("no data yet");
+    expect(view.host.textContent).not.toContain("No data yet");
     phase = "authenticated";
     await store.refresh();
     await view.rerender(store);
     const row = view.host.querySelector('[data-account-row="default"]')!;
-    expect(row.textContent).toContain("Authenticated");
+    expect(row.querySelector("[data-account-status]")?.getAttribute("aria-label")).toBe("Main: Authenticated");
     expect(row.querySelectorAll("[data-limit-row]").length).toBe(2);
     expect(row.querySelector('[role="alert"]')).toBeNull();
     expect([...row.querySelectorAll("button")].some((button) => button.textContent?.trim() === "Retry")).toBe(false);
@@ -1012,14 +1194,16 @@ test("a held provider save closes the editor and shows the new name at once, and
     return new Response(JSON.stringify({ error: "The provider URL must use https" }), { status: 400, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   const editor = () => view!.host.querySelector('[data-claude-provider-editor="provider"]') as HTMLElement;
-  const field = (label: string) => editor().querySelector(`input[aria-label="${label}"]`) as HTMLInputElement | null;
+  // A closed editor draws nothing on the row.
+  const field = (label: string) => (editor()?.querySelector(`input[aria-label="${label}"]`) ?? null) as HTMLInputElement | null;
   const type = (input: HTMLInputElement, value: string) => {
     const key = Object.keys(input).find((name) => name.startsWith("__reactProps$"))!;
     flushSync(() => (input as unknown as Record<string, { onChange(event: unknown): void }>)[key]!.onChange({ target: { value } }));
   };
   const button = (text: string) => [...editor().querySelectorAll("button")].find((candidate) => candidate.textContent === text)!;
   try {
-    flushSync(() => dispatch(button("Edit provider"), new dom.MouseEvent("click", { bubbles: true })));
+    openRow(view!.host, "provider");
+    flushSync(() => dispatch(view!.host.querySelector('[data-account-provider-edit="provider"]')!, new dom.MouseEvent("click", { bubbles: true })));
     type(field("Display name")!, "Gateway");
     type(field("Provider token")!, "typed-fixture-value");
     flushSync(() => dispatch(button("Save provider"), new dom.MouseEvent("click", { bubbles: true })));
@@ -1047,4 +1231,248 @@ test("a held provider save closes the editor and shows the new name at once, and
   } finally {
     globalThis.fetch = saved;
   }
+});
+
+test("a row with credits shows a whole balance, each percentage once and its name once", async () => {
+  const resetsAt = Math.floor(Date.now() / 1000) + 3 * 86_400;
+  const view = await mount(state(login({ phase: "authenticated" }), {
+    engine: "codex",
+    accounts: [{
+      id: "spare", label: "Spare", kind: "managed", authPresent: true, authHealth: "authenticated", plan: "pro", loginPending: false, loginState: "authenticated", deviceAuth: null, login: null,
+      limits: { freshness: "fresh", session: { usedPercent: 97, resetsAt: null, windowMinutes: 300 }, weekly: { usedPercent: 40, resetsAt, windowMinutes: 10_080 }, checkedAt: new Date().toISOString() },
+      paidCredits: { balance: "49695.719750", checkedAt: new Date().toISOString() }, spendCredits: false,
+    }],
+    active: "spare",
+  }));
+  mounted.push(view);
+  const row = view.host.querySelector('[data-account-row="spare"]')!;
+  const text = row.textContent!;
+  expect(text).toContain("49,696");
+  expect(text).not.toContain("719");
+  expect(text.match(/3%/g)).toHaveLength(1);
+  expect(text.match(/60%/g)).toHaveLength(1);
+  expect(text.match(/Spare/g)).toHaveLength(1);
+  // The balance's read time shows only when it differs from the check time.
+  expect(text).not.toContain("read ");
+  openRow(view.host, "spare");
+  expect(row.textContent!.match(/Spare/g)).toHaveLength(1);
+  // What spending does while on is the open row's line, and only while the switch is on.
+  expect(row.textContent).not.toContain("keeps working on credits");
+});
+
+// ── The row's lifecycle: closing, sign-in ending, one statement of the reading ─────
+
+test("closing a row disarms its removal, by its toggle and by opening another row", async () => {
+  const removed: string[] = [];
+  const other = { ...managedAcc, id: "other", label: "Other" };
+  const view = await mount(state(login({ phase: "authenticated" }), { accounts: [managedAcc, other], active: "other", remove: async (id) => { removed.push(id); return true; } }));
+  mounted.push(view);
+  const armedOf = (id: string) => view.host.querySelector(`[data-account-remove-armed="${id}"]`);
+  const arm = (id: string) => {
+    openRow(view.host, id);
+    flushSync(() => { view.host.querySelector<HTMLButtonElement>(`[data-account-remove="${id}"]`)!.click(); });
+    expect(armedOf(id)).not.toBeNull();
+  };
+  arm("acc");
+  openRow(view.host, "acc");
+  expect(view.host.querySelector('[data-account-toggle="acc"]')!.getAttribute("aria-expanded")).toBe("false");
+  expect(armedOf("acc")).toBeNull();
+  arm("acc");
+  openRow(view.host, "other");
+  expect(armedOf("acc")).toBeNull();
+  expect(view.host.querySelector('[data-account-toggle="other"]')!.getAttribute("aria-expanded")).toBe("true");
+  expect(removed).toEqual([]);
+});
+
+/** A Codex account that is signed out, as the list names it. */
+const signedOutCodex = { id: "old", label: "Old", kind: "managed" as const, authPresent: false, authHealth: "signed_out" as const, loginPending: false, loginState: "idle" as const, deviceAuth: null, login: null };
+
+async function signInPressed(accounts: Array<typeof signedOutCodex | typeof managedAcc>) {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).startsWith("/api/transfer/accounts")) return Response.json({ ok: true, result: [] });
+    return Response.json({ account: { id: "old" }, deviceAuth: { url: "https://example.invalid/device", code: "QXWT-7KPL" } });
+  }) as typeof fetch;
+  try {
+    const initial = state(login(), { engine: "codex", accounts, active: "old" });
+    const view = await mount(initial);
+    mounted.push(view);
+    flushSync(() => { view.host.querySelector<HTMLButtonElement>('[data-account-signin-start="old"]')!.click(); });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return { view, initial };
+  } finally { globalThis.fetch = saved; }
+}
+
+test("a device sign-in line shows between the press and the next read, and ends when that read says authenticated", async () => {
+  const { view, initial } = await signInPressed([signedOutCodex]);
+  const line = () => view.host.querySelector('[data-account-signin="old"]');
+  expect(line()?.textContent).toContain("QXWT-7KPL");
+  await view.rerender({ ...initial, accounts: [{ ...signedOutCodex, authPresent: true, authHealth: "authenticated", loginState: "authenticated" }] });
+  expect(line()).toBeNull();
+  // A later read does not bring a finished sign-in's code back.
+  await view.rerender({ ...initial, accounts: [{ ...signedOutCodex, loginPending: true, loginState: "pending" }] });
+  expect(line()).toBeNull();
+});
+
+test("a device sign-in line ends when the next read shows the account signed out with no pending login, and stays while it is pending", async () => {
+  const { view, initial } = await signInPressed([signedOutCodex]);
+  const line = () => view.host.querySelector('[data-account-signin="old"]');
+  expect(line()).not.toBeNull();
+  await view.rerender({ ...initial, accounts: [{ ...signedOutCodex, loginPending: true, loginState: "pending" }] });
+  expect(line()?.textContent).toContain("QXWT-7KPL");
+  await view.rerender({ ...initial, accounts: [{ ...signedOutCodex }] });
+  expect(line()).toBeNull();
+});
+
+test("an opened row names an identical credit and limits reading once across midnight, in both languages", async () => {
+  const previous = getLocale();
+  try {
+    for (const locale of ["en", "uk"] as const) {
+      setLocale(locale);
+      // Just before midnight the day before: the limits' own line words it with its date rule, the credit line with the calendar's.
+      setSystemTime(new Date("2026-11-05T09:00:00Z"));
+      const stamp = "2026-11-04T20:14:00Z";
+      const account = { ...managedAcc, spendCredits: true, paidCredits: { balance: "100", checkedAt: stamp },
+        limits: { freshness: "fresh" as const, session: null, weekly: { usedPercent: 99, resetsAt: null, windowMinutes: 10_080, observedAt: Date.parse(stamp) / 1000 }, checkedAt: stamp } };
+      const view = await mount(state(login({ phase: "authenticated" }), { engine: "codex", accounts: [account] }));
+      mounted.push(view);
+      openRow(view.host, account.id);
+      const row = view.host.querySelector("[data-account-row]")!;
+      const clock = formatCheckedClock(stamp);
+      expect(row.textContent!.split(clock)).toHaveLength(2);
+      expect(row.querySelector("[data-account-spend-credits]")!.textContent).not.toContain(translate(locale, "accounts.paidRead", { at: "" }).trim());
+    }
+  } finally { setSystemTime(); setLocale(previous); }
+});
+
+test("an opened row keeps a credit reading time that differs from the limits' by a minute or more", async () => {
+  setLocale("en");
+  setSystemTime(new Date("2026-11-05T09:00:00Z"));
+  try {
+    const observed = "2026-11-05T08:00:00Z";
+    const account = { ...managedAcc, spendCredits: true, paidCredits: { balance: "100", checkedAt: "2026-11-05T08:30:00Z" },
+      limits: { freshness: "fresh" as const, session: null, weekly: { usedPercent: 99, resetsAt: null, windowMinutes: 10_080, observedAt: Date.parse(observed) / 1000 }, checkedAt: observed } };
+    const view = await mount(state(login({ phase: "authenticated" }), { engine: "codex", accounts: [account] }));
+    mounted.push(view);
+    openRow(view.host, account.id);
+    expect(view.host.querySelector("[data-account-spend-credits]")!.textContent).toContain(translate("en", "accounts.paidRead", { at: formatCheckedClock("2026-11-05T08:30:00Z") }));
+  } finally { setSystemTime(); }
+});
+
+test("an opened row with a stale reading says when it was read once, on the Refresh line; the closed row keeps its note", async () => {
+  const observedAt = Date.parse("2020-01-01T09:00:00.000Z") / 1000;
+  const view = await mount(state(login({ phase: "authenticated" }), {
+    accounts: [{
+      ...managedAcc,
+      limits: { freshness: "stale", session: null, weekly: { usedPercent: 33, resetsAt: null, windowMinutes: 10_080, observedAt }, checkedAt: "2020-01-01T09:00:00.000Z" },
+    }],
+  }));
+  mounted.push(view);
+  const row = view.host.querySelector('[data-account-row="acc"]')!;
+  const note = () => row.querySelector('[data-account-note="stale"]');
+  expect(note()?.textContent).toBe(asOfNote(observedAt));
+  openRow(view.host, "acc");
+  expect(note()).toBeNull();
+  const clock = formatCheckedClock(new Date(observedAt * 1000).toISOString());
+  expect(row.textContent!.split(clock)).toHaveLength(2);
+  openRow(view.host, "acc");
+  expect(note()?.textContent).toBe(asOfNote(observedAt));
+});
+
+/** The history route's answer for one account: a weekly series whose window began two days before `now`, falling from 100 to `left`. */
+function weekHistory(engine: "claude" | "codex", accountId: string, now: number, left: number, samples = 12) {
+  const windowStart = now - 2 * 86_400;
+  const week = {
+    windowStart, resetsAt: windowStart + 7 * 86_400, windowSeconds: 7 * 86_400,
+    samples: Array.from({ length: samples }, (_, i) => ({ t: windowStart + Math.round((2 * 86_400 * i) / Math.max(1, samples - 1)), remaining: 100 - ((100 - left) * i) / Math.max(1, samples - 1) })),
+  };
+  const series = { session: { ...week, windowSeconds: 5 * 3600, samples: [] }, weekly: week };
+  return { claude: engine === "claude" ? series : null, codex: engine === "codex" ? series : null, claudeAccountId: engine === "claude" ? accountId : null, codexAccountId: engine === "codex" ? accountId : null, historySince: null };
+}
+
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+test.each(["claude", "codex"] as const)("a %s account row draws its week as a dimmed, inert background when a series is present and nothing when it is absent", async (engine) => {
+  const now = Math.floor(Date.now() / 1000);
+  const row = (id: string, label: string, used: number | null) => ({
+    id, label, kind: "managed" as const, authPresent: true, authHealth: "authenticated" as const,
+    loginPending: false, loginState: "authenticated" as const, deviceAuth: null,
+    limits: used === null ? null : { freshness: "fresh" as const, checkedAt: new Date(now * 1000).toISOString(), session: null, weekly: { usedPercent: used, resetsAt: now + 5 * 86_400, windowMinutes: 10_080, observedAt: now } },
+  });
+  const urls: string[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    urls.push(url);
+    const account = new URL(url, "http://local").searchParams.get("account")!;
+    if (account === "with-series" || account === "active-series") return Response.json(weekHistory(engine, account, now, 62));
+    if (account === "one-sample") return Response.json(weekHistory(engine, account, now, 62, 1));
+    return new Response("{}", { status: 500 });
+  }) as typeof fetch;
+  try {
+    const view = await mount(state(login(), { engine, accounts: [row("with-series", "Has series", 38), row("one-sample", "One sample", 38), row("no-history", "No history", 38), row("no-reading", "No reading", null), row("active-series", "Active", 38)], active: "active-series" }));
+    mounted.push(view);
+    await settle();
+    const rowOf = (id: string) => view.host.querySelector(`[data-account-row="${id}"]`)!;
+    const chart = rowOf("with-series").querySelector("svg[data-account-sparkline]") as SVGElement;
+    expect(chart).not.toBeNull();
+    // Behind the row's content: the row's first child, out of flow, taking the row's box, never a target.
+    expect(rowOf("with-series").firstElementChild).toBe(chart);
+    expect(chart.getAttribute("class")).toContain("pointer-events-none");
+    expect(chart.getAttribute("class")).toContain("absolute inset-0");
+    expect(chart.getAttribute("aria-hidden")).toBe("true");
+    expect(chart.hasAttribute("width") || chart.hasAttribute("height")).toBe(false);
+    expect(rowOf("with-series").getAttribute("class")).toContain("isolate");
+    // An area, the line and the even-pace guide; the area's fill is the low opacity the design names.
+    const area = chart.querySelector("[data-sparkline-area]")!;
+    expect(Number(area.getAttribute("fill-opacity"))).toBe(SPARKLINE_AREA_OPACITY);
+    expect(chart.querySelector("[data-sparkline-line]")).not.toBeNull();
+    expect(chart.querySelector("[data-sparkline-guide]")?.getAttribute("stroke-dasharray")).toBe("3 3");
+    // The strokes are dimmed to the 8–15% band; the area is the neutral muted ink fading to nothing at "now", never the engine tint.
+    expect(Number(chart.querySelector("[data-sparkline-line]")!.getAttribute("opacity"))).toBe(SPARKLINE_LINE_OPACITY);
+    expect(Number(chart.querySelector("[data-sparkline-guide]")!.getAttribute("opacity"))).toBe(SPARKLINE_GUIDE_OPACITY);
+    for (const opacity of [SPARKLINE_LINE_OPACITY, SPARKLINE_GUIDE_OPACITY]) expect(opacity >= 0.08 && opacity <= 0.15).toBe(true);
+    const stops = [...chart.querySelectorAll("linearGradient[data-sparkline-fade] stop")];
+    expect(stops.map((stop) => stop.getAttribute("stop-color"))).toEqual(["var(--color-muted)", "var(--color-muted)"]);
+    expect(stops.map((stop) => stop.getAttribute("stop-opacity"))).toEqual(["1", "0"]);
+    expect(area.getAttribute("fill")).toBe(`url(#${chart.querySelector("linearGradient")!.getAttribute("id")})`);
+    // The area rests on the row's bottom edge, so no strip of plain card shows between it and the row divider.
+    expect(area.getAttribute("d")).toMatch(/^M [\d.]+,100\.00 .* L [\d.]+,100\.00 Z$/);
+    // The row's own content is still there, unchanged.
+    expect(rowOf("with-series").querySelector('[data-account-limits="with-series"]')).not.toBeNull();
+    // The default account's row carries its own tint: its chart is the line and the guide, without the area.
+    const activeChart = rowOf("active-series").querySelector("svg[data-account-sparkline]")!;
+    expect(activeChart.querySelector("[data-sparkline-line]")).not.toBeNull();
+    expect(activeChart.querySelector("[data-sparkline-guide]")).not.toBeNull();
+    expect(activeChart.querySelector("[data-sparkline-area]")).toBeNull();
+    // Absent series: a failed read, a single reading, no weekly reading at all.
+    for (const id of ["one-sample", "no-history", "no-reading"]) expect(rowOf(id).querySelector("[data-account-sparkline]")).toBeNull();
+    // The request is the popover's, once per account that reports a week.
+    expect(urls.filter((url) => url.startsWith("/api/limits/history")).sort()).toEqual(["with-series", "one-sample", "no-history", "active-series"].sort().map((id) => `/api/limits/history?engine=${engine}&account=${id}&backfill=stored`));
+  } finally { globalThis.fetch = saved; }
+});
+
+test("the sparkline places the week on the popover's axis and reads an over-pace account below the guide", () => {
+  const start = 1_000_000;
+  const week = 7 * 86_400;
+  const series = (left: number) => ({ windowStart: start, resetsAt: start + week, windowSeconds: week, samples: [{ t: start, remaining: 100 }, { t: start + 2 * 86_400, remaining: left }] });
+  const under = sparklineGeometry(series(90))!;
+  const over = sparklineGeometry(series(20))!;
+  // The line ends where "now" is, 2/7 of the way across, and stops there.
+  expect(under.line[0]!.x).toBe(0);
+  expect(under.line[1]!.x).toBeCloseTo((2 / 7) * 100, 5);
+  // Guide: full at the start, empty at the reset, corner to corner inside the vertical inset.
+  expect(over.guide[0]!.x).toBe(0);
+  expect(over.guide[1]!.x).toBe(100);
+  expect(over.guide[0]!.y).toBeLessThan(over.guide[1]!.y);
+  const guideAtNow = over.guide[0]!.y + (over.guide[1]!.y - over.guide[0]!.y) * (2 / 7);
+  // SVG y grows downward: a larger y is lower. Under pace sits above the guide, over pace below it.
+  expect(under.line[1]!.y).toBeLessThan(guideAtNow);
+  expect(over.line[1]!.y).toBeGreaterThan(guideAtNow);
+  // Nothing to place: unknown window, unreported window, one reading, no series.
+  expect(sparklineGeometry(null)).toBeNull();
+  expect(sparklineGeometry({ ...series(50), windowStart: null })).toBeNull();
+  expect(sparklineGeometry({ ...series(50), resetsAt: null })).toBeNull();
+  expect(sparklineGeometry({ ...series(50), windowUnreported: true })).toBeNull();
+  expect(sparklineGeometry({ ...series(50), samples: [{ t: start, remaining: 100 }] })).toBeNull();
 });

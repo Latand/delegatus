@@ -142,12 +142,44 @@ const boardDelta = (from: Json, to: Json, base: string, etag: string) => () => n
     headers: { ETag: etag, "x-llv-files-delta-base": base, "x-llv-board-protocol": "2" },
   });
 
+test("file deltas and unchanged responses leave the shared launch route table unread", async () => {
+  const one = { ...representation("one"), boardProtocol: 2, launchRoutes: { "spawn:x": "first" } };
+  const two = { ...one, ...representation("two") };
+  const moved = { ...two, launchRoutes: { "spawn:x": "second" } };
+  const { fetcher } = scripted([
+    boardFull(one, "b1"), boardFull(one, "b2"),
+    boardDelta(one, two, "b2", "b3"),
+    () => new Response(null, { status: 304 }),
+    boardDelta(two, moved, "b3", "b4"),
+  ]);
+  const cache = createFilesClientCache(fetcher);
+  const unsubscribe = cache.subscribe(() => {});
+  try {
+    await cache.revalidate();
+    const routes = cache.read().launchRoutes;
+    await cache.revalidate();
+    expect(cache.read().launchRoutes).toBe(routes);
+    let reads = 0;
+    Object.defineProperty(routes, "spawn:x", { enumerable: true, get() { reads++; return "first"; } });
+    await cache.revalidate();
+    await cache.revalidate();
+    expect(cache.read().launchRoutes).toBe(routes);
+    expect(reads).toBe(0);
+    await cache.revalidate();
+    expect(cache.read().launchRoutes).toEqual({ "spawn:x": "second" });
+  } finally {
+    unsubscribe();
+    cache.dispose();
+  }
+});
+
 test("v2 multi-link reconstruction equals the full-summary client state, retaining every consumer field", async () => {
   const one: Json = { ...representation("one"), boardProtocol: 2, boardScope: "epoch.scope",
     tasks: [{ id: "t1", text: "Task", details: "complete editor text", assignments: [], prototypeReview: { status: "waiting", rounds: [1] } }],
     flows: [{ id: "f1", state: "waiting" }], workflows: [{ id: "w1", members: ["t1"] }],
     seatDecisions: [{ id: "s1", state: "waiting" }], prototypeReviewNotices: [{ id: "r1", state: "open" }],
-    workLinks: { tasks: { t1: { pr: 4 } }, pipelines: {} }, systemHealth: { tmux: { status: "healthy" } },
+    secretRequestNotices: [{ id: "secret-fixture", project: "p", createdAt: 1, expiresAt: 2, target: "entry" }],
+    workLinks: { tasks: { t1: { pr: 4 } }, pipelines: {} }, systemHealth: {},
     projectCatalog: [{ project: "p", conversations: 2 }], projectAliases: { old: "p" },
     conversationAliases: { old: "new" }, launchRoutes: { "spawn:x": "new" }, pipelinesError: "temporary store refusal",
   } as Json;
@@ -159,6 +191,7 @@ test("v2 multi-link reconstruction equals the full-summary client state, retaini
   three.files = [{ path: "/b", tag: "three" }, { path: "/new" }];
   three.flows = [];
   three.prototypeReviewNotices = [];
+  delete three.secretRequestNotices;
   const { seen, fetcher } = scripted([boardFull(one, "b1"), () => new Response(JSON.stringify({ deltas: [
     diffBoard(one, two, "b1", "b2"), diffBoard(two, three, "b2", "b3"),
   ] }), { headers: { ETag: "b3", "x-llv-files-delta-base": "b1", "x-llv-board-protocol": "2" } })]);
@@ -166,11 +199,13 @@ test("v2 multi-link reconstruction equals the full-summary client state, retaini
   const cold = createFilesClientCache(scripted([boardFull(three, "b3")]).fetcher);
   try {
     await cache.revalidate();
+    expect(cache.read().secretRequestNotices).toEqual(one.secretRequestNotices as never);
     const pipeline = cache.read().pipelines[0];
     await cache.revalidate();
     await cold.revalidate();
     expect(seen[0].headers["x-llv-board-protocol"]).toBe("2");
     expect(cache.certifiedGlobal()?.raw).toEqual(three);
+    expect(cache.read().secretRequestNotices).toBeUndefined();
     expect(cache.read()).toEqual(cold.read());
     expect(cache.read().pipelines[0]).toBe(pipeline);
   } finally { cache.dispose(); cold.dispose(); }

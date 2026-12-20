@@ -33,9 +33,11 @@ import { windowsStartIdentity } from "./windows-process-identity.mjs";
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { get as httpGet } from "node:http";
 import { basename, dirname, join } from "node:path";
 
 import { appDirIn } from "./appDir.mjs";
+import { VIEWER_PAGE_CHECK_TIMEOUT_MS, waitForStartupProgress } from "./launcher-deadline.mjs";
 export { RUNTIME_HOST_STARTUP_CEILING_MS, TERMINAL_BOOTSTRAP_TIMEOUT_MS } from "./launcher-deadline.mjs";
 
 export const RECORD_VERSION = 1;
@@ -137,7 +139,7 @@ function packageRevision(packageRoot) {
  * package root that moved since was updated by hand (`git pull`, a build), and
  * that newer choice wins over an older self-update release.
  *
- * @returns {{ dir: string, sha: string | null, published: boolean }}
+ * @returns {{ dir: string, sha: string | null, published: boolean, kind?: "package" }}
  */
 export function installedRelease(pointerFile, packageRoot) {
   const rootHead = isGitCheckout(packageRoot) ? headRevision(packageRoot) : null;
@@ -148,7 +150,7 @@ export function installedRelease(pointerFile, packageRoot) {
       const next = JSON.parse(readFileSync(join(parsed.dir, "package.json"), "utf8"));
       if (base.version === parsed.baseVersion && next.version === parsed.version
         && existsSync(join(parsed.dir, "dist", "standalone", "server.js")) && existsSync(join(parsed.dir, "dist", "runtime-host.mjs")))
-        return { dir: parsed.dir, sha: parsed.sha, published: true };
+        return { dir: parsed.dir, sha: parsed.sha, published: true, kind: "package" };
     }
     const sha = typeof parsed?.sha === "string" && /^[0-9a-f]{40}$/.test(parsed.sha) ? parsed.sha : null;
     const dir = typeof parsed?.dir === "string" ? parsed.dir : null;
@@ -403,7 +405,121 @@ function readinessError(error) {
   return kind ? `Viewer readiness probe failed (${kind})` : "Viewer readiness probe failed";
 }
 
-/** @typedef {{ phase: "files" | "page" | "chunk", status: "running" | "ready" | "failed", elapsedMs?: number, detail?: string | null }} ReadinessPhase */
+/** @typedef {{ phase: "files" | "page" | "chunk", status: "running" | "ready" | "failed", elapsedMs?: number, detail?: string | null, httpStatus?: number, error?: string, endpoint?: string }} ReadinessPhase */
+
+const READY_ROUTE = "/api/ready";
+const LEGACY_READY_ROUTE = "/api/files";
+const readinessSleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+/** A package update target is selected by a revision-bearing pointer. Its
+ * executable might be stale, so the route files cannot grant legacy fallback. */
+export function releaseHasRevisionReadiness(release) {
+  if (release?.kind === "package") return true;
+  if (!release?.dir) return false;
+  // Source proves the selected checkout's protocol even when its retained
+  // build output predates that source. Compiled route output covers packaged
+  // releases that omit the source tree.
+  return existsSync(join(release.dir, "src/app/api/ready/route.ts"))
+    || existsSync(join(release.dir, ".next/server/app/api/ready/route.js"))
+    // npm packages execute from dist/standalone. Its compiled route tree is
+    // the protocol declaration for that selected artifact.
+    || existsSync(join(release.dir, "dist/standalone/.next/server/app/api/ready/route.js"));
+}
+
+/** Authorization values must survive both header construction and parsing
+ * byte-for-byte, since the Viewer compares against the stored key verbatim. */
+export function accessKeyCanRoundTrip(value) {
+  return typeof value === "string" && value.length > 0
+    && value.trim() === value && !/[^\t\x20-\x7e]/.test(value);
+}
+
+/**
+ * @param {number} port
+ * @param {string} endpoint
+ * @param {string | null} revision
+ * @param {number} timeoutMs
+ * @param {Record<string, string>} headers
+ * @param {AbortSignal} [signal]
+ */
+function probeViewer(port, endpoint, revision, timeoutMs, headers, signal) {
+  return new Promise(resolve => {
+    const suffix = endpoint === READY_ROUTE ? `?revision=${encodeURIComponent(revision ?? "")}` : "";
+    const request = httpGet(`http://127.0.0.1:${port}${endpoint}${suffix}`, { headers, signal }, response => {
+      response.resume();
+      resolve({ httpStatus: response.statusCode, revision: response.headers["x-delegatus-viewer-revision"] });
+    });
+    request.on("error", error => resolve({ error: readinessError(error) }));
+    const timer = setTimeout(() => {
+      resolve({ error: "deadline" });
+      request.destroy();
+    }, timeoutMs);
+    request.once("close", () => clearTimeout(timer));
+  }).catch(error => ({ error: readinessError(error) }));
+}
+
+/** @typedef {{ phase: string | null, lastProgress: string }} StartupProgress */
+/** @typedef {[sequence: number, detail: StartupProgress, observedAt: number]} StartupMarker */
+
+/** The release is fixed for this child's lifetime. A legacy-eligible release
+ * may use the fallback probe within the same budget.
+ * @param {number} port
+ * @param {{ revision: string | null, silenceMs: number, deadline?: number, allowLegacyFallback?: boolean, signal?: AbortSignal, assertChildRunning?: () => void, probeAccess?: () => { headers: Record<string, string>, accessKeyUnsendable?: boolean }, onPhase?: (event: ReadinessPhase) => void, startupProgress?: () => StartupMarker[], onTimeout?: (detail: { reason: "silence" | "ceiling", phase: string | null, lastProgress: string | null }) => void, now?: () => number, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>, probe?: typeof probeViewer }} options
+ */
+export async function waitForViewerReadiness(port, {
+  revision, silenceMs, deadline = Infinity, allowLegacyFallback = !revision, signal, assertChildRunning = () => {},
+  probeAccess = () => ({ headers: {}, accessKeyUnsendable: false }), onPhase = () => {},
+  startupProgress = () => [], onTimeout = () => {},
+  now = () => performance.now(), sleep, probe = probeViewer,
+}) {
+  if (!revision && !allowLegacyFallback) return false;
+  let endpoint = revision ? READY_ROUTE : LEGACY_READY_ROUTE;
+  return waitForStartupProgress({
+    deadline, silenceMs, intervalMs: 200, signal, now, sleep,
+    onTimeout: ({ ceiling, lastProgress }) => onTimeout({
+      reason: ceiling ? "ceiling" : "silence",
+      phase: lastProgress?.phase ?? null,
+      lastProgress: lastProgress?.lastProgress ?? null,
+    }),
+    check: async (remaining, record) => {
+      const collectProgress = () => {
+        for (const marker of startupProgress()) record("viewer", ...marker);
+      };
+      while (true) {
+        assertChildRunning();
+        collectProgress();
+        if (remaining() <= 0) return false;
+        // The legacy probe goes through the same release access perimeter.
+        const { headers, accessKeyUnsendable } = probeAccess();
+        if (remaining() <= 0) return false;
+        onPhase({ phase: "files", status: "running", endpoint });
+        const started = now();
+        const budget = remaining();
+        const result = budget > 0
+          ? await probe(port, endpoint, revision, Math.ceil(Math.min(5_000, budget)), headers, signal)
+          : { error: "deadline" };
+        const observedAt = now();
+        assertChildRunning();
+        collectProgress();
+        const { httpStatus } = result;
+        const error = result.error ?? (observedAt >= deadline || remaining(observedAt) < 0 ? "deadline"
+          : endpoint === READY_ROUTE && httpStatus === 200 && result.revision !== revision ? "revision-mismatch" : undefined);
+        const accessRefused = httpStatus === 401 || httpStatus === 403;
+        // An unsendable key can prove a legacy listener. The separate page
+        // probe still refuses the replacement and drives rollback.
+        const ready = !error && (endpoint === READY_ROUTE
+          ? httpStatus === 200
+          : (httpStatus >= 200 && httpStatus < 400) || (accessKeyUnsendable && accessRefused));
+        onPhase({ phase: "files", status: ready ? "ready" : "failed", endpoint, httpStatus, error, elapsedMs: now() - started,
+          detail: error ?? (ready ? null : "http-status") });
+        // A legacy build's perimeter can deny the unknown route before Next
+        // returns 404. Both statuses still require legacy eligibility.
+        if (endpoint === READY_ROUTE && allowLegacyFallback && (httpStatus === 404 || accessRefused)) {
+          endpoint = LEGACY_READY_ROUTE;
+        } else return ready ? { ready: true, observedAt } : false;
+      }
+    },
+  });
+}
 
 
 /**
@@ -426,23 +542,29 @@ export async function probePageAndChunk(port, timeoutMs = 5_000, headers = {}, o
   let phase = "page";
   let started = performance.now();
   let failure = null;
-  const finish = () => onPhase({ phase, status: failure ? "failed" : "ready", elapsedMs: performance.now() - started, detail: failure });
+  let httpStatus;
+  let probeError;
+  const finish = () => onPhase({ phase, status: failure ? "failed" : "ready", elapsedMs: performance.now() - started,
+    detail: failure, httpStatus, error: probeError });
   onPhase({ phase, status: "running" });
   try {
     const page = await fetch(`http://127.0.0.1:${port}/`, { signal, redirect: "manual", headers });
+    httpStatus = page.status;
     const html = page.status === 200 ? await page.text() : (await page.body?.cancel(), "");
     if (page.status !== 200) return failure = `GET / answered ${page.status}`;
     const chunk = /["'](\/_next\/static\/[^"'?#]+\.js)["']/.exec(html)?.[1];
     if (!chunk) return null;
     finish();
     phase = "chunk";
+    httpStatus = undefined;
     started = performance.now();
     onPhase({ phase, status: "running" });
     const asset = await fetch(`http://127.0.0.1:${port}${chunk}`, { signal, redirect: "manual" });
+    httpStatus = asset.status;
     await asset.body?.cancel();
     return failure = asset.status === 200 ? null : `GET ${chunk} answered ${asset.status}`;
   } catch (error) {
-    return failure = readinessError(error);
+    return failure = probeError = readinessError(error);
   } finally {
     finish();
   }
@@ -454,9 +576,9 @@ export async function probePageAndChunk(port, timeoutMs = 5_000, headers = {}, o
  * @param {{ timeoutMs?: number, attemptTimeoutMs?: number, intervalMs?: number, headers?: Record<string, string>, onPhase?: (event: ReadinessPhase) => void, now?: () => number, sleep?: (milliseconds: number) => Promise<void>, probe?: (port: number, timeoutMs: number, headers: Record<string, string>, onPhase: (event: ReadinessPhase) => void) => Promise<string | null> }} [options]
  */
 export async function waitForPageAndChunk(port, {
-  timeoutMs = 90_000, attemptTimeoutMs = 5_000, intervalMs = 200,
+  timeoutMs = VIEWER_PAGE_CHECK_TIMEOUT_MS, attemptTimeoutMs = 5_000, intervalMs = 200,
   headers = {}, onPhase = () => {}, now = () => performance.now(),
-  sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
+  sleep = readinessSleep,
   probe = probePageAndChunk,
 } = {}) {
   const deadline = now() + timeoutMs;
@@ -473,17 +595,24 @@ export async function waitForPageAndChunk(port, {
 
 function readinessReason(detail) {
   if (detail === null || detail === undefined) return null;
-  if (["http-status", "probe-error", "deadline"].includes(detail)) return detail;
+  if (["http-status", "probe-error", "deadline", "revision-mismatch", "startup-budget", "startup-silence"].includes(detail)) return detail;
   if (detail === "Viewer readiness deadline expired") return "deadline";
+  if (/^(?:The server didn't respond within \d+ seconds|Сервер не відповів за \d+ секунд)\. \[[a-z -]+\]$/i.test(detail)) return "deadline";
+  if (/^(?:The server made no startup progress for \d+ seconds?|Запуск сервера не просувався протягом \d+ с)\. \[/.test(detail)) return "startup-silence";
+  if (/^(?:The server reached its startup deadline|Сервер вичерпав час на запуск)\. \[/.test(detail)) return "startup-budget";
   if (/^GET \/ answered [1-5]\d\d$/.test(detail)
     || /^GET \/_next\/static\/[^\s]+\.js answered [1-5]\d\d$/.test(detail)) return "http-status";
   if (/^Viewer readiness probe failed(?: \([A-Za-z][A-Za-z0-9_]{0,39}\))?$/.test(detail)) return "probe-error";
   return "probe-failed";
 }
 
+const startupPhases = ["http-ingress", "access", "release-authority", "state-compatibility", "registry", "activation"];
+const startupReceipt = /^\[viewer startup phase\] ([a-z-]+) (?:(running|ready) (\d{1,10})|progress (\d{1,10}) (\d{1,10}))\r?$/;
+const recordLimit = 451; // Keep roughly the last 90 s of immediate answers at a 200 ms cadence.
+
 /** A bounded record survives launcher exec, including a rollback's own boot.
- * Each start retains four runs; each phase keeps counters instead of a row
- * per attempt. Callers persist before dispatching any exec or rollback.
+ * Each start retains four runs. The files phase also covers the new probe,
+ * so an older launcher can preserve its observations when it rolls back.
  */
 export function createReadinessJournal(file, { revision, pid }, clock = () => performance.now()) {
   let runs;
@@ -501,10 +630,18 @@ export function createReadinessJournal(file, { revision, pid }, clock = () => pe
     };
   });
   const started = clock();
-  const run = { revision, pid, startedAt: new Date().toISOString(), status: "running", elapsedMs: 0,
+  const run = { revision, pid, startedAt: new Date().toISOString(), status: "running", elapsedMs: 0, startup: {},
     phases: Object.fromEntries(["files", "page", "chunk"].map(phase => [phase, { attempts: 0, elapsedMs: 0, status: "pending" }])) };
   runs.push(run);
   const phaseStarts = new Map();
+  const attemptStarts = new Map();
+  let startupLine = "";
+  let phaseIndex = -1;
+  let activeStartup = null;
+  let sequence = 0;
+  /** @type {StartupMarker[]} */
+  const markers = [];
+  let finished = false;
   const save = () => {
     run.elapsedMs = Math.max(0, Math.round(clock() - started));
     const temporary = `${file}.${process.pid}.tmp`;
@@ -520,19 +657,77 @@ export function createReadinessJournal(file, { revision, pid }, clock = () => pe
   save();
   return {
     /** @param {ReadinessPhase} event */
-    observe({ phase, status, detail = null }) {
+    observe({ phase, status, detail = null, elapsedMs, httpStatus, error, endpoint }) {
       const entry = run.phases[phase];
+      const now = clock();
       if (status === "running") {
         entry.attempts += 1;
-        if (!phaseStarts.has(phase)) phaseStarts.set(phase, clock());
+        if (!phaseStarts.has(phase)) phaseStarts.set(phase, now);
+        attemptStarts.set(phase, now);
+      } else {
+        const observation = { status, elapsedMs: Math.max(0, Math.round(elapsedMs ?? (now - attemptStarts.get(phase)))) };
+        if (endpoint) observation.endpoint = endpoint;
+        if (httpStatus !== undefined) observation.httpStatus = httpStatus;
+        if (error) observation.error = readinessReason(error) === "probe-error" ? error : readinessReason(error);
+        entry.observations ??= [];
+        if (entry.observations.length >= recordLimit) entry.observations.shift();
+        entry.observations.push(observation);
       }
       entry.status = status;
-      entry.elapsedMs = Math.max(0, Math.round(clock() - phaseStarts.get(phase)));
+      entry.elapsedMs = Math.max(0, Math.round(now - phaseStarts.get(phase)));
       entry.detail = readinessReason(detail);
       save();
     },
+    observeStartupOutput(chunk) {
+      if (finished) return;
+      const lines = (startupLine + String(chunk)).split("\n");
+      // A long diagnostic line cannot be a receipt. Retain only a sentinel
+      // until its newline so an arbitrary suffix cannot become a receipt.
+      startupLine = lines.pop() ?? "";
+      if (startupLine.length > 120 || startupLine.startsWith("!")) startupLine = "!";
+      for (const line of lines) {
+        const match = line.length <= 120 && startupReceipt.exec(line);
+        if (!match) continue;
+        const [, name, status, elapsed, doneText, totalText] = match;
+        const index = startupPhases.indexOf(name);
+        if (index < 0 || index < phaseIndex) continue;
+        const previous = run.startup[name];
+        const observedAt = clock();
+        if (status === "running") {
+          if (index === phaseIndex) continue;
+          activeStartup = { name, started: observedAt };
+          run.startup[name] = { status, elapsedMs: Number(elapsed) };
+        } else if (status === "ready") {
+          if (previous?.status === "ready") continue;
+          activeStartup = null;
+          run.startup[name] = { ...previous, status, elapsedMs: Number(elapsed) };
+        } else {
+          if (activeStartup?.name !== name) continue;
+          const done = Number(doneText), total = Number(totalText);
+          if (done <= (previous.done ?? 0) || (total !== 0 && done > total)) continue;
+          Object.assign(previous, { done, total, progressAtMs: Math.max(0, Math.round(observedAt - started)) });
+        }
+        phaseIndex = index;
+        const { done, total } = run.startup[name];
+        // Keep recent receipts in arrival order across one in-flight probe.
+        if (markers.length >= 32) markers.shift();
+        markers.push([++sequence, {
+          phase: activeStartup?.name ?? null,
+          lastProgress: done === undefined ? `${name} ${status}` : `${name} ${done}/${total || "?"}`,
+        }, observedAt]);
+        save();
+      }
+    },
+    startupProgress() {
+      return markers.splice(0);
+    },
     /** @param {string | null} [detail] */
     finish(detail = null) {
+      finished = true;
+      if (activeStartup) {
+        const { name, started } = activeStartup;
+        run.startup[name] = { ...run.startup[name], status: detail ? "failed" : "running", elapsedMs: Math.max(0, Math.round(clock() - started)) };
+      }
       run.status = detail ? "failed" : "ready";
       run.detail = readinessReason(detail);
       save();

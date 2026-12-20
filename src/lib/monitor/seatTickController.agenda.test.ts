@@ -135,7 +135,7 @@ test(`a configured autonomy wake${turboEnabled ? " with Turbo" : ""} still deliv
   expect((await runSeatTickCheck(PROJECT, rig.deps))?.verdict).toBe("wake");
   expect(rig.sent).toHaveLength(1);
   const text = rig.sent[0]!.text;
-  expect(text.length).toBeLessThanOrEqual(4_000);
+  expect(text.length).toBeLessThanOrEqual(wakeLimitWithReviews(text));
   expect(text).toContain(settings.reason);
   for (const lane of lanes) {
     const row = text.split("\n").find(line => line.startsWith(`- ${lane.id}`))!;
@@ -182,7 +182,7 @@ test.each([42, 43])("%i routed lanes still wake when liveness spends its share",
     expect(result).toMatchObject({ verdict: "wake", delivery: { outcome: "delivered" } });
     expect(rig.sent).toHaveLength(1);
     const text = rig.sent[0]!.text;
-    expect(text.length).toBeLessThanOrEqual(4_000);
+    expect(text.length).toBeLessThanOrEqual(wakeLimitWithReviews(text));
     expect(text).toContain(settings.reason);
     for (const lane of lanes) {
       const row = text.split("\n").find(line => line.startsWith(`- ${lane.id}|`));
@@ -220,7 +220,7 @@ test("a full roster with unavailable sources makes detail progress and then resp
       continue;
     }
     const text = rig.sent.at(-1)!.text;
-    expect(text.length).toBeLessThanOrEqual(4_000);
+    expect(text.length).toBeLessThanOrEqual(wakeLimitWithReviews(text));
     for (const lane of lanes) expect(text.split("\n").some(line => line.startsWith(`- ${lane.id}`))).toBe(true);
     expect(rig.written.at(-1)!.itemsShown!.length).toBeGreaterThan(before);
   }
@@ -285,7 +285,7 @@ test("bounded roster detail drains oldest first across fresh SQLite readers", as
     const result = await run(minute);
     expect(result.kind).toBe("wake");
     expect(result.count).toBeGreaterThan(shown.length);
-    expect(result.text.length).toBeLessThanOrEqual(4_000);
+    expect(result.text.length).toBeLessThanOrEqual(wakeLimitWithReviews(result.text));
     for (const lane of lanes) expect(result.text.split("\n").some(line => line.startsWith(`- ${lane.id}`))).toBe(true);
     shown.push(...result.ids);
     lastWake = minute;
@@ -308,7 +308,7 @@ test("the controller delivers the full seat-owned roster while detail remains ca
   expect(record?.verdict).toBe("wake");
   expect(rig.sent).toHaveLength(1);
   const text = rig.sent[0]!.text;
-  expect(text.length).toBeLessThanOrEqual(4_000);
+  expect(text.length).toBeLessThanOrEqual(wakeLimitWithReviews(text));
   for (const lane of lanes) expect(text).toContain(`- ${lane.id} | ${lane.title} |`);
   // The roster alone never acknowledges detail that the capped agenda omitted.
   const shown = rig.written.at(-1)!.itemsShown ?? [];
@@ -524,25 +524,31 @@ test("automatic drain holds seat sweeps and release resumes the next sweep", asy
   stopSeatTick();
 });
 
-test("a pass that outran its interval still checks due projects on each callback", async () => {
+test("a pass that outran its interval skips callbacks until completion", async () => {
   let fire = () => {};
-  let sweeps = 0;
+  let sweeps = 0, now = 0;
   const releases: (() => void)[] = [];
   startSeatTick({
+    clock: () => now, recordSuccessions: () => [], handoffHeld: () => false, drainHeld: () => false,
     scheduleInterval: (callback) => { fire = callback; return { unref() {} } as never; },
     sweep: () => { sweeps += 1; return new Promise<void>((resolve) => { releases.push(resolve); }); },
     policy: DEFAULT_SEAT_TICK_POLICY,
     log: () => {},
   });
-  fire();
-  fire();
-  expect(sweeps).toBe(3);
-  releases.forEach(release => release());
-  await Promise.resolve();
-  await Promise.resolve();
-  fire();
-  expect(sweeps).toBe(4);
-  releases.forEach(release => release());
+  try {
+    now = DEFAULT_SEAT_TICK_POLICY.checkIntervalMs * 2;
+    fire();
+    fire();
+    expect(sweeps).toBe(1);
+    releases[0]!();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    fire();
+    expect(sweeps).toBe(2);
+  } finally {
+    releases.forEach(release => release());
+    stopSeatTick();
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
 });
 
 test("a wake drops a lane closed during gathering and carries the current monitor note", async () => {
@@ -649,6 +655,9 @@ test("lane churn during every PR refresh still wakes the seat in one check", asy
 });
 
 const localGitWatchdogMode = process.env.LLV_LOCAL_GIT_WATCHDOG_MODE;
+const localGitStartupMs = 60_000;
+const localGitBlockedMs = 2_000;
+const localGitAdapters = ["hung", "failed"] as const;
 
 test.skipIf(!localGitWatchdogMode)("local Git wake watchdog child", async () => {
   const repo = process.env.LLV_LOCAL_GIT_WATCHDOG_REPO!;
@@ -697,7 +706,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
   git(["update-ref", "-d", "refs/heads/main"]);
   expect(git(["remote"])).toBe("");
 
-  for (const adapter of ["hung", "failed"] as const) {
+  for (const adapter of localGitAdapters) {
     const child = spawn(process.execPath, ["test", import.meta.path, "--test-name-pattern", "local Git wake watchdog child"], {
       env: { ...process.env, LLV_LOCAL_GIT_WATCHDOG_MODE: adapter, LLV_LOCAL_GIT_WATCHDOG_REPO: repo, LLV_LOCAL_GIT_WATCHDOG_TIP: tip },
       stdio: ["ignore", "pipe", "pipe"],
@@ -708,7 +717,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
     let timedOut = false;
     // The child keeps its own two-second check budget; allow interpreter
     // startup and fixture imports before that check starts.
-    const watchdog = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 15_000);
+    const watchdog = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, localGitStartupMs);
     try {
       const result = await new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
         child.once("error", reject);
@@ -727,7 +736,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
   blocked.stdout.on("data", chunk => { blockedOutput += chunk.toString(); });
   blocked.stderr.on("data", chunk => { blockedOutput += chunk.toString(); });
   let blockedByWatchdog = false;
-  const watchdog = setTimeout(() => { blockedByWatchdog = true; blocked.kill("SIGKILL"); }, 2_000);
+  const watchdog = setTimeout(() => { blockedByWatchdog = true; blocked.kill("SIGKILL"); }, localGitBlockedMs);
   try {
     const result = await new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
       blocked.once("error", reject);
@@ -809,7 +818,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
     await gatherSeatTickInput(PROJECT, diagnosticRig.deps.readState!(PROJECT), DEFAULT_SEAT_TICK_POLICY, diagnosticRig.deps.sources!);
     expect(errors.mock.calls.flat().join(" ")).toContain("local Git ancestry unavailable");
   } finally { errors.mockRestore(); }
-});
+}, localGitAdapters.length * localGitStartupMs + localGitBlockedMs + 30_000);
 
 test("a churn wake delivered before process exit is settled once after restart and credits only named lanes", async () => {
   const directory = fs.mkdtempSync(path.join(SANDBOX, "churn-restart-"));
@@ -1399,6 +1408,8 @@ test("a child whose host was released after a settled turn is finished, and harv
 test("a launch that failed before it ran is a terminal child with a failed outcome, harvested once (#1465)", async () => {
   const fixture = childFixture("failed-child");
   const child = fixture.spawn({ title: "build the exporter", unobserved: true });
+  const receipt = fixture.registry.spawnReceipt(child.launchId)!;
+  expect(fixture.registry.releaseStructuredSpawnAdmissionOwner(child.launchId, receipt.admissionOwner!).released).toBe(true);
   fixture.registry.failSpawn(child.launchId, "the host could not be started");
   fixture.seed();
   const rig = childRig(fixture);
@@ -1596,9 +1607,13 @@ test("a wake the record ended without proof keeps its identity inside its bound,
   expect(fixture.acknowledged()).toEqual([]);
   expect(record).toMatchObject({ verdict: "wake", delivery: { clientMessageId: expect.not.stringMatching(wake.clientMessageId), outcome: "deferred-outstanding" } });
   expect(rig.sent).toEqual([]);
-  expect(rig.cards.map((entry) => entry.card)).toMatchObject([{ ref: SEAT_TICK_WAKE_UNRESOLVED_REF, kind: "wake-unresolved", instance: wake.clientMessageId }]);
-  expect(rig.cards[0]!.card.detail).toContain('last answered "uncertain"');
-  expect(rig.cards[0]!.card.detail).toContain("dispatches no replacement wake");
+  /* The unconfirmed delivery also raises the recovery alarm card, once and apart from the wake's own card. */
+  const wakeCards = (cards: typeof rig.cards) => cards.map((entry) => entry.card).filter((card) => card.kind === "wake-unresolved");
+  const alarmCards = (cards: typeof rig.cards) => cards.map((entry) => entry.card).filter((card) => card.ref === "seat-recovery-blocked");
+  expect(wakeCards(rig.cards)).toMatchObject([{ ref: SEAT_TICK_WAKE_UNRESOLVED_REF, kind: "wake-unresolved", instance: wake.clientMessageId }]);
+  expect(alarmCards(rig.cards)).toHaveLength(1);
+  expect(wakeCards(rig.cards)[0]!.detail).toContain('last answered "uncertain"');
+  expect(wakeCards(rig.cards)[0]!.detail).toContain("dispatches no replacement wake");
 
   /* Past the wake interval, and past a re-designation of the SAME conversation
      at a higher epoch — one seat, so no supersession (#1594) — with the first
@@ -1618,7 +1633,9 @@ test("a wake the record ended without proof keeps its identity inside its bound,
     expect(deferred!.detail).toContain(`under key ${wake.clientMessageId}`);
     expect(deferred!.detail).toContain(`the fence lapses at ${new Date(fixture.now + 120 * MINUTE).toISOString().slice(0, 16).replace("T", " ")} UTC`);
     /* One occurrence, one card: the board's create receipt collapses the rest. */
-    expect(later.cards.map((entry) => entry.card.instance)).toEqual([wake.clientMessageId]);
+    expect(wakeCards(later.cards).map((card) => card.instance)).toEqual([wake.clientMessageId]);
+    /* The same epoch keeps its standing alarm card; a re-designated epoch opens its own, once. */
+    expect(alarmCards(later.cards)).toHaveLength(seat.seatEpoch === fixture.seat.seatEpoch ? 0 : 1);
   }
 
   /* The bound spent, with the record still unable to prove anything either way:
@@ -1668,13 +1685,19 @@ test("a wake nobody can account for is kept under its key past the deadline and 
   fixture.seed({ outstandingWake: wake });
   const first = childRig(fixture, { realWakeState: true });
   expect(await runSeatTickCheck(fixture.project, first.deps)).toMatchObject({ verdict: "wake", delivery: { outcome: "deferred-outstanding" } });
-  expect(fixture.row().outstandingWake).toEqual({ ...wake, preparedAt: new Date(fixture.now).toISOString() });
+  expect(fixture.row().outstandingWake).toEqual({ ...wake, preparedAt: new Date(fixture.now).toISOString(), preparationTimeUnknown: true });
   expect(first.cards).toEqual([]);
   expect(first.sent).toEqual([]);
-  const within = childRig(fixture, { realWakeState: true, now: fixture.now + 29 * MINUTE });
+  const within = childRig(fixture, { realWakeState: true, now: fixture.now + 15 * MINUTE - 1 });
   await runSeatTickCheck(fixture.project, within.deps);
   expect(within.cards).toEqual([]);
   expect(within.sent).toEqual([]);
+  const alarm = childRig(fixture, { realWakeState: true, now: fixture.now + 15 * MINUTE });
+  await runSeatTickCheck(fixture.project, alarm.deps);
+  expect(alarm.cards.map((entry) => entry.card)).toMatchObject([{ ref: SEAT_TICK_WAKE_UNRESOLVED_REF, instance: wake.clientMessageId }]);
+  expect(alarm.cards[0]!.card.detail).toContain("15 minutes");
+  expect(alarm.sent).toEqual([]);
+  expect(fixture.row().outstandingWake?.clientMessageId).toBe(wake.clientMessageId);
 
   const aged = childRig(fixture, { realWakeState: true, now: fixture.now + 61 * MINUTE });
   const record = await runSeatTickCheck(fixture.project, aged.deps);
@@ -1952,7 +1975,11 @@ test("cross-project, pipeline-owned, engine-native and unrelated conversations a
 
 test("a child the registry cannot place is unknown: not open work, not harvested, and said so (#1465)", async () => {
   const fixture = childFixture("unknown-child");
-  fixture.spawn({ title: "a reservation nothing settled", unobserved: true });
+  const child = fixture.spawn({ title: "a completed launch with no observed turn", unobserved: true, completedReceipt: true });
+  const receipt = fixture.registry.spawnReceipt(child.launchId)!;
+  // The producer finished, but no turn observation or host can place this child.
+  if (receipt.admissionOwner) expect(fixture.registry.releaseStructuredSpawnAdmissionOwner(child.launchId, receipt.admissionOwner).released).toBe(true);
+  expect(fixture.registry.spawnReceipt(child.launchId)?.admissionOwner ?? null).toBeNull();
   fixture.seed();
   const rig = childRig(fixture);
   const record = await runSeatTickCheck(fixture.project, rig.deps);
@@ -2028,7 +2055,7 @@ test("a busy child whose host is gone is a stall the registry can see, reported 
   expect(record).toMatchObject({ verdict: "wake", reasons: ["interval"] });
   expect(first.liveness).toEqual([{ conversationId: fixture.seat.conversationId }]);
   expect(fixture.row().stalledSeen).toEqual([`child:${child.id}`]);
-  const second = childRig(fixture, { now: fixture.now + 61 * MINUTE });
+  const second = childRig(fixture, { now: fixture.now + MINUTE });
   const stalled = await runSeatTickCheck(fixture.project, second.deps);
   expect(stalled).toMatchObject({ verdict: "wake", reasons: ["stalled"] });
   expect(stalled!.detail).toContain("host_gone_turn_open");
@@ -2419,3 +2446,45 @@ test("normal and proposal wakes separate operator instructions, epoch notes and 
   await runSeatTickCheck(PROJECT, otherAuthor.deps);
   expect(otherAuthor.sent[0]!.clientMessageId).not.toBe(first.sent[0]!.clientMessageId);
 });
+
+
+function waitingPageRig(stateFile: string, now: number) {
+  const rig = harness({ stateFile, now, settings: { ...defaultSeatTickSettings(PROJECT), monitorPrompt: "" } });
+  rig.deps.sources!.tasks = () => Array.from({ length: 55 }, (_, n) => ({ id: `page-${String(n).padStart(2, "0")}`, project: PROJECT, status: "blocked", text: `Waiting ${n}`, assignments: [], placement: "unplaced", createdAt: "2026-08-26T10:00:00Z", updatedAt: "2026-08-26T10:00:00Z" })) as never;
+  return rig;
+}
+
+test.skipIf(!!process.env.LLV_TASK_PAGE_RESTART_FILE)("task page ledger continues through the real controller in a restarted process", async () => {
+  const stateFile = path.join(SANDBOX, "task-page-restart.json");
+  for (let n = 0; n < 3; n++) {
+    const rig = waitingPageRig(stateFile, NOW + n * 60 * MINUTE);
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(rig.sent).toHaveLength(1);
+    expect(rig.sent[0]!.text).toContain(`- page-${String(n * 10).padStart(2, "0")} |`);
+  }
+  expect(readSeatTickState(PROJECT, stateFile).itemsShown?.filter(version => version.startsWith("reminder:waiting:"))).toHaveLength(30);
+  const child = Bun.spawn([process.execPath, "test", "src/lib/monitor/seatTickController.agenda.test.ts", "--test-name-pattern", "^task-page restart child$"], {
+    env: { ...process.env, LLV_TASK_PAGE_RESTART_FILE: stateFile }, stdout: "pipe", stderr: "pipe",
+  });
+  const timeout = setTimeout(() => child.kill(), 30_000);
+  try {
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, out + err).toBe(0);
+    expect(readSeatTickState(PROJECT, stateFile).itemsShown?.filter(version => version.startsWith("reminder:waiting:"))).toHaveLength(40);
+  } finally { clearTimeout(timeout); if (child.exitCode === null) child.kill(); await child.exited; }
+});
+
+test.skipIf(!process.env.LLV_TASK_PAGE_RESTART_FILE)("task-page restart child", async () => {
+  const rig = waitingPageRig(process.env.LLV_TASK_PAGE_RESTART_FILE!, NOW + 25 * 60 * MINUTE);
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.text).toContain("- page-30 |");
+  expect(rig.sent[0]!.text).not.toContain("- page-00 |");
+  expect(rig.sent[0]!.text).not.toContain("- page-40 |");
+});
+
+
+function wakeLimitWithReviews(text: string): number {
+  const newLines = text.split("\n").filter(line => line.startsWith("Instructions to review:") || line.startsWith("Open decision forms: not read"));
+  return 4_000 + newLines.reduce((size, line) => size + line.length + 2, 0);
+}

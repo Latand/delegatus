@@ -1015,8 +1015,14 @@ Both answers are tested at the tool; the ask line is tested at the tick.
 - **Failure and retry**: a retryable code (`rate_limited`, `network_failed`,
   `timed_out`, `telegram_failed`) leaves `state: "failed"`, and calling
   `bridge_report` again with the same key, still a replay for the log, re-sends
-  the row's stored `telegram.html`, byte for byte, under
-  `bridge-report:<reportId>:r<n>`. The replay's own arguments are ignored:
+  the row's stored `telegram.html`, byte for byte, under the same bot receipt
+  key. The bot service re-admits a confirmed refusal with no posted messages.
+  `telegram.receiptAttempt` freezes the key's suffix separately from the
+  bookkeeping attempt count; an older row keeps its existing `:r<n>` suffix.
+  A pending copy also recovers through that receipt. Once the row is stored,
+  the tool acknowledges its sequence even if Telegram bookkeeping is deferred;
+  `destinations.telegram.bookkeeping.state: "pending"` identifies that deferral.
+  The replay's own arguments are ignored:
   nothing is re-rendered, and the task list and deny list are not re-read. So
   the group gets exactly what was prepared beside the bridge row. `send_uncertain` is never
   re-sent: a second public post is worse than a missing one. The stored copy
@@ -1132,6 +1138,21 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   picker over the chats the bot may post in, the add-by-id form, "Name in
   reports", the public-group warning, and Save. It writes the project's
   `reportTelegram` through `PUT /api/projects/settings`.
+- **Chat avatars** (operator request, 2026-12-15). Each group row shows a
+  round avatar between its radio mark and its name: the chat's Telegram photo
+  (`src/components/telegram/ChatAvatar.tsx`), or, without one, the chat's
+  first letter on a colour its key picks, drawn with the team's
+  `MemberAvatar`. The browser loads `GET /api/telegram/bot/avatar?chat=<alias>`;
+  the server resolves only a chat it already knows, reads `getChat` →
+  `photo.small_file_id` → `getFile` → the file endpoint through a native bot
+  that can see it (a private chat's photo is the person's own), and keeps the
+  bytes under `<state>/telegram/avatars` for a day
+  (`src/lib/telegram/bot/chatAvatars.ts`: 256 KiB per photo, 256 entries and
+  8 MiB in all, expired then oldest evicted). A chat without a photo is
+  remembered the same way; a transient failure is held in memory for five
+  minutes and never written. Every answer but a photo is a 404 with
+  `x-delegatus-avatar: placeholder`, and the row keeps its letter, so a
+  missing photo never shows a broken image and the fixed-size box never moves.
 - **The opt-in stays explicit.** A project that never chose reads off.
   Switching on writes nothing until a group is picked and saved; switching off
   on a project that posts stores "Log only"; switching off a draft writes

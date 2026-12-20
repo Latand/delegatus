@@ -6,9 +6,8 @@ import path from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
-import { mergeRuntimeReceipts } from "@/components/TmuxComposer";
+import { mergeRuntimeReceipts } from "@/components/ConversationComposer";
 import { applyEvent, installSnapshot } from "@/components/runtime/runtimeModel";
-import type { Flow } from "@/lib/flows/types";
 import { UnixRuntimeHostClient } from "@/lib/runtime/client";
 import { runtimePresentationReceipt, runtimeScope, terminalRetryOperationId, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { projectEngineHostEvent } from "@/lib/runtime/engineHostEvents";
@@ -16,6 +15,7 @@ import { LIVE_TURN_TEXT_LIMIT } from "@/lib/runtime/liveTurn";
 import { structuredContentDigest, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { streamingVoiceDelivery } from "@/lib/runtime/voiceDelivery";
 
+import { recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { RuntimeHost, RuntimeHostFence } from "./host";
 import {
   RuntimeJournal,
@@ -58,6 +58,39 @@ test("unverified send evidence survives requeues, attempted clearing, compaction
       status: "queued", reason: "automatic-update-handoff", deliveryUnverified: true,
     });
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("ordered writer observations retain the earlier generation and require complete scoped history", () => {
+  const dir = sandbox("writer-history"), filename = path.join(dir, "events.sqlite");
+  const id = "writer-history", scope = runtimeScope("session", id);
+  const journal = new RuntimeJournal(filename);
+  const mark = (sessionId: string, cursor: number, turn: "running" | "idle") => journal.append({
+    scope, kind: "session-status",
+    producer: { kind: "viewer", eventKey: `agent-state:${sessionId}:${cursor}` },
+    payload: { sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", writerClaim: "fixture:1",
+      host: "hosted", turn, activeTurnId: turn === "running" ? "observed-turn" : null, nativeCursor: cursor },
+  });
+  try {
+    mark("first-session", 5, "running");
+    journal.append(projectEngineHostEvent(id, "codex:first-session", {
+      kind: "turn-ended", seq: 5, turnId: "observed-turn", status: "completed",
+    })!);
+    mark("next-session", 9, "idle");
+  } finally { journal.close(); }
+  const db = new Database(filename);
+  try {
+    const stored = db.query<{ work: string }, [string]>(
+      "SELECT state_json -> '$.handoffWriterWorkV2' AS work FROM entities WHERE kind='session' AND id=?",
+    ).get(id);
+    const expected: HandoffWriterWork = [
+      { engine: "codex", sessionId: "first-session", cursor: 5, turns: [{ id: "observed-turn", cursor: 5, needsProjection: false }] },
+      { engine: "codex", sessionId: "next-session", cursor: 9, turns: [] },
+    ];
+    expect(JSON.parse(stored!.work)).toEqual(expected);
+    expect(recoverHandoffWriterWork(db, `session:${id}`, 3)).toEqual(expected);
+    db.query("DELETE FROM events WHERE scope=? AND revision=2").run(`session:${id}`);
+    expect(recoverHandoffWriterWork(db, `session:${id}`, 3)).toBeNull();
+  } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("native custody survives receipt and event retention, reopen, and older or foreign terminals", () => {
@@ -161,6 +194,29 @@ test("producer dedupe keys are isolated by producer identity", () => {
   expect([first.seq, second.seq]).toEqual([1, 2]);
   expect([first.revision, second.revision]).toEqual([1, 2]);
   journal.close();
+});
+
+test("ACP producer aliases replay the same receipt and retain its generation when compacted", () => {
+  const dir = sandbox("acp-history"), filename = path.join(dir, "events.sqlite");
+  const journal = new RuntimeJournal(filename, { now: () => 100 });
+  const key = "antigravity:acp-fixture";
+  const native = projectEngineHostEvent("acp-conversation", key, { kind: "turn-started", turnId: "acp-turn", seq: 3 })!;
+  try {
+    const eventKey = `engine-host:${key}:3`;
+    const legacy = journal.append({ ...native, producer: { kind: "claude-broker", eventKey } });
+    expect(native.producer).toEqual({ kind: "antigravity-acp", eventKey });
+    expect(journal.append(native)).toEqual(legacy);
+    expect(journal.producerCursor("antigravity-acp", `engine-host:${key}:`)).toBe(3);
+    journal.append(projectEngineHostEvent("acp-conversation", key, { kind: "turn-ended", turnId: "acp-turn", status: "completed", seq: 4 })!);
+    journal.compact(1);
+    expect(journal.maintainProducerReceipts().deleted).toBe(1);
+    const db = new Database(filename, { readonly: true });
+    try {
+      expect(db.query("SELECT conversation_id, engine, session_id, cursor FROM handoff_native_cursors").all()).toEqual([
+        { conversation_id: "acp-conversation", engine: "antigravity", session_id: "acp-fixture", cursor: 3 },
+      ]);
+    } finally { db.close(); }
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("producer cursor reports the highest durably acknowledged engine event", () => {
@@ -529,6 +585,9 @@ test("snapshot exposes the canonical projected runtime model", () => {
     tasks: [],
     deployments: [],
   });
+  const session = journal.readSession({ conversationId: "conv-one" });
+  expect(session?.activeTurnId).toBe("turn-one");
+  expect(session).not.toHaveProperty("handoffWriterWorkV2");
   journal.close();
 });
 
@@ -2166,13 +2225,11 @@ test("engine output acknowledges before a slow unrelated consumer and checkpoint
   let releaseConsumer!: () => void;
   const consumerRelease = new Promise<void>(resolve => { releaseConsumer = resolve; });
   const host = new RuntimeHost(journal, {
-    flowReady: () => undefined,
     taskDeliveryAcknowledged: async () => {
       started();
       await consumerRelease;
       unrelatedFinished = true;
     },
-    workflowStageCompleted: () => undefined,
   });
   const unrelated = host.handle({ id: "unrelated", method: "append", params: { event: {
     scope: runtimeScope("task", "other"), kind: "task.delivery.acked",
@@ -2215,9 +2272,7 @@ test("engine publication allowlist preserves terminal, operation and unknown-eve
   const consumerStarted = new Promise<void>((resolve) => { started = resolve; });
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const host = new RuntimeHost(journal, {
-    flowReady: () => undefined,
     taskDeliveryAcknowledged: async () => { started(); await gate; },
-    workflowStageCompleted: () => undefined,
   });
   const unrelated = host.handle({ id: "unrelated", method: "append", params: { event: {
     scope: runtimeScope("task", "other"), kind: "task.delivery.acked",
@@ -2268,9 +2323,7 @@ test("a serial engine producer waits for its terminal projection before publishi
   const consumerStarted = new Promise<void>((resolve) => { started = resolve; });
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const host = new RuntimeHost(journal, {
-    flowReady: () => undefined,
     spawnTurnEnded: async () => { started(); await gate; },
-    workflowStageCompleted: () => undefined,
     taskDeliveryAcknowledged: () => undefined,
   });
   const events = [
@@ -2312,9 +2365,7 @@ test.each([20_000, 2])("acknowledged engine events survive a crash with a %i-eve
     let started;
     const ready = new Promise(resolve => { started = resolve; });
     const host = new RuntimeHost(journal, {
-      flowReady: () => undefined,
       taskDeliveryAcknowledged: async () => { started(); await new Promise(() => {}); },
-      workflowStageCompleted: () => undefined,
     });
     void host.handle({ id: "unrelated", method: "append", params: { event: {
       scope: "task:other", kind: "task.delivery.acked", payload: { taskId: "other", assignmentId: "assignment" },
@@ -2359,9 +2410,7 @@ test.each([20_000, 2])("acknowledged engine events survive a crash with a %i-eve
   });
   let workflowCalls = 0;
   const host = new RuntimeHost(journal, {
-    flowReady: () => undefined,
     taskDeliveryAcknowledged: () => { workflowCalls += 1; },
-    workflowStageCompleted: () => undefined,
   });
   try {
     expect(events.map((event) => event.kind)).toEqual(["task.delivery.acked", "delta", "delta", "delta", "turn-ended"]);
@@ -2416,7 +2465,7 @@ test("first upgrade retains legacy pending events through epoch claim, crash and
     const journal = new RuntimeJournal(process.env.TEST_JOURNAL, { maxEvents: 4, structuredHosts: true });
     journal.claimHostEpoch();
     const host = new RuntimeHost(journal, {
-      flowReady: () => undefined, workflowStageCompleted: () => undefined, taskDeliveryAcknowledged: () => undefined,
+      taskDeliveryAcknowledged: () => undefined,
     });
     console.log(JSON.stringify({ status: journal.operationResult("compact-one").receipt.status }));
     setInterval(() => {}, 1000);
@@ -2440,8 +2489,6 @@ test("first upgrade retains legacy pending events through epoch claim, crash and
   journal.claimHostEpoch();
   const calls: number[] = [];
   const host = new RuntimeHost(journal, {
-    flowReady: () => undefined,
-    workflowStageCompleted: (_workflow, stage) => { calls.push(stage); },
     taskDeliveryAcknowledged: () => undefined,
   });
   const checkpoints: string[] = [];
@@ -2464,8 +2511,6 @@ test("first upgrade retains legacy pending events through epoch claim, crash and
   try {
     reopened.claimHostEpoch();
     const host = new RuntimeHost(reopened, {
-      flowReady: () => undefined,
-      workflowStageCompleted: (_workflow, stage) => { calls.push(stage); },
       taskDeliveryAcknowledged: () => undefined,
     });
     expect(await host.recoverConsumers()).toBe(0);
@@ -2562,8 +2607,6 @@ test("a compacted consumer checkpoint stays completed when its producer retries 
   let calls = 0;
   const ports = {
     taskDeliveryAcknowledged: () => { calls += 1; },
-    workflowStageCompleted: () => undefined,
-    flowReady: () => undefined,
   };
   const terminal = {
     scope: runtimeScope("session", "worker"), kind: "task.delivery.acked", payload: { taskId: "flow-one", assignmentId: "assignment" },
@@ -2595,11 +2638,6 @@ test("runtime host consumes a retired flow terminal event without advancing or p
   const calls: string[] = [];
   let progressSignals = 0;
   const host = new RuntimeHost(journal, {
-    flowReady: (flowId, note) => {
-      calls.push(`${flowId}:${note}`);
-      return { id: flowId, state: "spawn_pending" } as unknown as Flow;
-    },
-    workflowStageCompleted: () => undefined,
     taskDeliveryAcknowledged: () => undefined,
   }, undefined, false, () => { progressSignals += 1; });
   await host.handle({
@@ -2658,12 +2696,10 @@ test("a newly committed terminal event wakes promptly once while a completion no
   const flowReadyGate = new Promise<void>((resolve) => { releaseFlowReady = resolve; });
   let progressSignals = 0;
   const host = new RuntimeHost(journal, {
-    flowReady: () => undefined,
     spawnTurnEnded: async () => {
       markFlowReadyStarted();
       await flowReadyGate;
     },
-    workflowStageCompleted: () => undefined,
     taskDeliveryAcknowledged: () => undefined,
   }, undefined, false, () => { progressSignals += 1; });
   const request = {
@@ -2727,8 +2763,6 @@ test("runtime host retries an uncheckpointed consumer after a committed event", 
       if (attempts === 1) throw new Error("consumer interrupted");
       return { id: flowId, state: "spawn_pending" } as never;
     },
-    workflowStageCompleted: () => undefined,
-    flowReady: () => undefined,
   });
   const request = {
     method: "append" as const,
@@ -2756,8 +2790,6 @@ test("runtime host quarantines a deterministic consumer failure without poisonin
   let attempts = 0;
   const host = new RuntimeHost(journal, {
     taskDeliveryAcknowledged: () => { attempts += 1; throw new Error("poison event"); },
-    workflowStageCompleted: () => undefined,
-    flowReady: () => undefined,
   });
   const event = {
     scope: runtimeScope("session", "implementer"),
@@ -2787,8 +2819,6 @@ test("runtime host serializes concurrent duplicate consumer delivery", async () 
       await consumerGate;
       return { id: flowId, state: "spawn_pending" } as never;
     },
-    workflowStageCompleted: () => undefined,
-    flowReady: () => undefined,
   });
   const event = {
     scope: runtimeScope("session", "implementer"),
@@ -2822,8 +2852,6 @@ test("runtime command acknowledgements do not wait for a slow committed-event co
       await consumerGate;
       return { id: "flow-one", state: "spawn_pending" } as never;
     },
-    workflowStageCompleted: () => undefined,
-    flowReady: () => undefined,
   }, undefined, true);
   journal.append({
     scope: runtimeScope("session", "slow-consumer"),
@@ -2866,8 +2894,6 @@ test("runtime host acknowledges a durable command while consumer recovery is slo
       await consumerGate;
       return { id: flowId, state: "spawn_pending" } as never;
     },
-    workflowStageCompleted: () => undefined,
-    flowReady: () => undefined,
   });
   const pendingConsumerEvent = journal.append({
     scope: runtimeScope("session", "implementer"),
@@ -2931,11 +2957,6 @@ test("runtime host consumes legacy flow events after restart without actuation",
   const reopened = new RuntimeJournal(filename, { maxEvents: 100, now: () => 200 });
   const calls: string[] = [];
   const host = new RuntimeHost(reopened, {
-    flowReady: (flowId, note) => {
-      calls.push(`${flowId}:${note}`);
-      return { id: flowId, state: "spawn_pending" } as unknown as Flow;
-    },
-    workflowStageCompleted: () => undefined,
     taskDeliveryAcknowledged: () => undefined,
   });
   expect(await host.recoverConsumers()).toBe(2);
@@ -3075,8 +3096,6 @@ test("journal detects a modified hash chain and serves read-only host diagnostic
   startup.bindHostEpoch(corrupted.snapshot().runtime.hostEpoch);
   for (const phase of RUNTIME_HOST_STARTUP_PHASES) startup.record(phase);
   const host = new RuntimeHost(corrupted, {
-    flowReady: () => { throw new Error("faulted journal must not consume"); },
-    workflowStageCompleted: () => { throw new Error("faulted journal must not consume"); },
     taskDeliveryAcknowledged: () => { throw new Error("faulted journal must not consume"); },
   }, undefined, true, undefined, undefined, () => startup.readyEvidence());
   const socketPath = path.join(dir, "runtime.sock");
@@ -3137,6 +3156,64 @@ test("Unix socket host isolates a singleton writer and serves a fake Viewer clie
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   journal.close();
   fence.release();
+});
+
+test.each(["new send", "existing receipt"] as const)("staged first-prompt deadline is enforced after the socket frame arrives (%s)", async scenario => {
+  const dir = sandbox("staged-admission-deadline");
+  const filename = path.join(dir, "runtime.sqlite");
+  let clock = 1_000;
+  const journal = new RuntimeJournal(filename, { structuredHosts: true, now: () => clock });
+  const runtime = new RuntimeHost(journal, undefined, undefined, true);
+  const socketPath = path.join(dir, "runtime.sock");
+  let received!: () => void;
+  let continueHandler!: () => void;
+  const frameReceived = new Promise<void>(resolve => { received = resolve; });
+  const handlerGate = new Promise<void>(resolve => { continueHandler = resolve; });
+  const server = serveRuntimeHost(socketPath, { handle: async (request, options) => {
+    if (request.method === "staged-launch-command") {
+      received();
+      await handlerGate;
+    }
+    return runtime.handle(request, options);
+  } });
+  const conversationId = "staged-admission-deadline";
+  const command = () => ({ kind: "send" as const, operationId: "spawn_message_staged-launch-deadline",
+    idempotencyKey: "spawn_message_staged-launch-deadline", conversationId, text: "first prompt", policy: "queue" as const });
+  let admittedBefore = false;
+  try {
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    const outgoing = command();
+    const client = new UnixRuntimeHostClient(socketPath);
+    let beforeCount = 0;
+    if (scenario === "existing receipt") {
+      journal.executeOperation(outgoing);
+      beforeCount = journal.effectBatch(100, ["runtime.send"]).length;
+    }
+    const deadline = 1_010;
+    const sent = client.command(outgoing, () => { admittedBefore = clock < deadline; }, deadline);
+    // The injected journal clock drives the admission cutoff. Observe the RPC
+    // immediately so transport failures also settle the frame barrier.
+    await Promise.race([
+      frameReceived,
+      sent.then(() => { throw new Error("staged command completed before its frame was received"); }),
+    ]);
+    expect(admittedBefore).toBeTrue();
+    clock = deadline;
+    continueHandler();
+    if (scenario === "new send") {
+      await expect(sent).rejects.toMatchObject({ code: "STAGED_LAUNCH_DEADLINE" });
+      expect(journal.operationResult("spawn_message_staged-launch-deadline")).toBeNull();
+      expect(journal.effectBatch(100, ["runtime.send"])).toHaveLength(0);
+    } else {
+      expect(await sent).toMatchObject({ operationId: "spawn_message_staged-launch-deadline", replayed: true });
+      expect(journal.effectBatch(100, ["runtime.send"])).toHaveLength(beforeCount);
+    }
+  } finally {
+    continueHandler();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    journal.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("runtime socket keeps command capacity beyond 64 concurrent SSE waits", async () => {
@@ -3629,6 +3706,38 @@ test("issue 367: a delivered structured kill converges host and turn projection 
   journal.close();
 });
 
+test.each([
+  ["legacy", undefined, false],
+  ["released", null, true],
+  ["admitted", "fixture:3", true],
+  ["replacement", "fixture:4", false],
+] as const)("an explicit kill settles with a %s session writer", (_case, writerClaim, projectsStop) => {
+  const dir = sandbox("explicit-kill-writer");
+  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true, now: () => 100 });
+  const conversationId = "conversation_kill_writer";
+  const sessionKey = { engine: "claude" as const, sessionId: "writer-session" };
+  const operationId = "explicit-kill-writer";
+  try {
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "session-status", payload: {
+      conversationId, sessionKey, hostKind: "claude-broker", host: "hosted", turn: "running", activeTurnId: "writer-turn",
+      ...(writerClaim === undefined ? {} : { writerClaim }),
+    } });
+    journal.executeOperation({ kind: "kill", conversationId, operationId, idempotencyKey: operationId, sessionKey,
+      targets: [{ sessionId: sessionKey.sessionId, claimEpoch: 3, process: null }],
+    });
+    journal.transitionOperation(operationId, "delivering");
+    journal.transitionOperation(operationId, "delivered");
+
+    expect(journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+    expect(journal.readSession({ conversationId })).toMatchObject(projectsStop
+      ? { host: "dead", turn: "idle", activeTurnId: null }
+      : { host: "hosted", turn: "running", activeTurnId: "writer-turn" });
+  } finally {
+    journal.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a delivered kill retains its original admission boundary through compaction", () => {
   const dir = sandbox("kill-boundary-compaction");
   const filename = path.join(dir, "events.sqlite");
@@ -3750,6 +3859,84 @@ test.each((["operator", "agent"] as const).flatMap(origin => (["running", "idle"
     origin: origin === "operator" ? "operator" : "system", admittedAt: admitted.receipt.admittedAt,
   });
   journal.close();
+});
+
+test("stop lookup scopes every runtime RPC page and preserves legacy and current authorship", async () => {
+  const { hasRuntimeSwitchKill } = await import("@/lib/pipelines/runtimeSwitch");
+  const dir = sandbox("scoped-stop-lookup");
+  const filename = path.join(dir, "events.sqlite");
+  const options = { structuredHosts: true, now: () => 1000 };
+  const conversationId = "conversation_scoped_stop";
+  const since = new Date(1000).toISOString();
+  new RuntimeJournal(filename, options).close();
+  const legacyIds = Array.from({ length: 101 }, (_, index) => `legacy-interrupt-${index}`);
+  // Old software wrote a separate receipt for each interrupt, even on one
+  // conversation. Opening the current journal materializes those boundaries.
+  const database = new Database(filename);
+  const insert = database.query("INSERT INTO operations(operation_id, conversation_id, idempotency_key, request_hash, request_json, receipt_json, event_seq) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  database.transaction(() => {
+    for (const [index, id] of legacyIds.entries()) {
+      for (const scope of [conversationId, "unrelated"]) {
+        const operationId = `${scope}-${id}`;
+        const request = { conversationId: scope, kind: "interrupt", idempotencyKey: operationId };
+        const receipt = { ...request, operationId, admittedAt: since, at: since, status: "interrupted" };
+        insert.run(operationId, scope, operationId, operationId, JSON.stringify(request), JSON.stringify(receipt),
+          2 * index + (scope === conversationId ? 2 : 1));
+      }
+    }
+  })();
+  database.close();
+
+  const socketPath = path.join(dir, "runtime.sock");
+  const journal = new RuntimeJournal(filename, options);
+  const server = serveRuntimeHost(socketPath, new RuntimeHost(journal, undefined, undefined, true));
+  const client = new UnixRuntimeHostClient(socketPath);
+  const effects = client.effectBatch.bind(client);
+  const batches: Array<{ scope?: string; after: number; sequences: number[] }> = [];
+  const traced: Pick<UnixRuntimeHostClient, "effectBatch" | "operationStatus"> = {
+    async effectBatch(kinds, after = 0, options) {
+      const rows = await effects(kinds, after, options);
+      batches.push({ scope: options?.conversationId, after, sequences: rows.map(row => row.eventSeq) });
+      return rows;
+    },
+    operationStatus: client.operationStatus.bind(client),
+  };
+  try {
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    const ignored = legacyIds.map(id => `${conversationId}-${id}`);
+    await expect(hasRuntimeSwitchKill(traced, conversationId, since, ignored.slice(0, -1), true)).rejects.toThrow("legacy stop authorship");
+    expect(batches.splice(0)).toEqual([
+      { scope: conversationId, after: 0, sequences: Array.from({ length: 100 }, (_, index) => 2 * index + 2) },
+      { scope: conversationId, after: 200, sequences: [202] },
+    ]);
+    expect(await hasRuntimeSwitchKill(traced, conversationId, since, ignored, true)).toBe(false);
+    expect(await hasRuntimeSwitchKill(traced, conversationId, new Date(1001).toISOString(), [], true)).toBe(false);
+    expect(await hasRuntimeSwitchKill(traced, "unrelated' OR 1=1 --", since, [], true)).toBe(false);
+    expect(batches.at(-1)).toEqual({ scope: "unrelated' OR 1=1 --", after: 0, sequences: [] });
+
+    const current = "conversation_current_stop";
+    const sessionKey = { engine: "codex" as const, sessionId: "current-stop" };
+    journal.append({ scope: runtimeScope("session", current), kind: "session-status", payload: {
+      conversationId: current, sessionKey, host: "hosted", turn: "running", activeTurnId: "stop-turn",
+    } });
+    await client.command({ kind: "interrupt", conversationId: current, operationId: "system-interrupt",
+      idempotencyKey: "system-interrupt", origin: { kind: "agent" } });
+    expect(await hasRuntimeSwitchKill(traced, current, since, [], true)).toBe(false);
+    await client.command({ kind: "kill", conversationId: current, sessionKey, operationId: "operator-kill",
+      idempotencyKey: "operator-kill", origin: { kind: "operator" } });
+    expect(await hasRuntimeSwitchKill(traced, current, since, [], true)).toBe(true);
+    expect(await hasRuntimeSwitchKill(traced, current, since, ["operator-kill"], true)).toBe(false);
+    expect(await hasRuntimeSwitchKill(traced, current, since)).toBe(false);
+    await client.transitionOperation("operator-kill", "delivering");
+    await client.transitionOperation("operator-kill", "delivered");
+    expect(await hasRuntimeSwitchKill(traced, current, since)).toBe(true);
+    expect(await hasRuntimeSwitchKill(traced, current, new Date(1001).toISOString())).toBe(false);
+    expect(batches.slice(-2).map(batch => batch.scope)).toEqual([current, current]);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    journal.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a base-release interrupt keeps its cancellation fence after upgrade and compaction", async () => {
@@ -4072,8 +4259,6 @@ test("a settled turn reaches the completion-notice port once, and a failed consu
   const seen: string[] = [];
   let failNext = true;
   const ports = {
-    flowReady: () => undefined,
-    workflowStageCompleted: () => undefined,
     taskDeliveryAcknowledged: () => undefined,
     spawnTurnEnded: (turn: { conversationId: string; turnId: string; outcome: string }) => {
       if (failNext) { failNext = false; throw new Error("state store busy"); }
@@ -4409,6 +4594,9 @@ test.each(["live", "unverified", "dead"])("automatic retirement claim protects t
       child.kill(9);
       await child.exited;
       expect(journal.transitionOperation("exclusive-retire", "queued", {}, { retirementClaim: contender }).receipt.retirementClaim).toBeNull();
+      expect(journal.executeOperation({ kind: "send", operationId: "owner-held-send", idempotencyKey: "owner-held-send",
+        conversationId, policy: "queue", text: "after actuation" }).receipt.status).toBe("queued");
+      journal.transitionOperation("exclusive-retire", "failed", { reason: "fixture-released" }, { fromStatuses: ["queued"] });
     } else {
       // The executor releases only after its own actuation has returned.
       expect(journal.transitionOperation("exclusive-retire", "failed", {}, { retirementClaim: owner }).receipt.retirementClaim).toBeNull();
@@ -4652,4 +4840,70 @@ test.each([false, true])("idle continuation pre-execution proof survives journal
   expect(journal.effectBatch(100, ["runtime.send"])).toHaveLength(0);
   journal.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+
+test("a kill receipt retains its first send cohort across transitions and a process restart", () => {
+  const dir = sandbox("kill-cohort-restart");
+  const filename = path.join(dir, "events.sqlite");
+  const journal = new RuntimeJournal(filename, { structuredHosts: true });
+  try {
+    const command = { kind: "kill" as const, conversationId: "conversation_cohort", operationId: "cohort-stop", idempotencyKey: "cohort-stop",
+      sessionKey: { engine: "codex" as const, sessionId: "cohort-generation" }, pendingSendIds: ["send-before"] };
+    expect(journal.executeOperation(command).receipt.pendingSendIds).toEqual(["send-before"]);
+    journal.transitionOperation(command.operationId, "failed", { reason: "target unavailable" });
+    journal.close();
+    const child = Bun.spawnSync({ cmd: [process.execPath, "-e", `
+      import { RuntimeJournal } from "./src/runtime-host/journal.ts";
+      const journal = new RuntimeJournal(process.env.LLV_TEST_JOURNAL, { structuredHosts: true });
+      try {
+        const command = ${JSON.stringify(command)};
+        command.pendingSendIds = ["send-later"];
+        const replay = journal.executeOperation(command);
+        console.log(JSON.stringify({ replay, status: journal.operationResult(command.operationId) }));
+      } finally { journal.close(); }
+    `], cwd: process.cwd(), env: { ...process.env, LLV_TEST_JOURNAL: filename }, stdout: "pipe", stderr: "pipe" });
+    expect(child.exitCode).toBe(0);
+    const result = JSON.parse(new TextDecoder().decode(child.stdout));
+    expect(result.replay).toMatchObject({ replayed: true, receipt: { status: "failed", pendingSendIds: ["send-before"] } });
+    expect(result.status.receipt.pendingSendIds).toEqual(["send-before"]);
+  } finally {
+    journal.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a replay after generation succession and a process restart keeps the kill targets first admitted", () => {
+  const dir = sandbox("kill-targets");
+  const filename = path.join(dir, "events.sqlite");
+  const journal = new RuntimeJournal(filename, { structuredHosts: true });
+  try {
+    const command = { kind: "kill" as const, conversationId: "conversation_cohort", operationId: "cohort-stop", idempotencyKey: "cohort-stop",
+      sessionKey: { engine: "claude" as const, sessionId: "second" }, targets: [
+        { sessionId: "second", claimEpoch: 2, process: null },
+        { sessionId: "first", claimEpoch: 1, process: { pid: 123, startIdentity: "fixture-start", bootEpoch: "fixture-boot" } },
+      ] };
+    expect(journal.executeOperation(command).receipt.status).toBe("queued");
+    journal.close();
+    const child = Bun.spawnSync({ cmd: [process.execPath, "-e", `
+      import { RuntimeJournal } from "./src/runtime-host/journal.ts";
+      const journal = new RuntimeJournal(process.env.LLV_TEST_JOURNAL, { structuredHosts: true });
+      try {
+        const command = ${JSON.stringify(command)};
+        command.sessionKey.sessionId = "third";
+        command.targets = [{ sessionId: "third", claimEpoch: 3, process: null }];
+        const replay = journal.executeOperation(command);
+        const effects = journal.effectBatch(10, ["runtime.kill"]);
+        console.log(JSON.stringify({ replay, effects }));
+      } finally { journal.close(); }
+    `], cwd: process.cwd(), env: { ...process.env, LLV_TEST_JOURNAL: filename }, stdout: "pipe", stderr: "pipe" });
+    expect(child.exitCode).toBe(0);
+    const { replay, effects } = JSON.parse(new TextDecoder().decode(child.stdout));
+    expect(replay).toMatchObject({ replayed: true, operationId: command.operationId, receipt: { status: "queued" } });
+    expect(effects).toContainEqual(expect.objectContaining({ kind: "runtime.kill",
+      payload: expect.objectContaining({ sessionKey: command.sessionKey, targets: command.targets }) }));
+  } finally {
+    journal.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

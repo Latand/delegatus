@@ -1,5 +1,6 @@
 "use client";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { ArrowRightLeft, Bot, Boxes, ChevronRight, CornerDownRight, Crown, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
 
 import { useState } from "react";
@@ -8,6 +9,8 @@ import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
 import { navigateToFragment } from "@/lib/navigation/fragmentNavigation";
+import { seatRole } from "@/lib/roleFrames";
+import { seatKey } from "@/lib/seatWords";
 
 import type { SubagentBadge } from "../scheme/subagentBadgeModel";
 
@@ -49,6 +52,8 @@ import { chatStateBits, type StagePosition } from "./mobileChatState";
  */
 export function MobileConversationMenu({
   file,
+  seatWaiting = false,
+  decisionWaiting = false,
   stage,
   pipelineCount = 0,
   crowned,
@@ -76,6 +81,11 @@ export function MobileConversationMenu({
   onClose,
 }: {
   file: FileEntry;
+  /** This is the seat's conversation and its turn is idle with the host alive:
+      the head reads «waiting», as the conversation bar does. */
+  seatWaiting?: boolean;
+  /** This is the seat's conversation and a decision form of its project is open. */
+  decisionWaiting?: boolean;
   /** Where this conversation sits in its pipeline, when it is a stage. */
   stage: StagePosition | null;
   /** Active pipelines on the board, for the generic first row when this
@@ -126,10 +136,12 @@ export function MobileConversationMenu({
   const { t } = useLocale();
   const actions = useAgentControlActions(file);
   const kill = useProcessKill(file);
-  const bits = chatStateBits(t, file);
+  const bits = chatStateBits(t, file, { seatWaiting, decisionWaiting });
   const badge = engineBadge(file);
   const controls = actions.caps.controls;
-  const title = cleanTitle(file.title, 90);
+  /* Legatus's own menu is headed as its bar is, by Legatus's name: the stored conversation title is
+     the English word in every language. */
+  const title = onOpenSeat && seatRole(file.project) === "legatus" ? t("legatus.title") : cleanTitle(file.title, 90);
   /* The meter fills with what REMAINS (§5); an unmeasurable window shows none. */
   const ctxLeft = file.ctx && file.ctx.pct !== null ? Math.max(0, 100 - file.ctx.pct) : null;
   const killHint = bits.key === "stalled"
@@ -174,7 +186,7 @@ export function MobileConversationMenu({
             «Details & host». */}
         <div className="flex min-h-9 flex-wrap items-center gap-x-2 gap-y-1 px-4 pb-1 text-label font-medium text-secondary" data-mobile2-chat-identity>
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bits.tone === "success" ? "bg-success" : bits.tone === "warning" ? "bg-warning" : bits.tone === "danger" ? "bg-danger" : bits.tone === "accent" ? "bg-accent" : "bg-strong"}`} aria-hidden />
-          <span className="shrink-0">{bits.phrase}</span>
+          <span data-mobile2-state-phrase={bits.tone} className="shrink-0">{bits.phrase}</span>
           <span aria-hidden className="text-muted">·</span>
           <span className="min-w-0 truncate" title={effortTitle(file)}>
             {conversationModelLabel(file) ? (file.effort ? t("mobile2.chat.identity", { model: conversationModelLabel(file)!, effort: file.effort }) : conversationModelLabel(file)) : badge.label}
@@ -215,8 +227,8 @@ export function MobileConversationMenu({
               rotation from here. */}
           {onOpenSeat ? (
             <MobileSheetRow
-              icon={<Bot className="h-[18px] w-[18px]" aria-hidden />}
-              label={t("mobile2.chat.menuSeat")}
+              icon={seatRole(file.project) === "legatus" ? <RoleAvatar role="legatus" size={18} /> : <Bot className="h-[18px] w-[18px]" aria-hidden />}
+              label={t(seatKey(file.project, "mobile2.chat.menuSeat"))}
               trailing={<ChevronRight className="h-4 w-4" aria-hidden />}
               onSelect={act(onOpenSeat)}
               testId="mobile-menu-seat"
@@ -432,7 +444,7 @@ export function MobileConversationMenu({
           ) : null}
         </div>
       </MobileSheet>
-      {actions.attachOpen ? <AttachTerminalDialog file={file} mode={actions.attachMode} onClose={actions.closeAttach} /> : null}
+      {actions.attachOpen ? <AttachTerminalDialog file={file} onClose={actions.closeAttach} /> : null}
     </>
   );
 }

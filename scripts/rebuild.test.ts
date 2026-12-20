@@ -49,10 +49,12 @@ printf '%s\n' "$@" >> "$LLV_TEST_ARGS"
 exec "$LLV_TEST_BUN" "$@"
 `, { mode: 0o755 });
   const responses = { admissionStatus: 202, admissionBody: { state: "accepted", deploymentId: "deploy_test" } as unknown,
-    phase: "succeeded", servingProgress: undefined as string | undefined, redirect: false, statusRedirect: false, admitted: 0, polls: 0, credentialed: 0,
+    phase: "succeeded", servingProgress: undefined as string | undefined, redirect: false, statusRedirect: false, admitted: 0, polls: 0, credentialed: 0, agentHeaders: [] as string[],
     keys: new Set<string>(), phases: [] as string[], rawAdmission: null as string | null };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request): Promise<Response> {
     fs.appendFileSync(args, request.url + "\n");
+    const agentHeader = request.headers.get("x-llv-spawn-capability");
+    if (agentHeader) responses.agentHeaders.push(agentHeader);
     if (options.team) {
       const gate = teamGate(new NextRequest(request), { bearerAuthenticated: request.headers.get("authorization") === `Bearer ${BEARER_KEY}` });
       if (gate) return gate;
@@ -112,8 +114,8 @@ async function runRebuild(
   const child = Bun.spawn(["bash", rebuildScript, ...(revision === undefined ? [] : [revision])], {
     cwd: setup.root,
     env: {
-      ...process.env,
       HOME: setup.home,
+      TMPDIR: setup.root,
       PATH: `${setup.bin}:${process.env.PATH ?? ""}`,
       PORT: String(port),
       XDG_CONFIG_HOME: path.join(setup.home, ".config"), LLV_STATE_DIR: setup.state,
@@ -373,6 +375,24 @@ test("a team deploy without the existing control credential remains refused", as
   expect(result.stdout).not.toContain("deployment admitted");
   expect(setup.responses.admitted).toBe(0);
   expect(fs.existsSync(path.join(setup.state, "operator-spawn-capability"))).toBe(false);
+});
+
+test("a sandboxed launch receives the deployer procedure without exposing its capability", async () => {
+  const setup = fixture({ team: true });
+  const sandboxState = path.join(setup.root, "sandbox-state");
+  fs.mkdirSync(sandboxState);
+  const capability = "D".repeat(43);
+  const result = await runRebuild("sandboxed-team", setup, MAIN_TIP, { env: {
+    LLV_STATE_DIR: sandboxState, LLV_TOKEN: "", LLV_SPAWN_CAPABILITY: capability,
+  } });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("member_required");
+  expect(result.stderr).toContain("deploy_exact_sha");
+  expect(result.stderr).toContain("AGENTS.md");
+  expect(setup.responses.admitted).toBe(0);
+  expect(setup.responses.agentHeaders).toEqual([]);
+  expect(fs.existsSync(path.join(sandboxState, "operator-spawn-capability"))).toBe(false);
+  expect(fs.readFileSync(setup.args, "utf8") + result.stdout + result.stderr).not.toContain(capability);
 });
 
 test.each(["request", "status"] as const)("the actual deploy CLI refuses a %s redirect without forwarding credentials", async kind => {

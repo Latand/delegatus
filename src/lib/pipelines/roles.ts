@@ -23,7 +23,7 @@ export const PIPELINE_ROLE_IDS: readonly PipelineRoleId[] = [
 ];
 
 export type PipelineRoleDefaults = {
-  engine: "claude" | "codex";
+  engine: "claude" | "codex" | "antigravity";
   model: string | null;
   effort: string | null;
   serviceTier?: string;
@@ -63,12 +63,21 @@ export const pipelineRoleLookup: PipelineRoleLookup = (roleId, params, project =
      body can be trimmed to the store cap without ever cutting a fence. */
   /* A pipeline stage never carries the seat mandate, so an orchestrator stage
      reads the working rules and the worker rule after its scaffold. */
-  const render = (values: typeof parameters) => definition.id === "orchestrator"
+  const render = (values: typeof parameters, visualSelfCheck = true) => definition.id === "orchestrator"
     ? `${roleScaffoldBody(definition, values, project, true)}\n\n${ORCHESTRATOR_WITHOUT_MANDATE_RULES}`
-    : roleScaffoldBody(definition, values, project);
-  const body = render(parameters);
+    : roleScaffoldBody(definition, values, project, false, visualSelfCheck);
   const fences = roleFenceBlock(definition);
   const budget = MAX_SCAFFOLD_LENGTH - fences.length;
+  const supplied = definition.parameters.filter((parameter) => parameter.kind === "text" && parameters[parameter.key] !== defaultRoleParameterValue(parameter));
+  const withDefaults = supplied.length
+    ? { ...parameters, ...Object.fromEntries(supplied.map((parameter) => [parameter.key, defaultRoleParameterValue(parameter)])) }
+    : parameters;
+  /* The builder's visual self-check repeats what the visual critic judges.
+     It yields to a stored override that fills the cap without it, so an
+     override that fit before the check existed still stores whole; supplied
+     text never displaces it, because that overflow is refused below. */
+  const visualSelfCheck = definition.id !== "builder" || render(withDefaults).length <= budget;
+  const body = render(parameters, visualSelfCheck);
   /* The trim stays for an operator override stored near the cap. A cut that
      only the supplied text values cause is reported instead, so the stage is
      refused before its scaffold is stored without the end of its rules. */
@@ -76,9 +85,8 @@ export const pipelineRoleLookup: PipelineRoleLookup = (roleId, params, project =
   // Stored overrides can fill the cap before the shared working rules begin.
   const storedBody = trimmedBody.includes(OPERATOR_CORRECTION_RULE)
     ? trimmedBody : `${OPERATOR_CORRECTION_RULE}\n\n${body}`.slice(0, budget);
-  const supplied = definition.parameters.filter((parameter) => parameter.kind === "text" && parameters[parameter.key] !== defaultRoleParameterValue(parameter));
   const parameterOverflow = body.length > budget && supplied.length > 0
-    && render({ ...parameters, ...Object.fromEntries(supplied.map((parameter) => [parameter.key, defaultRoleParameterValue(parameter)])) }).length <= budget
+    && render(withDefaults, visualSelfCheck).length <= budget
     ? { keys: supplied.map((parameter) => parameter.key), characters: body.length - budget }
     : undefined;
   return {
@@ -132,8 +140,8 @@ export function resolvePipelineRole(
     return { error: `role ${rawRoleId} is not allowed in a pipeline (it requires interactive deploy confirmation)` };
   }
   const roleParams = ref && ref.params && typeof ref.params === "object" && !Array.isArray(ref.params) ? ref.params : undefined;
-  if (stage.engine !== undefined && stage.engine !== "claude" && stage.engine !== "codex") {
-    return { error: "stage engine must be claude or codex" };
+  if (stage.engine !== undefined && stage.engine !== "claude" && stage.engine !== "codex" && stage.engine !== "antigravity") {
+    return { error: "stage engine must be claude, codex or antigravity" };
   }
   if (stage.access !== undefined && stage.access !== "read-only" && stage.access !== "read-write") {
     return { error: "stage has an invalid access value" };

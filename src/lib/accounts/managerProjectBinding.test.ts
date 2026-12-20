@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,7 +34,7 @@ const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount, re
 const { resetAdmissionReadsForTests } = await import("./liveLimits");
 const { codexObservationFromProbe } = await import("./migration/quotaController");
 const { AccountProjectBindingsUnreadableError } = await import("./projectBindings");
-const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { resetProjectAliasesForTests } = await import("@/lib/projects/aliases");
 const { BINDINGS_SOURCE, resetAccountCollectionsForTests } = await import("./accountsStore");
 const { clearAccountFixture, seedAccountSource } = await import("./accountsStoreFixture");
@@ -155,10 +155,10 @@ function registryWith(
   setAgentRegistryForTests(registry);
 }
 
-function bind(accountId: string, project = ATLAS, engine: "codex" | "claude" = "codex"): void {
+function bind(account: string | string[], project = ATLAS, engine: "codex" | "claude" = "codex"): void {
   seedAccountSource(BINDINGS_SOURCE, {
     schemaVersion: 1,
-    bindings: [{ engine, accountId, project, createdAt: new Date(NOW - 60_000).toISOString() }],
+    bindings: [account].flat().map(accountId => ({ engine, accountId, project, createdAt: new Date(NOW - 60_000).toISOString() })),
   });
 }
 
@@ -216,6 +216,80 @@ test("every allowed account out of capacity is reported, never widened to the id
   expect(accountManager.resolveHeadlessSpawn("codex", null, [], ATLAS).kind).toBe("exhausted");
 });
 
+test("headless admission skips a preferred 100% account for another account in the same project pool", () => {
+  registryWith(reserved, [observation(reserved, 100), observation(spare, 25)]);
+  bind([reserved, spare]);
+
+  const selected = accountManager.resolveHeadlessSpawn("codex", reserved, [], ATLAS);
+  expect(selected.kind === "available" && selected.account.accountId).toBe(spare);
+});
+
+test("the owner quota switch reads the current grant and quota and its send requires a committed successor", async () => {
+  const { emptyLaunchProfile } = await import("./migration/contracts");
+  const { deliveryDedupToken } = await import("@/lib/runtime/deliveryDedup");
+  const { procBackend } = await import("@/lib/proc");
+  const { OWNER_QUOTA_SWITCH_PREFIX, readOwnerQuotaFailure, selectOwnerQuotaAccount } = await import("@/lib/externalRelay/ownerQuota");
+  const { ownerQuotaSwitchFence, ownerRelayOperationAuthorized } = await import("@/lib/externalRelay/ownerAuthority");
+  const { reserveRun, updateRelayStore, newTargetSettings, dropRun } = await import("@/lib/externalRelay/store");
+  const { legacyRequesterId } = await import("@/lib/externalRelay/trustedRequesters");
+  setSystemTime(NOW);
+  try {
+    registryWith(reserved, [observation(reserved, 100), observation(spare, 25)]);
+    bind(reserved);
+    const registry = agentRegistry();
+    const requestId = "quota-fence-fixture";
+    const original = `relay-owner-${requestId}`;
+    const switchId = `${OWNER_QUOTA_SWITCH_PREFIX}${requestId}`;
+    const at = new Date(NOW).toISOString();
+    const artifact = path.join(STATE, "quota-fence.jsonl");
+    const text = "Continue the current request";
+    const message = `<!-- llv:structured-user dedup=${deliveryDedupToken(original)} -->\n${text}`;
+    const rows = [
+      { type: "task_started", turn_id: "fixture-turn" },
+      { type: "item_completed", turn_id: "fixture-turn", item: { type: "UserMessage", content: [{ type: "text", text: message }] } },
+      { type: "task_complete", turn_id: "fixture-turn", last_agent_message: null, error: { codex_error_info: "usage_limit_exceeded" } },
+    ];
+    fs.writeFileSync(artifact, rows.map(payload => JSON.stringify({ type: "event_msg", timestamp: at, payload })).join("\n") + "\n");
+    registry.reconcileConversations([{ engine: "codex", path: artifact, accountId: reserved,
+      launchProfile: emptyLaunchProfile({ cwd: STATE, project: ATLAS, model: "fixture-model", effort: "low" }),
+      turn: { state: "terminal", source: "lifecycle", terminalAt: at }, observedAt: at }]);
+    const conversation = registry.conversationForPath(artifact)!;
+    const held = registry.holdDelivery(conversation.id, text, original, "text", [], null, { operationId: original });
+    registry.recordDeliveryOutcome(held.id, "delivered");
+    const cut = (await readOwnerQuotaFailure(registry, conversation.id, original, at))?.cut;
+    expect(cut).toBeDefined();
+    const target = { ...newTargetSettings({ target_id: "target_1", name: "Fixture", answered_by: "install", fallback: "none" }),
+      project: ATLAS, engine: "codex" as const, ownerTier: true };
+    expect(selectOwnerQuotaAccount(registry, conversation.id, target, cut!)).toBeNull();
+    bind([reserved, spare]);
+    expect(selectOwnerQuotaAccount(registry, conversation.id, target, cut!)).toBe(spare);
+    const relay = { id: "relay_quota_fence", origin: "http://127.0.0.1:1", api_base: "http://127.0.0.1:1/v1", credential: "fixture",
+      name: "Fixture", description: "", paused: false, pairedAt: at, targets: [target],
+      owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
+      limits: { max_response_bytes: 4096, max_wait_s: 25, max_answer_chars: 100 } };
+    updateRelayStore(store => ({ ...store, relays: [relay] }));
+    const retryId = `${original}-quota`;
+    reserveRun({ requestId, leaseId: "fixture-lease", relayId: relay.id, targetId: target.id, conversationId: conversation.id,
+      ownerTurn: { clientAttemptId: original, restartRetries: 1, admissionComplete: true, rawRequest: { chat: { type: "private" } },
+        entry: { id: legacyRequesterId(target.id), kind: "paired-owner", label: "Owner", project: ATLAS, tier: "owner" },
+        continuation: { operationId: retryId, deadlineAt: new Date(NOW + 60_000).toISOString(),
+          quota: { ...cut!, switchId, project: ATLAS, targetAccountId: spare } } },
+      ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid), childPid: null, childIdentity: null, runDir: STATE, startedAt: at }, 1);
+    try {
+      const fence = ownerQuotaSwitchFence(switchId, conversation.id);
+      expect(() => fence.authorize(spare)).not.toThrow();
+      expect(() => fence.authorize(reserved)).toThrow("authority changed");
+      expect(() => ownerQuotaSwitchFence(switchId, "conversation_wrong").authorize(spare)).toThrow("authority changed");
+      expect(ownerRelayOperationAuthorized(retryId, conversation.id)).toBe(false);
+      bind(reserved);
+      expect(() => fence.authorize(spare)).toThrow("authority changed");
+      bind([reserved, spare]);
+      setSystemTime(NOW + 60_000);
+      expect(() => fence.authorize(spare)).toThrow("authority changed");
+    } finally { dropRun(requestId); }
+  } finally { setSystemTime(); }
+});
+
 test("a preference for an account outside the pool orders nothing and widens nothing", () => {
   /* `resolveHeadlessSpawn` passes its requested id as a PREFERENCE. A
      preference the project forbids must not become a selection. */
@@ -250,6 +324,40 @@ test("a project with no binding uses capacity on both launch paths", () => {
 
   const headless = accountManager.resolveHeadlessSpawn("codex", null, [], ATLAS);
   expect(headless.kind === "available" && headless.account.accountId).toBe(spare);
+});
+
+test("Claude selector inputs survive launch receipt reopen and replay after newer quota observations", () => {
+  // Keep the resolver's live freshness clock aligned with these NOW-based samples.
+  setSystemTime(new Date(NOW));
+  try {
+    const file = path.join(STATE, "registry.json");
+    const registry = new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+    registry.setEngineRouting("claude", claudeReserved);
+    const sample = (accountId: string, usedPercent: number) => ({ ...observation(accountId, usedPercent),
+      engine: "claude" as const,
+      limits: { session: { usedPercent, resetsAt: Math.floor(NOW / 1_000) + 86_400 },
+        weekly: { usedPercent, resetsAt: Math.floor(NOW / 1_000) + 5 * 86_400 }, plan: "pro",
+        capturedAt: Math.floor((NOW - 1_000) / 1_000) },
+    });
+    registry.recordQuotaObservations([sample(claudeReserved, 40), sample(claudeSpare, 90)]);
+    setAgentRegistryForTests(registry);
+    const selected = accountManager.resolveProjectSpawn("claude", { project: ATLAS, model: "fable" });
+    expect(selected.kind).toBe("available");
+    if (selected.kind !== "available") throw new Error("expected a selected Claude account");
+    const snapshot = selected.accountSelection!;
+    expect(Number.isFinite(Date.parse(snapshot.selectedAt))).toBe(true);
+    expect(snapshot).toMatchObject({ model: "fable", selectedAccountId: claudeReserved,
+      reason: "headroom", thresholdPercent: 100, observationFresh: true, authFresh: true,
+      windows: [{ name: "session", usedPercent: 40 }, { name: "weekly", usedPercent: 40 }] });
+    const launched = registry.beginSpawn("claude", "/fixture/repo", { model: "fable", title: "Fixture stage", accountSelection: snapshot });
+    const original = launched.launchProfile.accountSelection;
+    registry.recordQuotaObservation(sample(claudeReserved, 100));
+    const reopened = new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+    expect(reopened.spawnReceipt(launched.launchId)?.launchProfile.accountSelection).toEqual(original);
+    expect(reopened.spawnReceipt(launched.launchId)?.launchProfile.accountSelection?.windows[0]?.usedPercent).toBe(40);
+  } finally {
+    setSystemTime();
+  }
 });
 
 /**

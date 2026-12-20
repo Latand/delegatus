@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { headRevision, probePageAndChunk, readStartIdentity, runtimeHostStartIdentity, TERMINAL_BOOTSTRAP_TIMEOUT_MS } from "./self-update-supervisor.mjs";
+import { terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
 import { probeHeadersFrom } from "./internalService.mjs";
 import { viewerBootGateKey } from "./viewerGateKey.mjs";
 import { assertLauncherAvailable } from "./launcher-adoption.mjs";
@@ -17,6 +18,7 @@ import { lockLauncherStartup } from "./launcher-lock.mjs";
 import { SERVICE_UNIT, unitRunsLauncher } from "./launcher-service-proof.mjs";
 import { boundedWait, switchDeadline, SWITCH_TIMEOUT_MS, ROLLBACK_TIMEOUT_MS, STOP_TIMEOUT_MS, SWITCH_OVERRUN, writeLauncherRefusal } from "./launcher-deadline.mjs";
 import { stopRecorded } from "./launcher-adoption.mjs";
+import { launcherChildHandoff } from "./launcher-inherited-children.mjs";
 
 export const LAUNCHER_RELAUNCH_PROTOCOL = "delegatus-launcher-relaunch-v1";
 
@@ -43,7 +45,18 @@ function atomic(file, value) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, value, { mode: 0o600 });
-  renameSync(temporary, file);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try { renameSync(temporary, file); break; }
+      catch (error) {
+        // NTFS scanners and readers can briefly deny replacing a receipt.
+        // Keep its previous custody facts intact until this bounded retry
+        // commits the new launcher owner.
+        if (process.platform !== "win32" || attempt === 100 || !["EPERM", "EBUSY"].includes(error.code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
+  } finally { rmSync(temporary, { force: true }); }
 }
 
 async function guardLauncherTransition(paths, trial, installRoot, owner = { pid: process.pid, identity: readStartIdentity(process.pid) }, recordOwner = undefined, handoff = undefined) {
@@ -55,20 +68,25 @@ async function guardLauncherTransition(paths, trial, installRoot, owner = { pid:
     deadline: trial.state === "rolled-back" ? trial.rollbackDeadlineAt : trial.switchDeadlineAt };
   const child = spawn(process.execPath, [...process.execArgv, join(dirname(fileURLToPath(import.meta.url)), "launcher-rollback-guard.mjs"),
     Buffer.from(JSON.stringify(plan)).toString("base64")], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
-  await new Promise((resolve, reject) => {
+  const closed = new Promise(resolve => child.once("close", resolve));
+  try { await new Promise((resolve, reject) => {
     let settled = false;
     const finish = error => {
       if (settled) return;
       settled = true; clearTimeout(timer);
       child.off("error", failed); child.off("exit", exited); child.stdout?.destroy();
-      if (error) { child.kill("SIGKILL"); reject(error); } else { child.unref(); resolve(); }
+      if (error) reject(error); else { child.unref(); resolve(); }
     };
     const failed = () => finish(new Error("The launcher deadline guard could not start"));
     const exited = () => finish(new Error("The launcher deadline guard exited before readiness"));
     const timer = setTimeout(() => finish(new Error("The launcher deadline guard did not become ready")), 2000);
     child.once("error", failed); child.once("exit", exited);
     child.stdout?.once("data", data => String(data).trim() === "ready" ? finish() : failed());
-  });
+  }); } catch (error) {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await boundedWait(closed, STOP_TIMEOUT_MS, "The launcher deadline guard did not exit after failed readiness");
+    throw error;
+  }
   return child;
 }
 
@@ -129,7 +147,7 @@ async function terminalBootstrap(encoded, nextEntry, args) {
   const rollback = detail => {
     const currentTrial = read(trialFile) ?? intent;
     restore(); atomic(trialFile, JSON.stringify({ ...currentTrial, state: "rolled-back", detail,
-      rollbackDeadlineAt: Date.now() + ROLLBACK_TIMEOUT_MS }) + "\n");
+      rollbackDeadlineAt: currentTrial.rollbackDeadlineAt ?? Date.now() + ROLLBACK_TIMEOUT_MS }) + "\n");
   };
   if (!loads) rollback("The replacement launcher failed its load check.");
   startupLock.release();
@@ -179,19 +197,28 @@ async function terminalBootstrap(encoded, nextEntry, args) {
   const key = viewerBootGateKey(process.env);
   const headers = probeHeadersFrom(dirname(directory));
   if (key && !/[^\t\x20-\x7e]/.test(key)) headers.authorization = `Bearer ${key.trim()}`;
-  const rollbackExpiry = failed ? read(trialFile)?.rollbackDeadlineAt : null;
-  const deadline = Math.min(performance.now() + TERMINAL_BOOTSTRAP_TIMEOUT_MS,
-    rollbackExpiry ? performance.now() + Math.max(0, rollbackExpiry - Date.now())
-      : owned ? performance.now() + Math.max(0, switchDeadline(apply) - Date.now()) : Infinity);
+  const deadline = performance.now() + TERMINAL_BOOTSTRAP_TIMEOUT_MS;
+  const switchExpiry = owned ? switchDeadline(apply) : Infinity;
+  let rollbackExpiry;
   while (performance.now() < deadline) {
-    const trial = read(trialFile); const record = read(recordFile);
-    if (trial?.requestId === intent.requestId && trial.state === "rolled-back") failed = true;
+    const trial = read(trialFile);
+    if (trial?.requestId === intent.requestId && trial.target === intent.target && trial.state === "rolled-back") {
+      failed = true;
+      rollbackExpiry ??= trial.rollbackDeadlineAt;
+    }
+    // The watchdog writes rolled-back only after its owned children stop. Keep
+    // observing for that bounded teardown, then honor the persisted rollback.
+    const now = Date.now();
+    if (failed && now >= rollbackExpiry) break;
+    if (!failed && now >= switchExpiry + 2 * STOP_TIMEOUT_MS) break;
+    const record = read(recordFile);
     if (record && record.launcher.pid === child.pid && record.launcher.startIdentity && record.launcher.startIdentity === readStartIdentity(child.pid)
       && (!record.launcher.state || record.launcher.state === "healthy") && record.web.state === "healthy" && record.runtimeHost.state === "healthy"
       && record.web.startIdentity && record.runtimeHost.startIdentity
       && record.web.startIdentity === readStartIdentity(record.web.pid) && record.runtimeHost.startIdentity === readStartIdentity(record.runtimeHost.pid)
       && record.web.revision === record.runtimeHost.revision
       && record.web.revision === (failed ? plan.priorRevision : plan.target.slice(0, 7))
+      && (failed || terminalHealthPublishedBefore(record, switchExpiry))
       && (failed || record.launcher.requestId === intent.requestId)) {
       const socketHealthy = await terminalHostHealthy(record);
       if (socketHealthy && await probePageAndChunk(record.port, 5000, headers) === null) {
@@ -213,16 +240,16 @@ async function terminalBootstrap(encoded, nextEntry, args) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   const trial = read(trialFile);
-  const detail = trial?.rollbackDeadlineAt && Date.now() >= trial.rollbackDeadlineAt
+  const switchOverrun = !failed && Date.now() >= switchExpiry;
+  const detail = failed && Date.now() >= rollbackExpiry
     ? "The launcher rollback exceeded its 10 minute deadline"
-    : owned && Date.now() >= switchDeadline(apply)
-      ? trial?.switchOverrun ?? SWITCH_OVERRUN
+    : switchOverrun ? trial?.switchOverrun ?? SWITCH_OVERRUN
       : "Terminal launcher bootstrap exceeded its deadline";
-  if (owned && Date.now() >= switchDeadline(apply) && trial) {
+  if (switchOverrun && trial) {
     trial.switchOverrun = trial.switchOverrun ?? SWITCH_OVERRUN;
     atomic(trialFile, JSON.stringify(trial) + "\n");
   }
-  if (!startedPrior) rollback(detail);
+  if (!failed) rollback(detail);
   await refuseLauncher(detail, child, startedPrior ? priorIdentity : readStartIdentity(child.pid), read(trialFile) ?? trial);
   throw new Error("Launcher health could not be verified; update custody was retained.");
 }
@@ -374,11 +401,13 @@ export function createRelaunch({ paths, installRoot, entry, release, servingRele
     catch (error) { detail = `${detail}: ${error.message}`; }
     refuse(detail);
   };
+  let startupExpiry;
   const arm = () => {
     clearTimeout(watchdog);
     expired = false;
     const deadline = trial?.state === "rolled-back" ? trial.rollbackDeadlineAt
       : trial ? trial.switchDeadlineAt : Date.now() + SWITCH_TIMEOUT_MS;
+    startupExpiry = deadline;
     watchdog = setTimeout(() => {
       expired = true;
       const detail = trial?.state === "rolled-back" ? "The launcher rollback exceeded its 10 minute deadline"
@@ -460,6 +489,7 @@ export function createRelaunch({ paths, installRoot, entry, release, servingRele
       process.execve(process.execPath, [process.execPath, ...process.execArgv, nextEntry, ...safeArgs], {
         ...inherited, LLV_LAUNCHER_REEXEC: "1", LLV_LAUNCHER_CHECKOUT: installRoot, LLV_LAUNCHER_INSTALL_ROOT: installRoot,
         LLV_LAUNCHER_TRIAL: requestId, LLV_LAUNCHER_DEADLINE_HANDOFF: handoff,
+        ...launcherChildHandoff(guard),
       });
       throw new Error("launcher exec returned without replacing the process");
     } finally {
@@ -606,6 +636,7 @@ export function createRelaunch({ paths, installRoot, entry, release, servingRele
     retainsCustody: () => trial !== null || existsSync(paths.request),
     hasTrial: () => trial !== null && trial.state !== "rolled-back",
     isReplacementStart: () => trial !== null,
+    startupExpiry: () => startupExpiry,
     async recoverPending() {
       if (trial?.state === "rolled-back" && Date.now() >= trial.rollbackDeadlineAt) {
         return stopAndRefuse("The launcher rollback exceeded its 10 minute deadline");

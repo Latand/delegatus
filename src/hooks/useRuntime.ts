@@ -11,6 +11,7 @@ import {
   emptyStore,
   hasBlockingAttention,
   openAttentions,
+  sessionByArtifact,
   type ConnectionState,
   type OperationKind,
   type RuntimeAttention,
@@ -23,10 +24,12 @@ import {
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import type { Flow } from "@/lib/flows/types";
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
+import { INGRESS_BOUNDARIES, INGRESS_STOP_REASONS, type IngressBoundary, type IngressStopReason } from "@/lib/runtime/ingressStop";
 
 import { awaitingReplies, type ReplyPolicy } from "@/lib/audio/fleetCues";
 
-import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeBus, type RuntimeBusState } from "./runtimeBus";
+import { GLOBAL_RUNTIME_GATES, WITH_RUNTIME_ACTIVITY } from "./runtimeSubscriptions";
+import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeBus, type RuntimeBusState, type RuntimeSubscription } from "./runtimeBus";
 
 const INERT: RuntimeBusState = {
   store: emptyStore(),
@@ -39,44 +42,44 @@ const INERT: RuntimeBusState = {
 const EMPTY_RECEIPTS: RuntimeReceipt[] = [];
 
 /**
- * Subscribe to one projection of the tab-wide runtime store. Every bus frame
- * still reaches the selector, while React wakes only when that projection
- * changes. This keeps high-rate text deltas scoped to their own conversation
- * instead of re-rendering the whole board and every mounted card.
+ * Subscribe to the facts the selector reads. Snapshot and authority changes
+ * invalidate every keyed reader, including readers without a current row.
  */
 export function useRuntimeSelector<T>(
   selector: (state: RuntimeBusState) => T,
   inert: T,
   equal: (left: T, right: T) => boolean = Object.is,
+  active = true,
+  interest?: RuntimeSubscription,
 ): T {
   const enabled = isRuntimeUiEnabled();
   const bus: RuntimeBus | null = enabled && typeof window !== "undefined" ? getRuntimeBus() : null;
-  const selectorRef = useRef(selector);
-  const equalRef = useRef(equal);
-  const inertRef = useRef(inert);
-  const cachedRef = useRef<{ bus: RuntimeBus; value: T } | null>(null);
-  selectorRef.current = selector;
-  equalRef.current = equal;
-  inertRef.current = inert;
+  const committed = useRef<{ bus: RuntimeBus | null; value: T } | null>(null);
 
   useEffect(() => {
     if (bus) bus.start();
   }, [bus]);
 
   const subscribe = useCallback(
-    (listener: () => void) => (bus ? bus.subscribe(listener) : () => {}),
-    [bus],
+    (listener: () => void) => (bus && active ? bus.subscribe(listener, interest) : () => {}),
+    [bus, active, interest],
   );
-  const getSnapshot = useCallback(() => {
-    if (!bus) return inertRef.current;
-    const next = selectorRef.current(bus.getState());
-    const cached = cachedRef.current;
-    if (cached?.bus === bus && equalRef.current(cached.value, next)) return cached.value;
-    cachedRef.current = { bus, value: next };
-    return next;
-  }, [bus]);
-  const getServerSnapshot = useCallback(() => inertRef.current, []);
-  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  // A suspended render can select another conversation. The subscription still
+  // on screen must keep its own selector until that render actually commits.
+  const getSnapshot = useMemo(() => {
+    let memo: { value: T } | undefined;
+    return () => {
+      if (!bus) return inert;
+      const next = selector(bus.getState());
+      const previous = memo ?? (committed.current?.bus === bus ? committed.current : null);
+      const value = previous && equal(previous.value, next) ? previous.value : next;
+      memo = { value };
+      return value;
+    };
+  }, [bus, inert, selector, equal]);
+  const value = useSyncExternalStore(subscribe, getSnapshot, () => inert);
+  useEffect(() => { committed.current = { bus, value }; }, [bus, value]);
+  return value;
 }
 
 /**
@@ -94,7 +97,7 @@ export function useRuntimeBusState(active = true): RuntimeBusState {
   }, [bus]);
 
   const subscribe = useCallback(
-    (listener: () => void) => (bus && active ? bus.subscribe(listener) : () => {}),
+    (listener: () => void) => (bus && active ? bus.subscribe(listener, WITH_RUNTIME_ACTIVITY) : () => {}),
     [bus, active],
   );
   const getSnapshot = useCallback(() => (bus ? bus.getState() : INERT), [bus]);
@@ -120,8 +123,12 @@ export function useRuntime(): RuntimeView {
   };
 }
 
+function useSessionSubscription(conversation: string | null | undefined, artifact?: string | null): RuntimeSubscription {
+  return useMemo(() => ({ keys: { conversation, artifact } }), [conversation, artifact]);
+}
+
 export function useRuntimeEnabled(): boolean {
-  return useRuntimeSelector((state) => state.enabled, false);
+  return useRuntimeSelector((state) => state.enabled, false, Object.is, true, GLOBAL_RUNTIME_GATES);
 }
 
 export interface RuntimeSessionView {
@@ -129,7 +136,6 @@ export interface RuntimeSessionView {
   uiState: SessionUiState;
   attentions: RuntimeAttention[];
   receipts: RuntimeReceipt[];
-  legacy: boolean;
   structuredControlsEnabled: boolean;
 }
 
@@ -144,7 +150,6 @@ function sessionViewFor(
     uiState: deriveSessionState(session, hasBlockingAttention(store, session)),
     attentions: openAttentions(store, session),
     receipts: session.recentReceipts,
-    legacy: session.hostKind === "tmux-legacy",
     structuredControlsEnabled,
   };
 }
@@ -175,7 +180,7 @@ export function useRuntimeSession(conversationId: string | null): RuntimeSession
   return useRuntimeSelector(
     (state) => runtimeSessionView(state, conversationId, null),
     null,
-    sameRuntimeSessionView,
+    sameRuntimeSessionView, true, useSessionSubscription(conversationId),
   );
 }
 
@@ -190,7 +195,7 @@ export function useRuntimeSessionByArtifact(artifactPath: string | null): Runtim
   return useRuntimeSelector(
     (state) => runtimeSessionView(state, null, artifactPath),
     null,
-    sameRuntimeSessionView,
+    sameRuntimeSessionView, true, useSessionSubscription(null, artifactPath),
   );
 }
 
@@ -211,7 +216,7 @@ export function useRuntimeSessionForConversation(
   return useRuntimeSelector(
     (state) => runtimeSessionView(state, conversationId, artifactPath),
     null,
-    sameRuntimeSessionView,
+    sameRuntimeSessionView, true, useSessionSubscription(conversationId, artifactPath),
   );
 }
 
@@ -225,7 +230,7 @@ export function sessionForConversation(
   artifactPath: string | null,
 ): RuntimeSession | null {
   if (conversationId && sessions[conversationId]) return sessions[conversationId];
-  if (artifactPath) return Object.values(sessions).find((s) => s.artifactPath === artifactPath) ?? null;
+  if (artifactPath) return sessionByArtifact(sessions, artifactPath);
   return null;
 }
 
@@ -239,7 +244,7 @@ export function useRuntimeReceiptsForArtifact(path: string | null, conversationI
     if (!state.enabled || (!path && !conversationId)) return EMPTY_RECEIPTS;
     const session = sessionForConversation(state.store.sessions, conversationId, path);
     return session?.recentReceipts ?? EMPTY_RECEIPTS;
-  }, EMPTY_RECEIPTS);
+  }, EMPTY_RECEIPTS, Object.is, true, useSessionSubscription(conversationId, path));
 }
 
 /**
@@ -249,9 +254,10 @@ export function useRuntimeReceiptsForArtifact(path: string | null, conversationI
  * without waiting out the poll interval (bus revision wins — Fable precedence).
  */
 export function useRuntimeFlow(flowId: string | null): Flow | null {
+  const interest = useMemo(() => ({ keys: { flow: flowId } }), [flowId]);
   return useRuntimeSelector(
     (state) => (state.enabled && flowId ? state.store.flows[flowId] ?? null : null),
-    null,
+    null, Object.is, Boolean(flowId), interest,
   );
 }
 
@@ -405,11 +411,32 @@ export async function sendRuntimeMessage(options: SendOptions): Promise<CommandR
  */
 export type RuntimeAdmissionOutcome = "admitted" | "not-executed" | "unknown";
 
+/** Where the route stopped a message it never admitted, as recorded by the
+    Viewer that served it (2026-11-09). Absent on a `not-executed` answer, it
+    means the request never finished reaching the route. */
+export interface RuntimeAdmissionStop {
+  boundary: IngressBoundary;
+  reason: IngressStopReason;
+  status: number;
+  at: string;
+}
+
 export interface RuntimeAdmissionLookup {
   outcome: RuntimeAdmissionOutcome;
   operationId?: string;
   receipt?: RuntimeReceipt;
   reason?: string;
+  stop?: RuntimeAdmissionStop;
+}
+
+function admissionStop(value: unknown): RuntimeAdmissionStop | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const stop = value as Record<string, unknown>;
+  return INGRESS_BOUNDARIES.includes(stop.boundary as IngressBoundary)
+    && INGRESS_STOP_REASONS.includes(stop.reason as IngressStopReason)
+    && Number.isSafeInteger(stop.status) && typeof stop.at === "string"
+    ? { boundary: stop.boundary as IngressBoundary, reason: stop.reason as IngressStopReason, status: stop.status as number, at: stop.at }
+    : null;
 }
 
 export async function lookupRuntimeAdmission(
@@ -443,7 +470,10 @@ export async function lookupRuntimeAdmission(
         ...(receipt ? { receipt } : {}),
       };
     }
-    if (json.outcome === "not-executed") return { outcome: "not-executed" };
+    if (json.outcome === "not-executed") {
+      const stop = admissionStop(json.stop);
+      return stop ? { outcome: "not-executed", stop } : { outcome: "not-executed" };
+    }
     return { outcome: "unknown", reason: typeof json.reason === "string" ? json.reason : undefined };
   } catch {
     return { outcome: "unknown" };
@@ -455,8 +485,8 @@ export interface InjectOptions {
   text: string;
   idempotencyKey: string;
   /** The turn fence, evaluated again at actuation. A string requires that turn
-      to still be running; `null` requires an idle thread; omitted accepts
-      either placement, which is what the composer's action sends. */
+      to still be running; `null` requires an idle thread; omitted lets the
+      journal choose the placement at admission. */
   turnId?: string | null;
   files?: ComposerFilePayload[];
   selectedContext?: SelectedContextRef;

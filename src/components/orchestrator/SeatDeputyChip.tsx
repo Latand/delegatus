@@ -1,6 +1,6 @@
 "use client";
 
-import { useLocale } from "@/lib/i18n";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { stripTaskReferenceLines } from "@/lib/selection/selectedContext";
 import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
 
@@ -32,8 +32,8 @@ export function scrollToDeputyBlock(askId: string): void {
 
 /** The outline twin at the seat avatar's lower right: 70 % of its size, 60 %
     overlapping it. */
-export function DeputyTwin({ engine, avatarPx }: { engine: string; avatarPx: number }) {
-  const { t } = useLocale();
+export function DeputyTwin({ project, engine, avatarPx }: { project?: string; engine: string; avatarPx: number }) {
+  const { t } = useSeatLocale(project);
   const size = Math.round(avatarPx * 0.7);
   const offset = Math.round(size * 0.4);
   return (
@@ -50,8 +50,8 @@ export function DeputyTwin({ engine, avatarPx }: { engine: string; avatarPx: num
 }
 
 /** «parallel · <ask>», beside the state badge; a click scrolls to the block. */
-export function SeatDeputyChip({ deputy }: { deputy: SeatDeputyView }) {
-  const { t } = useLocale();
+export function SeatDeputyChip({ project, deputy }: { project?: string; deputy: SeatDeputyView }) {
+  const { t } = useSeatLocale(project);
   const ask = deputyAskLabel(deputy);
   return (
     <button

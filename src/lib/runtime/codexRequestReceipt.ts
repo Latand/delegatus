@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validGateCheckResult, type GateCheckResult } from "./gateCheckResult";
 
 /** RPC IDs are scoped to one app-server lifetime. The generation is minted by
  * the transport owner and never taken from a replayed request's parameters. */
@@ -17,6 +18,10 @@ export interface CodexRequestReceipt {
   receivedAt: string;
   requestDigest: string;
   protocolError?: string;
+  /** Read-only recorded wait, bound to this callback's native generation/turn.
+   * A refused wait (invalid arguments, foreign log) has no run id, but its
+   * dispatched refusal is retained so a successor can resend it. */
+  gateWait?: { runId?: string; result?: GateCheckResult };
   dispatch?: { digest: string; at: string; selectionDigest?: string };
   serverResolution?: { at: string; outcome: "answered" | "server-resolved" };
   recovery?: { at: string; outcome: "delivery-uncertain" | "callback-unavailable"; reason: "timeout" | "process-lost" | "resumed-without-callback" };
@@ -61,6 +66,9 @@ export function validCodexRequestReceipt(value: unknown): value is CodexRequestR
     && [identity.threadId, identity.turnId, identity.itemId, identity.approvalId].every(optionalId)
     && timestamp(receipt.receivedAt) && digest(receipt.requestDigest)
     && (receipt.protocolError === undefined || typeof receipt.protocolError === "string")
+    && (receipt.gateWait === undefined || typeof receipt.gateWait === "object" && !!receipt.gateWait && !Array.isArray(receipt.gateWait) && (receipt.gateWait.runId === undefined || digest(receipt.gateWait.runId)) && identity.method === "item/tool/call"
+      && (receipt.gateWait.result === undefined || !!receipt.dispatch && validGateCheckResult(receipt.gateWait.result)
+        && codexRequestDigest(receipt.gateWait.result) === receipt.dispatch.digest))
     && (receipt.dispatch === undefined || !!receipt.dispatch && digest(receipt.dispatch.digest) && timestamp(receipt.dispatch.at)
       && (receipt.dispatch.selectionDigest === undefined || digest(receipt.dispatch.selectionDigest)))
     && (receipt.serverResolution === undefined || !!receipt.serverResolution && timestamp(receipt.serverResolution.at)

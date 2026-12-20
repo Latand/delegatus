@@ -216,12 +216,12 @@ test("a wait someone already cleared routes to nobody, and its card says who cle
   expect(buildNeedsYouQueue([], [merge, decision], now, [])).toEqual([]);
 });
 
-test("the operator keeps the unreviewed head of a lane they created, and every lane when no seat can be woken", () => {
+test("the seat takes the unreviewed head of a lane the operator created, and the operator keeps every lane only when no seat can be woken", () => {
   const own = lane("own", "needs_review", { srcConversationId: null });
   const decision = lane("own-decision", "needs_decision", { srcConversationId: null });
   stampAttentionRoutes([], [own, decision], now, inputs());
-  expect(own.attentionRoute).toBeUndefined();
-  expect(pipelineAsks(own)).toBe(true);
+  expect(own.attentionRoute?.owner).toBe("seat");
+  expect(pipelineAsks(own)).toBe(false);
   expect(decision.attentionRoute?.owner).toBe("seat");
 
   const parked = lane("parked", "needs_decision");

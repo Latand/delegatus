@@ -1,3 +1,4 @@
+import { redactMediaText } from "@/lib/externalRelay/mediaPrivacy";
 import { worktreeMapStore, projectCurationStore, readProjectDocument, projectStoreSignature } from "@/lib/projects/persistence";
 import fs from "node:fs";
 import os from "node:os";
@@ -28,6 +29,7 @@ import { HEAD_READ_CHUNK_BYTES, headFingerprint, readHead, type HeadReadResult }
 import { readJsonResult, recordValue, recordsValue, stringValue } from "./json";
 import { openclawMessage } from "./openclawNative";
 import { copilotWorkspaceTitle } from "./copilotNative";
+import { readProjectCatalogFolders } from "./projectCatalogStore";
 import { projectResolutionStateKey } from "./projectState";
 
 
@@ -119,6 +121,10 @@ type HeadMetadataCache<T> = {
   headBytes: number;
   headFingerprint: string;
 };
+// Only a long-lived scanner can reuse per-path metadata across scans. In a
+// one-shot worker the catalog already holds the derived summary, while the
+// title cache alone could keep a full first prompt per file until exit.
+const singlePass = process.env.LLV_FILE_SCANNER_WORKER === "1";
 const titleCache = globalCache<HeadMetadataCache<string | null>>("title-v5");
 /* Search text can be large and belongs to the list/search path. Its bounded
    cache lives with the search index; page hydration reads only its visible rows. */
@@ -432,11 +438,7 @@ function liveWorktreeGitdir(cwd: string, gitFileText: string, accessibleCwd = cw
     const roots = new Set<string>();
     for (const [, , info] of projectInfoCwdCache.values()) if (info?.repo) roots.add(info.repo);
     for (const info of refreshWorktreeMap().values()) roots.add(info.repo);
-    const catalog = recordValue(readStateJson("project-catalog.json"));
-    for (const file of Object.values(recordValue(catalog?.files) ?? {})) {
-      const root = stringValue(recordValue(file)?.projectRoot);
-      if (root) roots.add(root);
-    }
+    for (const root of readProjectCatalogFolders().projectRoots) roots.add(root);
     const curation = readProjectDocument(projectCurationStore, "project-curation.json");
     for (const entry of recordsValue(curation?.manualProjects)) {
       const root = stringValue(entry.root);
@@ -637,6 +639,7 @@ export function persistWorktreeMap(): void {
     resolution on disk, or null when the checkout is not a linked worktree or
     the map could not be written: the caller must not remove it then. */
 export function recordWorktreeResolution(cwd: string, accessibleCwd = cwd): { repo: string; worktree: string } | null {
+  if (!cwd.trim()) return null;
   let info: { repo: string; worktree: string } | null = null;
   try {
     const gitPath = path.join(accessibleCwd, ".git");
@@ -689,6 +692,7 @@ function worktreeFromGitFile(cwd: string): WorktreeInfo | null {
 /** Explicit recovery writes the same map as live observation and the sweep.
     Refuse a competing mapping under the writer lock; never overwrite it. */
 export function recordRecoveredWorktrees(entries: Array<{ cwd: string; repo: string; worktree: string }>): void {
+  if (entries.some(({ cwd }) => !cwd.trim())) throw new Error("Worktree map key is empty");
   const file = path.join(stateDir(), WORKTREE_MAP_FILE);
   worktreeMapStore.patchRows(file, entries.length * 2, tx => {
     const recovered = new Map(readWorktreeRecoveries().map(row => [row.cwd, row]));
@@ -859,7 +863,7 @@ function projectInfoFromHandoffDigest(cwd: string): ProjectInfo | null {
 /** Project identity for a real cwd, shared by every engine: resolve a
     worktree checkout to its main repository, then derive the stable key and
     human label from that repository's canonical remote. */
-export function projectInfoFromCwd(cwd: string, requestedState?: string): ProjectInfo | null {
+export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyLiveRepository = false): ProjectInfo | null {
   if (!cwd.trim()) return null;
   /* Observation records facts before any early return. Grouping still uses
      the canonical pure recognizers first, followed by the live pointer. */
@@ -869,6 +873,7 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string): Projec
   const cached = projectInfoCwdCache.get(cwd);
   if (cached && cached[0] > Date.now() && cached[1] === resolutionState
     && (!liveRepositoryRoot || cached[2]?.repo === liveRepositoryRoot)
+    && (!verifyLiveRepository || liveRepositoryRoot || !cached[2]?.repo || cached[2].worktree)
     && (cached[2]?.worktree || !liveWorktree)) return cached[2];
   const scratchpad = projectInfoFromClaudeTaskCwd(cwd) ?? projectInfoFromHandoffDigest(cwd);
   if (scratchpad) {
@@ -884,20 +889,27 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string): Projec
   let worktree =
     worktreeFromPath(cwd) ??
     worktreeFromNested(cwd) ??
-    (codexWorktree ? liveWorktree ?? codexWorktree : liveWorktree);
+    liveWorktree;
   if (!worktree && !hasGitMarker(cwd)) {
-    /* An arbitrary-path worktree that has since been deleted: no live
-       recognizer matched and its `.git` is gone, but a resolution we recorded
-       while it was alive still names the parent repo. */
+    /* An arbitrary-path or deleted Codex worktree whose `.git` is gone:
+       no live recognizer matched, so consult a resolution recorded while it
+       was alive before falling back to a bare Codex path hint. */
     worktree = worktreeFromMemory(cwd, liveRepositoryRoot);
     if (!worktree && !liveRepositoryRoot) {
       const persisted = persistedProjects(resolutionState).byCwd.get(cwd);
       if (persisted) {
-        const resolved = aliasedProjectInfo(persisted.project, persisted.worktree, persisted.repo);
+        const resolved = aliasedProjectInfo(
+          persisted.project,
+          persisted.worktree ?? codexWorktree?.worktree,
+          persisted.repo,
+        );
         projectInfoCwdCache.set(cwd, [Date.now() + PROJECT_INFO_CWD_TTL_MS, resolutionState, resolved]);
         return resolved;
       }
     }
+  }
+  if (!worktree && codexWorktree) {
+    worktree = codexWorktree;
   }
   /* No repository claims the cwd: the directory itself is the project
      (operator decision, 2026-08-04). "Unresolved project" remains only for
@@ -944,6 +956,74 @@ export function projectForCwd(cwd: string): string | null {
   return projectInfoFromCwd(cwd)?.project ?? null;
 }
 
+/** A native checkout hint can recover a deleted worktree. Conflicting Git
+    evidence makes the session unavailable until its attribution agrees. */
+export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: string; repository: string }): ProjectInfo | null {
+  let checkoutExists = false;
+  if (hint) {
+    try {
+      fs.lstatSync(hint.checkout);
+      checkoutExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+    if (checkoutExists) {
+      // A remembered worktree mapping can outlive the checkout and must not
+      // stand in for live evidence after the path has been reused.
+      const liveRepository = worktreeFromGitFile(cwd)?.repo || repositoryRootForPath(cwd);
+      if (!liveRepository) return null;
+      try {
+        const liveIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(liveRepository));
+        const recordedIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(hint.repository));
+        if (!liveIdentity || !recordedIdentity || liveIdentity.project !== recordedIdentity.project) return null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  const info = projectInfoFromCwd(cwd, undefined, true) ?? unresolvedProjectInfo();
+  if (!hint) return info;
+  if (info.repo) {
+    try {
+      const liveIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(info.repo));
+      const recordedIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(hint.repository));
+      return liveIdentity && recordedIdentity && liveIdentity.project === recordedIdentity.project ? info : null;
+    } catch {
+      return null;
+    }
+  }
+  if (info.worktree || info.project !== directoryProjectId(cwd)) return info;
+  // A native Git relation is enough to recover a deleted checkout. Once the
+  // path exists, however, it must resolve to that repository above. A plain
+  // directory at the reused path is conflicting evidence too.
+  if (checkoutExists) return null;
+  try {
+    const repository = fs.realpathSync.native(hint.repository);
+    if (repositoryRootForPath(repository) !== repository) return info;
+    const parent = projectInfoFromCwd(repository);
+    if (parent?.repo === repository && parent.project.startsWith("repo-")) {
+      return { ...parent, worktree: path.basename(hint.checkout) };
+    }
+  } catch { /* Missing or inaccessible repository. */ }
+  return info;
+}
+
+export function describeOpenCodeSession(cwd: string, title: string, sessionStartedAt: string, info: ProjectInfo): FileDescription {
+  return {
+    cwd,
+    project: info.project,
+    projectName: info.displayName,
+    projectUnresolved: info.unresolved,
+    projectRoot: info.repo ?? projectRootForCwd(cwd) ?? null,
+    worktree: info.worktree,
+    sessionStartedAt,
+    title: cleanTitle(title, 120) || "OpenCode session",
+    engine: "opencode",
+    kind: "session",
+    fmt: "opencode",
+  };
+}
+
 /** Resolve a conversation cwd to the repository root shared by its worktrees. */
 export function projectRootForCwd(cwd: string): string | undefined {
   const scratchpad = projectInfoFromClaudeTaskCwd(cwd);
@@ -956,9 +1036,9 @@ export function projectRootForCwd(cwd: string): string | undefined {
   const worktree =
     worktreeFromPath(cwd) ??
     worktreeFromNested(cwd) ??
-    (worktreeFromCodexPath(cwd) ? worktreeFromGitFile(cwd) ?? worktreeFromCodexPath(cwd) : null) ??
     worktreeFromGitFile(cwd) ??
-    worktreeFromMemory(cwd, liveRepositoryRoot);
+    worktreeFromMemory(cwd, liveRepositoryRoot) ??
+    worktreeFromCodexPath(cwd);
   return worktree?.repo || liveRepositoryRoot || undefined;
 }
 
@@ -1033,6 +1113,8 @@ function cwdFromLines(lines: string[]): string | null {
       const record = recordValue(parsed);
       const cwd = stringValue(record?.cwd)
         ?? stringValue(recordValue(record?.payload)?.cwd)
+        /* Antigravity: `session.start` / `session.resume` carry `data.cwd`. */
+        ?? stringValue(recordValue(record?.data)?.cwd)
         /* Copilot: `session.start` / `session.resume` carry `data.context.cwd`. */
         ?? stringValue(recordValue(recordValue(record?.data)?.context)?.cwd);
       if (cwd) return cwd;
@@ -1044,12 +1126,12 @@ function cwdFromLines(lines: string[]): string | null {
 }
 
 function goodTitle(text: unknown): string | null {
-  const val = typeof text === "string" ? text.trim() : "";
+  const val = typeof text === "string" ? redactMediaText(text).trim() : "";
   return val && !skipTitlePrefixes.some((prefix) => val.startsWith(prefix)) ? val : null;
 }
 
 function userPromptFromRecord(obj: Record<string, unknown>, engine: TranscriptEngine): string | null {
-  if (engine === "copilot") {
+  if (engine === "copilot" || engine === "antigravity") {
     /* `data.content` is what the operator typed; `transformedContent` adds
        the CLI's own datetime preamble and is not the prompt. */
     if (obj.type !== "user.message") return null;
@@ -1139,7 +1221,8 @@ function conversationTextFromLines(lines: string[], engine: TranscriptEngine): C
     if (obj.type === "ai-title") {
       title ??= goodTitle(obj.aiTitle);
     }
-    const prompt = userPromptFromRecord(obj, engine);
+    const rawPrompt = userPromptFromRecord(obj, engine);
+    const prompt = rawPrompt ? redactMediaText(rawPrompt) : null;
     if (!prompt) continue;
     firstPrompt ??= prompt;
     title ??= goodTitle(prompt);
@@ -1201,7 +1284,7 @@ function transcriptCwd(pathname: string, st: fs.Stats): MetadataReadResult<strin
     }
   }
   const cwd = cwdFromLines(head.value.text.split("\n").slice(0, 25));
-  cwdCache.set(pathname, cacheHeadMetadata(st, head.value, cwd));
+  if (!singlePass) cwdCache.set(pathname, cacheHeadMetadata(st, head.value, cwd));
   return { value: cwd, complete: true, headPreserved: false };
 }
 
@@ -1235,7 +1318,7 @@ function transcriptStartedAt(pathname: string, st: fs.Stats): MetadataReadResult
       continue;
     }
   }
-  sessionStartedAtCache.set(pathname, cacheHeadMetadata(st, head.value, startedAt));
+  if (!singlePass) sessionStartedAtCache.set(pathname, cacheHeadMetadata(st, head.value, startedAt));
   return { value: startedAt, complete: true, headPreserved: false };
 }
 
@@ -1264,7 +1347,7 @@ function scanJsonlTitle(pathname: string, st: fs.Stats, engine: TranscriptEngine
     }
   }
   const title = titleFromLines(head.value.text.split("\n").slice(0, 151), engine);
-  titleCache.set(pathname, cacheHeadMetadata(st, head.value, title));
+  if (!singlePass) titleCache.set(pathname, cacheHeadMetadata(st, head.value, title));
   return { value: title, complete: true, headPreserved: false };
 }
 
@@ -1416,18 +1499,43 @@ function deriveTranscriptMetadata(
       title = titleRead.value;
     }
     title ??= "Copilot session";
+  } else if (rootName === "antigravity-sessions") {
+    /* Host-written Antigravity `events.jsonl`: `session.start.data.cwd` names
+       the workspace and `user.message.data.content` supplies the fallback title. */
+    const cwdRead = complete
+      ? transcriptCwd(pathname, st)
+      : { value: null, complete: false, headPreserved: false };
+    complete &&= cwdRead.complete;
+    cwdComplete = cwdRead.complete;
+    cwd = cwdRead.value ?? undefined;
+    if (complete) {
+      const startedAtRead = transcriptStartedAt(pathname, st);
+      complete &&= startedAtRead.complete;
+      sessionStartedAt = startedAtRead.value;
+    }
+    engine = "antigravity";
+    kind = "session";
+    fmt = "antigravity";
+    if (complete) {
+      const titleRead = scanJsonlTitle(pathname, st, "antigravity");
+      complete &&= titleRead.complete;
+      title = titleRead.value;
+    }
+    title ??= "Antigravity session";
   } else if (rootName === "claude-tasks") {
     engine = "shell";
     kind = "background";
     title = "Background task " + fn.split(".")[0];
   }
+  const label = cleanTitle(title ?? fn, 120);
   return {
     metadata: {
       cwd,
       sessionStartedAt,
       nativeParentThreadId,
       nativeForkSourceThreadId,
-      title: cleanTitle(title ?? fn, 120),
+      // Detach short slices from the original prompt, preserving UTF-16.
+      title: singlePass ? Buffer.from(label, "utf16le").toString("utf16le") : label,
       engine,
       kind,
       fmt,
@@ -1467,9 +1575,9 @@ function resolveProjectOverlay(
       ?? (worktreeInfo
         ? aliasedProjectInfo(worktreeInfo.project, worktreeInfo.worktree, worktreeInfo.repo)
         : aliasedProjectInfo(projectFromSlug(slug)));
-  } else if (rootName === "copilot-sessions") {
-    /* The same one algorithm as every other engine: a Copilot session started
-       in a worktree groups under its parent repository. */
+  } else if (rootName === "copilot-sessions" || rootName === "antigravity-sessions") {
+    /* The same one algorithm as every other engine: a Copilot or Antigravity
+       session started in a live or deleted worktree groups under its parent repository. */
     info = (cwd ? projectInfoFromCwd(cwd, stateKey) : null) ?? projectInfoFromTranscript(pathname, stateKey);
   } else if (rootName === "openclaw-sessions") {
     /* The workspace recognizer inside `projectInfoFromCwd` is what gives an
@@ -1490,7 +1598,7 @@ function resolveProjectOverlay(
     worktree: info.worktree,
     projectRoot: cwd ? projectRootForCwd(cwd) ?? null : undefined,
   };
-  if (cwdAuthoritative) projectOverlayCache.set(pathname, { ...overlay, stateKey, cwd });
+  if (cwdAuthoritative && !singlePass) projectOverlayCache.set(pathname, { ...overlay, stateKey, cwd });
   return overlay;
 }
 
@@ -1536,7 +1644,7 @@ export function describeFile(
     metadata = derived.metadata;
     complete = derived.complete;
     cwdAuthoritative = derived.cwdComplete;
-    if (complete) transcriptMetaCache.set(pathname, { identity, metadata });
+    if (complete && !singlePass) transcriptMetaCache.set(pathname, { identity, metadata });
   }
   const overlay = resolveProjectOverlay(rootName, root, pathname, metadata.cwd, cwdAuthoritative, stateKey);
   const description: FileDescription = {

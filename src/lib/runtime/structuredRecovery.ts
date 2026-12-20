@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import { withHostStopOrigin } from "./hostExit";
+import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
@@ -6,11 +8,16 @@ import { resolveContinuityAccount } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { ResumeSpec } from "@/lib/agent/cli";
-import { agentRegistry, type AgentRegistry, type ProcessIdentity, type RegistryFile, type SpawnBeginResult } from "@/lib/agent/registry";
+import { conversationIdsResolvingTo, agentRegistry, storedPaneAgentRuns, type AgentRegistry, type ProcessIdentity, type RegistryFile, type SpawnBeginResult } from "@/lib/agent/registry";
+import { livenessProbe, receiptProcessEvidence } from "@/lib/agent/accountLiveness";
+import { entryOwners } from "@/lib/lifecycle/owners";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
+import { procBackend } from "@/lib/proc";
 import { conversationAgentRole } from "@/lib/agent/spawnAdmission";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { cachedLimitsProvenance } from "@/lib/limits";
-import { captureProcessIdentity, processIdentityMayOwn } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityMayOwn, processIdentityStatus, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { derivedSpawnTitle, durableSemanticTitle } from "@/lib/title";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
@@ -18,10 +25,13 @@ import type { MessageOrigin } from "./messageOrigin";
 
 import { accountPark, type AccountPark } from "./accountPark";
 import { runtimeHostClient, type RuntimeHostClient } from "./client";
-import { bindCodexHostPersistence, reconcileDeadStructuredRegistryHostOffLoop } from "./registry";
+import { CHECKOUT_MERGER_OPERATION_PREFIX, checkoutMergerCustody, checkoutMergerCutForOperation, currentCheckoutMerger } from "./checkoutMergerRecovery";
+import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
+import { bindCodexHostPersistence, matchesStructuredHostCustody, reconcileDeadStructuredRegistryHostOffLoop, stopOrphanedStructuredHost, type StructuredOrphanStopDependencies } from "./registry";
+import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, structuredHostOrphaned } from "./orphanedHost";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import { assertPipelineTurnAllowed } from "./accountCreditGuard";
-import { stageGitEnvironment } from "./stageGitEnvironment";
+import { assertStageAttemptNotSettled, StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
 import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
 import { stagedLaunchRecovery } from "./stagedRecovery";
 import {
@@ -31,23 +41,82 @@ import {
   spawnStructuredConversation,
   structuredHostCell,
 } from "./structuredSpawn";
-import { spawnTransport } from "./spawnTransport";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
-import { findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
+import { structuredTransportAvailable } from "./spawnTransport";
+import { statePath } from "@/lib/configDir";
+import { recipientPipelineEvidenceRevision } from "@/lib/state/sqliteStateStore";
+import { loadPipelineOwnershipForStartupAsync, pipelineStartupAttemptMatches, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
 import { instanceCpuPrioritySource } from "./cpuAdmissionScope";
 import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
+import { hostProviderRetryAt } from "@/lib/limitsThrottle";
+import { processLaunchedAt } from "./liveness";
+import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "./agentScope";
+import { branchSharesRootHost } from "@/lib/conversation/branchControl";
+import { verifiedSignalDomainProcesses } from "./agentSignalSandbox";
+
+export const DEAD_STAGE_HOST_REASON = "stage host is gone; retry the stage, then send the message again";
+
+/** A negative delivery result, fenced against any journal actuation that won meanwhile. */
+export class StructuredStageHostGoneError extends Error {
+  constructor(reason: string) { super(reason); this.name = "StructuredStageHostGoneError"; }
+}
+
+/** An unactuated follow-up belongs to the stage controller once its published
+    host is proven gone. Missing or unreadable identity never supplies that proof. */
+export function deadStageHostReason(registry: AgentRegistry, conversationId: string, pathname: string,
+  generationId?: string | null): string | null {
+  try {
+    const conversation = registry.conversation(conversationId as ViewerConversationId);
+    const generation = conversation?.generations.at(-1);
+    if (!conversation || !generation || generation.path !== pathname
+      || generationId !== undefined && generation.id !== generationId) return null;
+    const membership = registry.conversationMemberships(conversation.id).filter(row => row.kind === "pipeline");
+    if (membership.length !== 1) return null;
+    const member = membership[0]!;
+    const pipeline = findPipelineRecord(member.containerId);
+    const run = pipeline?.runs.find(row => row.stageId === member.stageId);
+    const attempt = run?.attempts.at(-1);
+    if (!pipeline || !["running", "paused", "needs_decision"].includes(pipeline.state)
+      || pipeline.closedAt || pipeline.cursor?.stageId !== member.stageId
+      || !attempt || attempt.n !== member.round || attempt.paneId || !attempt.startedAt
+      || attempt.sessionId !== generation.id || attempt.agentPath !== generation.path
+      || !attempt.conversationId || registry.canonicalConversationId(attempt.conversationId as ViewerConversationId) !== conversation.id) return null;
+    const snapshot = registry.livenessConversationSnapshot(conversation.id);
+    const current = snapshot.conversations[conversation.id]?.generations.at(-1);
+    if (current?.id !== generation.id || current.path !== pathname) return null;
+    const entry = snapshot.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
+    const published = entry?.structuredHost?.process ?? entry?.hostExitProcess;
+    if (!entry || !published || entry.claimEpoch < 1 || entry.pendingAction !== null
+      || entry.status === "starting" || entry.status === "handoff"
+      || processIdentityStatus(published) !== "dead") return null;
+    const probe = livenessProbe();
+    if (entryOwners(entry, probe).owners.some(owner => owner.identities.some(identity => processIdentityStatus(identity) !== "dead"))) return null;
+    // A launch still publishing, or any surviving receipt owner, keeps custody.
+    if (Object.values(snapshot.receipts).some(receipt =>
+      receiptProcessEvidence(receipt, probe)?.state !== "gone")) return null;
+    return DEAD_STAGE_HOST_REASON;
+  } catch {
+    return null;
+  }
+}
 
 export interface StructuredRecoveryRequest {
   /** Reconnect a verified native listener without a successor. Ordinary
       recovery also does this when a live Codex process has no local host. */
   reconnectLiveHost?: boolean;
+  /** Explicit resume of the exact Claude request observed before taking the lock. */
+  stalledClaudeRequest?: { id: string; at: number; transcriptIdentity: string; claimEpoch: number };
   /** Fresh autonomous seat authority, re-read after recovery's lock waits. */
   admissionGuard?: DeliveryAdmissionGuard;
   /** Seat authority after reservation, independent of this launch's new identity. */
   authorityGuard?: () => void;
+  /** Hand predecessor evidence to the verified successor before attachment
+      writes its ledger. Called synchronously after this recovery proves custody. */
+  acceptSuccessorClaim?: (key: SessionKey) => void;
   path: string;
   conversationId?: string | null;
   origin?: MessageOrigin;
@@ -58,8 +127,8 @@ export interface StructuredRecoveryRequest {
 
 /** No successor receipt exists yet; callers keep the original message queued. */
 export class StructuredRecoveryHeldForUpdateError extends Error {
-  constructor(message = "new autonomous recovery is held for the automatic update") {
-    super(message);
+  constructor(message = "new autonomous recovery is held for the automatic update", options?: ErrorOptions) {
+    super(message, options);
     this.name = "StructuredRecoveryHeldForUpdateError";
   }
 }
@@ -119,10 +188,12 @@ const defaultParkResolver: StructuredHostParkResolver = (engine, accountId, snap
 });
 
 export interface StructuredRecoveryDependencies {
+  /** Whether this deployment can host the recovered conversation. Without a
+      structured transport there is nothing to start, and recovery answers null. */
+  transportAvailable?: () => boolean;
   registry?: AgentRegistry;
   client?: RuntimeHostClient | null;
-  transport?: () => "tmux" | "structured";
-  resolveAccount?: (engine: "claude" | "codex" | "copilot", accountId: string | null, project: string | null) => AccountContext;
+  resolveAccount?: (engine: "claude" | "codex" | "copilot" | "antigravity", accountId: string | null, project: string | null) => AccountContext;
   spawn?: typeof spawnStructuredConversation;
   processIdentity?: () => ProcessIdentity;
   requestDeliveryDrain?: () => void;
@@ -145,6 +216,8 @@ export interface StructuredRecoveryDependencies {
   failStagedLaunch?: typeof failStagedResume;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Termination ladder seams for an orphan whose owner process is gone. */
+  orphanStop?: StructuredOrphanStopDependencies;
 }
 
 /** A resume whose publication ended in failure (#2046), including an immediate
@@ -242,6 +315,34 @@ export class StructuredRecoverySynchronizingError extends Error {
   }
 }
 
+/** The host's recorded owner process is gone while its engine still has work
+    in flight. A seat waits for a verified boundary or engine exit. Other
+    orphans get a bounded grace. The caller holds its message and retries. */
+export class StructuredOrphanGraceError extends Error {
+  constructor(detail: string) {
+    super(detail);
+    this.name = "StructuredOrphanGraceError";
+  }
+}
+
+/** The host's recorded owner process is gone, and its stop was refused: a
+    pending action owns the row, the engine's identity cannot be verified, or
+    processes survived the ladder. While `holding`, the caller keeps its
+    message held and asks again; past `until` it fails the message with this
+    reason. The row's seat holds an alarm naming the conversation. */
+export class StructuredOrphanStopRefusedError extends Error {
+  readonly until: number;
+  readonly holding: boolean;
+  constructor(detail: string, until: number, holding: boolean) {
+    super(holding
+      ? `the orphaned host could not be stopped (${detail}); the send is held until ${new Date(until).toISOString()} and the seat is alerted`
+      : `the orphaned host could not be stopped (${detail}); its seat is alerted to stop or rotate it`);
+    this.name = "StructuredOrphanStopRefusedError";
+    this.until = until;
+    this.holding = holding;
+  }
+}
+
 class StructuredRecoverySupersededError extends Error {
   constructor() {
     super("structured recovery operation is superseded");
@@ -251,7 +352,7 @@ class StructuredRecoverySupersededError extends Error {
 
 interface RecoveryCandidate {
   conversationId: ViewerConversationId;
-  engine: "claude" | "codex" | "copilot";
+  engine: "claude" | "codex" | "copilot" | "antigravity";
   key: SessionKey;
   path: string;
   accountId: string | null;
@@ -264,6 +365,10 @@ interface RecoveryCandidate {
       unverifiable, so recovery must not issue a successor spawn while the
       durable row is unsettled. */
   hostProcessLive: boolean;
+  /** The engine process is alive, but its recorded claim owner is proven
+      gone: nobody can reach it, so ordinary recovery never hands it back as
+      live. An explicit ownership takeover still releases it as before. */
+  ownerOrphaned: boolean;
   /** The registered host is process-alive, claim-owned and not terminal. */
   hostLive: boolean;
   /** The provider limit parking that live host's account, if any. */
@@ -302,14 +407,15 @@ function candidateFor(
      old root is already dead. Only a successful termination retry can verify
      and clear this evidence. */
   if ((entry?.structuredTerminationSurvivors?.length ?? 0) > 0) return null;
-  if (entry?.host) return null;
-  /* Structured cutover covers every registered transcript. Historical Codex
-     and Claude sessions reach their pane-less host through this recovery path,
-     including conversations that predate registry entries. A verified live
-     tmux owner returned above keeps ownership until that process exits. */
+  /* A stored row can name a pane agent that still runs after the upgrade. It
+     may write this transcript, so no second writer is started beside it. */
+  if (storedPaneAgentRuns(entry, procBackend)) return null;
+  /* Every registered transcript reaches its host through this recovery path,
+     including conversations that predate registry entries. */
   const terminal = entry?.status === "dead" || entry?.status === "unhosted";
   const hostProcessLive = Boolean(!terminal
     && structuredHostProcessAlive(entry?.structuredHost?.process ?? null));
+  const ownerOrphaned = hostProcessLive && structuredHostOrphaned(entry);
   const hostLive = Boolean(hostProcessLive
     && entry?.claimOwner
     && entry.pendingAction === null
@@ -331,8 +437,8 @@ function candidateFor(
     ...(entry?.launchProfile ?? {}),
     cwd: entry?.launchProfile?.cwd || generation.launchProfile.cwd || entry?.cwd,
   });
-  /* Copilot reports no plan limits (design 3.11), so nothing can park it. */
-  const hostPark = hostLive && conversation.engine !== "copilot"
+  /* Copilot reports no plan limits (design 3.11); Antigravity quota lands in Slice 4. */
+  const hostPark = hostLive && conversation.engine !== "copilot" && conversation.engine !== "antigravity"
     ? park(conversation.engine, hostAccountId, snapshot, inheritedProfile.model)
     : null;
   const publishReady = hostLive && !hostPark;
@@ -374,6 +480,7 @@ function candidateFor(
       launchProfile: profile,
     },
     hostProcessLive,
+    ownerOrphaned,
     hostLive,
     park: hostPark,
     publishReady,
@@ -392,6 +499,134 @@ function liveHostResult(candidate: RecoveryCandidate): StructuredRecoveryResult 
     spawned: false,
     ...(candidate.publishReady ? {} : { hold: candidate.park }),
   };
+}
+
+async function stopStalledClaudeHost(
+  request: StructuredRecoveryRequest,
+  registry: AgentRegistry,
+  candidate: RecoveryCandidate,
+  now: () => number,
+): Promise<boolean> {
+  const stall = request.stalledClaudeRequest!;
+  const key = candidate.key;
+  const entry = () => registry.structuredRecoveryFacts(key, { conversationId: candidate.conversationId }).entries[sessionKeyId(key)];
+  const captured = entry();
+  const process = captured?.structuredHost?.process;
+  if (key.engine !== "claude" || captured?.structuredHost?.kind !== "claude-broker" || !process?.startIdentity
+    || captured.claimEpoch !== stall.claimEpoch || !captured.claimOwner || processIdentityStatus(process) !== "alive") {
+    throw new Error("stalled Claude host custody is unavailable");
+  }
+  const [{ structuredDeliveryRegistration, releaseStructuredDeliveryHost }, { treeHasOnlyMcpChildren },
+    { structuredHostKillRefFromRegistry, terminateStructuredHostTree }] = await Promise.all([
+    import("./structuredDeliveryController"), import("./structuredHostRetirement"), import("./structuredHostControl"),
+  ]);
+  const host = structuredDeliveryRegistration(registry, key)?.host;
+  if (!host) throw new Error("stalled Claude host custody is unavailable");
+  const health = await host.health();
+  const scope = recordedAgentScope(captured.structuredHost);
+  const domain = captured.structuredHost.signalDomain;
+  const domainProcesses = domain ? verifiedSignalDomainProcesses(domain) : [];
+  if (!domainProcesses || domain && !sameRecordedProcessIdentity(domain.native, process)) {
+    throw new Error("stalled Claude signal domain is unavailable");
+  }
+  const custody = { claimEpoch: captured.claimEpoch, claimOwner: captured.claimOwner,
+    writerClaimEpoch: captured.structuredHost.writerClaimEpoch, process: recordedScopeProcess(captured.structuredHost) };
+  const built = structuredHostKillRefFromRegistry(key, {
+    snapshot: () => registry.startupHostSnapshot(key), conversationId: candidate.conversationId,
+  });
+  if (!built.ok || !custody.process || !sameRecordedProcessIdentity(custody.process, process)
+    || !sameRecordedProcessIdentity(built.ref, process)) throw new Error("stalled Claude process identity is unavailable");
+  let stopping = false;
+  let terminal = false;
+  let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
+  const changed = { status: 409 as const, error: "stalled Claude request or host custody changed before recovery" };
+  const authorize = () => {
+    const current = entry();
+    const currentProcess = recordedScopeProcess(current?.structuredHost);
+    const conversation = registry.conversation(candidate.conversationId);
+    request.admissionGuard?.(key);
+    request.authorityGuard?.();
+    assertRestartCutEvidenceDecided(key);
+    assertPipelineTurnAllowed(candidate.conversationId, registry);
+    if (!stopping) assertRecoveryAdmission(request, registry);
+    if (runtimeSwitchRetirementReason(candidate.conversationId, registry)) return changed;
+    if (conversation?.id !== candidate.conversationId || conversation.supersededBy || conversation.generations.at(-1)?.id !== key.sessionId
+      || conversation.generations.at(-1)?.path !== candidate.path
+      || branchSharesRootHost(registry, conversation)
+      || current?.claimEpoch !== stall.claimEpoch
+      || current.claimOwner !== captured.claimOwner && !(stopping && current.claimOwner === null
+        && capture && current.structuredTerminationCaptureId === capture.captureId)
+      || capture && current.structuredTerminationCaptureId !== capture.captureId
+      || current.pendingAction !== null || current.structuredHost?.writerClaimEpoch !== stall.claimEpoch
+      || !currentProcess || !sameRecordedProcessIdentity(currentProcess, process)
+      || !sameAgentScope(recordedAgentScope(current.structuredHost), scope)
+      || JSON.stringify(current.structuredHost?.signalDomain) !== JSON.stringify(domain)) return changed;
+    if (stopping) return null;
+    const memory = host.agentStateMemory?.();
+    const registration = structuredDeliveryRegistration(registry, key);
+    if (registration?.host !== host || !matchesStructuredHostCustody(registration.custody, current)
+      || !memory || memory.attentionUnverified || memory.terminalPending
+      || memory.eventCursor !== health.eventCursor || memory.activeTurnRef !== health.activeTurnRef
+      || (memory.lastActivityAt ?? stall.at) > stall.at || memory.pendingAttention.length
+      || !treeHasOnlyMcpChildren(process, current.structuredTerminationSurvivors?.filter(identity =>
+        !domainProcesses.some(member => sameRecordedProcessIdentity(member, identity))))) return changed;
+    try {
+      const stat = fs.statSync(candidate.path, { bigint: true });
+      if (`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}` !== stall.transcriptIdentity) return changed;
+    } catch { return changed; }
+    return null;
+  };
+  const authorizeAsync = async () => {
+    if (stopping) return authorize();
+    await assertStageAttemptNotSettled(registry, candidate.conversationId, candidate.spec.cwd);
+    const evidence = await readLivenessTranscriptEvidence("claude", candidate.path);
+    const at = now();
+    const launchAt = processLaunchedAt(process.startIdentity);
+    if (health.pid !== process.pid || health.processStartIdentity !== process.startIdentity
+      || health.status !== "active" && health.status !== "idle"
+      || hostProviderRetryAt(health.providerRetry, at) !== null
+      || launchAt === null || stall.at < launchAt || at - stall.at < DEFAULT_STALL_AFTER_MS
+      || evidence?.identity !== stall.transcriptIdentity || evidence.claudeApiRequest?.id !== stall.id
+      || evidence.claudeApiRequest.at !== stall.at || !evidence.nativeTail || evidence.activityFacts?.backgroundVerified !== true
+      || evidence.activityFacts.openCall || evidence.activityFacts.background?.length) return changed;
+    if (await claudeApiRequestHasTerminalReceipt(key.sessionId, process, health.activeTurnRef, evidence.nativeTail, evidence.claudeApiRequest)) {
+      terminal = true;
+      return changed;
+    }
+    return authorize();
+  };
+  const refusal = await authorizeAsync();
+  if (terminal) return false;
+  if (refusal) throw new Error(refusal.error);
+  const source = "claude-api-stall-recovery";
+  const write = <T>(action: () => T) => registry.deliveryWriteOrBusy({ label: source, operationId: request.operationId }, action);
+  const outcome = await terminateStructuredHostTree(built.ref, {
+    stopOrigin: { path: source, operationId: request.operationId ?? key.sessionId },
+    scope, registryCustody: custody, retainedSurvivors: [...captured.structuredTerminationSurvivors ?? [], ...domainProcesses],
+    authorize, authorizeAsync,
+    onFirstEffect: () => { stopping = true; },
+    terminateOwnedHost: async () => false,
+    persistCapturedTree: identities => write(() => {
+      if (authorize()) return false;
+      capture = registry.captureStructuredTerminationSurvivors(key, process, identities, source);
+      return capture !== null;
+    }),
+    withdrawCapturedTree: () => write(() => {
+      if (capture) registry.withdrawStructuredTerminationSurvivors(key, process, capture, source);
+    }),
+    retireRegistryEntry: (target, expected, confirmed, expectedCustody, confirmedScope) => write(() => {
+      const claimOwner = entry()?.claimOwner;
+      if (claimOwner === undefined || authorize() || !expectedCustody) return false;
+      return registry.terminateStructuredHost(target, expected, confirmed,
+        { ...expectedCustody, claimOwner }, confirmedScope);
+    }),
+  });
+  if (!outcome.ok) {
+    if (terminal && !stopping) return false;
+    throw new Error(outcome.error);
+  }
+  await releaseStructuredDeliveryHost(key, host);
+  return true;
 }
 
 async function recoverCandidate(
@@ -416,6 +651,18 @@ async function recoverCandidate(
     let current = candidateFor(registry, request, Boolean(ownership), park);
     if (!current) return null;
     const client = dependencies.client === undefined ? runtimeHostClient() : dependencies.client;
+    if (request.stalledClaudeRequest && current.hostLive && !current.ownerOrphaned) {
+      if (current.park) return liveHostResult(current);
+      if (!client) throw new Error("structured recovery runtime host is unavailable");
+      const stopped = await stopStalledClaudeHost(request, registry, current, dependencies.now ?? Date.now);
+      await assertOwnership();
+      current = candidateFor(registry, request, Boolean(ownership), park);
+      if (!current || current.key.sessionId !== candidate.key.sessionId || current.path !== candidate.path) {
+        throw new StructuredRecoverySupersededError();
+      }
+      if (!stopped && current.hostLive && !current.ownerOrphaned) return liveHostResult(current);
+      if (!stopped || current.hostProcessLive) throw new Error("stalled Claude host termination is unconfirmed");
+    }
     if (request.reconnectLiveHost && !ownership && client && current.engine === "codex") {
       const entry = registry.structuredRecoveryFacts(current.key, { conversationId: current.conversationId })
         .entries[sessionKeyId(current.key)];
@@ -426,7 +673,27 @@ async function recoverCandidate(
         const { publishStructuredDeliveryHost, structuredDeliveryHostForConversation } = await import("./structuredDeliveryController");
         if (!structuredDeliveryHostForConversation(current.conversationId)) {
           const account = (dependencies.resolveAccount ?? resolveContinuityAccount)(current.engine, current.accountId, current.project);
+          const recipientSelection = () => {
+            const snapshot = registry.startupHostSnapshot(current!.key);
+            const conversationIds = conversationIdsResolvingTo(snapshot,current!.conversationId);
+            const entry = snapshot.entries[sessionKeyId(current!.key)];
+            const generation = registry.conversation(current!.conversationId)?.generations.at(-1);
+            return { ids: [...new Set(conversationIds.flatMap(id => (snapshot.memberships[id] ?? [])
+              .filter(item => item.kind === "pipeline").map(item => item.containerId)))], conversationIds,
+              agentPaths: [...new Set([entry?.artifactPath, generation?.path].filter((value): value is string => !!value))],
+              sessionIds: [current!.key.sessionId] };
+          };
+          const recipient = recipientSelection();
+          const recipientIdentity = JSON.stringify(recipient);
+          const recipientVersion = recipientPipelineEvidenceRevision(statePath("state.sqlite"), recipient);
           const authorize = () => {
+            if (!recipientVersion) throw new StructuredRecoveryHeldForUpdateError("recipient pipeline ownership index is unavailable for native reconnect");
+            if (recipientPipelineEvidenceRevision(statePath("state.sqlite"), recipient) !== recipientVersion) {
+              throw new StructuredRecoveryHeldForUpdateError("recipient pipeline authority changed during native reconnect");
+            }
+            if (JSON.stringify(recipientSelection()) !== recipientIdentity) throw new StructuredRecoverySupersededError();
+            if (registry.conversation(current!.conversationId)?.generations.at(-1)?.id !== current!.key.sessionId
+              || registry.conversation(current!.conversationId)?.supersededBy) throw new StructuredRecoverySupersededError();
             assertRecoveryAdmission(request, registry);
             request.authorityGuard?.();
             request.admissionGuard?.();
@@ -436,11 +703,20 @@ async function recoverCandidate(
           authorize();
           const claim = await withPipelineStartupAdmission(async available => {
             if (!available) throw new StructuredRecoveryHeldForUpdateError("pipeline authority is unavailable for native reconnect");
+            const owners = await loadPipelineOwnershipForStartupAsync(recipient.ids,new Set(recipient.conversationIds),recipient);
+            if (owners.some(row => row.survivors.some(identity => processIdentityStatus(identity) !== "dead")
+              || row.attempts.some(attempt => pipelineStartupAttemptMatches(attempt,recipient) && attempt.suspended))) {
+              throw new StructuredRecoveryHeldForUpdateError("recipient pipeline custody is unresolved for native reconnect");
+            }
             return registry.deliveryWriteOrBusy({ label: "registry.reconnect-startup-host" }, () => {
               authorize();
+              if (JSON.stringify(recipientSelection()) !== recipientIdentity
+                || registry.conversation(current!.conversationId)?.generations.at(-1)?.id !== current!.key.sessionId) {
+                throw new StructuredRecoverySupersededError();
+              }
               return registry.claimStructuredHost(current!.key, owner, { allowUnhosted: true, reconnectCodex: socketOwner });
             });
-          }, "reconnecting requested startup host", undefined, true);
+          }, "reconnecting requested startup host", undefined, true, { recipient });
           if (claim?.structuredHost && claim.claimOwner) {
             let host: CodexAppServerHost | undefined;
             const releaseConnection = async () => {
@@ -449,14 +725,23 @@ async function recoverCandidate(
                 () => registry.releaseStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch));
             };
             try {
+              if (!registry.ownsStructuredHostClaim(current.key, claim.claimOwner, claim.claimEpoch)) {
+                throw new StructuredRecoverySupersededError();
+              }
+              request.acceptSuccessorClaim?.(current.key);
+              request.admissionGuard?.(current.key);
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
+                  || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
+                ...(current.spec.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
                 cwd: current.spec.cwd, codexHome: account.home,
                 mcpServers: current.spec.launchProfile?.mcpServers ?? ["viewer"],
                 plugins: current.spec.launchProfile?.plugins ?? [],
                 env: { ...withoutUnsupportedApiCredentials(account.env),
                   ...await stageGitEnvironment(registry, current.conversationId, entry.structuredHostOperationId, current.spec.cwd) }, socketOwner,
+                assertCurrent: authorize,
                 initialEventCursor: claim.structuredHost.eventCursor,
                 readProtocolVersion: () => retainedProtocolVersion ?? "unknown",
                 memoryCell: structuredHostCell(registry, "codex", sessionKeyId(current.key), current.conversationId),
@@ -470,6 +755,16 @@ async function recoverCandidate(
               await publishStructuredDeliveryHost({ key: current.key, host, writerEpoch: claim.claimEpoch }, owns);
               const reconnected = structuredDeliveryHostForConversation(current.conversationId) === host;
               if (!reconnected) await releaseConnection();
+              else {
+                /* The host is claimed again: an orphan alarm raised before the
+                   reconnect no longer holds. */
+                try {
+                  const { closeOrphanedHostAlarm } = await import("./orphanedHostAlarm");
+                  await closeOrphanedHostAlarm(registry, current.key);
+                } catch (error) {
+                  console.error("[structured recovery] orphaned host alarm closure deferred", { key: sessionKeyId(current.key), error: String(error) });
+                }
+              }
               dependencies.requestDeliveryDrain?.();
               return { ...liveHostResult(current), reconnected, ...(request.admissionGuard ? { admissionGuard: request.admissionGuard } : {}) };
             } catch (error) {
@@ -480,6 +775,58 @@ async function recoverCandidate(
           }
         }
       }
+    }
+    /* A settled stage attempt is never rehosted (stageGitEnvironment.ts). Say
+       so before a parked fence is settled, a dead claim is retired or a resume
+       is reserved, so the send that asked ends now instead of waiting on a
+       host that cannot come back. */
+    if (!ownership && !current.hostLive) {
+      await assertStageAttemptNotSettled(registry, current.conversationId, current.spec.cwd);
+    }
+    /* A live engine whose recorded owner process is gone, typically one
+       that outlived a release handover. A Codex socket that could be reconnected was reconnected above;
+       anything else is stopped through the identity-fenced orphan ladder, after
+       checking for surviving seat work or an ordinary orphan's grace.
+       A host whose owner may still run never reaches this. */
+    if (current.ownerOrphaned && !ownership) {
+      request.admissionGuard?.();
+      const operationAdmittedAt = request.operationId ? registry.deliveryAdmissionAtForOperation(request.operationId) : null;
+      const orphanKey = current.key;
+      const now = dependencies.now ?? Date.now;
+      const stop = await stopOrphanedStructuredHost(registry, orphanKey, {
+        admittedAt: operationAdmittedAt ?? request.admittedAt ?? null,
+        now,
+        graceMs: ORPHANED_HOST_IN_FLIGHT_GRACE_MS,
+        refusedHoldMs: ORPHANED_HOST_STOP_REFUSED_HOLD_MS,
+        recheck: () => {
+          request.admissionGuard?.();
+          request.authorityGuard?.();
+          assertRestartCutEvidenceDecided(orphanKey);
+        },
+      }, dependencies.orphanStop);
+      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail);
+      if (stop.state === "refused") {
+        const holding = now() < stop.until;
+        /* The seat hears of it once, when the refusal is first seen, and again
+           when the held send gives up, so a lost first card is replaced. */
+        if (stop.firstObserved || !holding) {
+          try {
+            const { raiseOrphanedHostAlarm } = await import("./orphanedHostAlarm");
+            await raiseOrphanedHostAlarm(registry, orphanKey, stop.detail);
+          } catch (error) {
+            console.error("[structured recovery] orphaned host alarm publication deferred", { key: sessionKeyId(orphanKey), error: String(error) });
+          }
+        }
+        throw new StructuredOrphanStopRefusedError(stop.detail, stop.until, holding);
+      }
+      await assertOwnership();
+      current = candidateFor(registry, request, Boolean(ownership), park);
+      if (!current) return null;
+    } else if (!current.ownerOrphaned) {
+      /* An orphan that exited on its own, or was claimed again, leaves its
+         grace and refusal records behind; a later orphan of the same row
+         would replace them, but nothing else reads them. */
+      await forgetOrphanedHostGrace(registry.filename, sessionKeyId(current.key));
     }
     if (current.hostProcessLive && !current.hostLive
       && await settleParkedResumeFence(registry, current.key, client, dependencies)) {
@@ -549,6 +896,14 @@ async function recoverCandidate(
       assertRecoveryAdmission(request, registry);
       const retired = runtimeSwitchRetirementReason(current.conversationId, registry);
       if (retired) throw new Error(retired);
+      if (request.stalledClaudeRequest) {
+        const conversation = registry.conversation(candidate.conversationId);
+        const generation = conversation?.generations.at(-1);
+        if (conversation?.id !== candidate.conversationId || conversation.supersededBy
+          || generation?.id !== candidate.key.sessionId || generation.path !== candidate.path) {
+          throw new StructuredRecoverySupersededError();
+        }
+      }
       request.authorityGuard?.();
     };
     const assertAccountAuthorized = async (): Promise<void> => {
@@ -661,6 +1016,8 @@ async function recoverCandidate(
             };
             claimed = true;
             admissionGuard();
+            request.acceptSuccessorClaim?.(current.key);
+            admissionGuard();
           },
         },
       });
@@ -683,6 +1040,8 @@ async function recoverCandidate(
         && (!entry?.structuredHostOperationId || entry.structuredHostOperationId === launchId || entry.structuredHostOperationId === predecessorOperation)
         && !entry?.host && !entry?.claimOwner && !entry?.structuredHost?.process
         && !entry?.pendingAction && !(entry?.structuredTerminationSurvivors?.length)) {
+        /* The attempt settled after the check above: the same answer, by name. */
+        if (error instanceof StageAttemptSettledError) throw error;
         throw new StructuredResumeUnpublishedError(receipt.error ?? (error instanceof Error ? error.message : "host resume did not publish"));
       }
       throw error;
@@ -732,8 +1091,31 @@ export async function recoverDeadStructuredConversation(
   request: StructuredRecoveryRequest,
   dependencies: StructuredRecoveryDependencies = {},
 ): Promise<StructuredRecoveryResult | null> {
-  if ((dependencies.transport ?? spawnTransport)() !== "structured") return null;
+  if (!(dependencies.transportAvailable ?? structuredTransportAvailable)()) return null;
   const registry = dependencies.registry ?? agentRegistry();
+  if (request.operationId?.startsWith(CHECKOUT_MERGER_OPERATION_PREFIX)) {
+    const { conversationId, operationId, admissionGuard, authorityGuard } = request;
+    const cut = conversationId && checkoutMergerCutForOperation(registry.filename, conversationId, operationId);
+    const client = dependencies.client === undefined ? runtimeHostClient() : dependencies.client;
+    if (!cut || !client) return null;
+    const snapshot = () => registry.livenessConversationSnapshot(cut.conversationId);
+    if (checkoutMergerCustody(snapshot(), cut) !== "ended"
+      || await hasRuntimeSwitchKill(client, cut.conversationId, cut.capturedAt, [], true, true)
+      || checkoutMergerCustody(snapshot(), cut) !== "ended") return null;
+    const authorize = () => {
+      const file = snapshot();
+      const current = currentCheckoutMerger(file, cut);
+      if (!checkoutMergerCutForOperation(registry.filename, cut.conversationId, operationId)
+        || !current || current.claimEpoch !== cut.claimEpoch + 1 && checkoutMergerCustody(file, cut) !== "ended") {
+        throw new DeliveryAdmissionRefusedError("checkout merger recovery authority changed");
+      }
+    };
+    request = { ...request,
+      admissionGuard: key => { admissionGuard?.(key); authorize(); },
+      authorityGuard: () => { (authorityGuard ?? admissionGuard)?.(); authorize(); },
+    };
+    authorize();
+  }
   if (dependencies.ownership && !await dependencies.ownership.owns()) {
     throw new StructuredRecoverySupersededError();
   }
@@ -791,7 +1173,8 @@ export async function recoverDeadStructuredConversation(
       },
     });
   }
-  if (candidate.hostLive && !dependencies.ownership && !admittedRequest.reconnectLiveHost) return { ...liveHostResult(candidate), ...(admittedRequest.admissionGuard ? { admissionGuard: admittedRequest.admissionGuard } : {}) };
+  if (candidate.hostLive && !candidate.ownerOrphaned && !dependencies.ownership
+    && !admittedRequest.reconnectLiveHost && !admittedRequest.stalledClaudeRequest) return { ...liveHostResult(candidate), ...(admittedRequest.admissionGuard ? { admissionGuard: admittedRequest.admissionGuard } : {}) };
   const recovery = recoverCandidate(admittedRequest, dependencies, registry, candidate);
   recoveries.set(recoveryKey, recovery);
   try {

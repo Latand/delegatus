@@ -1,5 +1,8 @@
+import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
+import { normalizeSeatWakeResponse, normalizeWakeResponseStart } from "./seatWakeResponse";
+import { validFormPage } from "./seatTickForms";
 import { normalizeSeatAutoRotation } from "./seatAutoRotationState";
-import { normalizeSeatHostRecovery } from "./seatHostRecovery";
+import { normalizeSeatHostRecovery, normalizeSeatHostRecoveryAlarm } from "./seatHostRecovery";
 import { normalizeSeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
 import { normalizeSeatAuthIncident, normalizeSeatAuthTelegramNotice, normalizeSeatAuthCardNotice } from "./seatAuthIncident";
 import fs from "node:fs";
@@ -8,13 +11,15 @@ import { SeatTickAccounting } from "./seatTickAccounting";
 
 import { statePath } from "@/lib/configDir";
 import { isReminderVersion } from "./seatTickReminders";
+import { maintenanceAnnouncements } from "./seatMaintenanceDelivery";
 
 import {
   emptySeatTickState,
+  SEAT_QUOTA_WAIT_REASONS,
   SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT,
-  SEAT_TICK_ANNOUNCED_MAINTENANCE_LIMIT,
   SEAT_TICK_CHILDREN_SHOWN_LIMIT,
   SEAT_TICK_RETIRED_WAKE_LIMIT,
+  SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT,
   SEAT_TICK_WAKE_REASON_KINDS,
   type SeatTickOutstandingWake,
   type SeatTickProjectState,
@@ -22,6 +27,7 @@ import {
   type SeatTickRetiredWake,
   type SeatTickRetirementReason,
   type SeatTickSourceGap,
+  type SeatTickTelegramFailureShown,
   type SeatTickWakeCommit,
   type SeatTickWakeReasonKind,
 } from "./types";
@@ -53,6 +59,16 @@ function isoOrNull(value: unknown): string | null {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
+function normalizeTelegramFailuresShown(value: unknown[]): SeatTickTelegramFailureShown[] {
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.id !== "string" || !raw.id) return [];
+    return [{ id: raw.id, conversationId: typeof raw.conversationId === "string" ? raw.conversationId : null,
+      seatEpoch: typeof raw.seatEpoch === "number" && Number.isInteger(raw.seatEpoch) ? raw.seatEpoch : null }];
+  }).slice(-SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT);
+}
+
 /** Decode the frozen landing plan. Migration retains a gap when an
     outstanding record has no usable plan, preventing a replacement send. */
 function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
@@ -61,6 +77,12 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
   if (typeof raw.fingerprint !== "string" || !raw.fingerprint) return null;
   if (typeof raw.eventsThrough !== "number" || !Number.isInteger(raw.eventsThrough) || raw.eventsThrough < 0) return null;
   return {
+    ...(raw.urgentLegatus && typeof raw.urgentLegatus === "object"
+      && "project" in raw.urgentLegatus && typeof raw.urgentLegatus.project === "string"
+      && "conversationId" in raw.urgentLegatus && typeof raw.urgentLegatus.conversationId === "string"
+      ? { urgentLegatus: { project: raw.urgentLegatus.project, conversationId: raw.urgentLegatus.conversationId,
+        ...("senderEpoch" in raw.urgentLegatus && typeof raw.urgentLegatus.senderEpoch === "number"
+          && Number.isSafeInteger(raw.urgentLegatus.senderEpoch) ? { senderEpoch: raw.urgentLegatus.senderEpoch } : {}) } } : {}),
     ...(raw.diskPressure && typeof raw.diskPressure === "object" && "episode" in raw.diskPressure && "version" in raw.diskPressure && typeof raw.diskPressure.episode === "string" && typeof raw.diskPressure.version === "string" ? { diskPressure: { episode: raw.diskPressure.episode, version: raw.diskPressure.version } } : {}),
     ...(isoOrNull(raw.deployResumeThrough) ? { deployResumeThrough: isoOrNull(raw.deployResumeThrough)! } : {}),
     ...(raw.catchUp && typeof raw.catchUp === "object" && typeof (raw.catchUp as Record<string, unknown>).key === "string"
@@ -70,6 +92,7 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
         ...((raw.catchUp as Record<string, unknown>).pending === true ? { pending: true } : {}),
         ...(typeof (raw.catchUp as Record<string, unknown>).after === "string" ? { after: String((raw.catchUp as Record<string, unknown>).after) } : {}), covers: conversationIds((raw.catchUp as Record<string, unknown>).covers) } } : {}),
     ...(typeof raw.wakeIntervalMs === "number" && Number.isFinite(raw.wakeIntervalMs) && raw.wakeIntervalMs > 0 ? { wakeIntervalMs: raw.wakeIntervalMs } : {}),
+    ...(typeof raw.responseBoundMs === "number" && Number.isFinite(raw.responseBoundMs) && raw.responseBoundMs > 0 ? { responseBoundMs: raw.responseBoundMs } : {}),
     proposal: raw.proposal === true,
     reasons: (Array.isArray(raw.reasons) ? raw.reasons : [])
       .filter((entry): entry is SeatTickWakeReasonKind => SEAT_TICK_WAKE_REASON_KINDS.includes(entry as SeatTickWakeReasonKind)),
@@ -84,6 +107,10 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
         && typeof entry.version === "string" && typeof entry.line === "string",
     ) } : {}),
     ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
+    ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: raw.telegramFailuresShown.filter(
+      (entry): entry is { id: string; version: string } => !!entry && typeof entry === "object"
+        && typeof entry.id === "string" && typeof entry.version === "string",
+    ) } : {}),
     /* A plan written before the harvest existed names no child, and a landing
        credited from it harvests nothing — the safe direction. */
     children: conversationIds(raw.children),
@@ -103,9 +130,19 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),
+    ...(validFormPage(raw.formPage) ? { formPage: raw.formPage } : {}),
     ...(noteRevision(raw.noteShown) === undefined ? {} : { noteShown: noteRevision(raw.noteShown) }),
     /* A plan from before reported stalls records none, so no stall yields. */
     ...(conversationIds(raw.reportedStalls).length > 0 ? { reportedStalls: conversationIds(raw.reportedStalls) } : {}),
+    ...(Array.isArray(raw.reportsOwed) ? { reportsOwed: raw.reportsOwed.filter(
+      (entry): entry is { key: string; label: string } => !!entry && typeof entry === "object"
+        && typeof entry.key === "string" && typeof entry.label === "string",
+    ).slice(-64) } : {}),
+    ...(raw.reportRequest && typeof raw.reportRequest === "object"
+      && typeof (raw.reportRequest as Record<string, unknown>).key === "string"
+      && Array.isArray((raw.reportRequest as Record<string, unknown>).outcomeKeys)
+      ? { reportRequest: { key: String((raw.reportRequest as Record<string, unknown>).key).slice(0, 300),
+        outcomeKeys: conversationIds((raw.reportRequest as Record<string, unknown>).outcomeKeys).slice(-64) } } : {}),
   };
 }
 
@@ -151,6 +188,7 @@ function normalizeOutstandingWake(value: unknown): SeatTickOutstandingWake | nul
   const commit = normalizeWakeCommit(raw.commit);
   if (!clientMessageId || !conversationId || !commit || typeof seatEpoch !== "number" || !Number.isSafeInteger(seatEpoch)) return null;
   const recovery = raw.recovery as SeatTickOutstandingWake["recovery"];
+  const responseStart = normalizeWakeResponseStart(raw.responseStart);
   return {
     clientMessageId,
     conversationId,
@@ -167,6 +205,8 @@ function normalizeOutstandingWake(value: unknown): SeatTickOutstandingWake | nul
         ...(typeof (raw.dispatch as Record<string, unknown>).reason === "string" ? { reason: String((raw.dispatch as Record<string, unknown>).reason) } : {}) } } : {}),
     ...(typeof raw.text === "string" ? { text: raw.text } : {}),
     ...(isoOrNull(raw.preparedAt) ? { preparedAt: raw.preparedAt as string } : {}),
+    ...(responseStart ? { responseStart } : {}),
+    ...(raw.preparationTimeUnknown === true ? { preparationTimeUnknown: true as const } : {}),
     ...(recovery && isoOrNull(recovery.checkedAt) && isoOrNull(recovery.nextRetryAt)
       && isoOrNull(recovery.deadlineAt) && typeof recovery.reason === "string" ? { recovery: {
         checkedAt: recovery.checkedAt, lastAttemptAt: isoOrNull(recovery.lastAttemptAt),
@@ -255,6 +295,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
   const empty = emptySeatTickState();
   if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
   const raw = value as Record<string, unknown>;
+  const lastTaskWakeAt = isoOrNull(raw.lastTaskWakeAt);
   const wakesWithoutChange: Partial<Record<SeatTickWakeReasonKind, number>> = {};
   const counters = (raw.wakesWithoutChange ?? {}) as Record<string, unknown>;
   for (const kind of SEAT_TICK_WAKE_REASON_KINDS) {
@@ -264,6 +305,8 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
   return {
     ...(normalizeSeatAutoRotation(raw.autoRotation) ? { autoRotation: normalizeSeatAutoRotation(raw.autoRotation) } : {}),
     hostRecovery: normalizeSeatHostRecovery(raw.hostRecovery),
+    hostRecoveryAlarm: normalizeSeatHostRecoveryAlarm(raw.hostRecoveryAlarm),
+    wakeResponse: normalizeSeatWakeResponse(raw.wakeResponse),
     authIncident: normalizeSeatAuthIncident(raw.authIncident),
     ...(Array.isArray(raw.authNoticesOwed) ? { authNoticesOwed: raw.authNoticesOwed.flatMap((value) => {
       const incident = normalizeSeatAuthIncident(value);
@@ -279,6 +322,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     }) } : {}),
     ...(typeof raw.authRecoveredThrough === "number" && Number.isFinite(raw.authRecoveredThrough) ? { authRecoveredThrough: raw.authRecoveredThrough } : {}),
     ...(typeof raw.diskPressureShown === "string" ? { diskPressureShown: raw.diskPressureShown } : {}),
+    ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: normalizeTelegramFailuresShown(raw.telegramFailuresShown) } : {}),
     ...(raw.memoryProblemCreditOwed && typeof raw.memoryProblemCreditOwed === "object"
       && Array.isArray((raw.memoryProblemCreditOwed as Record<string, unknown>).shown)
       ? { memoryProblemCreditOwed: {
@@ -298,6 +342,11 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     localFinishedLaneCursor: typeof raw.localFinishedLaneCursor === "string" && raw.localFinishedLaneCursor.length <= 200
       ? raw.localFinishedLaneCursor : null,
     ...(isoOrNull(raw.wakeDecidedSince) ? { wakeDecidedSince: isoOrNull(raw.wakeDecidedSince) } : {}),
+    ...(typeof raw.quotaAlarmPending === "boolean" ? { quotaAlarmPending: raw.quotaAlarmPending } : {}),
+    ...(raw.quotaAlarm && typeof raw.quotaAlarm === "object" && "seatEpoch" in raw.quotaAlarm && "reason" in raw.quotaAlarm
+      && typeof raw.quotaAlarm.seatEpoch === "number" && Number.isSafeInteger(raw.quotaAlarm.seatEpoch)
+      && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
+      ? { quotaAlarm: raw.quotaAlarm as SeatTickProjectState["quotaAlarm"] } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -310,6 +359,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
         covers: conversationIds((raw.catchUpProgress as Record<string, unknown>).covers),
         ...(typeof (raw.catchUpProgress as Record<string, unknown>).after === "string" ? { after: String((raw.catchUpProgress as Record<string, unknown>).after) } : {}) } } : {}),
     lastWakeAt: isoOrNull(raw.lastWakeAt),
+    ...(lastTaskWakeAt ? { lastTaskWakeAt } : {}),
     lastWakeReasons: (Array.isArray(raw.lastWakeReasons) ? raw.lastWakeReasons : [])
       .filter((entry): entry is SeatTickWakeReasonKind => SEAT_TICK_WAKE_REASON_KINDS.includes(entry as SeatTickWakeReasonKind)),
     wakesWithoutChange,
@@ -339,8 +389,9 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     announcedLanes: conversationIds(raw.announcedLanes),
     /* Absent on every row from before #2063, and absent reads as empty: a
        settled deploy nobody announced is announced. */
-    announcedMaintenance: conversationIds(raw.announcedMaintenance).slice(-SEAT_TICK_ANNOUNCED_MAINTENANCE_LIMIT),
+    announcedMaintenance: maintenanceAnnouncements(conversationIds(raw.announcedMaintenance)),
     announcedDeploys: conversationIds(raw.announcedDeploys).slice(-SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT),
+    ...(typeof raw.formPageAfter === "string" && raw.formPageAfter.length > 0 && raw.formPageAfter.length <= 500 ? { formPageAfter: raw.formPageAfter } : {}),
     ...(isoOrNull(raw.deployResumeThrough) ? { deployResumeThrough: isoOrNull(raw.deployResumeThrough)! } : {}),
     /* Absent on every row from before #2030: a seat remembered as having been
        shown no note is shown it. */
@@ -420,27 +471,34 @@ function readFile(filePath: string): SeatTickStateFile {
 // own clock when work is decided, while the uncredited backlog stays owed.
 export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: number | null): SeatTickProjectState {
   if (row.seatEpoch === seatEpoch) return row;
+  const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version) || version.startsWith(SEAT_AGENDA_VERSION_PREFIX));
   return {
     ...emptySeatTickState(),
     seatEpoch,
+    ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),
     ...(row.catchUpProgress ? { catchUpProgress: row.catchUpProgress } : {}),
     autoRotation: row.autoRotation,
     hostRecovery: row.hostRecovery,
+    hostRecoveryAlarm: row.hostRecoveryAlarm,
+    wakeResponse: row.wakeResponse?.seatEpoch === seatEpoch ? row.wakeResponse : undefined,
     authIncident: row.authIncident,
     authNoticesOwed: row.authNoticesOwed,
     authTelegramOwed: row.authTelegramOwed,
     authCardsOwed: row.authCardsOwed,
     authCredentialObserved: row.authCredentialObserved,
     diskPressureShown: row.diskPressureShown,
+    ...(row.telegramFailuresShown?.length ? { telegramFailuresShown: row.telegramFailuresShown } : {}),
     ...(row.memoryProblemCreditOwed ? { memoryProblemCreditOwed: row.memoryProblemCreditOwed } : {}),
     eventsThrough: row.eventsThrough,
     localFinishedLaneCursor: row.localFinishedLaneCursor ?? null,
     lastWakeAt: row.lastWakeAt,
+    ...(row.lastTaskWakeAt ? { lastTaskWakeAt: row.lastTaskWakeAt } : {}),
+    ...(row.formPageAfter ? { formPageAfter: row.formPageAfter } : {}),
     ...(row.deployResumeThrough ? { deployResumeThrough: row.deployResumeThrough } : {}),
-    ...(row.itemsShown?.some(isReminderVersion) ? { itemsShown: row.itemsShown.filter(isReminderVersion) } : {}),
+    ...(itemsShown?.length ? { itemsShown } : {}),
     lastProposalAt: row.lastProposalAt,
     outstandingWake: row.outstandingWake,
     retiredWakes: row.retiredWakes ?? [],
@@ -450,6 +508,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     announcedMaintenance: row.announcedMaintenance,
     harvestedChildren: row.harvestedChildren,
     ...(row.reportsOwed ? { reportsOwed: row.reportsOwed } : {}),
+    ...(row.reportsAcknowledged ? { reportsAcknowledged: row.reportsAcknowledged } : {}),
     ...(row.reportsOwedDropped ? { reportsOwedDropped: row.reportsOwedDropped } : {}),
     ...(row.reportSeenAt !== undefined ? { reportSeenAt: row.reportSeenAt } : {}),
     ...(row.reportFingerprint !== undefined ? { reportFingerprint: row.reportFingerprint } : {}),

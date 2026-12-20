@@ -28,7 +28,7 @@ let killResult: { status: number; body: Record<string, unknown> } = { status: 20
     action — never the real one — served the kill. */
 const MOCK_MARKER = "stub-conversation-action";
 mock.module("@/lib/conversation/actions", () => ({
-  CONVERSATION_ACTIONS: ["interrupt", "kill", "resume", "compact", "dialog-key"] as const,
+  CONVERSATION_ACTIONS: ["interrupt", "kill", "resume", "compact"] as const,
   applyConversationAction: async (request: KillRequest) => {
     killed.push(request);
     settleKill?.();
@@ -39,14 +39,15 @@ mock.module("@/lib/conversation/actions", () => ({
 const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { procBackend } = await import("@/lib/proc");
 const { sessionKeyId } = await import("@/lib/agent/sessionKey");
-const { defaultPipelinePorts, stopPipelineStageAgent, stopPipelineStagePane } = await import("./engine");
+const { defaultPipelinePorts, retirePipelineStageAgent, stopPipelineStageAgent } = await import("./engine");
 type RuntimeHostClient = import("@/lib/runtime/client").RuntimeHostClient;
 
 type Registry = InstanceType<typeof AgentRegistry>;
 
 /** Seats a structured conversation whose host process is this test process, so
     the liveness probe reports a resident host without spawning anything. */
-function hostedConversation(options: { status?: "live" | "dead"; hosted?: boolean; pane?: TmuxHostEvidence | null; process?: { pid: number; startIdentity: string | null; bootEpoch?: string | null } } = {}): {
+function hostedConversation(options: { status?: "live" | "dead"; hosted?: boolean;
+  process?: ReturnType<typeof captureProcessIdentity>; exitProcess?: ReturnType<typeof captureProcessIdentity> } = {}): {
   registry: Registry;
   conversationId: string;
   launchId: string;
@@ -63,12 +64,14 @@ function hostedConversation(options: { status?: "live" | "dead"; hosted?: boolea
     artifactPath: pathname,
     cwd: sandbox,
     accountId: "codex-subscription",
+    structuredHostOperationId: begun.receipt.launchId,
     status: options.status ?? "live",
-    host: options.pane ?? null,
+    host: null,
     structuredHost: options.hosted === false ? null : {
       kind: "codex-app-server",
       endpoint: "fake:stdio",
       process: options.process ?? { pid: process.pid, startIdentity: procBackend.processIdentity(process.pid) },
+      ...(options.exitProcess ? { exitProcess: options.exitProcess } : {}),
       eventCursor: 1,
       protocolVersion: "fake-v1",
       writerClaimEpoch: 1,
@@ -231,6 +234,115 @@ test("a queued kill whose operation terminally failed leaves the host still runn
   setAgentRegistryForTests(null);
 });
 
+test.each(["idle-retirement-deferred", "structured host termination is unavailable"] as const)(
+  "a proven no-effect idle stop (%s) gets a fresh operation at the same writer revision",
+  async reason => {
+    const fixture = hostedConversation();
+    const { terminalIdleStopKey } = await import("./stageControlCustody");
+    const recorded = { ...target(fixture.conversationId, fixture.path), launchId: fixture.launchId };
+    const ownerKey = terminalIdleStopKey(recorded);
+    const operationIds: string[] = [];
+    let statusReads = 0;
+    let sessionReads = 0;
+    let activeTurn = false;
+    const onlyIfIdle = { revision: 7, writerClaim: "fixture:writer" };
+    const client = {
+      readSession: async () => {
+        sessionReads++;
+        return { conversationId: fixture.conversationId, sessionKey: fixture.key, host: "hosted",
+          turn: activeTurn ? "running" : "idle", activeTurnId: activeTurn ? "fixture-turn" : null,
+          attentionIds: [], retirementBlocked: false, writerClaim: onlyIfIdle.writerClaim,
+          artifactPath: fixture.path, revision: onlyIfIdle.revision };
+      },
+      operationStatus: async (operationId: string) => {
+        statusReads++;
+        return { operationId, receipt: { operationId, idempotencyKey: operationId, conversationId: fixture.conversationId,
+          kind: "kill", origin: "system", originAuthenticated: true, status: "failed",
+          reason, at: "fixture" }, replayed: false };
+      },
+    } as unknown as RuntimeHostClient;
+    const action = async (request: { operationId?: string }) => {
+      const operationId = request.operationId!;
+      operationIds.push(operationId);
+      if (operationIds.length === 1) return { status: 200, body: { ok: true, structured: true, operationId,
+        receipt: { status: "failed", reason } } };
+      fixture.registry.terminateStructuredHost(fixture.key);
+      return { status: 200, body: { ok: true, structured: true, operationId, receipt: { status: "delivered" } } };
+    };
+    try {
+      expect(await retirePipelineStageAgent(recorded, { operationId: ownerKey, client, action })).toEqual({ outcome: "deferred" });
+      activeTurn = true;
+      expect(await retirePipelineStageAgent(recorded, { operationId: ownerKey, client, action })).toEqual({ outcome: "deferred" });
+      expect(operationIds).toHaveLength(1);
+      expect(await defaultPipelinePorts().stageHostResident(recorded)).toBe(true);
+      activeTurn = false;
+      expect(await retirePipelineStageAgent(recorded, { operationId: ownerKey, client, action })).toEqual({ outcome: "stopped" });
+      expect(statusReads).toBeGreaterThanOrEqual(2);
+      expect(sessionReads).toBe(3);
+      expect(operationIds).toHaveLength(2);
+      expect(operationIds[0]).not.toBe(operationIds[1]);
+      expect(await defaultPipelinePorts().stageHostResident(recorded)).toBe(false);
+    } finally { setAgentRegistryForTests(null); }
+});
+
+test("queued stop confirmation gives each status read only its remaining budget", async () => {
+  const fixture = hostedConversation();
+  queuedKill();
+  let clock = 0;
+  const budgets: number[] = [];
+  const client = {
+    operationStatus: async (_id: string, options?: { timeoutMs?: number; signal?: AbortSignal }) => {
+      expect(options?.signal?.aborted).toBe(false);
+      const remaining = options?.timeoutMs ?? 2_800;
+      budgets.push(remaining);
+      clock += Math.min(600, remaining);
+      return { receipt: { status: "queued" } };
+    },
+  } as unknown as RuntimeHostClient;
+  try {
+    const result = await stopPipelineStageAgent(target(fixture.conversationId), {
+      client, budgetMs: 1_500, intervalMs: 250, now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+    });
+    expect(result).toMatchObject({ outcome: "unconfirmed", operationId: "kill-op-queued" });
+    expect(budgets).toEqual([1_500, 650]);
+    expect(clock).toBe(1_500);
+    expect(killed).toHaveLength(1);
+  } finally { setAgentRegistryForTests(null); }
+});
+
+test("cancellation releases an unresponsive confirmation and keeps its accepted operation", async () => {
+  const fixture = hostedConversation();
+  queuedKill();
+  const abort = new AbortController();
+  let enter!: () => void, reply!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const pending = new Promise<void>(resolve => { reply = resolve; });
+  let reads = 0, signal: AbortSignal | undefined;
+  const client = {
+    operationStatus: async (_id: string, options?: { signal?: AbortSignal }) => {
+      reads++;
+      signal = options?.signal;
+      enter();
+      await pending;
+      return { receipt: { status: "queued" } };
+    },
+  } as unknown as RuntimeHostClient;
+  const result = stopPipelineStageAgent(target(fixture.conversationId), { client, signal: abort.signal });
+  try {
+    await entered;
+    abort.abort();
+    expect(await result).toMatchObject({ outcome: "unconfirmed", operationId: "kill-op-queued" });
+    expect(signal?.aborted).toBe(true);
+    expect(reads).toBe(1);
+    expect(killed).toHaveLength(1);
+  } finally {
+    reply();
+    await result;
+    setAgentRegistryForTests(null);
+  }
+});
+
 test("a stage whose host is already gone reports not-running without dispatching a kill (#670)", async () => {
   /* Gone means the recorded process is gone too: a pid no machine hands out. */
   const dead = hostedConversation({ status: "dead", process: { pid: 2_000_000_123, startIdentity: "exited-host" } });
@@ -347,84 +459,7 @@ test("the residency probe reads host state without dispatching anything (#670)",
   setAgentRegistryForTests(null);
 });
 
-type TmuxHostEvidence = import("@/lib/agent/registry").TmuxHostEvidence;
-
-/** Durable tmux evidence shaped like a real spawn record. */
-function paneEvidence(paneId: string): TmuxHostEvidence {
-  const identity = { pid: process.pid, startIdentity: procBackend.processIdentity(process.pid) };
-  return {
-    kind: "tmux",
-    endpoint: { tmuxTmpdir: path.join(sandbox, "tmux"), socketName: "default" },
-    windowName: "stage-build",
-    server: identity,
-    agent: identity,
-    paneId,
-    panePid: identity,
-    target: paneId,
-  } as unknown as TmuxHostEvidence;
-}
-
-test("a stage pane is killed only when its recorded identity still matches (#670)", async () => {
-  const fixture = hostedConversation({ status: "dead", hosted: false, pane: paneEvidence("%3") });
-  const attempted: TmuxHostEvidence[] = [];
-
-  const stopped = await stopPipelineStagePane(
-    { stageId: "build", attempt: 1, conversationId: fixture.conversationId, agentPath: null, paneId: "%3" },
-    {
-      killHostIfMatches: async (host) => { attempted.push(host); return true; },
-      paneSnapshot: async () => ({ windowName: "stage-build", command: "codex" }),
-    },
-  );
-
-  expect(stopped).toEqual({ outcome: "stopped" });
-  expect(attempted).toHaveLength(1);
-  expect(attempted[0]!.paneId).toBe("%3");
-  setAgentRegistryForTests(null);
-});
-
-test("a recycled pane id is reported unknown and never signalled (#670)", async () => {
-  /* The tmux server restarted and %3 now belongs to someone else's window, so
-     the identity check refuses. Nothing may be killed here. */
-  const changed = hostedConversation({ status: "dead", hosted: false, pane: paneEvidence("%3") });
-  let signalled = 0;
-
-  const mismatch = await stopPipelineStagePane(
-    { stageId: "build", attempt: 1, conversationId: changed.conversationId, agentPath: null, paneId: "%3" },
-    {
-      killHostIfMatches: async () => { signalled += 1; return false; },
-      paneSnapshot: async () => ({ windowName: "stage-build", command: "codex" }),
-    },
-  );
-  expect(mismatch).toMatchObject({ outcome: "unknown" });
-  expect((mismatch as { detail: string }).detail).toContain("%3");
-  setAgentRegistryForTests(null);
-
-  /* No durable evidence at all: the stored id names a pane we cannot claim. */
-  const unknown = hostedConversation({ status: "dead", hosted: false });
-  const orphan = await stopPipelineStagePane(
-    { stageId: "build", attempt: 1, conversationId: unknown.conversationId, agentPath: null, paneId: "%3" },
-    {
-      killHostIfMatches: async () => { signalled += 1; return true; },
-      paneSnapshot: async () => ({ windowName: "stage-build", command: "codex" }),
-    },
-  );
-  expect(orphan).toMatchObject({ outcome: "unknown" });
-  /* The mismatching kill probe ran once and refused; the evidence-less case
-     never reached a kill at all. */
-  expect(signalled).toBe(1);
-
-  /* Nothing running in the pane at all is simply nothing to stop. */
-  const quiet = await stopPipelineStagePane(
-    { stageId: "build", attempt: 1, conversationId: unknown.conversationId, agentPath: null, paneId: "%3" },
-    { killHostIfMatches: async () => { signalled += 1; return true; }, paneSnapshot: async () => null },
-  );
-  expect(quiet).toEqual({ outcome: "not-running" });
-  expect(signalled).toBe(1);
-  expect(killed).toEqual([]);
-  setAgentRegistryForTests(null);
-});
-
-test("an unstamped attempt requires positive idle evidence before retiring a host without a stream", async () => {
+test.each([true, false])("owned orphan retirement checks the recorded attempt authority (idle evidence required %s)", async requireIdleEvidence => {
   const pid = 2_000_000_124;
   const signals: number[] = [];
   let alive = true;
@@ -437,15 +472,18 @@ test("an unstamped attempt requires positive idle evidence before retiring a hos
     const processRef = captureProcessIdentity(pid);
     const fixture = hostedConversation({ status: "dead", process: processRef });
     const { retirePipelineStageAgent } = await import("./engine");
-    const result = await retirePipelineStageAgent({ ...target(fixture.conversationId, fixture.path), launchId: fixture.launchId }, {
-      requireIdleEvidence: true,
+    const { terminalIdleStopKey } = await import("./stageControlCustody");
+    const recorded = { ...target(fixture.conversationId, fixture.path), launchId: fixture.launchId };
+    const result = await retirePipelineStageAgent(recorded, {
+      operationId: terminalIdleStopKey(recorded),
+      ...(requireIdleEvidence ? { requireIdleEvidence: true as const } : {}),
       termination: { processIdentity: identity, bootEpoch: () => processRef.bootEpoch ?? null, pidAlive: living,
         ppidMap: () => new Map(), processGroupId: () => null,
         signal: candidate => { signals.push(candidate); alive = false; }, sleep: async () => {}, terminateOwnedHost: async () => false,
         retireRegistryEntry: () => true },
     });
-    expect(signals).toEqual([]);
-    expect(result).toEqual({ outcome: "deferred" });
+    expect(signals).toEqual(requireIdleEvidence ? [] : [pid]);
+    expect(result.outcome).toBe(requireIdleEvidence ? "deferred" : "stopped");
     expect(killed).toEqual([]);
   } finally { identitySpy.mockRestore(); aliveSpy.mockRestore(); }
 });
@@ -460,6 +498,96 @@ test("provider recovery authority survives the engine idle retirement helper", a
   const { retirePipelineStageAgent } = await import("./engine");
   expect(await retirePipelineStageAgent(target(fixture.conversationId, fixture.path), { client, providerRecovery, requireIdleEvidence: true })).toEqual({ outcome: "stopped" });
   expect(killed).toEqual([expect.objectContaining({ onlyIfIdle, providerRecovery })]);
+});
+
+test.each(["idle", "active", "changed owner", "changed launch", "queued", "unknown"] as const)(
+  "strict retirement reads idle state and the recorded session before dispatch (%s)", async state => {
+    const processIdentity = captureProcessIdentity(process.pid);
+    const fixture = hostedConversation({ process: processIdentity });
+    const { terminalIdleStopKey } = await import("./stageControlCustody");
+    const recorded = { ...target(fixture.conversationId, fixture.path),
+      launchId: state === "changed launch" ? "launch-unrelated" : fixture.launchId };
+    const fence = { revision: 7, writerClaim: "fixture:writer" };
+    const client = { readSession: async () => ({ conversationId: fixture.conversationId,
+      sessionKey: { ...fixture.key, sessionId: state === "changed owner" ? "replacement" : fixture.key.sessionId },
+      host: "hosted", turn: state === "active" ? "running" : state === "unknown" ? "unknown" : "idle",
+      activeTurnId: state === "active" ? "turn-fixture" : null, attentionIds: [], retirementBlocked: state === "queued",
+      artifactPath: fixture.path, ...fence }) } as unknown as RuntimeHostClient;
+    const providerRecovery = { pipelineId: "pipeline-fixture", stageId: recorded.stageId, attempt: recorded.attempt,
+      turnTs: 42, controlGeneration: null, launchId: recorded.launchId };
+    let stops = 0;
+    const originalIdentity = procBackend.processIdentity.bind(procBackend);
+    const identity = spyOn(procBackend, "processIdentity").mockImplementation(pid =>
+      pid === process.pid && stops ? "fixture-reused-pid" : originalIdentity(pid));
+    try {
+      const stop = () => retirePipelineStageAgent(recorded, { client, providerRecovery, requireIdleEvidence: true,
+        operationId: terminalIdleStopKey(recorded), expectedSessionId: fixture.key.sessionId, action: async request => {
+          expect(request).toMatchObject({ onlyIfIdle: fence, providerRecovery });
+          stops++;
+          fixture.registry.terminateStructuredHost(fixture.key);
+          return { status: 200, body: { ok: true } };
+        } });
+      const result = await stop();
+      if (state === "idle") {
+        expect(result).toEqual({ outcome: "stopped" });
+        expect(await stop()).toEqual({ outcome: "not-running" });
+      } else {
+        const detail = { active: "recorded host has an active turn or pending attention", "changed owner": "recorded host ownership changed",
+          "changed launch": "recorded host launch ownership changed or could not be verified",
+          queued: "recorded host has a queued or unsettled runtime operation", unknown: "recorded host idle state could not be verified" }[state];
+        expect(result).toEqual({ outcome: "deferred", detail });
+        expect(await defaultPipelinePorts().stageHostResident(recorded)).toBe(true);
+      }
+      expect(stops).toBe(state === "idle" ? 1 : 0);
+      expect(killed).toEqual([]);
+    } finally { identity.mockRestore(); setAgentRegistryForTests(null); }
+  },
+);
+
+test.each(["live", "unknown", "live with a different retained waiter"] as const)(
+  "a terminal row retains its stop ID while the original process is %s", async state => {
+  const processIdentity = captureProcessIdentity(process.pid);
+  const exitProcess = state === "live with a different retained waiter" ? captureProcessIdentity(2_000_000_124) : processIdentity;
+  const fixture = hostedConversation({ process: processIdentity, exitProcess });
+  const recorded = { ...target(fixture.conversationId, fixture.path), launchId: fixture.launchId };
+  const { readIdleStop, terminalIdleStopKey } = await import("./stageControlCustody");
+  const operationId = terminalIdleStopKey(recorded);
+  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: recorded.stageId, attempt: recorded.attempt,
+    turnTs: 42, controlGeneration: null, launchId: fixture.launchId };
+  const client = { readSession: async () => ({ conversationId: fixture.conversationId, sessionKey: fixture.key,
+    host: "hosted", turn: "idle", activeTurnId: null, attentionIds: [], retirementBlocked: false,
+    artifactPath: fixture.path, writerClaim: "fixture:writer", revision: 7 }),
+  } as unknown as RuntimeHostClient;
+  let dispatches = 0;
+  let observedIdentity = processIdentity.startIdentity;
+  const originalIdentity = procBackend.processIdentity.bind(procBackend);
+  const identity = spyOn(procBackend, "processIdentity").mockImplementation(pid => pid === process.pid ? observedIdentity : originalIdentity(pid));
+  try {
+    const stop = () => retirePipelineStageAgent(recorded, confirmationProbes({ client, providerRecovery, operationId,
+      expectedSessionId: fixture.key.sessionId, requireIdleEvidence: true, budgetMs: 10_000,
+      intervalMs: 1_000, action: async request => {
+        dispatches++;
+        fixture.registry.terminateStructuredHost(fixture.key);
+        if (state === "unknown") observedIdentity = null;
+        return { status: 202, body: { ok: true, operationId: request.operationId, receipt: { status: "queued" } } };
+      } }));
+    const result = await stop();
+    expect(result).toMatchObject({ outcome: "unconfirmed", operationId: expect.stringMatching(/^pipeline-stop-/),
+      detail: "recorded host process exit could not be verified" });
+    const binding = await readIdleStop(operationId);
+    expect(result).toHaveProperty("operationId", binding?.operationId);
+    expect(binding?.stopIdentities).toContainEqual(processIdentity);
+    const entry = fixture.registry.hostEntry(fixture.key);
+    expect(entry).toMatchObject({ status: "dead", structuredHost: null, hostExitProcess: exitProcess });
+
+    setAgentRegistryForTests(new AgentRegistry(fixture.registry.filename, undefined, undefined, { sqliteMode: "off" }));
+    expect(await stop()).toMatchObject({ outcome: "unconfirmed", operationId: binding?.operationId });
+    // The same PID now belongs to a different process. The recorded host exited.
+    observedIdentity = "fixture-reused-pid";
+    expect(await stop()).toEqual({ outcome: "not-running" });
+    expect(dispatches).toBe(1);
+    expect(killed).toEqual([]);
+  } finally { identity.mockRestore(); setAgentRegistryForTests(null); }
 });
 
 

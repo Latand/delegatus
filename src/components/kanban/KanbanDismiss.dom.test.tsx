@@ -133,7 +133,6 @@ const asking = (index: number, header: string, askedAgo: number) => conversation
     toolUseId: `toolu-${index}`,
     transcriptPath: `/fixture/conversation-${index}.jsonl`,
     pid: 1,
-    paneTarget: null,
     askedAt: iso(askedAgo),
     questions: [{ question: "Which unit file stays?", header, multiSelect: false, options: [] }],
   },
@@ -303,7 +302,7 @@ test("a refused dismissal puts the flag back and says why", async () => {
   expect(host.textContent).toContain("Could not clear");
 });
 
-test("a lane that parked again before the click landed stays flagged, and the receipt says it changed", async () => {
+test("a parked lane flags nothing on its card and offers no Dismiss: the stop is its seat's", () => {
   const parked = {
     id: "lane-parked",
     task: "Retire the systemd install path",
@@ -315,23 +314,10 @@ test("a lane that parked again before the click landed stays flagged, and the re
     taskIds: ["a"],
     createdAt: iso(1200),
   } as unknown as Pipeline;
-  lanesMoved = true;
   const { host } = mount({ tasks: [task("a", "assigned", "Retire the systemd install path")], files: [], pipelines: [parked] });
-  expect(cardEl(host, "task:a")!.getAttribute("data-attention")).toBe("needs");
-
-  click(menuRow(host, "dismissFlag"));
-  /* Drawn cleared on the click, as any dismissal is. */
+  /* «Needs you» holds forms only (operator, 2026-12-04). */
   expect(cardEl(host, "task:a")!.hasAttribute("data-attention")).toBe(false);
-  expect(host.textContent).toContain("Cleared «");
-  await tick();
-  await tick();
-  /* The card named the lane as it drew it. */
-  expect(posted[0]).toMatchObject({ target: { kind: "task", taskId: "a", subjects: [{ kind: "pipeline", pipelineId: "lane-parked", laneMovedAt: Date.parse(iso(600)) }] } });
-  /* The server stamped nothing: the lane asks again, and the receipt says why
-     instead of offering an Undo of nothing. */
-  expect(cardEl(host, "task:a")!.getAttribute("data-attention")).toBe("needs");
-  expect(host.textContent).toContain("changed since you saw it, so it stays flagged");
-  expect(host.textContent).not.toContain("Cleared «");
+  expect(host.querySelector('[data-card-answer]')).toBeNull();
 });
 
 test("a needs-you card with no task still dismisses and restores from its own ⋯", async () => {

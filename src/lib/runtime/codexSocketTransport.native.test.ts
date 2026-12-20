@@ -4,11 +4,40 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { hostExitText } from "./hostExit";
 import { test, expect } from "bun:test";
-import { CodexSocketTransport, verifiedCodexSocketOwner } from "./codexSocketTransport";
+import { captureCodexSocketSetupCleanupEvidence, CodexSocketTransport, verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 
 const binary = process.env.LLV_CODEX_BINARY ?? "codex";
 const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 5_000 }).stdout?.trim();
+
+test.skipIf(process.platform !== "linux")("un-sandboxed setup cleanup snapshots detached descendants before the root exits", async () => {
+  const root = Bun.spawn([process.execPath, "-e", "const child=Bun.spawn([process.execPath,'-e','setInterval(() => {},1000)'],{detached:true}); console.log(child.pid); setInterval(() => {},1000)"],
+    { stdout: "pipe", stderr: "ignore" });
+  const rootIdentity = captureProcessIdentity(root.pid);
+  let descendant: ReturnType<typeof captureProcessIdentity> | null = null;
+  try {
+    const stdout = root.stdout;
+    if (!stdout || typeof stdout === "number") throw new Error("cleanup fixture root has no readable stdout");
+    const reader = stdout.getReader();
+    const line = await reader.read();
+    descendant = captureProcessIdentity(Number(new TextDecoder().decode(line.value).trim()));
+    await reader.cancel();
+    const evidence = captureCodexSocketSetupCleanupEvidence(root.pid);
+    expect(evidence.cleanupIncomplete).toBeUndefined();
+    expect(evidence.cleanupSurvivors).toContainEqual(descendant);
+    expect(processIdentityStatus(rootIdentity)).toBe("alive");
+    expect(processIdentityStatus(descendant)).toBe("alive");
+  } finally {
+    if (root.exitCode === null && root.signalCode === null) root.kill("SIGKILL");
+    await root.exited;
+    if (descendant && processIdentityStatus(descendant) === "alive") process.kill(descendant.pid, "SIGKILL");
+    if (descendant) {
+      const deadline = Date.now() + 2_000;
+      while (processIdentityStatus(descendant) !== "dead" && Date.now() < deadline) await Bun.sleep(10);
+      expect(processIdentityStatus(descendant)).toBe("dead");
+    }
+  }
+});
 
 test.skipIf(process.platform !== "linux")("a replacement Viewer receives native SIGKILL evidence after the launching Viewer exited", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-replace-"));
@@ -16,7 +45,7 @@ test.skipIf(process.platform !== "linux")("a replacement Viewer receives native 
   let owner: { process: ReturnType<typeof captureProcessIdentity> } | undefined;
   const run = async (mode: string) => {
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "codexSocketTransport.fixture.ts"), root, mode], {
-      env: { ...process.env, HOST_EXIT_TEST_HOME: `/proc/${process.pid}/fd/${directory}` }, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, HOST_EXIT_TEST_HOME: `/proc/${process.pid}/fd/${directory}`, LLV_STATE_DIR: path.join(root, "state") }, stdout: "pipe", stderr: "pipe",
     });
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
@@ -48,14 +77,18 @@ test.skipIf(process.platform !== "linux")("a replacement Viewer receives native 
 }, 25_000);
 
 for (const mode of ["exit", "wrapped", "large", "boundary", "secret", "signal", "wrappedsignal", "missing", "timeout", "ownership", "success", "chatty", "managedexit", "shimexit", "managedsecret", "throwkey", "throwclipped", "observedexit", "observedsignal", "observedreclaimed", "observedmemory"] as const) {
-  test.skipIf(process.platform !== "linux")(`callback startup ${mode} preserves a bounded redacted cause on repeated launches`, async () => {
+  // The throw modes refuse inside the signal launcher, which a root process
+  // never starts ("managed signal domains require a non-root user"); the test
+  // machine's container runs as root, and the hosted runs cover them.
+  const launcherUnreachable = mode.startsWith("throw") && process.getuid?.() === 0;
+  test.skipIf(process.platform !== "linux" || launcherUnreachable)(`callback startup ${mode} preserves a bounded redacted cause on repeated launches`, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-"));
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         fs.rmSync(path.join(root, "ready"), { force: true });
         fs.rmSync(path.join(root, "ready.release"), { force: true });
         const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "codexSocketTransport.fixture.ts"), root, mode], {
-          env: { ...process.env, DELEGATUS_CPU_PRESSURE: "off" }, stdout: "pipe", stderr: "pipe",
+          env: { ...process.env, DELEGATUS_CPU_PRESSURE: "off", LLV_STATE_DIR: path.join(root, "state") }, stdout: "pipe", stderr: "pipe",
         });
         const output = new Response(child.stdout).text();
         const stderr = new Response(child.stderr).text();
@@ -139,8 +172,112 @@ for (const mode of ["exit", "wrapped", "large", "boundary", "secret", "signal", 
   }, 40_000);
 }
 
+for (const mode of ["delayedexit", "delayedcontrol", "shortlive", "unlinked", "scheduler"]) {
+  for (const wc of ["gnu", "bsd"]) test.skipIf(process.platform !== "linux")(
+    `startup drain retains its bounded diagnostic across ${mode}/${wc} wc semantics`, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-drain-"));
+    try {
+      const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "codexSocketTransport.fixture.ts"), root, mode], {
+        env: { ...process.env, DELEGATUS_CPU_PRESSURE: "off", STDERR_WC_SEMANTICS: wc, LLV_STATE_DIR: path.join(root, "state") }, stdout: "pipe", stderr: "pipe",
+      });
+      const output = new Response(child.stdout).text();
+      const errors = new Response(child.stderr).text();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([child.exited, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("owned drain fixture exceeded its parent deadline")), 40_000);
+        })]);
+        expect(child.exitCode, await errors).toBe(0);
+        const result = JSON.parse(await output);
+        expect(result.orphanReceipts).toBe(0);
+        expect(result.collection.pipe.capacity).toBe(Math.max(4096, result.collection.pipe.pageSize));
+        expect(result.collection.children).toHaveLength(2);
+        expect(result.collection.childrenDead).toBeTrue();
+        if (mode !== "shortlive") {
+          const [, expectedStart, observedStart] = result.collection.ownerIdentityCheck.trim().split(":");
+          expect(observedStart).toBe(expectedStart);
+        }
+        if (mode === "delayedexit" || mode === "delayedcontrol" || mode === "unlinked" || mode === "scheduler") {
+          if (wc === "bsd") expect(fs.existsSync(path.join(root, "wc-regular"))).toBeFalse();
+          expect(fs.existsSync(path.join(root, "wc-stream"))).toBeTrue();
+        }
+        if (mode === "delayedexit" || mode === "delayedcontrol" || mode === "unlinked" || mode === "scheduler") {
+          expect(result.collection.nativeCompleted).toBeTrue();
+          expect(result.collection.waiterLive).toBeTrue();
+          expect(result.collection.initialSize).toBe(34);
+        }
+        expect(result.error).toContain("EADDRINUSE: callback bind refused");
+        expect(result.error).not.toContain("private".repeat(8));
+        expect(result.error).not.toContain(root);
+        expect(result.error.length).toBeLessThanOrEqual(2400);
+        if (mode === "shortlive") {
+          expect(result.error).toContain("timed out after 10000ms");
+          expect(result.error).not.toContain("[stderr clipped]");
+        } else {
+          expect(result.collection.size, JSON.stringify(result.collection)).toBe(16 * 1024);
+          expect(result.error).toContain("exited with code 23");
+          expect(result.error).toContain("[stderr clipped]");
+          expect(result.collection.writes).toHaveLength(4);
+          for (const write of result.collection.writes) expect(write.written).toBe(write.requested);
+          expect(result.collection.writes.at(-1).written).toBe(20001);
+        }
+      } finally {
+        clearTimeout(timer);
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await child.exited;
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    }, 60_000,
+  );
+}
+
+test.skipIf(process.platform !== "linux")("startup fixture barriers end after their recorded owner exits", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-owner-loss-"));
+  const fixture = Bun.spawn([process.execPath, path.join(import.meta.dir, "codexSocketTransport.fixture.ts"), root, "ownerloss"], {
+    env: { ...process.env, DELEGATUS_CPU_PRESSURE: "off", STDERR_WC_SEMANTICS: "gnu", LLV_STATE_DIR: path.join(root, "state") }, stdout: "pipe", stderr: "pipe",
+  });
+  const owner = captureProcessIdentity(fixture.pid);
+  const output = new Response(fixture.stdout).text();
+  const errors = new Response(fixture.stderr).text();
+  const until = async (predicate: () => boolean, message: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(message);
+      await Bun.sleep(10);
+    }
+  };
+  let childIdentities: Array<ReturnType<typeof captureProcessIdentity>> = [];
+  try {
+    await until(() => fs.existsSync(path.join(root, "ownerloss-ready")), "owner-loss fixture did not arm both barriers", 20_000);
+    childIdentities = JSON.parse(fs.readFileSync(path.join(root, "owned.json"), "utf8"));
+    const pipe = JSON.parse(fs.readFileSync(path.join(root, "pipe-capacity.json"), "utf8"));
+    expect(pipe.capacity).toBe(Math.max(4096, pipe.pageSize));
+    expect(childIdentities).toHaveLength(2);
+    for (const identity of childIdentities) expect(processIdentityStatus(identity)).toBe("alive");
+    expect(fs.existsSync(path.join(root, "release-drain"))).toBeFalse();
+    expect(fs.existsSync(path.join(root, "release-waiter"))).toBeFalse();
+    fixture.kill("SIGKILL");
+    await fixture.exited;
+    expect(processIdentityStatus(owner)).toBe("dead");
+    await until(() => childIdentities.every(identity => processIdentityStatus(identity) === "dead"), "drain and waiter did not stop after owner loss", 15_000);
+    expect(fs.existsSync(path.join(root, "drain-owner-lost"))).toBeTrue();
+    expect(fs.existsSync(path.join(root, "waiter-owner-lost"))).toBeTrue();
+    expect(fs.existsSync(path.join(root, "release-drain"))).toBeFalse();
+    expect(fs.existsSync(path.join(root, "release-waiter"))).toBeFalse();
+  } finally {
+    if (fixture.exitCode === null) fixture.kill("SIGKILL");
+    await fixture.exited;
+    const deadline = Date.now() + 10_000;
+    while (childIdentities.some(identity => processIdentityStatus(identity) !== "dead") && Date.now() < deadline) await Bun.sleep(10);
+    expect(childIdentities.every(identity => processIdentityStatus(identity) === "dead"), "owned fixture children must be dead before root cleanup").toBeTrue();
+    await output;
+    await errors;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 // Every reviewed pin exposes the native private socket transport.
-test.skipIf(process.platform === "win32" || !["codex-cli 0.154.0", "codex-cli 0.159.0", "codex-cli 0.162.1", "codex-cli 0.163.0", "codex-cli 0.164.0", "codex-cli 0.165.0", "codex-cli 0.166.0"].includes(version))("native Codex replays a pending approval on reconnect and resolves its answer once", async () => {
+test.skipIf(process.platform === "win32" || !["codex-cli 0.154.0", "codex-cli 0.159.0", "codex-cli 0.162.1", "codex-cli 0.163.0", "codex-cli 0.164.0", "codex-cli 0.165.0", "codex-cli 0.166.0", "codex-cli 0.167.0"].includes(version))("native Codex replays a pending approval on reconnect and resolves its answer once", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cb-native-"));
   // Nested gate homes exceed the Unix socket path limit on older pins.
   // This private home is used only while constructing the listener address.

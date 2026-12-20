@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { LOAD_PROBE, localAdmission, parseLoad, queueReady, saturationReason, type LocalAdmission } from "./load";
 import { makeHarness, testFile, type Harness } from "./harness.fixture";
+import { CPU_QUEUE_SPACING_MS, CpuAdmissionQueue } from "../../src/lib/runtime/cpuAdmission";
+import { cpuOwnerIdentity } from "../../src/lib/runtime/signalSandboxContext";
 
 const headroom: LocalAdmission = { load: 11, cpus: 24, pressureReady: true, queueReady: true, slotReady: true };
 
@@ -66,6 +68,19 @@ test("admission snapshot respects waiting tickets and spacing without changing t
   } finally { db.close(); }
 });
 
+test("an active gate fence leaves the routing queue empty after spacing", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-load-fence-")); roots.push(root);
+  const file = path.join(root, "admission.sqlite"), now = 10_000;
+  const queue = new CpuAdmissionQueue(file, () => now);
+  try {
+    expect(queue.check("command:bounded:holder", true, cpuOwnerIdentity(process.pid), true, undefined, true, { lastBeforeProbe: null, slot: 1, cap: 1 })).toBeNull();
+    expect(queueReady(file, now + CPU_QUEUE_SPACING_MS - 1)).toBeFalse();
+    expect(queueReady(file, now + CPU_QUEUE_SPACING_MS)).toBeTrue();
+    queue.check("command:bounded:waiting", false, cpuOwnerIdentity(process.pid), false, undefined, true);
+    expect(queueReady(file, now + CPU_QUEUE_SPACING_MS)).toBeFalse();
+  } finally { queue.close(); }
+});
+
 test.skipIf(process.platform !== "linux")("local sampling requires readable pressure, queue and slot signals", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-load-signals-")); roots.push(root);
   const previous = process.env.LLV_GATE_LOCK_DIR;
@@ -86,6 +101,7 @@ test.skipIf(process.platform !== "linux")("local sampling requires readable pres
     expect(localAdmission({ ...env, DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_SLOTS: "" })).toEqual(headroom);
     for (const slots of ["0", "1.5", "NaN", "01", "1.0", "+1", "1e0", " 1", "1\n", "1\r\n"]) expect(localAdmission({ ...env, LLV_GATE_SLOTS: slots })).toBeNull();
     const noPressure = { ...env, DELEGATUS_CPU_PRESSURE: "off" };
+    expect(localAdmission({ ...noPressure, LLV_GATE_LOCK_DIR: "locks" })).toBeNull();
     expect(localAdmission({ ...noPressure, LLV_GATE_LOCK_DIR: path.join(root, "missing") })?.slotReady).toBeFalse();
     const holder = Bun.spawn(["flock", "-x", path.join(root, "llv-heavy-gate.slot1.lock"), "/bin/sh", "-c", "printf ready; read -r release"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     try {

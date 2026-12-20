@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { Z } from "@/components/layers";
 import { useModalLayer } from "@/components/modalLayer";
+import { ChatAvatar } from "@/components/telegram/ChatAvatar";
 import { AddChatForm, ERROR_KEYS, TokenForm } from "@/components/TelegramBot";
 import { useTelegramBot } from "@/hooks/useTelegramBot";
 import { useLocale, type TFunction } from "@/lib/i18n";
@@ -22,7 +23,8 @@ import { useLocale, type TFunction } from "@/lib/i18n";
  * The opt-in stays explicit: a project that never chose reports to the log
  * only, and switching Telegram on writes nothing until a group is picked and
  * saved. Switching it off on a project that posts stores "Log only". The group
- * picker lists the chats the bot may post in, and a chat can be added by its
+ * picker lists the chats the bot may post in, each with its Telegram photo
+ * (`ChatAvatar`, read through the bot on the server), and a chat can be added by its
  * id or @username right there, for a post-only bot that never hears of the
  * groups it joins. The desktop opens it from a chip in the seat's own row, the
  * phone from a row in the seat sheet.
@@ -233,6 +235,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
         <span aria-hidden className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border-2 ${checked ? "border-accent" : "border-strong"}`}>
           {checked ? <span className="h-2 w-2 rounded-full bg-accent" /> : null}
         </span>
+        <ChatAvatar chat={value} name={title(value)} size={phone ? 32 : 28} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className={`truncate font-semibold text-primary ${phone ? "text-body" : "text-ui"}`}>{title(value)}{value === stored && settings?.reportTelegram?.topicId ? ` · ${t("telegram.reportTopic", { id: settings.reportTelegram.topicId })}` : ""}</span>
           <span className="truncate font-mono text-caption text-muted">{value}</span>
@@ -358,7 +361,12 @@ const POPOVER_WIDTH = 340;
  * Its popover is portalled for the same reason the tick's is: both hosts of
  * the row clip an in-flow popover.
  */
-export function SeatReportsChip({ project, projectName }: { project: string; projectName: string }) {
+export function SeatReportsChip({ project, projectName, labelled = true }: {
+  project: string;
+  projectName: string;
+  /** Off in a row of settings that names the reports beside the chip. */
+  labelled?: boolean;
+}) {
   const { t } = useLocale();
   const [openFor, setOpenFor] = useState<string | null>(null);
   const open = openFor === project;
@@ -379,9 +387,9 @@ export function SeatReportsChip({ project, projectName }: { project: string; pro
         className="inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-secondary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
         <Send className={`h-3 w-3 shrink-0 ${reading.chat ? "text-accent" : ""}`} aria-hidden />
-        <span data-seat-reports-label>{t("seatReports.label")}</span>
+        {labelled ? <span data-seat-reports-label>{t("seatReports.label")}</span> : null}
         <span data-seat-reports-value className="inline-flex min-w-0 items-center gap-1 font-normal">
-          <span aria-hidden className="text-muted">·</span>
+          {labelled ? <span aria-hidden className="text-muted">·</span> : null}
           <span data-seat-reports-face className="max-w-[112px] truncate">{reading.face}</span>
         </span>
       </button>

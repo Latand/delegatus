@@ -1,4 +1,5 @@
 import {
+  compareDeliveryAdmission,
   conversationIdsResolvingTo,
   readOnlyConversationLookupFromSnapshot,
   resolveConversationAlias,
@@ -9,6 +10,8 @@ import { orchestratorRecipientRefusalAsync } from "@/lib/orchestrator/seats";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { livenessProbe, receiptProcessEvidence } from "@/lib/agent/accountLiveness";
 import { registryHostEvidence } from "@/lib/lifecycle/owners";
+import { ORPHANED_HOST_REASON, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
+import { registryOpenDeliveryKeys } from "@/lib/agent/sqliteRegistryStore";
 
 const OPEN_RECEIPTS = new Set(["starting", "pane-bound", "host-verified", "prompt-delivered", "path-pending"]);
 
@@ -26,26 +29,45 @@ export type ConversationDeliverabilityCondition =
   | "deliverable"
   | "synchronizing"
   | "reclaimed"
+  /** The engine still runs, but the process recorded as its owner is gone,
+      so nothing can reach it. Delivery requires recovery, as for reclaimed. */
+  | "orphaned"
   | "superseded"
   | "unknown";
+
+/** What the delivery queue holds for the conversation, from the same durable
+    record. A host can be deliverable while accepted sends still wait: a send
+    left assigned and never claimed holds every later send's claim. */
+export interface ConversationDeliveryQueue {
+  /** Accepted sends not yet settled. */
+  open: number;
+  /** Of those, assigned and waiting for a delivery attempt to claim them. */
+  awaitingClaim: number;
+  /** The earliest assigned send; later sends are claimed only after it. */
+  headOperationId: string | null;
+  /** When that send was accepted. */
+  headAcceptedAt: string | null;
+}
 
 interface ConversationDeliverabilityRecord {
   conversationId: string | null;
   transcriptPath: string | null;
-  transport: "structured" | "legacy" | null;
+  transport: "structured" | null;
   hostStatus: AgentHostStatus | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
   processRecorded: boolean;
   reason: string;
   successorConversationId?: string;
+  /** Present when the conversation has accepted sends that are not settled. */
+  queue?: ConversationDeliveryQueue;
 }
 
 export type ConversationDeliverability = ConversationDeliverabilityRecord & (
   | { deliverable: true; condition: "deliverable"; resumeRequired: false }
-  | { deliverable: false; condition: "reclaimed"; resumeRequired: true }
+  | { deliverable: false; condition: "reclaimed" | "orphaned"; resumeRequired: true }
   | {
       deliverable: false;
-      condition: Exclude<ConversationDeliverabilityCondition, "deliverable" | "reclaimed">;
+      condition: Exclude<ConversationDeliverabilityCondition, "deliverable" | "reclaimed" | "orphaned">;
       resumeRequired: false;
     }
 );
@@ -53,6 +75,43 @@ export type ConversationDeliverability = ConversationDeliverabilityRecord & (
 export interface ConversationDeliverabilityTarget {
   conversationId?: string | null;
   transcriptPath?: string | null;
+}
+
+/** The host's deliverability together with what its delivery queue holds,
+    read from the same snapshot, for a caller deciding whether to send again. */
+export async function conversationDeliverabilityWithQueue(
+  snapshot: RegistryFile,
+  target: ConversationDeliverabilityTarget,
+): Promise<ConversationDeliverability> {
+  const result = await conversationDeliverabilityFromRecord(snapshot, target);
+  if (!result.conversationId) return result;
+  const queue = conversationDeliveryQueue(snapshot, result.conversationId);
+  if (!queue) return result;
+  const waiting = queue.awaitingClaim > 0 && queue.headAcceptedAt
+    ? `; ${queue.awaitingClaim} accepted send(s) wait for a claim behind ${queue.headOperationId}, accepted at ${queue.headAcceptedAt}`
+    : "";
+  return { ...result, reason: `${result.reason}${waiting}`, queue };
+}
+
+const QUEUE_PAGE = 256;
+
+/** Open admissions across the conversation's aliases. Bounded to one page per
+    identity; a count at the bound means at least that many. */
+export function conversationDeliveryQueue(snapshot: RegistryFile, conversationId: string): ConversationDeliveryQueue | null {
+  const identities = conversationIdsResolvingTo(snapshot, conversationId as `conversation_${string}`);
+  const rows = [...new Set(identities.flatMap(identity =>
+    registryOpenDeliveryKeys(snapshot, identity, ["held", "assigned", "delivery-uncertain"], "", QUEUE_PAGE)))]
+    .map(key => snapshot.heldDeliveries[key])
+    .filter((row): row is NonNullable<typeof row> => Boolean(row));
+  if (!rows.length) return null;
+  const assigned = rows.filter(row => row.state === "assigned").sort(compareDeliveryAdmission);
+  const head = assigned[0] ?? null;
+  return {
+    open: rows.length,
+    awaitingClaim: assigned.length,
+    headOperationId: head?.command.operationId ?? null,
+    headAcceptedAt: head?.createdAt ?? null,
+  };
 }
 
 /**
@@ -131,9 +190,7 @@ export async function conversationDeliverabilityFromRecord(
 
   const processRecorded = entry.structuredHost?.process !== null
     && entry.structuredHost?.process !== undefined;
-  let transport: ConversationDeliverability["transport"] = null;
-  if (entry.host) transport = "legacy";
-  else if (entry.structuredHost) transport = "structured";
+  const transport: ConversationDeliverability["transport"] = entry.structuredHost ? "structured" : null;
   const base = {
     conversationId: conversation.id,
     transcriptPath: generation.path,
@@ -143,7 +200,7 @@ export async function conversationDeliverabilityFromRecord(
     processRecorded,
   };
 
-  const host = !entry.host && processRecorded ? registryHostEvidence(entry, livenessProbe()) : null;
+  const host = processRecorded ? registryHostEvidence(entry, livenessProbe()) : null;
   if (host?.state === "gone") {
     if (transport === "structured" && hasLiveReceiptCustody(snapshot, conversation.id, generation.path)) {
       return {
@@ -174,14 +231,11 @@ export async function conversationDeliverabilityFromRecord(
       reason: "the durable host record says that no deliverable host remains",
     };
   }
-  if (entry.host) {
-    return {
-      ...base,
-      deliverable: true,
-      condition: "deliverable",
-      resumeRequired: false,
-      reason: "the durable record names a current legacy host",
-    };
+  /* A live engine whose recorded owner process is gone is reachable by no
+     one: its stdio belonged to that owner. It answers
+     orphaned, and a send to it goes through recovery. */
+  if (transport === "structured" && structuredHostOrphaned(entry)) {
+    return { ...base, deliverable: false, condition: "orphaned", resumeRequired: true, reason: ORPHANED_HOST_REASON };
   }
   if (processRecorded
     && host?.state === "alive" && host.pid === entry.structuredHost?.process?.pid
@@ -212,11 +266,20 @@ export async function conversationDeliverabilityFromRecord(
   };
 }
 
+/** Whether delivery starts recovery: the host was reclaimed, or it still runs
+    with nobody owning it. */
+export function deliverabilityRequiresRecovery(condition: ConversationDeliverabilityCondition): boolean {
+  return condition === "reclaimed" || condition === "orphaned";
+}
+
 export function deliverabilityFailureMessage(
   deliverability: Pick<ConversationDeliverability, "condition">,
 ): string {
   if (deliverability.condition === "reclaimed") {
     return "conversation host was reclaimed; automatic resume did not establish a deliverable host";
+  }
+  if (deliverability.condition === "orphaned") {
+    return "conversation host is orphaned: its recorded owner process is gone; recovery did not establish a deliverable host";
   }
   if (deliverability.condition === "synchronizing") {
     return "conversation host ownership is synchronizing; no deliverable process is recorded yet";

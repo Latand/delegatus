@@ -59,6 +59,7 @@ const FILE_ATTRIBUTE_NORMAL = 0x00000080;
 export interface FenceLockTarget {
   fd: number;
   filename: string;
+  readOnly?: boolean;
 }
 
 /** A held lock. Releasing twice is harmless; the process dying releases it. */
@@ -136,7 +137,7 @@ function windowsLock(): LockImplementation {
     const wide = Buffer.from(`${target.filename}\0`, "utf16le");
     const handle = BigInt(kernel32.symbols.CreateFileW!(
       ffi.ptr(wide) as never,
-      GENERIC_READ_WRITE as never,
+      (target.readOnly ? 0x80000000 : GENERIC_READ_WRITE) as never,
       FILE_SHARE_ALL as never,
       NULL_ARGUMENT as never,
       OPEN_EXISTING as never,

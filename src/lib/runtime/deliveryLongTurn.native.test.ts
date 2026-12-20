@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { startNativeCodexRuntime, type NativeCodexRuntime } from "./fixtures/nativeCodexRuntime";
 import { claudeHostColumns, codexHostColumns } from "./registry";
 import type { EngineHost } from "./engineHost";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { deliveryProgressStore } from "./deliveryProgress";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
+import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 
 // Installed CLIs, credential-free local providers, real admission/socket/journal/
 // controller/host/engine. Explicit opt-in also lets a clean checkout run without CLIs.
@@ -17,6 +18,12 @@ const native = process.env.LLV_NATIVE_LONG_TURN_TEST === "1" || codexBinary ? te
 const claudeNative = claudeBinary ? native : test.skip;
 const EPOCH = Date.parse("2026-11-01T12:00:00Z");
 afterEach(() => setSystemTime());
+/* The real interpreter refuses `app-server --disable` for a feature it does
+   not report, so its launches read its own inventory, never the preload's
+   fake one (codexSpawnPolicyTestFixtures.ts). */
+let restoreFeatureReader = () => {};
+beforeEach(() => { restoreFeatureReader = setCodexFeatureReaderForTest(undefined); });
+afterEach(() => restoreFeatureReader());
 async function until(check: () => boolean | Promise<boolean>): Promise<void> {
   const end = performance.now() + 25_000;
   while (!await check()) {
@@ -96,20 +103,32 @@ for (const engine of ["claude", "codex"] as const) for (const checkpoint of ["st
 native("Codex hands a follow-up to turn/steer while the incumbent provider response is open", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steer-turn-"));
   let runtime: NativeCodexRuntime | null = null;
+  let restoreSteer = () => {};
   try {
     runtime = await startNativeCodexRuntime(directory, codexBinary!);
     const r = runtime;
+    const steer = r.host().steer.bind(r.host());
+    let steerAccepted = false;
+    const steering = spyOn(r.host(), "steer").mockImplementation(async (...args) => {
+      const result = await steer(...args);
+      steerAccepted = true;
+      return result;
+    });
+    restoreSteer = () => steering.mockRestore();
     const incumbent = r.host().send({ id: "incumbent", text: "incumbent" }); void incumbent.catch(() => {});
     await until(() => r.provider.open() === 1);
     await send(r, "steer-or-queue");
-    await until(() => r.rpc.some(call => call.method === "turn/steer" && call.params.clientUserMessageId === "long-turn-followup"));
+    // Dispatch can precede CLI acceptance; keep the incumbent open through its reply.
+    await until(() => steerAccepted);
     expect(r.provider.open()).toBe(1);
     r.provider.completeNext();
     await until(() => r.provider.requests.length === 2);
     r.provider.completeNext();
     await until(async () => (await query(r)).send.state === "delivered");
     expect(r.rpc.filter(call => call.method === "turn/steer" && call.params.clientUserMessageId === "long-turn-followup")).toHaveLength(1);
+    expect(r.rpc.filter(call => call.method === "turn/start" && call.params.clientUserMessageId === "long-turn-followup")).toHaveLength(0);
   } finally {
+    restoreSteer();
     if (runtime) { while (runtime.provider.completeNext()) {} await runtime.close(); }
     fs.rmSync(directory, { recursive: true, force: true });
   }

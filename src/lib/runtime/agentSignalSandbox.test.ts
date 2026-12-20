@@ -1,3 +1,4 @@
+import { bridgeShim, secureExecEnter } from "./dockerBridge.fixture";
 import { expect, spyOn, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
@@ -5,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { resolveCopilotBinary } from "@/lib/agent/cli";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { codexHostColumns, claudeHostColumns, copilotHostColumns } from "./registry";
@@ -37,6 +39,28 @@ test.skipIf(process.platform !== "linux")("a missing namespace marker never prov
   const foreign = { ...current, pid: 99999999, bootEpoch: current.bootEpoch!.replace(/pid:\[\d+\]$/, "pid:[99999999]") };
   expect(cpuOwnerStatus(foreign, { NODE_ENV: "test" })).toBe("unverified");
   expect(cpuOwnerExited(foreign, { NODE_ENV: "test" })).toBeFalse();
+});
+
+test.skipIf(process.platform !== "linux")("headless launches route explicit versioned Bun admission through the installed helper", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-gate-routing-"));
+  const nativeBun = path.join(root, "bun-1.4.0"), output = path.join(root, "routed-bun");
+  fs.symlinkSync(process.execPath, nativeBun);
+  const env = fallbackEnv(root, { LLV_GATE_BUN: nativeBun, LLV_GATE_LOCK_DIR: root, LLV_GATE_SLOTS: "1",
+    LLV_GATE_SLOT_LEASE: "fixture-lease", PATH: process.env.PATH ?? "" });
+  let child: ChildProcess | undefined;
+  try {
+    child = spawnHeadlessSignalSandbox("/bin/sh", ["-c", 'printf "%s" "$LLV_GATE_BUN" > "$FIXTURE_ROUTED_BUN"'],
+      { env: { ...env, FIXTURE_ROUTED_BUN: output }, stdio: "ignore" });
+    expect(await exited(child)).toBe(0);
+    const routed = fs.readFileSync(output, "utf8");
+    expect(routed).not.toBe(nativeBun);
+    const result = spawnSync(routed, ["--version"], { env: { ...process.env, ...env } });
+    expect(result.status, result.stderr.toString()).toBe(0);
+    expect(result.stdout.toString()).toMatch(/^\d+\.\d+/);
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 function domain(): AgentSignalDomain {
@@ -338,6 +362,8 @@ test.each([
   const marker = path.join(root, "engine");
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
   const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const quiet = process.env.LLV_QUIET_DIAGNOSTICS; delete process.env.LLV_QUIET_DIAGNOSTICS;
   const getuid = uid === null ? null : spyOn(process, "getuid").mockReturnValue(uid);
   if (platform) Object.defineProperty(process, "platform", { ...descriptor, value: platform });
   try {
@@ -354,10 +380,15 @@ test.each([
     const pane = terminalSignalSandboxCommand("exec claude", fallbackEnv(root, extra));
     if ("LLV_GATE_SLOT_LEASE" in extra) expect(pane).toMatch(/^\/bin\/sh -c '.+' sh '.+' 'exec claude'$/);
     else expect(pane).toBe("exec claude");
-    expect(warn.mock.calls.filter(call => String(call[0]).includes("without the agent signal boundary"))).toHaveLength("LLV_GATE_SLOT_LEASE" in extra ? 3 : 4);
+    // The platform's own limit is information; every other cause stays a warning.
+    const lines = (spy: typeof warn) => spy.mock.calls.filter(call => String(call[0]).includes("without the agent signal boundary"));
+    const total = "LLV_GATE_SLOT_LEASE" in extra ? 3 : 4;
+    expect(lines(warn)).toHaveLength(platform === "darwin" ? 0 : total);
+    expect(lines(info)).toHaveLength(platform === "darwin" ? total : 0);
   } finally {
     Object.defineProperty(process, "platform", descriptor);
-    getuid?.mockRestore(); warn.mockRestore();
+    if (quiet === undefined) delete process.env.LLV_QUIET_DIAGNOSTICS; else process.env.LLV_QUIET_DIAGNOSTICS = quiet;
+    getuid?.mockRestore(); warn.mockRestore(); info.mockRestore();
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
@@ -370,6 +401,8 @@ test.each([
   const errors = path.join(root, "stderr.log");
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
   const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const quiet = process.env.LLV_QUIET_DIAGNOSTICS; delete process.env.LLV_QUIET_DIAGNOSTICS;
   if (platform) Object.defineProperty(process, "platform", { ...descriptor, value: platform });
   const fd = fs.openSync(errors, "w");
   try {
@@ -380,11 +413,15 @@ test.each([
     expect(child.spawnargs[0]).toBe("/bin/sh");
     expect(fs.readFileSync(errors, "utf8")).toBe(`agent signal sandbox: boundary off, running unprotected: ${reason}\nengine\n`);
     expect(signalBoundaryOff(child)?.reason).toBe(reason);
-    expect(warn.mock.calls.map(call => String(call[0]))).toEqual([`[signal-sandbox] headless launch runs without the agent signal boundary: ${reason}`]);
+    const line = `[signal-sandbox] headless launch runs without the agent signal boundary: ${reason}`;
+    // Namespaces missing on darwin is information; a missing dependency stays a warning.
+    expect(warn.mock.calls.map(call => String(call[0]))).toEqual(platform === "darwin" ? [] : [line]);
+    expect(info.mock.calls.map(call => String(call[0]))).toEqual(platform === "darwin" ? [line] : []);
   } finally {
     Object.defineProperty(process, "platform", descriptor);
+    if (quiet === undefined) delete process.env.LLV_QUIET_DIAGNOSTICS; else process.env.LLV_QUIET_DIAGNOSTICS = quiet;
     try { fs.closeSync(fd); } catch { /* Closed after the launch. */ }
-    warn.mockRestore(); fs.rmSync(root, { recursive: true, force: true });
+    warn.mockRestore(); info.mockRestore(); fs.rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
 
@@ -551,21 +588,63 @@ test.skipIf(process.platform !== "linux")("a pane without python3 or without Bub
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-const ENTER_HOST = 'nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="\\$uid" --regid="\\$gid" --groups="\\$groups" --';
-
-/** The Dockerfile's host CLI shim, written into the fixture with its host
- * entry replaced by the fixture's own and, optionally, its python3 moved. */
-function bridgeShim(root: string, python = "/usr/bin/python3", engine = "/bin/sh"): string {
-  const bin = path.join(root, "bridge-bin"); fs.mkdirSync(bin, { recursive: true });
-  const source = fs.readFileSync(path.resolve("Dockerfile"), "utf8").match(/make_nsenter_shim\(\) \{[\s\S]*?\n\}/)![0];
-  for (const part of [ENTER_HOST, '"/usr/local/bin/$name"', "/usr/bin/python3"]) expect(source).toContain(part);
-  const fixture = source.replace(ENTER_HOST, '"\\$FIXTURE_ENTER"').replaceAll('"/usr/local/bin/$name"', `"${bin}/$name"`).replaceAll("/usr/bin/python3", python);
-  const made = spawnSync("bash", ["-c", `${fixture}\nmake_nsenter_shim engine '${engine.replaceAll("'", "'\\''")}'`], { encoding: "utf8" });
-  expect(made.status, made.stderr).toBe(0);
-  return path.join(bin, "engine");
-}
-
 const signalRuns = path.join(os.homedir(), ".cache/delegatus/signal-runs");
+
+test.skipIf(process.platform !== "linux").each(["direct", "shim"] as const)("a managed %s engine inherits one priority adjustment on signal fallback", async route => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "managed-priority-"));
+  try {
+    const marker = path.join(root, "weights");
+    const pinned = route === "shim" ? bridgeShim(root, "/usr/bin/python3", "/bin/sh", "copilot") : "/bin/sh";
+    const env = fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", LLV_COPILOT_BIN: pinned,
+      LLV_GATE_SLOT_LEASE: "fixture", LC_ALL: "C", FIXTURE_ENTER: secureExecEnter(root) });
+    const probe = 'ps -o ni= -p "$$" > "$1"; ionice -p "$$" >> "$1"';
+    const child = await spawnSignalSandbox(resolveCopilotBinary(env), ["-c", probe, "fixture", marker], { env });
+    expect(await exited(child)).toBe(0);
+    expect(signalBoundaryOff(child)?.reason).toContain("inherited gate slot");
+    expect(fs.readFileSync(marker, "utf8").trim().split("\n")).toEqual([
+      String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7",
+    ]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("Docker agent shims lower inherited CPU and disk priority before entering the host", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-priority-"));
+  try {
+    const env = fallbackEnv(root, { FIXTURE_ENTER: secureExecEnter(root), LC_ALL: "C" });
+    const probe = ["-c", 'ps -o ni= -p "$$"; ionice -p "$$"'];
+    const read = (name: string) => {
+      const shim = bridgeShim(root, "/usr/bin/python3", "/bin/sh", name);
+      const result = spawnSync(shim, probe, { env, encoding: "utf8", timeout: 5_000 });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim().split("\n").map(line => line.trim());
+    };
+    const [original] = read("bun");
+    expect(Number(original)).toBe(os.getPriority());
+    for (const agent of ["claude", "codex", "copilot", "agy"]) {
+      expect(read(agent)).toEqual([String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7"]);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("the host shim carries a stage TMPDIR across the setuid nsenter to the engine", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-tmpdir-"));
+  try {
+    const shim = bridgeShim(root);
+    const stage = path.join(root, "state", "scratch", "llv-stage-fixture", "tmp");
+    fs.mkdirSync(stage, { recursive: true });
+    const probe = ["-c", 'printf "%s|%s|%s" "${TMPDIR-unset}" "${TMP-unset}" "${LLV_SHIM_TMPDIR-unset}"'];
+    const run = (env: NodeJS.ProcessEnv) => spawnSync(shim, probe, { cwd: root, env, encoding: "utf8", timeout: 5_000 });
+    const carried = run(fallbackEnv(root, { FIXTURE_ENTER: secureExecEnter(root), TMPDIR: stage, TMP: stage }));
+    expect(carried.status, carried.stderr).toBe(0);
+    expect(carried.stdout).toBe(`${stage}|${stage}|unset`);
+    // An unset TMPDIR stays unset: a stale carrier from an outer launch never becomes one.
+    const unsetEnv = fallbackEnv(root, { FIXTURE_ENTER: secureExecEnter(root), LLV_SHIM_TMPDIR: path.join(root, "stale") });
+    delete unsetEnv.TMPDIR; delete unsetEnv.TMP;
+    const unset = run(unsetEnv);
+    expect(unset.status, unset.stderr).toBe(0);
+    expect(unset.stdout).toBe("unset|unset|unset");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test.skipIf(process.platform !== "linux")("the host shim warns on a refused score before hiding native stdio and still execs", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-score-refused-"));
@@ -654,7 +733,7 @@ test.skipIf(process.platform !== "linux" || !tempOutsideHome)("a bridged host wi
     const launched = await launchBridged(shim, fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: enter }), path.join(root, "engine"));
     expect(launched.codes).toEqual([0, 0, 0]);
     for (const child of [launched.structured, launched.socket, launched.headless]) {
-      expect(child.spawnargs[0]).toBe(shim);
+      expect(child.spawnargs).toContain(shim);
       expect(signalBoundaryOff(child)?.reason).toBe("required host dependency is missing: python3");
       expect(signalDomain(child)).toBeUndefined();
     }
@@ -745,7 +824,7 @@ test.skipIf(process.platform !== "linux")("a structured host records the boundar
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-host-off-"));
   const bin = path.join(root, "bin"); fs.mkdirSync(bin);
   fs.symlinkSync(Bun.which("python3")!, path.join(bin, "python3"));
-  fs.symlinkSync(Bun.which("git")!, path.join(bin, "git"));
+  fs.symlinkSync("/usr/bin/git", path.join(bin, "git"));
   const binary = path.join(root, "copilot-fixture");
   fs.writeFileSync(binary, `#!${Bun.which("python3")}\nimport json,sys\n` + String.raw`
 for line in sys.stdin:

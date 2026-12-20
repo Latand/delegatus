@@ -64,7 +64,9 @@ for (const mode of ["dead", "live-writer", "unknown-writer", "live-engine", "unk
       const signals: number[] = [];
       const stopped = await stopTerminalStructuredOrphan(registry, key, {
         graceMs: 0, deadlineMs: 0, signal: pid => { signals.push(pid); },
-        stopScope: (scope, options) => stopAgentScope(scope, { ...options, command: async () => {
+        // Recovery observes the scope's collection and never kills its cgroup.
+        stopScope: async () => { throw new Error("recovery must not stop the agent scope"); },
+        scopeLoadState: async () => {
           reads += 1;
           // Change the durable row while the scope command is awaited.
           if (mode.endsWith("race")) (registry as unknown as {
@@ -78,7 +80,7 @@ for (const mode of ["dead", "live-writer", "unknown-writer", "live-engine", "unk
             if (mode === "scope-race") row.structuredHost!.scope = { ...retainedScope, unit: "delegatus-agent-replacement.scope" };
           });
           return "not-found";
-        } }),
+        },
       });
       expect(stopped).toBe(mode === "dead");
       const after = registry.readOnlySnapshot().entries[`codex:${sessionId}`]!;
@@ -510,7 +512,7 @@ realScopeTest.each([
     const result = await applyConversationAction({ conversationId: conversation.id, transcriptPath: artifactPath, action: "kill", operationId: "gone-scope-kill" }, {
       registry: () => registry!, structuredEnabled: () => true,
       dispatchStructuredControl: request => dispatchStructuredControl(request, { registry: registry!, client, enabled: () => true, kick: () => {} }),
-      interruptConversation: unexpected, killConversation: unexpected, resumeConversation: unexpected, compactConversation: unexpected, answerDialogKey: unexpected,
+      resumeConversation: unexpected,
     });
     expect(result.status).toBeLessThan(300);
     await kickStructuredDeliveryQueue();

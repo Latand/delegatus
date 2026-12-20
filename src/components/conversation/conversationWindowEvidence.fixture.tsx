@@ -1,11 +1,9 @@
 "use client";
 
-import { TelegramFileConfirmation } from "@/components/telegram/TelegramFileConfirmation";
 import { StagePlaceholderPane } from "@/components/pipelines/StagePlaceholderPane";
 import { MobilePipelineScreen } from "@/components/mobile/MobilePipelineScreen";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { StageSlot } from "@/components/scheme/layout";
-import type { FileConfirmationView } from "@/lib/telegram/bot/fileConfirmationContract";
 
 
 import { DeputyBlock } from "./DeputyBlock";
@@ -38,25 +36,31 @@ import type { FileEntry } from "@/lib/types";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { LogTailState } from "@/hooks/useLogTail";
 import { useComposer } from "@/hooks/useComposer";
+import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 
 import { BranchPane } from "@/components/BranchPane";
 import { RuntimePill } from "@/components/RuntimePill";
 import { ComposerBar, composerSlotKind, type ComposerSlotKind } from "@/components/ComposerBar";
 import { MobileBarTitle, MobileShell } from "@/components/mobile/MobileShell";
+import { ChatBarTitle } from "@/components/mobile/MobileFocusView";
+import { conversationFrameRole } from "@/lib/roleFrames";
 import { OrchestratorConversation } from "@/components/orchestrator/OrchestratorConversation";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { attachModeFor, capabilitiesFor } from "@/components/agentCapabilities";
+import { capabilitiesFor } from "@/components/agentCapabilities";
 
+import { DraftAgentPane, setDraftCwd } from "@/components/DraftAgentPane";
+import { setTeamViewForTests } from "@/components/team/teamClient";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { FeedItem } from "@/components/feed/FeedItem";
 import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
+import { ArtifactPreviewHost } from "@/components/preview/ArtifactPreviewHost";
 import { ImagePane } from "@/components/preview/ImagePane";
 import { createFeedSession, splitInboxBatchFeed, buildFeed, type Item } from "@/components/feed/parse";
 import { codexHistoryCorpus, codexHistorySeams, historyCall } from "@/components/feed/__fixtures__/codexHistory";
 import { LogFeed } from "@/components/LogFeed";
-import { appendComposerDraft, RuntimeComposerReceipts, TmuxComposer } from "@/components/TmuxComposer";
+import { appendComposerDraft, RuntimeComposerReceipts, ConversationComposer } from "@/components/ConversationComposer";
 import { setLogFeedDependenciesForTests } from "@/components/logFeedDependencies";
-import { setTmuxComposerRuntimeDependenciesForTests } from "@/components/tmuxComposerRuntime";
+import { setConversationComposerRuntimeDependenciesForTests } from "@/components/conversationComposerRuntime";
 import { setRuntimeBusForTests, setRuntimeUiEnabledForTests, type RuntimeBusState } from "@/hooks/runtimeBus";
 import { ConversationAttention } from "@/components/runtime/ConversationAttention";
 import { emptyStore, type RuntimeAttention } from "@/components/runtime/runtimeModel";
@@ -75,6 +79,7 @@ import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
 import { OWN_STEPS_TOTAL, ownStepsArrival, ownStepsTranscript, type OwnStepsArrival } from "./fixtures/ownMessageStepsTranscript";
 import { readStepState } from "./OwnMessageSteps";
 import { LiveTurnRows } from "./LiveTurnRows";
+import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
   enqueueOutbox,
@@ -119,9 +124,11 @@ const MANDATE = [
 const ECHO = `You are the Orchestrator. Drive work through the production Viewer MCP tools.\n\n${MANDATE}\n\n## Handoff\nSupersedes the predecessor seat.`;
 
 export type ConversationWindowCase =
+  | "operator-delivery"
+  | "dictation-status"
+  | "document-links"
   | "project-setup"
   | "retired-orchestrator"
-  | "file-confirmation"
   | "seat-inbox"
   | "parallel-failure"
   | "attention-answer"
@@ -129,6 +136,7 @@ export type ConversationWindowCase =
   | "delivery-stalled"
   | "delivery-check-card"
   | "consumed-delivery"
+  | "unconfirmed-acknowledged"
   | "runtime-model-face"
   | "runtime-model-face-headers"
   | "lifecycle"
@@ -140,6 +148,7 @@ export type ConversationWindowCase =
   | "auth-terminal"
   | "clean-terminal"
   | "dead-host-composer"
+  | "finished-agent"
   | "dead-host-not-resumable"
   | "dead-host-queued"
   | "dead-host-resuming"
@@ -153,6 +162,7 @@ export type ConversationWindowCase =
   | "own-message-steps"
   | "payload-notice"
   | "memory-cap"
+  | "member-accounts"
   | "mcp-calls";
 
 /* #1846 recurrence: a first turn that died unauthorized produced no assistant
@@ -316,15 +326,15 @@ const ORPHANED_FILE = {
  * The composer on a conversation whose host is gone: text in the field, an
  * image staged beside it, Send live. Every prop the old gates worked through —
  * `showImage`, `imageDisabled`, `sendDisabledReason`, and the phone's
- * `sendSlot` — is derived here exactly as `TmuxComposer` derives it, from the
+ * `sendSlot` — is derived here exactly as `ConversationComposer` derives it, from the
  * matrix's verdict and `composerSlotKind`.
  *
  * The slot matters most and was the piece a standalone `ComposerBar` used to
  * skip. On a phone the one control under the field IS the send, and a stopped
  * host used to turn it into «Respawn» — the restore-first button this work
  * removes. A frame that mounted the bar without a slot could never show that,
- * so it is wired from the same inputs the pane uses: killed, offline, working,
- * and whether a draft is in the field.
+ * so it is wired from the same inputs the pane uses: offline, working, and
+ * whether a draft is in the field.
  */
 function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWindowCase }) {
   const { t } = useLocale();
@@ -346,10 +356,9 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     staged.current = true;
     addFiles([pngFile()]);
   }, [addFiles]);
-  /* The pane's own inputs: the host is killed, the bus is up, no turn is
-     running, and the operator has written something. */
+  /* The pane's own inputs: the bus is up, no turn is running, and the
+     operator has written something. */
   const slotKind: ComposerSlotKind = composerSlotKind({
-    killed: true,
     offline: false,
     working: false,
     hasDraft: composer.hasText || composer.attachments.images.length > 0,
@@ -358,7 +367,6 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     send: { label: t("composer.sendToAgent") },
     stop: { label: t("mobile2.composer.stop") },
     queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
-    respawn: { label: t("mobile2.composer.respawnAria"), text: t("mobile2.composer.respawn") },
   };
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
@@ -477,7 +485,7 @@ function DeadQueueFixture({ id }: { id: ConversationWindowCase }) {
 
 /* ── One message, one row: the whole LIFE of an ordinary send ────────────────
    Not a gallery of reconstructed states — a conversation the driver actually
-   uses. The production `LogFeed` and `TmuxComposer` are mounted together over
+   uses. The production `LogFeed` and `ConversationComposer` are mounted together over
    the production outbox store, and behind them a configurable fake host
    answers `/api/runtime/send` and publishes receipts. The driver types into
    the real field, submits through the path it is exercising, and advances the
@@ -553,6 +561,9 @@ interface FakeHost {
   lines: string[];
   /** Resolves the durable-preparation gate, when the driver has closed it. */
   release: (() => void) | null;
+  /** The PNG bytes (base64) a Claude record carries inline for each picture;
+      empty is the fixture's own tile. */
+  inlineImage: string;
 }
 
 const fakeHost: FakeHost = {
@@ -566,6 +577,7 @@ const fakeHost: FakeHost = {
   receipts: [],
   lines: [],
   release: null,
+  inlineImage: "",
 };
 
 const hostListeners = new Set<() => void>();
@@ -675,6 +687,11 @@ const lifeOpening = () => (fakeHost.engine === "claude" ? LIFE_CLAUDE_OPENING : 
    construction: nothing here names anyone's home. */
 const LIFE_INBOX_IMAGE = "/var/tmp/llv-evidence-home/.claude/viewer-inbox/stack-trace.png";
 
+/* One inbox path per staged picture, as the route folds them in: the first is
+   the path above, so a single-picture send journals exactly what it did. */
+const lifeInboxImages = (count: number) => Array.from({ length: count },
+  (_, index) => (index === 0 ? LIFE_INBOX_IMAGE : LIFE_INBOX_IMAGE.replace(/\.png$/, `-${index + 1}.png`)));
+
 /* Where a NON-image attachment lands, and the shape the route folds into the
    delivered text: `inbox/files/<batch>/<name>`, one path per line after the
    operator's words (`inboxFileText`). The engine therefore journals a message
@@ -743,7 +760,6 @@ function installFakeTransport(): void {
   const realFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    if (url === "/api/tmux/targets") return Response.json({ targets: {} });
     if (url.startsWith("/api/log/provenance")) {
       /* The review's own probe: the join held open for as long as the
          scenario says, so nothing about the row may depend on it arriving. */
@@ -835,6 +851,9 @@ function installFakeTransport(): void {
  * does through the interface, like an operator.
  */
 interface LifecycleControls {
+  /** Replay receipts captured through the real native broker/queue/journal.
+      Only the fixture conversation is aliased; operation identity is retained. */
+  nativeReceipts(entries: { text: string; images: unknown[]; receipt: RuntimeReceipt }[]): void;
   scenario(next: LifecycleScenario): void;
   axes(host: string, turn: string): void;
   /** Hold the durable preparation open until `release()`. */
@@ -862,6 +881,9 @@ interface LifecycleControls {
   /** Point the view at a card, so the next submission captures a reference to
       it exactly as the operator's own selection would (#844). */
   select(label: string): void;
+  /** The picture a Claude record carries inline, so a sent screenshot is drawn
+      at the size the operator's own would be. */
+  inlineImage(base64: string): void;
   reset(): void;
   /** The durable queue behind the rows, so a frame that reads oddly can be
       traced to the state the store was really in. */
@@ -870,6 +892,32 @@ interface LifecycleControls {
 
 function lifecycleControls(): LifecycleControls {
   return {
+    nativeReceipts: entries => {
+      fakeHost.engine = "claude";
+      fakeHost.turn = "running";
+      fakeHost.host = "hosted";
+      fakeHost.receipts = entries.map(({ text, images, receipt }) => {
+        const key = receipt.idempotencyKey;
+        if (!readOutbox(LIFE_CARD).some(entry => entry.id === key)) {
+          enqueueOutbox(LIFE_CARD, { id: key, text, images: images.length, at: Date.parse(receipt.admittedAt ?? receipt.at) });
+        }
+        const entry = readOutbox(LIFE_CARD).find(entry => entry.id === key)!;
+        updateOutbox(LIFE_CARD, key, { operationId: receipt.operationId,
+          ...(outboxReceiptPatch(entry, receipt.status, receipt, Date.now()) ?? {}) });
+        return { ...receipt, conversationId: LIFE_CARD };
+      });
+      // The feed reads the runtime bus independently of the composer hook.
+      // Give both consumers the same running host and original receipts.
+      const store = emptyStore();
+      store.sessions[LIFE_CARD] = LIFE_SESSION().session;
+      for (const receipt of fakeHost.receipts) store.operations[receipt.operationId] = receipt;
+      const state: RuntimeBusState = { store, connection: "live", resyncedAt: null, lastEventAt: null,
+        enabled: true, structuredHostsEnabled: true };
+      setRuntimeBusForTests({ getState: () => state,
+        subscribe: listener => { hostListeners.add(listener); return () => { hostListeners.delete(listener); }; },
+        subscribeFilesRevision: () => () => undefined, start: () => undefined, stop: () => undefined, refresh: async () => true });
+      announceHost();
+    },
     scenario: (next) => {
       fakeHost.scenario = next;
       fakeHost.engine = next === "claude-canonical" ? "claude" : "codex";
@@ -920,6 +968,7 @@ function lifecycleControls(): LifecycleControls {
       announceHost();
     },
     axes: (host, turn) => { fakeHost.host = host; fakeHost.turn = turn; announceHost(); },
+    inlineImage: (base64) => { fakeHost.inlineImage = base64; },
     hold: () => { fakeHost.release = () => undefined; },
     release: () => { const release = fakeHost.release; fakeHost.release = null; release?.(); announceHost(); },
     settle: (status) => {
@@ -956,9 +1005,8 @@ function lifecycleControls(): LifecycleControls {
             role: "user",
             content: [
               { type: "text", text: entry?.text || LIFE_TEXT },
-              ...((entry?.images ?? 0) > 0
-                ? [{ type: "image", source: { type: "base64", media_type: "image/png", data: LIFE_TILE_PNG } }]
-                : []),
+              ...Array.from({ length: entry?.images ?? 0 }, () => (
+                { type: "image", source: { type: "base64", media_type: "image/png", data: fakeHost.inlineImage || LIFE_TILE_PNG } })),
             ],
           },
         })];
@@ -999,7 +1047,7 @@ function lifecycleControls(): LifecycleControls {
         return;
       }
       const carried = [
-        ...((entry?.images ?? 0) > 0 ? [LIFE_INBOX_IMAGE] : []),
+        ...lifeInboxImages(entry?.images ?? 0),
         ...((entry?.files ?? 0) > 0 ? [LIFE_INBOX_FILE] : []),
       ];
       const delivered = entry?.textAttachment ? entry.textAttachment.text
@@ -1030,6 +1078,7 @@ function lifecycleControls(): LifecycleControls {
       fakeHost.host = "hosted";
       fakeHost.turn = "idle";
       fakeHost.release = null;
+      fakeHost.inlineImage = "";
       sessionStorage.clear();
       announceHost();
     },
@@ -1039,13 +1088,18 @@ function lifecycleControls(): LifecycleControls {
 function LifecycleFixture() {
   /* Re-renders whenever the fake host publishes anything. */
   useFakeHost();
+  /* `frame=bounded` lays the window out the way a conversation screen does:
+     one viewport-tall column whose transcript yields to the composer
+     (`data-composer-yields`), so the composer's box is measured and capped
+     exactly as it is on the phone. */
+  const bounded = params.get("frame") === "bounded";
   return (
-    <div data-evidence-case="lifecycle" className="flex min-h-dvh flex-col bg-canvas text-primary">
-      <div className="flex min-h-0 flex-1 flex-col">
+    <div data-evidence-case="lifecycle" className={`flex ${bounded ? "h-dvh" : "min-h-dvh"} flex-col bg-canvas text-primary`}>
+      <div className="flex min-h-0 flex-1 flex-col" data-composer-yields={bounded ? "" : undefined}>
         <LogFeed file={lifeFile()} showSvc={false} lineFilter="" onStatus={() => undefined}
           paused={false} follow setFollow={() => undefined} />
       </div>
-      <TmuxComposer file={lifeFile()} />
+      <ConversationComposer file={lifeFile()} />
     </div>
   );
 }
@@ -1089,7 +1143,7 @@ function PayloadNoticeFixture() {
         <LogFeed file={lifeFile()} showSvc={false} lineFilter="" onStatus={() => undefined}
           paused={false} follow setFollow={() => undefined} />
       </div>
-      {ready ? <TmuxComposer file={lifeFile()} /> : null}
+      {ready ? <ConversationComposer file={lifeFile()} /> : null}
       <span data-fixture-operation-reads hidden>{reads}</span>
     </div>
   );
@@ -1175,7 +1229,7 @@ function mountRetiredOrchestrator(root: HTMLElement): void {
 /** The composer's side of the fake host: a hosted structured session, its
     receipts and the transport behind Send. */
 function installFakeComposerHost(): void {
-  setTmuxComposerRuntimeDependenciesForTests({
+  setConversationComposerRuntimeDependenciesForTests({
     useAgentCapabilities: (candidate) => {
       const view = LIFE_SESSION();
       const options = { runtimeEnabled: true };
@@ -1184,7 +1238,6 @@ function installFakeComposerHost(): void {
         runtime: view,
         structuredSession: view,
         runtimeEnabled: true,
-        attachMode: attachModeFor(candidate, view, options),
       };
     },
     useRuntimeReceiptsForArtifact: () => {
@@ -1659,6 +1712,7 @@ function ConsumedDeliveryFixture() {
   const [chipSlot, setChipSlot] = useState<HTMLElement | null>(null);
   const [receiptsOpen, setReceiptsOpen] = useState(false);
   const [receiptsDrawn, setReceiptsDrawn] = useState(false);
+  const [receiptsFirstRowSpace, setReceiptsFirstRowSpace] = useState<number | null>(null);
   const staged = useRef(false);
   const addFiles = composer.attachments.addFiles;
   useEffect(() => {
@@ -1687,7 +1741,17 @@ function ConsumedDeliveryFixture() {
       </div>
       {/* The pane's composer box and its bound before the box is measured:
           the transcript keeps 60% of the column, a phone's box at most 38dvh. */}
-      <form className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
+      <form
+        /* A Send pressed with the draft's image staged in Context mode: the
+           production composer answers it with this refusal line (the DOM case
+           drives the real path; this stage shows where the line is drawn). */
+        onSubmit={(event) => {
+          event.preventDefault();
+          composer.setStatus({ kind: "err", text: t(isMobile ? "composer.context.imagesBlockedQueueTouch" : "composer.context.imagesBlockedQueue", {
+            toggle: t("composer.context.toggle"), queue: t("queue.queueMessage"), menu: t("composer.sendMenuTitle"),
+          }) });
+        }}
+        className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
         isMobile ? "max-h-[min(38dvh,20rem)] py-1.5" : "max-h-[40%] py-2"}`}>
       <ComposerBar
         composer={composer}
@@ -1711,12 +1775,91 @@ function ConsumedDeliveryFixture() {
         queuePanel={<NativeQueuePanel view={view} unresolved={[]} error={null} thread={{ model: null, effort: null }}
           cardId="conversation_consumed" mintKey={() => "consumed-edit"} submit={async () => ({ ok: true })} onRefresh={() => {}} t={t} />}
         receiptsHidden={!receiptsDrawn}
+        receiptsMinHeight={receiptsOpen ? receiptsFirstRowSpace : null}
         receipts={<RuntimeComposerReceipts receipts={[unknown("unknown-send"), consumed]}
           onRetry={() => {}} onEdit={() => {}} onDiscard={() => {}}
-          chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn} />}
+          chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn}
+          onFirstRowSpace={setReceiptsFirstRowSpace} />}
       />
       </form>
       <button type="button" data-prove-consumed className="sr-only" onClick={() => setProven(true)}>Prove</button>
+    </div>
+  );
+}
+
+/* Two sends whose fate nobody confirmed, behind the composer's
+   «Unconfirmed: N» chip. «Fail discard» puts the first one in the state a
+   Discard leaves after its repeats were refused: its own sentence says so in
+   place of the usual one, and Discard stays pressable. «Acknowledge» delivers
+   the settlement record's answer for one operation, the way a read-back of an
+   acknowledgement by the recipient seat or the installation owner does: the
+   chip counts one less, and none once both are acknowledged. */
+const UNCONFIRMED_TEXT = "Rebuild the release candidate from the reviewed head and report the artifact digest.";
+
+function UnconfirmedAcknowledgedFixture() {
+  const { t } = useLocale();
+  const composer = useComposer({
+    initialText: () => "",
+    persistText: () => undefined,
+    submit: () => undefined,
+    acceptFiles: true,
+    holdInputWhileBusy: false,
+  });
+  const isMobile = useIsMobile();
+  const [chipSlot, setChipSlot] = useState<HTMLElement | null>(null);
+  const [receiptsOpen, setReceiptsOpen] = useState(false);
+  const [receiptsDrawn, setReceiptsDrawn] = useState(false);
+  const [receiptsFirstRowSpace, setReceiptsFirstRowSpace] = useState<number | null>(null);
+  const [acknowledged, setAcknowledged] = useState<ReadonlySet<string>>(() => new Set());
+  const [discardFailures, setDiscardFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const unknown = (operationId: string, at: string, text: string): RuntimeReceipt => ({
+    operationId, idempotencyKey: `${operationId}-key`, conversationId: "conversation_acknowledged", kind: "send", status: "failed",
+    text, at, revision: 3,
+    reason: "delivery was started by an earlier executor; whether it reached the recipient is unverified", resend: "verify-first",
+  });
+  const receipts = [unknown("unconfirmed-first", "2026-12-15T21:15:00.000Z", UNCONFIRMED_TEXT),
+    unknown("unconfirmed-second", "2026-12-15T21:13:00.000Z", "Which tests did the last run skip?")];
+  const acknowledge = () => setAcknowledged((current) => {
+    const next = receipts.find((receipt) => !current.has(receipt.operationId));
+    return next ? new Set([...current, next.operationId]) : current;
+  });
+  return (
+    <div data-evidence-case="unconfirmed-acknowledged" data-acknowledged={acknowledged.size} className="flex h-dvh flex-col bg-canvas px-4 py-6 text-primary">
+      <div data-evidence-transcript className="my-3 flex min-h-0 flex-1 items-start justify-start overflow-hidden">
+        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface border border-border px-4 py-2.5">Ready for the next task.</div>
+      </div>
+      <div className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
+        isMobile ? "max-h-[min(38dvh,20rem)] py-1.5" : "max-h-[40%] py-2"}`}>
+        <ComposerBar
+          composer={composer}
+          placeholder={t("composer.placeholderSend")}
+          textareaAriaLabel={t("composer.sendStructuredAria")}
+          imageAriaLabel={t("composer.addAttachments")}
+          leftSlot={null}
+          sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
+          sendLabelIdle={t("composer.sendToAgent")}
+          sendLabelRecording={t("composer.sendToAgent")}
+          sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+          showImage
+          rowControls={isMobile ? undefined : (
+            <span className="flex min-w-0 items-center gap-1"><span ref={setChipSlot} data-receipts-chip-slot="" className="contents" /></span>
+          )}
+          statusLine={isMobile ? (
+            <div data-composer-status-line="" hidden={receiptsOpen} className="flex min-h-11 min-w-0 items-center gap-1">
+              <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
+            </div>
+          ) : undefined}
+          receiptsHidden={!receiptsDrawn}
+          receiptsMinHeight={receiptsOpen ? receiptsFirstRowSpace : null}
+          receipts={<RuntimeComposerReceipts receipts={receipts} acknowledged={acknowledged} discardFailures={discardFailures}
+            onRetry={() => {}} onEdit={() => {}} onDiscard={() => {}}
+            chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn}
+            onFirstRowSpace={setReceiptsFirstRowSpace} />}
+        />
+      </div>
+      <button type="button" data-fail-discard className="sr-only"
+        onClick={() => setDiscardFailures(new Map([["unconfirmed-first", t("composer.deliveryDiscardFailed")]]))}>Fail discard</button>
+      <button type="button" data-acknowledge className="sr-only" onClick={acknowledge}>Acknowledge</button>
     </div>
   );
 }
@@ -1737,6 +1880,8 @@ const MODEL_FACE_FILES: Record<string, Partial<FileEntry>> = {
   "opus-old": { engine: "claude", fmt: "claude", root: "claude-projects", model: "opus-4-1", launchModel: "opus" },
   /* A Fable stage whose transcript names the release the alias resolved to. */
   fable: { engine: "claude", fmt: "claude", root: "claude-projects", model: "fable-5-1", launchModel: "fable" },
+  /* A Fable stage launched on the pinned Fable 5.2 row, as the picker offers it. */
+  fable52: { engine: "claude", fmt: "claude", root: "claude-projects", model: "claude-fable-5-2", launchModel: "claude-fable-5-2" },
   /* Saved on a Codex model fresh menus retired: it stays listed and checked. */
   "legacy-sol": { engine: "codex", model: "gpt-5.6-sol", launchModel: "gpt-5.6-sol" },
   /* The new Terra at its top effort tier. */
@@ -1831,6 +1976,7 @@ function Fixture({ id }: { id: ConversationWindowCase }) {
   if (id === "delivery-settlement") return <DeliverySettlementFixture />;
   if (id === "delivery-check-card") return <DeliveryCheckCardFixture />;
   if (id === "consumed-delivery") return <ConsumedDeliveryFixture />;
+  if (id === "unconfirmed-acknowledged") return <UnconfirmedAcknowledgedFixture />;
   if (id === "runtime-model-face") return <RuntimeModelFaceFixture />;
   if (id === "runtime-model-face-headers") return <RuntimeModelFaceHeadersFixture />;
   if (id === "agent-images") return <AgentImagesFixture />;
@@ -2211,6 +2357,99 @@ function ParallelFailureFixture() {
    request (`?kind=permission|question`). The driver answers `/api/runtime/answer`
    itself, so the frame shows the answered line while the answer is out and the
    buttons with the reason once it is refused. */
+/* A finished agent (operator, 2026-12-01): its host is gone after the turn
+   settled, sixteen minutes ago. The production pane reads it from a dead
+   runtime projection, says «done · 16 min ago» where its header already
+   tells the age, and keeps the composer, since a message brings the agent
+   back. `turn=open` is the host lost over an open turn instead. */
+function mountFinishedAgent(root: HTMLElement): void {
+  const conversationId = "conversation_finished_agent";
+  const turnOpen = params.get("turn") === "open";
+  const now = Date.now();
+  const lines = [LIFE_OPENING];
+  setLogFeedDependenciesForTests({ useLogTail: () => ({
+    lines, linesStart: 0, size: lines.length, loading: false, error: null,
+    tickTime: null, paused: false, setPaused() {}, clear() {}, hasMore: false, loadingOlder: false,
+    loadOlder: async () => 0, prependGen: 0,
+  }) });
+  const file = {
+    ...(LIFE_CODEX_FILE as unknown as Record<string, unknown>),
+    path: "/codex-finished-agent.jsonl", name: "codex-finished-agent.jsonl", conversationId,
+    title: "Check the release branch and report which lane owns the blocker",
+    model: "gpt-6.1-terra", effort: "high", fast: false,
+    proc: "killed", pid: null, activity: "idle", activityReason: "turn_evidence_idle",
+    mtime: now / 1000 - 16 * 60,
+    lastTurn: { startedAt: now - 22 * 60_000, endedAt: turnOpen ? null : now - 16 * 60_000 },
+    pendingQuestion: null, waitingInput: null,
+  } as unknown as FileEntry;
+  const store = emptyStore();
+  store.sessions[conversationId] = {
+    conversationId, sessionKey: { engine: "codex", sessionId: "codex-session-finished" }, hostKind: "codex-app-server",
+    host: "dead", turn: turnOpen ? "unknown" : "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [],
+    accountId: null, parentConversationId: null, flowId: null, workflowId: null, cwd: "viewer", artifactPath: file.path,
+    capabilities: { steer: true, structuredAttention: true, imageInput: { supported: true }, runtimeSettings: { perTurnEffort: true, perTurnModel: false } },
+    activeTurnId: null,
+  } as unknown as RuntimeSession;
+  const state: RuntimeBusState = { store, connection: "live", resyncedAt: null, lastEventAt: null, enabled: true, structuredHostsEnabled: true };
+  setRuntimeBusForTests({
+    getState: () => state, subscribe: () => () => undefined, subscribeFilesRevision: () => () => undefined,
+    start: () => undefined, stop: () => undefined, refresh: async () => true,
+  });
+  const surface = params.get("surface") === "orchestrator" ? "orchestrator" : "pane";
+  createRoot(root).render(<FinishedAgentView file={file} surface={surface} />);
+}
+
+/* The finished agent as each surface composes it. The desktop pane is the
+   `BranchPane`, the desktop seat the `OrchestratorConversation` in its dock.
+   On the phone both are what `MobileFocusView` mounts: the shell's bar with
+   `ChatBarTitle` over a `BranchPane` with its chrome in the menu, the seat
+   with its own placeholder. */
+function FinishedAgentView({ file, surface }: { file: FileEntry; surface: "pane" | "orchestrator" }) {
+  const { t } = useLocale();
+  const phone = useIsMobile();
+  const seat = surface === "orchestrator";
+  if (phone) {
+    return (
+      <div data-evidence-case="finished-agent" data-testid="mobile-chat-shell" className="relative flex h-dvh min-h-0 min-w-0 max-w-[100dvw] flex-col overflow-hidden overflow-x-clip bg-canvas text-primary">
+        <MobileShell
+          screen="chat"
+          screenId={file.conversationId ?? file.path}
+          title={<ChatBarTitle file={file} offline={false} stage={null} bump={null} seat={seat} />}
+          back
+          renderSheet={() => null}
+        >
+          <div data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            <ConversationRoleScope value={conversationFrameRole({ seat, stage: null, file })}>
+              <BranchPane
+                file={file}
+                tasks={[]}
+                isRoot
+                showFavorite
+                chromeInMenu
+                {...(seat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: "delegatus" }) } : {})}
+                onClose={noop}
+              />
+            </ConversationRoleScope>
+          </div>
+        </MobileShell>
+      </div>
+    );
+  }
+  return (
+    <main data-evidence-case="finished-agent" className="flex h-dvh min-h-0 flex-col bg-canvas p-3 text-primary">
+      <div className="mx-auto flex min-h-0 w-full max-w-[720px] flex-1">
+        {seat ? (
+          <div data-link-path={file.path} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-border bg-card">
+            <OrchestratorConversation file={file} projectName="delegatus" />
+          </div>
+        ) : (
+          <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+        )}
+      </div>
+    </main>
+  );
+}
+
 function mountAttentionAnswer(root: HTMLElement): void {
   const uk = params.get("lang") === "uk";
   const kind = params.get("kind") === "question" ? "question" : "permission";
@@ -2281,16 +2520,17 @@ if (root && requested === "memory-cap") {
   createRoot(root).render(<main className="kb min-h-dvh w-full overflow-y-auto bg-canvas p-3 text-primary">
     {surface === "stages" ? <div data-memory-surface="stages" className="fixed inset-0"><StagesSheet
       title={pipeline.task} summary={summary}
-      panes={[{ stage: pipeline.stages[0]!, folded: false, attempts: pipeline.runs[0]!.attempts, shown: pipeline.runs[0]!.attempts[0]!, file: null, readerKey: null }]}
-      flowsById={new Map()} initialFocus="build" windowReader={null} placement={new ReaderPlacement()}
-      drafts={new StageDrafts(() => ADMITTED_AT)} ports={ports} onFold={noop} onFoldMany={noop} onChooseAttempt={noop}
-      onStageMenu={noop} onOpenRecorded={noop} onLeaveWindow={noop} onClose={noop}
+      panes={[{ stage: pipeline.stages[0]!, attempts: pipeline.runs[0]!.attempts, shown: pipeline.runs[0]!.attempts[0]!, file: null, readerKey: null }]}
+      flowsById={new Map()} selected="build" onSelect={noop} nowMs={ADMITTED_AT} windowReader={null} placement={new ReaderPlacement()}
+      drafts={new StageDrafts(() => ADMITTED_AT)} ports={ports} onChooseAttempt={noop}
+      onStageMenu={noop} onAnswer={noop} onOpenRecorded={noop} onLeaveWindow={noop} onClose={noop}
     /></div> : surface === "placeholder"
       ? <div data-memory-surface="placeholder" className="mx-auto h-[350px] max-w-2xl"><StagePlaceholderPane slot={slot} interactive={false} /></div>
       : <div data-memory-surface="screen" className="mx-auto max-w-2xl"><PipelineBlock summary={summary} density="screen" nowMs={ADMITTED_AT} /></div>}
   </main>);
 }
-else if (root && requested === "file-confirmation") mountFileConfirmation(root);
+else if (root && requested === "dictation-status") createRoot(root).render(<DictationStatusFixture />);
+else if (root && requested === "member-accounts") mountMemberAccounts(root);
 else if (root && requested === "project-setup") {
   /* The running setup started 42 s before this clock. */
   Date.now = () => Date.parse("2026-10-23T10:00:42Z");
@@ -2319,14 +2559,69 @@ else if (root && requested === "project-setup") {
       : <div className="kb fixed inset-0"><SetupStagesSheet pipeline={pipeline} /></div>}
   </main>);
 }
+else if (root && requested === "document-links") {
+  setRuntimeUiEnabledForTests(false);
+  const cwd = params.get("cwd")!;
+  const evidenceReport = params.get("evidenceReport");
+  const lines = [JSON.stringify({ type: "response_item", timestamp: "2026-10-20T10:00:00.000Z", payload: {
+    type: "message", role: "assistant", content: [{ type: "output_text", text:
+      evidenceReport ? `[${params.get("reportLabel")}](${evidenceReport})`
+        : `[Source report](docs/report.md:102:7) · [Heading](docs/report.md#source-version) · [Invisible](\u200B${cwd}/docs/report.md:102) · [Missing](docs/missing.md) · [Changed](docs/changed.md) · [Denied](${params.get("denied")}) · [External](https://example.com/guide)` }],
+  } })];
+  setLogFeedDependenciesForTests({ useLogTail: () => ({
+    lines, linesStart: 0, size: lines.length, loading: false, error: null, tickTime: null, paused: false,
+    setPaused() {}, clear() {}, hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0,
+  }) });
+  const file = { ...CODEX_FILE, cwd, projectRoot: params.get("parent")!, project: "selected-later-project", conversationId: "conversation_document_source" };
+  function DocumentLinksFixture() {
+    const mobile = useIsMobile();
+    return <main className="flex h-dvh min-h-0 flex-col bg-canvas text-primary">
+      <LogFeed file={file} showSvc={false} lineFilter="" onStatus={() => undefined} paused follow={false} setFollow={() => undefined} />
+      <ArtifactPreviewHost mobile={mobile} />
+    </main>;
+  }
+  createRoot(root).render(<DocumentLinksFixture />);
+}
 else if (root && requested === "seat-inbox") createRoot(root).render(<InboxFixture />);
 else if (root && requested === "attention-answer") mountAttentionAnswer(root);
+else if (root && requested === "finished-agent") mountFinishedAgent(root);
 else if (root && requested === "parallel-failure") createRoot(root).render(<ParallelFailureFixture />);
 else if (root && requested === "retired-orchestrator") mountRetiredOrchestrator(root);
 else if (root && requested === "lifecycle") mountLifecycle(root);
 else if (root && requested === "payload-notice") mountPayloadNotice(root);
 else if (root && (requested === "long-history" || requested === "codex-history")) mountLongHistory(root);
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
+else if (root && requested === "operator-delivery") {
+  const conversationId = "conversation_evidence";
+  const records = [
+    { state: "accepted", wait: "awaiting-turn" }, { state: "confirmed", proof: "claude-input" },
+    { state: "unknown" }, { state: "lost", proof: "journal-fence" },
+  ];
+  const transport = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    const keys = url.searchParams.getAll("submissionId");
+    if (keys.length === 1 && keys[0] === "item-2") records[2] = { state: "confirmed", proof: "codex-rollout" };
+    root.dataset.method = init?.method ?? "GET";
+    return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId, submissionId,
+      operationId: url.searchParams.getAll("operationId")[i],
+      ...records[Number(submissionId.slice(5))] })) });
+  }) as typeof fetch;
+  const texts = params.get("lang") === "uk"
+    ? ["Перевір чергу", "Покажи звіт", "Підсумуй зміни", "Перевір збірку"]
+    : ["Check the queue", "Show the report", "Summarize changes", "Check the build"];
+  createRoot(root).render(<main className="flex min-h-dvh flex-col gap-4 bg-canvas p-4 text-primary">
+    {texts.map((text, index) => {
+      const id = "item-" + index;
+      return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
+        entry={index === 1 ? null : { id, text, at: 1, images: 0, operationId: id, state: index === 3 ? "failed" : "delivered",
+          deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
+            revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
+        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {} }} />;
+    })}
+  </main>);
+}
 else if (root && requested === "delivery-stalled") {
   const startedAt = Date.now();
   installStalledProgress(startedAt);
@@ -2379,10 +2674,10 @@ function SetupStagesSheet({ pipeline }: { pipeline: Pipeline }) {
   const noop = () => {};
   return <StagesSheet
     title={pipeline.task} summary={summarizePipeline(pipeline)}
-    panes={[{ stage: pipeline.stages[0]!, folded: false, attempts, shown: attempts.find(attempt => attempt.n === shown)!, file: null, readerKey: null }]}
-    flowsById={new Map()} initialFocus="build" windowReader={null} placement={new ReaderPlacement()}
-    drafts={new StageDrafts(() => ADMITTED_AT)} ports={ports} onFold={noop} onFoldMany={noop} onChooseAttempt={(_stage, n) => setShown(n)}
-    onStageMenu={noop} onOpenRecorded={noop} onLeaveWindow={noop} onClose={noop}
+    panes={[{ stage: pipeline.stages[0]!, attempts, shown: attempts.find(attempt => attempt.n === shown)!, file: null, readerKey: null }]}
+    flowsById={new Map()} selected="build" onSelect={noop} nowMs={ADMITTED_AT} windowReader={null} placement={new ReaderPlacement()}
+    drafts={new StageDrafts(() => ADMITTED_AT)} ports={ports} onChooseAttempt={(_stage, n) => setShown(n)}
+    onStageMenu={noop} onAnswer={noop} onOpenRecorded={noop} onLeaveWindow={noop} onClose={noop}
   />;
 }
 
@@ -2391,7 +2686,7 @@ function InboxFixture() {
   const parsed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([
     JSON.stringify({ type: "user", uuid: "inbox-render-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: data.text } }),
   ], 0, false);
-  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]?.parts);
+  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
   return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
     <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><FeedItem item={e.item} /></div>)}</MessageProvenanceProvider>
@@ -2399,48 +2694,111 @@ function InboxFixture() {
 }
 
 
-function mountFileConfirmation(root: HTMLElement) {
-  Date.now = () => Date.parse("2026-10-22T12:00:00Z");
-  const state = params.get("state") ?? "pending";
-  /* `data=media` sends two images from outside the roots; `data=long` gives the file and the chat 70-character names. */
-  const data = params.get("data");
-  const long = data === "long";
-  const filename = long ? `quarterly-${"revenue-".repeat(5)}export-final-v2.json` : "weekly-report.json";
-  const chatTitle = long ? "Fixture reports for the regional and international operations office" : "Fixture reports";
-  const decided = state === "sent" || state === "rejected" || state === "failed" || state === "uncertain" ? { decidedAt: "2026-10-22T12:03:00.000Z", decidedBy: "owner" as const } : {};
-  const images = [{ path: "/sandbox/shots/board-before.png", caption: "Before / До" }, { path: "/sandbox/shots/board-after.png", caption: "After / Після" }];
-  const view: FileConfirmationView = data === "media" ? {
-    id: "fixture-confirmation", digest: "a".repeat(64), kind: "media", chatId: "-1000000000101", chatTitle, topicId: null,
-    options: { conversationId: "conversation_fixture", clientRequestId: "fixture", chat: "-1000000000101", topicId: null, replyToMessageId: null, format: "plain", silent: false, images },
-    files: images.map((image, index) => ({ path: image.path, resolvedPath: image.path, filename: image.path.split("/").pop()!, sha256: String(index + 1).repeat(64), bytes: 48_213 + index })),
-    reasons: images.map(image => ({ code: "document_outside_roots" as const, path: image.path, roots: ["/sandbox/handoff"], reason: `${image.path} is outside the allowed document roots (/sandbox/handoff).` })),
-    createdAt: "2026-10-22T12:00:00.000Z", expiresAt: "2026-10-22T12:10:00.000Z", state: state === "owner" ? "pending" : state as FileConfirmationView["state"], ...decided,
-  } : {
-    id: "fixture-confirmation", digest: "a".repeat(64), kind: "document", chatId: "-1000000000101", chatTitle, topicId: 7,
-    options: { conversationId: "conversation_fixture", clientRequestId: "fixture", chat: "-1000000000101", topicId: 7, replyToMessageId: 42, format: "html", silent: true,
-      document: { path: `/sandbox/handoff/${filename}`, filename, caption: "Requested file / Запитаний файл" } },
-    files: [{ path: `/sandbox/handoff/${filename}`, resolvedPath: "/sandbox/.codex/auth.json", filename, sha256: "b".repeat(64), bytes: 2458 }],
-    reasons: [{ code: "document_forbidden_path", path: "/sandbox/.codex/auth.json", segment: ".codex", reason: "/sandbox/.codex/auth.json passes through dot-directory .codex." }, { code: "document_outside_roots", path: "/sandbox/.codex/auth.json", roots: ["/sandbox/handoff"], reason: "/sandbox/.codex/auth.json is outside the allowed document roots (/sandbox/handoff)." }, { code: "document_secret", reason: "The file contains what looks like a secret (private_key, line 1).", secretClass: "private_key", line: 1 }],
-    createdAt: "2026-10-22T12:00:00.000Z", expiresAt: "2026-10-22T12:10:00.000Z", state: state === "owner" ? "pending" : state as FileConfirmationView["state"], ...decided,
-  };
-  let sends = 0;
+/* The new agent's composer as a member of a workspace sees it (workspaces W1), and as the owner does. The
+   production `DraftAgentPane` over the production stylesheet; only the server's answers are stubbed:
+   `?who=member|owner`, `?pool=both|claude|none|signedout|long`, `?refused=1` (the launch answers that the
+   project's account list does not allow it). Accounts are "Account A".. with no real name in them. */
+function mountMemberAccounts(root: HTMLElement) {
+  const who = params.get("who") === "owner" ? "owner" : "member";
+  const pool = params.get("pool") ?? "both";
+  const refused = params.get("refused") === "1";
+  const soon = Math.floor(Date.now() / 1000);
+  const limits = (week: number) => ({ state: "fresh", session: { usedPercent: 12, resetsAt: soon + 3_600 }, weekly: { usedPercent: week, resetsAt: soon + 86_400 }, tiers: [], checkedAt: new Date().toISOString() });
+  const row = (id: string, label: string, week = 31, signedIn = true) => ({ id, label, signedIn,
+    limits: signedIn ? limits(week) : { state: "unavailable", session: null, weekly: null, tiers: [], checkedAt: null } });
+  const LONG = "Account F, the shared research subscription of the whole group";
+  const claudeRows = pool === "signedout" ? [row("acct-c", "Account C", 0, false)]
+    : pool === "long" ? [row("acct-a", "Account A", 31), row("acct-f", LONG, 64)]
+      : [row("acct-a", "Account A", 31), row("acct-c", "Account C", 0, false)];
+  const codexRows = [row("acct-d", "Account D", 8)];
+  const engines = pool === "none" ? { claude: { pool: "none", available: true }, codex: { pool: "none", available: true } }
+    : pool === "claude" ? { claude: { pool: "set", accounts: claudeRows }, codex: { pool: "none", available: false } }
+      : { claude: { pool: "set", accounts: claudeRows }, codex: { pool: "set", accounts: codexRows } };
+  /* The owner's full list, with Account B outside any pool. */
+  const full = (engine: "claude" | "codex") => ({ active: engine === "claude" ? "acct-a" : "acct-d", accounts: (engine === "claude"
+    ? [["acct-a", "Account A", 31], ["acct-b", "Account B", 87], ["acct-c", "Account C", 0]] : [["acct-d", "Account D", 8]] as const).map(([id, label, week]) => ({
+    id, label, authPresent: id !== "acct-c", auth: { state: id === "acct-c" ? "signed_out" : "authenticated" }, limits: limits(Number(week)) })) });
+  const capability = { supported: true, reason: null, formats: ["image/png"], maxImages: 2, maxRawBytesPerImage: 3, maxEncodedBytesPerRequest: 8 };
   const posts: unknown[] = [];
-  /* `post=hold` keeps every decision unanswered until the driver releases it, so the sending state can be framed. */
-  let release: () => void = () => {};
-  const held = params.get("post") === "hold" ? new Promise<void>(resolve => { release = resolve; }) : null;
-  Object.assign(window, { fileConfirmationSends: () => sends, fileConfirmationPosts: () => structuredClone(posts), releaseFileConfirmation: () => release() });
+  Object.assign(window, { memberAccounts: { posts: () => structuredClone(posts), requests: () => requests.slice() } });
+  const requests: string[] = [];
+  setTeamViewForTests({ mode: "team", me: { id: "m_fixture", name: "Person", color: "teal", initials: "P", role: who === "owner" ? "owner" : "member", status: "active", telegram: null }, members: [], methods: {} } as never);
   window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), location.origin);
-    if (url.pathname !== "/api/telegram/bot/confirmation") return Response.json({});
-    if (state === "owner") return Response.json({ code: "OPERATOR_REQUIRED" }, { status: 401 });
-    if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body));
-      posts.push(body);
-      if (held) await held;
-      if (body.approve) sends++;
-      return Response.json(body.approve ? { messageIds: [100] } : { rejected: true });
+    requests.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
+    if (url.pathname === "/api/accounts") {
+      return who === "owner" ? Response.json({ claude: full("claude"), codex: full("codex"), copilot: { active: "", accounts: [] } }) : Response.json({ error: "owner only" }, { status: 403 });
     }
-    return Response.json(view);
+    if (url.pathname === "/api/team/project-accounts") return Response.json({ project: "atlas", engines });
+    if (url.pathname === "/api/spawn" && init?.method === "POST") {
+      posts.push(JSON.parse(String(init.body)));
+      return refused
+        ? Response.json({ error: "claude account acct-a is not allowed", code: "project_account_refused", reason: pool === "none" ? "no_account_list" : "outside_account_list" }, { status: 409 })
+        : Response.json({ ok: true, state: "starting", launched: false, path: null, launchId: "launch-1", conversationId: "conversation-1", initialMessage: "pending" }, { status: 202 });
+    }
+    if (url.pathname === "/api/spawn") return Response.json({ dirs: ["/repo"], cwd: "/repo", cwdExists: true, spawnTransport: "structured", imageInput: { claude: capability, codex: capability } });
+    if (url.pathname === "/api/roles") return Response.json({}, { status: 404 });
+    return Response.json({});
   }) as typeof window.fetch;
-  createRoot(root).render(<TelegramFileConfirmation />);
+  setDraftCwd("member-accounts", "/repo");
+  const noop = () => {};
+  createRoot(root).render(
+    <main data-evidence-case="member-accounts" data-who={who} data-pool={pool} className="kb h-dvh bg-canvas p-3 text-primary max-sm:p-0">
+      <div className="agent-drafts mx-auto h-full max-w-[720px]"><div className="agent-draft h-full" data-kanban-draft="member-accounts">
+        <DraftAgentPane draftId="member-accounts" project="atlas" files={[]} onClose={noop} onSpawned={noop} />
+      </div></div>
+    </main>,
+  );
+}
+
+/** Existing composer error surface after dictation lost words, in each outcome, and the recording
+    that keeps running while its connection is re-established or after it went offline. `stored`
+    and `retried` drive the real hook over this browser's IndexedDB: a recording whose final
+    transcription failed is seeded through the real store, as a reload finds it, and `retried`
+    answers the retry from the batch route. */
+const DICTATION_SCOPE = "dictation-evidence";
+const DICTATION_DRAFT = "Confirmed opening words remain in the draft.";
+const DICTATION_SHOWN = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" } as const;
+const DICTATION_RECOVERED = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." } as const;
+function DictationStatusFixture() {
+  const issue = params.get("issue");
+  const lang = params.get("lang") === "uk" ? "uk" : "en";
+  const seeded = issue === "stored" || issue === "retried";
+  const [ready, setReady] = useState(!seeded);
+  useEffect(() => {
+    if (!seeded) return;
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input instanceof Request ? input.url : input), location.href).pathname === "/api/transcribe") {
+        return Response.json({ text: DICTATION_RECOVERED[lang] });
+      }
+      return realFetch(input, init);
+    }) as typeof window.fetch;
+    void (async () => {
+      const store = dictationAudioStore()!;
+      await store.remove("dictation-evidence-recording");
+      await store.begin({ id: "dictation-evidence-recording", scope: DICTATION_SCOPE, sampleRate: 16_000, language: lang, startedAt: Date.now() });
+      store.append("dictation-evidence-recording", new Int16Array(16_000 * 14).fill(900), 0);
+      await store.fail("dictation-evidence-recording", DICTATION_SHOWN[lang]);
+      setReady(true);
+    })();
+  }, [seeded, lang]);
+  return ready ? <DictationStatusComposer issue={issue} lang={lang} /> : null;
+}
+function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: "en" | "uk" }) {
+  const { t } = useLocale();
+  const seeded = issue === "stored" || issue === "retried";
+  const composer = useComposer({ initialText: () => seeded || issue === "unsaved" ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
+    dictationScope: seeded ? DICTATION_SCOPE : undefined });
+  const recording = issue === "reconnecting" || issue === "offline";
+  const status = recording || seeded ? composer.status : { kind: "err" as const, text: issue === "buffer" ? t("dictation.bufferLimit")
+    : [t("dictation.notRecognized", { seconds: 14 }), t("dictation.shownKept"), t("dictation.audioNotSaved")].join(" ") };
+  const dictation = recording ? { ...composer.dictation, phase: "rec" as const, reconnecting: issue === "reconnecting", offline: issue === "offline", elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
+  return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
+    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: recording || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
+      textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
+      leftSlot={null} sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
+      sendLabelIdle={t("composer.sendToAgent")} sendLabelRecording={t("composer.sendToAgent")}
+      sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas" />
+  </main>;
 }

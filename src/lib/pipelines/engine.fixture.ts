@@ -1,3 +1,4 @@
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterAll, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
@@ -9,7 +10,7 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { Database } from "bun:sqlite";
 
-import type { CreateFlowRequest, Flow } from "@/lib/flows/types";
+import type { Flow } from "@/lib/flows/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
@@ -33,6 +34,25 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-engine-"));
+seedForgeCommitAccount();
+/* A stage launch asks the Codex CLI which MCP servers its account configures
+   (`codex mcp list --json`). These fixtures give every account an empty
+   private home, where the real CLI answers `[]`; answer the same from a pinned
+   fake, so the suite runs where no Codex CLI is installed (the dedicated test
+   runner, hosted CI). Any other invocation fails loudly instead of passing. */
+const priorCodexBinary = process.env.LLV_CODEX_BINARY;
+export const FIXTURE_CODEX_BINARY = path.join(process.env.LLV_STATE_DIR!, "fixture-bin", "codex");
+fs.mkdirSync(path.dirname(FIXTURE_CODEX_BINARY), { recursive: true });
+fs.writeFileSync(FIXTURE_CODEX_BINARY, [
+  "#!/bin/sh",
+  "case \" $* \" in",
+  "  *\" mcp list --json \"*) printf '[]\\n' ;;",
+  "  *\" --version \"*) printf 'codex-cli 0.0.0-engine-fixture\\n' ;;",
+  "  *) printf 'engine fixture codex: unsupported invocation: %s\\n' \"$*\" >&2; exit 64 ;;",
+  "esac",
+  "",
+].join("\n"), { mode: 0o700 });
+if (priorCodexBinary === undefined) process.env.LLV_CODEX_BINARY = FIXTURE_CODEX_BINARY;
 const engineModule = await import("./engine");
 // Native Git and reserved-host fixtures model their forge separately;
 // PR delivery regressions use a GitHub target and execute the real helper.
@@ -47,17 +67,15 @@ const fixturePullRequests = spyOn(pullRequestModule, "ensureStagePullRequest").m
 });
 afterAll(() => fixturePullRequests.mockRestore());
 const { IDLE_TURN_QUIET_MS, interruptedTurnRecoveryParkDetail } = engineModule;
-const { adoptAttempt, defaultPipelinePorts, ensureTaskPipelineForAssignment, patchPipeline: rawPatchPipeline, pipelineAttemptTargetForSource, pipelineClaudePermissionMode, reconcileEmbeddedReviewFlows, reviewNote, setPipelineDismissal, terminalFlowStageVerdict, tickPipelines } = engineModule;
+const { adoptAttempt, defaultPipelinePorts, ensureTaskPipelineForAssignment, patchPipeline: rawPatchPipeline, pipelineAttemptTargetForSource, pipelineClaudePermissionMode, setPipelineDismissal, terminalFlowStageVerdict, tickPipelines } = engineModule;
 const { verdictRoutesAsFail } = await import("./verdict");
-const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
-const { newRound, setRelayDeliveryForTest, tickFlow } = await import("@/lib/flows/engine");
+const { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { saveFlows } = await import("@/lib/flows/store");
-const { isRecoverableLegacyRelayFailurePause, MAX_FLOW_NOTE_LENGTH } = await import("@/lib/flows/commands");
 const rawCreatePipelineFromRequest = engineModule.createPipelineFromRequest;
 const createPipelineFromRequest: typeof rawCreatePipelineFromRequest = async (request, ports, options) =>
   await rawCreatePipelineFromRequest({ src: "/codex/creator.jsonl", ...request }, ports, options);
 const { registerPipelineTick } = await import("./controllerSignal");
-const { loadPipelines, savePipelines, pipelineIdentity, pipelineRevision } = await import("./store");
+const { findPipelineRecord, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision } = await import("./store");
 const { durableStageTurnEvidence } = await import("./durableEvidence");
 const { projectPipelineEvents } = await import("@/lib/lifecycle/projector");
 const { edgeRoundsUsed, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeMaxRounds, failEdgeRoundsUsed, pipelineCompletedUnreviewed } = await import("./failEdgeBudget");
@@ -75,7 +93,12 @@ type HostState = import("@/lib/runtime/engineHost").HostState;
 registerPipelineTick(async () => {});
 
 afterAll(async () => {
+  if (process.env.LLV_CODEX_BINARY === FIXTURE_CODEX_BINARY) {
+    if (priorCodexBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = priorCodexBinary;
+  }
   await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
+  closeAgentRegistryForTests();
   fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true });
 });
 
@@ -129,7 +152,6 @@ function harness() {
   const messages = new Map<string, { text: string; ts: number }>();
   const durableTurns = new Map<string, StageTurnEvidence>();
   const flows = new Map<string, Flow>();
-  const flowRequests: CreateFlowRequest[] = [];
   let spawn = 0;
   let clock = 1_000_000;
   let builderEffort = "medium";
@@ -172,6 +194,16 @@ function harness() {
           .filter(sha => /^[0-9a-f]{40}$/.test(sha))
           .map(sha => `${sha}\0${identity.GIT_AUTHOR_NAME}\0${identity.GIT_AUTHOR_EMAIL}\0${identity.GIT_COMMITTER_NAME}\0${identity.GIT_COMMITTER_EMAIL}`)
           .join("\n") + "\n", stderr: "" };
+      }
+      // Git creates the checkout it registers; model that so the first stage
+      // can start in the provisioning tick (#4460).
+      if (args[0] === "worktree" && args[1] === "add") {
+        const target = args[2] === "-b" ? args[4] : args[2];
+        // Only inside this suite's own roots: the default fixture repository
+        // is a virtual /repo whose checkout no stage ever enters.
+        const inside = (root: string | undefined) => !!root && !!target && !path.relative(root, target).startsWith("..") && !path.isAbsolute(path.relative(root, target));
+        if (target && (inside(process.env.LLV_STATE_DIR) || inside(os.tmpdir()))) fs.mkdirSync(target, { recursive: true });
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (args[0] === "write-tree") return { code: 0, stdout: `${"8".repeat(40)}\n`, stderr: "" };
       if (args[0] === "symbolic-ref") return { code: 0, stdout: `refs/heads/${loadPipelines()[0]?.branch ?? "pipeline/test"}\n`, stderr: "" };
@@ -257,14 +289,6 @@ function harness() {
       ? "conversation_creator"
       : pathname.includes("stage-1") ? "conversation_stage_1" : pathname.includes("stage-2") ? "conversation_stage_2" : null,
     pipelineAdoptionCandidates: () => [],
-    createFlow: async (req, _entries, _preparedGit, assertAuthorized) => {
-      assertAuthorized?.();
-      flowRequests.push(structuredClone(req));
-      calls.push(`flow:${req.implementerPath}:${req.baseRef}:${req.targetSha}:${req.spec}`);
-      const flow = { id: `flow-${flows.size + 1}`, implementerPath: req.implementerPath, baseRef: req.baseRef, headRef: req.headRef, targetSha: req.targetSha, state: "waiting_ready", rounds: [], createdAt: new Date(clock).toISOString(), closedAt: null } as unknown as Flow;
-      flows.set(flow.id, flow);
-      return { flow };
-    },
     patchFlow: (id, action, note) => {
       calls.push(`flow-patch:${id}:${action}`);
       if (note) calls.push(`flow-note:${note}`);
@@ -277,13 +301,6 @@ function harness() {
         flow.stateDetail = null;
       }
       if (flow && action === "resume" && flow.state === "paused") {
-        const round = flow.rounds.at(-1);
-        if (round && isRecoverableLegacyRelayFailurePause(flow)) {
-          round.relayStartedAt = null;
-          round.relayDeliveryTransport = null;
-          round.relayRetryAt = null;
-          round.relayRetryRequiresIdempotency = false;
-        }
         flow.state = flow.pausedState && flow.pausedState !== "paused" ? flow.pausedState : "waiting_ready";
         flow.pausedState = null;
         flow.stateDetail = null;
@@ -297,7 +314,6 @@ function harness() {
       return { flow };
     },
     getFlow: (id) => flows.get(id) ?? null,
-    findFlow: () => null,
     projectForCwd: () => "viewer",
     now: () => new Date((clock += 1_000)).toISOString(),
   };
@@ -311,7 +327,6 @@ function harness() {
     messages,
     durableTurns,
     flows,
-    flowRequests,
     spawnInputs,
     spawnRoles,
     spawnTitles,
@@ -339,7 +354,7 @@ function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict
   return finished;
 }
 
-async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, brief: { task?: string; spec?: string } = {}) {
+async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string } = {}) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `llv-${name}-`));
   const origin = path.join(root, "origin.git");
@@ -365,8 +380,16 @@ async function realWorktreeLane(name: string, stages: unknown[], publication?: "
       agentEnv = { ...guard, ...agentPublicationIdentityEnv(source) };
       agentWorktree = input.cwd;
     });
+    if (launchError) {
+      h.ports.spawnReceipt = id => id === launchId ? failedReceipt(id, spawned.conversationId, launchError) : null;
+      h.ports.pathForConversation = () => null;
+      throw new Error(launchError);
+    }
     return { ...spawned, launchId };
   };
+  const agentGit = (args: string[], env?: Partial<NodeJS.ProcessEnv>) => realExec("git", args, agentWorktree!, {
+    ...agentEnv, GIT_AUTHOR_DATE: h.ports.now(), GIT_COMMITTER_DATE: h.ports.now(), ...env,
+  });
   // Agent Git commands and the controller share one deterministic clock.
   const git = async (cwd: string, ...args: string[]) => {
     const date = ["commit", "merge", "rebase", "am"].includes(args[0]!) ? h.ports.now() : undefined;
@@ -398,7 +421,7 @@ async function realWorktreeLane(name: string, stages: unknown[], publication?: "
   if (legacyReview) savePipelines([asStoredLegacyReviewLane(created.pipeline, created.convertedStages)]);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  return { root, origin, repo, base, h, git, id: created.pipeline.id, worktree: created.pipeline.worktreeDir };
+  return { root, origin, repo, base, h, git, agentGit, id: created.pipeline.id, worktree: created.pipeline.worktreeDir };
 }
 
 /** A successor lane created on an existing pull request branch: the branch is
@@ -437,7 +460,9 @@ async function successorOnPullRequestBranch(name: string, previousState: Pipelin
     older engine stored it. */
 async function create(ports: PipelinePorts, stages = RUN_STAGES as never, request: { publication?: "internal" | "remote-branch"; repoDir?: string } = {}) {
   savePipelines([]);
-  const result = await createPipelineFromRequest({ task: "Ship pipelines", spec: "AC1", repoDir: request.repoDir ?? "/repo", stages, src: "/codex/creator.jsonl", publication: "internal", ...request }, ports);
+  const cloudContext = Array.isArray(stages) && (stages as Array<{ runtime?: string }>).some(stage => stage.runtime === "codex-cloud" || stage.runtime === "claude-cloud")
+    ? { inputContext: { handoffDigest: "Preserve the accepted scope and validation plan." } } : {};
+  const result = await createPipelineFromRequest({ task: "Ship pipelines", spec: "AC1", ...cloudContext, repoDir: request.repoDir ?? "/repo", stages, src: "/codex/creator.jsonl", publication: "internal", ...request }, ports);
   if (!result.pipeline) throw new Error(result.error);
   if (!result.convertedStages?.length) return result.pipeline;
   const lane = asStoredLegacyReviewLane(result.pipeline, result.convertedStages);
@@ -537,14 +562,23 @@ function slowRemote(h: ReturnType<typeof harness>, options: { held?: boolean } =
    process holds for a moment (#2115), and a checkout the load killed at its
    bound (#2176): each is retried by the controller on a bounded backoff
    instead of parking the lane on its first sighting. */
-function provisionRetryClock(h: ReturnType<typeof harness>): { scheduled: number[]; advance: (ms: number) => void } {
+/** Provisioning arms its retries on the job clock (#4460). `scheduled` keeps
+    each armed delay; `advance` moves the wall clock and fires what is due. */
+function provisionRetryClock(h: ReturnType<typeof harness>): { scheduled: number[]; advance: (ms: number) => void; retryDelay: () => number | undefined } {
   const scheduled: number[] = [];
   let clock = Date.parse("2026-09-25T15:20:00.000Z");
   Object.assign(h.ports, {
     scheduleTick: (delayMs: number) => { scheduled.push(delayMs); },
     now: () => new Date(clock).toISOString(),
   });
-  return { scheduled, advance: (ms) => { clock += ms; } };
+  /* Since the bounded provisioning job (#4460) a lane's backoff is booked on
+     its record and woken by the job's own timer, never through scheduleTick:
+     read the booked delay from the record. */
+  const retryDelay = () => {
+    const job = loadPipelines()[0]?.provisioningJob;
+    return job?.status === "waiting" && job.retryAt !== undefined ? job.retryAt - clock : undefined;
+  };
+  return { scheduled, advance: (ms) => { clock += ms; }, retryDelay };
 }
 
 const DNS_FAILURE = "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\nfatal: Could not read from remote repository.";
@@ -970,10 +1004,6 @@ const usageLimitStage = (account?: string) => [{
   ...(account ? { account } : {}),
 }];
 
-const reviewPipeline = { task: "ship the widget", cursor: null, stages: [], runs: [] } as unknown as Parameters<typeof reviewNote>[0];
-const reviewStage = (prompt: string) => ({ id: "review", kind: "review-loop", prompt, next: null } as unknown as Parameters<typeof reviewNote>[1]);
-const noteOf = (result: ReturnType<typeof reviewNote>) => ("note" in result ? result.note : "");
-
 /* ── #353: persisted exactly-once relay, fail-edge cycles, set-edge editing ── */
 
 const CYCLE_STAGES = [
@@ -983,8 +1013,7 @@ const CYCLE_STAGES = [
 
 /* A spent review budget (#1868): N configured rounds mean N reviews and N+1
    builds. The last round's findings go to the fix stage once more, and that
-   fix's pass follows the reviewer's own pass edge. A terminal reviewer then
-   checks that final fix once (#3037). */
+   fix's pass follows the reviewer's own pass edge or completes the lane. */
 const BUDGET_STAGES = (onFail: Record<string, unknown>, critiqueNext: string | null = "ship") => [
   { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}} from {{prev.output}}", next: "critique" },
   { id: "critique", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Critique {{prev.output}}", next: critiqueNext, onFail },
@@ -1019,8 +1048,8 @@ async function failEveryCritique(h: ReturnType<typeof harness>, reviews: number,
 /* A spent review budget whose last fix wrote a NEW head, on an edge that asked
    for `stop-after-fix` (#1938, #2187): the lane ends in needs_review, never
    completed, and never takes the reviewer's pass edge for a head nobody
-   reviewed. The operator can accept that head explicitly. Under the default the lane completes
-   only after a terminal re-check (below). */
+   reviewed. The operator can accept that head explicitly. Under advance,
+   the lane instead follows the gate's pass edge or completes. */
 const STOP_AFTER_FIX = { onExhausted: "stop-after-fix" } as const;
 const REVIEW_HEADS = ["1".repeat(40), "2".repeat(40), "3".repeat(40), "4".repeat(40), "5".repeat(40), "6".repeat(40)];
 
@@ -1073,13 +1102,13 @@ async function driveWithController(
   h: ReturnType<typeof movingHeadHarness>,
   failing: ReadonlySet<string> | ((stageId: string, attempt: number) => boolean) = new Set(["critique"]),
   initialReviews = 0,
+  stopBeforeVerdict?: (stageId: string, attempt: number) => boolean,
 ): Promise<{ pipeline: Pipeline; reviews: number }> {
   const { FlowPipelineController } = await import("./controller");
   const answered: FileEntry[] = [];
   const controller = new FlowPipelineController({
     scan: async () => ({ files: [...answered], complete: true }),
     tickPipelines: (entries) => tickPipelines(entries, h.ports),
-    tickFlows: async () => ({ changed: false }),
     /* A clock at zero keeps the hourly archive sweep from moving the lane. */
     now: () => 0,
     publishHeartbeat: () => {},
@@ -1095,6 +1124,7 @@ async function driveWithController(
     const stageId = pipeline.cursor?.stageId;
     const attempt = stageId ? pipeline.runs.find((run) => run.stageId === stageId)?.attempts.at(-1) : undefined;
     if (!stageId || !attempt?.agentPath || seen.has(attempt.agentPath)) continue;
+    if (stopBeforeVerdict?.(stageId, attempt.n)) return { pipeline, reviews };
     seen.add(attempt.agentPath);
     if (typeof failing === "function" ? failing(stageId, attempt.n) : failing.has(stageId)) {
       reviews += 1;
@@ -1111,9 +1141,8 @@ async function driveWithController(
   throw new Error(`the controller left the lane ${loadPipelines()[0]!.state}`);
 }
 
-/** Reconstruct a legacy terminal cursor when absent. The current advance
-    policy creates it directly; recovery tests can use that durable cursor. */
-function seedLegacyTerminalRecheck(): void {
+/** Reconstruct the durable terminal re-check cursor written by older controllers. */
+function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptNumber?: number } = {}): void {
   const lane = loadPipelines()[0]!;
   if (lane.cursor?.activatedBy?.budgetRecheck) return;
   expect(lane.state).toBe("completed");
@@ -1127,6 +1156,20 @@ function seedLegacyTerminalRecheck(): void {
   if (lane.delivery) { lane.delivery.active = true; lane.delivery.publish = "enabled"; }
   lane.cursor = { stageId: gateId!, state: "pending", input: fix!.output,
     activatedBy: { stageId: fixRun!.stageId, attempt: fix!.n, edge: "pass", budgetRecheck: true } };
+  if (options.alreadyStarted) {
+    const reviewRun = lane.runs.find(run => run.stageId === gateId)!;
+    const prior = reviewRun.attempts.at(-1)!;
+    const attempt = structuredClone(prior);
+    attempt.n = options.attemptNumber ?? prior.n + 1;
+    attempt.state = "running";
+    attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
+    attempt.verdict = null;
+    attempt.completedAt = null;
+    attempt.report = undefined;
+    if (attempt.agentPath) attempt.agentPath = `${attempt.agentPath}.legacy-terminal-recheck`;
+    reviewRun.attempts.push(attempt);
+    lane.cursor.state = "running";
+  }
   savePipelines([lane]);
 }
 
@@ -1262,11 +1305,6 @@ function publishHarness(h: ReturnType<typeof harness>, options: { origin?: boole
     }
     return baseExec(command, args, cwd);
   };
-  const baseCreateFlow = h.ports.createFlow;
-  h.ports.createFlow = async (req, entries) => {
-    order.push("createFlow");
-    return await baseCreateFlow(req, entries);
-  };
   return {
     passedSha,
     order,
@@ -1307,7 +1345,7 @@ async function deliveryRefusalPark() {
   return { h, box, pipeline: parked, id: pipeline.id };
 }
 
-async function interruptedPublication() {
+async function interruptedPublication(beforeInterrupt?: (ports: PipelinePorts) => Promise<void>) {
   const h = harness();
   const box = publishHarness(h, { remoteReadFails: true });
   await create(h.ports, PUBLISH_STAGES as never, REMOTE_BRANCH);
@@ -1333,7 +1371,10 @@ async function interruptedPublication() {
   box.setRemoteReadFails(false);
   const { publishPipelineBranch } = await import("./git");
   await publishPipelineBranch(pipeline, async (command, args, cwd, env, options) => {
-    if (args[0] === "push") throw new Error("publisher interrupted during the remote write");
+    if (args[0] === "push") {
+      if (beforeInterrupt) await beforeInterrupt(h.ports);
+      throw new Error("publisher interrupted during the remote write");
+    }
     return await h.ports.exec(command, args, cwd, env, options);
   }, { acceptedSha: box.passedSha });
   return { h, box, pipeline: loadPipelines()[0]! };
@@ -1677,7 +1718,7 @@ async function stagedRecoveryHarness(
   const stages = spyOn(registry, "stageStructuredSpawn");
   const attempt = () => loadPipelines()[0]!.runs[0]!.attempts[0]!;
   const wake = async () => { clock += 61_000; await tickPipelines([], { ...h.ports }); };
-  return { h, registry, client, stages, attempt, wake, recover,
+  return { h, registry, client, stages, attempt, wake, recover, root,
     launchId: () => launchId, starts: () => starts, messages: () => messages, lookups,
     advance: (ms: number) => { clock += ms; }, failStatus: (n: number) => { statusFailures = n; } };
 }
@@ -1743,7 +1784,7 @@ function productionHostSeams(f: Awaited<ReturnType<typeof stagedRecoveryHarness>
 async function activationDrainFixture(afterPermit = false) {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  // Provisioning can dispatch the first stage in the same controller tick.
   process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
   let release!: () => void;
   let entered!: () => void;
@@ -1760,7 +1801,15 @@ async function activationDrainFixture(afterPermit = false) {
     return { launchId: "activation-launch", conversationId: "conversation_activation", sessionId: "activation-session", transcript: "/codex/activation.jsonl", paneId: null };
   };
   const ticking = tickPipelines([], h.ports);
-  await started;
+  try {
+    await Promise.race([started, ticking.then(() => {
+      throw new Error("controller tick completed before reaching the activation fixture");
+    })]);
+  } catch (error) {
+    release();
+    delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
+    throw error;
+  }
   return { h, release, ticking, calls: () => calls, launches: () => launches, id: loadPipelines()[0]!.id };
 }
 
@@ -1772,15 +1821,14 @@ function expectPipelineLeaseFree() {
 
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
-  await create(h.ports, stages);
+  const lane = await create(h.ports, stages);
+  const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
+  // Let admission persist its intent, then hold dispatch at that exact boundary.
+  h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
   await tickPipelines([], h.ports);
-  process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
-  let checks = 0;
-  h.ports.structuredDeliveryPublication = () => ++checks <= 2 ? "ready" : "unbound";
-  try { await tickPipelines([], h.ports); }
-  finally { delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; }
+  if (!reservation()) await tickPipelines([], h.ports);
+  expect(reservation()?.phase).toBe("reserved");
   h.ports.structuredDeliveryPublication = () => "ready";
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.activation?.phase).toBe("reserved");
   return h;
 }
 
@@ -1927,16 +1975,18 @@ function cutByRestart(h: ReturnType<typeof harness>, ports: PipelinePorts, attem
   });
 }
 
-/** A Claude stage whose host is a real row in a private registry: a launch
-    receipt, a live process the test owns, and the product's own persistence
-    binding writing that row. */
 async function idleStageHostFixture(h: ReturnType<typeof harness>) {
-  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
-  const { captureProcessIdentity } = await import("@/lib/processIdentity");
-  const { bindClaudeHostPersistence } = await import("@/lib/runtime/registry");
   await create(h.ports, [{ id: "build", kind: "run", engine: "claude", model: "fable", prompt: "Build", next: null }] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
+  return attachIdleStageHost(loadPipelines()[0]!);
+}
+
+/** Bind the running stage to a launch receipt and a live process owned by the test. */
+export async function attachIdleStageHost(lane: Pipeline) {
+  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const { bindClaudeHostPersistence } = await import("@/lib/runtime/registry");
   const directory = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "idle-stage-host-"));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
   const sessionId = crypto.randomUUID();
@@ -1957,8 +2007,7 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
     claimEpoch: 1, claimOwner, pendingAction: null,
   });
   if (settled.kind !== "settled") throw new Error("structured conversation was unavailable");
-  const lane = loadPipelines()[0]!;
-  const attempt = lane.runs[0]!.attempts[0]!;
+  const attempt = lane.runs[0]!.attempts.at(-1)!;
   attempt.paneId = null;
   attempt.conversationId = begun.receipt.conversationId;
   attempt.agentPath = transcriptPath;
@@ -2004,14 +2053,15 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
       ? fs.readFileSync(filename, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { event: string; source: string; key: string })
       : [];
   };
-  const target = { stageId: "build", attempt: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId,
+  const target = { stageId: lane.runs[0]!.stageId, attempt: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId,
     agentPath: transcriptPath, paneId: null };
   const snapshot = () => ({ runtime: { hostEpoch: 7 }, sessions: [
     { conversationId: begun.receipt.conversationId, host: "hosted", turn: "idle", attentionIds: [] },
   ] });
   return {
     registry, key, claimOwner, transcriptPath, attempt, host, child, hostPid: identity.pid, termination, signals, row, journal, target, snapshot,
-    bind: (cursorDebounceMs: number) => bindClaudeHostPersistence(registry, key, host as never, claimOwner, 1, "unhosted", { cursorDebounceMs }),
+    bind: (cursorDebounceMs: number, onCheckpoint?: (entry: import("@/lib/agent/registry").AgentRegistryEntry) => void) =>
+      bindClaudeHostPersistence(registry, key, host as never, claimOwner, 1, "unhosted", { cursorDebounceMs, onCheckpoint }),
     end: async () => {
       setAgentRegistryForTests(null);
       await stopFixtureProcess(child);
@@ -2238,6 +2288,7 @@ async function publicationInterruptedReview(access: "read-only" | "read-write", 
   const run = pipeline.runs.find((item) => item.stageId === "review")!;
   const attempt = {
     ...structuredClone(pipeline.runs[0]!.attempts[0]!), n: 2,
+    accounting: { ...pipeline.runs[0]!.attempts[0]!.accounting!, repeatReason: "unknown" },
     state: parked ? "needs_decision" : "pending", effectiveRole: stage.effectiveRole,
     launchId: parked ? "launch-publication-cut" : null,
     conversationId: parked ? "conversation_publication_cut" : null,
@@ -2278,5 +2329,5 @@ async function publicationInterruptedReview(access: "read-only" | "read-write", 
   });
   return { h, box, callIds, claims, stops, evidence, advance };
 }
-export { stopFixtureProcess, afterAll, expect, spyOn, test, crypto, spawn, spawnSync, fs, net, os, path, monitorEventLoopDelay, Database, laneMovedAt, activeDrain, DRAIN_LEASE_MS, initialAuto, writeAuto, initialCheck, SelfUpdateService, idleCheck, idleUpdate, stoppedProcess, endRestartGate, restartGateFile, ACCOUNT_STORE_BUSY_MESSAGE, AccountMutationBusyError, accountManager, AccountAuthenticationRequiredError, ProjectAccountRefusedError, selectProjectAccount, CONTROLLER_ARTIFACT_GIT_PATHS, realExec, worktreeDiskWait, engineModule, IDLE_TURN_QUIET_MS, interruptedTurnRecoveryParkDetail, adoptAttempt, defaultPipelinePorts, ensureTaskPipelineForAssignment, rawPatchPipeline, pipelineAttemptTargetForSource, pipelineClaudePermissionMode, reconcileEmbeddedReviewFlows, reviewNote, setPipelineDismissal, terminalFlowStageVerdict, tickPipelines, verdictRoutesAsFail, AgentRegistry, setAgentRegistryForTests, newRound, setRelayDeliveryForTest, tickFlow, saveFlows, isRecoverableLegacyRelayFailurePause, MAX_FLOW_NOTE_LENGTH, rawCreatePipelineFromRequest, createPipelineFromRequest, registerPipelineTick, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision, durableStageTurnEvidence, projectPipelineEvents, edgeRoundsUsed, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeMaxRounds, failEdgeRoundsUsed, pipelineCompletedUnreviewed, loadTasks, saveTasks, asStoredLegacyReviewLane, interruptionObligationDirectory, interruptionObligationStore, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, finishReported, realWorktreeLane, successorOnPullRequestBranch, create, exhaustVerdictRecovery, withRuntimeSnapshot, boardTask, SLOW_FETCH_MS, FETCHED_SHA, slowRemote, provisionRetryClock, DNS_FAILURE, realProvisioningRepo, DEPLOY_WINDOW_MS, forbiddenSleep, frozenWallClock, HISTORICAL_VERDICT_MISS, DEPLOY_CUT_HOLD, READ_ONLY_RERUN, deployCutObligations, structuredLatest, reviewParkedAfterRestart, STAGE_HEAD, PASS_TEXT, makeStructuredAttempt, stalledEntry, countDurableReads, pinStageHead, runningStructuredStage, SSH_CONNECT_TIMEOUT, approvedReviewAwaitingRemote, networkDown, NO_CODE_TEST_STAGES, persistedCommittingReview, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, SPARE_ACCOUNT_LABEL, stageTranscript, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, providerQuotaRecord, stampPipelinePrompt, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage, reviewPipeline, reviewStage, noteOf, CYCLE_STAGES, BUDGET_STAGES, failEveryCritique, STOP_AFTER_FIX, REVIEW_HEADS, movingHeadHarness, critiqueRound, buildRound, continueReview, movingHead, acceptHead, driveWithController, seedLegacyTerminalRecheck, driveLegacyTerminalRecheck, CONVERTED_REVIEWER_EDGE, expectConvertedReview, REVIEW_LOOP_STAGE, BUILD_ONLY, publishHarness, PUBLISH_STAGES, deliveryRefusalPark, interruptedPublication, SKIP_STAGES, FAIL_EDGE_STAGES, HOST_UNAVAILABLE, failedReceipt, UNVERIFIED_DELIVERY, reviewFlowPausedOnUnscannedImplementer, REVIEWER_BUSY, reviewFlowEndedOnBusyAccount, interruptedSpawnAttempt, legacySpawnAttempt, stageDigest, buildStageOf, REVIEW_FINDING_BLOCK, flowWithFindings, parkedReviewStage, stagedRecoveryHarness, aliveStagedLaunch, stageHostChild, productionHostSeams, activationDrainFixture, expectPipelineLeaseFree, reserveActivationOnly, expectPipelineLeaseAbsent, frozenSurvivorStartup, restartCutStage, cutByRestart, idleStageHostFixture, runtimeReleaseOf, SILENT_RUN, attemptThatWorkedOnAfterRestart, stageWhoseStopMovesTheTranscript, recoveryReport, expectProviderParkAt, providerRecoveryHarness, parkedAccountCases, parkedAccountHarness, BASE_NOTIFICATION_CANCELLATIONS, SAVED_NOTIFICATION_SCENARIOS, cutChainKit, CHAIN_RESET, otherKindCut, largeToolResult, PREPUBLICATION_INTERRUPTION, publicationInterruptedReview };
-export type { CreateFlowRequest, Flow, BoardTask, FileEntry, ServiceDeps, Snapshot, LauncherRecord, AgentRegistryType, DurableQuotaObservation, PipelinePorts, Pipeline, PipelineStageStopResult, StageTurnEvidence, HostState };
+export { stopFixtureProcess, afterAll, expect, spyOn, test, crypto, spawn, spawnSync, fs, net, os, path, monitorEventLoopDelay, Database, laneMovedAt, activeDrain, DRAIN_LEASE_MS, initialAuto, writeAuto, initialCheck, SelfUpdateService, idleCheck, idleUpdate, stoppedProcess, endRestartGate, restartGateFile, ACCOUNT_STORE_BUSY_MESSAGE, AccountMutationBusyError, accountManager, AccountAuthenticationRequiredError, ProjectAccountRefusedError, selectProjectAccount, CONTROLLER_ARTIFACT_GIT_PATHS, realExec, worktreeDiskWait, engineModule, IDLE_TURN_QUIET_MS, interruptedTurnRecoveryParkDetail, adoptAttempt, defaultPipelinePorts, ensureTaskPipelineForAssignment, rawPatchPipeline, pipelineAttemptTargetForSource, pipelineClaudePermissionMode, setPipelineDismissal, terminalFlowStageVerdict, tickPipelines, verdictRoutesAsFail, AgentRegistry, setAgentRegistryForTests, saveFlows, rawCreatePipelineFromRequest, createPipelineFromRequest, registerPipelineTick, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision, durableStageTurnEvidence, projectPipelineEvents, edgeRoundsUsed, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeMaxRounds, failEdgeRoundsUsed, pipelineCompletedUnreviewed, loadTasks, saveTasks, asStoredLegacyReviewLane, interruptionObligationDirectory, interruptionObligationStore, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, finishReported, realWorktreeLane, successorOnPullRequestBranch, create, exhaustVerdictRecovery, withRuntimeSnapshot, boardTask, SLOW_FETCH_MS, FETCHED_SHA, slowRemote, provisionRetryClock, DNS_FAILURE, realProvisioningRepo, DEPLOY_WINDOW_MS, forbiddenSleep, frozenWallClock, HISTORICAL_VERDICT_MISS, DEPLOY_CUT_HOLD, READ_ONLY_RERUN, deployCutObligations, structuredLatest, reviewParkedAfterRestart, STAGE_HEAD, PASS_TEXT, makeStructuredAttempt, stalledEntry, countDurableReads, pinStageHead, runningStructuredStage, SSH_CONNECT_TIMEOUT, approvedReviewAwaitingRemote, networkDown, NO_CODE_TEST_STAGES, persistedCommittingReview, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, SPARE_ACCOUNT_LABEL, stageTranscript, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, providerQuotaRecord, stampPipelinePrompt, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage, CYCLE_STAGES, BUDGET_STAGES, failEveryCritique, STOP_AFTER_FIX, REVIEW_HEADS, movingHeadHarness, critiqueRound, buildRound, continueReview, movingHead, acceptHead, driveWithController, seedLegacyTerminalRecheck, driveLegacyTerminalRecheck, CONVERTED_REVIEWER_EDGE, expectConvertedReview, REVIEW_LOOP_STAGE, BUILD_ONLY, publishHarness, PUBLISH_STAGES, deliveryRefusalPark, interruptedPublication, SKIP_STAGES, FAIL_EDGE_STAGES, HOST_UNAVAILABLE, failedReceipt, UNVERIFIED_DELIVERY, reviewFlowPausedOnUnscannedImplementer, REVIEWER_BUSY, reviewFlowEndedOnBusyAccount, interruptedSpawnAttempt, legacySpawnAttempt, stageDigest, buildStageOf, REVIEW_FINDING_BLOCK, flowWithFindings, parkedReviewStage, stagedRecoveryHarness, aliveStagedLaunch, stageHostChild, productionHostSeams, activationDrainFixture, expectPipelineLeaseFree, reserveActivationOnly, expectPipelineLeaseAbsent, frozenSurvivorStartup, restartCutStage, cutByRestart, idleStageHostFixture, runtimeReleaseOf, SILENT_RUN, attemptThatWorkedOnAfterRestart, stageWhoseStopMovesTheTranscript, recoveryReport, expectProviderParkAt, providerRecoveryHarness, parkedAccountCases, parkedAccountHarness, BASE_NOTIFICATION_CANCELLATIONS, SAVED_NOTIFICATION_SCENARIOS, cutChainKit, CHAIN_RESET, otherKindCut, largeToolResult, PREPUBLICATION_INTERRUPTION, publicationInterruptedReview };
+export type { Flow, BoardTask, FileEntry, ServiceDeps, Snapshot, LauncherRecord, AgentRegistryType, DurableQuotaObservation, PipelinePorts, Pipeline, PipelineStageStopResult, StageTurnEvidence, HostState };

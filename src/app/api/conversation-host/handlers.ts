@@ -1,40 +1,27 @@
+import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
+import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
+import { orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seats";
+import { deliverLegatusSeatMessage } from "./legatusSeatMessage";
 import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch";
 import { prepareMessageFiles } from "@/lib/longMessageFile";
 import type { MessageTextAttachment } from "@/lib/messageTextAttachment";
 /**
  * Resume or respawn a conversation's host, and deliver to it.
  *
- * Mounted twice: at `/api/conversation-host`, which says what this does, and at
- * the legacy `/api/tmux`, which does not. NO TMUX RUNS IN THE DELIVERY PATH —
- * a send goes to `deliverConversationMessage` / `enqueueStructuredMessage`,
- * which resolve the conversation's structured host and spawn the engine into
- * the host namespace through `nsenter` with privileges dropped. Anyone
- * debugging a session that will not start should look there and at the host
- * claim, not for a tmux server (#1301).
- *
- * Three branches here do still drive tmux, and each is still wired to a live
- * caller, so the word means something where it survives:
- *   - `GET ?attach=1` composes a `tmux attach-session` command for a legacy
- *     pane (`AttachTerminalDialog`, `resources/AttachControls`);
- *   - `POST {action:"kill-target"}` kills a legacy pane from the resource
- *     panel (`ResourcesFooter`);
- *   - `POST {action:"attach-terminal"}` opens a tmux window that tails a
- *     *structured* conversation's transcript — the host stays structured, only
- *     the viewer window is a pane (`materializeStructuredTerminal`).
- * Everything else on this route — sends, conversation actions, reconfigure —
- * is structured end to end.
+ * Mounted twice: at `/api/conversation-host` and at the older `/api/tmux`
+ * path that deployed clients still call. A send goes to
+ * `deliverConversationMessage` / `enqueueStructuredMessage`, which resolve the
+ * conversation's structured host; conversation actions and reconfigure go
+ * through the structured control channel. No terminal multiplexer is involved.
  */
 import { NextRequest, NextResponse } from "next/server";
 
 import type { ConversationMessage, DeliveryOutcome } from "@/lib/delivery";
-import type { ConversationActionResult } from "@/lib/conversation/actions";
+import { NO_STRUCTURED_HOST_CODE, NO_STRUCTURED_HOST_ERROR, type ConversationActionResult } from "@/lib/conversation/actions";
 import type { StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import type { AccountChoiceActor } from "@/lib/accounts/accountOverrides";
 import { callerConversationId, directOperatorActivityAuthority, operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
-import { reconfigurationFromBody } from "@/lib/agent/reconfigure";
-import { listFiles } from "@/lib/scanner";
-import { pathAllowed } from "@/lib/scanner/roots";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { API_CLIENT_ORIGIN, parseMessageOrigin } from "@/lib/runtime/messageOrigin";
@@ -42,13 +29,14 @@ import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMes
 import { teamMode } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import type { TeamActor } from "@/lib/team/contract";
+import { conversationAccountChoiceRefusal } from "@/lib/team/conversationAccountChoice";
 import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { agentRegistry } from "@/lib/agent/registry";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { deputyDeliveryRefusal } from "@/lib/orchestrator/deputies";
 import { admitOrchestratorRelay } from "@/lib/orchestrator/relay";
+import { markGuestOwnerHandoffAttempt } from "@/lib/externalRelay/ownerAuthority";
 import { runtimeReceiptForSend } from "@/lib/runtime/sendSettlement";
-import { materializeStructuredTerminal } from "@/lib/runtime/structuredTerminal";
 import { attachmentsAreOrphaned, structuredAttachmentOutcome, type AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import type { InboxFileAdmissionResult } from "@/lib/inboxFiles";
 import type { NativeAnswerInput } from "@/lib/conversation/nativeAnswer";
@@ -58,21 +46,10 @@ import {
   type ConversationHostDependencies,
 } from "./dependencies";
 import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
+import { noteConversationImages } from "@/lib/runtime/imageProjects";
 import { admitConversationMember } from "@/lib/team/authorship";
-
-interface TargetResponse {
-  target: string | null;
-}
-
-interface AttachResponse {
-  attach: { target: string; command: string; readOnlyCommand: string };
-  endpoint: { kind: "tmux-tmpdir"; tmuxTmpdir: string; socketName: "default"; socketPath: string };
-}
-
-interface AttachError {
-  error: string;
-  reason: "stale-pane" | "server-restarted" | "tmux-unavailable";
-}
+import { recordedLegatusDelivery, type PrototypeRoundRef } from "@/lib/prototypeReview/legatusDelivery";
+import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 interface SendResponse {
   ok: true;
@@ -93,33 +70,12 @@ interface SendResponse {
 
 type ConversationHostPostBody = SendResponse | ApiError | ConversationActionResult["body"];
 
-async function currentTranscriptHosts(dependencies: ConversationHostDependencies, files?: FileEntry[]) {
-  const entries = files ?? (await dependencies.completedFileScan()).snapshot.files;
-  return dependencies.readTranscriptHosts(true, entries);
-}
-
 function respond(outcome: DeliveryOutcome): NextResponse<SendResponse | ApiError | { ok: false; outcome: "failed"; error: string }> {
   if (!outcome.ok) {
     const { status, ...body } = outcome;
     return NextResponse.json(body, { status });
   }
   return NextResponse.json(outcome);
-}
-
-async function targetForRequest(
-  dependencies: ConversationHostDependencies,
-  pid: number | null,
-  filePath: string,
-): Promise<string | null> {
-  const files = (await dependencies.completedFileScan()).snapshot.files;
-  if (filePath) {
-    /* A supplied path names the conversation being addressed, and it is what
-       the workspace gate authorized. Its canonical host therefore wins over a
-       client-side pid, which may have been recycled for another session or
-       name a process the path never authorized. */
-    return pathAllowed(filePath) ? dependencies.canonicalTranscriptTarget(await currentTranscriptHosts(dependencies, files), filePath) : null;
-  }
-  return pid === null ? null : dependencies.resolveRequestedTmuxTarget(pid, files);
 }
 
 class OperatorActivityTargetConflictError extends Error {}
@@ -180,75 +136,50 @@ async function recordAuthorizedOperatorActivity(
   return { byOperator: true, conversationId: target.conversationId || fallbackEntry?.conversationId || "" };
 }
 
-function attachJson(body: AttachResponse | AttachError, status = 200): NextResponse<AttachResponse | AttachError> {
-  return NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
-}
-
-export async function conversationHostGET(req: NextRequest): Promise<NextResponse<TargetResponse | ApiError | AttachResponse | AttachError>> {
-  const dependencies = conversationHostDependencies();
-  const rejection = rejectCrossOrigin(req);
-  if (rejection) return rejection;
-  const pidRaw = req.nextUrl.searchParams.get("pid");
-  const filePath = req.nextUrl.searchParams.get("path") ?? "";
-  const resourceTarget = req.nextUrl.searchParams.get("target") ?? "";
-  if (req.nextUrl.searchParams.get("attach") === "1") {
-    if (Boolean(filePath) === Boolean(resourceTarget)) {
-      return attachJson({ error: "path or target is required", reason: "tmux-unavailable" }, 400);
-    }
-    let reference;
-    if (filePath) {
-      if (!pathAllowed(filePath)) return attachJson({ error: "invalid transcript path", reason: "tmux-unavailable" }, 400);
-      const host = (await currentTranscriptHosts(dependencies)).canonicalFor(filePath);
-      if (host === null) return attachJson({ error: "unknown transcript host", reason: "tmux-unavailable" }, 400);
-      reference = dependencies.captureTmuxAttachReference(host);
-    } else {
-      const host = dependencies.allowedKillTarget(resourceTarget);
-      if (host === null) return attachJson({ error: "unknown resource target", reason: "tmux-unavailable" }, 400);
-      reference = host;
-    }
-    const resolution = await dependencies.resolveTmuxAttach(reference, dependencies.tmuxEndpointDescriptor());
-    if (!resolution.ok) {
-      if (resolution.reason === "stale-pane") {
-        return attachJson({ reason: resolution.reason, error: "This pane changed or closed. Refresh and try again." }, 409);
-      }
-      if (resolution.reason === "server-restarted") {
-        return attachJson({ reason: resolution.reason, error: "The tmux server restarted. Refresh and try again." }, 409);
-      }
-      /* `AttachTerminalDialog` renders this server copy in preference to its own
-         `attach.unavailable`, so the correction had to reach here too: what is
-         unavailable is the tmux SERVER this attach needs, not an HTTP endpoint —
-         the route answered, which is how the operator got this string (#1301). */
-      return attachJson({ reason: resolution.reason, error: "The tmux server is unavailable. Refresh and try again." }, 503);
-    }
-    return attachJson({
-      attach: { target: resolution.target, command: resolution.command, readOnlyCommand: resolution.readOnlyCommand },
-      endpoint: resolution.endpoint,
-    });
-  }
-  const pid = Number(pidRaw);
-  const hasPid = Number.isInteger(pid) && pid > 0;
-  if (!hasPid && !filePath) {
-    return NextResponse.json({ error: "pid or path is required" }, { status: 400 });
-  }
-  try {
-    return NextResponse.json({ target: await targetForRequest(dependencies, hasPid ? pid : null, filePath) });
-  } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 409 });
-  }
-}
-
 export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>>;
 // HTTP mounts expose the one-argument signature; their framework context is
 // never an actor option. The explicit overload is for trusted in-process sends.
 export function conversationHostPOST(req: NextRequest): Promise<NextResponse<ConversationHostPostBody>>;
-export async function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
+export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
+  return handleConversationHostPOST(req, options?.actor);
+}
+
+function legatusDeliveryRefusal() {
+  return NextResponse.json({ code: "legatus_decision_delivery_refused",
+    error: "The recorded Legatus decision or its destination is unavailable.", admission: "refused" }, { status: 409 });
+}
+
+/** The saved decision fixes the author, recipient, message key and payload.
+ * Both HTTP mounts expose only conversationHostPOST. */
+export async function sendRecordedLegatusDecision(round: PrototypeRoundRef, clientMessageId: string): Promise<NextResponse<ConversationHostPostBody>> {
+  let saved: ReturnType<typeof recordedLegatusDelivery>;
+  try { saved = recordedLegatusDelivery(round, clientMessageId); }
+  catch { return legatusDeliveryRefusal(); }
+  const { origin, delivery: { text, conversationId } } = saved;
+  const guard = () => {
+    const current = recordedLegatusDelivery(round, clientMessageId);
+    if (current.origin.conversationId !== origin.conversationId
+      || current.delivery.conversationId !== conversationId || current.delivery.text !== text) {
+      throw Object.assign(new DeliveryAdmissionRefusedError("legatus_decision_delivery_refused"), {
+        message: "The recorded Legatus decision changed before delivery.",
+      });
+    }
+  };
+  const req = new NextRequest("http://localhost/api/conversation-host", {
+    method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+    body: JSON.stringify({ conversationId, clientMessageId, text, policy: "steer-or-queue" }),
+  });
+  return handleConversationHostPOST(req, undefined, { origin, guard });
+}
+
+async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamActor,
+  legatus?: { origin: ReturnType<typeof recordedLegatusDelivery>["origin"]; guard: () => void }): Promise<NextResponse<ConversationHostPostBody>> {
   const ingressAt = new Date().toISOString();
   const dependencies = conversationHostDependencies();
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   // Only an in-process caller can supply an actor. Next's route context and
   // JSON/header claims carry no actor authority. Recheck before dispatch too.
-  const trustedActor = options?.actor;
   const actorRejection = () => {
     if (!trustedActor) return null;
     try {
@@ -263,7 +194,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   // the synthetic request it built carries no session cookie.
   const inProcessPerson = trustedActor?.kind === "operator" || trustedActor?.kind === "member";
 
-  let body: { orchestratorRelayProject?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown };
+  let body: { orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown };
   try {
     body = (await req.json()) as {
       pid?: unknown;
@@ -275,9 +206,6 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
       image?: unknown;
       images?: unknown;
       action?: unknown;
-      key?: unknown;
-      label?: unknown;
-      question?: unknown;
       decision?: unknown;
       requestId?: unknown;
       answer?: unknown;
@@ -291,6 +219,11 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   } catch {
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
+
+  // The orchestrator endpoint already verified the original envelope before
+  // constructing its forwarded request and attaching the caller resolver.
+  if (body.orchestratorRelayProject === undefined && !acceptNativeRelayHandoff(req, body as Record<string, unknown>))
+    return NextResponse.json({ error: "native caller handoff is unavailable" }, { status: 403 });
 
   const voiceBinding = (body as { voiceDelegatus?: { sessionId?: unknown; proposalId?: unknown } }).voiceDelegatus;
   if (voiceBinding !== undefined && (body.orchestratorRelayProject === undefined || !voiceBinding
@@ -318,9 +251,9 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
       typeof body.text === "string" ? body.text : "",
       typeof body.clientMessageId === "string" ? body.clientMessageId : undefined,
       voiceBinding ? { sessionId: voiceBinding.sessionId as string, proposalId: voiceBinding.proposalId as string } : undefined,
-      inProcessPerson);
+      inProcessPerson, body.requesterRequestId);
     if (!admitted.ok) {
-      return NextResponse.json({ error: admitted.error, code: admitted.code, admission: "refused" }, { status: admitted.status });
+      return NextResponse.json({ error: admitted.error, code: admitted.code, ...(admitted.reason ? { reason: admitted.reason } : {}), admission: "refused" }, { status: admitted.status });
     }
     relay = admitted;
     if (body.conversationId !== admitted.recipient) {
@@ -340,33 +273,10 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
         ? NextResponse.json({ ...response, ok: true as const, outcome: "delivered" as const })
         : NextResponse.json({ ...response, ok: false, outcome: receipt.state, error: receipt.reason ?? "delivery failed", resend: receipt.resend }, { status: 409 });
     }
-  }
-
-  /* Resource-panel cleanup: kills an agent session's pane. Only targets from
-     the last /api/resources snapshot are accepted (server-held allowlist) —
-     an arbitrary client-named pane, e.g. the user's own work shell, is
-     refused. The kill addresses the stable `%N` pane id recorded in the
-     snapshot, verifies the pane still runs the snapshot's pane pid right
-     before killing, and consumes the target afterwards. Display coordinates
-     renumber as windows close (`renumber-windows on`), so a stale or
-     repeated POST aimed at coordinates could take down a different pane
-     than the one the panel showed. */
-  if (body.action === "kill-target") {
-    const target = typeof body.target === "string" ? body.target : "";
-    const ref = dependencies.allowedKillTarget(target);
-    if (ref === null) {
-      return NextResponse.json({ error: "unknown target — refresh the resource list" }, { status: 400 });
-    }
-    if ((await dependencies.panePidOf(ref.paneId)) !== ref.panePid) {
-      dependencies.consumeKillTarget(target);
-      return NextResponse.json({ error: "pane has changed — refresh the resource list" }, { status: 409 });
-    }
-    try {
-      await dependencies.killPane(ref.paneId);
-      dependencies.consumeKillTarget(target);
-      return NextResponse.json({ ok: true, target });
-    } catch (error) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+    if (relay.origin.role === "owner-relay" && relay.origin.conversationId
+      && !await markGuestOwnerHandoffAttempt(relay.origin.conversationId).catch(() => false)) {
+      return NextResponse.json({ error: "The relay handoff attempt could not be recorded.",
+        code: "relay_evidence_unavailable", admission: "refused" }, { status: 409 });
     }
   }
 
@@ -378,23 +288,15 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     return NextResponse.json({ error: "pid, path, or conversationId is required" }, { status: 400 });
   }
 
-  if (body.action === "attach-terminal") {
-    if (!filePath || !pathAllowed(filePath)) {
-      return NextResponse.json({ error: "valid transcript path is required" }, { status: 400 });
-    }
-    try {
-      const attached = await materializeStructuredTerminal(filePath);
-      return NextResponse.json({ ok: true, target: attached.target });
-    } catch (error) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 409 });
-    }
-  }
-
+  const hasAction = Object.prototype.hasOwnProperty.call(body, "action");
   const explicitAction = typeof body.action === "string" ? body.action : "";
+  if (hasAction && (!explicitAction || (explicitAction !== "reconfigure" && !dependencies.conversationActions.includes(explicitAction)))) {
+    return NextResponse.json({ error: "action must be a supported conversation action" }, { status: 400 });
+  }
   if (dependencies.conversationActions.includes(explicitAction)) {
     /* Answering an agent's question is a person acting: in team mode it
        needs a member, and the audit names them (sign-in-and-team §7.1). */
-    const answering = explicitAction === "dialog-key" || explicitAction === "permission" || explicitAction === "answer";
+    const answering = explicitAction === "permission" || explicitAction === "answer";
     const person = answering ? trustedActor ?? teamActor(req) : null;
     if (person) {
       const anonymous = refuseAnonymous(person);
@@ -436,9 +338,6 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
         ? { operationId: body.operationId.trim() }
         : {}),
       ...(explicitAction === "speed" ? { serviceTier: body.serviceTier } : {}),
-      key: typeof body.key === "string" ? body.key : "",
-      label: body.label,
-      question: body.question,
       ...(typeof body.decision === "string" ? { decision: body.decision } : {}),
       ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
       ...(explicitAction === "answer" && body.answer && typeof body.answer === "object" && !Array.isArray(body.answer)
@@ -452,8 +351,16 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
      An agent names itself by presenting its conversation capability; anything
      else is the operator, which is the same reading every operator-only gate in
      this codebase uses. */
-  const caller = callerConversationId(req);
+  let caller: string | null;
+  try { caller = nativeRelayConversation(req) ?? callerConversationId(req); }
+  catch { return NextResponse.json({ error: "native caller handoff is unavailable" }, { status: 403 }); }
   const actor: AccountChoiceActor = caller ? { kind: "agent", conversationId: caller } : { kind: "operator" };
+  /* A member picks from their project's account list. Checked before the
+     account is looked up, so an unlisted account is refused, not probed. */
+  if (explicitAction === "reconfigure" && typeof body.accountId === "string" && body.accountId.trim()) {
+    const refused = await conversationAccountChoiceRefusal(req, trustedActor, conversationId || filePath, body.accountId);
+    if (refused) return refused as NextResponse<ConversationHostPostBody>;
+  }
   const structuredControl = explicitAction === "reconfigure" && structuredHostsEnabled()
     ? await dependencies.dispatchStructuredControl({
         path: filePath,
@@ -472,18 +379,36 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     : null;
   if (structuredControl) return NextResponse.json(structuredControl.body, { status: structuredControl.status });
   if (body.action === "reconfigure") {
-    const file = (await listFiles()).find((item) => item.path === filePath);
-    if (!file || (file.engine !== "claude" && file.engine !== "codex")) {
-      return NextResponse.json({ error: "conversation is unavailable" }, { status: 403 });
+    return NextResponse.json({ ok: false, outcome: "failed", code: NO_STRUCTURED_HOST_CODE, error: NO_STRUCTURED_HOST_ERROR }, { status: 409 });
+  }
+
+  if (body.orchestratorRelayProject === undefined && caller && currentLegatusSeat(caller) && !hasAction) {
+    const registry = agentRegistry();
+    const byId = conversationId ? registry.conversation(conversationId as `conversation_${string}`) : null;
+    const byPath = filePath ? registry.conversationForPath(filePath) : null;
+    if (byId && byPath && byId.id !== byPath.id) return NextResponse.json({ error: "conflicting delivery targets" }, { status: 409 });
+    const pidEntry = !conversationId && !filePath && hasPid
+      ? operatorFallbackEntry((await dependencies.completedFileScan({ revalidate: false })).snapshot.files, { pid, hasPid, filePath, conversationId })
+      : undefined;
+    const target = byId?.id ?? byPath?.id ?? pidEntry?.conversationId
+      ?? (pidEntry?.path ? registry.conversationForPath(pidEntry.path)?.id : undefined) ?? conversationId;
+    const seat = target ? orchestratorSeatIdentityForConversation(target) : null;
+    if (seat) {
+      if (typeof body.text !== "string" || typeof body.clientMessageId !== "string"
+        || !body.clientMessageId.trim() || body.clientMessageId.length > 128
+        || body.image != null || (body.images != null && (!Array.isArray(body.images) || body.images.length))
+        || (body.files != null && (!Array.isArray(body.files) || body.files.length))) {
+        return NextResponse.json({ error: "a seat agenda message requires text and clientMessageId", admission: "refused" }, { status: 400 });
+      }
+      const result = await deliverLegatusSeatMessage(req, { conversationId: caller, project: seat.project, recipient: target,
+        clientMessageId: body.clientMessageId, text: body.text, urgent: false });
+      return result.ok ? NextResponse.json(result, { status: 202 }) : respond(result);
     }
-    const parsed = reconfigurationFromBody(file.engine, body);
-    if (!parsed.value) return NextResponse.json({ error: parsed.error ?? "invalid configuration" }, { status: 400 });
-    return respond(await dependencies.reconfigureConversation(filePath, parsed.value, { actor }));
   }
 
   /* A seat's deputy takes no message after its one ask (docs/design/ghost-seat.md
-     §4). The structured path refuses it too; this also covers the legacy
-     resume below, before any attachment is written. */
+     §4). The structured path refuses it too; this answers before any
+     attachment is written. */
   const deputyRefusal = deputyDeliveryRefusal({
     conversationId,
     path: filePath,
@@ -529,13 +454,13 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
      delivered. The member is stamped against the client message id the feed
      already joins every delivered record to, and only once the delivery
      below admitted this submission (`claimMessageAuthor`). */
-  const sender = trustedActor ?? teamActor(req);
+  const sender = legatus ? { kind: "agent" as const, conversationId: legatus.origin.conversationId } : trustedActor ?? teamActor(req);
   const anonymousSend = refuseAnonymous(sender);
   if (anonymousSend) return anonymousSend;
   const service = internalServiceClaim(req);
   /* Only the server's caller capability can name an agent. An ordinary client
      cannot turn its own message into another seat's by supplying `origin`. */
-  const origin = relay?.origin ?? (sender.kind === "agent"
+  const origin = legatus?.origin ?? relay?.origin ?? (sender.kind === "agent"
     ? (() => {
       try { return agentMessageOrigin(agentRegistry().readOnlySnapshot(), sender.conversationId,
         service.claim === "valid" && service.service === "mcp" ? requestedOrigin?.role : null); }
@@ -552,7 +477,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   const acceptedAt = new Date();
   let operatorAction: AuthorizedOperatorAction;
   try {
-    operatorAction = await recordAuthorizedOperatorActivity(
+    operatorAction = legatus ? { byOperator: false, conversationId } : await recordAuthorizedOperatorActivity(
       dependencies,
       req,
       operatorTarget,
@@ -631,13 +556,22 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     await releaseAttachments("refused");
     return NextResponse.json({ error: "conversation authority could not be recorded" }, { status: 503 });
   }
-  try { relay?.admissionGuard?.(); }
+  await noteConversationImages(authoredConversation || filePath, images);
+  // The failed condition behind the stable relay refusal code, when the
+  // guard is what refused; other refusals keep their own code untouched.
+  const relayRefusalReason = (code: unknown) => {
+    const reason = code === "orchestrator_relay_refused" ? relay?.refusalReason?.() : undefined;
+    return reason ? { reason } : {};
+  };
+  const admissionGuard = legatus?.guard ?? relay?.admissionGuard;
+  try { admissionGuard?.(); }
   catch {
     await releaseAttachments("refused");
-    return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
+    if (legatus) return legatusDeliveryRefusal();
+    return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
   }
   const selected = await dispatchConversationMessage({
-    ...(relay?.admissionGuard ? { admissionGuard: relay.admissionGuard, recoveryAuthorityGuard: relay.admissionGuard } : {}),
+    ...(admissionGuard ? { admissionGuard, recoveryAuthorityGuard: admissionGuard } : {}),
     path: filePath,
     ...(conversationId ? { conversationId } : {}),
     ...(typeof body.clientMessageId === "string" ? { clientMessageId: body.clientMessageId.slice(0, 128) } : {}),
@@ -649,7 +583,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     images,
     ...(origin ? { origin } : {}),
   } satisfies StructuredMessageRequest, {
-    ...(relay?.admissionGuard ? { admissionGuard: relay.admissionGuard, recoveryAuthorityGuard: relay.admissionGuard } : {}),
+    ...(admissionGuard ? { admissionGuard, recoveryAuthorityGuard: admissionGuard } : {}),
     pid: hasPid ? pid : null,
     path: filePath,
     ...(conversationId ? { conversationId } : {}),
@@ -660,15 +594,15 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     ...(origin ? { origin } : {}),
     // The "on resume" profile (issue #241 §4): honored only when this send
     // reopens a finished conversation; a live pane ignores it.
-    ...(typeof body.model === "string" ? { resumeModel: body.model } : {}),
-    ...(typeof body.effort === "string" ? { resumeEffort: body.effort } : {}),
-    ...(typeof body.fast === "boolean" ? { resumeFast: body.fast } : {}),
   } satisfies ConversationMessage, {
     structured: request => structuredEnabled ? dependencies.enqueueStructuredMessage(request) : Promise.resolve(null),
     legacy: async (request): Promise<DeliveryOutcome | NextResponse<ApiError>> => {
       const revoked = actorRejection();
-      try { relay?.admissionGuard?.(); }
-      catch { return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 }); }
+      try { admissionGuard?.(); }
+      catch {
+        if (legatus) return legatusDeliveryRefusal();
+        return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
+      }
       return revoked ?? dependencies.deliverConversationMessage(request);
     },
   });
@@ -678,7 +612,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     await releaseAttachments(structuredAttachmentOutcome(structured));
     if (structured.ok) settleMessageAuthor(authorClaim);
     const { status, ...response } = structured.ok ? { ...structured, status: 200 } : structured;
-    return NextResponse.json({ ...response, ...attachmentField() }, { status });
+    return NextResponse.json({ ...response, ...(structured.ok ? {} : relayRefusalReason(structured.code)), ...attachmentField() }, { status });
   }
   const outcome = selected.result;
   if (outcome instanceof NextResponse) return outcome;
@@ -688,7 +622,10 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   await releaseAttachments(outcome.ok
     ? "accepted"
     : outcome.actuation === "started" ? "uncertain" : "refused");
-  if (!outcome.ok) return respond(outcome);
+  if (!outcome.ok) {
+    const { status, ...failure } = outcome;
+    return NextResponse.json({ ...failure, ...relayRefusalReason(failure.code) }, { status });
+  }
   settleMessageAuthor(authorClaim);
   return NextResponse.json({ ...outcome, ...attachmentField() });
 }
