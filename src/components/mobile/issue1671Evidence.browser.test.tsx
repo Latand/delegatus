@@ -21,7 +21,7 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
 import { firedSentence } from "@/lib/voiceCompanion/timerWords";
-import { captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype } from "@/components/kanban/issue1695BrowserHarness";
+import { captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
 import { playPath, recordDrag } from "@/components/kanban/dragFrameMeter";
 import { measureStageChain, stageChainFailures, type StageChainLane } from "@/components/pipelines/stageChainMeasure";
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
@@ -4746,9 +4746,8 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
 }, 600_000);
 
 /*
- * The chat row's posting switch: one tap allows a chat with no alias under
- * the one its title suggests; an alias typed into a chat that suggests none
- * rides with the tap on the switch; and a rename of an allowed chat followed
+ * The chat row's posting switch: one tap allows a chat with no alias and the
+ * server names it, whatever its title; and a rename of an allowed chat followed
  * by switching it off is one save. The field's blur between them used to
  * save first, disable the switch, and swallow the tap. Each case must end on
  * the switch's new state after exactly one POST, by touch on the phone and by
@@ -4757,7 +4756,7 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram bot switch"
  */
-browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides with the tap", async () => {
+browserTest("telegram bot switch: one tap allows a chat without an alias", async () => {
   fs.mkdirSync(BOT_OUT, { recursive: true });
   fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
   const { base, stop } = await serveFixture();
@@ -4769,8 +4768,8 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
     { name: "desktop-1440", viewport: { width: 1_440, height: 900 }, phone: false },
   ];
   const steps = [
-    { scene: "typed", title: "Реліз", fill: "release", expect: { chatId: "-1000000000505", alias: "release", postAllowed: true } },
-    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "person-a", postAllowed: true } },
+    { scene: "typed", title: "Реліз", fill: null, expect: { chatId: "-1000000000505", alias: "", postAllowed: true } },
+    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "", postAllowed: true } },
     { scene: "chats", title: "Team Reports", fill: "team-weekly", expect: { chatId: "-1000000000101", alias: "team-weekly", postAllowed: false } },
   ] as const;
   try {
@@ -4782,7 +4781,7 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
           const page = await context.newPage();
           await page.goto(`${base}/?bot=${step.scene}`);
           await openTelegramPanel(page, surface.phone);
-          const field = page.locator(`input[aria-label="Alias agents use: ${step.title}"]`);
+          const field = page.locator(`input[aria-label="Chat name for agents (optional): ${step.title}"]`);
           const toggle = page.locator(`[role="switch"][aria-label="Agents may post: ${step.title}"]`);
           if (step.fill !== null) await field.fill(step.fill);
           if (surface.phone) await toggle.tap();
@@ -6994,6 +6993,147 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
 }, 600_000);
 
 /*
+ * Each group row in the seat's Reports picker carries its chat's Telegram
+ * photo (`ChatAvatar` over `GET /api/telegram/bot/avatar`), and a chat without
+ * one its first letter on a colour its key picks. The fixture server answers
+ * the avatar route itself, after a delay so the loading state is measured:
+ * `team-reports` with a synthetic image, `atlas-design-release` with the
+ * placeholder signal. At 1440 and 390 (touch), light and dark, en and uk.
+ * Gated: the photo decodes and fills a round box, the placeholder shows its
+ * letter with no image element left, both boxes are the row's fixed size
+ * (28 px, 32 px on the phone) and centred on the row, the avatar sits between
+ * the radio mark and the name, and no row moves while the photo lands.
+ *
+ *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+ *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram chat avatars"
+ *
+ * Frames go to `$LLV_TELEGRAM_AVATARS_OUT` (default
+ * `.artifacts/telegram-chat-avatars`), readings to
+ * `evidence/telegram-bot/chat-avatars.json`.
+ */
+browserTest("telegram chat avatars: the report picker's rows show the chat photo or its letter", async () => {
+  const sharp = (await import("sharp")).default;
+  const out = path.resolve(process.env.LLV_TELEGRAM_AVATARS_OUT ?? ".artifacts/telegram-chat-avatars");
+  fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
+  /* A synthetic picture: a gradient disc and two shapes, nothing taken from a real chat. */
+  const photo = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f766e"/><stop offset="1" stop-color="#6d28d9"/></linearGradient></defs>
+    <rect width="160" height="160" fill="url(#g)"/><circle cx="58" cy="62" r="26" fill="#fde68a"/><rect x="72" y="84" width="56" height="44" rx="10" fill="#f8fafc" opacity="0.9"/></svg>`)).jpeg({ quality: 90 }).toBuffer();
+  const avatarRequests: string[] = [];
+  const { base, stop } = await serveFixture({
+    "/api/telegram/bot/avatar": async (request: Request) => {
+      const chat = new URL(request.url).searchParams.get("chat") ?? "";
+      avatarRequests.push(chat);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      return chat === "team-reports"
+        ? new Response(new Uint8Array(photo), { headers: { "content-type": "image/jpeg", "cache-control": "no-store", "x-delegatus-avatar": "photo" } })
+        : Response.json({ avatar: "placeholder", reason: "none" }, { status: 404, headers: { "cache-control": "no-store", "x-delegatus-avatar": "placeholder" } });
+    },
+  });
+  const browser = await launchChromium();
+  const results: unknown[] = [];
+  const failures: string[] = [];
+  const cases = [false, true].flatMap((phone) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({ phone, scheme, lang }))));
+  const readRows = (page: Page, body: string) => page.evaluate((body) => [...document.querySelectorAll<HTMLElement>(`${body} [data-seat-reports-chat]`)].map((row) => {
+    const avatar = row.querySelector<HTMLElement>("[data-chat-avatar]");
+    const rowRect = row.getBoundingClientRect();
+    const rect = avatar?.getBoundingClientRect();
+    const img = avatar?.querySelector("img") ?? null;
+    const radio = row.children[0]?.getBoundingClientRect();
+    const name = row.children[2]?.getBoundingClientRect();
+    const letter = avatar?.querySelector<HTMLElement>("[data-member-avatar]") ?? null;
+    return {
+      chat: row.dataset.seatReportsChat,
+      state: avatar?.dataset.chatAvatar ?? null,
+      row: { top: Math.round(rowRect.top * 10) / 10, height: Math.round(rowRect.height * 10) / 10, width: Math.round(rowRect.width) },
+      avatar: rect ? { width: rect.width, height: rect.height, radius: getComputedStyle(avatar!).borderRadius, centreOffset: Math.round(((rect.top + rect.height / 2) - (rowRect.top + rowRect.height / 2)) * 10) / 10 } : null,
+      order: radio && rect && name ? radio.right <= rect.left && rect.right <= name.left : false,
+      img: img ? { complete: img.complete, naturalWidth: img.naturalWidth, opacity: getComputedStyle(img).opacity, fit: getComputedStyle(img).objectFit } : null,
+      letter: letter ? { text: letter.textContent, background: getComputedStyle(letter).backgroundColor, ink: getComputedStyle(letter).color } : null,
+      name: (row.children[2] as HTMLElement | undefined)?.innerText ?? null,
+    };
+  }), body);
+  try {
+    for (const { phone, scheme, lang } of cases) {
+      const key = `${phone ? "phone-390" : "desktop-1440"}-${scheme}-${lang}`;
+      const viewport = phone ? { width: 390, height: 844 } : { width: 1_440, height: 900 };
+      const size = phone ? 32 : 28;
+      const context = await browser.newContext({ viewport, colorScheme: scheme, deviceScaleFactor: 2, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+      let page: Page | null = null;
+      try {
+        await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
+        page = await context.newPage();
+        const pageErrors: string[] = [];
+        page.on("pageerror", (error) => pageErrors.push(error.message));
+        await page.goto(`${base}/?kanban=1&bot=postonly`);
+        const body = phone ? "[data-testid=mobile-seat-reports-sheet] [data-seat-reports-body]" : "[data-seat-reports-popover]";
+        if (phone) {
+          await page.locator("[data-mobile2-seat-controls]").first().click({ timeout: 15_000 });
+          await page.waitForSelector('[data-mobile2-open="seat-reports"]', { timeout: 10_000 });
+          await pause(page, 600);
+          await page.locator('[data-mobile2-open="seat-reports"]').click({ timeout: 10_000 });
+        } else {
+          await page.waitForSelector("[data-seat-reports-chip]", { timeout: 15_000 });
+          await pause(page, 1_500);
+          for (let round = 0; round < 5 && await page.locator("[data-attention-toast-dismiss]").count(); round += 1) {
+            await page.locator("[data-attention-toast-dismiss]").first().click().catch(() => {});
+            await pause(page, 400);
+          }
+          await page.locator("[data-seat-reports-chip]").first().click({ timeout: 15_000 });
+        }
+        await page.waitForSelector(`${body} [data-seat-reports-switch]`, { timeout: 10_000 });
+        await page.locator(`${body} [data-seat-reports-switch]`).click();
+        await page.waitForSelector(`${body} [data-seat-reports-chat="team-reports"] [data-chat-avatar]`, { timeout: 10_000 });
+        const loading = await readRows(page, body);
+        await page.waitForSelector(`${body} [data-seat-reports-chat="team-reports"] [data-chat-avatar="photo"]`, { timeout: 10_000 });
+        await page.waitForSelector(`${body} [data-seat-reports-chat="atlas-design-release"] [data-chat-avatar="placeholder"]`, { timeout: 10_000 });
+        await pause(page, 300);
+        const settled = await readRows(page, body);
+        const surface = await page.locator(body).boundingBox();
+        if (phone || !surface) await page.screenshot({ path: path.join(out, `${key}.png`) });
+        else await page.screenshot({ path: path.join(out, `${key}.png`), clip: { x: Math.max(0, surface.x - 12), y: Math.max(0, surface.y - 12), width: surface.width + 24, height: surface.height + 24 } });
+        const own: string[] = [];
+        if (loading.length !== 2 || settled.length !== 2) own.push(`expected two group rows, read ${loading.length} then ${settled.length}`);
+        for (const row of loading) {
+          if (row.state === "loading" && !row.letter) own.push(`${row.chat}: no letter while the photo loads`);
+          if (row.state === "loading" && row.img && row.img.opacity !== "0") own.push(`${row.chat}: the unloaded image is visible`);
+        }
+        const team = settled.find((row) => row.chat === "team-reports");
+        const release = settled.find((row) => row.chat === "atlas-design-release");
+        if (!team?.img || team.img.naturalWidth <= 0 || !team.img.complete || team.img.opacity !== "1" || team.img.fit !== "cover") own.push(`the photo did not land: ${JSON.stringify(team?.img)}`);
+        if (team?.letter) own.push("the photo row still draws its letter");
+        if (!release || release.img || release.letter?.text !== "R") own.push(`the placeholder row reads ${JSON.stringify(release)}`);
+        for (const row of settled) {
+          if (!row.avatar || Math.abs(row.avatar.width - size) > 0.5 || Math.abs(row.avatar.height - size) > 0.5) own.push(`${row.chat}: avatar is ${JSON.stringify(row.avatar)}, expected ${size} px`);
+          if (row.avatar && row.avatar.radius !== "9999px" && row.avatar.radius !== "50%" && parseFloat(row.avatar.radius) < size / 2) own.push(`${row.chat}: avatar is not round (${row.avatar.radius})`);
+          if (row.avatar && Math.abs(row.avatar.centreOffset) > 1) own.push(`${row.chat}: avatar sits ${row.avatar.centreOffset} px off the row's centre`);
+          if (!row.order) own.push(`${row.chat}: avatar is not between the radio mark and the name`);
+          if (phone && row.row.height < 43.5) own.push(`${row.chat}: row is ${row.row.height} px tall on the phone`);
+          const before = loading.find((entry) => entry.chat === row.chat);
+          if (before && (before.row.top !== row.row.top || before.row.height !== row.row.height)) own.push(`${row.chat}: row moved while the photo landed ${JSON.stringify(before.row)} → ${JSON.stringify(row.row)}`);
+        }
+        if (pageErrors.length) own.push(`page errors ${pageErrors.join(" | ")}`);
+        failures.push(...own.map((label) => `${key}: ${label}`));
+        results.push({ key, viewport, scheme, lang, size, loading, settled });
+      } catch (error) {
+        failures.push(`${key}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        await page?.screenshot({ path: path.join(out, `${key}-failed.png`) }).catch(() => {});
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+    stop();
+  }
+  const requested = [...new Set(avatarRequests)].sort();
+  if (JSON.stringify(requested) !== JSON.stringify(["atlas-design-release", "team-reports"])) failures.push(`avatar requests named ${JSON.stringify(requested)}`);
+  fs.writeFileSync(path.join(BOT_EVIDENCE, "chat-avatars.json"), `${JSON.stringify({ results, requested, failures }, null, 2)}\n`);
+  if (failures.length) throw new Error(failures.join("\n"));
+}, 600_000);
+
+/*
  * The seat deputy's block on the phone (docs/design/ghost-seat.md §6.4): the
  * production `LogFeed` of a seat over
  * `src/components/conversation/deputyBlockEvidence.fixture.tsx`, at 390 px on
@@ -7485,12 +7625,6 @@ describe("fast TTS header", () => {
     const browser = await launchChromium();
     try { await captureReadAloudVoiceMenu(browser, true); } finally { await browser.close(); }
   }, 600_000);
-
-  browserTest("Fish Audio read-aloud menu models in both locales and free, paid and ended states", async () => {
-    const { captureFishAudioMenu } = await import("@/components/kanban/issue1695BrowserHarness");
-    const browser = await launchChromium();
-    try { await captureFishAudioMenu(browser, true); } finally { await browser.close(); }
-  }, 180_000);
 
   browserTest("phone header renders idle, loading and playing and shares row Stop", async () => {
     const { captureFastTtsHeaders } = await import("@/components/kanban/issue1695BrowserHarness");
@@ -8920,6 +9054,142 @@ describe("Legatus «Answered for you» on the phone", () => {
           if (reading.actions.some((height) => height < 44)) fail(`a row action under 44 px ${JSON.stringify(reading.actions)}`);
           if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
           await page.screenshot({ path: path.join(out, `${name}.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
+describe("Legatus answer timer on the phone", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 6, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&timer=<state>&scenario=forms&forms=4`
+   * at 390, 475 and 560 px, uk and en, light and dark, under reduced motion, and
+   * `soon` (Legatus's own form at 4 minutes, danger) again where motion is allowed.
+   * Three frames a case: the card's «Needs you» action with its count and, while a
+   * timer runs, the nearest deadline as its ring and time (`<name>-action.png`),
+   * the timer row on the open form in the Legatus column (`<name>.png`), and the
+   * list with that form folded (`<name>-folded.png`). Readings: the action's
+   * label, count and deadline keep one line; the defining element is whole on
+   * screen once scrolled to; every line of the row is whole inside the column;
+   * the timer's buttons are 44 px tall; every folded title is whole beside its
+   * chip; only a danger ring pulses, and only where motion is allowed. Frames go
+   * to `$LLV_EVIDENCE_DIR/legatus-screen/timer/phone/` with `readings-phone.json`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "answer timer"
+   */
+  browserTest("the answer timer under the Legatus card, every state", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "timer", "phone");
+    const bundle = path.resolve(".artifacts/legatus-timer-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const states = [["running", "[data-timer-row='running'] [data-timer-left]", "accent"], ["soon", "[data-timer-row='running'] [data-timer-left]", "danger"],
+      ["calm", "[data-timer-row='running'] [data-timer-left]", "accent"], ["twelve", "[data-timer-row='running'] [data-timer-left]", "warning"],
+      ["extended", "[data-timer-row='running'] [data-timer-extended]", "accent"],
+      ["cancelled", "[data-timer-row='cancelled'] [data-timer-action='restore']", null], ["operator-only", "[data-timer-row='operator-only']", null]] as const;
+    try {
+      for (const [state, defining, tone] of states) for (const motion of (state === "soon" ? ["reduce", "no-preference"] : ["reduce"]) as Array<"reduce" | "no-preference">)
+        for (const width of [390, 475, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-timer-${state}${motion === "reduce" ? "" : "-motion"}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: motion, locale: lang === "uk" ? "uk-UA" : "en-GB" });
+        try {
+          const page = await context.newPage();
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.goto(`${server.base}?lang=${lang}&legatus=normal&timer=${state}&scenario=forms&forms=4`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector(`[data-legatus-screen] [data-legatus-column] ${defining}`, { timeout: 20_000 });
+          await page.locator("[data-legatus-needs-action]").first().evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const action = await page.evaluate(() => {
+            const needs = document.querySelector<HTMLElement>("[data-legatus-needs-action]");
+            const box = needs?.getBoundingClientRect();
+            const card = needs?.closest<HTMLElement>("[data-mobile2-seat-card]")?.getBoundingClientRect();
+            return { count: needs?.getAttribute("data-legatus-needs-action") ?? null, nearest: needs?.querySelector("[data-timer-nearest]")?.getAttribute("data-timer-nearest") ?? null,
+              nearestText: needs?.querySelector("[data-timer-nearest]")?.textContent?.trim() ?? null,
+              badge: needs?.querySelector("span.rounded-full")?.textContent?.trim() ?? null,
+              insideCard: Boolean(box && card && box.left >= card.left - 0.5 && box.right <= card.right + 0.5) };
+          });
+          const label = await page.evaluate(readOneLine, "[data-legatus-needs-label]");
+          const actionLine = await page.evaluate(readOneLine, "[data-legatus-needs-action]");
+          await page.screenshot({ path: path.join(out, `${name}-action.png`) });
+          await page.locator(`[data-legatus-column] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const column = document.querySelector<HTMLElement>("[data-legatus-column]")!;
+            const frame = column.getBoundingClientRect();
+            const row = column.querySelector<HTMLElement>("[data-timer-row]");
+            const target = column.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            const cut = [...(row?.querySelectorAll<HTMLElement>("p, span, button") ?? [])].filter((node) => node.children.length === 0 && node.textContent?.trim())
+              .filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5)).map((node) => node.textContent ?? "");
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= (bar?.bottom ?? 0) && box.bottom <= innerHeight),
+              ring: row?.querySelector("[data-timer-ring]")?.getAttribute("data-timer-ring") ?? null,
+              chips: [...column.querySelectorAll<HTMLElement>("[data-decision-row] [data-timer-chip]")].map((chip) => chip.textContent?.trim() ?? ""),
+              actions: [...(row?.querySelectorAll<HTMLElement>("button") ?? [])].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut,
+            };
+          }, defining);
+          readings[name] = { ...reading, action, label, actionLine };
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on screen`);
+          if (tone && reading.ring !== tone) fail(`the ring reads ${reading.ring}, not ${tone}`);
+          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnlyShort")) fail(`«${reading.text}» is not the operator-only mark`);
+          if (reading.actions.some((height) => height < 44)) fail(`a timer action under 44 px ${JSON.stringify(reading.actions)}`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          if (action.count === null || action.count === "0") fail("the «Needs you» action lost its count");
+          if (tone && action.nearest === null) fail("the «Needs you» action carries no nearest deadline");
+          if (action.badge !== action.count) fail(`the action's badge reads «${action.badge}», its count ${action.count}`);
+          if (label?.text !== translate(lang, "decisions.tab")) fail(`the action's label reads «${label?.text}»`);
+          if (!label?.oneLine) fail(`«${label?.text}» wraps on the «Needs you» action`);
+          if (!actionLine?.oneLine || !actionLine.inView || !action.insideCard) fail(`the «Needs you» action «${actionLine?.text}» does not keep one line inside the card`);
+          /* The deadline on the action is its ring and time alone, the folded chip's own words: the row has no room for «next deadline in». */
+          if (state === "soon" && action.nearestText !== translate(lang, "decisions.timer.min", { count: 4 })) fail(`the action's deadline reads «${action.nearestText}», not 4 min`);
+          if (state === "running" && action.nearestText !== translate(lang, "decisions.timer.min", { count: 22 })) fail(`the action's deadline reads «${action.nearestText}», not 22 min`);
+          if (state === "soon" && action.nearest !== "danger") fail(`the action's deadline reads ${action.nearest}, not danger`);
+          if (state === "cancelled" && !reading.chips.every((chip) => chip.includes(translate(lang, "decisions.timer.cancelledShort")))) fail(`a folded chip does not read «No deadline» ${JSON.stringify(reading.chips)}`);
+          if (state === "extended" && !reading.chips.every((chip) => chip.includes(translate(lang, "decisions.timer.extendedShort")))) fail(`a folded chip does not read «extended» ${JSON.stringify(reading.chips)}`);
+          if (!tone && action.nearest !== null) fail(`the «Needs you» action names a deadline for a ${state} timer`);
+          const pulsing = await page.evaluate(() => [...document.querySelectorAll<SVGElement>("[data-legatus-column] [data-timer-ring], [data-legatus-needs-action] [data-timer-ring]")]
+            .filter((ring) => getComputedStyle(ring).animationName !== "none").map((ring) => ring.getAttribute("data-timer-ring")));
+          (readings[name] as Record<string, unknown>).pulsing = pulsing;
+          if (motion === "reduce" && pulsing.length) fail(`a ring moves under reduced motion ${JSON.stringify(pulsing)}`);
+          if (motion === "no-preference" && pulsing.some((ring) => ring !== "danger")) fail(`a ring other than the danger one pulses ${JSON.stringify(pulsing)}`);
+          if (motion === "no-preference" && !pulsing.includes("danger")) fail("the danger ring does not pulse where motion is allowed");
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+
+          /* The open form folds: every waiting form is its whole title and its chip, the danger one included. */
+          await page.locator("[data-legatus-column] [data-decision-collapse]").first().click();
+          await page.waitForSelector("[data-legatus-column] [data-decision-row] [data-timer-chip]", { timeout: 10_000 });
+          await page.locator("[data-legatus-column] [data-decision-list]").first().evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const folded = await page.evaluate(readTimerFoldedRows, "[data-legatus-column]");
+          (readings[name] as Record<string, unknown>).folded = folded;
+          if (folded.length < 3) fail(`${folded.length} folded rows carry a timer chip, not 3`);
+          for (const row of folded) {
+            if (!row.titleWhole || row.clipped) fail(`the folded title «${row.title}» is cut`);
+            if (!row.chipWhole) fail(`the chip «${row.chip}» of «${row.title}» is cut`);
+            if (row.overlap) fail(`the chip «${row.chip}» overlaps «${row.title}»`);
+            if (row.pulsing && (motion === "reduce" || row.tone !== "danger")) fail(`the ${row.tone} chip of «${row.title}» pulses under ${motion}`);
+          }
+          if (state === "soon" && !folded.some((row) => row.tone === "danger")) fail(`no folded chip reads danger ${JSON.stringify(folded.map((row) => row.chip))}`);
+          await page.screenshot({ path: path.join(out, `${name}-folded.png`) });
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings-phone.json"), JSON.stringify(readings, null, 2) + "\n");

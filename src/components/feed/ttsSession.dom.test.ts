@@ -570,14 +570,13 @@ describe("PCM production client and route", () => {
     expect([...decoder.decode(new Uint8Array([0]))]).toEqual([1 / 32768]);
     decoder.finish(); decoder.decode(new Uint8Array([1])); expect(() => decoder.finish()).toThrow();
   });
-  test.each(["soniox", "fishaudio", "elevenlabs"])("%s: first audio precedes EOF, prefetch stays bounded, joins are contiguous and stop cancels", async (backend) => {
-    const clock = backend === "fishaudio" ? spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-14T00:00:00Z")) : null;
+  test.each(["soniox", "elevenlabs"])("%s: first audio precedes EOF, prefetch stays bounded, joins are contiguous and stop cancels", async (backend) => {
     const { PcmSession, clearPcmCache, pcmChunksCached, pcmVoice } = await import("./ttsPcmSession");
     const { POST } = await import("@/app/api/tts/route");
     const { NextRequest } = await import("next/server");
     clearPcmCache();
-    const envNames = ["LLV_TTS_BACKEND", backend === "soniox" ? "SONIOX_API_KEY" : backend === "elevenlabs" ? "ELEVENLABS_API_KEY" : "FISH_AUDIO_API_KEY"];
-    const voice = { id: backend, model: backend === "soniox" ? "tts-rt-v2" : backend === "elevenlabs" ? "eleven_v4_turbo" : "s2.1-pro-free", voice: backend === "soniox" ? "Adrian" : backend === "elevenlabs" ? "JBFqnCBsd6RMkjVDRZzb" : "default", language: backend === "soniox" ? "en" : "" };
+    const envNames = ["LLV_TTS_BACKEND", backend === "soniox" ? "SONIOX_API_KEY" : "ELEVENLABS_API_KEY"];
+    const voice = { id: backend, model: backend === "soniox" ? "tts-rt-v2" : "eleven_v4_turbo", voice: backend === "soniox" ? "Adrian" : "JBFqnCBsd6RMkjVDRZzb", language: backend === "soniox" ? "en" : "" };
     const prior = envNames.map((name) => process.env[name]);
     process.env[envNames[0]!] = backend; process.env[envNames[1]!] = "fixture-key";
     const oldRaf = globalThis.requestAnimationFrame, oldCancel = globalThis.cancelAnimationFrame;
@@ -632,7 +631,6 @@ describe("PCM production client and route", () => {
       session.stop(); globalThis.requestAnimationFrame = oldRaf; globalThis.cancelAnimationFrame = oldCancel;
       envNames.forEach((name, i) => { if (prior[i] === undefined) delete process.env[name]; else process.env[name] = prior[i]; });
       clearPcmCache();
-      clock?.mockRestore();
     }
   });
   test("language and output geometry participate in cache identity", () => {
@@ -654,24 +652,24 @@ test("PCM busy backoff is abortable and permanent refusals do not retry", async 
 });
 
 
-test("PCM accepts Fish Audio without a language and retains localized refusal codes", async () => {
+test("PCM accepts a provider without a language and retains localized refusal codes", async () => {
   const { requestPcm } = await import("./ttsPcmSession");
   let mode = "";
   globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
     mode = JSON.parse(String(init?.body)).mode;
-    return new Response(new Uint8Array([1, 0]), { headers: { "content-type": "audio/pcm", "x-tts-backend": "fishaudio", "x-tts-model": "s2.1-pro-free", "x-tts-voice": "default", "x-tts-encoding": "pcm_s16le", "x-tts-sample-rate": "24000", "x-tts-channels": "1" } });
+    return new Response(new Uint8Array([1, 0]), { headers: { "content-type": "audio/pcm", "x-tts-backend": "elevenlabs", "x-tts-model": "eleven_v4_turbo", "x-tts-voice": "JBFqnCBsd6RMkjVDRZzb", "x-tts-encoding": "pcm_s16le", "x-tts-sample-rate": "24000", "x-tts-channels": "1" } });
   }) as unknown as typeof fetch;
   const result = await requestPcm("Привіт", new AbortController().signal);
-  expect(mode).toBe("pcm"); expect(result.voice.id).toBe("fishaudio"); expect(result.voice.language).toBe("");
+  expect(mode).toBe("pcm"); expect(result.voice.id).toBe("elevenlabs"); expect(result.voice.language).toBe("");
   await result.body.cancel();
-  globalThis.fetch = mock(async () => Response.json({ error: "free refused", code: "fishaudio-free-refused" }, { status: 403 })) as unknown as typeof fetch;
+  globalThis.fetch = mock(async () => Response.json({ error: "voice refused", code: "voice-not-found", voice: "missing" }, { status: 422 })) as unknown as typeof fetch;
   try { await requestPcm("Hello", new AbortController().signal); throw new Error("expected refusal"); }
-  catch (error) { expect(error).toBeInstanceOf(TtsRequestError); expect((error as TtsRequestError).code).toBe("fishaudio-free-refused"); }
+  catch (error) { expect(error).toBeInstanceOf(TtsRequestError); expect((error as TtsRequestError).code).toBe("voice-not-found"); }
 });
 
 
-test("a stale legacy player retains the Fish Audio expiry code", async () => {
-  globalThis.fetch = mock(async () => Response.json({ error: "free period ended", code: "fishaudio-free-ended" }, { status: 410 })) as unknown as typeof fetch;
+test("a stale legacy player retains a refusal code", async () => {
+  globalThis.fetch = mock(async () => Response.json({ error: "voice refused", code: "voice-not-found", voice: "missing" }, { status: 422 })) as unknown as typeof fetch;
   try { await synthesizeChunk("Hello", new AbortController().signal); throw new Error("expected refusal"); }
-  catch (error) { expect(error).toBeInstanceOf(TtsRequestError); expect((error as TtsRequestError).code).toBe("fishaudio-free-ended"); }
+  catch (error) { expect(error).toBeInstanceOf(TtsRequestError); expect((error as TtsRequestError).code).toBe("voice-not-found"); }
 });

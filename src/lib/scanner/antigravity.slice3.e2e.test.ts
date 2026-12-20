@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, test } from "bun:test";
+import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 import { buildFeed, type Item } from "@/components/feed/parse";
 import { resourceWorkerRequestProblem } from "@/lib/resourceWorkerRequest";
@@ -172,6 +174,12 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 3 board/scanner
     process.env.TEMP = tempTmp;
 
     const allTrackedPids = new Set<number>();
+    // Each PID's start identity is captured when it is first seen; cleanup signals only those.
+    const trackedIdentities = new Map<number, ProcessIdentity>();
+    const trackPid = (pid: number) => {
+      allTrackedPids.add(pid);
+      if (!trackedIdentities.has(pid)) trackedIdentities.set(pid, captureProcessIdentity(pid));
+    };
     let host: import("@/lib/runtime/antigravityAcpHost").AntigravityAcpHost | null = null;
 
     try {
@@ -202,7 +210,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 3 board/scanner
 
       const initialHealth = await host.health();
       if (initialHealth.pid) {
-        for (const pid of collectDescendantPids(initialHealth.pid)) allTrackedPids.add(pid);
+        for (const pid of collectDescendantPids(initialHealth.pid)) trackPid(pid);
       }
 
       const transcriptPath = host.identity.path;
@@ -228,7 +236,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 3 board/scanner
             setTimeout(() => resolve({ done: true, value: undefined }), Math.max(100, deadline - Date.now()))),
         ]);
         const h = await host.health();
-        if (h.pid) for (const pid of collectDescendantPids(h.pid)) allTrackedPids.add(pid);
+        if (h.pid) for (const pid of collectDescendantPids(h.pid)) trackPid(pid);
         if (next.done || !next.value) {
           if (h.status === "idle" || h.status === "dead") break;
           continue;
@@ -243,7 +251,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 3 board/scanner
 
       const healthBeforeRelease = await host.health();
       if (healthBeforeRelease.pid) {
-        for (const pid of collectDescendantPids(healthBeforeRelease.pid)) allTrackedPids.add(pid);
+        for (const pid of collectDescendantPids(healthBeforeRelease.pid)) trackPid(pid);
       }
       await host.release();
       host = null;
@@ -353,9 +361,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 3 board/scanner
       if (host) {
         try { await host.release(); } catch { /* ignore */ }
       }
-      for (const pid of allTrackedPids) {
-        try { process.kill(pid, "SIGKILL"); } catch { /* exited */ }
-      }
+      for (const identity of trackedIdentities.values()) signalFixtureIdentity(identity, "SIGKILL");
       for (const [key, value] of Object.entries(savedEnv)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;

@@ -53,6 +53,10 @@ export interface AttentionCallerSources {
       change. Null when no capability is present or it resolves to nothing;
       the operator's own terminals are launched by nobody and carry none. */
   capabilityCallerConversationId?(): string | null;
+  /** The member behind an OAuth grant on the external MCP endpoint, when that
+      route made this call. Such a caller names no conversation and presents no
+      capability; the route verified the person. */
+  oauthMember?(): { memberId: string } | null;
 }
 
 export type AttentionCallerAuthority =
@@ -74,6 +78,10 @@ export type AttentionCallerAuthority =
  * native admission reason and the route to continue under a Delegatus host.
  */
 export function attentionCallerAuthority(sources: AttentionCallerSources): AttentionCallerAuthority {
+  /* A person acting through the external OAuth endpoint, as they act in the
+     UI: the operator's own authority with no conversation behind it. Their
+     workspace reach is applied by the workspace fence, never here. */
+  if (sources.oauthMember?.()) return { kind: "root", conversationId: null };
   const capabilityConversationId = sources.capabilityCallerConversationId?.() ?? null;
   if (sources.capabilityPresented?.() && !capabilityConversationId) {
     return { kind: "unidentified", admission: nativeCallerRefusal("capability-unresolved") };
