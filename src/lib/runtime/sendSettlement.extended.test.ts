@@ -2909,7 +2909,7 @@ test("a send fenced at its deadline behind an account switch names that switch a
         status: "failed",
         reason: `held behind account switch ${migration.operationId} to account target (${wait}, phase ${migration.phase} since ${migration.startedAt ?? migration.updatedAt}); the switch never released it, so nothing was sent`,
       },
-    };
+    } as const;
     const receipt = sendReceiptFor(active.registry.deliverySnapshotForOperation(held.command.operationId), held.command.operationId);
     expect({ state: receipt?.state, reason: receipt?.reason, resend: receipt?.resend, primaryFailure: receipt?.primaryFailure }).toEqual(named);
     active.registry.close();
