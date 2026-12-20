@@ -105,6 +105,8 @@ const inputMediaSchema = z.object({
   byte_size: z.number().int().positive().max(MAX_LARGE_MEDIA_FILE_BYTES).optional(), expires_at: time.optional(),
 }).strict();
 const claimMediaSchema = inputMediaSchema.extend({ byte_size: z.number().int().positive().safe().optional() });
+/** The serialized size one service message's structured fields may take. */
+export const MAX_SERVICE_FIELDS_CHARS = 4000;
 const mentionSchema = z.object({ author_key: id, offset: z.number().int().min(0).max(31999), length: z.number().int().min(1).max(128) }).strict();
 const messageSchema = z.object({
   id,
@@ -116,14 +118,22 @@ const messageSchema = z.object({
     tags: z.array(boundedString(32)).max(4).optional(),
   }),
   sent_at: time,
-  text: boundedString(20000),
+  // A Telegram service message (a gift, an award, a member joining) can carry
+  // no text at all; the row is kept with empty text rather than refused.
+  text: boundedString(20000).default(""),
   reply_to: id.nullable(),
   quote: z.object({
     text: boundedString(12000).refine(value => value.length > 0),
     position: z.number().min(0).refine(Number.isInteger).optional(),
   }).optional().catch(undefined),
   external_reply_context: boundedString(12000).optional().catch(undefined),
-  kind: z.literal("sticker").optional().catch(undefined),
+  // Kept as the service sent it: the model reads the kind, nothing here classifies it.
+  kind: boundedString(64).optional().catch(undefined),
+  // The structured fields of a Telegram service message, passed to the model
+  // as the service supplied them. An oversized or malformed value drops only
+  // this field, never the row.
+  service: z.record(z.string(), z.unknown()).refine(value => JSON.stringify(value).length <= MAX_SERVICE_FIELDS_CHARS)
+    .optional().catch(undefined),
   sticker_emoji: boundedString(128).optional(),
   sticker_format: z.enum(["webp", "tgs", "webm"]).optional(),
   media_description: boundedString(4000).optional(),

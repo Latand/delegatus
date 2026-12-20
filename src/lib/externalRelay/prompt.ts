@@ -37,6 +37,14 @@ export function promptConversationMessage(message: ConversationMessage, clock?: 
  * is that message requested, as its own message outside the JSON answer. */
 export type AnswerPromptOptions = { ownerSeatRouting?: "not_selected" | "unavailable"; progressNote?: boolean };
 
+/** The first step of every answer. The model decides from the conversation
+ * whether the message is meant for it; no code classifies who is addressed.
+ * `ignore` names the way this answer posts nothing, or null where it cannot. */
+export function addressingStep(ignore: string | null): string {
+  return "Before answering, decide whether this message is addressed to you. A name that belongs to another participant is not yours. Never adopt someone else's name, gender or persona; keep your own name and voice."
+    + (ignore ? ` If it is not for you, answer ${ignore}.` : "");
+}
+
 /** The answer text is the chat message itself; narration has no place in it. */
 const answerTextRule = " text is only the message the chat sees, never a note about your work.";
 const progressNoteRule = " Before the JSON answer, write one short line as its own message saying what you are about to do. The chat sees that line only as a progress note, so never repeat it in text.";
@@ -85,7 +93,7 @@ ${relayClockSection(clock)}
 <documents>\n${json(input.documents)}\n</documents>
 <conversation>\n${json(input.conversation.map(message => promptConversationMessage(message, clock)))}\n</conversation>
 <request>\n${json({ respond_to: input.respond_to, request_text: input.request_text })}\n</request>
-${context.map((section) => `${section}\n`).join("")}[Answer with one JSON object that matches the schema. ${actions} ${request.delivery === "guest" ? "reply_to is null." : "reply_to is an id from <conversation> or null."} ${caps.rich ? richAnswerInstructions(caps) : `Use at most ${caps.plainMax} characters.`}${answerTextRule}${options.progressNote ? progressNoteRule : ""}]`;
+${context.map((section) => `${section}\n`).join("")}[Answer with one JSON object that matches the schema. ${addressingStep(request.delivery === "guest" ? null : "\"ignore\"")} ${actions} ${request.delivery === "guest" ? "reply_to is null." : "reply_to is an id from <conversation> or null."} ${caps.rich ? richAnswerInstructions(caps) : `Use at most ${caps.plainMax} characters.`}${answerTextRule}${options.progressNote ? progressNoteRule : ""}]`;
 }
 
 // A chained turn rebuilds its static context separately from the round frame.

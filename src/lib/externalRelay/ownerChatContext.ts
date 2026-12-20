@@ -19,7 +19,9 @@ const cut = (text: string) => {
 
 function row(message: Message, ownerKey: string | undefined): Row | null {
   const said = message.text.trim() || message.media_description?.trim()
-    || (message.media?.length ? `[${[...new Set(message.media.map(media => media.kind))].join(", ")}]` : "");
+    || (message.media?.length ? `[${[...new Set(message.media.map(media => media.kind))].join(", ")}]` : "")
+    // A service message (a gift, an award) may carry only its kind and fields.
+    || (message.service || message.kind ? `[${message.kind ?? "service"}]${message.service ? ` ${JSON.stringify(message.service)}` : ""}` : "");
   if (!said) return null;
   const who = message.author.self ? "assistant" : message.author.key === ownerKey ? "owner" : message.author.name;
   return { message_id: message.id, author: who, text: cut(said) };

@@ -56,10 +56,30 @@ test("sticker rows retain optional details within the service limits", () => {
   for (const invalid of [{ sticker_emoji: "😀".repeat(129) }, { media_description: "😀".repeat(4001) }, { sticker_format: "gif" }])
     expect(parse({ ...sticker, ...invalid }).success).toBe(false);
   expect(parse(row).data?.input.conversation).toStrictEqual([row]);
+  // A kind this install does not know is kept for the agent to read, never classified away.
   const future = parse({ ...row, kind: "future" });
   expect(future.success).toBe(true);
-  expect(future.data?.input.conversation[0]?.kind).toBeUndefined();
-  expect(JSON.stringify(future.data?.input.conversation)).toBe(JSON.stringify(parse(row).data?.input.conversation));
+  expect(future.data?.input.conversation[0]?.kind).toBe("future");
+});
+
+test("a service message with no text keeps its row, its kind and its structured fields", () => {
+  const { text: _text, ...row } = sampleRequest.input.conversation[0];
+  const parse = (message: unknown) => requestSchema.safeParse({
+    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message, sampleRequest.input.conversation[0]] },
+  });
+  const service = { type: "gift", gift: { name: "Star", star_count: 50 }, from: "Member A", to: "Member B" };
+  const gift = { ...row, id: "gift", kind: "service", service };
+  const kept = parse(gift);
+  expect(kept.success).toBe(true);
+  expect(kept.data?.input.conversation[0]).toStrictEqual({ ...gift, text: "" });
+  // An oversized or malformed field set drops only that field, never the row or the request.
+  for (const malformed of [{ type: "gift", note: "x".repeat(4001) }, "gift", ["gift"], null]) {
+    const parsed = parse({ ...gift, service: malformed });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.input.conversation[0]).toStrictEqual({ ...row, id: "gift", kind: "service", text: "" });
+  }
+  // An overlong kind drops only the kind.
+  expect(parse({ ...gift, kind: "k".repeat(65) }).data?.input.conversation[0]).toStrictEqual({ ...row, id: "gift", service, text: "" });
 });
 
 test("reply metadata is optional and each malformed field is discarded independently", () => {

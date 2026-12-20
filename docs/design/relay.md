@@ -1121,7 +1121,7 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
     },
     "Message": {
       "type": "object",
-      "required": ["id", "author", "sent_at", "text", "reply_to"],
+      "required": ["id", "author", "sent_at", "reply_to"],
       "properties": {
         "id": { "$ref": "#/$defs/Id" },
         "author": {
@@ -1135,8 +1135,10 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
           }
         },
         "sent_at": { "$ref": "#/$defs/Time" },
-        "text": { "type": "string", "maxLength": 16000 },
-        "reply_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }
+        "text": { "type": "string", "maxLength": 16000, "default": "" },
+        "reply_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+        "kind": { "type": "string", "maxLength": 64 },
+        "service": { "type": "object", "description": "Structured fields of a platform service message; at most 4000 characters as JSON." }
       }
     },
 
@@ -1504,6 +1506,14 @@ What `Input` carries:
 | `respond_to` | the relay service | The id of the message that triggered the request, or null. |
 | `request_text` | the requester | An explicit instruction (for example the text after a command), or null. |
 
+A platform service message (a gift, an award, a member joining) travels as
+an ordinary row: `text` may be empty or absent, `kind` names it (for example
+`"service"`), and `service` carries its structured fields as the service read
+them, for example `{ "type": "gift", "from": "User A", "gift": "Star" }`. The
+install keeps such a row and shows `kind` and `service` to the agent as they
+arrived; an oversized or malformed `service` drops only that field, never the
+row. The agent reads what arrived; the install does not classify it.
+
 The relay service MUST NOT put platform user ids or chat ids into an answer
 request: `author.key` is opaque and stable per target. Media travels only as
 a text description.
@@ -1603,6 +1613,21 @@ quoted part when the message is outside the supplied rows), and the last eight
 rows before the request, oldest first, each cut to 600 code points. It is
 built from the supplied conversation only; the install stores no Business
 history. The same guest media policy applies to each requester.
+
+Every owner turn, full or handoff-only, carries a `seat_projects` section: each
+project with a designated orchestrator seat (Legatus excluded), with its key,
+name, folder name and the seat's conversation id. The agent decides which
+seat a request belongs to from that list, the chat and the seats' own recent
+work, and asks the owner only when that still leaves it unclear; no code picks
+a project from the request's words, and an omitted project means the target's
+paired project. A handoff-only turn may read `get_orchestrator`, `list_tasks`,
+`list_pipelines` and the `message` records of a designated seat's
+conversation through `conversation_messages`, besides the handoff itself; its
+guest reply stays the fixed text derived from the handoff receipt. A trusted
+requester's turn carries no seat list. Every answer prompt opens with a step
+in which the agent decides whether the message is addressed to it, keeps its
+own name, gender and persona, and posts nothing when the message is for
+someone else.
 The install returns `relay_guest_answers` and `requester_context` on every
 claim, including when the service descriptor omits them. Non-owner guest
 execution is ready on the same guest path as owner guest execution, with the
