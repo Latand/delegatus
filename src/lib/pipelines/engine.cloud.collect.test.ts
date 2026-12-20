@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
-import { CLOUD_SAVE_WINDOW_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_SAVE_WINDOW_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { StateSnapshotChangedError, injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import { CONTAINER_TASK, hostedContainer, type ContainerState } from "./fixtures/cloudContainer";
 import { create, stage, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
 
@@ -40,7 +41,7 @@ async function builderLane(initial: Partial<ContainerState> = {}, edit?: string)
 type Lane = Awaited<ReturnType<typeof builderLane>>;
 const stepAfter = async (f: Lane, milliseconds: number) => { f.h.advanceWallClock(milliseconds); await step(f.h); };
 async function untilParked(f: Lane) {
-  for (let i = 0; i < 20 && lane().state !== "needs_decision"; i++) await stepAfter(f, 5_000);
+  for (let i = 0; i < 40 && lane().state !== "needs_decision"; i++) await stepAfter(f, 5_000);
   expect(lane().state).toBe("needs_decision");
 }
 const finish = async (f: Lane) => { for (let i = 0; i < 10 && lane().state === "running"; i++) await stepAfter(f, 5_000); };
@@ -69,9 +70,11 @@ async function expectCommitted(f: Lane) {
 test("a turn that ends after the stage wait limit is saved by the parked lane and collected without its container", async () => {
   const f = await builderLane({ status: "inProgress" });
   try {
-    await stepAfter(f, CLOUD_STAGE_TIMEOUT_MS);
+    // One read past the limit: still pending, so the lane parks.
+    await stepAfter(f, CLOUD_CODEX_TURN_LIMIT_MS);
+    await step(f.h);
     expect(lane().state).toBe("needs_decision");
-    expect(attempt().error).toContain("remote execution is unresolved");
+    expect(attempt().error).toContain("may still be running");
     // Still running: watched, nothing exported.
     await stepAfter(f, 0);
     expect(f.container.calls.exports).toBe(0);
@@ -93,6 +96,41 @@ test("a turn that ends after the stage wait limit is saved by the parked lane an
     expect(f.container.calls.exports).toBe(1);
     expect(attempt().n).toBe(1);
   } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a builder still running past thirty minutes is collected by the running stage", async () => {
+  const f = await builderLane({ status: "inProgress" });
+  try {
+    for (let i = 0; i < 4; i++) {
+      await stepAfter(f, CLOUD_STAGE_TIMEOUT_MS);
+      expect(lane().state).toBe("running");
+    }
+    f.container.state.status = "completed";
+    await stepAfter(f, 30_000);
+    await finish(f);
+    await expectCommitted(f);
+    expect(f.container.calls.exports).toBe(1);
+    expect(attempt().n).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a store snapshot that moves while the diff is applied defers the apply instead of parking", async () => {
+  const f = await builderLane();
+  const execute = f.h.ports.exec;
+  let moved = 0;
+  f.h.ports.exec = async (command, args, cwd, env, options) => {
+    const result = await execute(command, args, cwd, env, options);
+    // The apply into the lane worktree; verification applies to a private index.
+    if (command === "git" && args[0] === "apply" && args[1] === "--index" && !moved++) {
+      injectStateWriteFaultForTests({ site: "commit", collection: "pipelines", times: 1, error: new StateSnapshotChangedError() });
+    }
+    return result;
+  };
+  try {
+    await finish(f);
+    expect(moved).toBe(1);
+    await expectCommitted(f);
+  } finally { injectStateWriteFaultForTests(null); await f.cleanup(); }
 }, 120_000);
 
 test("a diff over 2 MB is exported, verified and committed", async () => {
@@ -213,7 +251,7 @@ test.each([
     expect(f.container.calls.commands).toBe(commands);
     // Well past the stage wait limit, the export succeeds and the stage completes on its own.
     outage(f.container.state, false);
-    await stepAfter(f, 2 * CLOUD_STAGE_TIMEOUT_MS);
+    await stepAfter(f, 2 * CLOUD_CODEX_TURN_LIMIT_MS);
     await finish(f);
     await expectCommitted(f);
     expect(lane().stateDetail ?? "").not.toContain("saving its diff");
@@ -225,35 +263,58 @@ test("an export outage that outlasts the window parks with the task named", asyn
   try {
     await stepAfter(f, 5_000); await stepAfter(f, 5_000);
     expect(lane().state).toBe("running");
-    await stepAfter(f, CLOUD_SAVE_WINDOW_MS + 2 * CLOUD_STAGE_TIMEOUT_MS);
+    await stepAfter(f, CLOUD_SAVE_WINDOW_MS + 2 * CLOUD_CODEX_TURN_LIMIT_MS);
     expect(lane().state).toBe("needs_decision");
     expect(attempt().error).toContain(`Codex Cloud task ${CONTAINER_TASK}: no diff of the finished turn was saved`);
   } finally { await f.cleanup(); }
 }, 120_000);
 
 /** One controller pass in a new process, as after a Delegatus restart. */
-function restarted(f: Lane, offline: boolean) {
+function restarted(f: Lane, offline: boolean, passes = 2) {
   const probe = path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts");
-  const child = spawnSync(process.execPath, [probe, lane().id, "held-container", f.h.ports.now(), f.checkout, offline ? "offline" : "online"],
+  const child = spawnSync(process.execPath, [probe, lane().id, "held-container", f.h.ports.now(), f.checkout, offline ? "offline" : "online", String(passes)],
     { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
   expect({ status: child.status, error: child.stderr }).toMatchObject({ status: 0 });
   return JSON.parse(child.stdout) as { state: string; exports: number };
 }
 
-test("a restart after the wait limit still saves the finished turn", async () => {
+/** The limit passes with the turn still running: the lane parks and keeps watching. */
+async function parkStillRunning(f: Lane) {
+  await stepAfter(f, CLOUD_CODEX_TURN_LIMIT_MS);
+  await step(f.h);
+  expect(lane().state).toBe("needs_decision");
+  await stepAfter(f, 5_000);
+}
+
+test("a parked lane's watcher saves the finished turn after a restart", async () => {
   const f = await builderLane({ status: "inProgress" });
   try {
-    f.h.advanceWallClock(10 * CLOUD_STAGE_TIMEOUT_MS);
+    await parkStillRunning(f);
+    f.h.advanceWallClock(600_000);
     expect(restarted(f, false)).toEqual({ state: "needs_decision", exports: 1 });
     await expectSavedOnly(f);
     expect(restarted(f, false)).toEqual({ state: "needs_decision", exports: 0 });
   } finally { await f.cleanup(); }
 }, 120_000);
 
+test("a turn that finished while Delegatus was down past the limit is collected on restart", async () => {
+  const f = await builderLane({ status: "inProgress" });
+  try {
+    f.h.advanceWallClock(10 * CLOUD_CODEX_TURN_LIMIT_MS);
+    // One pass in the new process reads the turn and saves it; publication needs this process's forge fake.
+    expect(restarted(f, false, 1)).toEqual({ state: "running", exports: 1 });
+    expect(attempt().cloud).toMatchObject({ phase: "completed", patch: { digest: expect.any(String) } });
+    await finish(f);
+    await expectCommitted(f);
+    expect(attempt().n).toBe(1);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
 test("the offline give-up count survives restarts", async () => {
   const f = await builderLane({ status: "inProgress" });
   try {
-    f.h.advanceWallClock(10 * CLOUD_STAGE_TIMEOUT_MS);
+    await parkStillRunning(f);
+    f.h.advanceWallClock(600_000);
     for (const failures of [1, 2, 3, 4, 5]) {
       expect(restarted(f, true)).toEqual({ state: "needs_decision", exports: 1 });
       expect(attempt().cloud?.save).toMatchObject({ failures, offline: failures });
@@ -288,8 +349,7 @@ test.each([
 ] as const)("%s is not polled", async (_name, change) => {
   const f = await builderLane({ status: "inProgress" });
   try {
-    await stepAfter(f, CLOUD_STAGE_TIMEOUT_MS);
-    expect(lane().state).toBe("needs_decision");
+    await parkStillRunning(f);
     await change(f);
     f.container.state.status = "completed";
     const polls = f.container.calls.polls;

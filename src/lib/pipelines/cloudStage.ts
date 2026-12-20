@@ -2,7 +2,12 @@ import type { AccountContext } from "@/lib/accounts/contracts";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
 import { stageVerdictFrom, type ParsedStageVerdict, type RejectedStageVerdict } from "./verdict";
 
+/** Budget of a cloud stage from its admission. For Codex Cloud it covers preparation and submission. */
 export const CLOUD_STAGE_TIMEOUT_MS = 30 * 60_000;
+/** How long a submitted Codex Cloud turn is observed, from its task receipt,
+ * before the lane parks (#4773). Builds and reviews run 40–120 minutes, and a
+ * reader or a writer that is still running is not a reason to park. */
+export const CLOUD_CODEX_TURN_LIMIT_MS = 4 * 60 * 60_000;
 export const CLOUD_POLL_BASE_MS = 2_000;
 export const CLOUD_POLL_MAX_MS = 30_000;
 /** A Claude session also exports its diff turn by turn, so a writer gets longer. */
@@ -48,6 +53,11 @@ export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: P
 
 export function cloudStageDeadlineMs(runtime: CloudRuntime, access: EffectivePipelineRole["access"]): number {
   return runtime === "claude-cloud" && access === "read-write" ? CLOUD_WRITER_STAGE_TIMEOUT_MS : CLOUD_STAGE_TIMEOUT_MS;
+}
+
+/** The deadline that starts once the provider holds the task. */
+export function cloudTaskDeadlineMs(runtime: CloudRuntime, access: EffectivePipelineRole["access"]): number {
+  return runtime === "codex-cloud" ? CLOUD_CODEX_TURN_LIMIT_MS : cloudStageDeadlineMs(runtime, access);
 }
 
 /** Hosted app-server notifications and reads must be scoped to this pair. */
@@ -117,6 +127,8 @@ export type CloudStageAttempt = {
    * export is outstanding; `offline` counts consecutive offline refusals; `ended`
    * names why watching stopped without a diff. */
   save?: { failures: number; nextAt: string; completed?: true; offline?: number; ended?: string };
+  /** The provider's last answer about a Codex task, and when it was read (#4773). */
+  observed?: { state: CloudTaskObservation["state"]; at: string };
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
 
@@ -221,6 +233,8 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
       && (record(row.save).completed === undefined || record(row.save).completed === true)
       && (record(row.save).offline === undefined || Number.isSafeInteger(record(row.save).offline) && Number(record(row.save).offline) > 0)
       && (record(row.save).ended === undefined || typeof record(row.save).ended === "string"))
+    && (row.observed === undefined || ["pending", "completed", "failed"].includes(String(record(row.observed).state))
+      && Number.isFinite(Date.parse(String(record(row.observed).at))))
     && (row.result === undefined || typeof result.output === "string"
       && (typeof result.failureReason === "string" || stageVerdictFrom(result.verdict) !== null))
     && (!["polling", "completed"].includes(String(row.phase)) || typeof row.taskId === "string")
@@ -278,6 +292,12 @@ export function cloudWaitLimit(cloud: CloudStageAttempt): number {
 
 export function cloudSaveDelay(failures: number): number {
   return Math.min(CLOUD_SAVE_RETRY_MAX_MS, CLOUD_POLL_BASE_MS * 2 ** Math.min(Math.max(0, failures - 1), 8));
+}
+
+/** A held task's failed read waits longer than an ordinary poll before its
+ * next try: 30 seconds, then two minutes. */
+export function cloudObserveRetryDelay(failures: number): number {
+  return CLOUD_POLL_MAX_MS * 4 ** (Math.max(1, failures) - 1);
 }
 
 /** Count and due time are durable, so a Viewer restart cannot reset the backoff. */

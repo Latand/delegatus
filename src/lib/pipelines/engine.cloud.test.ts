@@ -9,7 +9,7 @@ import { normalizeStages } from "./engine";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { codexCloudEnvironmentId, setCodexCloudEnvironmentId, resetProjectSettingsForTests } from "@/lib/projects/settings";
-import { stageExecution, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { stageExecution, CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 
 import { createHostedCloudStageClient } from "./cloudHostedClient";
 import { EventEmitter } from "node:events";
@@ -511,14 +511,15 @@ test("polling has durable bounded backoff and expiry retains remote custody", as
   const child = spawnSync(process.execPath, [script, lane().id], { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
   expect(child.status).toBe(0);
   expect(JSON.parse(child.stdout)).toMatchObject({ polls: 6, deadlineAt: attempt().cloud!.deadlineAt, taskId });
-  h.advanceWallClock(CLOUD_STAGE_TIMEOUT_MS);
-  await step(h);
+  h.advanceWallClock(CLOUD_CODEX_TURN_LIMIT_MS);
+  // One read past the limit: still pending, so the lane parks.
+  await step(h); await step(h);
   expect(lane().state).toBe("needs_decision");
-  expect(attempt().error).toContain("remote execution is unresolved");
+  expect(attempt().error).toContain("may still be running");
   expect(attempt().cloud?.fallback).toBeUndefined();
   await step(h); await step(h);
   expect(h.spawnInputs).toHaveLength(0);
-  expect(reads).toHaveLength(6);
+  expect(reads).toHaveLength(7);
   h.ports.cloudClient!.poll = async input => { reads.push(input); return { state: "completed", model: "gpt-6.1-sol" }; };
   const n = attempt().n;
   expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();

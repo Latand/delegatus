@@ -89,8 +89,45 @@ if (process.argv[3] === "hold-settings-lock") {
   const current = findPipelineRecord(pipeline.id)?.runs.find(run => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1)?.cloud;
   const attempt = findPipelineRecord(pipeline.id)?.runs.find(run => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1);
   process.stdout.write(JSON.stringify({ ...current, ...(process.argv[3] === "interrupted-connect" ? { error: attempt?.error ?? current?.error } : {}), pollRequests, submissions }));
+} else if (process.argv[3] === "held-read") {
+  // A new controller process reads a held task once: argv is now, pending|completed|unavailable.
+  if (!cloud || !pipeline) throw new Error("cloud attempt missing after restart");
+  const { defaultPipelinePorts, tickPipelines } = await import("../engine");
+  const { registerPipelineTick } = await import("../controllerSignal");
+  const { settlePipelineControllerJobs } = await import("../controllerJobs");
+  const { HostedCloudError } = await import("../cloudHostedErrors");
+  registerPipelineTick(async () => {});
+  const answer = process.argv[5]!, model = "gpt-6.1-sol", accountId = cloud.accountId!;
+  let reads = 0, submissions = 0;
+  const ports = defaultPipelinePorts();
+  ports.now = () => process.argv[4]!;
+  ports.allowedAccountIds = () => [accountId];
+  ports.accountExhausted = () => false;
+  ports.worktreePresent = () => true;
+  ports.cpuPressureHold = () => null;
+  ports.cpuAdmissionReconcile = () => {};
+  ports.cpuAdmissionSuspend = () => {};
+  ports.exec = (_command, args) => ({ code: 0, stderr: "", stdout: args.includes("ls-remote")
+    ? `${cloud.headSha}\trefs/heads/${cloud.branch}\n` : args.includes("--show-current") ? `${pipeline.branch}\n` : args.includes("rev-parse") ? `${cloud.headSha}\n` : "" });
+  ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId,
+    kind: "managed", home: process.cwd(), transcriptRoot: process.cwd(), env: { NODE_ENV: "test" } } });
+  ports.cloudClient = {
+    supportsModel: () => true,
+    submit: async () => { submissions++; throw new Error("a restart must never submit again"); },
+    hasEnvironment: async () => { throw new Error("an admitted receipt must reuse its account"); },
+    poll: async () => {
+      reads++;
+      if (answer === "unavailable") throw new HostedCloudError("Codex Cloud handshake failed", "unavailable");
+      return { state: answer === "completed" ? "completed" : "pending", model };
+    },
+    readFinalMessage: async () => ({ message: 'All checked.\n\n```json\n{"status":"pass","findings":[]}\n```', model }),
+    readDiff: async () => { throw new Error("a read-only stage never reads a diff"); },
+  };
+  await tickPipelines([], ports);
+  await settlePipelineControllerJobs();
+  process.stdout.write(JSON.stringify({ reads, submissions }));
 } else if (process.argv[3] === "held-container") {
-  // A new controller process over the same state: argv is now, container checkout, online|offline.
+  // A new controller process over the same state: argv is now, container checkout, online|offline, passes.
   if (!cloud || !pipeline) throw new Error("cloud attempt missing after restart");
   const { defaultPipelinePorts, tickPipelines } = await import("../engine");
   const { registerPipelineTick } = await import("../controllerSignal");
@@ -111,7 +148,7 @@ if (process.argv[3] === "hold-settings-lock") {
   ports.cloudClient = { ...container.reads, supportsModel: () => true,
     submit: async () => { throw new Error("a restart must never submit again"); },
     hasEnvironment: async () => { throw new Error("an admitted receipt must reuse its account"); } };
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < Number(process.argv[7] ?? 2); pass++) {
     await tickPipelines([], ports);
     await settlePipelineControllerJobs();
   }

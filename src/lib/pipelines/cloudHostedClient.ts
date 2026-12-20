@@ -352,7 +352,8 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     } catch (error) {
       if (input.signal.aborted || session?.scope.signal.aborted) throw new HostedCloudError("Codex Cloud operation timed out", "unavailable");
       // Provider codes and scrubbed messages were already reduced to their record.
-      if (error instanceof HostedCloudError && error.diagnostic) throw error;
+      // A session deadline keeps its type, so a held task's read is retried.
+      if (error instanceof HostedSessionTimeout || error instanceof HostedCloudError && error.diagnostic) throw error;
       // Never forward dependency errors, URLs, auth stderr or raw RPC payloads.
       const message = error instanceof Error && /^Codex Cloud [A-Za-z0-9 ()/-]+$/.test(error.message)
         ? error.message : "Codex Cloud transport failed";

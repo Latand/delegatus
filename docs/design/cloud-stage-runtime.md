@@ -186,9 +186,11 @@ validate the same stage contract. `controllerPass.ts` indexes the next poll and
 deadline so waiting cloud work does not trigger a whole-store scan.
 
 Submission and polls run in bounded controller jobs outside the lane mutation
-lease. Delays grow from two seconds to thirty seconds. A persisted thirty minute
-deadline spans restarts. Ordered input submission uses the remaining stage
-budget; jobs that poll or read results have an additional thirty second deadline.
+lease. Delays grow from two seconds to thirty seconds. A persisted deadline spans
+restarts: thirty minutes from admission, replaced for Codex Cloud by the
+observation limit once a task receipt arrives (see "How long a task is
+observed"). Ordered input submission uses the remaining stage budget; jobs that
+poll or read results have an additional thirty second deadline.
 The diff export of a finished turn has its own limits (see below).
 The Viewer tick never sleeps waiting for cloud work. This change claims no
 performance gain. The clean accepted head must match the published branch before
@@ -201,9 +203,10 @@ Confirmed failed Codex Cloud turns, missing environments, Cloud limits and
 exhausted availability retries stop with the original reason. Running locally
 requires an explicit runtime override. Claude Cloud retains its existing visible
 fallback to the same stage locally once.
-Transport reads retry at two and four seconds, retaining the task receipt and a
-durable limit of three failures. Exhausted reads and an expired observation
-budget park with the original receipt; they never authorize local execution.
+A failed read of a task retries with the receipt under a durable limit of three
+failures: after 30 seconds and two minutes for Codex Cloud, two and four seconds
+for Claude Cloud. Exhausted reads and a reached limit park with the original
+receipt; they never authorize local execution.
 A poll confirms failure only for a provider turn marked failed or interrupted,
 with an absent error or an error object containing a nonempty message. An error
 on another status or a malformed error parks with the receipt. A confirmed failed
@@ -255,6 +258,35 @@ or account credential is needed for these checks.
 `evidence/cloud-stage-runtime.json` records the verification commands, source
 fingerprints, explicit importer paths, raw check exit codes and repeated
 whole-file observations on the implementation and its starting revision.
+
+## How long a task is observed (#4773)
+
+A Codex Cloud turn that is still running is not a reason to park. The receipt of
+a submitted task moves `cloud.deadlineAt` to `CLOUD_CODEX_TURN_LIMIT_MS`, four
+hours, for readers and writers alike; `retry-stage` grants the same span to the
+task it observes again. Preparation and submission keep the thirty minute budget,
+and Claude Cloud keeps its own limits.
+
+The limit decides only what a "still running" answer means. A task with a
+receipt is read once more however late, so a turn that completed while the
+Viewer was down, or during the read that crossed the limit, is collected, and a
+provider failure keeps its own reason. A "still running" answer at or after the
+limit parks the lane with the limit's time, the task id and the fact that the
+remote task may still be running.
+
+A failed read of a held task says nothing about the turn. A provider outage
+(including a failed handshake), the job's own read timeout, a session deadline
+and this controller's `controller snapshot changed` are retried on the same
+attempt and task, after 30 seconds and then two minutes; the third consecutive
+failure parks with its reason. A successful read clears the count. None of these
+submits a second task. A snapshot that moves before the submission is dispatched
+retries it under the same three-failure limit, and one that moves while a saved
+diff is applied defers the apply to the next pass.
+
+The stage read reports `remoteTurn` for an unsettled Codex Cloud attempt with a
+task: `state`, the provider's last answer (`pending`, `completed` or `failed`);
+`readAt`, when it was read; and `limitAt`. A running turn has a recent `readAt`.
+An old or missing one means the reads are not getting through.
 
 ## Deferred registry connect and execution identity
 

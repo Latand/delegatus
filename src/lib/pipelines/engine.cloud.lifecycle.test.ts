@@ -230,7 +230,7 @@ test.each(["poll", "readFinalMessage"] as const)("transient %s failures retain t
   await submitted(h);
   let polls = 0;
   h.ports.cloudClient![operation] = async () => { polls++; throw new HostedCloudError("Cloud unavailable", "unavailable"); };
-  for (const [failures, delay] of [[1, 2000], [2, 4000]] as const) {
+  for (const [failures, delay] of [[1, 30_000], [2, 120_000]] as const) {
     if (operation === "poll" && failures === 2) {
       const child = spawnSync(process.execPath, [path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts"), lane().id,
         "poll-unavailable", h.ports.now()], { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
