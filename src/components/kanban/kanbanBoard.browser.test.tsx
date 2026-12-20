@@ -25165,7 +25165,7 @@ describe("Legatus answer timer: frames and readings over the real Viewer", () =>
           if (!reading.text) fail(`the defining element ${defining} is missing`);
           if (!reading.onScreen) fail(`${defining} is not whole on the first screen`);
           if (tone && reading.ring !== tone) fail(`the ring reads ${reading.ring}, not ${tone}`);
-          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnly")) fail(`«${reading.text}» is not the operator-only line`);
+          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnlyShort")) fail(`«${reading.text}» is not the operator-only mark`);
           if (reading.actions.some((height) => height < 24)) fail(`a timer action under 24 px ${JSON.stringify(reading.actions)}`);
           if (motion === "reduce" && reading.pulsing.length) fail(`a ring moves under reduced motion ${JSON.stringify(reading.pulsing)}`);
           if (motion === "no-preference" && reading.pulsing.some((ring) => ring !== "danger")) fail(`a ring other than the danger one pulses ${JSON.stringify(reading.pulsing)}`);

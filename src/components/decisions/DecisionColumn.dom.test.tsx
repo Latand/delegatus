@@ -1035,7 +1035,11 @@ test("a cancelled timer reads «No deadline» with no running arc, and the folde
 
 test("the operator-only state is drawn with no ring and no actions", async () => {
   const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, { state: "operator-only" }, "2026-10-11T14:42:00.000Z")]} />);
-  expect(host.querySelector('[data-timer-row="operator-only"]')?.textContent).toBe("Only you can answer");
+  const mark = host.querySelector('[data-timer-row="operator-only"]');
+  expect(mark?.textContent).toBe("Only you");
+  expect(mark?.getAttribute("aria-label")).toBe("Only you can answer");
+  /* Beside the form's clock in its header, on no line of its own. */
+  expect(mark?.closest("header")?.querySelector("time")).not.toBeNull();
   expect(host.querySelector("[data-timer-row] svg")).toBeNull();
   expect(host.querySelector("[data-timer-action]")).toBeNull();
 });

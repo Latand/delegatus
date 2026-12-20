@@ -16,7 +16,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
-import { TimerChip, TimerRow } from "./AnswerTimer";
+import { OperatorOnlyMark, TimerChip, TimerRow } from "./AnswerTimer";
 import { AuthorBadge, decisionAuthor } from "./AuthorBadge";
 import { useDecisionOrigin, type DecisionOrigin } from "./decisionOrigin";
 import type { DecisionAnswer, TimerAction } from "./useOperatorDecisions";
@@ -293,7 +293,10 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
         <span data-decision-title="" className="min-w-0 [overflow-wrap:anywhere] text-ui font-semibold text-primary" title={decision.title}>{decision.title}</span>
         {narrow || origin ? null : <span data-decision-source="" className="mt-px min-w-0 shrink truncate text-label text-muted">· {source(t, decision)}</span>}
         <span className="flex-1" />
-        <time dateTime={decision.createdAt} className="mt-0.5 shrink-0 text-caption tabular-nums text-muted">{decisionClock(decision.createdAt, locale)}</time>
+        <span className="mt-0.5 flex shrink-0 flex-col items-end">
+          <time dateTime={decision.createdAt} className="text-caption tabular-nums text-muted">{decisionClock(decision.createdAt, locale)}</time>
+          <OperatorOnlyMark timer={decision.timer} />
+        </span>
       </FoldHeader>
       {origin ? <p className="m-0 flex px-3 pt-2"><OriginLine decision={decision} origin={origin} /></p>
         : narrow && decision.taskId !== null ? <p data-decision-source="" className="m-0 px-3 pt-2 text-label text-muted [overflow-wrap:anywhere]">{source(t, decision)}</p> : null}

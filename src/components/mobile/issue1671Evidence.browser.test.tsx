@@ -9150,7 +9150,7 @@ describe("Legatus answer timer on the phone", () => {
           if (!reading.text) fail(`the defining element ${defining} is missing`);
           if (!reading.onScreen) fail(`${defining} is not whole on screen`);
           if (tone && reading.ring !== tone) fail(`the ring reads ${reading.ring}, not ${tone}`);
-          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnly")) fail(`«${reading.text}» is not the operator-only line`);
+          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnlyShort")) fail(`«${reading.text}» is not the operator-only mark`);
           if (reading.actions.some((height) => height < 44)) fail(`a timer action under 44 px ${JSON.stringify(reading.actions)}`);
           if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
           if (action.count === null || action.count === "0") fail("the «Needs you» action lost its count");

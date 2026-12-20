@@ -122,6 +122,15 @@ export function TimerChip({ timer }: { timer: FormTimerView | undefined }) {
   );
 }
 
+/** The operator-only state on an open form: «Only you» under the header's clock, the full
+    sentence as its name. It takes no line of its own, so the form keeps its height. */
+export function OperatorOnlyMark({ timer }: { timer: FormTimerView | undefined }) {
+  const { t } = useLocale();
+  if (timer?.state !== "operator-only") return null;
+  const full = t("decisions.timer.operatorOnly");
+  return <span data-timer-row="operator-only" role="note" aria-label={full} title={full} className="text-caption font-semibold text-muted">{t("decisions.timer.operatorOnlyShort")}</span>;
+}
+
 const clockOf = (at: string, locale: string) => new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(at));
 
 const BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11";
@@ -140,11 +149,8 @@ export function TimerRow({ decision, busy, error, onAction }: {
   const holdsDraft = useStoredDecisionDraft(decision) !== null;
   const timer = decision.timer;
   if (!timer) return null;
-  if (timer.state === "operator-only") {
-    return (
-      <p data-timer-row="operator-only" className="m-0 px-3 pt-2 text-label font-semibold text-muted">{t("decisions.timer.operatorOnly")}</p>
-    );
-  }
+  /* The operator-only note sits in the card's header (OperatorOnlyMark), not on a line of its own. */
+  if (timer.state === "operator-only") return null;
   const running = timer.state === "running";
   const left = running ? timerRemainingMs(timer, now) ?? 0 : Math.max(0, timer.remainingMs ?? 0);
   const tone = running ? timerTone(left) : "accent";
