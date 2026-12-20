@@ -1559,6 +1559,7 @@ test("plain sends link indented list items and prose while keeping indented code
       text: `1. a\n\n    - docs\nOutside\n\n    ${link}\n\t${link}`,
       entities: [{ type: "text_link", offset: 12, length: 4, url }] },
     { source: `    ${link}\n\t${link}`, text: `    ${link}\n\t${link}` },
+    { source: `Outside\n \t\n    ${link}`, text: `Outside\n \t\n    ${link}` },
     { source: "* * *\n\n    [x](tg://user?id=5)", text: "* * *\n\n    [x](tg://user?id=5)" },
     { source: `-\t- -\r\n\r\n\t${link}`, text: `-\t- -\r\n\r\n\t${link}` },
   ];

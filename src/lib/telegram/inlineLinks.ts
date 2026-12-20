@@ -35,7 +35,9 @@ export function* inlineLinks(source: string): Generator<InlineLink> {
 
   const brackets: number[] = [];
   const tokens = /^(?:[ \t>]*>)? {0,3}(?:(`{3,})(?!`)([^`\n]*)$|(~{3,})([^\n]*))|\\[\s\S]|`+|!?\[|\]|\n/gm;
-  const linePrefix = /([ \t]*)(?:(\r?(?=\n|$))|([-+*]|\d{1,9}[.)])([ \t]+|(?=\r?(?:\n|$))))?/y;
+  // An empty alternative rather than `?`: a quantified group may not match the
+  // empty string, which would leave a blank line's capture undefined.
+  const linePrefix = /([ \t]*)(?:(\r?(?=\n|$))|([-+*]|\d{1,9}[.)])([ \t]+|(?=\r?(?:\n|$)))|)/y;
   const thematicBreak = /([*-])(?:[ \t]*\1){2,}[ \t]*(?=\r?(?:\n|$))/y;
   let afterBlankOrCode = true;
   let listIndent = 0;
