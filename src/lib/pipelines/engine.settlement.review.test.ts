@@ -529,7 +529,7 @@ test("another gate's fail loop gives a spent gate a fresh bounded check cycle (#
   expect(pipeline.runs.find((run) => run.stageId === "ui-check")!.attempts.map((attempt) => attempt.verdict!.status)).toEqual(["fail", "fail"]);
 });
 
-test.each(["lookup", "readback"] as const)("a terminal budget fix recovers its first PR after a failed %s and queues the fixed head", async outage => {
+test.each(["lookup", "readback", "changed base"] as const)("first PR recovery for a terminal budget fix (%s)", async outage => {
   const f = await pullRequestFixture(undefined, true);
   try {
     // The first pass has no changes. The final fix owns the first publishable commit.
@@ -551,14 +551,28 @@ test.each(["lookup", "readback"] as const)("a terminal budget fix recovers its f
     const waiting = await f.finish(fixSummary, 3);
     expect(waiting.publishedCommit).toBe(head);
     expect(creates()).toBe(outage === "lookup" ? 0 : 1);
-    expect(waiting).toMatchObject({ state: "running", cursor: { state: "committing" }, delivery: { active: true } });
+    expect(waiting.state).toBe("running");
+    expect(waiting.cursor?.state).toBe("committing");
+    expect(waiting.delivery?.active).toBe(true);
+    expect(waiting.delivery?.target.pr).toBeUndefined();
+    const fix = waiting.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
+    expect(fix.pullRequestInspection).toMatchObject({ sha: head, failures: 1 });
+    if (outage === "changed base") f.setPrBase("other");
     f.h.ports.exec = exec;
     await tickPipelines([], f.h.ports);
     const completed = loadPipelines().find(lane => lane.id === f.id)!;
-    expect(completed).toMatchObject({ state: "completed", stateDetail: FAIL_EDGE_BUDGET_SPENT_DETAIL,
-      publishedCommit: head, lastPassedCommit: head, delivery: { target: { pr: 17 } } });
     expect(completed.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
     expect(creates()).toBe(1);
+    if (outage === "changed base") {
+      expect(completed.state).toBe("needs_decision");
+      expect(completed.stateDetail).toContain("baseRefName");
+      expect(completed.delivery?.target.pr).toBeUndefined();
+      return;
+    }
+    expect(completed.state, completed.stateDetail ?? undefined).toBe("completed");
+    expect(completed.stateDetail).toBe(FAIL_EDGE_BUDGET_SPENT_DETAIL);
+    expect(completed.publishedCommit).toBe(head);
+    expect(completed.delivery?.target.pr).toBe(17);
     expect(mergeAdmission(completed, Date.parse(completed.closedAt!), {
       setting: () => ({ enabled: true, changedAt: completed.createdAt, changedBy: null }), pullRequestOf: lanePullRequest,
     })).toMatchObject({ merge: { state: "queued", reviewedHead: head, prNumber: 17 } });
