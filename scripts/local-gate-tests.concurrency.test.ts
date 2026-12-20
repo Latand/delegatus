@@ -1,6 +1,15 @@
 import { cliAt, expect, fixture, mkdirSync, path, readFileSync, root, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
 import { existsSync } from "node:fs";
 import { DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, testRunnerCap } from "./gate-test-slots";
+import { comparisonFileWorkers } from "./local-gate-tests";
+
+test("pipeline restart fixtures reserve capacity for child runners", () => {
+  const restarts = ["claudeLimit", "fencedMessage", "mechanicalRecovery.launch",
+    "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(restarts, 4)).toBe(1);
+  expect(comparisonFileWorkers([...restarts, "src/lib/pipelines/engine.accountGuard.test.ts"], 4)).toBe(2);
+});
 
 test.each([undefined, "2", "1"])("100 files share the runner cap across every comparator phase (%s)", override => {
   const f = fixture("// unused fixture");
