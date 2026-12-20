@@ -1,3 +1,4 @@
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { afterEach, beforeEach, describe, setSystemTime } from "bun:test";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { RegistryReadError, type AgentRegistry as AgentRegistryInstance } from "@/lib/agent/registry";
@@ -901,7 +902,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
       LLV_TEST_RETRY_JOURNAL: path.join(process.env.LLV_STATE_DIR!, "lookup-runtime.sqlite") },
     stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(20_000) });
     const [exit, stdout, stderr] = await Promise.all([retry.exited, new Response(retry.stdout).text(), new Response(retry.stderr).text()]);
-    expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+    assertStateChildSuccess(exit, stderr);
     expect(JSON.parse(stdout)).toMatchObject({ status: 409 });
     expect(held.error).toContain(reason);
     expect(held.error).toContain("agent registry read unavailable");
@@ -1239,7 +1240,7 @@ test("missing spawn request count is reconciled durably before retry across a co
       process.exit(0);
     `], { cwd: process.cwd(), env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(20_000) });
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+    assertStateChildSuccess(exit, stderr);
     const recovered = JSON.parse(stdout);
     expect(recovered.status).toBeUndefined();
     expect(recovered.error).toBeUndefined();

@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import {
   CHROME_SOCKET_SUFFIX_BYTES, UNIX_SOCKET_PATH_BYTES, browserDriverEnvironment, browserDrivers, omitRequiredOwnerTests,
-  parseArguments, selectPullRequestTests, shardFiles, shortBrowserTemp,
+  parseArguments, selectPullRequestTests, shardFiles, shardRunnerCap, shortBrowserTemp,
 } from "./ci-pr-tests";
 import { batchTests, discover } from "./gate-plan";
 import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
@@ -386,6 +386,14 @@ test("a dispatched driver gets its base revision, the isolation smoke cell and a
   // A measurement that brings its own mode keeps it.
   expect(browserDriverEnvironment(browserDrivers[0]!, "b".repeat(40), "/c", { ...isolated, ISOLATION_MODE: "structure" }, "/t", "/e").ISOLATION_MODE)
     .toBe("structure");
+});
+
+test("engine shards leave capacity for restart children and respect smaller limits", () => {
+  const files = ["src/lib/pipelines/engine.terminalBudget.test.ts", "src/lib/pipelines/store.test.ts"];
+  expect(shardRunnerCap(files, "4")).toBe(2);
+  expect(shardRunnerCap(files, "1")).toBe(1);
+  expect(shardRunnerCap(files.slice(1), "4")).toBe(4);
+  expect(() => shardRunnerCap(files, "0")).toThrow();
 });
 
 test("PR test shards cover every selected file once and spread comparator fixtures first", () => {

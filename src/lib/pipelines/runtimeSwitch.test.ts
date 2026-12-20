@@ -416,6 +416,37 @@ test("a switch retry whose target engine is unavailable completes its cleanup an
   expect(lane.attempts().at(-1)).toMatchObject({ state: "running", effectiveRole: lane.codex });
 });
 
+test("a dead same-engine source with path-pending recovery blocks until a fresh retry can retire it", async () => {
+  const h = switchHarness();
+  const role = h.ports.roleLookup!;
+  const profile = { engine: "codex", model: "gpt-6-astra", effort: "high", serviceTier: "priority" } as const;
+  h.ports.roleLookup = id => ({ ...role(id)!, engine: profile.engine, model: profile.model, effort: profile.effort });
+  h.setSeat({ ...profile, accountId: "default", sessionId: "session-1", agentPath: STAGE_TRANSCRIPT });
+  const lane = await runningStage(h);
+  const selected = await patchPipeline(lane.id, { action: "override-stage", stageId: "plan",
+    engine: "codex", model: profile.model, effort: "medium", serviceTier: null, applyNow: true,
+    expectedAttempt: 1, expectedConversationId: STAGE_CONVERSATION }, h.ports, { kind: "operator" });
+  expect(selected.error).toBeUndefined();
+  expect(selected.runtimeSwitch).toMatchObject({ to: { engine: "codex", effort: "medium", serviceTier: null } });
+  h.ports.runtimeSwitchSourceUnavailable = id => id === STAGE_CONVERSATION;
+  const pending = "old host recovery reservation is still path-pending";
+  h.ports.retireRuntimeSwitch = async () => pending;
+  const attempts = () => loadPipelines()[0]!.runs[0]!.attempts;
+  await tickPipelines([], h.ports);
+  expect(attempts()[0]!.runtimeSwitches![0]!.retry).toMatchObject({ reason: "source host is gone", pendingReason: pending });
+  h.advance(10 * 60_000);
+  await tickPipelines([], h.ports);
+  expect(attempts()[0]!.runtimeSwitches![0]!.retry?.blockedAt).toBe(h.ports.now());
+  expect(h.spawnCount()).toBe(1);
+  h.ports.retireRuntimeSwitch = async () => null;
+  expect((await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 }, h.ports)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(attempts()).toHaveLength(2);
+  expect(attempts()[1]).toMatchObject({ state: "running", effectiveRole: { engine: "codex", effort: "medium" } });
+  expect(attempts()[1]!.effectiveRole.serviceTier ?? null).toBeNull();
+});
+
 test("a switch retry whose old runtime cannot be proven retired blocks after its budget and a later retry-stage starts fresh", async () => {
   const h = switchHarness(); const lane = await stuckSwitchRetry(h);
   let retirements = 0;

@@ -15,8 +15,8 @@ export async function restartedTick(now: string, mode = "spawn", repo?: string, 
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const code = await Promise.race([
-      new Promise<number | null>((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); }),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`restart did not finish: ${stderr}`)), 30_000); }),
+      new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`restart did not finish: ${stderr}`)), 75_000); }),
     ]);
     expect(code, stderr).toBe(0);
     return JSON.parse(stdout.trim().split("\n").at(-1)!) as { lane: Pipeline; spawns: unknown[]; publicationOrder?: string[] };
