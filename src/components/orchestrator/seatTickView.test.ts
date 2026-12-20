@@ -5,7 +5,7 @@ import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswe
 
 import type { BoardMaintenanceAnswer, BoardMaintenanceRunSummary } from "@/lib/boardMaintenance/answer";
 
-import { MAINTENANCE_FAILURES, SEAT_TICK_REASON_KEYS, maintenanceReading, seatTickIntervalWord, seatTickReading } from "./seatTickView";
+import { MAINTENANCE_FAILURES, SEAT_TICK_REASON_KEYS, maintenanceReading, seatTickIntervalWord, seatTickReading, seatTickRootRows, type SeatTickRootInput } from "./seatTickView";
 
 /*
  * What the control says, as a pure function of the settings answer (#1681).
@@ -103,7 +103,7 @@ test("a queued wake waits for confirmation for one check, even if the reading is
   expect(later(Date.parse(confirmingUntil) - 1).state).toBe("confirming");
   expect(later(Date.parse(confirmingUntil)).state).toBe("blocked");
   expect(later(NOW + 3 * 3_600_000).tone).toBe("warn");
-  expect(later(NOW + 3 * 3_600_000).blocker).toBe("delivery unconfirmed for the wake attempted 3h ago");
+  expect(later(NOW + 3 * 3_600_000).blocker).toBe("delivery unconfirmed (attempted 3h ago)");
 });
 
 test("pending delivery never hides an independent blocker, stale checks or a pause", () => {
@@ -139,14 +139,14 @@ test("healthy: the face is the schedule, the dot is the state, and the line carr
   expect(reading.tone).toBe("ok");
   expect(reading.chip).toBe("hourly");
   expect(reading.line).toBe("Tick: every 60 min · last check 3m ago");
-  expect(reading.sentence).toBe("Enabled and checking; last check 3m ago.");
+  expect(reading.sentence).toBe("Enabled; last check 3m ago.");
   expect(reading.blocker).toBeNull();
   expect(reading.offDefault).toBe(false);
   /* The status block's wake line: the state once, then the last and the next
      wake — no title, sentence, last-check row or "Blocker: none". */
   expect(reading.status).toEqual({
-    headline: "Wakes every 60 min · last check 3m ago",
-    detail: "Last wake never · next at the next check",
+    headline: "Wakes: every 60 min · last check 3m ago",
+    detail: "Last: never · next: at next check",
   });
 });
 
@@ -169,8 +169,7 @@ test("stale: an enabled tick with no recent check reads as enabled AND stale, ne
   /* The face still says the schedule: the tick IS configured hourly. */
   expect(reading.chip).toBe("hourly");
   expect(reading.line).toBe("Tick: every 60 min · stale: last check 23m ago");
-  expect(reading.sentence).toContain("Enabled, and stale");
-  expect(reading.sentence).toContain("Checks run every 5 min");
+  expect(reading.sentence).toBe("Stale: last check 23m ago (every 5 min).");
   expect(reading.sentence).not.toContain("checking;");
 });
 
@@ -178,9 +177,9 @@ test("stale: a row with no check at all is stale rather than unknown, and no age
   const reading = read(answer({ state: state({ lastCheckAt: null }) }));
   expect(reading.state).toBe("stale");
   expect(reading.line).toBe("Tick: every 60 min · stale: no check recorded");
-  expect(reading.status.headline).toBe("Wakes every 60 min · stale: no check recorded");
+  expect(reading.status.headline).toBe("Wakes: every 60 min · stale: no check recorded");
   /* Stale is explained once, in the detail line, with the cadence it missed. */
-  expect(reading.status.detail).toBe("Checks run every 5 min, so the tick itself may be down.");
+  expect(reading.status.detail).toBe("Checks run every 5 min — the tick may be down.");
 });
 
 test("blocked: the first thing holding the wake back is named, in the operator's order", () => {
@@ -195,11 +194,11 @@ test("blocked: the first thing holding the wake back is named, in the operator's
   expect(outstanding.line).toBe("Tick: every 60 min · blocked: unresolved wake since 2h ago (dispatch refused)");
   /* The blocker is named once: the headline keeps the plain last check and the
      detail line carries the blocker. */
-  expect(outstanding.status.headline).toBe("Wakes every 60 min · last check 3m ago");
-  expect(outstanding.status.detail).toBe("Next wake held: unresolved wake since 2h ago (dispatch refused)");
+  expect(outstanding.status.headline).toBe("Wakes: every 60 min · last check 3m ago");
+  expect(outstanding.status.detail).toBe("Held: unresolved wake since 2h ago (dispatch refused)");
 
   const guard = read(answer({ state: state({ retryGuard: [{ kind: "stalled", wakes: 2 }] }) }));
-  expect(guard.blocker).toBe("retry guard: stalled lane (2 wakes changed nothing)");
+  expect(guard.blocker).toBe("retry guard: stalled lane (2 wakes with no change)");
 
   const gap = read(answer({ state: state({ sourceGap: { source: "pull-requests", gap: "api-unreachable", since: "2026-09-15T12:00:00.000Z" } }) }));
   expect(gap.blocker).toBe("source gap: pull requests since 3d ago (api-unreachable)");
@@ -215,7 +214,7 @@ test("repeated failed checks take precedence over an older source gap", () => {
   }));
   expect(reading.state).toBe("blocked");
   expect(reading.tone).toBe("warn");
-  expect(reading.blocker).toBe("scheduled checks keep failing, since 10m ago");
+  expect(reading.blocker).toBe("checks keep failing since 10m ago");
   expect(reading.status.detail).not.toContain("pull requests");
 });
 
@@ -230,8 +229,8 @@ test("paused: the face says off, the dot is muted, and the status says so withou
   expect(reading.tone).toBe("muted");
   expect(reading.chip).toBe("off");
   expect(reading.line).toBe("Tick: off since 2h ago · last check 3m ago");
-  expect(reading.sentence).toBe("Off since 2h ago. No wake is sent. Checks still run.");
-  expect(reading.status).toEqual({ headline: "Wakes off since 2h ago · last check 3m ago", detail: null });
+  expect(reading.sentence).toBe("Off since 2h ago — no wakes are sent. Checks still run.");
+  expect(reading.status).toEqual({ headline: "Wakes: off since 2h ago · last check 3m ago", detail: null });
   /* The last delivery is a Details fact now. */
   expect(reading.lastDelivery).toBe("landed · 3h ago");
 });
@@ -249,21 +248,21 @@ test("paused and not checked: the pause is stated without claiming checks still 
   /* The dot reports the ACTUAL state, so it cannot stay the muted grey of a
      tick that is quiet on purpose and still being checked. */
   expect(stopped.tone).toBe("warn");
-  expect(stopped.sentence).toBe("Off since 2h ago. No wake is sent. The tick is not checking either: the last check was 30m ago, so nothing is refreshing this reading.");
+  expect(stopped.sentence).toBe("Off since 2h ago — no wakes are sent. Checks also stopped (last 30m ago).");
   expect(stopped.sentence).not.toContain("Checks still run");
   expect(stopped.line).toBe("Tick: off since 2h ago · stale: last check 30m ago");
-  expect(stopped.status.detail).toBe("Checks run every 5 min, so the tick itself may be down.");
+  expect(stopped.status.detail).toBe("Checks run every 5 min — the tick may be down.");
 
   /* Paused with the checks still running keeps the original reading. */
   const checked = read(answer({ ...off, state: state() }));
   expect(checked.state).toBe("paused");
   expect(checked.tone).toBe("muted");
-  expect(checked.sentence).toBe("Off since 2h ago. No wake is sent. Checks still run.");
+  expect(checked.sentence).toBe("Off since 2h ago — no wakes are sent. Checks still run.");
 
   /* A row with no check at all, while off: the same qualifier, no age. */
   const never = read(answer({ ...off, state: state({ lastCheckAt: null }) }));
   expect(never.tone).toBe("warn");
-  expect(never.sentence).toContain("No check is recorded either");
+  expect(never.sentence).toContain("No check recorded.");
   expect(never.sentence).not.toContain("Checks still run");
 
   /* Off with NO row: nothing has been measured, so the pause is stated and
@@ -271,7 +270,7 @@ test("paused and not checked: the pause is stated without claiming checks still 
   const noRow = read(answer({ ...off, state: null }));
   expect(noRow.state).toBe("paused");
   expect(noRow.tone).toBe("muted");
-  expect(noRow.sentence).toBe("Off since 2h ago. No wake is sent. Actual state unknown: the tick has not recorded this project.");
+  expect(noRow.sentence).toBe("Off since 2h ago — no wakes are sent. State unknown: the tick has not recorded this project yet.");
   expect(noRow.sentence).not.toContain("Checks still run");
 });
 
@@ -281,10 +280,10 @@ test("unknown: no row is a hollow dot and the word, with no age anywhere", () =>
   expect(reading.tone).toBe("unknown");
   expect(reading.chip).toBe("hourly");
   expect(reading.line).toBe("Tick: every 60 min · state unknown");
-  expect(reading.sentence).toBe("Actual state unknown: the tick has not recorded this project.");
+  expect(reading.sentence).toBe("State unknown: the tick has not recorded this project yet.");
   expect(reading.status).toEqual({
-    headline: "Wakes every 60 min · state unknown",
-    detail: "Actual state unknown: the tick has not recorded this project.",
+    headline: "Wakes: every 60 min · state unknown",
+    detail: "State unknown: the tick has not recorded this project yet.",
   });
   expect(reading.lastDelivery).toBe("unknown");
 });
@@ -292,31 +291,31 @@ test("unknown: no row is a hollow dot and the word, with no age anywhere", () =>
 test("unknown: an unreadable row says which store failed, and the settings still read", () => {
   const reading = read(answer({ state: null, stateError: "the accounting is busy" }));
   expect(reading.state).toBe("unknown");
-  expect(reading.sentence).toBe("Actual state unknown: the tick's record could not be read.");
+  expect(reading.sentence).toBe("State unknown: could not read the tick record.");
   expect(reading.chip).toBe("hourly");
 });
 
 test("a settings read that never answered says so, and claims nothing about the tick", () => {
   const failed = read(null, true);
-  expect(failed.line).toBe("Tick: could not be read");
+  expect(failed.line).toBe("Tick: could not read");
   expect(failed.tone).toBe("unknown");
-  expect(failed.status).toEqual({ headline: "Wakes could not be read", detail: null });
-  expect(read(null).line).toBe("Tick: reading…");
+  expect(failed.status).toEqual({ headline: "Wakes: could not read", detail: null });
+  expect(read(null).line).toBe("Tick: loading…");
 });
 
 test("the one wake line: the next wake and the interval while healthy, what holds it while blocked, else why nothing is due", () => {
   const healthy = answer({ state: state({ lastWakeAt: "2026-09-18T11:53:00.000Z", lastWakeReasons: ["interval"] }), effective: { ...answer().effective, wakeIntervalMinutes: 20, isDefault: false, configured: true } });
-  expect(read(healthy).wakeLine).toBe("Next wake in 13 min · every 20 min");
-  expect(read(answer({ state: state() })).wakeLine).toBe("Next wake at the next check · every 60 min");
+  expect(read(healthy).wakeLine).toBe("Next in 13 min · every 20 min");
+  expect(read(answer({ state: state() })).wakeLine).toBe("Next at next check · every 60 min");
   const held = read(answer({ state: state({ outstandingWake: { preparedAt: "2026-09-18T10:00:00.000Z", dispatch: "refused" } }) }));
-  expect(held.wakeLine).toBe("Next wake held: unresolved wake since 2h ago (dispatch refused)");
+  expect(held.wakeLine).toBe("Held: unresolved wake since 2h ago (dispatch refused)");
   const stale = read(answer({ state: state({ lastCheckAt: null }) }));
-  expect(stale.wakeLine).toBe("Wakes every 60 min · stale: no check recorded");
+  expect(stale.wakeLine).toBe("Wakes: every 60 min · stale: no check recorded");
   const off = read(answer({ state: state(), effective: { ...answer().effective, enabled: false } }));
   expect(off.wakeLine).toBe(off.status.headline);
   expect(off.wakeLine).not.toContain("Next wake");
-  expect(read(null).wakeLine).toBe("Wakes reading…");
-  expect(read(null, true).wakeLine).toBe("Wakes could not be read");
+  expect(read(null).wakeLine).toBe("Wakes: loading…");
+  expect(read(null, true).wakeLine).toBe("Wakes: could not read");
 });
 
 /* #1771: a tick whose every wake is refused reads as enabled, checking and
@@ -326,20 +325,20 @@ test("the next wake is read beside the last delivered one, and never invented (#
   const detail = (value: SeatTickSettingsAnswer) => read(value).status.detail;
   const due = answer({ state: state({ lastWakeAt: "2026-09-18T11:30:00.000Z", lastWakeReasons: ["interval"] }) });
   /* An hour after the last landing, on the hour's cadence. */
-  expect(detail(due)).toBe("Last wake 30m ago · interval · next in 30 min");
+  expect(detail(due)).toBe("Last: 30m ago · interval · next: in 30 min");
 
   /* The interval already spent: the next check is the answer, never an instant
      in the past dressed up as a schedule. */
-  expect(detail(answer({ state: state({ lastWakeAt: "2026-09-18T09:00:00.000Z" }) }))).toBe("Last wake 3h ago · next at the next check");
+  expect(detail(answer({ state: state({ lastWakeAt: "2026-09-18T09:00:00.000Z" }) }))).toBe("Last: 3h ago · next: at next check");
   /* A row that has never landed a wake is due at the next check too. */
-  expect(detail(answer({ state: state() }))).toBe("Last wake never · next at the next check");
+  expect(detail(answer({ state: state() }))).toBe("Last: never · next: at next check");
 
   /* A fence is not a schedule: while something holds the next wake back, the
      line says so and names what, once. */
   const fenced = answer({
     state: state({ lastWakeAt: "2026-09-18T11:30:00.000Z", outstandingWake: { preparedAt: "2026-09-18T10:00:00.000Z", dispatch: "refused" } }),
   });
-  expect(detail(fenced)).toBe("Next wake held: unresolved wake since 2h ago (dispatch refused)");
+  expect(detail(fenced)).toBe("Held: unresolved wake since 2h ago (dispatch refused)");
 
   /* Off means nothing is due, and a project with no row says the word. */
   const off = answer({
@@ -347,14 +346,14 @@ test("the next wake is read beside the last delivered one, and never invented (#
     state: state({ lastWakeAt: "2026-09-18T11:30:00.000Z" }),
   });
   expect(detail(off)).toBeNull();
-  expect(detail(answer())).toBe("Actual state unknown: the tick has not recorded this project.");
+  expect(detail(answer())).toBe("State unknown: the tick has not recorded this project yet.");
 
   /* A long cadence collapses into hours rather than counting minutes. */
   const daily = answer({
     effective: { ...answer().effective, wakeIntervalMinutes: 1440 },
     state: state({ lastWakeAt: "2026-09-18T09:00:00.000Z" }),
   });
-  expect(detail(daily)).toBe("Last wake 3h ago · next in 21 h");
+  expect(detail(daily)).toBe("Last: 3h ago · next: in 21 h");
 });
 
 test("both locales carry every wake reason", () => {
@@ -396,7 +395,7 @@ test("maintenance: off says so on its status line, with no card and no clause ab
   expect(r.tone).toBe("muted");
   expect(r.status).toEqual({ headline: "Maintenance off", segments: [] });
   expect(r.last).toEqual({ text: "never", links: [] });
-  expect(r.next).toBe("none while maintenance is off");
+  expect(r.next).toBe("off");
   expect(r.cardTaskId).toBeNull();
   expect(r.warning).toBeNull();
 });
@@ -407,7 +406,7 @@ test("maintenance: on and never run names the first run at the next check", () =
   expect(r.tone).toBe("ok");
   expect(r.status.headline).toBe("Maintenance every 6 h · never run");
   expect(r.status.segments).toEqual([{ kind: "text", text: expect.stringMatching(/^first run ≈ \d{2}:\d{2}$/) }]);
-  expect(r.next).toMatch(/^first run at the next check, about \d{2}:\d{2}$/);
+  expect(r.next).toMatch(/^first run ≈ \d{2}:\d{2}$/);
 });
 
 test("maintenance: a live run reads as running, links its card and defers the next run", () => {
@@ -416,7 +415,7 @@ test("maintenance: a live run reads as running, links its card and defers the ne
   expect(r.status.headline).toMatch(/^Maintenance running since \d{2}:\d{2}$/);
   expect(r.status.segments).toEqual([]);
   expect(r.cardTaskId).toBe("live-card");
-  expect(r.next).toBe("after the current run ends");
+  expect(r.next).toBe("after current run");
 });
 
 test("maintenance: a succeeded run shows time, count, the need-you link to its card and the next run", () => {
@@ -428,9 +427,9 @@ test("maintenance: a succeeded run shows time, count, the need-you link to its c
     { kind: "card", text: "3 need you", taskId: "task-1" },
     { kind: "text", text: expect.stringMatching(/^next ≈ \d{2}:\d{2}$/) },
   ]);
-  expect(r.last.text).toMatch(/^Done \d{2}:\d{2} · 9 changed$/);
+  expect(r.last.text).toMatch(/^\d{2}:\d{2} · 9 changed$/);
   expect(r.last.links).toEqual([{ kind: "card", text: "3 need you", taskId: "task-1" }]);
-  expect(r.next).toMatch(/^about \d{2}:\d{2}$/);
+  expect(r.next).toMatch(/^≈ \d{2}:\d{2}$/);
   expect(r.cardTaskId).toBe("task-1");
   /* One needs you, none needs you: the count is a plural and the link goes. */
   expect(reading(maintenance({ enabled: true, lastRun: run({ attentionCount: 1 }) })).status.segments[1]).toMatchObject({ kind: "card", text: "1 needs you" });
@@ -448,11 +447,11 @@ test("maintenance: a failed run is a warning with its reason by kind, never the 
   expect(r.tone).toBe("warn");
   expect(r.status.headline).toMatch(/^Maintenance every 3 h · failed \d{2}:\d{2}$/);
   expect(r.status.segments).toEqual([
-    { kind: "text", text: "no Codex account is available for this project" },
+    { kind: "text", text: "no Codex account available" },
     { kind: "accounts", text: "Accounts", engine: "codex" },
     { kind: "text", text: expect.stringMatching(/^retry ≈ \d{2}:\d{2}$/) },
   ]);
-  expect(r.last.text).toMatch(/^Failed \d{2}:\d{2} · no Codex account is available for this project$/);
+  expect(r.last.text).toMatch(/^Failed \d{2}:\d{2} · no Codex account available$/);
   expect(r.last.links).toEqual([{ kind: "accounts", text: "Accounts", engine: "codex" }]);
   expect(JSON.stringify(r)).not.toContain("/srv/engine");
   /* Only a missing account has the Accounts remedy. */
@@ -460,17 +459,17 @@ test("maintenance: a failed run is a warning with its reason by kind, never the 
   expect(other.last.links).toEqual([]);
   /* A kind this build does not know still reads as a failure, not as blank. */
   const odd = reading(maintenance({ enabled: true, lastRun: run({ state: "failed", failure: { kind: "from-the-future" as never, detail: "" } }) }));
-  expect(odd.last.text).toContain("the run failed for a reason this panel does not know");
+  expect(odd.last.text).toContain("unknown reason");
 });
 
 test("maintenance: a no-account run names the engine it launched on, and its Accounts link opens that engine", () => {
   const claude = reading(maintenance({ enabled: true, lastRun: run({ state: "failed", failure: { kind: "no-account", detail: "", engine: "claude" } }) }));
-  expect(claude.status.segments).toContainEqual({ kind: "text", text: "no Claude account is available for this project" });
+  expect(claude.status.segments).toContainEqual({ kind: "text", text: "no Claude account available" });
   expect(claude.status.segments).toContainEqual({ kind: "accounts", text: "Accounts", engine: "claude" });
-  expect(claude.last.text).toMatch(/ · no Claude account is available for this project$/);
+  expect(claude.last.text).toMatch(/ · no Claude account available$/);
   expect(claude.last.links).toEqual([{ kind: "accounts", text: "Accounts", engine: "claude" }]);
   const uk = reading(maintenance({ enabled: true, lastRun: run({ state: "failed", failure: { kind: "no-account", detail: "", engine: "claude" } }) }), "uk");
-  expect(uk.last.text).toContain("немає доступного акаунта Claude");
+  expect(uk.last.text).toContain("немає акаунта Claude");
   /* A record from before the engine was kept reads as the maintainer row's current engine. */
   const legacy = (engine: "claude" | "codex") => maintenanceReading(maintenance({ enabled: true, lastRun: run({ state: "failed", failure: { kind: "no-account", detail: "" } }) }), NOW, "en", t, engine);
   expect(legacy("claude")!.last.links).toEqual([{ kind: "accounts", text: "Accounts", engine: "claude" }]);
@@ -478,27 +477,27 @@ test("maintenance: a no-account run names the engine it launched on, and its Acc
 });
 
 test("maintenance: a hold says why the next run waits", () => {
-  expect(reading(maintenance({ enabled: true, waitingOn: "deployment", nextRunAt: "2026-09-18T12:05:00.000Z" })).next).toBe("held while a deployment runs");
-  expect(reading(maintenance({ enabled: true, waitingOn: "no-seat" })).next).toBe("held: the project has no seat");
+  expect(reading(maintenance({ enabled: true, waitingOn: "deployment", nextRunAt: "2026-09-18T12:05:00.000Z" })).next).toBe("waiting for deployment");
+  expect(reading(maintenance({ enabled: true, waitingOn: "no-seat" })).next).toBe("no orchestrator");
   /* No instant and nothing holding it: the checks themselves are off. */
-  expect(reading(maintenance({ enabled: true, waitingOn: null, nextRunAt: null })).next).toBe("unknown: tick checks are off");
+  expect(reading(maintenance({ enabled: true, waitingOn: null, nextRunAt: null })).next).toBe("checks are off");
 });
 
 test("maintenance: wakes off pauses it, says so on both lines, and keeps the last result", () => {
   const r = reading(maintenance({ enabled: true, waitingOn: "wakes-off", pauseReason: "paused while wakes are off", lastRun: run(), nextRunAt: null }));
   expect(r.tone).toBe("muted");
-  expect(r.next).toBe("paused while wakes are off");
-  expect(r.status.segments).toContainEqual({ kind: "text", text: "paused while wakes are off" });
-  expect(r.last.text).toMatch(/^Done \d{2}:\d{2} · 9 changed$/);
+  expect(r.next).toBe("paused (wakes off)");
+  expect(r.status.segments).toContainEqual({ kind: "text", text: "paused (wakes off)" });
+  expect(r.last.text).toMatch(/^\d{2}:\d{2} · 9 changed$/);
   /* A run that was already live carries the pause beside it. */
   const live = reading(maintenance({ enabled: true, waitingOn: "live-run", pauseReason: "paused while wakes are off", live: run({ state: "running", endedAt: null }) }));
-  expect(live.status.segments).toEqual([{ kind: "text", text: "paused while wakes are off" }]);
+  expect(live.status.segments).toEqual([{ kind: "text", text: "paused (wakes off)" }]);
 });
 
 test("maintenance: an unreadable run store warns and the setting still reads", () => {
   const r = reading(maintenance({ enabled: true, runsError: "store unreadable" }));
   expect(r.tone).toBe("warn");
-  expect(r.warning).toContain("The setting still works");
+  expect(r.warning).toContain("the setting still works");
   expect(r.status.headline).toBe("Maintenance every 3 h · never run");
 });
 
@@ -512,8 +511,176 @@ test("maintenance: both locales carry every failure kind and the status words", 
   expect(uk.status.segments[0]).toEqual({ kind: "text", text: "змінено 9" });
   expect(uk.status.segments[1]).toEqual({ kind: "card", text: "3 чекають на вас", taskId: "task-1" });
   expect(reading(maintenance({ enabled: true, lastRun: run({ attentionCount: 1 }) }), "uk").status.segments[1]).toMatchObject({ text: "1 чекає на вас" });
-  expect(uk.last.text).toMatch(/^Готово \d{2}:\d{2} · змінено 9$/);
+  expect(uk.last.text).toMatch(/^\d{2}:\d{2} · змінено 9$/);
   const failed = reading(maintenance({ enabled: true, lastRun: run({ state: "failed", failure: { kind: "no-account", detail: "" } }) }), "uk");
   expect(failed.status.segments).toContainEqual({ kind: "accounts", text: "Акаунти", engine: "codex" });
-  expect(failed.last.text).toMatch(/^Не вдалося \d{2}:\d{2} · /);
+  expect(failed.last.text).toMatch(/^Помилка \d{2}:\d{2} · /);
+});
+
+/*
+ * The root list of the panel (docs/design/seat-ticker-menu/build-brief.md
+ * §1.1): one row per section, its value on one line from the drafts Save
+ * would store, and the auto-rotation hint by precedence.
+ */
+
+const tr = (locale: "en" | "uk") => ((key: MessageKey, params?: Record<string, string | number>) => translate(locale, key, params)) as never;
+
+function fullAnswer(overrides: Partial<MaintenanceFixture> = {}): MaintenanceFixture {
+  return answer({
+    state: state({ lastWakeAt: "2026-09-18T11:56:00.000Z" }),
+    settings: { ...answer().settings, wakeIntervalMinutes: 10 },
+    effective: { ...answer().effective, wakeIntervalMinutes: 10, isDefault: false },
+    maintenance: maintenance({ enabled: true, intervalHours: 3, waitingOn: null, lastRun: run({ attentionCount: 2 }), nextRunAt: "2026-09-18T14:00:00.000Z" }),
+    curation: { enabled: true, intervalHours: 6, live: null, lastRun: null, nextRunAt: "2026-09-18T18:00:00.000Z", waitingOn: null, runsError: null } as never,
+    autoRotate: { enabled: true, thresholdPercent: 77, defaultPercent: 50, minPercent: 50, maxPercent: 90, maxAgeHours: 24, defaultAgeHours: 6, maxAgeLimit: 168,
+      compaction: { compactAtTokens: 167_000, rotateAtTokens: 154_000 }, windowKnown: true, lastAttempt: null, setBy: null, updatedAt: null, why: null },
+    release: { enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12, available: true,
+      status: { live: null, lastRun: null, request: null, hold: null, observation: { reason: "changes", count: 12, lastTag: "v1.2.0" }, blocked: null } } as never,
+    ...overrides,
+  });
+}
+
+function rootInput(value: MaintenanceFixture, overrides: Partial<SeatTickRootInput> = {}): SeatTickRootInput {
+  const r = value.autoRotate;
+  return {
+    record: value,
+    reading: seatTickReading({ answer: value, failed: false }, NOW, t),
+    wakes: { enabled: value.settings.enabled, interval: value.settings.wakeIntervalMinutes === null ? "" : String(value.settings.wakeIntervalMinutes) },
+    notes: 0,
+    autonomy: { enabled: false, hours: "8" },
+    storedAutonomy: { state: "off", until: null },
+    turbo: { state: "off", on: false, answer: null },
+    maintenance: { enabled: value.maintenance?.enabled ?? false, hours: String(value.maintenance?.intervalHours ?? 3) },
+    maintenanceView: maintenanceReading(value.maintenance, NOW, "en", t),
+    curation: { enabled: value.curation?.enabled ?? false, hours: String(value.curation?.intervalHours ?? 6) },
+    autoRotate: { enabled: r?.enabled ?? false, percent: String(r?.thresholdPercent ?? 50), hours: String(r?.maxAgeHours ?? 6) },
+    release: { enabled: value.release?.enabled ?? false, ask: value.release?.askBeforePublish ?? true, changes: String(value.release?.minChanges ?? 30), clearHold: false },
+    ...overrides,
+  };
+}
+
+const rows = (input: SeatTickRootInput, locale: "en" | "uk" = "en") => seatTickRootRows(input, NOW, locale, tr(locale));
+const valueOf = (input: SeatTickRootInput, key: string, locale: "en" | "uk" = "en") => rows(input, locale).find((row) => row.key === key);
+
+test("root: nine rows in the brief's order, and four of them only where the record carries their section", () => {
+  const all = rows(rootInput(fullAnswer()));
+  expect(all.map((row) => row.key)).toEqual(["status", "autonomy", "turbo", "wakes", "maintenance", "curation", "autoRotate", "release", "details"]);
+  expect(rows(rootInput(fullAnswer({ maintenance: undefined as never, curation: undefined, autoRotate: undefined, release: undefined })), "en").map((row) => row.key))
+    .toEqual(["status", "autonomy", "turbo", "wakes", "details"]);
+  /* Unavailable releases have no row either. */
+  const hidden = fullAnswer({ release: { ...fullAnswer().release!, available: false } });
+  expect(rows(rootInput(hidden)).some((row) => row.key === "release")).toBe(false);
+});
+
+test("root: every row's value in English and Ukrainian, from the drafts", () => {
+  const input = rootInput(fullAnswer(), { notes: 2 });
+  expect(rows(input).map((row) => [row.title, row.value])).toEqual([
+    ["Status", "next in 6 min"],
+    ["Full autonomy", "off"],
+    ["Turbo", "off"],
+    ["Wakes", "every 10 min · 2\u00A0notes"],
+    ["Maintenance", "2 need you"],
+    ["Memory curator", "every 6 h"],
+    ["Auto-rotation", "every 24 h"],
+    ["Releases", "12/30 · ask"],
+    ["Details", ""],
+  ]);
+  const ukInput = rootInput(fullAnswer(), { notes: 2, maintenanceView: maintenanceReading(fullAnswer().maintenance, NOW, "uk", tr("uk")) });
+  ukInput.reading = seatTickReading({ answer: fullAnswer(), failed: false }, NOW, tr("uk"));
+  expect(rows(ukInput, "uk").map((row) => [row.title, row.value])).toEqual([
+    ["Стан", "наступне через 6 хв"],
+    ["Повна автономія", "вимкнено"],
+    ["Турбо", "вимкнено"],
+    ["Пробудження", "кожні 10 хв · 2\u00A0нот."],
+    ["Обслуговування", "2 чекають"],
+    ["Куратор пам’яті", "кожні 6 год"],
+    ["Авторотація", "раз на 24 год"],
+    ["Релізи", "12/30 · питати"],
+    ["Деталі", ""],
+  ]);
+  /* «раз на N год» is the real hours value, and 0 hours reads as the threshold. */
+  const week = rootInput(fullAnswer(), { autoRotate: { enabled: true, percent: "77", hours: "168" } });
+  expect(valueOf(week, "autoRotate", "uk")!.value).toBe("раз на 168 год");
+  const percentOnly = rootInput(fullAnswer(), { autoRotate: { enabled: true, percent: "77", hours: "0" } });
+  expect(valueOf(percentOnly, "autoRotate", "uk")!.value).toBe("від 77%");
+  expect(valueOf(percentOnly, "autoRotate")!.value).toBe("at 77%");
+});
+
+test("root: the status row names the state, or the next wake while healthy", () => {
+  expect(valueOf(rootInput(fullAnswer({ state: state() })), "status")!.value).toBe("at next check");
+  expect(valueOf(rootInput(fullAnswer({ state: null })), "status")!.value).toBe("unknown");
+  const paused = fullAnswer({ effective: { ...answer().effective, enabled: false } });
+  expect(valueOf(rootInput(paused), "status")!.value).toBe("off");
+  const stale = fullAnswer({ state: state({ lastCheckAt: "2026-09-18T11:00:00.000Z" }) });
+  expect(valueOf(rootInput(stale), "status")).toMatchObject({ value: "stale", tone: "warn" });
+  const blocked = fullAnswer({ state: state({ outstandingWake: { preparedAt: "2026-09-18T10:00:00.000Z", dispatch: "refused" } }) });
+  expect(valueOf(rootInput(blocked), "status")).toMatchObject({ value: "held", tone: "warn" });
+});
+
+test("root: drafts override the stored values, so an unsaved edit shows on its row", () => {
+  const value = fullAnswer();
+  const input = rootInput(value, {
+    wakes: { enabled: false, interval: "" },
+    autonomy: { enabled: true, hours: "unlimited" },
+    maintenance: { enabled: true, hours: "5" },
+    curation: { enabled: false, hours: "6" },
+    autoRotate: { enabled: true, percent: "60", hours: "12" },
+    release: { enabled: true, ask: false, changes: "40", clearHold: false },
+  });
+  const byKey = Object.fromEntries(rows(input).map((row) => [row.key, row]));
+  expect(byKey.wakes!.value).toBe("off");
+  expect(byKey.autonomy).toMatchObject({ value: "no end", dot: "autonomy" });
+  /* The attention count outranks the cadence; without it the drafted hours show. */
+  expect(byKey.maintenance!.value).toBe("2 need you");
+  const quiet = fullAnswer({ maintenance: maintenance({ enabled: true, waitingOn: null, lastRun: run({ attentionCount: 0 }) }) });
+  expect(valueOf(rootInput(quiet, { maintenance: { enabled: true, hours: "5" } }), "maintenance")!.value).toBe("every 5 h");
+  expect(byKey.curation).toMatchObject({ value: "off", tone: "muted" });
+  expect(byKey.autoRotate!.value).toBe("every 12 h");
+  expect(byKey.autoRotate!.hint!.text).toBe("Threshold 60%, compaction ~167k — rotates at 154k.");
+  expect(byKey.release!.value).toBe("12/40 · auto");
+  /* A timed autonomy draft ends hours from now; a kept one shows the stored end. */
+  const timed = valueOf(rootInput(value, { autonomy: { enabled: true, hours: "8" } }), "autonomy")!.value;
+  expect(timed).toMatch(/^until \d{2}:\d{2}$/);
+  const kept = valueOf(rootInput(value, { autonomy: { enabled: true, hours: "keep" }, storedAutonomy: { state: "timed", until: "2026-09-18T18:00:00.000Z" } }), "autonomy")!.value;
+  expect(kept).toMatch(/^until \d{2}:\d{2}$/);
+});
+
+test("root: the auto-rotation hint by precedence — failed, unknown window, compaction, percent only, standard", () => {
+  const base = fullAnswer();
+  const rotate = base.autoRotate!;
+  const hint = (autoRotate: NonNullable<MaintenanceFixture["autoRotate"]>, hours = "24") =>
+    valueOf(rootInput(fullAnswer({ autoRotate }), { autoRotate: { enabled: true, percent: "77", hours } }), "autoRotate")!;
+  const failed = hint({ ...rotate, windowKnown: false, lastAttempt: { startedAt: "2026-09-18T11:00:00.000Z", nextAttemptAt: "2026-09-18T13:00:00.000Z" } as never });
+  expect(failed.hint).toMatchObject({ warn: true, text: expect.stringMatching(/^Attempt at \d{2}:\d{2} failed — retry after \d{2}:\d{2}\.$/) });
+  expect(failed.tone).toBe("warn");
+  expect(hint({ ...rotate, windowKnown: false }).hint).toEqual({ text: "Model window unknown — context rotation will not trigger.", warn: true });
+  expect(hint(rotate).hint).toEqual({ text: "Threshold 77%, compaction ~167k — rotates at 154k.", warn: false });
+  expect(hint({ ...rotate, compaction: null }, "0").hint).toEqual({ text: "When idle; time-based rotation is off.", warn: false });
+  expect(hint({ ...rotate, compaction: null }).hint).toEqual({ text: "Or at 77% context — when idle.", warn: false });
+  /* Off: no hint at all. */
+  expect(valueOf(rootInput(base, { autoRotate: { enabled: false, percent: "77", hours: "24" } }), "autoRotate")).toMatchObject({ value: "off", tone: "muted" });
+  expect(valueOf(rootInput(base, { autoRotate: { enabled: false, percent: "77", hours: "24" } }), "autoRotate")!.hint).toBeUndefined();
+});
+
+test("root: the Ukrainian plural of the maintenance count", () => {
+  const count = (attentionCount: number) => {
+    const value = fullAnswer({ maintenance: maintenance({ enabled: true, waitingOn: null, lastRun: run({ attentionCount }) }) });
+    return valueOf(rootInput(value), "maintenance", "uk")!.value;
+  };
+  expect([count(1), count(2), count(5), count(21)]).toEqual(["1 чекає", "2 чекають", "5 чекають", "21 чекає"]);
+});
+
+test("root: turbo, releases and details name their states", () => {
+  const value = fullAnswer();
+  const turbo = (state: string, on: boolean, episode: unknown, progress: unknown = null) =>
+    valueOf(rootInput(value, { turbo: { state, on, answer: { episode, progress } as never } }), "turbo")!;
+  expect(turbo("disabled", false, null).value).toBe("unavailable");
+  expect(turbo("switching", true, { until: null, credits: { approved: false } }, { switched: 1, armed: 0, skipped: 0, failed: 1, pending: 3 }).value).toBe("switching 2/5");
+  expect(turbo("on", true, { until: "2026-09-18T15:00:00.000Z", credits: { approved: true } })).toMatchObject({ value: expect.stringMatching(/^until \d{2}:\d{2} · credits$/), dot: "turbo" });
+  expect(turbo("on", true, { until: null, credits: { approved: false } }).value).toBe("until off");
+  const mismatch = fullAnswer({ release: { ...value.release!, status: { ...value.release!.status, observation: { reason: "release-version-mismatch", count: 3, lastTag: "v1" } } } as never });
+  expect(valueOf(rootInput(mismatch), "release")).toMatchObject({ value: "version mismatch", tone: "warn" });
+  const broken = fullAnswer({ journalError: "/srv/journal unreadable" });
+  expect(valueOf(rootInput(broken), "details")).toMatchObject({ value: "read error", tone: "warn" });
+  expect(valueOf(rootInput(value), "details")).toMatchObject({ value: "", noDot: true });
 });

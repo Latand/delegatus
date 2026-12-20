@@ -9,7 +9,7 @@ import type { TurboSetting } from "@/lib/monitor/turbo";
 
 /*
  * Turbo's «Форсаж» control in the seat tick panel (docs/design/turbo-mode.md
- * §2.3, §6): the switch beside Full autonomy, the confirmation with its
+ * §2.3, §6): the switch on the Turbo page, the confirmation with its
  * separate paid-credit approval, the optimistic save with rollback, the
  * immediate off, the disabled reason, the status line and the dock mark.
  */
@@ -117,11 +117,11 @@ test.each(["en", "uk"] as const)("switch failures remain visible in the existing
   setting.switches = [{ conversationId: "conversation_failed", accountId: "acct-a", model: "gpt-6.1-sol", from: "default", to: "ultrafast", state: "failed", reason: "native tier update refused", at: ago(1) },
     { conversationId: "conversation_priority", accountId: "acct-b", model: "gpt-6.1-sol", from: null, to: "priority", state: "reverting", reason: "Turbo ended; switch back failed: socket closed", at: ago(1) }];
   getAnswer = record(turboOn(setting, { titles: { conversation_failed: "Review issue #913" } }));
-  await mountOpen();
+  await mountOpen("details");
   const details = dom.document.querySelector("[data-turbo-switch-details]");
   expect(details).not.toBeNull();
   const text = details!.textContent ?? "";
-  expect(text).toContain(lang === "uk" ? "Деталі перемикань турбо" : "Turbo switch details");
+  expect(text).toContain(lang === "uk" ? "Перемикання турбо" : "Turbo switches");
   expect(text).toContain("Review issue #913");
   expect(text).toContain("Account A · GPT-6.1-Sol · " + (lang === "uk" ? "типово" : "standard") + " → Ultrafast");
   expect(text).toContain("Account B · GPT-6.1-Sol · " + (lang === "uk" ? "типово" : "standard") + " → Fast");
@@ -140,7 +140,7 @@ test.each(["en", "uk"] as const)("a failed switch shows in the status line, apar
   getAnswer = record(turboOn(failed, { progress: { ...progress(0, 6), failed: 1 } }));
   const first = await mountOpen();
   const withFailure = q("[data-turbo-status]")!.textContent;
-  expect(withFailure).toMatch(lang === "uk" ? /^Турбо до \d\d:\d\d · не перемкнено: 1, див\. Деталі$/ : /^Turbo until \d\d:\d\d · not switched: 1, see Details$/);
+  expect(withFailure).toMatch(lang === "uk" ? /^Турбо до \d\d:\d\d · не перемкнено: 1 \(Деталі\)$/ : /^Turbo until \d\d:\d\d · not switched: 1 \(Details\)$/);
   roots.delete(first); flushSync(() => first.unmount());
   resetSeatTickSettingsCacheForTests();
   getAnswer = record(turboOn(episode(), { progress: progress(0, 7) }));
@@ -152,7 +152,8 @@ test.each(["en", "uk"] as const)("a failed switch shows in the status line, apar
 async function settle(root: Root, rounds = 5) {
   for (let round = 0; round < rounds; round += 1) { await new Promise(resolve => setTimeout(resolve, 0)); flushSync(() => root.render(view())); }
 }
-async function mountOpen(): Promise<Root> {
+/** Opens the panel and its Turbo page (or the page named), through the root list's own row. */
+async function mountOpen(page = "turbo"): Promise<Root> {
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
@@ -161,6 +162,8 @@ async function mountOpen(): Promise<Root> {
   await settle(root);
   const chip = body().querySelector("[data-seat-tick-chip]") as HTMLElement;
   chip.focus(); flushSync(() => chip.click());
+  await settle(root);
+  flushSync(() => (body().querySelector(`[data-seat-tick-open="${page}"]`) as HTMLElement).click());
   await settle(root);
   return root;
 }
@@ -180,18 +183,26 @@ function choose(select: HTMLSelectElement, value: string) {
   flushSync(() => select.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event));
 }
 
-test("the control sits on its own row in the Full autonomy section, above the wakes; off, it says what Turbo does", async () => {
-  await mountOpen();
-  const section = q("[data-seat-tick-autonomy-section]")!;
-  expect(section.contains(control())).toBe(true);
-  expect(section.querySelector("[data-turbo-head]")?.textContent).toBe("Turbo");
+test("the control sits on the Turbo page's Enable row; off, the root row says off and the page says what Turbo does", async () => {
+  const root = await mountOpen("status");
+  /* The root list shows Turbo as one row with its value and no control inside it. */
+  flushSync(() => (q("[data-seat-tick-back]") as HTMLElement).click());
+  await settle(root);
+  const row = q("[data-seat-tick-open=\"turbo\"]")!;
+  expect(row.querySelector("[data-seat-tick-row-value]")?.textContent).toBe("off");
+  expect(row.querySelector("[role=switch]")).toBeNull();
+  click(row);
+  await settle(root);
+  expect(q("[data-seat-tick-page-title]")?.textContent).toBe("Turbo");
+  expect(q("[data-turbo-row]")!.contains(control())).toBe(true);
+  expect(q("[data-turbo-head]")?.textContent).toBe("Enable");
   expect(control().getAttribute("role")).toBe("switch");
   expect(control().getAttribute("aria-checked")).toBe("false");
   expect(control().getAttribute("aria-haspopup")).toBe("dialog");
-  expect(q("[data-turbo-about]")?.textContent).toBe("Turbo: Codex agents run at their account's fastest speed. Limits are spent faster.");
-  // The section moved above the wakes so it stays on the popover's first screen.
-  const order = [...body().querySelectorAll("[data-seat-tick-autonomy-section], [data-seat-tick-enabled]")].map(node => node.hasAttribute("data-seat-tick-autonomy-section") ? "autonomy" : "wakes");
-  expect(order).toEqual(["autonomy", "wakes"]);
+  expect(q("[data-turbo-about]")?.textContent).toBe("Turbo: fastest Codex speed; limits are spent faster.");
+  /* The wakes and autonomy controls are on their own pages. */
+  expect(q("[data-seat-tick-enabled]")).toBeNull();
+  expect(q("[data-seat-tick-autonomy-section]")).toBeNull();
 });
 
 test("turning on opens the confirmation: what changes, accounts, the separate unticked credit box, Claude, duration 2 h", async () => {
@@ -229,7 +240,7 @@ test("confirm never ticks the credit approval: optimistic on at once, then the r
   await settle(root);
   expect(puts().map(entry => entry.body.turbo)).toEqual([{ enabled: true, hours: 2 }]);
   expect(q("[data-turbo-about]")?.getAttribute("data-turbo-credits-outcome")).toBe("off");
-  expect(q("[data-turbo-about]")?.textContent).toBe("Turbo without credits: only the accounts' included limits. Turn it off any time; conversations return to their previous speed from their next turn.");
+  expect(q("[data-turbo-about]")?.textContent).toBe("No credits: included account limits only. Turning off applies from the next turn.");
 });
 
 test("the approval names the paying accounts, removes «until turned off» and is cleared by cancel", async () => {
@@ -259,7 +270,7 @@ test("the approval names the paying accounts, removes «until turned off» and i
   await settle(root);
   expect(puts().map(entry => entry.body.turbo)).toEqual([{ enabled: true, hours: 4, credits: true, creditAccounts: ["acct-a", "acct-b"] }]);
   expect(q("[data-turbo-about]")?.getAttribute("data-turbo-credits-outcome")).toBe("on");
-  expect(q("[data-turbo-about]")?.textContent).toContain("Turbo with credits: after the limit, accounts Account A, Account B pay with credits.");
+  expect(q("[data-turbo-about]")?.textContent).toContain("With credits: after the limit, Account A, Account B spends credits.");
   expect(q("[data-seat-tick-turbo-mark]")?.getAttribute("data-seat-tick-turbo-mark")).toBe("credits");
 });
 
@@ -296,7 +307,7 @@ test("off is immediate, with no dialog; the status line counts the sweep and the
   const root = await mountOpen();
   expect(control().getAttribute("aria-checked")).toBe("true");
   expect(control().getAttribute("data-turbo")).toBe("switching");
-  expect(q("[data-turbo-status]")?.textContent).toMatch(/^Turbo until \d\d:\d\d · switching conversations: 2 of 7$/);
+  expect(q("[data-turbo-status]")?.textContent).toMatch(/^Turbo until \d\d:\d\d · switching 2\/7$/);
   const chip = q("[data-seat-tick-chip]")!;
   expect(chip.getAttribute("aria-valuetext")).toMatch(/^Turbo until \d\d:\d\d, without credits\. /);
   expect(chip.querySelector("[data-seat-tick-turbo-mark]")).not.toBeNull();
@@ -319,14 +330,16 @@ test("ending soon says the minutes left; disabled says why and cannot be pressed
   root = await mountOpen();
   expect(control().disabled).toBe(true);
   expect(control().getAttribute("data-turbo")).toBe("disabled");
-  expect(q("[data-turbo-about]")?.textContent).toBe("Turbo unavailable: the allowed Codex accounts offer no faster tier.");
+  expect(q("[data-turbo-about]")?.textContent).toBe("Unavailable: allowed Codex accounts have no faster tier.");
 });
 
 test("Ukrainian: the control, the caption and the dialog read in the operator's language", async () => {
   setLocale("uk");
   const root = await mountOpen();
-  expect(q("[data-turbo-head]")?.textContent).toBe("Турбо");
-  expect(q("[data-turbo-about]")?.textContent).toBe("Турбо: агенти Codex працюють на найшвидшій швидкості свого акаунта. Ліміти витрачаються швидше.");
+  expect(q("[data-seat-tick-page-title]")?.textContent).toBe("Турбо");
+  expect(q("[data-seat-tick-back]")?.textContent).toBe("← Назад");
+  expect(q("[data-turbo-head]")?.textContent).toBe("Увімкнути");
+  expect(q("[data-turbo-about]")?.textContent).toBe("Турбо: найшвидший рівень Codex; ліміти витрачаються швидше.");
   click(control()); await settle(root);
   expect(dialog()!.textContent).toContain("Увімкнути турбо?");
   expect(dialog()!.textContent).toContain("Дозволити платні кредити");

@@ -1,9 +1,12 @@
 "use client";
 
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import { ArrowUpRight, LoaderCircle, RotateCcw } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { ArrowUpRight, Check, ChevronRight, LoaderCircle, RotateCcw } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type KeyboardEvent, type ReactNode, type SetStateAction } from "react";
 
+import { EngineMark } from "@/components/EngineMark";
+import { engineWord } from "@/components/kanban/identityMarks";
+import { ModelMark } from "@/components/kanban/StageGlyph";
 import { Select } from "@/components/ui/Select";
 import { requestAccountPanel } from "@/lib/accounts/openPanel";
 import type { CurationAnswer } from "@/lib/memory/curation/answer";
@@ -20,7 +23,7 @@ function autonomyView(record: SeatTickSettingsAnswer | null): AutonomyView {
   const episode = record?.autonomy?.episode ?? null;
   return { state: !autonomyActive(episode, Date.now()) ? "off" : episode?.until ? "timed" : "unlimited", until: episode?.until ?? null, startedAt: episode?.startedAt ?? null, episode };
 }
-import { maintenanceReading, seatTickAge, seatTickLocalTime, seatTickReading, type MaintenanceReading, type SeatTickReading, type StatusSegment } from "./seatTickView";
+import { maintenanceReading, seatTickAge, seatTickLocalTime, seatTickReading, seatTickRootRows, type MaintenanceReading, type SeatTickPage, type SeatTickPageKey, type SeatTickReading, type SeatTickRootRow, type StatusSegment } from "./seatTickView";
 import { AntigravityConfirm } from "../onboarding/AntigravityConfirm";
 import { offeredModels, runtimeForEngine, runtimeForModel, useMaintainerRole, type MaintainerRoleRead, type MaintainerRuntime } from "./useMaintainerRole";
 import type { SeatTickChange, SeatTickSettingsRead } from "./useSeatTickSettings";
@@ -29,26 +32,28 @@ import type { SeatTickChange, SeatTickSettingsRead } from "./useSeatTickSettings
  * What is inside the seat tick popover and inside the seat tick sheet — the
  * same content in the same order on both surfaces (#1681), because the desktop
  * and the phone are showing one record and there is no second thing to say
- * about it on a smaller screen:
+ * about it on a smaller screen (docs/design/seat-ticker-menu/build-brief.md):
  *
- *   1. the head: the project;
- *   2. STATUS, read only and first: one line for the wakes, one for board
- *      maintenance, so the panel answers «is it working» before it offers to
- *      change anything;
- *   3. ORCHESTRATOR WAKES, editable: the switch, and only the fields that
- *      matter for the draft in hand;
- *   4. BOARD MAINTENANCE (#2162), editable: its switch, its interval and the
- *      agent that runs it — one source of truth with Settings → agent mapping;
- *   5. AUTO-ROTATION: its switch and context threshold;
- *   6. one Save for all of it, shown only while something changed;
- *   7. Details, closed — the board card, who set it, the monitor prompt, the
- *      last delivery.
+ *   - the ROOT is a list, one row per section — status, full autonomy, turbo,
+ *     wakes, board maintenance, the role-memory curator, auto-rotation,
+ *     releases and details — each with its current value on one short line
+ *     and no control inside it (`seatTickRootRows`);
+ *   - each row opens that section's PAGE, with «← Back» at its top: the
+ *     section's switch on an «Enable» row, then only the fields and facts
+ *     that matter for the draft in hand. Details is the one page an id, a
+ *     path or journal text may appear on;
+ *   - one Save for all of it, on every page, shown only while something
+ *     changed; a row whose section holds an unsaved edit carries a mark.
+ *
+ * Which page is shown is the host's (`useSeatTickPage`), beside its draft, so
+ * moving between pages never loses an edit and every opening starts at root.
  *
  * Two things differ by surface and nothing else does. Control sizing: the
  * phone gives every hit target 44 px (mobile v2 §5), which the incumbent row
- * on the desktop cannot spend. And WHERE the Save goes: the popover renders it
- * under the form, the sheet parks it in its footer at the thumb — which is why
- * the draft lives in `useSeatTickDraft`, above both, rather than inside this
+ * on the desktop cannot spend. And WHERE Save and «← Back» go: the popover
+ * keeps them in sticky bands at its bottom and top, the sheet parks Save in
+ * its footer at the thumb and «← Back» in its pinned row — which is why the
+ * draft lives in `useSeatTickDraft`, above both, rather than inside this
  * component where a footer could not reach it.
  *
  * Nothing here validates. Every rule about what a tick setting may be lives in
@@ -290,6 +295,9 @@ export interface SeatTickDraftState {
   change: SeatTickChange;
   /** Anything in the panel differs from what is stored. */
   dirty: boolean;
+  /** The sections whose drafts differ from the record: their root rows carry
+      the unsaved mark. Turbo saves at once and is never one of them. */
+  dirtySections: ReadonlySet<SeatTickPageKey>;
   saving: boolean;
   /** One Save for the panel. The tick settings and the agent mapping are two
       stores and so two writes; each lands or is refused on its own, a write
@@ -436,6 +444,14 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
     keepStoredRuntime,
     change,
     dirty: requestDirty || roleDirty || autonomyDirty,
+    dirtySections: new Set<SeatTickPageKey>([
+      ...(["enabled", "wakeIntervalMinutes", "reason", "clearUnknownInstructions", "removeSeatNotes", "untilMinutes"] as const).some(key => key in tickChange) ? ["wakes" as const] : [],
+      ...(autonomyDirty ? ["autonomy" as const] : []),
+      ...(maintenanceDirty || roleDirty ? ["maintenance" as const] : []),
+      ...(Object.keys(curationChange).length ? ["curation" as const] : []),
+      ...(Object.keys(autoChange).length ? ["autoRotate" as const] : []),
+      ...(Object.keys(releaseChange).length ? ["release" as const] : []),
+    ]),
     saving: read.saving || roleSaving,
     save,
   };
@@ -596,7 +612,119 @@ function Segments({ segments, phone, onOpened }: { segments: readonly StatusSegm
   );
 }
 
-export function SeatTickBody({ project, projectName, read, state, surface, actions, onOpenedCard }: {
+/** Where the panel is: its root list, or one section's page. Held by each
+    host beside its draft, so stepping between pages never loses an edit, and
+    every opening starts at the root. Moving between pages puts focus on the
+    page's way back or on the row that was opened, and the scroller back at
+    its top. */
+export function useSeatTickPage(scope: () => HTMLElement | null, scroller: () => HTMLElement | null) {
+  const [page, setPageState] = useState<SeatTickPage>("root");
+  const opened = useRef<SeatTickPageKey | null>(null);
+  const moved = useRef(false);
+  const setPage = useCallback((next: SeatTickPage) => {
+    if (next !== "root") opened.current = next;
+    moved.current = true;
+    setPageState(next);
+  }, []);
+  useLayoutEffect(() => {
+    if (!moved.current) return;
+    moved.current = false;
+    const root = scope();
+    const box = scroller();
+    if (box) box.scrollTop = 0;
+    const target = page === "root"
+      ? root?.querySelector<HTMLElement>(`[data-seat-tick-open="${opened.current ?? ""}"]`)
+      : root?.querySelector<HTMLElement>("[data-seat-tick-back]");
+    target?.focus({ preventScroll: true });
+  }, [page, scope, scroller]);
+  return { page, setPage };
+}
+
+/** The title a section's page wears beside «← Back». */
+const PAGE_TITLE: Record<SeatTickPageKey, MessageKey> = {
+  status: "seatTick.nav.status",
+  autonomy: "seatTick.autonomy.head",
+  turbo: "seatTick.turbo.head",
+  wakes: "seatTick.wakesHead",
+  maintenance: "seatTick.maintenance.head",
+  curation: "seatTick.curation.head",
+  autoRotate: "seatTick.autoRotate.head",
+  release: "seatTick.release.head",
+  details: "seatTick.details",
+};
+
+/** The way back from a section's page: the desktop's sticky top band, and the
+    phone's pinned row under the sheet title. The arrow is in the string. */
+export function SeatTickBack({ project, page, phone, onBack }: { project: string; page: SeatTickPageKey; phone: boolean; onBack: () => void }) {
+  const { t } = useSeatLocale(project);
+  return (
+    <div
+      data-seat-tick-back-row
+      className={phone
+        ? "flex min-h-11 w-full shrink-0 items-center gap-2 border-b border-border px-4"
+        : "sticky top-0 z-10 -mx-3 -mt-3 flex min-w-0 items-center gap-2 border-b border-border bg-card px-3 py-1.5"}
+    >
+      <button
+        type="button"
+        data-seat-tick-back
+        aria-label={t("seatTick.nav.backAria")}
+        onClick={onBack}
+        className={`inline-flex ${phone ? "min-h-11 text-body" : "min-h-7 text-ui"} shrink-0 items-center rounded-control px-1 font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
+      >
+        {t("seatTick.nav.back")}
+      </button>
+      <h3 data-seat-tick-page-title className={`min-w-0 flex-1 truncate ${phone ? "text-body" : "text-ui"} font-semibold text-primary`}>{t(PAGE_TITLE[page])}</h3>
+    </div>
+  );
+}
+
+/** A section page's first row: «Enable» beside the section's own switch. */
+function EnableRow({ row, children }: { row: string; children: ReactNode }) {
+  const { t } = useLocale();
+  return (
+    <div className={`flex min-w-0 items-center gap-2 ${row}`}>
+      <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.toggle.enable")}</span>
+      {children}
+    </div>
+  );
+}
+
+/** One row of the root list: its dot, its title, its value on one line and a
+    chevron, with the auto-rotation hint under it. Nothing in it is a control
+    of its own; the whole row opens the section's page. */
+function RootRow({ row, unsaved, phone, unsavedLabel, onOpen }: { row: SeatTickRootRow; unsaved: boolean; phone: boolean; unsavedLabel: string; onOpen: () => void }) {
+  const dot = row.dot === "autonomy"
+    ? <span aria-hidden data-seat-tick-dot="autonomy" className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--tick-3)]" />
+    : row.dot === "turbo"
+      ? <span aria-hidden data-seat-tick-dot="turbo" className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-codex)]" />
+      : row.noDot ? <span aria-hidden className="h-1.5 w-1.5 shrink-0" /> : <SeatTickDot tone={row.tone} />;
+  return (
+    <button
+      type="button"
+      data-seat-tick-open={row.key}
+      onClick={onOpen}
+      className={`flex w-full min-w-0 flex-col justify-center gap-0.5 border-t border-border text-left hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 active:bg-sunken ${phone ? "min-h-11 px-4 py-2 text-body" : "min-h-[30px] px-3 py-1 text-ui"}`}
+    >
+      <span className="flex w-full min-w-0 items-center gap-2">
+        {dot}
+        <span data-seat-tick-row-title className="min-w-0 shrink truncate text-primary">{row.title}</span>
+        {unsaved ? (
+          <span data-seat-tick-row-unsaved className="inline-flex shrink-0 items-center">
+            <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />
+            <span className="sr-only">{unsavedLabel}</span>
+          </span>
+        ) : null}
+        <span data-seat-tick-row-value className="ml-auto shrink-0 whitespace-nowrap pl-2 text-right text-secondary tabular-nums">{row.value}</span>
+        <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted" />
+      </span>
+      {row.hint ? (
+        <span data-seat-tick-row-hint className={`block min-w-0 pl-3.5 pr-5 ${phone ? "text-label" : "text-caption"} leading-4 ${row.hint.warn ? "text-warning" : "text-muted"}`}>{row.hint.text}</span>
+      ) : null}
+    </button>
+  );
+}
+
+export function SeatTickBody({ project, projectName, read, state, surface, actions, onOpenedCard, page = "root", onPage = () => {} }: {
   project: string;
   projectName: string;
   read: SeatTickSettingsRead;
@@ -608,6 +736,9 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
   /** Called after a status link opened a card or the accounts: the popover
       closes itself so it does not sit over what it opened. */
   onOpenedCard?: () => void;
+  /** The page shown: the root list or one section. The host holds it. */
+  page?: SeatTickPage;
+  onPage?: (page: SeatTickPage) => void;
 }) {
   const { t, locale } = useSeatLocale(project);
   // eslint-disable-next-line react-hooks/purity -- this snapshot only formats the current status reading.
@@ -646,14 +777,43 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
   const turbo = useTurboControl(read, now);
 
   /* The field can contain a standing instruction. Grow it on every draft
-     change, and when a saved value is loaded, so reopening the panel shows
-     the whole note without making a long instruction take over the panel. */
+     change, when a saved value is loaded, and when the Wakes page mounts it,
+     so opening the page shows the whole note without making a long
+     instruction take over the panel. A page that grows past the panel's
+     height gains a scrollbar, which narrows the field and rewraps its text,
+     so a change of the field's width fits it again. */
   useLayoutEffect(() => {
     const field = reasonRef.current;
     if (!field) return;
-    field.style.height = "auto";
-    field.style.height = `${field.scrollHeight + 2}px`;
-  }, [draft.reason]);
+    const fit = () => {
+      field.style.height = "auto";
+      field.style.height = `${field.scrollHeight + 2}px`;
+      /* Collapsing the field to measure it can drop the panel's scrollbar, so
+         the first reading is taken at the wider width; read again once the
+         height is back and the scrollbar with it. */
+      if (field.scrollHeight > field.clientHeight) field.style.height = `${field.scrollHeight + 2}px`;
+    };
+    fit();
+    if (typeof ResizeObserver === "undefined") return;
+    let width = field.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (field.clientWidth === width) return;
+      width = field.clientWidth;
+      fit();
+    });
+    observer.observe(field);
+    return () => observer.disconnect();
+  }, [draft.reason, page]);
+
+  /* A Save that ends in the Antigravity question or a refused runtime shows it
+     beside the picker, so the panel goes there. */
+  const agentAttention = state.antigravityPending || !!state.runtimeError;
+  const hadAgentAttention = useRef(agentAttention);
+  useEffect(() => {
+    if (agentAttention && !hadAgentAttention.current && page !== "maintenance") onPage("maintenance");
+    hadAgentAttention.current = agentAttention;
+  }, [agentAttention, page, onPage]);
+
   const storedUntil = record?.settings.until ?? null;
   const row = phone ? "min-h-11" : "min-h-7";
   const control = phone
@@ -675,31 +835,195 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
      every cadence. The interval is shown while wakes are enabled. */
   const leavesDefaults = !draft.enabled || draft.interval.trim() !== "";
   const typedInterval = Number(draft.interval);
-  const checkEvery = record?.policy.checkIntervalMinutes ?? null;
-  const intervalHint = !record
-    ? null
-    : checkEvery === null
-      ? t("seatTick.intervalHintChecksOff")
-      : draft.interval.trim() !== "" && Number.isFinite(typedInterval) && typedInterval < checkEvery
-        ? t("seatTick.intervalHint", { every: checkEvery })
-        : null;
+  const checkEvery = record.policy.checkIntervalMinutes ?? null;
+  const intervalHint = checkEvery === null
+    ? t("seatTick.intervalHintChecksOff")
+    : draft.interval.trim() !== "" && Number.isFinite(typedInterval) && typedInterval < checkEvery
+      ? t("seatTick.intervalHint", { every: checkEvery })
+      : null;
 
-  return (
-    <div
-      data-seat-tick-body={project}
-      data-seat-tick-state={reading.state}
-      className={`flex min-w-0 flex-col gap-3 ${phone ? "px-4 pb-3" : "p-3"}`}
-    >
-      {/* The phone's sheet header already says «Seat tick · <project>», so
-          repeating it here is the same line twice in 44 px of vertical room.
-          The desktop popover has no header of its own, so it keeps it. */}
-      {phone ? null : (
-        <p className="min-w-0 truncate text-label font-semibold text-secondary" title={projectName}>
-          {t("seatTick.head", { project: projectName })}
-        </p>
-      )}
+  const rows = page === "root" ? seatTickRootRows({
+    record,
+    reading,
+    wakes: draft,
+    notes: keptNotes.length,
+    autonomy: state.autonomy,
+    storedAutonomy: state.storedAutonomy,
+    turbo: { state: turbo.state, on: turbo.on, answer: turbo.answer },
+    maintenance: state.maintenance,
+    maintenanceView,
+    curation: state.curation,
+    autoRotate: state.autoRotate,
+    release: state.release,
+  }, now, locale, t) : [];
+  /* A page whose section the record no longer carries falls back to the list. */
+  const shown: SeatTickPage = page === "maintenance" && !(maintenance && maintenanceView) ? "root"
+    : page === "curation" && !record.curation ? "root"
+      : page === "autoRotate" && !record.autoRotate ? "root"
+        : page === "release" && !record.release?.available ? "root"
+          : page;
 
-      {/* STATUS — read only, first, and each fact once. */}
+  const wakes = (
+    <div data-seat-tick-wakes className="flex min-w-0 flex-col gap-2">
+      <EnableRow row={row}>
+        <Toggle
+          on={draft.enabled}
+          label={t(draft.enabled ? "seatTick.disableAria" : "seatTick.enableAria")}
+          phone={phone}
+          disabled={state.saving}
+          attr={{ "data-seat-tick-enabled": String(draft.enabled) }}
+          onToggle={() => { setDraft(previous => ({ ...previous, enabled: !previous.enabled })); if (draft.enabled) state.setAutonomy(previous => ({ ...previous, enabled: false })); }}
+        />
+      </EnableRow>
+
+      {draft.enabled ? (
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="text-ui text-primary">{t("seatTick.intervalLabel")}</span>
+          <input
+            type="number"
+            min={1}
+            step={1}
+            inputMode="numeric"
+            data-seat-tick-interval
+            value={draft.interval}
+            disabled={state.saving}
+            placeholder={t("seatTick.intervalPlaceholder", { minutes: record.defaultWakeIntervalMinutes ?? 60 })}
+            onChange={(event) => setDraft((previous) => ({ ...previous, interval: event.target.value }))}
+            className={`${control} w-full tabular-nums disabled:opacity-50`}
+          />
+          {intervalHint ? <span data-seat-tick-interval-hint className="text-caption leading-4 text-muted">{intervalHint}</span> : null}
+        </label>
+      ) : null}
+
+      {leavesDefaults ? (
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="text-ui text-primary">{t("seatTick.untilLabel")}</span>
+          <Select
+            roomy={phone}
+            data-seat-tick-until
+            value={draft.until}
+            disabled={state.saving}
+            onChange={(event) => setDraft((previous) => ({ ...previous, until: event.target.value }))}
+            className={phone ? "h-11 w-full" : "w-full"}
+          >
+            {/* The expiry the record already carries, as a local time: every
+                choice below is «from now», and picking one of them would move
+                an expiry the operator never touched. */}
+            {storedUntil ? (
+              <option value="keep">
+                {t("seatTick.untilKeep", { time: seatTickLocalTime(storedUntil, now, locale) ?? storedUntil })}
+              </option>
+            ) : null}
+            {UNTIL_CHOICES.map((choice) => (
+              <option key={choice.value || "stands"} value={choice.value}>{t(choice.key)}</option>
+            ))}
+          </Select>
+        </label>
+      ) : null}
+
+      <label className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+          <span className="text-ui text-primary">{t("seatTick.reasonLabel")}</span>
+          {/* Over the limit the phone gives the counter its own line under
+              the label, at label size: Save refuses until it is fixed. */}
+          {counted ? (
+            <span
+              data-seat-tick-character-count={instructionLength}
+              aria-live="polite"
+              className={overLimit
+                ? `${phone ? "w-full text-label" : "text-caption"} leading-4 text-danger`
+                : "text-caption leading-4 text-muted"}
+            >
+              {t("seatTick.instructionsCharacterCount", { count: instructionLength })}
+              {overLimit ? (
+                <span data-seat-tick-over-limit> · {t("seatTick.instructionsOverLimit", { over: instructionLength - 500 })}</span>
+              ) : null}
+            </span>
+          ) : null}
+        </div>
+        <textarea
+          ref={reasonRef}
+          aria-describedby={`seat-tick-instructions-${surface}`}
+          rows={2}
+          data-seat-tick-reason
+          value={draft.reason}
+          disabled={state.saving}
+          onChange={(event) => setDraft((previous) => ({ ...previous, reason: event.target.value }))}
+          className={`min-h-0 w-full resize-none overflow-hidden rounded-control border border-border bg-card px-2 py-1.5 ${phone ? "text-body" : "text-ui"} text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
+        />
+        {overLimit ? (
+          <span data-seat-tick-over-limit-split className={`${phone ? "text-label" : "text-caption"} leading-4 text-danger`}>
+            {keptNotes.length
+              ? t("seatTick.instructionsOverLimitSplit", { field: fieldLength, notes: notesLength })
+              : t("seatTick.instructionsOverLimitField")}
+          </span>
+        ) : null}
+        <span id={`seat-tick-instructions-${surface}`} data-seat-tick-instructions-hint className="text-caption leading-4 text-muted">{hint}</span>
+      </label>
+
+      {notes.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <p className="text-ui text-primary">{t("seatTick.instruction.notesHead")}</p>
+          <ul data-seat-tick-instruction-lines className="flex min-w-0 flex-col gap-2 text-ui">
+            {notes.map(({ line, index, removed }) => {
+              /* Legatus signs its own note by its name, on whichever seat it wrote it. */
+              const author = t(line.author?.kind === "legatus" ? "legatus.title" : line.author?.kind === "manager" ? "seatTick.instruction.seat" : "seatTick.instruction.agent");
+              return (
+                <li key={index} data-seat-tick-instruction-line data-seat-tick-note-removed={removed ? "" : undefined} className="flex min-w-0 items-start gap-2">
+                  {/* The author line sits level with the button's label. */}
+                  <div className={`flex min-w-0 flex-1 flex-col gap-0.5 ${phone ? "pt-3.5" : "pt-1.5"}`}>
+                    <p data-seat-tick-note-meta className="min-w-0 break-words text-caption leading-4 text-muted">
+                      <span>{author}</span>
+                      {" · "}
+                      {line.at ? <time dateTime={line.at}>{seatTickLocalTime(line.at, now, locale) ?? line.at}</time> : t("seatTick.instruction.dateUnknown")}
+                      {counted ? <>{" · "}<span data-seat-tick-note-characters className="whitespace-nowrap">{t("seatTick.instruction.characters", { count: line.text.length })}</span></> : null}
+                    </p>
+                    <p className={`whitespace-pre-wrap break-words ${removed ? "text-muted line-through" : "text-primary"}`}>{line.text}</p>
+                    {removed ? <p data-seat-tick-note-removed-label className="text-caption leading-4 text-muted">{t("seatTick.instruction.removed")}</p> : null}
+                  </div>
+                  <button
+                    type="button"
+                    data-seat-tick-remove-note={removed ? "undo" : "remove"}
+                    aria-label={t(removed ? "seatTick.instruction.undoAria" : "seatTick.instruction.removeAria", { author })}
+                    disabled={state.saving}
+                    onClick={() => setDraft(previous => ({
+                      ...previous,
+                      removedNotes: removed
+                        ? previous.removedNotes.filter(note => note.text !== line.text || note.at !== line.at)
+                        : [...previous.removedNotes, { index, text: line.text, at: line.at }],
+                    }))}
+                    className={`inline-flex ${phone ? "min-h-11 min-w-11" : "h-7"} shrink-0 items-center justify-center rounded-control px-1 text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
+                  >
+                    {t(removed ? "seatTick.instruction.undo" : "seatTick.instruction.remove")}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+
+      {reading.offDefault ? (
+        <button
+          type="button"
+          data-seat-tick-restore
+          disabled={state.saving}
+          onClick={() => {
+            /* Restore the cadence while keeping the standing instructions. */
+            void read.save({ enabled: true, wakeIntervalMinutes: null, untilMinutes: null });
+          }}
+          className={`inline-flex ${phone ? "min-h-11" : "h-7"} items-center gap-1.5 self-start rounded-control px-1 text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
+        >
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+          <span className="truncate">{t("seatTick.restore")}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+
+  const content: Record<SeatTickPageKey, () => ReactNode> = {
+    /* STATUS — read only, each fact once. */
+    status: () => (
       <div data-seat-tick-status className="flex min-w-0 flex-col gap-1.5">
         <StatusLine tone={reading.tone} headline={reading.status.headline} attr={{ "data-seat-tick-summary": "" }}>
           {reading.status.detail ? (
@@ -708,9 +1032,8 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
         </StatusLine>
         {/* THAT a store failed belongs here; WHAT it said does not. An
             `Error.message` off the state store carries the absolute path it
-            failed to open, and the primary view is the one place this control
-            promises to keep ids, keys and paths out of (#1681 acceptance 6).
-            The message itself is in Details, with the rest of the raw record. */}
+            failed to open, and Details is the one page this control lets ids,
+            keys and paths into (#1681 acceptance 6). */}
         {read.answer?.stateError ? (
           <p role="status" data-seat-tick-state-unreadable className="pl-3 text-caption leading-4 text-warning">{t("seatTick.stateUnreadable")}</p>
         ) : null}
@@ -726,202 +1049,56 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
           </StatusLine>
         ) : null}
       </div>
+    ),
+    autonomy: () => <SeatTickAutonomy project={project} state={state} row={row} phone={phone} now={now} locale={locale} wakesOn={record.settings.enabled === true} />,
+    turbo: () => <SeatTickTurboPage turbo={turbo} row={row} phone={phone} now={now} locale={locale} />,
+    wakes: () => wakes,
+    maintenance: () => maintenance && maintenanceView ? (
+      <SeatTickMaintenance project={read.project} maintenance={maintenance} view={maintenanceView} state={state} control={control} row={row} phone={phone} onOpenedCard={onOpenedCard} />
+    ) : null,
+    curation: () => record.curation ? <SeatTickCuration value={record.curation} state={state} control={control} row={row} phone={phone} now={now} locale={locale} onOpened={onOpenedCard} /> : null,
+    autoRotate: () => record.autoRotate ? <SeatTickAutoRotate project={project} value={record.autoRotate} state={state} control={control} row={row} phone={phone} now={now} locale={locale} /> : null,
+    release: () => record.release?.available ? <SeatTickRelease value={record.release} state={state} control={control} row={row} phone={phone} now={now} locale={locale} tickEnabled={record.effective.enabled} /> : null,
+    /* DETAILS — the only page an id, a path or journal text may appear on. */
+    details: () => <SeatTickDetails project={project} record={record} autonomy={state.storedAutonomy} lastDelivery={reading.lastDelivery} now={now} locale={locale} phone={phone} />,
+  };
 
-      {/* FULL AUTONOMY, then Turbo on its own row (docs/design/turbo-mode.md §6): right
-          under the status, so both stay inside the popover's 70vh on a laptop. */}
-      {record ? <SeatTickAutonomy project={project} state={state} turbo={turbo} row={row} phone={phone} now={now} locale={locale} wakesOn={record?.settings.enabled === true} /> : null}
+  return (
+    <div
+      data-seat-tick-body={project}
+      data-seat-tick-state={reading.state}
+      data-seat-tick-page={shown}
+      className={`flex min-w-0 flex-col ${shown === "root" ? (phone ? "pb-1" : "pt-3") : `gap-3 ${phone ? "px-4 pb-3 pt-3" : "p-3"}`}`}
+    >
+      {shown === "root" ? (
+        <>
+          {/* The phone's sheet header already says «Seat tick · <project>»;
+              the desktop popover has no header of its own, so it keeps it. */}
+          {phone ? null : (
+            <p className="min-w-0 truncate px-3 pb-2 text-label font-semibold text-secondary" title={projectName}>
+              {t("seatTick.head", { project: projectName })}
+            </p>
+          )}
+          <nav data-seat-tick-list aria-label={t("seatTick.nav.listAria")} className={`flex min-w-0 flex-col ${phone ? "[&>button:first-child]:border-t-0" : ""}`}>
+            {rows.map((entry) => (
+              <RootRow key={entry.key} row={entry} phone={phone} unsaved={state.dirtySections.has(entry.key)} unsavedLabel={t("seatTick.nav.unsaved")} onOpen={() => onPage(entry.key)} />
+            ))}
+          </nav>
+        </>
+      ) : (
+        <>
+          {phone ? null : <SeatTickBack project={project} page={shown} phone={false} onBack={() => onPage("root")} />}
+          {content[shown]()}
+        </>
+      )}
       <TurboDialog control={turbo} phone={phone} locale={locale} />
 
-      {/* ORCHESTRATOR WAKES — the tick's own switch and the fields its draft needs. */}
-      <div className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
-        <div className={`flex min-w-0 items-center gap-2 ${row}`}>
-          <p className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.wakesHead")}</p>
-          <Toggle
-            on={draft.enabled}
-            label={t(draft.enabled ? "seatTick.disableAria" : "seatTick.enableAria")}
-            phone={phone}
-            disabled={state.saving}
-            attr={{ "data-seat-tick-enabled": String(draft.enabled) }}
-            onToggle={() => { setDraft(previous => ({ ...previous, enabled: !previous.enabled })); if (draft.enabled) state.setAutonomy(previous => ({ ...previous, enabled: false })); }}
-          />
-        </div>
-
-        {draft.enabled ? (
-          <label className="flex min-w-0 flex-col gap-1">
-            <span className="text-ui text-primary">{t("seatTick.intervalLabel")}</span>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              inputMode="numeric"
-              data-seat-tick-interval
-              value={draft.interval}
-              disabled={state.saving}
-              placeholder={t("seatTick.intervalPlaceholder", { minutes: record?.defaultWakeIntervalMinutes ?? 60 })}
-              onChange={(event) => setDraft((previous) => ({ ...previous, interval: event.target.value }))}
-              className={`${control} w-full tabular-nums disabled:opacity-50`}
-            />
-            {intervalHint ? <span data-seat-tick-interval-hint className="text-caption leading-4 text-muted">{intervalHint}</span> : null}
-          </label>
-        ) : null}
-
-        {leavesDefaults ? (
-          <>
-            <label className="flex min-w-0 flex-col gap-1">
-              <span className="text-ui text-primary">{t("seatTick.untilLabel")}</span>
-              <Select
-                roomy={phone}
-                data-seat-tick-until
-                value={draft.until}
-                disabled={state.saving}
-                onChange={(event) => setDraft((previous) => ({ ...previous, until: event.target.value }))}
-                className={phone ? "h-11 w-full" : "w-full"}
-              >
-                {/* The expiry the record already carries, as a local time: every
-                    choice below is «from now», and picking one of them would move
-                    an expiry the operator never touched. */}
-                {storedUntil ? (
-                  <option value="keep">
-                    {t("seatTick.untilKeep", { time: seatTickLocalTime(storedUntil, now, locale) ?? storedUntil })}
-                  </option>
-                ) : null}
-                {UNTIL_CHOICES.map((choice) => (
-                  <option key={choice.value || "stands"} value={choice.value}>{t(choice.key)}</option>
-                ))}
-              </Select>
-            </label>
-          </>
-        ) : null}
-
-        <label className="flex min-w-0 flex-col gap-1">
-          <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
-            <span className="text-ui text-primary">{t("seatTick.reasonLabel")}</span>
-            {/* Over the limit the phone gives the counter its own line under
-                the label, at label size: Save refuses until it is fixed. */}
-            {counted ? (
-              <span
-                data-seat-tick-character-count={instructionLength}
-                aria-live="polite"
-                className={overLimit
-                  ? `${phone ? "w-full text-label" : "text-caption"} leading-4 text-danger`
-                  : "text-caption leading-4 text-muted"}
-              >
-                {t("seatTick.instructionsCharacterCount", { count: instructionLength })}
-                {overLimit ? (
-                  <span data-seat-tick-over-limit> · {t("seatTick.instructionsOverLimit", { over: instructionLength - 500 })}</span>
-                ) : null}
-              </span>
-            ) : null}
-          </div>
-          <textarea
-            ref={reasonRef}
-            aria-describedby={`seat-tick-instructions-${surface}`}
-            rows={2}
-            data-seat-tick-reason
-            value={draft.reason}
-            disabled={!record || state.saving}
-            onChange={(event) => setDraft((previous) => ({ ...previous, reason: event.target.value }))}
-            className={`min-h-0 w-full resize-none overflow-hidden rounded-control border border-border bg-card px-2 py-1.5 ${phone ? "text-body" : "text-ui"} text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
-          />
-          {overLimit ? (
-            <span data-seat-tick-over-limit-split className={`${phone ? "text-label" : "text-caption"} leading-4 text-danger`}>
-              {keptNotes.length
-                ? t("seatTick.instructionsOverLimitSplit", { field: fieldLength, notes: notesLength })
-                : t("seatTick.instructionsOverLimitField")}
-            </span>
-          ) : null}
-          <span id={`seat-tick-instructions-${surface}`} data-seat-tick-instructions-hint className="text-caption leading-4 text-muted">{hint}</span>
-        </label>
-
-        {notes.length > 0 ? (
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <p className="text-ui text-primary">{t("seatTick.instruction.notesHead")}</p>
-            <ul data-seat-tick-instruction-lines className="flex min-w-0 flex-col gap-2 text-ui">
-              {notes.map(({ line, index, removed }) => {
-                /* Legatus signs its own note by its name, on whichever seat it wrote it. */
-                const author = t(line.author?.kind === "legatus" ? "legatus.title" : line.author?.kind === "manager" ? "seatTick.instruction.seat" : "seatTick.instruction.agent");
-                return (
-                  <li key={index} data-seat-tick-instruction-line data-seat-tick-note-removed={removed ? "" : undefined} className="flex min-w-0 items-start gap-2">
-                    {/* The author line sits level with the button's label. */}
-                    <div className={`flex min-w-0 flex-1 flex-col gap-0.5 ${phone ? "pt-3.5" : "pt-1.5"}`}>
-                      <p data-seat-tick-note-meta className="min-w-0 break-words text-caption leading-4 text-muted">
-                        <span>{author}</span>
-                        {"\u00A0· "}
-                        {line.at ? <time dateTime={line.at}>{seatTickLocalTime(line.at, now, locale) ?? line.at}</time> : t("seatTick.instruction.dateUnknown")}
-                        {counted ? <>{"\u00A0· "}<span data-seat-tick-note-characters className="whitespace-nowrap">{t("seatTick.instruction.characters", { count: line.text.length })}</span></> : null}
-                      </p>
-                      <p className={`whitespace-pre-wrap break-words ${removed ? "text-muted line-through" : "text-primary"}`}>{line.text}</p>
-                      {removed ? <p data-seat-tick-note-removed-label className="text-caption leading-4 text-muted">{t("seatTick.instruction.removed")}</p> : null}
-                    </div>
-                    <button
-                      type="button"
-                      data-seat-tick-remove-note={removed ? "undo" : "remove"}
-                      aria-label={t(removed ? "seatTick.instruction.undoAria" : "seatTick.instruction.removeAria", { author })}
-                      disabled={state.saving}
-                      onClick={() => setDraft(previous => ({
-                        ...previous,
-                        removedNotes: removed
-                          ? previous.removedNotes.filter(note => note.text !== line.text || note.at !== line.at)
-                          : [...previous.removedNotes, { index, text: line.text, at: line.at }],
-                      }))}
-                      className={`inline-flex ${phone ? "min-h-11 min-w-11" : "h-7"} shrink-0 items-center justify-center rounded-control px-1 text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
-                    >
-                      {t(removed ? "seatTick.instruction.undo" : "seatTick.instruction.remove")}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        ) : null}
-
-        {reading.offDefault ? (
-          <button
-            type="button"
-            data-seat-tick-restore
-            disabled={state.saving}
-            onClick={() => {
-              /* Restore the cadence while keeping the standing instructions. */
-              void read.save({ enabled: true, wakeIntervalMinutes: null, untilMinutes: null });
-            }}
-            className={`inline-flex ${phone ? "min-h-11" : "h-7"} items-center gap-1.5 self-start rounded-control px-1 text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-            <span className="truncate">{t("seatTick.restore")}</span>
-          </button>
-        ) : null}
-      </div>
-
-
-      {/* BOARD MAINTENANCE — its own switch, interval and agent, saved with the rest. */}
-      {record && maintenance && maintenanceView ? (
-        <SeatTickMaintenance
-          project={read.project}
-          maintenance={maintenance}
-          view={maintenanceView}
-          state={state}
-          control={control}
-          row={row}
-          phone={phone}
-          onOpenedCard={onOpenedCard}
-        />
-      ) : null}
-
-      {record?.curation ? <SeatTickCuration value={record.curation} state={state} control={control} row={row} phone={phone} now={now} locale={locale} onOpened={onOpenedCard} /> : null}
-
-      {record?.autoRotate ? <SeatTickAutoRotate project={project} value={record.autoRotate} state={state} control={control} row={row} phone={phone} now={now} locale={locale} /> : null}
-
-      {record?.release?.available ? <SeatTickRelease value={record.release} state={state} control={control} row={row} phone={phone} now={now} locale={locale} tickEnabled={record.effective.enabled} /> : null}
-
       {/* On the desktop the popover scrolls under its own cap, so the Save
-          sticks to the bottom edge of what is visible; the phone's sits in
-          the sheet's footer. */}
+          sticks to the bottom edge of what is visible on every page; the
+          phone's sits in the sheet's footer. */}
       {actions ? (
-        <div className={`flex min-w-0 ${phone ? "" : "sticky bottom-0 z-10 -mx-3 -mb-1 border-t border-border bg-card px-3 py-2"}`}>{actions}</div>
+        <div data-seat-tick-actions className={`flex min-w-0 ${phone ? "" : `sticky bottom-0 z-10 border-t border-border bg-card px-3 py-2 ${shown === "root" ? "" : "-mx-3 -mb-3"}`}`}>{actions}</div>
       ) : null}
-
-      {/* DETAILS — the only place an id, a path or journal text may appear. */}
-      {record ? <SeatTickDetails project={project} record={record} autonomy={state.storedAutonomy} lastDelivery={reading.lastDelivery} now={now} locale={locale} phone={phone} /> : null}
     </div>
   );
 }
@@ -946,19 +1123,18 @@ function AutonomyStatus({ stored, now, locale }: { stored: AutonomyView; now: nu
   );
 }
 
-/** (docs/design/full-autonomy-mode.md §2.3): the section, built
-    from the panel's own Toggle, Select and caption. Turning it on turns the
-    wakes on in the same draft, because the mode works through them; the hint
-    that says so shows only while the stored wakes are off. */
-function SeatTickAutonomy({ project, state, turbo, row, phone, now, locale, wakesOn }: { project: string; state: SeatTickDraftState; turbo: TurboControl; row: string; phone: boolean; now: number; locale: string; wakesOn: boolean }) {
+/** (docs/design/full-autonomy-mode.md §2.3): the page, built from the
+    panel's own Toggle, Select and caption. Turning it on turns the wakes on in
+    the same draft, because the mode works through them; the hint that says so
+    shows only while the stored wakes are off. */
+function SeatTickAutonomy({ project, state, row, phone, now, locale, wakesOn }: { project: string; state: SeatTickDraftState; row: string; phone: boolean; now: number; locale: string; wakesOn: boolean }) {
   const { t } = useSeatLocale(project);
-  const turboCaptionId = `turbo-about-${phone ? "mobile" : "desktop"}`;
   const { autonomy: draft, setAutonomy: setDraft, storedAutonomy: stored } = state;
   const unlimited = stored.state === "unlimited";
   const storedEnd = stored.state === "off" ? null : unlimited ? t("seatTick.autonomy.unlimited") : t("seatTick.autonomy.keep", { time: seatTickLocalTime(stored.until, now, locale) ?? t("seatTick.unknown") });
-  return <div data-seat-tick-autonomy-section className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
-    <div className={`flex min-w-0 items-center gap-2 ${row}`}>
-      <p className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.autonomy.head")}</p>
+  return <div data-seat-tick-autonomy-section className="flex min-w-0 flex-col gap-2">
+    {stored.state !== "off" ? <AutonomyStatus stored={stored} now={now} locale={locale} /> : null}
+    <EnableRow row={row}>
       <Toggle on={draft.enabled} label={t(draft.enabled ? "seatTick.autonomy.disableAria" : "seatTick.autonomy.enableAria")}
         phone={phone} disabled={state.saving} attr={{ "data-seat-tick-autonomy-enabled": String(draft.enabled) }}
         onToggle={() => {
@@ -966,13 +1142,8 @@ function SeatTickAutonomy({ project, state, turbo, row, phone, now, locale, wake
           setDraft(previous => ({ ...previous, enabled: next }));
           if (next) state.setDraft(previous => (previous.enabled ? previous : { ...previous, enabled: true }));
         }} />
-    </div>
+    </EnableRow>
     <p data-seat-tick-autonomy-about className="text-caption leading-4 text-secondary">{t("seatTick.autonomy.about")}</p>
-    <div data-turbo-row className={`flex min-w-0 items-center gap-2 ${row}`}>
-      <p data-turbo-head className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.turbo.head")}</p>
-      <TurboSwitch control={turbo} phone={phone} describedBy={turboCaptionId} />
-    </div>
-    <TurboCaption control={turbo} id={turboCaptionId} />
     {draft.enabled ? <label className="flex min-w-0 flex-col gap-1">
       <span className="text-ui text-primary">{t("seatTick.autonomy.durationLabel")}</span>
       <Select roomy={phone} data-seat-tick-autonomy-duration value={draft.hours} disabled={state.saving}
@@ -988,6 +1159,22 @@ function SeatTickAutonomy({ project, state, turbo, row, phone, now, locale, wake
   </div>;
 }
 
+/** Turbo's page (docs/design/turbo-mode.md §6): its status while on, the
+    «Форсаж» switch on the enable row, and its caption. It saves at once,
+    apart from the panel's Save. */
+function SeatTickTurboPage({ turbo, row, phone, now, locale }: { turbo: TurboControl; row: string; phone: boolean; now: number; locale: string }) {
+  const { t } = useLocale();
+  const captionId = `turbo-about-${phone ? "mobile" : "desktop"}`;
+  return <div data-seat-tick-turbo className="flex min-w-0 flex-col gap-2">
+    <TurboStatus control={turbo} now={now} locale={locale} />
+    <div data-turbo-row className={`flex min-w-0 items-center gap-2 ${row}`}>
+      <span data-turbo-head className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.toggle.enable")}</span>
+      <TurboSwitch control={turbo} phone={phone} describedBy={captionId} />
+    </div>
+    <TurboCaption control={turbo} id={captionId} />
+  </div>;
+}
+
 function SeatTickRelease({ value, state, control, row, phone, now, locale, tickEnabled }: {
   value: NonNullable<SeatTickSettingsAnswer["release"]>; state: SeatTickDraftState; control: string; row: string; phone: boolean; now: number; locale: "en" | "uk"; tickEnabled: boolean;
 }) {
@@ -996,14 +1183,13 @@ function SeatTickRelease({ value, state, control, row, phone, now, locale, tickE
   const observation = value.status.observation;
   const reasons: Record<string, MessageKey> = { "releases-off": "seatTick.release.wait.off", "tick-off": "seatTick.release.wait.tick", "merge-off": "seatTick.release.wait.merge", "release-in-flight": "seatTick.release.wait.flight", "release-version-mismatch": "seatTick.release.wait.versionMismatch", "checks-red": "seatTick.release.wait.checks", "checks-pending": "seatTick.release.wait.checks", rollback: "seatTick.release.wait.rollback", hold: "seatTick.release.wait.hold", "no-cut": "seatTick.release.wait.cut", draining: "seatTick.release.wait.deploy", deploying: "seatTick.release.wait.deploy", gap: "seatTick.release.wait.gap", changes: "seatTick.release.wait.changes", "declined-cut": "seatTick.release.wait.declined" };
   const reason = !value.enabled && !value.status.request && !value.status.live ? "seatTick.release.wait.off" : !tickEnabled ? "seatTick.release.wait.tick" : observation?.reason.startsWith("capture-tools:") ? "seatTick.release.wait.tools" : observation?.reason ? reasons[observation.reason] : null;
-  return <div data-seat-tick-release className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
-    {reason && reason !== "seatTick.release.wait.versionMismatch" ? <p data-seat-tick-release-reason role="status" className="text-caption leading-4 text-warning">{t(reason)}</p> : null}
-    <div className={`flex items-center gap-2 ${row}`}>
-      <p className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.release.head")}</p>
-      <Toggle on={draft.enabled} label={t("seatTick.release.head")} disabled={state.saving}
+  return <div data-seat-tick-release className="flex min-w-0 flex-col gap-2">
+    {reason ? <p data-seat-tick-release-reason role="status" className="text-caption leading-4 text-warning">{t(reason)}</p> : null}
+    <EnableRow row={row}>
+      <Toggle on={draft.enabled} label={t(draft.enabled ? "seatTick.release.disableAria" : "seatTick.release.enableAria")} disabled={state.saving}
         onToggle={() => state.setRelease({ ...draft, enabled: !draft.enabled })} phone={phone} attr={{ "data-seat-tick-release-enabled": String(draft.enabled) }} />
-    </div>
-    <p className="text-caption leading-4 text-secondary">{t("seatTick.release.about")}</p>
+    </EnableRow>
+    <p data-seat-tick-release-about className="text-caption leading-4 text-secondary">{t("seatTick.release.about")}</p>
     <label className={`flex items-center gap-2 ${row} cursor-pointer text-ui text-primary`}>
       <span className="min-w-0 flex-1">{t("seatTick.release.ask")}</span>
       <input data-seat-tick-release-ask type="checkbox" checked={draft.ask} disabled={state.saving} className={phone ? "size-6" : "size-4"}
@@ -1031,13 +1217,12 @@ function SeatTickAutoRotate({ project, value, state, control, row, phone, now, l
 }) {
   const { t } = useSeatLocale(project);
   const { autoRotate: draft, setAutoRotate: setDraft } = state;
-  return <div data-seat-tick-auto-rotate className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
-    <div className={`flex min-w-0 items-center gap-2 ${row}`}>
-      <p className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.autoRotate.head")}</p>
+  return <div data-seat-tick-auto-rotate className="flex min-w-0 flex-col gap-2">
+    <EnableRow row={row}>
       <Toggle on={draft.enabled} label={t(draft.enabled ? "seatTick.autoRotate.disableAria" : "seatTick.autoRotate.enableAria")}
         phone={phone} disabled={state.saving} attr={{ "data-seat-tick-auto-rotate-enabled": String(draft.enabled) }}
         onToggle={() => setDraft(previous => ({ ...previous, enabled: !previous.enabled }))} />
-    </div>
+    </EnableRow>
     <p data-seat-tick-auto-rotate-about className="text-caption leading-4 text-secondary">{t("seatTick.autoRotate.about")}</p>
     {draft.enabled ? <label className={`flex min-w-0 items-center gap-2 ${row}`}>
       <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.autoRotate.thresholdLabel")}</span>
@@ -1046,12 +1231,16 @@ function SeatTickAutoRotate({ project, value, state, control, row, phone, now, l
         onChange={event => setDraft(previous => ({ ...previous, percent: event.target.value }))}
         className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
     </label> : null}
-    {draft.enabled ? <label className={`flex min-w-0 items-center gap-2 ${row}`}>
-      <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.autoRotate.ageLabel")}</span>
-      <input type="number" min={0} max={value.maxAgeLimit ?? 168} step={1} inputMode="numeric" data-seat-tick-auto-rotate-age
-        value={draft.hours} disabled={state.saving} placeholder={String(value.defaultAgeHours ?? 6)}
-        onChange={event => setDraft(previous => ({ ...previous, hours: event.target.value }))}
-        className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
+    {draft.enabled ? <label className="flex min-w-0 flex-col gap-0.5">
+      <span className={`flex min-w-0 items-center gap-2 ${row}`}>
+        <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.autoRotate.ageLabel")}</span>
+        <input type="number" min={0} max={value.maxAgeLimit ?? 168} step={1} inputMode="numeric" data-seat-tick-auto-rotate-age
+          aria-describedby={`seat-tick-age-hint-${phone ? "mobile" : "desktop"}`}
+          value={draft.hours} disabled={state.saving} placeholder={String(value.defaultAgeHours ?? 6)}
+          onChange={event => setDraft(previous => ({ ...previous, hours: event.target.value }))}
+          className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
+      </span>
+      <span id={`seat-tick-age-hint-${phone ? "mobile" : "desktop"}`} data-seat-tick-auto-rotate-age-hint className="text-caption leading-4 text-muted">{t("seatTick.autoRotate.ageHint")}</span>
     </label> : null}
     {draft.enabled && value.compaction ? <p data-seat-tick-auto-rotate-compaction role="status" className="min-w-0 break-words text-caption leading-4 text-secondary">
       {t("seatTick.autoRotate.compaction", { compact: Math.round(value.compaction.compactAtTokens / 1000), rotate: Math.round(value.compaction.rotateAtTokens / 1000) })}
@@ -1094,12 +1283,11 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
     : (nextAt
       ? t(run ? "seatTick.maintenance.next.at" : "seatTick.maintenance.next.firstRun", { time: nextAt })
       : t("seatTick.unknown"));
-  return <div data-seat-tick-curation={value.live ? "running" : value.enabled ? "on" : "off"} className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
-    <div className={`flex min-w-0 items-center gap-2 ${row}`}>
-      <p className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.curation.head")}</p>
+  return <div data-seat-tick-curation={value.live ? "running" : value.enabled ? "on" : "off"} className="flex min-w-0 flex-col gap-2">
+    <EnableRow row={row}>
       <Toggle on={draft.enabled} label={t(draft.enabled ? "seatTick.curation.disableAria" : "seatTick.curation.enableAria")} phone={phone} disabled={state.saving}
         attr={{ "data-seat-tick-curation-enabled": String(draft.enabled) }} onToggle={() => setDraft(previous => ({ ...previous, enabled: !previous.enabled }))} />
-    </div>
+    </EnableRow>
     {draft.enabled ? <label className={`flex min-w-0 items-center gap-2 ${row}`}>
       <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.maintenance.intervalLabel")}</span>
       <input type="number" min={value.minIntervalHours} max={value.maxIntervalHours} step={1} inputMode="numeric" data-seat-tick-curation-interval
@@ -1157,9 +1345,8 @@ function SeatTickMaintenance({ maintenance, view, state, control, row, phone, on
   const hasNeedYou = view.last.links.some((link) => link.kind === "card");
 
   return (
-    <div data-seat-tick-maintenance={view.state} className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
-      <div className={`flex min-w-0 items-center gap-2 ${row}`}>
-        <p className="min-w-0 flex-1 text-label font-semibold uppercase tracking-wide text-muted">{t("seatTick.maintenance.head")}</p>
+    <div data-seat-tick-maintenance={view.state} className="flex min-w-0 flex-col gap-2">
+      <EnableRow row={row}>
         <Toggle
           on={draft.enabled}
           label={t(draft.enabled ? "seatTick.maintenance.disableAria" : "seatTick.maintenance.enableAria")}
@@ -1168,30 +1355,11 @@ function SeatTickMaintenance({ maintenance, view, state, control, row, phone, on
           attr={{ "data-seat-tick-maintenance-enabled": String(draft.enabled) }}
           onToggle={() => setDraft((previous) => ({ ...previous, enabled: !previous.enabled }))}
         />
-      </div>
+      </EnableRow>
 
-      {/* What the switch starts, with the agent it runs on: the current value
-          of the `maintainer` role row. */}
-      <p data-seat-tick-maintenance-about className="text-caption leading-4 text-secondary">
-        {runtime
-          ? t("seatTick.maintenance.about", { engine: ENGINE_NAME[runtime.engine], runtime: `${modelName(maintainer, runtime)}, ${runtime.effort}` })
-          : t("seatTick.maintenance.aboutNoAgent")}
-      </p>
-      <p className="text-caption leading-4 text-muted">{t("seatTick.maintenance.clause")}</p>
-
-      {runtime && maintainer.choices.length > 0 ? (
-        <AgentPicker runtime={runtime} maintainer={maintainer} state={state} phone={phone} />
-      ) : maintainer.failed ? (
-        <p role="status" data-seat-tick-agent-unreadable className="text-caption leading-4 text-warning">{t("seatTick.maintenance.agentUnreadable")}</p>
-      ) : null}
-      {state.antigravityPending ? (
-        <AntigravityConfirm labels={[t("onboarding.agents.role.maintainer")]} onConfirm={state.confirmAntigravity} onCancel={state.keepStoredRuntime} />
-      ) : null}
-      {state.runtimeError ? (
-        <p role="alert" data-seat-tick-agent-error className="rounded-control border border-danger/40 bg-danger/10 px-2 py-1.5 text-ui leading-4 text-danger">
-          {state.runtimeError}
-        </p>
-      ) : null}
+      {/* What the switch starts. The agent it runs on is the picker below:
+          the current value of the `maintainer` role row. */}
+      <p data-seat-tick-maintenance-about className="text-caption leading-4 text-secondary">{t("seatTick.maintenance.aboutNoAgent")}</p>
 
       {draft.enabled ? (
         <label className={`flex min-w-0 items-center gap-2 ${row}`}>
@@ -1210,6 +1378,20 @@ function SeatTickMaintenance({ maintenance, view, state, control, row, phone, on
             className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`}
           />
         </label>
+      ) : null}
+
+      {runtime && maintainer.choices.length > 0 ? (
+        <AgentPicker runtime={runtime} maintainer={maintainer} state={state} phone={phone} />
+      ) : maintainer.failed ? (
+        <p role="status" data-seat-tick-agent-unreadable className="text-caption leading-4 text-warning">{t("seatTick.maintenance.agentUnreadable")}</p>
+      ) : null}
+      {state.antigravityPending ? (
+        <AntigravityConfirm labels={[t("onboarding.agents.role.maintainer")]} onConfirm={state.confirmAntigravity} onCancel={state.keepStoredRuntime} />
+      ) : null}
+      {state.runtimeError ? (
+        <p role="alert" data-seat-tick-agent-error className="rounded-control border border-danger/40 bg-danger/10 px-2 py-1.5 text-ui leading-4 text-danger">
+          {state.runtimeError}
+        </p>
       ) : null}
 
       <div data-seat-tick-maintenance-rows className="flex min-w-0 flex-col gap-1">
@@ -1265,16 +1447,27 @@ function SeatTickMaintenance({ maintenance, view, state, control, row, phone, on
   );
 }
 
-const ENGINE_NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" } as const;
-
-function modelName(maintainer: MaintainerRoleRead, runtime: MaintainerRuntime): string {
-  const model = maintainer.choices.find((choice) => choice.engine === runtime.engine)?.models.find((candidate) => candidate.id === runtime.model);
-  return model?.label ?? runtime.model;
+/** Arrow keys move the choice along a radio group, as a native group does;
+    the group holds one tab stop, on its checked radio. */
+function radioKeys<T extends string>(event: KeyboardEvent<HTMLElement>, values: readonly T[], current: T, choose: (value: T) => void) {
+  const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+  if (!step || values.length === 0) return;
+  event.preventDefault();
+  const at = values.indexOf(current);
+  const next = values[(at + step + values.length) % values.length];
+  choose(next);
+  const group = event.currentTarget.closest("[role=radiogroup]");
+  requestAnimationFrame(() => group?.querySelector<HTMLElement>(`[role=radio][data-value="${CSS.escape(next)}"]`)?.focus());
 }
 
 /** Engine, model and effort of the maintainer, each offering only what the
     launch catalogue lists. A pick of an engine or a model moves the others to a
-    combination that catalogue offers, so no invalid triple can be composed. */
+    combination that catalogue offers, so no invalid triple can be composed.
+
+    The engine and the model are radio groups in the page's own flow, each
+    choice with its mark: a native option cannot draw an icon, and a menu
+    portalled out of the popover would close it on its first press. Effort is
+    neither a model nor a provider and stays a select. */
 function AgentPicker({ runtime, maintainer, state, phone }: {
   runtime: MaintainerRuntime;
   maintainer: MaintainerRoleRead;
@@ -1284,53 +1477,94 @@ function AgentPicker({ runtime, maintainer, state, phone }: {
   const { t } = useLocale();
   const models = offeredModels(maintainer.choices, runtime.engine, runtime.model);
   const efforts = models.find((model) => model.id === runtime.model)?.efforts ?? [];
-  const select = phone ? "h-11 w-full" : "w-full";
+  const engines = maintainer.choices.map((choice) => choice.engine);
+  const markSize = phone ? 16 : 14;
+  const chooseEngine = (engine: MaintainerRuntime["engine"]) => { if (engine !== runtime.engine) state.setRuntime(runtimeForEngine(maintainer.choices, runtime, engine)); };
+  const chooseModel = (model: string) => { if (model !== runtime.model) state.setRuntime(runtimeForModel(maintainer.choices, runtime, model)); };
+  const label = `${phone ? "text-body" : "text-ui"} text-primary`;
   return (
-    <div data-seat-tick-agent className="flex min-w-0 flex-col gap-1">
-      <span className="text-ui text-primary">{t("seatTick.maintenance.agentLabel")}</span>
-      {/* One row on the desktop; on the phone the effort takes a row of its
-          own, so a 16 px «medium» is never cut to «mediu». */}
-      <div className={`grid min-w-0 gap-1.5 ${phone ? "grid-cols-[6rem_minmax(0,1fr)]" : "grid-cols-[minmax(0,5.5rem)_minmax(0,1fr)_minmax(0,5rem)]"}`}>
-        <Select
-          roomy={phone}
-          data-seat-tick-agent-engine
-          aria-label={t("seatTick.maintenance.engineAria")}
-          value={runtime.engine}
-          disabled={state.saving}
-          onChange={(event) => state.setRuntime(runtimeForEngine(maintainer.choices, runtime, event.target.value as MaintainerRuntime["engine"]))}
-          className={select}
+    <div data-seat-tick-agent className="flex min-w-0 flex-col gap-2">
+      <span className="text-label font-semibold text-secondary">{t("seatTick.maintenance.agentLabel")}</span>
+      <div className="flex min-w-0 flex-col gap-1">
+        <span id={`seat-tick-engine-${phone ? "mobile" : "desktop"}`} className="text-caption text-muted">{t("seatTick.maintenance.engineAria")}</span>
+        <div
+          role="radiogroup"
+          data-seat-tick-agent-engine={runtime.engine}
+          aria-labelledby={`seat-tick-engine-${phone ? "mobile" : "desktop"}`}
+          className="flex min-w-0 flex-wrap gap-1"
         >
-          {maintainer.choices.map((choice) => (
-            <option key={choice.engine} value={choice.engine}>{ENGINE_NAME[choice.engine]}</option>
-          ))}
-        </Select>
-        <Select
-          roomy={phone}
-          data-seat-tick-agent-model
-          aria-label={t("seatTick.maintenance.modelAria")}
-          value={runtime.model}
-          disabled={state.saving}
-          onChange={(event) => state.setRuntime(runtimeForModel(maintainer.choices, runtime, event.target.value))}
-          className={select}
+          {engines.map((engine) => {
+            const checked = engine === runtime.engine;
+            return (
+              <button
+                key={engine}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                tabIndex={checked ? 0 : -1}
+                data-value={engine}
+                data-seat-tick-agent-engine-option={engine}
+                disabled={state.saving}
+                onClick={() => chooseEngine(engine)}
+                onKeyDown={(event) => radioKeys(event, engines, runtime.engine, chooseEngine)}
+                className={`inline-flex ${phone ? "min-h-11 px-3" : "h-7 px-2"} min-w-0 items-center gap-1.5 rounded-control border ${label} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 ${
+                  checked ? "border-accent bg-card font-semibold" : "border-border bg-sunken text-secondary hover:text-primary"}`}
+              >
+                <EngineMark engine={engine} size={markSize} />
+                <span className="truncate">{engineWord(engine)}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div className="flex min-w-0 flex-col gap-1">
+        <span id={`seat-tick-model-${phone ? "mobile" : "desktop"}`} className="text-caption text-muted">{t("seatTick.maintenance.modelAria")}</span>
+        <div
+          role="radiogroup"
+          data-seat-tick-agent-model={runtime.model}
+          aria-labelledby={`seat-tick-model-${phone ? "mobile" : "desktop"}`}
+          className="flex min-w-0 flex-col overflow-hidden rounded-control border border-border"
         >
-          {models.map((model) => (
-            <option key={model.id} value={model.id}>{model.label}</option>
-          ))}
-        </Select>
+          {models.map((model, index) => {
+            const checked = model.id === runtime.model;
+            return (
+              <button
+                key={model.id}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                tabIndex={checked ? 0 : -1}
+                data-value={model.id}
+                data-seat-tick-agent-model-option={model.id}
+                disabled={state.saving}
+                onClick={() => chooseModel(model.id)}
+                onKeyDown={(event) => radioKeys(event, models.map((entry) => entry.id), runtime.model, chooseModel)}
+                className={`flex ${phone ? "min-h-11 px-3" : "min-h-7 px-2"} w-full min-w-0 items-center gap-2 text-left ${label} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 disabled:opacity-50 ${
+                  index > 0 ? "border-t border-border" : ""} ${checked ? "bg-sunken font-semibold" : "bg-card hover:bg-sunken"}`}
+              >
+                <ModelMark engine={runtime.engine} model={model.id} size={markSize} />
+                <span className="min-w-0 flex-1 truncate">{model.label}</span>
+                {checked ? <Check aria-hidden className="h-3.5 w-3.5 shrink-0 text-accent" /> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <label className={`flex min-w-0 items-center gap-2 ${phone ? "min-h-11" : "min-h-7"}`}>
+        <span className="min-w-0 flex-1 text-caption text-muted">{t("seatTick.maintenance.effortAria")}</span>
         <Select
           roomy={phone}
           data-seat-tick-agent-effort
-          aria-label={t("seatTick.maintenance.effortAria")}
           value={runtime.effort}
           disabled={state.saving}
           onChange={(event) => state.setRuntime({ ...runtime, effort: event.target.value })}
-          className={`${select} ${phone ? "col-span-2" : ""}`}
+          className={phone ? "h-11 w-36" : "w-28"}
         >
           {efforts.map((effort) => (
             <option key={effort} value={effort}>{effort}</option>
           ))}
         </Select>
-      </div>
+      </label>
     </div>
   );
 }
@@ -1365,11 +1599,8 @@ function SeatTickDetails({ project, record, autonomy, lastDelivery, now, locale,
   const stamp = seatTickLocalTime(record.settings.updatedAt, now, locale);
   const prompt = record.settings.monitorPrompt;
   return (
-    <details data-seat-tick-details className="min-w-0 border-t border-border pt-2">
-      <summary className={`cursor-pointer list-none ${phone ? "min-h-11 py-2.5" : ""} text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}>
-        {t("seatTick.details")}
-      </summary>
-      <div className="flex min-w-0 flex-col gap-2 pt-2">
+    <div data-seat-tick-details className="min-w-0">
+      <div className="flex min-w-0 flex-col gap-2">
         <TurboSwitchDetails answer={record.turbo} />
         <p data-seat-tick-last-delivery className="min-w-0 break-words text-caption leading-4 text-muted">
           {t("seatTick.lastDeliveryLine", { value: lastDelivery })}
@@ -1445,6 +1676,6 @@ function SeatTickDetails({ project, record, autonomy, lastDelivery, now, locale,
           {t("seatTick.diagnostics")}
         </a>
       </div>
-    </details>
+    </div>
   );
 }

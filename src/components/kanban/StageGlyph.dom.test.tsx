@@ -21,7 +21,7 @@ afterAll(async () => {
 
 const { flushSync } = await import("react-dom");
 const { createRoot } = await import("react-dom/client");
-const { StageGlyph } = await import("./StageGlyph");
+const { ModelMark, StageGlyph } = await import("./StageGlyph");
 const { StageIdentity } = await import("./identityMarks");
 const { setLocale } = await import("@/lib/i18n");
 
@@ -392,4 +392,26 @@ test("every periodic-table cell places its settled status badge top-right while 
   } finally {
     style.remove();
   }
+});
+
+test("a model's mark outside a stage is its glyph at rest with no state and no badge, and an unknown model keeps its engine's mark", () => {
+  const host = mount(
+    <>
+      <ModelMark engine="claude" model="opus" />
+      <ModelMark engine="codex" model="gpt-6.3-astra" size={16} />
+      <ModelMark engine="antigravity" model="gemini-4-neon" />
+      <ModelMark engine="copilot" model="auto" />
+    </>,
+  );
+  const glyphs = [...host.querySelectorAll(".mglyph")];
+  expect(glyphs.map((glyph) => glyph.getAttribute("data-glyph-engine"))).toEqual(["claude", "codex", "antigravity"]);
+  for (const glyph of glyphs) {
+    expect(glyph.getAttribute("data-glyph")).toBeTruthy();
+    expect(glyph.getAttribute("aria-hidden")).toBe("true");
+    expect(glyph.getAttribute("data-state")).toBeNull();
+    expect(glyph.querySelector(".mg-badge")).toBeNull();
+  }
+  expect((glyphs[1] as HTMLElement).style.getPropertyValue("--glyph-size")).toBe("16px");
+  expect(host.querySelectorAll("[data-engine-mark]")).toHaveLength(1);
+  expect(host.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark")).toBe("copilot");
 });
