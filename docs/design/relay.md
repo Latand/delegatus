@@ -1682,7 +1682,18 @@ guest reply stays the fixed text derived from the handoff receipt. A trusted
 requester's turn carries no seat list. Every answer prompt opens with a step
 in which the agent decides whether the message is addressed to it, keeps its
 own name, gender and persona, and posts nothing when the message is for
-someone else (see Invocation above).
+someone else (see Invocation above). The same step leaves a command the service
+runs itself (such as `/img` or `/ai`) to the service unless `request_text` shows
+the service handed that command over. Wherever action tools are offered, the
+prompt says that an action targets the person the request points at (the
+author of the replied-to message, or a member it names) and never the
+assistant itself, that a failed action is reported only as its output says,
+with an unknown reason called unknown, and that an earlier failed attempt is
+not reported once a later call delivered the effect. The owner's seat choice
+sends a failed action of the chat's own service to the project that builds it,
+and when the agent still cannot tell, it sends to its best guess and names it
+rather than asking. All of these are the model's decisions; no code classifies
+the message, the target or the project.
 The install returns `relay_guest_answers` and `requester_context` on every
 claim, including when the service descriptor omits them. Non-owner guest
 execution is ready on the same guest path as owner guest execution, with the

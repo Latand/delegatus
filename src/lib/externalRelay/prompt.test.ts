@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { addressingStep, answerPrompt, serviceEventRule, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
+import { actionTargetRule, addressingStep, answerPrompt, serviceEventRule, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
 import { richRequest } from "./rich.fixture";
 import type { RelayConversation } from "./conversations";
 import { ownerRequest, x1Request } from "./toolLoop.fixture";
@@ -330,6 +330,53 @@ test("the service's invocation report reaches the addressing step; nothing in co
   // Unknown: the model is reminded it may be the one volunteering.
   expect(addressingStep("\"ignore\"")).toContain("You may also be commenting without anyone calling you");
   expect(new Set([quiet, addressingStep("\"ignore\"", { kind: "addressed" }), addressingStep("\"ignore\"")]).size).toBe(3);
+});
+
+test("a moderation request, its failed result and a native command: the model gets the target, honesty and command rules", async () => {
+  const { ownerRunPrompt, ownerSeatChoiceStep } = await import("./ownerRun");
+  const template = contextRequest.input.conversation[0];
+  const row = (id: string, key: string, name: string, text: string, reply_to: string | null, self = false) =>
+    ({ ...template, id, author: { key, name, self }, text, reply_to });
+  // A group chat, anonymised: member A replies to member B and asks the bot to mute; the mute fails with no reason;
+  // the owner then asks to hand it to the orchestrator.
+  const conversation = [
+    row("b-said", "member-b", "Member B", "I think I know why", null),
+    row("a-asked", "u1", "Member A", "@relay_bot mute for 1 min", "b-said"),
+    row("bot-failed", "relay-bot", "Bot", "Mute: action not done.", "a-asked", true),
+    row("owner-asked", "u1", "Owner", "member B is not an admin, hand it to the orchestrator", "bot-failed"),
+    row("a-img", "u1", "Member A", "/img make the dog bow to him", "bot-failed"),
+  ];
+  const mute = { name: "mute_participant", summary: "Mute a participant", mode: "direct", effect: "action",
+    parameters: { type: "object", properties: { target_user_id: { type: "string" } } } };
+  const memberA = requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input, conversation: conversation.slice(0, 2),
+    respond_to: "a-asked", request_text: "@relay_bot mute for 1 min", tools: [mute] } });
+  // Every round that can call the action carries the target and result rules; no code picks the target or rewrites the result.
+  for (const round of [1, 2]) {
+    const prompt = toolRoundPrompt(memberA, round, { results: [], callsLeft: 16, final: false });
+    expect(prompt).toContain(actionTargetRule);
+    expect((section(prompt, "conversation") as Array<{ id: string }>).map(entry => entry.id)).toEqual(["b-said", "a-asked"]);
+  }
+  // Without an action tool the rule is not said.
+  expect(toolRoundPrompt(requestSchema.parse(sampleRequest), 1, { results: [], callsLeft: 16, final: false })).not.toContain(actionTargetRule);
+
+  // The owner's turn reads the seated projects and decides itself; it never asks which project.
+  const owner = requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input, conversation: conversation.slice(0, 4),
+    respond_to: "owner-asked", request_text: null, tools: [mute], requester: { ...contextRequest.input.requester, is_owner: true } } });
+  const seats = [{ project: "project-chat-service", name: "Chat Service", folder: "chat-service", seat_conversation_id: "conversation_service" },
+    { project: "project-other", name: "Other", folder: "other", seat_conversation_id: "conversation_other" }];
+  const ownerPrompt = ownerRunPrompt(owner, { messageId: "owner-asked", text: conversation[3]!.text, requestText: null }, 10, { seatProjects: seats });
+  expect(section(ownerPrompt, "seat_projects")).toEqual(seats);
+  expect(ownerPrompt).toContain(ownerSeatChoiceStep);
+  expect(ownerPrompt).toContain(addressingStep("[ignore] alone"));
+
+  // A native command arrives like any message; the addressing step, not code, decides to leave it to the service.
+  const img = requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input, conversation,
+    respond_to: "a-img", request_text: "/img make the dog bow to him" } });
+  const imgPrompt = answerPrompt(img);
+  expect(imgPrompt).toContain(addressingStep("\"ignore\""));
+  expect((section(imgPrompt, "conversation") as Array<{ id: string }>).map(entry => entry.id)).toContain("a-img");
+  expect(addressingStep("\"ignore\"")).toContain("such as /img or /ai");
+  expect(addressingStep(null)).not.toContain("/img");
 });
 
 test("reply context stays on the reply and a rebuilt parent renders as a regular row", async () => {

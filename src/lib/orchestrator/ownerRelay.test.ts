@@ -183,6 +183,19 @@ test("a handoff-only owner relay reads project seats, their tasks and lanes, and
     expect(policy.permit(tool, args)).toMatchObject({ allowed: false, code: "tool_not_permitted" });
 });
 
+test("a failed chat action the owner hands to the orchestrator goes to the seat the agent names, with no project question", async () => {
+  const { openProjectQuestion } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  await questionProjects();
+  // The relay target has no paired project, as in the group chat where the owner asked to hand a failed mute over.
+  const sender = actor(); const service = actor("project-b"); actor("project-a"); ownerRun(sender);
+  const tools = toolsFor(sender);
+  expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "failed-mute",
+    project: "Atlas Compose", text: "Member A asked to mute member B; the mute returned an error with no reason. Please investigate." }))
+    .toMatchObject({ ok: true, conversationId: service.id });
+  expect(openProjectQuestion(readRelayStore().relays[0]!, questionWire("after", [{ id: "x", text: "Atlas Compose", reply_to: null }], "x"))).toBeNull();
+});
+
 test("every owner prompt lists the seated projects and carries the seat-choice and addressing steps; a requester's carries no list", async () => {
   const { ownerRunPrompt, ownerSeatChoiceStep } = await import("@/lib/externalRelay/ownerRun");
   const { addressingStep } = await import("@/lib/externalRelay/prompt");
