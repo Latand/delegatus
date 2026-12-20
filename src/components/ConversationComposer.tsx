@@ -5879,7 +5879,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      phone surface reads (`chatState`), so the slot and the bar's meta line can
      never disagree about what the conversation is doing. Desktop passes no slot
      and keeps its plain send. */
-  const phoneState = structuredSession?.session.turn === "running" ? "working" : chatState(file);
+  const phoneState = chatState(file);
   const composerHasDraft = composer.hasText || attachments.images.length > 0 || attachments.files.length > 0;
   const slotKind = composerSlotKind({
     offline: runtimeOffline && !contextOffline,
@@ -6156,7 +6156,11 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      keeps its controls where they are (the send slot, the conversation's ⋯)
      and gets one row above the field. */
   const agentControlsShown = !agentActions.empty;
-  const stopControl = isMobile ? undefined : <AgentInterruptButton actions={agentActions} working={phoneState === "working"} />;
+  /* The desktop Stop also follows the structured host itself: a turn it runs
+     can still be interrupted while the board's scanner has yet to see it. The
+     phone slot stays on `chatState` so it never disagrees with its bar. */
+  const desktopWorking = phoneState === "working" || structuredSession?.session.turn === "running";
+  const stopControl = isMobile ? undefined : <AgentInterruptButton actions={agentActions} working={desktopWorking} />;
   const rowControls = isMobile ? undefined : (
     <span
       className="flex min-w-0 items-center gap-1"
