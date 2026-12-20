@@ -144,7 +144,7 @@ async function workspacePATCH(
       if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
     const actor = body.action === "skip-stage" ? skipActor
-      : body.action === "resolve-decision" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
+      : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
       || body.action === "publish"
       ? admission.actor
       : undefined;

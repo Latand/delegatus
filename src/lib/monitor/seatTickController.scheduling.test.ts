@@ -942,9 +942,12 @@ test.skipIf(!!childMode)("a deadline in a real process preserves the wake for th
   for (const mode of ["expire", "recover"]) {
     // The budget supervisor alone would leave the nested test in the
     // parent's cgroup, where teardown counts the waiting parent as a leak.
-    const child = spawn(process.execPath, [runner, "--budget", "15000", process.execPath,
+    // The nested Bun test otherwise defaults to five seconds. Allow time for
+    // real storage and startup on a busy runner. Only the virtual clock above
+    // drives the one-second seat deadline. Both children must fit in a minute.
+    const child = spawn(process.execPath, [runner, "--budget", "25000", process.execPath,
       runner, ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath,
-      "test", import.meta.path, "--test-name-pattern", "seat deadline subprocess case"], {
+      "test", "--timeout=15000", import.meta.path, "--test-name-pattern", "seat deadline subprocess case"], {
       env: { ...process.env, LLV_SEAT_DEADLINE_TEST_MODE: mode, LLV_SEAT_DEADLINE_TEST_STATE: filename }, stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "", errors = "";
@@ -959,4 +962,4 @@ test.skipIf(!!childMode)("a deadline in a real process preserves the wake for th
     if (mode === "expire") expect(output).toMatch(/DEADLINE_READY:[^\s]+/);
     else expect(output).toMatch(/RECOVERY_READY:[^\s]+/);
   }
-});
+}, 60_000);
