@@ -8,7 +8,7 @@ const catalogue = (["claude", "codex"] as const).flatMap(engine =>
 
 type Kind = "fleet" | "streak" | "night" | "marathon" | "derby" | "model" | "ocean" | "cache" | "wild" | "peak";
 export type Chart =
-  | { kind: "columns"; values: number[]; upper?: number[]; highlight?: number; labels?: string[] }
+  | { kind: "columns"; values: number[]; upper?: number[]; highlight?: number; labels?: string[]; axis?: { start: string; date: string; end: string } }
   | { kind: "calendar"; count: number }
   | { kind: "ring" | "arc" | "split" | "bar"; fraction: number }
   | { kind: "ruler"; minutes: number; from: string; to: string };
@@ -98,24 +98,34 @@ export function yearStory(year: Year, locale: Locale, t: TFunction) {
   }
   if (f && f.busiest !== null) {
     const { count, hours: agentHours } = hours(f.daily[f.busiest]!);
-    add("wild", t("year.packed", { date: day(f.busiest), agentHours, count }), agentHours, { kind: "columns", values: f.daily, highlight: f.busiest });
+    add("wild", t("year.packed", { date: day(f.busiest), agentHours, count }), agentHours, {
+      kind: "columns", values: f.daily, highlight: f.busiest,
+      axis: { start: day(0), date: day(f.busiest), end: date(through) },
+    });
   }
   if (f?.peak) {
     const { agents: count, at } = f.peak;
     const agents = t("activity.project.agents", { count });
     add("peak", t("year.parallel", { agents }), agents, monthly(f.peaks, undefined, Number(at.slice(5, 7)) - 1),
-      { caption: date(at.slice(0, 10)) + " · " + time(at), tile: t("year.atOnce", { agents }) });
+      { caption: t("year.firstReached", { date: date(at.slice(0, 10)) }) + " · " + time(at), tile: t("year.atOnce", { agents }) });
   }
   const earned = f && f.night >= HOUR && f.total >= HOUR && f.night / f.total >= 0.35;
   const order: Kind[] = ["fleet", "peak", "cache", "model", "streak", "ocean", "wild", "marathon", "derby", "night"];
   const tiles = order.flatMap(kind => cards.filter(c => c.kind === kind && !(earned && kind === "night"))).slice(0, 3);
+  const plot = cards.find(c => c.kind === "fleet") ?? cards.find(c => c.kind === "ocean") ?? cards[0];
+  // The portrait has no split legend. Show total tokens in a single series.
+  const chart = plot?.kind === "ocean" && u ? monthly(u.input.map((n, i) => n + u.output[i]!))
+    : plot?.kind === "wild" && f ? monthly(f.monthly) : plot?.chart;
+  const measure = chart?.kind === "columns" && chart.labels && chart.labels.length > 1
+    ? t(plot.kind === "peak" ? "year.monthlyPeak" : plot.kind === "ocean" ? "year.monthlyTokens" : "year.monthlyHours")
+    : "";
   const portrait = {
     heading: t("year.heading", { year: through.slice(0, 4) }),
     scope: t("year.scope"), through: t("year.through", { date: date(through) }),
     partial: cards.some(c => c.partial) ? t("year.partial") : "",
     award: earned ? [t("year.archetype"), t("year.admiral"), t("year.reason", { nightPct: shares(f.night, f.total, locale)[0] })] : [],
     tiles: tiles.map(c => ({ hero: c.hero, text: c.tile ?? c.line, label: c.tileLabel ?? c.tile ?? c.line })),
-    chart: (cards.find(c => c.kind === "fleet") ?? cards.find(c => c.kind === "ocean") ?? cards[0])?.chart,
+    chart, measure,
   };
   return { cards, portrait };
 }

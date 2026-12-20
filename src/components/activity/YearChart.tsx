@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocale } from "@/lib/i18n";
 import type { Chart, Portrait } from "./yearStory";
 
@@ -22,7 +22,6 @@ function geometry(chart: Chart) {
       if (!base && !top) bar(x, height - 12, w, 12, "unread");
       bar(x, height - base, w, base, i === highlight ? violet : teal);
       bar(x, height - base - top, w, top, violet);
-      if (i === highlight) bar(Math.max(0, Math.min(width - 12, x + w / 2 - 6)), -18, 12, 8, violet);
     });
   } else if (chart.kind === "calendar") {
     const cols = Math.max(7, Math.ceil(chart.count / Math.ceil(Math.sqrt(chart.count / 3.5))));
@@ -53,8 +52,23 @@ function geometry(chart: Chart) {
   return bars;
 }
 
-export function YearChart({ chart }: { chart: Chart }) {
+function TokenLegend({ bars }: { bars: ReturnType<typeof geometry> }) {
   const { t } = useLocale();
+  const legend = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(0);
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setScale(entry.contentRect.width / (width + 2)));
+    observer.observe(legend.current!);
+    return () => observer.disconnect();
+  }, []);
+  return <div ref={legend} className="mt-3 flex flex-wrap justify-center gap-x-4 text-body">
+    {[[teal, t("year.input")], [violet, t("activity.tokens.kind.output")]].map(([color, label]) =>
+      bars.some(bar => bar.color === color && bar.height * scale >= 1) &&
+      <span key={color}><i className="inline-block w-3 h-3 mr-1" style={{ background: `var(${color})` }} />{label}</span>)}
+  </div>;
+}
+
+export function YearChart({ chart }: { chart: Chart }) {
   const arc = chart.kind === "arc";
   if (arc || chart.kind === "ring") return (
     <svg aria-hidden className="w-full h-[clamp(112px,min(21dvh,42vw),220px)]" viewBox={arc ? "0 0 220 124" : "0 0 220 220"}>
@@ -63,10 +77,13 @@ export function YearChart({ chart }: { chart: Chart }) {
         stroke={i ? "var(--mark-you)" : "var(--mark-track)"} />)}
     </svg>
   );
+  const bars = geometry(chart);
+  const axis = chart.kind === "columns" && chart.axis;
+  const position = chart.kind === "columns" ? ((chart.highlight ?? 0) + .5) / chart.values.length : 0;
   const narrow = chart.kind === "bar" || chart.kind === "split";
   return <>
     <svg aria-hidden className="w-full" viewBox={narrow ? "0 50 600 80" : "-1 -20 602 202"}>
-      {geometry(chart).map(({ color, ...rect }, i) => <rect key={i} {...rect} fill={color === "unread" ? "url(#activity-hatch-unread)" : `var(${color})`} />)}
+      {bars.map(({ color, ...rect }, i) => <rect key={i} {...rect} fill={color === "unread" ? "url(#activity-hatch-unread)" : `var(${color})`} />)}
     </svg>
     {chart.kind === "ruler" && <figcaption className="flex justify-between gap-3 text-body font-medium tabular-nums">
       {[chart.from, chart.to].map((stamp, i) => {
@@ -80,10 +97,13 @@ export function YearChart({ chart }: { chart: Chart }) {
     {chart.kind === "columns" && chart.labels && <div aria-hidden={chart.labels.length > 1} className="mt-2 flex text-ui font-mono text-secondary">
       {chart.labels.map((label, i) => <span className="flex-1" key={i}>{label}</span>)}
     </div>}
-    {chart.kind === "columns" && chart.upper && <div className="mt-3 flex flex-wrap justify-center gap-x-4 text-body">
-      {[t("year.input"), t("activity.tokens.kind.output")].map((label, i) =>
-        <span key={label}><i className="inline-block w-3 h-3 mr-1" style={{ background: i ? "var(--mark-you)" : "var(--mark-supervised)" }} />{label}</span>)}
+    {axis && <div aria-hidden className="relative mt-2 text-ui font-mono text-secondary">
+      {position > .34 && <span className="absolute left-0">{axis.start}</span>}
+      <span className="block relative w-max -translate-x-1/2 font-bold text-primary"
+        style={{ left: `clamp(4ch, ${position * 100}%, 100% - 4ch)` }}>{axis.date}</span>
+      {position < .66 && <span className="absolute top-0 right-0">{axis.end}</span>}
     </div>}
+    {chart.kind === "columns" && chart.upper && <TokenLegend bars={bars} />}
   </>;
 }
 
@@ -114,7 +134,7 @@ function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
   };
   const { award, chart, tiles } = portrait;
   const single = !award.length && tiles.length === 1 ? tiles[0] : undefined;
-  const month = chart?.kind === "columns" && chart.labels?.length === 1 ? chart.labels[0] : undefined;
+  const months = chart?.kind === "columns" ? chart.labels : undefined;
   line(portrait.heading, 92, 56);
   if (award.length) {
     line(award[0]!, 200, 46, secondary);
@@ -128,8 +148,11 @@ function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
     line(single.hero, 475, 146, "--color-accent", 750);
   }
   if (chart) {
-    const top = single ? 635 : award.length ? 455 : 220;
-    const plotHeight = single ? 320 : award.length ? (month ? 196 : 260) : 310;
+    const start = single ? 635 : award.length ? 455 : 220;
+    const top = start + (portrait.measure ? 54 : 0);
+    const bottom = single ? 955 : award.length ? (months ? 675 : 715) : 530;
+    const plotHeight = bottom - top;
+    if (portrait.measure) line(portrait.measure, start, 46, secondary);
     ctx.save();
     ctx.translate(90, top);
     ctx.scale(900 / width, plotHeight / height);
@@ -139,7 +162,11 @@ function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
       ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
     }
     ctx.restore();
-    if (month) line(month, top + plotHeight + 48, 48, secondary);
+    if (months) {
+      ctx.font = `600 48px ${style.fontFamily}`;
+      ctx.fillStyle = ink(secondary);
+      months.forEach((month, i) => ctx.fillText(month, 90 + (i + .5) * 900 / months.length, bottom + 48));
+    }
     if (chart.kind === "ruler") {
       ctx.font = `600 46px ${style.fontFamily}`;
       ctx.fillStyle = ink(secondary);
@@ -181,9 +208,9 @@ export function YearPortrait({ portrait, className }: { portrait: Portrait; clas
   }, [portrait]);
   const chart = portrait.chart;
   const labels = chart?.kind === "ruler" ? [chart.from, chart.to]
-    : chart?.kind === "columns" && chart.labels?.length === 1 ? chart.labels : [];
+    : chart?.kind === "columns" ? chart.labels ?? [] : [];
   return <canvas ref={ref} width={1080} height={1350} role="img"
-    aria-label={[portrait.heading, ...portrait.award, ...portrait.tiles.map(tile => tile.label), ...labels, portrait.scope, portrait.through, portrait.partial].join(" ")}
+    aria-label={[portrait.heading, ...portrait.award, ...portrait.tiles.map(tile => tile.label), portrait.measure, ...labels, portrait.scope, portrait.through, portrait.partial].join(" ")}
     className={className} />;
 }
 

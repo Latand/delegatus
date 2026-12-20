@@ -18,7 +18,8 @@ const quiet = button + " text-primary hover:bg-sunken";
 function Fact({ beat }: { beat: Beat }) {
   const { line, hero } = beat;
   const start = line.lastIndexOf(hero);
-  const large = "font-mono font-bold text-primary leading-tight tracking-tight tabular-nums";
+  const large = "block font-mono font-bold text-primary leading-tight tracking-tight tabular-nums";
+  const figure = large + " text-[clamp(26px,8vw,68px)]";
   return (
     <div className="text-[clamp(17px,3vw,26px)] leading-snug text-secondary text-balance">
       {beat.full && <span className="sr-only">{beat.full}</span>}
@@ -29,12 +30,12 @@ function Fact({ beat }: { beat: Beat }) {
           const [name, percent] = part.split(" ");
           return <div key={name}>
             <span className="inline-flex items-center gap-1"><EngineMark engine={name.toLowerCase()} size={24} />{name}</span>
-            <strong className={large + " block text-[clamp(21px,6.6vw,48px)]"}>{percent}</strong>
+            <strong className={figure}>{percent}</strong>
           </div>;
         })}
       </div> : <div aria-hidden={beat.full ? true : undefined}>
         {line.slice(0, start).replace(/ · $/, "")}
-        <strong className={large + (hero.length > 12 ? " text-[clamp(22px,6.1vw,48px)]" : " text-[clamp(26px,8vw,68px)]") + " block my-1 break-words"}>{hero}</strong>
+        <strong className={(hero.length > 12 ? large + " text-[clamp(22px,6.1vw,48px)]" : figure) + " my-1 break-words"}>{hero}</strong>
         {line.slice(start + hero.length).replace(/^ · /, "")}
       </div>}
     </div>

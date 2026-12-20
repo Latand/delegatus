@@ -56813,6 +56813,15 @@ describe("Year in Delegatus", () => {
             } else await page.goto(server.base + "year");
             const frame = async (step: string, name: string) => {
               await page.locator(`[data-year-step="${step}"]`).waitFor();
+              if (step === "ocean") {
+                const figure = page.locator("figure");
+                await figure.getByText(translate(lang, "year.input"), { exact: true }).waitFor();
+                const output = figure.getByText(translate(lang, "activity.tokens.kind.output"), { exact: true });
+                expect(await output.count()).toBe(mode === "full" ? 1 : 0);
+                const visible = await figure.locator("rect").evaluateAll(bars =>
+                  [...new Set(bars.filter(b => b.getBoundingClientRect().height >= 1).map(b => getComputedStyle(b).fill))].sort());
+                expect(await figure.locator("i").evaluateAll(keys => keys.map(k => getComputedStyle(k).backgroundColor).sort())).toEqual(visible);
+              }
               await page.evaluate(() => document.fonts.ready);
               const problems = await page.locator("[data-year]").evaluate(main => {
                 const issues: string[] = [];
@@ -56858,6 +56867,13 @@ describe("Year in Delegatus", () => {
             const steps = ["fleet", "streak", "night", "marathon", "derby", "model", "ocean", "cache", "wild", "peak", "portrait"];
             const next = page.getByRole("button", { name: translate(lang, "onboarding.walk.next"), exact: true });
             let bounds: number[] | undefined;
+            let derbyFonts: string[][] = [];
+            const figureFonts = () => page.locator("article strong").evaluateAll(figures => figures.map(el => {
+              const style = getComputedStyle(el);
+              return [style.fontFamily, style.fontSize, style.fontWeight, style.fontVariantNumeric];
+            }));
+            const shortDate = (month: number, day: number) => new Date(Date.UTC(2026, month - 1, day))
+              .toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
             for (const [i, step] of steps.entries()) {
               await frame(step, String(i + 1).padStart(2, "0") + "-" + step);
               const positions = await page.locator("[data-year]").evaluate(main => {
@@ -56871,7 +56887,30 @@ describe("Year in Delegatus", () => {
                 errors.push([width, lang, step, "moved", bounds, positions].join(" "));
               if (step === "night") expect(await page.locator("figcaption").innerText()).toContain("74%");
               if (step === "marathon") expect(await page.locator("figure svg rect").count()).toBe(19);
-              if (step === "derby") expect(await page.locator("article strong").allInnerTexts()).toEqual(["62%", "38%"]);
+              if (step === "derby") {
+                expect(await page.locator("article strong").allInnerTexts()).toEqual(["62%", "38%"]);
+                derbyFonts = await figureFonts();
+              }
+              if (step === "cache") {
+                const [font] = await figureFonts();
+                expect(font[0]).toContain("monospace");
+                expect(font[3]).toContain("tabular-nums");
+                expect(derbyFonts).toEqual([font, font]);
+              }
+              if (step === "wild" || step === "peak") {
+                const record = page.locator('figure rect[fill="var(--mark-you)"]');
+                expect(await record.count()).toBe(1);
+                if (step === "wild") {
+                  const ticks = page.locator("figure span");
+                  expect(await ticks.allTextContents()).toEqual([shortDate(1, 1), shortDate(8, 10), shortDate(12, 20)]);
+                  const center = (r: { x: number; width: number }) => r.x + r.width / 2;
+                  expect(Math.abs(center((await ticks.nth(1).boundingBox())!) - center((await record.boundingBox())!))).toBeLessThan(1);
+                } else {
+                  expect(await page.locator("figcaption").innerText()).toBe(translate(lang, "year.firstReached", { date: shortDate(10, 31) }) + " · 04:00:00");
+                  expect(await page.locator("figure rect").evaluateAll(bars => bars.slice(-3).map(b => b.getAttribute("height"))))
+                    .toEqual(["180", "180", "180"]);
+                }
+              }
               if (step === "model") expect(await page.locator("article").innerText()).toContain("62%");
               if (i === 10) break;
               expect(await page.locator("h1").innerText()).toBe(translate(lang, `year.${step}` as keyof typeof en));
@@ -56892,7 +56931,9 @@ describe("Year in Delegatus", () => {
             expect(label).toContain(translate(lang, "year.admiral"));
             expect(label).not.toContain(scratch);
             const lines = await portrait.getAttribute("data-lines");
-            expect(lines?.trim()).toBeTruthy();
+            const initials = Array.from({ length: 12 }, (_, i) =>
+              new Date(Date.UTC(2026, i, 1)).toLocaleDateString(lang, { month: "narrow", timeZone: "UTC" }));
+            expect(lines).toContain([translate(lang, "year.monthlyHours"), ...initials].join("\n"));
             for (const line of lines!.trim().split("\n")) expect(label).toContain(line);
             const download = page.getByRole("button", { name: translate(lang, "year.download") });
             const checkDownload = async (name: string, button = download) => {
