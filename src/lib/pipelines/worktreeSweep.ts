@@ -15,6 +15,8 @@ import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { fsyncPath, writeJsonDurably } from "@/lib/state/durableJson";
 import { captureProcessIdentity, processIdentityProvenDead, type ProcessIdentity } from "@/lib/processIdentity";
 import { hostCommandArgs, openHostTempRoots, stageHostNamespace } from "@/lib/state/hostTempViews";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { inspectTree, mountPointsUnder, removeTreeViaTrash, finishTreeTrash, isOwnedTempName, ownTempRoots, resolvePhysicalPath, scanProcesses, discoverSweepRoots, type ProcessScan, type TempSweepRoot } from "@/lib/tempSweep";
 import type { ExecResult } from "@/lib/workflows/provision";
 
@@ -206,13 +208,15 @@ export type WorktreeKeptReason =
   | "retention"
   | "local-only-commits"
   | "self-update-release"
+  /** The protected-path list holds the checkout or something inside it. */
+  | "skipped-protected"
   | "recent-writes" | "mount-boundary" | "entry-limit" | "unreadable-tree" | "changed-during-inspection" | "interrupted-removal";
 
 /** Kept rows whose verdict can change with no registration change and no
     other deadline: live holders, an unanswered forge, and failed reads or
     removals. Each is rechecked by the next hourly sweep. */
 const RETRIED_REASONS: ReadonlySet<WorktreeKeptReason> = new Set<WorktreeKeptReason>(["in-use", "live-conversation",
-  "forge-unavailable", "unreadable-tree", "changed-during-inspection", "map-write-failed", "remove-failed"]);
+  "skipped-protected", "forge-unavailable", "unreadable-tree", "changed-during-inspection", "map-write-failed", "remove-failed"]);
 /** A retry with no deadline earlier than the next hourly sweep. */
 const NEXT_SWEEP = Number.POSITIVE_INFINITY;
 const HEAD_UNREADABLE = "HEAD unreadable";
@@ -251,6 +255,8 @@ export type WorktreeSweepReport = {
   timings?: { fullPassDurationMs: number; discoveryMs: number; sliceDiscoveryMs: number; checksMs: number; accountingMs: number;
     worktreesPerSlice: number; slices: number; completedAt?: string; freedBytes: number };
   mode: WorktreeSweepMode;
+  /** The deletion plan this slice recorded before deleting: its ledger and run. */
+  plan?: { pass: string; run: string };
   repositories: string[];
   /** In a dry run, what the sweep would have removed. */
   removed: WorktreeRemoval[];
@@ -382,7 +388,7 @@ function bytecodeInput(file: string): boolean {
 /** Inspect collapsed ignored containers without following links. Established
     outputs still keep nested evidence and Git metadata, including bare repos.
     Unknown containers require source-backed bytecode for every file. */
-function onlyRebuildableContents(directory: string, generated = false): boolean {
+function onlyRebuildableContents(directory: string, generated = false, media = false): boolean {
   const pending = [directory];
   let visited = 0;
   try {
@@ -395,7 +401,7 @@ function onlyRebuildableContents(directory: string, generated = false): boolean 
       for (const entry of entries) {
         if (++visited > MEASURE_ENTRY_LIMIT) return false;
         const child = path.join(current, entry.name);
-        if (entry.name === ".git" || entry.name === ".artifacts" || isPreservedMedia(entry.name)) return false;
+        if (entry.name === ".git" || entry.name === ".artifacts" || !media && isPreservedMedia(entry.name)) return false;
         if (entry.isSymbolicLink()) { if (generated) continue; return false; }
         if (entry.isDirectory()) pending.push(child);
         else if (!entry.isFile() || !generated && (!entry.name.endsWith(".pyc") || !bytecodeInput(child))) return false;
@@ -422,6 +428,21 @@ function disposableIgnored(worktree: string, ignored: string): boolean {
 /** Release cleanup uses the same bounded proof before dropping generated output. */
 export function disposableIgnoredPath(worktree: string, ignored: string): boolean {
   return disposableIgnored(worktree, ignored);
+}
+
+/** What a release build writes at the top of a self-update release checkout:
+    the installed dependencies and the Next build. Packages ship images and
+    SVGs, which the evidence rule would otherwise preserve, so no release
+    checkout could ever be retired. Git metadata or an `.artifacts` tree
+    inside still holds it. */
+const RELEASE_BUILD_OUTPUTS: ReadonlySet<string> = new Set(["node_modules", ".next"]);
+export function releaseBuildOutput(release: string, ignored: string): boolean {
+  const name = ignored.replace(/\/+$/, "");
+  if (!RELEASE_BUILD_OUTPUTS.has(name)) return false;
+  try {
+    const stat = fs.lstatSync(path.join(release, name));
+    return stat.isSymbolicLink() || stat.isDirectory() && onlyRebuildableContents(path.join(release, name), true, true);
+  } catch { return false; }
 }
 
 /** Recheck a quarantined generated directory after rename and during replay. */
@@ -1104,9 +1125,11 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
     try { return JSON.parse(fs.readFileSync(intentFile(directory), "utf8")); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : { path: "", root: "", head: "", preservation: "", at: "" }; }
   };
+  const plan = new DeletionPlan("worktree-sweep", { mode: ports.mode, now });
   const report: WorktreeSweepReport = {
     at: new Date(now()).toISOString(),
     mode: ports.mode,
+    plan: { pass: plan.pass, run: plan.run },
     repositories: [],
     removed: [],
     removedBytes: 0,
@@ -1175,6 +1198,9 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
     };
   };
   const heldBy = (guards: ReturnType<typeof readGuards>, directory: string, branch: string | null = null): WorktreeKept | null => {
+    // The protected-path list, read again at every guard read.
+    const protectedHold = plan.hold(directory) ?? (accessible(directory) !== directory ? plan.hold(accessible(directory)) : null);
+    if (protectedHold) return { path: directory, reason: "skipped-protected", detail: skippedProtectedReason(protectedHold) };
     const destinations = paths([directory]);
     const holds = (candidate: string) => destinations.some(destination => inside(candidate, destination));
     if (guards.open.some(holds)) return { path: directory, reason: "open-pipeline" };
@@ -1213,7 +1239,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
      or candidate must leave a small minimum of progress in each slice. */
   let started: number | undefined;
   const spent = () => {
-    if (ports.pause?.()) { progress.paused = true; return true; }
+    if (progress.paused || ports.pause?.()) { progress.paused = true; return true; }
     return progress.visited >= minimum && started !== undefined && budgetClock() - started >= timeBudget;
   };
   const priorProgress = ports.previous?.mode === ports.mode ? ports.previous.progress : undefined;
@@ -1357,11 +1383,21 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
       .concat(fairPool.filter(entry => resolve(entry.path) <= fairCursor));
     const dirty = ordered.filter(entry => pending.has(resolve(entry.path))).slice(0, Math.floor(minimum / 2));
     const candidates = [...new Set([...dirty, ...fair])];
+    // This slice's deletion plan: the checkouts it may remove or trim,
+    // recorded before any of them is touched.
+    plan.admit(candidates.map(entry => resolve(entry.path)));
+    /* A memory pause inside one candidate's proof keeps that candidate queued
+       and ends the slice here, so the report records the cursor and what this
+       slice already did. Discarding the slice instead restarted it from the
+       same cursor and hit the same pause again. */
+    let inFlight: { directory: string; cursor: string; rootCursor?: string; repositoryCursor?: string; dirty: boolean } | undefined;
+    try {
     for (const entry of candidates) {
       if (progress.visited >= candidateLimit || spent()) break;
       started ??= budgetClock();
-      progress.visited++;
       const directory = resolve(entry.path);
+      inFlight = { directory, cursor: progress.cursor, rootCursor: progress.cursors![root], repositoryCursor: progress.repositoryCursor, dirty: dirty.includes(entry) };
+      progress.visited++;
       progress.repositoryCursor = root;
       if (!dirty.includes(entry)) {
         progress.cursor = directory;
@@ -1445,7 +1481,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
           && classifyStatus(status.stdout, true).changed.length === 0 && ignored.length === 0) return false;
         if (report.removed.length >= maxRemovals) { keep({ ...base, reason: "deferred" }); return true; }
         const bytes = await measure(worktree);
-        const guard = () => !heldBy(readGuards(), worktree, entry.branch)
+        const guard = () => plan.allows(worktree) && !heldBy(readGuards(), worktree, entry.branch)
           && ownersOf(ownershipPipelines(), worktree).length === owners.length
           && owners.every(owner => ownersOf(ownershipPipelines(), worktree).some(current => current.id === owner.id))
           && ownersOf(ownershipPipelines(), worktree).every(staleTerminal) && !inspect(worktree);
@@ -1700,6 +1736,11 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
           remaining.delete(worktree);
           continue;
         }
+        if (!plan.allows(worktree)) {
+          const hold = plan.hold(worktree);
+          keep({ ...base, reason: hold ? "skipped-protected" : "deferred", detail: hold ? skippedProtectedReason(hold) : "absent from the recorded deletion plan" });
+          continue;
+        }
         /* Only a journaled deletion-only checkout at the proven HEAD can force recovery. */
         writeJsonDurably(intentFile(worktree), { path: worktree, root, head: proof.head, preservation: proof.preservation, at: report.at });
         /* Git's own dirty-worktree check is the last guard against a write
@@ -1714,6 +1755,23 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         report.removed.push(removal);
         report.removedBytes += bytes;
       } finally { releaseHead(); }
+    }
+    } catch (error) {
+      if (!(error instanceof SweepWalkDeferred)) throw error;
+      progress.paused = true;
+      if (inFlight) {
+        const { directory } = inFlight;
+        delete progress.processed![directory];
+        pending.add(directory);
+        visited.delete(directory);
+        progress.visited = Math.max(0, progress.visited - 1);
+        if (!inFlight.dirty) {
+          progress.cursor = inFlight.cursor;
+          if (inFlight.rootCursor === undefined) delete progress.cursors![root];
+          else progress.cursors![root] = inFlight.rootCursor;
+        }
+        progress.repositoryCursor = inFlight.repositoryCursor;
+      }
     }
 
     // Retained, settled lanes release ignored dependency/build/cache bulk and
@@ -1835,6 +1893,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         const finalQuiet = inspect(next, true);
         if (finalQuiet) { keep({ path: next, reason: finalQuiet, pipelineId: owner.id }); continue; }
         try {
+          if (!plan.allows(next)) continue;
           if (!dryRun) {
             const journal = statePath("worktree-sweep-trash", randomUUID() + ".json");
             fs.mkdirSync(path.dirname(journal), { recursive: true });
@@ -1912,9 +1971,24 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         } catch { /* Missing entries contribute no allocated blocks. */ }
       }
       const stamp = ports.cache ? stamps.get(kept.path) ?? allocationStamp(kept.path) : null;
-      kept.bytes = rootBytes + await measureKeptWorktreeAllocation(accessible(kept.path), nested.map(row => accessible(row.path)), seenKept,
-        ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); });
-      if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
+      let measuredBytes: number | null = null;
+      try {
+        measuredBytes = await measureKeptWorktreeAllocation(accessible(kept.path), nested.map(row => accessible(row.path)), seenKept,
+          ports.accountingEntryLimit ?? 4096, () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); });
+      } catch (error) {
+        // Accounting is advisory: a pause keeps the earlier figure and the
+        // slice's progress, which the next slice resumes from.
+        if (!(error instanceof SweepWalkDeferred)) throw error;
+        progress.paused = true;
+      }
+      if (measuredBytes === null) {
+        kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
+        const before = previouslyKept.get(kept.path)?.allocation;
+        if (before) kept.allocation = before;
+      } else {
+        kept.bytes = rootBytes + measuredBytes;
+        if (stamp && stamp === allocationStamp(kept.path)) kept.allocation = { at: accountingAt, stamp };
+      }
     } else {
       kept.bytes = previouslyKept.get(kept.path)?.bytes ?? 0;
       const before = previouslyKept.get(kept.path)?.allocation;

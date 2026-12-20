@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { LOCAL_GATE_SANDBOX_NAME } from "../src/lib/gateSandboxProof";
 import { cpuAdmissionFile, CPU_QUEUE_MAX_WAIT_MS, CpuAdmissionQueue } from "../src/lib/runtime/cpuAdmission";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 
@@ -31,6 +32,16 @@ export async function until(check: () => boolean, timeoutMs = 5_000, failure = (
   const ends = Date.now() + timeoutMs;
   while (!check()) { if (Date.now() > ends) throw failure(); await Bun.sleep(10); }
 }
+
+// Publication preparation captures the gate's output for its receipt. Read
+// the live log under this preparer's private TMPDIR while it is still queued.
+export function admittedChecksLog(tempRoot: string): string {
+  const sandbox = fs.readdirSync(tempRoot).find(name => LOCAL_GATE_SANDBOX_NAME.test(name));
+  if (!sandbox) return "";
+  const log = path.join(tempRoot, sandbox, "admitted-checks.log");
+  return fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+}
+
 export const queuedTickets = "FROM tickets WHERE key NOT GLOB 'command:gate-active:*'";
 export function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-queue-"));

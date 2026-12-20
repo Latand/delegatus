@@ -19,7 +19,7 @@ import { rememberMicGrant } from "@/lib/micPermission";
 import { prepareDictationInput } from "@/lib/transcribe/dictationInput";
 import { DictationSession, DICTATION_BUFFER_SAMPLES, DICTATION_CONNECT_MS, DICTATION_TOKEN_MS, type DictationLiveProvider } from "@/lib/transcribe/dictationSession";
 import { newDictationTrace, publishDictationTrace, type DictationTrace } from "@/lib/transcribe/dictationTrace";
-import { DICTATION_RECONNECT_MS } from "@/lib/transcribe/dictationBuffer";
+import { dictationAudioStore, transcribeStoredAudio, type StoredRecordingMeta } from "@/lib/transcribe/dictationAudioStore";
 
 /* Re-exported so existing importers (MicButton and friends) keep resolving
    these through the hook module after the pure helpers moved to lib/audio. */
@@ -197,6 +197,19 @@ export interface UseDictationOptions {
       to the draft right away, so stop() only ever returns the short
       uncommitted tail. */
   onLiveCommit: (segment: string, language?: TranscriptionLanguage) => void;
+  /** Where this control's recordings are kept for a retry: the composer's draft key. Without
+      one nothing is stored, and a failed transcription says its audio was not saved. */
+  scope?: string;
+  /** A retried transcription of stored audio. `shown` is the text the failure kept in the field
+      for that audio; the composer replaces it with `text` where it still stands, else appends. */
+  onRecoveredText?: (text: string, shown: string) => void;
+}
+
+/** A recording whose audio is kept in this browser because no transcription of it succeeded. */
+export interface StoredDictation {
+  id: string;
+  /** What is kept and what is not, in the operator's language. */
+  message: string;
 }
 
 export interface UseDictationResult {
@@ -209,6 +222,17 @@ export interface UseDictationResult {
   /** True while recording continues through a lost connection that is being
       re-established; the audio is kept and resent, so nothing is stopped. */
   reconnecting: boolean;
+  /** True once a long outage filled the memory buffer: recording continues into
+      this browser's storage, and its text is transcribed after Stop. */
+  offline: boolean;
+  /** The oldest recording of this scope still waiting for a transcription, or null. */
+  stored: StoredDictation | null;
+  /** True while a stored recording is being transcribed again. */
+  retrying: boolean;
+  /** Transcribes the stored recording again; its text enters the field on success. */
+  retryStored: () => Promise<void>;
+  /** Deletes the stored recording without transcribing it. */
+  dismissStored: () => void;
   /** True once the cap fired the stop, held briefly so the "stopped" chip and
       chime are unmistakable; self-clears. A manual stop or discard never sets
       it, so the capped state and a user stop stay visually distinct. */
@@ -247,7 +271,7 @@ export interface UseDictationResult {
  * Lifted out of MicButton so a composer can orchestrate its own send button
  * around the same recording (see ConversationComposer's stop-and-send).
  */
-export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDictationOptions): UseDictationResult {
+export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, onRecoveredText }: UseDictationOptions): UseDictationResult {
   const { t, locale } = useLocale();
   const [phase, setPhase] = useState<DictationPhase>("idle");
   const [elapsed, setElapsed] = useState(0);
@@ -255,6 +279,26 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
   const [capStopped, setCapStopped] = useState(false);
   const [srMessage, setSrMessage] = useState("");
   const [reconnecting, setReconnecting] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const [storedList, setStoredListState] = useState<StoredDictation[]>([]);
+  /* The list as the async retry reads it, never a render's stale copy. */
+  const storedRef = useRef<StoredDictation[]>([]);
+  const setStoredList = (update: (list: StoredDictation[]) => StoredDictation[]) => {
+    storedRef.current = update(storedRef.current);
+    setStoredListState(storedRef.current);
+  };
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  /* The recording whose audio this hook keeps in the store, until its end decides keep or delete. */
+  const recordingRef = useRef<string | null>(null);
+  /* The unconfirmed words on screen since the last commit. A reconnect or a recovery
+     can blank the provider's own overlay; the words stay shown, and a failure keeps
+     them in the field. `holdRef` keeps the longer text through a reconnect until the
+     new connection has recognised at least as much again. */
+  const shownRef = useRef("");
+  const holdRef = useRef<string | null>(null);
+  const callbacksRef = useRef({ onError, onUnclaimedText, onRecoveredText });
+  useEffect(() => { callbacksRef.current = { onError, onUnclaimedText, onRecoveredText }; });
   /* The interval owns elapsed through this ref rather than a functional
      setState updater: the cap chimes and stop must fire exactly once, and a
      reducer body can be re-invoked (StrictMode) which would double them. */
@@ -279,6 +323,17 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
     trace.stoppedAt ??= Date.now(); trace.endedAt = Date.now(); trace.outcome = outcome;
     publishDictationTrace(trace);
   };
+
+  /* What a failed transcription keeps and what it does not, said exactly. */
+  const lostMessage = (seconds: number, shown: boolean, saved: boolean) => [
+    t("dictation.notRecognized", { seconds: Math.max(1, Math.round(seconds)) }),
+    t(shown ? "dictation.shownKept" : "dictation.nothingShown"),
+    t(saved ? "dictation.audioSaved" : "dictation.audioNotSaved"),
+  ].join(" ");
+
+  const storedNotice = (meta: Pick<StoredRecordingMeta, "id" | "base" | "end" | "sampleRate" | "shownText">): StoredDictation => ({
+    id: meta.id, message: lostMessage((meta.end - meta.base) / meta.sampleRate, Boolean(meta.shownText.trim()), true),
+  });
 
   const stopStream = (stream: MediaStream | null) => {
     stream?.getTracks().forEach((track) => track.stop());
@@ -400,12 +455,80 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       clearCapHold();
       discardRef.current = true;
       teardownLive();
+      /* An unmount is not the operator's discard: the recording's audio and shown
+         words wait for the next composer of this scope. */
+      const kept = recordingRef.current;
+      recordingRef.current = null;
+      if (kept && captureRef.current) void dictationAudioStore()?.fail(kept, shownRef.current, "unclaimed");
+      else if (kept) void dictationAudioStore()?.remove(kept);
       captureRef.current?.discard();
       captureRef.current = null;
       finishTrace("discarded");
 
     };
   }, []);
+
+  /* Recordings of this scope left by a failed transcription, a closed page or an
+     unmounted composer. One left mid-recording gets its shown words back in the field. */
+  const readStored = async (): Promise<Array<StoredRecordingMeta & { adopted: boolean }>> => {
+    const store = scope === undefined ? null : dictationAudioStore();
+    if (!store) return [];
+    try {
+      await store.prune(scope!);
+      return await store.pending(scope!);
+    } catch { return []; /* Storage unavailable: nothing to offer. */ }
+  };
+  const showStored = (rows: Array<StoredRecordingMeta & { adopted: boolean }>) => {
+    if (!mountedRef.current) return;
+    for (const row of rows) if (row.adopted && row.shownText.trim()) {
+      const keep = callbacksRef.current.onRecoveredText;
+      if (keep) keep(row.shownText, row.shownText); else callbacksRef.current.onUnclaimedText(row.shownText);
+    }
+    setStoredList(previous => rows.map(row => previous.find(item => item.id === row.id) ?? storedNotice(row)));
+  };
+  const refreshStored = () => readStored().then(showStored);
+  useEffect(() => {
+    let current = true;
+    void readStored().then(rows => { if (current) showStored(rows); });
+    return () => { current = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope]);
+
+  const retry = async (id: string | undefined) => {
+    const notice = storedRef.current.find(item => item.id === id);
+    const store = dictationAudioStore();
+    if (!notice || !store || retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
+    try {
+      const loaded = await store.load(notice.id);
+      if (!loaded) { setStoredList(list => list.filter(item => item.id !== notice.id)); return; }
+      const text = await transcribeStoredAudio(loaded.pcm, loaded.meta.sampleRate, loaded.meta.language);
+      if (!mountedRef.current) return;
+      if (text === null) {
+        const failed = { id: notice.id, message: `${t("dictation.retryFailed")} ${t("dictation.audioSaved")}` };
+        setStoredList(list => list.map(item => item.id === notice.id ? failed : item));
+        return;
+      }
+      await store.remove(notice.id);
+      setStoredList(list => list.filter(item => item.id !== notice.id));
+      const recovered = callbacksRef.current.onRecoveredText;
+      if (recovered) recovered(text, loaded.meta.shownText);
+      else if (text) callbacksRef.current.onUnclaimedText(text);
+    } finally {
+      retryingRef.current = false;
+      if (mountedRef.current) setRetrying(false);
+    }
+  };
+
+  const retryStored = () => retry(storedRef.current[0]?.id);
+
+  const dismissStored = () => {
+    const notice = storedRef.current[0];
+    if (!notice) return;
+    setStoredList(list => list.filter(item => item.id !== notice.id));
+    void dictationAudioStore()?.remove(notice.id);
+  };
 
   const startElevenLabsLive = (stream: MediaStream, token: string, trace: DictationTrace): boolean => {
     let ctx: AudioContext;
@@ -571,13 +694,42 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       rememberMicGrant();
       if (!mountedRef.current || discardRef.current || generation !== startGenerationRef.current) return;
       setLiveText("");
+      shownRef.current = ""; holdRef.current = null;
+      const store = scope === undefined ? null : dictationAudioStore();
+      const recording = trace.id;
+      if (store) {
+        recordingRef.current = recording;
+        void store.begin({ id: recording, scope: scope!, sampleRate: prepared.ctx.sampleRate, language: transcriptionLanguage(locale), startedAt: trace.startedAt });
+      }
       const capture = new DictationSession(stream, trace, {
         language: transcriptionLanguage(locale),
-        partial: text => { if (mountedRef.current) setLiveText(text); },
-        commit: (text, language) => { if (mountedRef.current && !discardRef.current) onLiveCommit(text, language); },
+        partial: text => {
+          let shown = text;
+          const hold = holdRef.current;
+          if (hold !== null && text.length < hold.length) shown = hold;
+          else if (text) { holdRef.current = null; }
+          else shown = shownRef.current;
+          shownRef.current = shown;
+          if (store) store.shown(recording, shown);
+          if (mountedRef.current) setLiveText(shown);
+        },
+        commit: (text, language) => {
+          shownRef.current = ""; holdRef.current = null;
+          if (store) store.shown(recording, "");
+          if (mountedRef.current && !discardRef.current) onLiveCommit(text, language);
+        },
+        audio: store ? (chunk, start) => store.append(recording, chunk, start) : undefined,
+        confirmed: store ? through => store.confirm(recording, through) : undefined,
+        durable: () => Boolean(store && !store.broken),
+        offline: active => {
+          if (!mountedRef.current || captureRef.current !== capture) return;
+          setOffline(active);
+          if (active) setSrMessage(t("dictation.offline"));
+        },
         busy: () => { stopTimer(); stopMeter(); if (mountedRef.current) setPhase("busy"); },
         reconnecting: active => {
           if (!mountedRef.current || captureRef.current !== capture) return;
+          if (active && shownRef.current) holdRef.current = shownRef.current;
           setReconnecting(active);
           const notice = t("dictation.reconnecting");
           setSrMessage(previous => active ? notice : previous === notice ? "" : previous);
@@ -587,22 +739,46 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
           const minted = await mintLiveToken();
           return minted && minted !== "deadline" && minted.provider === provider && minted.authority === tokenAuthority ? minted.token : null;
         },
-        done: (text, issue) => {
+        done: (text, issue, unrecognized = 0) => {
           if (captureRef.current !== capture) return;
           captureRef.current = null;
           if (startGenerationRef.current === generation) startingRef.current = false;
           stopTimer(); stopMeter();
           const waiters = stopWaitersRef.current.splice(0);
-          if (mountedRef.current) { setLiveText(""); setPhase("idle"); setReconnecting(false); }
-          if (discardRef.current || !mountedRef.current) { waiters.forEach(resolve => resolve(null)); return; }
-          if (issue) {
-            if (text) onUnclaimedText(text);
-            onError(issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: DICTATION_RECONNECT_MS / 1000 })
-              : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: DICTATION_RECONNECT_MS / 1000 })
-                : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing"));
+          const shown = shownRef.current.trim();
+          shownRef.current = ""; holdRef.current = null;
+          if (mountedRef.current) { setLiveText(""); setPhase("idle"); setReconnecting(false); setOffline(false); }
+          /* Only this hook's own end decides about the stored copy; an unmount already kept it. */
+          const owned = store !== null && recordingRef.current === recording;
+          if (owned) recordingRef.current = null;
+          if (discardRef.current || !mountedRef.current) {
+            if (owned && discardRef.current && mountedRef.current) void store.remove(recording);
             waiters.forEach(resolve => resolve(null));
-          } else if (waiters.length) waiters.forEach((resolve, index) => resolve(index === 0 ? text : null));
-          else if (text) onUnclaimedText(text);
+            return;
+          }
+          if (text !== null) {
+            if (owned) void store.remove(recording);
+            /* A transcription that found no words never takes away words that were on screen. */
+            if (!text.trim() && shown) text = shown;
+            if (issue === "buffer") {
+              if (text) onUnclaimedText(text);
+              onError(t("dictation.bufferLimit"));
+              waiters.forEach(resolve => resolve(null));
+            } else if (waiters.length) waiters.forEach((resolve, index) => resolve(index === 0 ? text : null));
+            else if (text) onUnclaimedText(text);
+            return;
+          }
+          /* No transcription for the retained audio: the words already on screen stay in
+             the field, the audio stays in this browser for a retry, and the notice says so. */
+          if (shown) onUnclaimedText(shown);
+          waiters.forEach(resolve => resolve(null));
+          if (!owned) { onError(lostMessage(unrecognized, Boolean(shown), false)); return; }
+          void store.fail(recording, shown).then(saved => {
+            if (!mountedRef.current) return;
+            if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false)); return; }
+            /* A recording that continued offline into storage is transcribed from there right after Stop. */
+            void refreshStored().then(() => { if (issue === "stored") void retry(recording); });
+          });
         },
       }, prepared.ctx, worklet);
       prepared = null;
@@ -615,6 +791,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       setCapStopped(false);
       setSrMessage("");
       setReconnecting(false);
+      setOffline(false);
       elapsedRef.current = 0;
       setElapsed(0);
       setPhase("rec");
@@ -646,11 +823,17 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
         if (trace.capturedSamples) { capture.useBatch(); return; }
         trace.provider = token.provider; trace.path = "live";
         const started = startElevenLabsLive(stream, token.token, trace);
-        if (started && capture.release()) captureRef.current = null;
+        if (started && capture.release()) {
+          captureRef.current = null;
+          // ElevenLabs captures on its own socket from here; nothing of this session is kept.
+          if (store && recordingRef.current === recording) { recordingRef.current = null; void store.remove(recording); }
+        }
         else { teardownLive(false); setLiveText(""); capture.useBatch(); }
       } else capture.useBatch();
     } catch {
       if (captureRef.current) { captureRef.current.discard(); captureRef.current = null; }
+      const begun = recordingRef.current;
+      if (begun) { recordingRef.current = null; void dictationAudioStore()?.remove(begun); }
       finishTrace(stream ? "incomplete" : "no-microphone");
       if (mountedRef.current) onError(stream ? t("dictation.unsupported") : t("dictation.noMic"));
     } finally {
@@ -688,6 +871,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
 
   const discard = () => {
     discardRef.current = true;
+    shownRef.current = ""; holdRef.current = null;
     captureRef.current?.discard();
     finishTrace("discarded");
     if (liveRef.current) finishLive(liveRef.current);
@@ -699,6 +883,11 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
     maxSeconds: MAX_SECONDS,
     remaining: remainingSeconds(elapsed, MAX_SECONDS),
     reconnecting,
+    offline,
+    stored: storedList[0] ?? null,
+    retrying,
+    retryStored,
+    dismissStored,
     capStopped,
     srMessage,
     liveText,

@@ -1036,6 +1036,7 @@ test("rotation composes a bounded handoff, switches designation atomically, and 
   expect(spawnedPrompt).toContain(HANDOFF_BOARD_REPORT_POINTER);
   expect(spawnedPrompt).not.toContain("Open board tasks for this project");
   expect(spawnedPrompt).toContain("Prioritize the review queue.");
+  expect(spawnedPrompt).not.toContain("full text: ");
 
   const { active } = orchestratorSeatFor("proj-a");
   /* The successor's epoch starts one report, and only the successor's. */
@@ -2305,7 +2306,62 @@ test("AC4: an oversized mandate is refused with an actionable 413 before any int
   expect(orchestratorSeatFor("proj-a").pending).toBeNull();
 });
 
-test("AC4: rotation drops the history, then trims the notes, and refuses only when the core alone cannot be delivered", async () => {
+test("rotation delivers the inline boundary verbatim and links the first longer note", async () => {
+  await seatIncumbent("own the board", "req_notes_inline_seed");
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(710 + recorded.spawns.length), path: null } };
+    },
+  });
+  const rotate = (handoffNotes: string, clientRequestId: string) =>
+    executeOrchestratorRotation({ project: "proj-a", mandate: "own the board", clientRequestId, handoffNotes }, deps);
+  const notes = "  First line\r\n".padEnd(1_996, "ї") + "end ";
+  expect((await rotate(notes, "req_notes_inline")).status).toBe(200);
+  const inline = String(recorded.spawns[0]!.prompt);
+  expect(inline).toContain(notes);
+  expect(inline).not.toContain("full text: ");
+  expect((await rotate(notes + "!", "req_notes_linked")).status).toBe(200);
+  const file = /^full text: (.+)$/m.exec(String(recorded.spawns[1]!.prompt))![1]!;
+  expect(fs.readFileSync(file)).toEqual(Buffer.from(notes + "!"));
+});
+
+test("rotation preserves the original notes beyond the launch envelope and across the next epoch", async () => {
+  await seatIncumbent("own the board", "req_notes_seed");
+  const notes = "  Read this first.\r\n## Next\n" + "🧭ї ".repeat(10_000) + "end  \n";
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(700 + recorded.spawns.length), path: null } };
+    },
+  });
+  const rotate = (handoffNotes: string, clientRequestId: string) =>
+    executeOrchestratorRotation({ project: "proj-a", clientRequestId, handoffNotes }, deps);
+  expect((await rotate(notes, "req_notes_long")).status).toBe(200);
+  const prompt = String(recorded.spawns[0]!.prompt);
+  expect(prompt).toContain(notes.slice(0, 20));
+  expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  const file = /^full text: (.+)$/m.exec(prompt)?.[1];
+  expect(path.dirname(file!)).toBe(path.join(sandbox, "seat-text"));
+  expect(fs.readFileSync(file!)).toEqual(Buffer.from(notes));
+  const short = "  Follow up\r\n## Rotation history\nKeep this heading.  ";
+  expect((await rotate(short, "req_notes_short")).status).toBe(200);
+  expect(String(recorded.spawns[1]!.prompt)).toContain(short);
+  expect(fs.readFileSync(file!)).toEqual(Buffer.from(notes));
+});
+
+test("rotation cannot publish a link when the original cannot be saved", async () => {
+  await seatIncumbent("own the board", "req_notes_seed");
+  fs.writeFileSync(path.join(sandbox, "seat-text"), "blocked");
+  const { deps, recorded } = dependencies();
+  const result = await executeOrchestratorRotation({ project: "proj-a", clientRequestId: "req_notes_blocked",
+    handoffNotes: "long".repeat(900) }, deps);
+  expect(result.body.code).toBe("rotation_failed");
+  expect(recorded.spawns).toHaveLength(0);
+  expect(orchestratorSeatFor("proj-a").pending).toBeNull();
+});
+
+test("rotation links notes that fit the inline cap but exceed the remaining launch space", async () => {
   await seatIncumbent("own the board", "req_00001035");
 
   const { deps, recorded } = dependencies({
@@ -2334,7 +2390,8 @@ test("AC4: rotation drops the history, then trims the notes, and refuses only wh
   expect(trimmed.status).toBe(200);
   const prompt = String(recorded.spawns[0]!.prompt);
   expect(prompt).not.toContain(HISTORY_HEADING);
-  expect(prompt).toContain("…[truncated]");
+  expect(prompt).toContain("nnnn…\nfull text: ");
+  expect(fs.readFileSync(/^full text: (.+)$/m.exec(prompt)![1]!, "utf8")).toBe("n".repeat(2_000));
   expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
   expect(trimmed.body.handoff).toMatchObject({ history: "digest", historyDropped: true });
   expect(Number((trimmed.body.handoff as Record<string, unknown>).notesTruncatedTo)).toBeLessThan(2_000);

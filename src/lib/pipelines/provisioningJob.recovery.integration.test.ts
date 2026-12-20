@@ -1,5 +1,6 @@
 import { flowStateCollectionSeed } from "../flows/store";
-import { captureProcessIdentity, processIdentityStatus } from "../processIdentity";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../processIdentity";
+import { signalFixtureIdentity } from "../testing/fixtureProcess";
 import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, markHotStateActivationReady, publishHotStateAuthority, readHotStateAuthority } from "../state/hotStateAuthority";
 import { initializeStateCollections } from "../state/sqliteStateStore";
 import { workflowStateCollectionSeed } from "../workflows/store";
@@ -140,6 +141,8 @@ exec "$FIXTURE_GIT" "$@"
   const parkFirst = cut === "suspended launcher" || cut === "escaped descendant" || cut === "wall-clock jump";
   let launcher: number | undefined;
   let launcherStart: string | undefined;
+  // Job-control signals reach the launcher only while it is the recorded process.
+  let launcherIdentity: ProcessIdentity | undefined;
   let gitPid: number | undefined;
   let gitStart: string | undefined;
   let descendant: number | undefined;
@@ -157,6 +160,7 @@ exec "$FIXTURE_GIT" "$@"
       await waitForFixture(() => entries().length === 1, "native Git entry");
       [gitPid, launcher] = entries()[0]!.split(" ").map(Number);
       launcherStart = processStart(launcher!);
+      launcherIdentity = captureProcessIdentity(launcher!);
       gitStart = processStart(gitPid!);
       expect(launcherStart).toBeTruthy();
       expect(gitStart).toBeTruthy();
@@ -184,7 +188,7 @@ exec "$FIXTURE_GIT" "$@"
       descendantStart = processStart(descendant);
       expect(descendantStart).toBeTruthy();
     }
-    if (cut === "suspended launcher" || cut === "Viewer command timeout") process.kill(launcher!, "SIGSTOP");
+    if (cut === "suspended launcher" || cut === "Viewer command timeout") expect(signalFixtureIdentity(launcherIdentity!, "SIGSTOP")).toBe(true);
     if (stepExpiry || cut === "escaped descendant") setMono(60_000);
     if (cut === "launcher output limit") fs.writeFileSync(produceOutput, "");
     if (stepExpiry || cut === "escaped descendant" || cut === "Viewer command timeout" || cut === "launcher output limit") {
@@ -317,7 +321,7 @@ esac
       expect(entries()).toHaveLength(1);
     }
     fs.writeFileSync(release, "");
-    if (cut === "suspended launcher" && processStart(launcher!) === launcherStart) process.kill(launcher!, "SIGCONT");
+    if (cut === "suspended launcher") signalFixtureIdentity(launcherIdentity!, "SIGCONT");
     await waitForFixture(() => fenceFree(), "independent add exit proof");
     if (parkFirst) {
       const retried = await patchPipeline(lane.id, { action: "retry-stage" }, h.ports);
@@ -344,10 +348,7 @@ esac
   } finally {
     fs.writeFileSync(release, "");
     fs.writeFileSync(end, "");
-    if (launcher !== undefined && launcherStart !== undefined && processStart(launcher) === launcherStart) {
-      try { process.kill(launcher, "SIGCONT"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-    }
+    if (launcherIdentity !== undefined) signalFixtureIdentity(launcherIdentity, "SIGCONT");
     for (const controller of controllers) await controller.stop();
     if (fence) await waitForFixture(fenceFree, "fixture add fence cleanup");
     await settleProvisioningJobsForTests();

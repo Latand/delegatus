@@ -432,6 +432,7 @@ export function OrchestratorPanel({
     file,
     surface,
     incumbent,
+    incumbentFresh: !readStale,
     hostLive,
     unboundForMs,
     transcriptMissing,

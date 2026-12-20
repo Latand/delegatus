@@ -5,7 +5,8 @@ import { useState, type SyntheticEvent } from "react";
 import { useIsMobile } from "@/hooks/useIsMobile";
 
 import { GlyphIcon } from "../../icons";
-import { artifactBasename, artifactContentUrl, artifactMetaUrl } from "../../preview/artifactResource";
+import { artifactBasename, artifactContentUrl, artifactMetaUrl, type FileGrant } from "../../preview/artifactResource";
+import { useFileGrant } from "../fileGrant";
 import { Lightbox } from "../Lightbox";
 import { ownPictureMeasure } from "../measure";
 import { tr, type ImageSource } from "../parse";
@@ -21,9 +22,9 @@ const FAILURE_KEY = {
 
 /* Why a file the card could not draw failed, from the artifact route's typed
    code: gone from disk, fenced out of the served folders, or anything else. */
-async function pathFailure(path: string): Promise<ImageFailure> {
+async function pathFailure(path: string, grant: FileGrant | null): Promise<ImageFailure> {
   try {
-    const res = await fetch(artifactMetaUrl(path), { cache: "no-store" });
+    const res = await fetch(artifactMetaUrl(path, grant), { cache: "no-store" });
     if (res.ok) return "unavailable";
     const code = ((await res.json().catch(() => ({}))) as { code?: unknown }).code;
     if (code === "not-found" || code === "not-a-file") return "gone";
@@ -37,7 +38,7 @@ async function pathFailure(path: string): Promise<ImageFailure> {
 /* How the card and the viewer name a picture and where its bytes load from.
    A loaded picture's natural size stands in for dimensions the transcript did
    not carry. */
-export function imageCardText(source: ImageSource, natural: { w: number; h: number } | null = null) {
+export function imageCardText(source: ImageSource, natural: { w: number; h: number } | null = null, grant: FileGrant | null = null) {
   const width = source.w ?? natural?.w;
   const height = source.h ?? natural?.h;
   const dims = width && height ? `${width}×${height}` : "";
@@ -52,7 +53,7 @@ export function imageCardText(source: ImageSource, natural: { w: number; h: numb
     name,
     caption: [dims, size].filter(Boolean).join(" · "),
     label: `${tr("render.image")} ${dims || name}`.trim(),
-    src: source.path !== undefined ? artifactContentUrl(source.path) : `data:${source.media};base64,${source.data}`,
+    src: source.path !== undefined ? artifactContentUrl(source.path, { grant }) : `data:${source.media};base64,${source.data}`,
   };
 }
 
@@ -73,10 +74,15 @@ export function imageCardText(source: ImageSource, natural: { w: number; h: numb
 export function ImageCard({ inset = false, quietOutsideRoots = false, own = false, at, ...source }: ImageSource & { inset?: boolean; quietOutsideRoots?: boolean; own?: boolean; at?: number }) {
   const [view, setView] = useState<ImageView>("thumb");
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
-  const [failure, setFailure] = useState<ImageFailure | null>(null);
   const isMobile = useIsMobile();
   const path = source.path;
-  const { dims, size, name, caption, label, src } = imageCardText(source, natural);
+  const grant = useFileGrant();
+  const { dims, size, name, caption, label, src } = imageCardText(source, natural, grant);
+  /* A failure belongs to the address that failed: the same picture asked for
+     a task that shows it loads again. */
+  const [failed, setFailed] = useState<{ src: string; failure: ImageFailure } | null>(null);
+  const failure = failed?.src === src ? failed.failure : null;
+  const setFailure = (next: ImageFailure) => setFailed({ src, failure: next });
   /* No avatar column on the phone, and none on the operator's side. */
   const gutter = inset || own || isMobile ? "" : "ml-9 ";
   const measure = own ? ownPictureMeasure(isMobile) : null;
@@ -121,7 +127,7 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
   };
   const onError = () => {
     if (path === undefined) return setFailure("unavailable");
-    void pathFailure(path).then(setFailure);
+    void pathFailure(path, grant).then(setFailure);
   };
   return (
     <div data-own-picture={own ? "" : undefined} className={`my-2 ${gutter}min-w-0${measure ? ` ml-auto flex flex-col items-end ${measure.box}` : ""}`}>

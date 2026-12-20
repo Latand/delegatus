@@ -44,7 +44,7 @@ async function retryReleaseFixture() {
   const rollback = readFileSync(pointerFile, "utf8");
   const script = join(root, "attempt.ts");
   writeFileSync(script, `
-    import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+    import { existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
     import { join } from "node:path";
     import { UpdateRunner, realPorts } from ${JSON.stringify(join(import.meta.dir, "steps.ts"))};
     import { ReleasePointer } from ${JSON.stringify(join(import.meta.dir, "release.ts"))};
@@ -61,8 +61,16 @@ async function retryReleaseFixture() {
       const step = argv.includes("install") ? "install" : "build"; calls.push(step);
       const output = step === "install" ? "node_modules/fixture/asset.png" : ".next/static/asset.png";
       mkdirSync(join(options.cwd, output, ".."), { recursive: true });
-      writeFileSync(join(options.cwd, output), step);
+      if (step === "install") {
+        // Bun links each installed file from its shared cache, as on Linux.
+        const cached = join(root, "package-cache", "asset.png");
+        if (!existsSync(cached)) { mkdirSync(join(cached, ".."), { recursive: true }); writeFileSync(cached, step); }
+        rmSync(join(options.cwd, output), { force: true });
+        linkSync(cached, join(options.cwd, output));
+      } else writeFileSync(join(options.cwd, output), step);
       if (step === "build") {
+        mkdirSync(join(options.cwd, ".next", "cache", "webpack"), { recursive: true });
+        writeFileSync(join(options.cwd, ".next", "cache", "webpack", "0.pack"), "build cache");
         writeFileSync(join(options.cwd, ".next", "BUILD_ID"), "candidate");
         mkdirSync(join(options.cwd, "dist"), { recursive: true });
         writeFileSync(join(options.cwd, "dist", "runtime.mjs"), "generated");
@@ -106,7 +114,61 @@ test.each(["rollback", "install", "build"])("a fresh process retries the same re
   expect(readFileSync(join(h.release, "node_modules", "fixture", "asset.png"), "utf8")).toBe("install");
 }, 15_000);
 
-test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record", "wrong-sha", "damaged-record"])("retry preserves and refuses unproven ignored contents: %s", async change => {
+// 16.12: a deploy built its release, was refused at the stage launch-setup
+// gate (the pointer went back), and the retry of the same commit refused
+// checkout. Between the attempts the machine kept working: other installs
+// linked and unlinked the same cached package files, which moves every
+// shared inode's ctime, and release retention trimmed the build's webpack
+// cache. Neither is a foreign change to the release's contents.
+const machineDrift = {
+  "another install links the cached files": (h: Awaited<ReturnType<typeof retryReleaseFixture>>) =>
+    linkSync(join(h.root, "package-cache", "asset.png"), join(h.root, "other-install.png")),
+  "another install's files are removed": (h: Awaited<ReturnType<typeof retryReleaseFixture>>) => {
+    linkSync(join(h.root, "package-cache", "asset.png"), join(h.root, "other-install.png"));
+    rmSync(join(h.root, "other-install.png"));
+  },
+  "retention trims the webpack cache": (h: Awaited<ReturnType<typeof retryReleaseFixture>>) =>
+    rmSync(join(h.release, ".next", "cache", "webpack"), { recursive: true }),
+};
+describe("a deploy refused after preparing its release retries the same commit after machine drift", () => {
+  // Retention trims only a release whose ready marker names its HEAD.
+  const cases = (Object.keys(machineDrift) as (keyof typeof machineDrift)[]).flatMap(drift => (drift.startsWith("retention")
+    ? ["refused after ready"] : ["refused after ready", "install", "build"]).map(outcome => [outcome, drift] as const));
+  test.each(cases)("%s, then %s", async (outcome, drift) => {
+    const h = await retryReleaseFixture();
+    const first = h.start(outcome === "refused after ready" ? "" : outcome);
+    expect(first.state).toBe(outcome === "refused after ready" ? "done" : "failed");
+    if (outcome === "refused after ready") {
+      // The launch-setup refusal puts the previous release back and keeps the candidate's directory.
+      restorePointer(h.pointerFile, h.rollback);
+      expect(releaseBuilt(h.release, h.target)).toBe(true);
+    }
+    machineDrift[drift](h);
+    const retried = h.start();
+    expect(retried.steps.find(step => step.name === "checkout")?.state).toBe("done");
+    expect(retried.state).toBe("done");
+    expect(retried.calls).toEqual(outcome === "refused after ready" ? [] : ["install", "build"]);
+    expect((await h.pointer.current()).sha).toBe(h.target);
+    expect(readFileSync(join(h.release, "node_modules", "fixture", "asset.png"), "utf8")).toBe("install");
+  }, 20_000);
+});
+
+test("a receipt the previous release wrote (format 1) still lets the same commit be reused", async () => {
+  const h = await retryReleaseFixture();
+  expect(h.start().state).toBe("done");
+  restorePointer(h.pointerFile, h.rollback);
+  const marker = join(h.git(["rev-parse", "--absolute-git-dir"], h.release), "delegatus-release-outputs.json");
+  const record = JSON.parse(readFileSync(marker, "utf8"));
+  expect(record.version).toBe(2);
+  for (const entry of Object.keys(record.outputs)) record.outputs[entry] = await outputFingerprint(h.release, entry);
+  writeFileSync(marker, JSON.stringify({ ...record, version: 1 }));
+  const retried = h.start();
+  expect(retried.state).toBe("done");
+  expect(retried.calls).toEqual([]);
+  expect(JSON.parse(readFileSync(marker, "utf8")).version).toBe(2);
+}, 20_000);
+
+test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record", "wrong-sha", "damaged-record", "unknown-format"])("retry preserves and refuses unproven ignored contents: %s", async change => {
   const h = await retryReleaseFixture();
   expect(h.start().state).toBe("done");
   restorePointer(h.pointerFile, h.rollback);
@@ -119,9 +181,12 @@ test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record",
     const record = JSON.parse(readFileSync(marker, "utf8")); record.sha = "f".repeat(40); writeFileSync(marker, JSON.stringify(record));
   }
   if (change === "damaged-record") writeFileSync(marker, "{");
+  if (change === "unknown-format") writeFileSync(marker, JSON.stringify({ ...JSON.parse(readFileSync(marker, "utf8")), version: 3 }));
   const refused = h.start();
   expect(refused.state).toBe("failed");
-  expect(refused.steps.find(step => step.name === "checkout")?.state).toBe("failed");
+  // The refusal names itself; it used to read as "checkout exited with code 1".
+  expect(refused.steps.find(step => step.name === "checkout")).toMatchObject({ state: "failed", exitCode: null,
+    failure: { kind: "error", text: "Existing release has ignored contents that cannot be proven generated; checkout was refused" } });
   expect(refused.calls).toEqual([]);
   expect(readFileSync(join(h.root, "logs", "checkout.log"), "utf8")).toContain("cannot be proven generated");
   expect(readFileSync(h.pointerFile, "utf8")).toBe(h.rollback);
@@ -1077,14 +1142,30 @@ describe("UpdateRunner", () => {
     expect(work.filter(([, label]) => label)).toHaveLength(2);
   });
 
-  test("fetch fails when the fetched tip is not the target the check saw", async () => {
-    const { runner, calls } = harness({}, { revParse: async () => "f".repeat(40) });
+  test("fetch fails when the fetched tip no longer contains the target the check saw", async () => {
+    const { runner, published } = harness({}, { revParse: async () => "f".repeat(40),
+      run: async (command) => command.includes("merge-base") ? 1 : 0 });
     await runner.start(TARGET);
     const fetch = runner.state.steps.find((step) => step.name === "fetch")!;
     expect(fetch.state).toBe("failed");
     expect(fetch.failure).toEqual({ kind: "remote-moved", expected: TARGET.slice(0, 7), fetched: "fffffff" });
-    expect(fetch.tail).toEqual(["fetch ok"]);
-    expect(calls).toHaveLength(1);
+    expect(runner.state.steps.find((step) => step.name === "checkout")?.state).toBe("pending");
+    expect(published).toEqual([]);
+  });
+
+  // A manual Update installs the newest green revision, which a red or
+  // unfinished tip can follow, so every trigger builds a checked ancestor.
+  test.each(["operator", "auto", "seat"] as const)("a %s update builds a green ancestor of the fetched tip", async (trigger) => {
+    const fetched = "f".repeat(40);
+    const ancestry: string[][] = [];
+    const { runner, published } = harness({}, {
+      revParse: async (ref) => ref === "HEAD" ? TARGET : fetched,
+      run: async (command) => { if (command.includes("merge-base")) ancestry.push(command); return 0; },
+    });
+    await runner.start(TARGET, { trigger });
+    expect(ancestry).toEqual([["git", "merge-base", "--is-ancestor", TARGET, fetched]]);
+    expect(runner.state.state).toBe("done");
+    expect(published).toEqual([{ sha: TARGET, dir: RELEASE }]);
   });
 
   test.each([0, 1, 128])("an automatic frozen target requires a successful ancestry check (exit %s)", async (ancestryExit) => {
