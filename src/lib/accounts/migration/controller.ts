@@ -719,6 +719,18 @@ function startAccountWorker(role: AccountWorkerRole): void {
   });
 }
 
+/**
+ * The quota sidecar alone: it observes every account's usage on its own
+ * cadence for the accounts panel, account selection and limits history.
+ * Observation never moves work between accounts (its evaluations carry no
+ * switch signature), so a Viewer that switched automatic account migration
+ * off still starts it. Without it, from 2026-12-15 only the one account the
+ * footer reads was ever sampled again.
+ */
+export function startAccountQuotaObserver(): void {
+  startAccountWorker("quota");
+}
+
 /** Only the Viewer knows the state of adoption. Keep the cold catalog walk
  * out of its startup window, even across recoverable failures. A broken
  * adoption must not disable inventory indefinitely. */
