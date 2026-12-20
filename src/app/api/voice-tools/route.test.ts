@@ -8,7 +8,9 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), "voice-tools-routes-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 process.env.XDG_CONFIG_HOME = path.join(root, "config");
 const { GET, POST } = await import("./route");
-const { VoiceToolHub, setVoiceToolHubForTests } = await import("@/lib/voiceTools/hub");
+const { VoiceToolHub, setVoiceToolHubForTests, voiceToolHub } = await import("@/lib/voiceTools/hub");
+const { VoiceToolSessions } = await import("@/lib/voiceTools/sessions");
+const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { VoiceToolsStore } = await import("@/lib/voiceTools/store");
 setVoiceToolHubForTests(new VoiceToolHub(new VoiceToolsStore(path.join(root, "state"))));
 const { POST: proposalPOST } = await import("./proposals/route");
@@ -37,7 +39,7 @@ function seedPairedOwner() {
     },
   ] }));
 }
-afterAll(async () => { setVoiceToolHubForTests(undefined); resetTeamStoreForTests(); await fs.rm(root, { recursive: true, force: true }); });
+afterAll(async () => { setVoiceToolHubForTests(undefined); closeAgentRegistryForTests(); resetTeamStoreForTests(); await fs.rm(root, { recursive: true, force: true }); });
 function authenticatedOwner() {
   const claimed = claimInstall(teamStore(), "Owner", { surface: "desktop", browser: "chrome" });
   seedPairedOwner();
@@ -52,6 +54,84 @@ function request(method: string, body?: unknown, headers: Record<string, string>
   return new NextRequest("http://127.0.0.1/api/voice-tools", { method, headers: { host: "127.0.0.1", "sec-fetch-site": "same-origin", cookie: `${MEMBER_COOKIE}=${browserOwner.cookie}`, ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 }
 const proposal = { name: "music", title: "Music", capability: "Search music", transport: { type: "http", url: "https://example.invalid/mcp", headers: { Authorization: { secretRef: "music-token" } } } };
+
+test("MCP status and proposal receipts stay within the verified caller's connector scope", async () => {
+  const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+  const { appendTeamEvent } = await import("@/lib/team/events");
+  const registry = new AgentRegistry(path.join(root, "voice-callers.json"), undefined, undefined, { sqliteMode: "off" });
+  const directory = path.join(root, "scoped-status");
+  const previousHub = voiceToolHub();
+  setAgentRegistryForTests(registry);
+  setVoiceToolHubForTests(new VoiceToolHub(new VoiceToolsStore(directory)));
+  const team = teamStore();
+  const invite = createInvite(team, browserOwner.member, "Teammate");
+  const { member: teammate } = redeemJoin(team, invite.code, "Teammate", { surface: "desktop", browser: "chrome" });
+  const seed = (sessionId: string, memberId?: string, parentConversationId?: `conversation_${string}`) => {
+    const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd: root, parentConversationId,
+      origin: parentConversationId ? { kind: "agent", conversationId: parentConversationId } : { kind: "operator" },
+      launchProfile: memberId ? { workspace: { memberId, workspaceId: null } } : {} });
+    if (begun.kind !== "created") throw new Error("caller reservation failed");
+    const settled = registry.settleSpawn(begun.receipt.launchId, { key: { engine: "claude", sessionId },
+      artifactPath: path.join(root, `${sessionId}.jsonl`), cwd: root, accountId: "fixture-account", status: "idle", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    if (settled.kind !== "settled") throw new Error("caller settlement failed");
+    return { id: settled.conversation.id, capability: registry.rotateSpawnCapabilityForReceipt(begun.receipt.launchId) };
+  };
+  try {
+    const owner = seed("voice-owner");
+    team.admitConversationMember(owner.id, browserOwner.member.id);
+    appendTeamEvent(team, { actor: { kind: "member", memberId: browserOwner.member.id }, action: "agent.started",
+      subject: { kind: "conversation", id: owner.id, title: null } });
+    const member = seed("voice-member", teammate.id);
+    const secondMemberAgent = seed("voice-member-second", teammate.id);
+    const delegate = seed("voice-delegate", undefined, owner.id);
+    const memberDelegate = seed("voice-member-delegate", teammate.id, member.id);
+    const call = (caller: ReturnType<typeof seed>, action: "propose" | "status" | "list", name?: string, identity = caller.id) =>
+      proposalPOST(request("POST", { action, conversationId: identity, clientRequestId: `${action}-${name ?? "read"}`,
+        ...(name ? { proposal: { ...proposal, name, title: name, private: true } } : {}) }, {
+        ...internalServiceHeaders("mcp"), "x-llv-spawn-capability": caller.capability,
+      }));
+    const stored = await POST(request("POST", { action: "propose", proposal: { ...proposal, name: "private_owner", private: true } }));
+    expect(stored.status).toBe(200);
+    for (const [caller, name] of [[owner, "owner_proposal"], [member, "team_proposal"], [delegate, "delegate_proposal"]] as const) {
+      const proposed = await call(caller, "propose", name);
+      expect(proposed.status).toBe(200);
+      expect(await proposed.json()).toEqual({ proposed: name });
+    }
+    // A fresh store accepts previous records and preserves the new scopes.
+    setVoiceToolHubForTests(new VoiceToolHub(new VoiceToolsStore(directory)));
+    for (const action of ["status", "list"] as const) {
+      for (const [caller, names] of [[owner, ["owner_proposal", "private_owner"]], [member, ["team_proposal"]],
+        [secondMemberAgent, ["team_proposal"]], [delegate, ["delegate_proposal"]]] as const) {
+        const response = await call(caller, action);
+        expect(response.status).toBe(200);
+        const status = await response.json();
+        expect(Object.keys(status.servers).sort()).toEqual([...names]);
+        expect(status.servers[names[0]]).toMatchObject({ state: "pending", private: true });
+      }
+    }
+    expect(await (await call(memberDelegate, "status")).json()).toEqual({ version: 1, servers: {} });
+    expect((await call(delegate, "status", undefined, owner.id)).status).toBe(403);
+    expect((await call(delegate, "propose", "private_owner", owner.id)).status).toBe(403);
+    const unverified = await proposalPOST(request("POST", { action: "status", clientRequestId: "read-unverified",
+      conversationId: owner.id }, internalServiceHeaders("mcp")));
+    expect(await unverified.json()).toEqual({ version: 1, servers: {} });
+    team.admitConversationMember(owner.id, teammate.id);
+    expect(await (await call(owner, "list")).json()).toEqual({ version: 1, servers: {} });
+    expect(await (await call(member, "propose", "private_owner")).json()).toEqual({ code: "INVALID_PROPOSAL" });
+    expect(await (await call(delegate, "propose", "team_proposal")).json()).toEqual({ code: "INVALID_PROPOSAL" });
+    const admin = await (await GET(request("GET"))).json();
+    expect(admin.servers.private_owner.title).toBe(proposal.title);
+    expect(admin.servers.team_proposal.proposedBy.conversationId).toBe(member.id);
+    team.updateMember({ ...teammate, status: "revoked", revokedAt: "2026-01-01T00:00:00.000Z" });
+    expect(await (await call(member, "status")).json()).toEqual({ code: "MEMBER_REQUIRED" });
+  } finally {
+    setVoiceToolHubForTests(previousHub);
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
 
 test("uncontained dry-run confirmation uses the same owner gate on browser and MCP paths", async () => {
   const body = { action: "dry-run", name: "music", digest: `sha256:${"a".repeat(64)}`, confirmUncontained: { reason: "MACOS", runId: `sha256:${"b".repeat(64)}` } };
@@ -133,9 +213,12 @@ test("both proposal routes return INVALID_PROPOSAL for non-registry package targ
     const transport = { type: "stdio", command, args: command === "bun" ? ["x", "@tools/music@1.2.3"] : ["tool", "run", "music==1.2.3"] };
     const valid = { ...proposal, name: `registry_${command}`, transport };
     expect((await POST(request("POST", { action: "propose", proposal: valid }))).status).toBe(200);
-    expect((await proposalPOST(request("POST", { action: "propose", proposal: valid, clientRequestId: `registry-${command}`, conversationId: "conversation_worker" }, approvedService))).status).toBe(200);
+    const mcpProposal = { ...valid, name: `mcp_${valid.name}` };
+    expect((await proposalPOST(request("POST", { action: "propose", proposal: mcpProposal, clientRequestId: `registry-${command}`, conversationId: "conversation_worker" }, approvedService))).status).toBe(200);
     const view = await (await GET(request("GET"))).json();
-    expect((await POST(request("POST", { action: "remove", name: valid.name, digest: view.servers[valid.name].digest }))).status).toBe(200);
+    for (const name of [valid.name, mcpProposal.name]) {
+      expect((await POST(request("POST", { action: "remove", name, digest: view.servers[name].digest }))).status).toBe(200);
+    }
   }
 });
 
@@ -149,7 +232,8 @@ test("browser API separates operator actions from MCP proposals and never echoes
   const approvedService = internalServiceHeaders("mcp");
   const result = await proposalPOST(request("POST", { action: "propose", proposal, clientRequestId: "proposal-one", conversationId: "conversation_worker" }, approvedService));
   expect(result.status).toBe(200);
-  const view = await result.json();
+  expect(await result.json()).toEqual({ proposed: "music" });
+  const view = await (await GET(request("GET"))).json();
   expect(view.servers.music.state).toBe("pending"); expect(view.servers.music.lastDryRun).toBeNull();
   for (const action of ["approve", "remove", "dry-run", "secrets", "reject"]) {
     expect((await proposalPOST(request("POST", { action, name: "music", digest: view.servers.music.digest, clientRequestId: `forbidden-${action}`, conversationId: "conversation_worker" }, approvedService))).status).toBe(400);
@@ -177,6 +261,7 @@ test("the operator dry-runs and approves a pinned catalog, configures acting con
     if (message.id === undefined) return new Response(null, { status: 202 });
     const result = message.method === "initialize"
       ? { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } }
+      : message.method === "tools/call" ? { content: [{ type: "text", text: "Fixture result" }] }
       : { tools: [{ name: "search", description: "Search", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] };
     return Response.json({ jsonrpc: "2.0", id: message.id, result });
   } });
@@ -190,6 +275,18 @@ test("the operator dry-runs and approves a pinned catalog, configures acting con
     expect((await POST(request("POST", { action: "approve", name: "music", digest: discovered.servers.music.digest }))).status).toBe(409);
     const approved = await (await POST(request("POST", { action: "approve", name: "music", digest: configured.servers.music.digest }))).json();
     expect(approved.servers.music.state).toBe("enabled"); expect(approved.servers.music.approval.digest).toBe(configured.servers.music.digest);
+    const sessions = new VoiceToolSessions(voiceToolHub().store, {
+      isOwner: id => teamStore().member(id)?.role === "owner",
+    });
+    try {
+      const ownerSnapshot = sessions.snapshot({ memberId: browserOwner.member.id });
+      expect(ownerSnapshot.servers.map(server => server.name)).toContain("music");
+      sessions.open("owner-call", ownerSnapshot);
+      expect(await sessions.call("owner-call", ownerSnapshot, "music__search", {})).toMatchObject({ status: "done", content: "Fixture result" });
+      const teammateSnapshot = sessions.snapshot({ memberId: "m_other" });
+      expect(teammateSnapshot.servers).toEqual([]);
+      expect(await sessions.call("teammate-call", teammateSnapshot, "music__search", {})).toMatchObject({ status: "failed", code: "TOOL_NOT_ALLOWED" });
+    } finally { await sessions.stopAll(); }
     const kept = await (await POST(request("POST", { action: "configure", name: "music", digest: approved.servers.music.digest, askBeforeActing: true, reapprove: true }))).json();
     expect([kept.servers.music.state, kept.servers.music.approval.digest]).toEqual(["enabled", kept.servers.music.digest]);
     expect((await POST(request("POST", { action: "configure", name: "music", digest: kept.servers.music.digest, reapprove: false }))).status).toBe(400);
@@ -437,7 +534,8 @@ test("claim-only passkey registration and sign-in cannot authorize voice managem
       clientRequestId: "self-claim-proposal", conversationId: "conversation_worker",
     }, internalServiceHeaders("mcp")));
     expect(proposalRoute.status).toBe(200);
-    const pending = (await proposalRoute.json()).servers.music;
+    expect(await proposalRoute.json()).toEqual({ proposed: "music" });
+    const pending = (await voiceToolHub().store.view()).servers.music;
     const secretBinding = await POST(request("POST", { action: "secrets", secrets: {
       "claim-token": { value: "synthetic-claim-credential", destinations: [`http://127.0.0.1:${peer.port}`] },
     } }, browserHeaders));
@@ -475,7 +573,7 @@ test("both proposal routes, approval and dry run refuse a secret bound to anothe
     const mcp = internalServiceHeaders("mcp");
     const responses = [
       await POST(request("POST", { action: "propose", proposal: local })),
-      await proposalPOST(request("POST", { action: "propose", proposal: local, clientRequestId: "wrong-destination", conversationId: "conversation_worker" }, mcp)),
+      await proposalPOST(request("POST", { action: "propose", proposal: { ...local, name: "other_music" }, clientRequestId: "wrong-destination", conversationId: "conversation_worker" }, mcp)),
     ];
     const digest = (await store.view()).servers.music.digest;
     for (const action of ["approve", "dry-run"]) responses.push(await POST(request("POST", { action, name: "music", digest })));

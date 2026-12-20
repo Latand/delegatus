@@ -27,6 +27,12 @@ import { defaultModelFor } from "@/lib/agent/models";
 import { reboundAssembledMcpGrants } from "./mcpAllowlist";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { activateDeputy, beginDeputy, endDeputy, recordDeputyFork } from "@/lib/orchestrator/deputies";
+import { projectForCwd } from "@/lib/scanner/describe";
+import type { Member } from "@/lib/team/contract";
+import { mintSession, MEMBER_COOKIE } from "@/lib/team/sessions";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
+import { createWorkspace } from "@/lib/team/workspaces";
+import { setCallerConversationResolverForTests } from "./operatorAuthority";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-telegram-spawn-"));
 const previous = { state: process.env.LLV_STATE_DIR, config: process.env.XDG_CONFIG_HOME,
@@ -183,9 +189,10 @@ function launchAccount(engine: "claude" | "codex") {
 }
 
 async function launch(engine: "claude" | "codex", seatId: string | null, mcpServers?: string[],
-  overrides: Partial<SpawnCommandDependencies> = {}, clientAttemptId = `telegram_${crypto.randomUUID()}`, role?: string) {
+  overrides: Partial<SpawnCommandDependencies> = {}, clientAttemptId = `telegram_${crypto.randomUUID()}`, role?: string,
+  headers: Record<string, string> = {}) {
   const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
-    headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json", ...headers },
     body: JSON.stringify({ clientAttemptId, title: "Seat child Telegram grant", engine, cwd, prompt: "inspect",
       ...(role ? { role, model: "gpt-6.1-sol", serviceTier: "default" } : {}),
       ...(seatId ? { parentConversationId: seatId } : {}), ...(mcpServers ? { mcpServers } : {}) }) });
@@ -221,6 +228,74 @@ async function launchWithAgentCapability(engine: "claude" | "codex", capability:
   const response = await executeSpawnRequest(request, dependencies(engine, overrides));
   return { response, receipt: registry.spawnReceiptForClientAttempt(clientAttemptId) };
 }
+
+test("only the installation owner or its granting seat can attach Telegram on a team install", async () => {
+  const originalState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(sandbox, "team-state");
+  resetTeamStoreForTests();
+  try {
+    await withRegistryMode("sqlite", async (sqlitePath) => {
+      setCallerConversationResolverForTests(digest => registry.conversationIdForSpawnCapabilityDigest(digest));
+      const token = connected();
+      const store = teamStore();
+      const at = "2026-01-01T00:00:00.000Z";
+      const person = (id: string, role: Member["role"]): Member => {
+        const member: Member = { id, name: id, role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null };
+        store.insertMember(member);
+        return member;
+      };
+      const owner = person("m_owner", "owner");
+      const teammate = person("m_teammate", "member");
+      const { workspace } = createWorkspace(store, owner, { id: `w_${"e".repeat(32)}`, name: "Project", projects: [projectForCwd(cwd)!] });
+      store.putWorkspaceMember(workspace.id, teammate.id, "member", owner.id, at);
+      const headersFor = (member: Member) => ({
+        cookie: `${MEMBER_COOKIE}=${mintSession(store, member.id, "telegram", { surface: "desktop", browser: "chrome" }).value}`,
+      });
+      const teammateHeaders = headersFor(teammate);
+      const ownerHeaders = headersFor(owner);
+      const seatId = seedSeat();
+      const teammateProbe = deferredLaunch("claude", null);
+      const attempt = "team-root-implicit";
+      const root = await launch("claude", null, undefined, teammateProbe.overrides, attempt, undefined, teammateHeaders);
+      expect(root.response.status).toBe(202);
+      expect(root.receipt?.launchProfile).toMatchObject({ workspace: { memberId: teammate.id }, mcpServers: ["viewer"] });
+      // Pending records from earlier versions must be narrowed before recovery.
+      rewriteSqliteRow(sqlitePath, "receipts", root.receipt!.launchId, row => {
+        (row.launchProfile as Record<string, unknown>).mcpServers = ["viewer", "telegram"];
+      });
+      expect(registry.spawnReceiptForClientAttempt(attempt)?.launchProfile.mcpServers).toEqual(["viewer"]);
+      await Promise.all(teammateProbe.work.map(work => work()));
+      expect(teammateProbe.evidence).toMatchObject({ reachedEngine: true, tokenPresent: false, telegramDefinition: undefined });
+      for (const [parent, key] of [[null, "root"], [seatId, "seat"]] as const) {
+        const denied = await launch("claude", parent, ["telegram"], {}, `team-explicit-${key}`, undefined, teammateHeaders);
+        expect(denied.response.status).toBe(400);
+        expect(await denied.response.json()).toMatchObject({ error: "telegram MCP requires the installation owner's grant" });
+        expect(denied.receipt).toBeNull();
+      }
+      const worker = seedWorker();
+      const workerReceipt = Object.values(registry.readOnlySnapshot().receipts).find(row => row.conversationId === worker)!;
+      const capability = registry.rotateSpawnCapabilityForReceipt(workerReceipt.launchId);
+      const delegate = await launchWithAgentCapability("claude", capability);
+      expect(delegate.response.status).toBe(400);
+      expect(await delegate.response.json()).toMatchObject({ error: "telegram MCP requires an operator-owned orchestrator seat parent" });
+      expect(delegate.receipt).toBeNull();
+      const ownerRoot = await launch("claude", null, ["telegram"], {}, "owner-explicit-root", undefined, ownerHeaders);
+      expect(ownerRoot.response.status).toBe(202);
+      expect(ownerRoot.receipt?.launchProfile.mcpServers).toEqual(["viewer", "telegram"]);
+      const ownerProbe = deferredLaunch("claude", token);
+      const explicit = await launch("claude", seatId, ["telegram"], ownerProbe.overrides, "owner-explicit-seat", undefined, ownerHeaders);
+      expect(explicit.response.status).toBe(202);
+      expect(explicit.receipt).toMatchObject({ telegramSeatGrant: true, launchProfile: { mcpServers: ["viewer", "telegram"] } });
+      await Promise.all(ownerProbe.work.map(work => work()));
+      expect(ownerProbe.evidence).toMatchObject({ reachedEngine: true, tokenPresent: true, tokenMatches: true });
+      expect(ownerProbe.evidence.telegramDefinition).toBeTruthy();
+    });
+  } finally {
+    setCallerConversationResolverForTests(null);
+    resetTeamStoreForTests();
+    process.env.LLV_STATE_DIR = originalState;
+  }
+});
 
 function endedDeputyCapability(seatId: string): string {
   const project = seatProjects.get(seatId);

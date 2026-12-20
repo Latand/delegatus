@@ -3208,8 +3208,9 @@ export function createMcpToolService(
       const pageCaller = mcpPageCursorCaller();
       const normalized = normalizeBoundedMcpNumerics(typedTool, args);
       let effectiveArgs = normalized.args;
-      // Receipt pages depend on current project access and retry authority on every call.
-      const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
+      // These keyed reads depend on current authority, even when the request key repeats.
+      const keyedLiveRead = (typedTool === "recorded_check" && effectiveArgs.action === "read")
+        || (typedTool === "voice_tools" && (effectiveArgs.action === "status" || effectiveArgs.action === "list"));
       const liveHistory = Boolean(context.workspaceTranscript)
         && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
       const dismissalTarget = typedTool === "dismiss_attention" && isRecord(effectiveArgs.target) ? effectiveArgs.target : null;
@@ -3218,7 +3219,7 @@ export function createMcpToolService(
         || (dismissalTarget?.kind === "unconfirmed-delivery" && dismissalTarget.operationId === undefined)
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
-        || recordedRead
+        || keyedLiveRead
         || (typedTool === "backfill_worktree_projects" && effectiveArgs.dryRun !== false)
         || (["codex_cloud_environment", "claude_cloud_task"].includes(typedTool) && effectiveArgs.action === "read" && effectiveArgs.clientRequestId === undefined)
         || (effectiveArgs.clientRequestId === undefined && OPTIONAL_READ_KEY_TOOLS.has(typedTool));
@@ -3320,8 +3321,8 @@ export function createMcpToolService(
       // Omitted keys on pure reads mean a fresh observation, without a receipt.
       // Private reads bypass receipts with explicit keys too; other keyed reads replay below.
       if (bypassReceipt) {
-        const responseRequestId = recordedRead || liveHistory ? requestId : null;
-        if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
+        const responseRequestId = keyedLiveRead || liveHistory ? requestId : null;
+        if (keyedLiveRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
         if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
         try {
