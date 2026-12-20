@@ -25,6 +25,10 @@ export interface SendFailureNotice {
   attempts?: number;
   fallbackConversationId?: string | null;
   suppressSenderWake?: boolean;
+  /** Written with the alarm. The writer records only deliberate sends, so the
+   * sender owns this warning even after retention removes the original owner.
+   * Rows from earlier releases lack it and keep the owner-based reading. */
+  provenance?: "deliberate";
 }
 const COLLECTION = "send_failure_notices";
 const HARVEST_COLLECTION = "send_failure_notice_harvest_cursors";
@@ -53,6 +57,7 @@ export function decodeSendFailureNotice(value: unknown): SendFailureNotice | nul
     && (row.attemptedAt === undefined || (typeof row.attemptedAt === "string" && Number.isFinite(Date.parse(row.attemptedAt))))
     && (row.attempts === undefined || (Number.isSafeInteger(row.attempts) && row.attempts >= 0))
     && (row.suppressSenderWake === undefined || typeof row.suppressSenderWake === "boolean")
+    && (row.provenance === undefined || row.provenance === "deliberate")
     && (row.fallbackConversationId === undefined || row.fallbackConversationId === null || row.fallbackConversationId.startsWith("conversation_"))
     && (row.settledAt === null || (typeof row.settledAt === "string" && Number.isFinite(Date.parse(row.settledAt))))
     ? row as SendFailureNotice : null;
@@ -105,7 +110,8 @@ export function recordSendFailureNotice(registry: AgentRegistry, operationId: st
     if (tx.get(operationId)) return;
     tx.put({ operationId, senderConversationId: origin.conversationId!, targetConversationId: owner.conversationId,
       reason: detail, resend, createdAt: new Date().toISOString(), state: "pending", recipientConversationId: null,
-      clientMessageId: `send_failure_${createHash("sha256").update(operationId).digest("hex")}`, text, settledAt: null });
+      clientMessageId: `send_failure_${createHash("sha256").update(operationId).digest("hex")}`, text, settledAt: null,
+      provenance: "deliberate" });
   });
 }
 
@@ -132,10 +138,11 @@ export function sendFailureWarningSuppressed(registry: AgentRegistry, operationI
   // admitted warning is obsolete even after the original owner is compacted.
   if (alarm.state === "cancelled" || alarm.suppressSenderWake) return true;
   const original = registry.deliverySnapshotForOperation(alarm.operationId).deliveryOperationOwners[alarm.operationId];
-  // Legacy alarms carry no independent automatic-notice provenance. Once
-  // retention removes the owner, surface the unresolved alarm rather than
-  // allowing its already-admitted warning to start a finished child's turn.
-  return !original || !!original.clientMessageId?.startsWith(seatMessageKeys.spawn);
+  if (original) return !!original.clientMessageId?.startsWith(seatMessageKeys.spawn);
+  // The alarm's own provenance outlives owner retention: a deliberate send's
+  // warning still reaches its sender. Legacy alarms carry none, so their
+  // admitted warning is held rather than allowed to start a finished child.
+  return alarm.provenance !== "deliberate";
 }
 
 /** A canonical arrival retires only this operation's alarm. No input is written. */
@@ -272,7 +279,9 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
     resolveFallback(row);
   };
   const surfaceMissingOwner = (row: SendFailureNotice, snapshot: ReturnType<AgentRegistry["deliverySnapshotForOperation"]>) => {
-    if (snapshot.deliveryOperationOwners[row.operationId]) return false;
+    // A deliberate alarm was written from a durable failed receipt; losing the
+    // owner to retention changes nothing its sender must hear.
+    if (snapshot.deliveryOperationOwners[row.operationId] || row.provenance === "deliberate") return false;
     if (!row.suppressSenderWake) {
       update(row, { state: "failed", suppressSenderWake: true, settledAt: new Date().toISOString(),
         reason: `Original delivery record unavailable; warning held for review; original failure: ${row.reason}`.slice(0, 500) });
@@ -318,28 +327,32 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
       return;
     }
     update(row, { attemptedAt: new Date().toISOString() });
-    // Pending notices use only the keyed durable projection here.
-    let projected: SendReceipt | null;
-    try { projected = sendReceiptFor(snapshot!, row.operationId); }
-    catch (error) { receiptFailure(row, error, "registry projection"); return; }
-    if (projected?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
-    // Preparation is shared by this page, but every pending obligation owns
-    // its durable retry budget. No keyed recovery or dispatch is safe until
-    // preparation succeeds; a timeout must still leave an actionable alarm.
-    let receipt: SendReceipt | null;
-    try { receipt = await step(() => ports.receipt(row.operationId)); }
-    catch (error) { ports.assertActive(); receiptFailure(row, error); return; }
-    ports.assertActive();
-    if (receipt?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
-    if (!receipt || receipt.state !== "failed") return;
-    let latest: SendReceipt | null;
-    try {
-      const current = ports.registry.deliverySnapshotForOperation(row.operationId);
-      if (surfaceMissingOwner(row, current)) return;
-      latest = sendReceiptFor(current, row.operationId);
+    // A deliberate alarm whose original owner retention removed has no
+    // receipt left to read; the failed receipt that wrote it stands.
+    if (snapshot!.deliveryOperationOwners[row.operationId]) {
+      // Pending notices use only the keyed durable projection here.
+      let projected: SendReceipt | null;
+      try { projected = sendReceiptFor(snapshot!, row.operationId); }
+      catch (error) { receiptFailure(row, error, "registry projection"); return; }
+      if (projected?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
+      // Preparation is shared by this page, but every pending obligation owns
+      // its durable retry budget. No keyed recovery or dispatch is safe until
+      // preparation succeeds; a timeout must still leave an actionable alarm.
+      let receipt: SendReceipt | null;
+      try { receipt = await step(() => ports.receipt(row.operationId)); }
+      catch (error) { ports.assertActive(); receiptFailure(row, error); return; }
+      ports.assertActive();
+      if (receipt?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
+      if (!receipt || receipt.state !== "failed") return;
+      let latest: SendReceipt | null;
+      try {
+        const current = ports.registry.deliverySnapshotForOperation(row.operationId);
+        if (surfaceMissingOwner(row, current)) return;
+        latest = sendReceiptFor(current, row.operationId);
+      }
+      catch (error) { receiptFailure(row, error, "registry projection"); return; }
+      if (latest?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
     }
-    catch (error) { receiptFailure(row, error, "registry projection"); return; }
-    if (latest?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
     let recipient: ReturnType<SendFailureNoticePorts["recipient"]>;
     try { recipient = ports.recipient(row.recipientConversationId ?? row.senderConversationId); }
     catch (error) { receiptFailure(row, error, "recipient lookup"); return; }

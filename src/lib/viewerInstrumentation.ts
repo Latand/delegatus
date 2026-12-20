@@ -142,6 +142,8 @@ interface CurrentReleaseControllerLoaders {
   loadLinkedBoardSync?: () => Promise<{ startLinkedBoardSync: () => void }>;
   /** Optional for the same reason. */
   loadDoneSweep?: () => Promise<{ startDoneSweep: () => void }>;
+  /** Optional for the same reason. */
+  loadMcpReceiptRetention?: () => Promise<{ startMcpReceiptRetention: () => void }>;
   loadSeatChannel?: () => Promise<{ startSeatChannel: () => void }>;
   loadPrototypeDelivery?: () => Promise<{ startPrototypeDeliveryWorker: () => void }>;
   /** Optional for the same reason. */
@@ -503,6 +505,7 @@ export async function startCurrentReleaseControllers(
     loadAttentionReconcile: () => import("@/lib/attention/reconcileController"),
     loadLinkedBoardSync: () => import("@/lib/links/schedule"),
     loadDoneSweep: () => import("@/lib/done/sweep"),
+    loadMcpReceiptRetention: () => import("@/lib/mcp/receiptRetention"),
     loadSeatChannel: () => import("@/lib/orchestrator/seatChannel"),
     loadPrototypeDelivery: () => import("@/lib/prototypeReview/deliveryWorker"),
     loadFormDeadlineClock: () => import("@/lib/prototypeReview/formDeadlineClock"),
@@ -708,6 +711,13 @@ export async function startCurrentReleaseControllers(
     done?.startDoneSweep();
   } catch (error) {
     console.error("[done] sweep start failed", error instanceof Error ? error.name : "unknown");
+  }
+  /* Settled MCP receipts expire after their replay window and their pages go
+     back to the filesystem (src/lib/mcp/receiptRetention.ts). */
+  try {
+    (await loaded(loaders.loadMcpReceiptRetention?.()))?.startMcpReceiptRetention();
+  } catch (error) {
+    console.error("[mcp-receipts] retention start failed", error instanceof Error ? error.name : "unknown");
   }
   /* The operator's prototype decisions answer as soon as they are saved, and
      their messages go to the seat from here (docs/design/prototype-review-server.md).
@@ -1316,8 +1326,9 @@ export async function registerViewerRuntime(): Promise<void> {
     let stateTotal = 0;
     const stateStep = () => startup.progress(++stateSteps, stateTotal);
     const durability = await startupBarrier.run(() => checkStateDatabasesBeforeStores(hotStateDirectory, (done, total) => {
-      // Ledger, role stores, four hot-state steps, legacy imports, transfers.
-      stateTotal = total + 8;
+      // Ledger, role stores, four hot-state steps, receipt retention, legacy
+      // imports, transfers.
+      stateTotal = total + 9;
       stateSteps = done;
       startup.progress(done, stateTotal);
     }));
@@ -1336,6 +1347,13 @@ export async function registerViewerRuntime(): Promise<void> {
     startRoleHistoryDrain();
     stateStep();
     const authority = await initializeHotStateStoresAtStartup(boundary, { signal: startupAbort.signal, onStep: stateStep });
+    /* Kept out of initializeHotStateStoresAtStartup, which the candidate
+       rehearsal times against a five-second line: the one-time compaction of
+       an older receipts file can take longer and belongs to the release that
+       is about to serve, before its first MCP call. */
+    const { runMcpReceiptRetentionAtStartup } = await import("@/lib/mcp/receiptRetention");
+    await startupBarrier.run(() => runMcpReceiptRetentionAtStartup(startupAbort.signal));
+    stateStep();
     const { startServingHeapSeries } = await import("./heapSeries");
     startServingHeapSeries(viewerReleaseOwnsTraffic);
     const { ensureLegacyCollectionsImported } = await import("@/lib/state/legacyCollections");
