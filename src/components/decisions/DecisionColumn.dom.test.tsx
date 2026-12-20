@@ -340,14 +340,14 @@ const lateDecision = () => seatDecision({ id: LATE, title: "Which account tonigh
 const listed = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>("[data-decision-row], [data-decision-card]")].map((node) => node.dataset.decisionRow ?? node.dataset.decisionReview);
 
 test("the newest decision is listed first and stands open; the read's oldest-first order and equal times are turned over", () => {
-  const { newestDecisionsFirst } = DecisionColumn;
+  const { decisionsByDeadline } = DecisionColumn;
   const early = taskDecision(); const late = seatDecision();
-  expect(newestDecisionsFirst([early, late]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
-  expect(newestDecisionsFirst([late, early]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
+  expect(decisionsByDeadline([early, late]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
+  expect(decisionsByDeadline([late, early]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
   const twin = seatDecision({ id: LATE, createdAt: late.createdAt });
-  expect(newestDecisionsFirst([early, late, twin]).map((decision) => decision.id)).toEqual([LATE, SEAT, TASK]);
+  expect(decisionsByDeadline([early, late, twin]).map((decision) => decision.id)).toEqual([LATE, SEAT, TASK]);
   /* The two clocks the server writes compare as moments, whatever their spelling. */
-  expect(newestDecisionsFirst([seatDecision({ createdAt: "2026-10-11T14:42:00Z" }), lateDecision()]).map((decision) => decision.id)).toEqual([LATE, SEAT]);
+  expect(decisionsByDeadline([seatDecision({ createdAt: "2026-10-11T14:42:00Z" }), lateDecision()]).map((decision) => decision.id)).toEqual([LATE, SEAT]);
 });
 
 for (const touch of [false, true]) test(`the column and the phone's sheet list the newest first and open it when nothing is picked${touch ? " (phone)" : ""}`, async () => {
@@ -958,4 +958,171 @@ test("a task round named after its task names only its project above its title, 
   await act(async () => { await Bun.sleep(20); });
   const origin = host.querySelector(`[data-decision-row="${TASK}"] [data-decision-origin], [data-decision-review="${TASK}"] [data-decision-origin]`)!;
   expect(origin.textContent).toBe("Alpha");
+});
+
+/* ---- Slice 6: the answer timer ---- */
+const MIN = 60_000;
+type Timer = NonNullable<OperatorDecisionView["timer"]>;
+const running = (minutes: number, extra: { extendedMs?: number } = {}): Timer => ({ state: "running", at: new Date(Date.now() + minutes * MIN - 20_000).toISOString(),
+  extendedMs: extra.extendedMs ?? 0, basis: "Deploys are quiet at night.", takes: [{ questionId: "when", label: "Now" }, { questionId: "why", label: "No" }] });
+const cancelled = (): Timer => ({ state: "cancelled", at: new Date(Date.now() + 20 * MIN).toISOString(), remainingMs: 20 * MIN, extendedMs: 0, basis: "", takes: [] });
+const withTimer = (id: string, timer: Timer | undefined, createdAt: string): OperatorDecisionView => ({ ...seatDecision({ id, title: `Form ${id.slice(3, 5)}`, createdAt }), ...(timer ? { timer } : {}) });
+const ids = { a: `pr_${"a".repeat(32)}`, b: `pr_${"b".repeat(32)}`, c: `pr_${"c".repeat(32)}`, d: `pr_${"d".repeat(32)}` };
+
+test("lists run the soonest running deadline first, then cancelled, operator-only and no timer by their creation", () => {
+  const { decisionsByDeadline } = DecisionColumn;
+  const list = [
+    withTimer(ids.a, undefined, "2026-10-11T10:00:00.000Z"),
+    withTimer(ids.b, running(40), "2026-10-11T09:00:00.000Z"),
+    withTimer(ids.c, running(5), "2026-10-11T08:00:00.000Z"),
+    withTimer(ids.d, { state: "operator-only" }, "2026-10-11T11:00:00.000Z"),
+  ];
+  expect(decisionsByDeadline(list).map((decision) => decision.id)).toEqual([ids.c, ids.b, ids.d, ids.a]);
+  const withCancelled = [...list, { ...withTimer(`pr_${"e".repeat(32)}`, cancelled(), "2026-10-11T12:00:00.000Z") }];
+  expect(decisionsByDeadline(withCancelled).slice(0, 2).map((decision) => decision.id)).toEqual([ids.c, ids.b]);
+});
+
+function timerPosts(held: OperatorDecisionView[] = []) {
+  const posts: Array<Record<string, unknown>> = [];
+  let refuse: string | null = null;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    posts.push(JSON.parse(String(init?.body)));
+    return refuse ? new Response(JSON.stringify({ error: refuse }), { status: 409 }) : new Response(JSON.stringify({ project: "project-a", decisions: held }));
+  }) as typeof fetch;
+  return { posts, refuse: (reason: string | null) => { refuse = reason; } };
+}
+
+test("«+30 min», «Cancel» and «Restore the timer» post the deadline action, and a refusal shows on the row with the form kept", async () => {
+  const form = withTimer(SEAT, running(12), "2026-10-11T14:42:00.000Z");
+  const net = timerPosts([form]);
+  const host = await render(<DecisionList project="project-a" initial={[form]} />);
+  const action = (name: string) => host.querySelector<HTMLButtonElement>(`[data-timer-action="${name}"]`);
+  await click(action("extend"));
+  await click(action("cancel"));
+  expect(net.posts).toEqual([{ project: "project-a", reviewId: SEAT, deadline: "extend" }, { project: "project-a", reviewId: SEAT, deadline: "cancel" }]);
+  net.refuse("Only the operator can change the timer.");
+  await click(action("extend"));
+  expect(host.querySelector("[data-timer-error]")?.textContent).toContain("Only the operator can change the timer.");
+  expect(host.querySelector(`[data-decision-card="open"][data-decision-review="${SEAT}"]`)).not.toBeNull();
+  expect(host.querySelector('[data-timer-row="running"]')).not.toBeNull();
+  const again = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, cancelled(), "2026-10-11T14:42:00.000Z")]} />);
+  net.refuse(null);
+  await click(again.querySelector('[data-timer-action="restore"]'));
+  expect(net.posts.at(-1)).toEqual({ project: "project-a", reviewId: SEAT, deadline: "restore" });
+});
+
+test("the open row names the outcome at the deadline's clock time, the extension, and the draft line only while a draft is held", async () => {
+  const timer = running(12, { extendedMs: 30 * MIN });
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, timer, "2026-10-11T14:42:00.000Z")]} />);
+  const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date((timer as { at: string }).at));
+  expect(host.querySelector("[data-timer-takes]")?.textContent).toBe(`At ${clock} Legatus picks: Now; No`);
+  expect(host.querySelector("[data-timer-extended]")?.textContent).toBe("You extended it by 30 min.");
+  expect(host.querySelector("[data-timer-draft]")).toBeNull();
+  await click(host.querySelector('[data-prototype-option="when:1"]'));
+  expect(host.querySelector("[data-timer-draft]")?.textContent).toBe("Your draft counts only after «Answer».");
+});
+
+test("a cancelled timer reads «No deadline» with no running arc, and the folded chip says the same", async () => {
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, cancelled(), "2026-10-11T14:42:00.000Z")]} />);
+  expect(host.querySelector('[data-timer-row="cancelled"] [data-timer-left]')?.textContent).toBe("No deadline");
+  expect(host.querySelectorAll('[data-timer-row="cancelled"] svg circle')).toHaveLength(1);
+  expect(host.querySelector('[data-timer-row="cancelled"] [data-timer-action="restore"]')?.textContent).toBe("Restore the timer");
+  const folded = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, cancelled(), "2026-10-11T14:42:00.000Z"), withTimer(ids.b, running(50, { extendedMs: 30 * MIN }), "2026-10-11T14:50:00.000Z"), withTimer(LATE, running(10), "2026-10-11T15:05:00.000Z")]} />);
+  const chips = [...folded.querySelectorAll("[data-timer-chip]")].map((chip) => chip.textContent);
+  expect(chips).toContain("No deadline");
+  expect(chips.some((text) => text?.includes("extended"))).toBe(true);
+});
+
+test("the operator-only state is drawn with no ring and no actions", async () => {
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, { state: "operator-only" }, "2026-10-11T14:42:00.000Z")]} />);
+  expect(host.querySelector('[data-timer-row="operator-only"]')?.textContent).toBe("Only you can answer");
+  expect(host.querySelector("[data-timer-row] svg")).toBeNull();
+  expect(host.querySelector("[data-timer-action]")).toBeNull();
+});
+
+test("only the danger ring pulses, and only where motion is allowed", async () => {
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, running(3), "2026-10-11T14:42:00.000Z"), withTimer(TASK, running(41), "2026-10-11T14:20:00.000Z"), withTimer(LATE, running(12), "2026-10-11T15:05:00.000Z")]} />);
+  const rings = [...host.querySelectorAll("[data-timer-ring]")];
+  for (const ring of rings) {
+    const pulses = ring.getAttribute("class")!.includes("motion-safe:animate-pulse");
+    expect(pulses).toBe(ring.getAttribute("data-timer-ring") === "danger");
+  }
+  expect(rings.map((ring) => ring.getAttribute("data-timer-ring")).sort()).toContain("danger");
+});
+
+test("the strip and the phone chip carry «next deadline in N min», the phone chip without the count, in en and uk; an extension leaves counts alone", async () => {
+  const base: PrototypeReviewNotice = { id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT, title: "Deploy tonight?",
+    createdAt: "2026-10-11T14:42:00.000Z", target: { kind: "seat-decision", project: "project-a", reviewId: SEAT }, timer: running(4) as PrototypeReviewNotice["timer"] };
+  const second: PrototypeReviewNotice = { ...base, id: "prototype:two", reviewId: "pr_two", timer: running(40) as PrototypeReviewNotice["timer"], target: { kind: "seat-decision", project: "project-a", reviewId: "pr_two" } };
+  const { PrototypeNoticeChip } = await import("@/components/prototypeReview/PrototypeNoticeRow");
+  publishPrototypeNotices([base, second]);
+  const host = await render(<><DecisionStripLine count={2} onOpen={() => {}} project="project-a" /><PrototypeNoticeChip project="project-a" compact /></>);
+  expect(host.querySelector("[data-decision-strip] [data-timer-nearest]")?.textContent).toBe("next deadline in 4 min");
+  expect(host.querySelector("[data-decision-strip]")?.textContent).toContain("Needs you · 2");
+  const chip = host.querySelector("[data-prototype-notice-chip]")!;
+  expect(chip.querySelector("[data-prototype-notice-chip-word]")?.textContent).toBe("Needs you");
+  expect(chip.querySelector("[data-timer-nearest]")?.textContent).toBe("next deadline in 4 min");
+  await act(async () => setLocale("uk"));
+  expect(host.querySelector("[data-decision-strip] [data-timer-nearest]")?.textContent).toBe("найближчий дедлайн за 4 хв");
+  expect(host.querySelector("[data-prototype-notice-chip] [data-prototype-notice-chip-word]")?.textContent).toBe("Потрібні ви");
+  /* An extension changes the deadline and nothing else: the count stays, the time moves. */
+  await act(async () => publishPrototypeNotices([{ ...base, timer: running(34) as PrototypeReviewNotice["timer"] }, second]));
+  expect(host.querySelector("[data-decision-strip]")?.getAttribute("data-decision-strip")).toBe("2");
+  expect(host.querySelector("[data-decision-strip] [data-timer-nearest]")?.textContent).toBe("найближчий дедлайн за 34 хв");
+});
+
+test("the notice store republishes when a timer's deadline moves, and stays quiet when it did not", async () => {
+  const notice: PrototypeReviewNotice = { id: "prototype:x", project: "project-a", taskId: null, reviewId: "x", title: "T", createdAt: "2026-10-11T14:42:00.000Z",
+    target: { kind: "seat-decision", project: "project-a", reviewId: "x" }, timer: { state: "running", at: "2026-10-11T15:00:00.000Z" } };
+  const { useAllPrototypeNotices } = await import("@/components/prototypeReview/prototypeReviewStore");
+  const snapshots: unknown[] = [];
+  function Probe() { const all = useAllPrototypeNotices(); snapshots.push(all); return null; }
+  {
+    await render(<Probe />);
+    await act(async () => publishPrototypeNotices([notice]));
+    const first = new Set(snapshots).size;
+    await act(async () => publishPrototypeNotices([{ ...notice }]));
+    expect(new Set(snapshots).size).toBe(first);
+    await act(async () => publishPrototypeNotices([{ ...notice, timer: { state: "running", at: "2026-10-11T15:30:00.000Z" } }]));
+    expect(new Set(snapshots).size).toBe(first + 1);
+    await act(async () => publishPrototypeNotices([{ ...notice, timer: { state: "cancelled", at: "2026-10-11T15:30:00.000Z" } }]));
+    expect(new Set(snapshots).size).toBe(first + 2);
+  }
+});
+
+test("Legatus's strip, which counts every project's forms, names the nearest deadline among them all; a project's strip only its own", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const notice = (id: string, project: string, minutes: number): PrototypeReviewNotice => ({ id: `prototype:${id}`, project, taskId: null, reviewId: id, title: id,
+    createdAt: "2026-10-11T14:42:00.000Z", target: { kind: "seat-decision", project, reviewId: id }, timer: running(minutes) as PrototypeReviewNotice["timer"] });
+  publishPrototypeNotices([notice("pr_own", "legatus:install-1", 22), notice("pr_far", "project-a", 9), notice("pr_near", "project-b", 4)]);
+  const host = await render(<>
+    <div data-every=""><DecisionStripLine count={3} onOpen={() => {}} project={ALL_DECISIONS} /></div>
+    <div data-own=""><DecisionStripLine count={1} onOpen={() => {}} project="project-a" /></div>
+  </>);
+  expect(host.querySelector("[data-every] [data-timer-nearest]")?.textContent).toBe("next deadline in 4 min");
+  expect(host.querySelector("[data-every] [data-timer-nearest]")?.getAttribute("data-timer-nearest")).toBe("danger");
+  expect(host.querySelector("[data-own] [data-timer-nearest]")?.textContent).toBe("next deadline in 9 min");
+});
+
+test("the short nearest deadline is its ring and time alone, in en and uk", async () => {
+  const { NearestDeadline } = await import("./AnswerTimer");
+  const host = await render(<NearestDeadline timers={[running(40), running(4), { state: "operator-only" }]} short />);
+  expect(host.querySelector("[data-timer-nearest]")?.textContent).toBe("4 min");
+  expect(host.querySelector("[data-timer-nearest] [data-timer-ring]")?.getAttribute("data-timer-ring")).toBe("danger");
+  await act(async () => setLocale("uk"));
+  expect(host.querySelector("[data-timer-nearest]")?.textContent).toBe("4 хв");
+});
+
+test("a folded waiting form with a timer keeps its whole title beside the chip; one with no timer stays one line", async () => {
+  const long = "Which merges first: the task limit or conversation switching?";
+  const host = await render(<DecisionList project="project-a" initial={[
+    withTimer(ids.a, running(3), "2026-10-11T14:50:00.000Z"),
+    { ...withTimer(ids.b, running(14), "2026-10-11T14:42:00.000Z"), title: long },
+    { ...withTimer(ids.c, undefined, "2026-10-11T14:40:00.000Z"), title: "No timer here" },
+  ]} />);
+  const title = (id: string) => host.querySelector(`[data-decision-row="${id}"] [data-decision-row-title]`)!;
+  expect(title(ids.b).textContent).toBe(long);
+  expect(title(ids.b).className).not.toContain("truncate");
+  expect(host.querySelector(`[data-decision-row="${ids.b}"] [data-timer-chip]`)?.textContent).toBe("14 min");
+  expect(title(ids.c).className).toContain("truncate");
 });

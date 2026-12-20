@@ -36,7 +36,7 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
@@ -25068,6 +25068,179 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
             if (end.older) fail("«Show older» stays after the last page");
             await page.screenshot({ path: path.join(OUT, `${name}-older.png`) });
           }
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
+describe("Legatus answer timer: frames and readings over the real Viewer", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 6, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&timer=<state>&scenario=forms&forms=4`:
+   * four projects' forms and Legatus's own, three of them timed, so `soon` opens
+   * Legatus's form at 4 minutes (danger). Every state at 1440, 1200, 1000, 880 and
+   * 768 px, in uk and en, light and dark, under reduced motion, and `soon` again
+   * where motion is allowed. Three frames a case: the open form (`<name>.png`), the
+   * same list with the form folded so every row is a title and its chip
+   * (`<name>-folded.png`), and the column put away so the seat's strip carries
+   * «Needs you · N» with the nearest deadline (`<name>-strip.png`). Each frame is
+   * read before it is shot: the state's defining element is whole on the first
+   * screen, every line of the row is whole inside the column (measured from text
+   * ranges), its buttons are at least 24 px tall and overlap no text; every
+   * folded title is whole beside its chip; only a danger ring pulses, and only
+   * where motion is allowed. The phone's widths are the phone driver's.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "answer timer"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-screen/timer/` with
+   * `readings-desktop.json`; `LLV_LEGATUS_FRAMES` narrows the run.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "timer");
+  const STATES = [["running", "[data-timer-row='running'] [data-timer-left]", "accent"], ["soon", "[data-timer-row='running'] [data-timer-left]", "danger"],
+    ["calm", "[data-timer-row='running'] [data-timer-left]", "accent"], ["twelve", "[data-timer-row='running'] [data-timer-left]", "warning"],
+    ["extended", "[data-timer-row='running'] [data-timer-extended]", "accent"],
+    ["cancelled", "[data-timer-row='cancelled'] [data-timer-action='restore']", null], ["operator-only", "[data-timer-row='operator-only']", null]] as const;
+  const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
+  const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+
+  browserTest("the answer timer on a waiting form, every state, width, language and theme", async () => {
+    const work = path.resolve(".artifacts/legatus-timer-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      /* Motion «reduce» is the resting run of every state; the last-minutes state also runs where motion is allowed, and only its ring pulses there. */
+      for (const [state, defining, tone] of STATES) for (const motion of (state === "soon" ? ["reduce", "no-preference"] : ["reduce"]) as Array<"reduce" | "no-preference">)
+        for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-timer-${state}${motion === "reduce" ? "" : "-motion"}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&timer=${state}&scenario=forms&forms=4`, { width, height: 900 }, theme, lang, motion);
+        try {
+          const page = opened.page;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector(`[data-legatus-column] ${defining}`, { timeout: 20_000 });
+          await page.locator(`[data-legatus-column] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const list = document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!;
+            const frame = list.getBoundingClientRect();
+            const row = list.querySelector<HTMLElement>("[data-timer-row]");
+            const target = list.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            const leaves = [...(row?.querySelectorAll<HTMLElement>("p, span, button") ?? [])].filter((node) => node.children.length === 0 && node.textContent?.trim());
+            const cut = leaves.filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5)).map((node) => node.textContent ?? "");
+            const overlaps: string[] = [];
+            for (const action of row?.querySelectorAll<HTMLElement>("button") ?? []) {
+              const a = action.getBoundingClientRect();
+              for (const other of leaves) {
+                if (action.contains(other) || other.contains(action)) continue;
+                if (rects(other).some((r) => r.left < a.right - 0.5 && r.right > a.left + 0.5 && r.top < a.bottom - 0.5 && r.bottom > a.top + 0.5)) overlaps.push(`${action.textContent} over ${other.textContent}`);
+              }
+            }
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= 0 && box.bottom <= innerHeight && box.top >= frame.top - 0.5 && box.bottom <= frame.bottom + 0.5),
+              ring: row?.querySelector("[data-timer-ring]")?.getAttribute("data-timer-ring") ?? null,
+              pulsing: [...document.querySelectorAll<SVGElement>("[data-legatus-column] [data-timer-ring]")].filter((ring) => getComputedStyle(ring).animationName !== "none").map((ring) => ring.getAttribute("data-timer-ring")),
+              chips: [...list.querySelectorAll<HTMLElement>("[data-decision-row] [data-timer-chip]")].map((chip) => chip.textContent?.trim() ?? ""),
+              nearest: document.querySelector("[data-legatus-needs-action] [data-timer-nearest], [data-timer-nearest]")?.textContent?.trim() ?? null,
+              actions: [...(row?.querySelectorAll<HTMLElement>("button") ?? [])].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut, overlaps,
+            };
+          }, defining);
+          readings[name] = reading;
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on the first screen`);
+          if (tone && reading.ring !== tone) fail(`the ring reads ${reading.ring}, not ${tone}`);
+          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnly")) fail(`«${reading.text}» is not the operator-only line`);
+          if (reading.actions.some((height) => height < 24)) fail(`a timer action under 24 px ${JSON.stringify(reading.actions)}`);
+          if (motion === "reduce" && reading.pulsing.length) fail(`a ring moves under reduced motion ${JSON.stringify(reading.pulsing)}`);
+          if (motion === "no-preference" && reading.pulsing.some((ring) => ring !== "danger")) fail(`a ring other than the danger one pulses ${JSON.stringify(reading.pulsing)}`);
+          if (motion === "no-preference" && !reading.pulsing.includes("danger")) fail("the danger ring does not pulse where motion is allowed");
+          if (state === "cancelled" && !reading.chips.every((chip) => chip.includes(translate(lang, "decisions.timer.cancelledShort")))) fail(`a folded chip does not read «No deadline» ${JSON.stringify(reading.chips)}`);
+          if (state === "extended" && !reading.chips.every((chip) => chip.includes(translate(lang, "decisions.timer.extendedShort")))) fail(`a folded chip does not read «extended» ${JSON.stringify(reading.chips)}`);
+          if (reading.nearest && !reading.nearest.startsWith(translate(lang, "decisions.timer.nextDeadline", { time: "" }).trim())) fail(`the nearest deadline reads «${reading.nearest}»`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          if (reading.overlaps.length) fail(`actions over text ${JSON.stringify(reading.overlaps)}`);
+          await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+
+          /* The open form folds: every waiting form is its title and its chip, the danger one included. */
+          await page.locator("[data-legatus-column] [data-decision-collapse]").first().click();
+          await page.waitForSelector("[data-legatus-column] [data-decision-list] [data-decision-row] [data-timer-chip]", { timeout: 10_000 });
+          await page.evaluate(() => {
+            const list = document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!;
+            list.scrollTo?.({ top: 0 });
+            list.scrollIntoView({ block: "nearest" });
+          });
+          await page.waitForTimeout(300);
+          const folded = await page.evaluate(readTimerFoldedRows, "[data-legatus-column] [data-decision-list]");
+          (readings[name] as Record<string, unknown>).folded = folded;
+          if (folded.length < 3) fail(`${folded.length} folded rows carry a timer chip, not 3`);
+          for (const row of folded) {
+            if (!row.titleWhole || row.clipped) fail(`the folded title «${row.title}» is cut`);
+            if (!row.chipWhole) fail(`the chip «${row.chip}» of «${row.title}» is cut`);
+            if (row.overlap) fail(`the chip «${row.chip}» overlaps «${row.title}»`);
+            if (row.pulsing && (motion === "reduce" || row.tone !== "danger")) fail(`the ${row.tone} chip of «${row.title}» pulses under ${motion}`);
+          }
+          if (state === "soon" && !folded.some((row) => row.tone === "danger")) fail(`no folded chip reads danger ${JSON.stringify(folded.map((row) => row.chip))}`);
+          if (state === "soon" && motion === "no-preference" && !folded.some((row) => row.tone === "danger" && row.pulsing)) fail("the danger chip does not pulse where motion is allowed");
+          await page.screenshot({ path: path.join(OUT, `${name}-folded.png`) });
+
+          /* The column put away: the seat's strip says how many wait and the nearest deadline among them all. */
+          await page.evaluate(() => {
+            let seat: HTMLElement | null = document.querySelector<HTMLElement>("[data-legatus-column]");
+            while (seat && !seat.querySelector("[data-report-log-toggle='open']")) seat = seat.parentElement;
+            /* Legatus's own panel: the project seats on the board draw strips of their own. */
+            seat?.setAttribute("data-timer-driver-seat", "");
+            seat?.querySelector<HTMLElement>("[data-report-log-toggle='open']")?.click();
+          });
+          const stripped = await page.waitForSelector("[data-timer-driver-seat] [data-decision-strip]", { timeout: 10_000 }).then(() => true, () => false);
+          if (!stripped) fail("the seat's strip does not show once the column is put away");
+          await page.waitForTimeout(300);
+          const strip = await page.evaluate(() => {
+            const line = document.querySelector<HTMLElement>("[data-timer-driver-seat] [data-decision-strip]");
+            const box = line?.getBoundingClientRect();
+            const near = line?.querySelector<HTMLElement>("[data-timer-nearest]");
+            const range = document.createRange();
+            if (near) range.selectNodeContents(near);
+            const nearRects = near ? [...range.getClientRects()].filter((rect) => rect.width > 0) : [];
+            return {
+              count: line?.getAttribute("data-decision-strip") ?? null,
+              text: line?.textContent?.trim() ?? null,
+              nearest: near?.textContent?.trim() ?? null,
+              tone: near?.getAttribute("data-timer-nearest") ?? null,
+              onScreen: Boolean(box && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth),
+              nearestWhole: Boolean(box) && nearRects.every((rect) => rect.left >= box!.left - 0.5 && rect.right <= box!.right + 0.5),
+              pulsing: near ? getComputedStyle(near.querySelector("[data-timer-ring]") ?? near).animationName !== "none" : false,
+            };
+          });
+          (readings[name] as Record<string, unknown>).strip = strip;
+          if (stripped) {
+            if (!strip.onScreen) fail("the strip is not whole on the first screen");
+            if (!strip.count || strip.count === "0") fail("the strip lost its count");
+            const runs = state !== "cancelled" && state !== "operator-only";
+            if (runs && !strip.nearest) fail("the strip carries no nearest deadline");
+            if (!runs && strip.nearest) fail(`the strip names a deadline «${strip.nearest}» for a ${state} timer`);
+            if (strip.nearest && !strip.nearest.startsWith(translate(lang, "decisions.timer.nextDeadline", { time: "" }).trim())) fail(`the strip's deadline reads «${strip.nearest}»`);
+            if (strip.nearest && !strip.nearestWhole) fail(`the strip's deadline «${strip.nearest}» is cut`);
+            if (state === "soon" && strip.tone !== "danger") fail(`the strip's deadline reads ${strip.tone}, not danger`);
+            if (strip.pulsing && (motion === "reduce" || strip.tone !== "danger")) fail(`the strip's ${strip.tone} ring pulses under ${motion}`);
+            if (state === "soon" && motion === "no-preference" && !strip.pulsing) fail("the strip's danger ring does not pulse where motion is allowed");
+          }
+          await page.screenshot({ path: path.join(OUT, `${name}-strip.png`) });
         } finally { await opened.context.close(); }
       }
       fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
