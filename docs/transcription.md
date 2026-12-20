@@ -348,8 +348,8 @@ receives only that secret.
 The speaker button on an assistant answer reads it out. Its provider is chosen
 the same way, one selector over:
 
-1. **Environment variable `LLV_TTS_BACKEND`** — accepts `openai`, `elevenlabs`,
-   `soniox`, or `fishaudio`. When set it wins and locks the in-app picker.
+1. **Environment variable `LLV_TTS_BACKEND`** — accepts `openai`, `elevenlabs`
+   or `soniox`. When set it wins and locks the in-app picker.
 2. **Override file `~/.config/delegatus/tts-backend`**, written by that
    picker or by hand.
 3. **Default: `openai`.**
@@ -380,8 +380,7 @@ provider. Filter its own voice list by name or id, choose a row, or type an id
 and press Enter. OpenAI accepts a typed voice name. Each choice is saved in
 `tts-voice-<provider>` and applies to the next read, including after a restart.
 `LLV_TTS_<PROVIDER>_VOICE` overrides that file and locks the voice controls.
-ElevenLabs includes account-generated voices; Fish lists owned voices and
-resolves a saved public id; Soniox lists shared voices for its configured model
+ElevenLabs includes account-generated voices; Soniox lists shared voices for its configured model
 and cloned voices. A failed list offers Retry while manual entry remains
 available. An unknown voice produces a visible error; no substitute is chosen.
 One provider serves every message, with no message-language routing.
@@ -390,22 +389,12 @@ Without a readable key the button reports text-to-speech as unavailable and
 names the file to drop the key into — the same degradation as the other
 providers.
 
-Fish Audio reads `FISH_AUDIO_API_KEY` or `fishaudio-api-key` in the same config
-folder; **Settings → Keys** writes the file. Select it in the read-aloud right-click menu, which also offers
-**S2.1 Pro Free** (the default, free through 30 November 2026) and **S2.1 Pro**
-(paid). The model is saved in `tts-model-fishaudio`; `LLV_TTS_FISHAUDIO_MODEL`
-overrides and locks it. `LLV_TTS_FISHAUDIO_VOICE` or `tts-voice-fishaudio` can
-set a reference voice; otherwise Fish uses its default voice. The server calls
-`https://api.fish.audio/v1/tts` with streamed 24 kHz PCM. Fish detects the
-language automatically. It returns no timestamps on this endpoint, so the
-client estimates word positions from the audio duration.
-
-The free model is refused locally from 1 December 2026 UTC and never switched
-to the paid model automatically. Provider refusals also point to the paid
-choice. Free requests may be used by Fish Audio to improve its models. Paid
-synthesis costs $15 per million UTF-8 bytes: a Cyrillic letter uses two bytes.
-The [research record](design/fish-audio-tts.md) links the official sources and
-lists the transport and voice quality checks still awaiting a key.
+Fish Audio is no longer offered: its free model ended on 30 November 2026, and
+it was taken off the provider list on 11 December 2026. A `fishaudio` value
+left in `tts-backend` or `LLV_TTS_BACKEND` is ignored, so the default provider
+reads aloud; the saved files and the key in **Settings → Keys** are kept as
+they are. The [research record](design/fish-audio-tts.md) describes the
+integration that would come back with it.
 
 ### Long answers, replay, and following along
 

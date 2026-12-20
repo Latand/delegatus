@@ -13,7 +13,10 @@ import { withControllerPipelineScope } from "@/lib/pipelines/controllerScope";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { BaseUpdateError, planBaseUpdate, pushBaseUpdate, type BaseUpdatePlan, type BaseUpdatePush, type BaseUpdateRequest } from "./baseUpdate";
-import { deliveryOwnership, refreshAdmission, refreshRequest, refreshReservation, refreshTupleKey, refreshWasRequested, type RefreshLineage, type RefreshOptions } from "./autoRefresh";
+import { deliveryOwnership, liveMergerHold, refreshAdmission, refreshRequest, refreshReservation, refreshTupleKey, refreshWasRequested, type RefreshLineage, type RefreshOptions } from "./autoRefresh";
+import { agentRegistry } from "@/lib/agent/registry";
+import { canonicalProject } from "@/lib/projects/aliases";
+import { liveMergerScopes, type LiveMergerScope } from "@/lib/runtime/checkoutMergerRecovery";
 import { realExec } from "@/lib/workflows/provision";
 import type { ExecPort } from "@/lib/workflows/provision";
 
@@ -79,6 +82,7 @@ const REPOSITORY_FACTS_TTL_MS = 30 * 60_000;
 const BRANCH_RULES_PLAN_RETRY_MS = 5 * MERGE_POLL_MS;
 const BRANCH_RULES_CACHE_LIMIT = 512;
 const GH_TIMEOUT_MS = 30_000;
+const MERGE_BACKLOG_READS_PER_SWEEP = 2;
 const REQUIRED_CHECKS_FILE = ".delegatus/required-checks.json";
 
 const PR_FIELDS = "state,isDraft,headRefOid,headRefName,isCrossRepository,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,reviewDecision,mergeCommit,mergedAt";
@@ -126,6 +130,12 @@ export interface AutoMergePorts {
     push: (request: BaseUpdatePush) => Promise<void>;
   };
   activeSeat?: (project: string) => Promise<RefreshLineage | null>;
+  /** Live standalone merger conversations and the PR scope each was spawned
+      with. A throw means ownership could not be read, which holds every
+      refresh. Absent, no merger holds a PR. */
+  mergerScopes?: () => readonly LiveMergerScope[];
+  /** Resolves a project key to its current canonical key. */
+  canonicalProject?: (project: string) => string;
   log?: (message: string, error?: unknown) => void;
   /** Moves a board task to Done for the finish sweep (#2187 §5.3) and says
       what it found. Absent, the finish sweep does not run. */
@@ -1547,6 +1557,18 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
   }
 }
 
+async function resolveClosedLanding(read: Pipeline, merge: PipelineMerge, pr: { repository: string; number: number },
+  view: PullRequestView, ports: AutoMergePorts): Promise<PullRequestView> {
+  if (view.state !== "CLOSED") return view;
+  admitLocalOutputHead(read, merge, view.headRefOid);
+  if (!merge.chain.includes(view.headRefOid)) return view;
+  const requireReviewedPatch = Boolean(read.refreshOf || read.proactiveTaskIds?.length
+    || read.stages.some(stage => isReviewGate(stage) || isReviewStage(read, stage)));
+  const landed = await readBatchLanding(pr.repository, pr.number, view.baseRefName || read.baseBranch,
+    { head: view.headRefOid, repoDir: read.repoDir, requireReviewedPatch }, ports.run);
+  return landed ? { ...view, state: "MERGED", mergeCommit: landed.commit, mergedAt: landed.mergedAt } : view;
+}
+
 async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, capacity: () => string | null = () => null, queueReason: string | null = null): Promise<void> {
   // An accepted dispatch needs terminal landing proof. Readiness, check
   // deadlines and lane lifecycle cannot release its durable reservation.
@@ -1595,11 +1617,8 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
   try {
     view = parsePullRequestView(await ports.run(["pr", "view", String(merge.prNumber), "--repo", merge.repository, "--json", PR_FIELDS]));
     if (!view) throw new Error("gh returned no parsable pull request");
-    if (view.state === "OPEN" || view.state === "CLOSED") admitLocalOutputHead(read, merge, view.headRefOid);
-    if (view.state === "CLOSED" && merge.chain.includes(view.headRefOid)) {
-      const landed = await readBatchLanding(merge.repository, merge.prNumber, view.baseRefName || read.baseBranch, { head: view.headRefOid, repoDir: read.repoDir }, ports.run);
-      if (landed) view = { ...view, state: "MERGED", mergeCommit: landed.commit, mergedAt: landed.mergedAt };
-    }
+    if (view.state === "OPEN") admitLocalOutputHead(read, merge, view.headRefOid);
+    else view = await resolveClosedLanding(read, merge, { repository: merge.repository, number: merge.prNumber }, view, ports);
     if (merge.effectUncertain && view.state !== "MERGED" && view.state !== "CLOSED") {
       await commit(ports, read, live => {
         live.state = "blocked";
@@ -1725,7 +1744,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
         const reserved = await commit(ports, read, (live, current) => {
           const pipelines = ports.loadPipelines();
           if (!refreshAdmission(current, pipelines, ports.setting(current.project))) { block(live, refreshRefusal, now); return; }
-          const held = capacity();
+          const held = capacity() ?? mergerHoldReason(ports, current);
           // Refresh admission ends the old head's checks obligation, whether
           // waiting for capacity or running our own successor lane.
           merge.headSeenAt = null;
@@ -1807,6 +1826,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     await commit(ports, read, (live) => {
       if (view?.state === "CLOSED") delete live.effectUncertain;
       bookkeeping(live); block(live, step.reason, now);
+      if (view?.state === "CLOSED") live.nextReadAt = iso(now + MERGE_POLL_MS);
     });
     return;
   }
@@ -2079,7 +2099,8 @@ async function startRefresh(read: Pipeline, ports: AutoMergePorts): Promise<void
       || mergeWithdrawalReason(current, indexMergeSuccessors(ports.loadPipelines(), true))
       || !ports.setting(read.project).enabled || current.merge?.state !== "refreshing"
       || current.merge.refresh?.key !== reservation.key || current.merge.refresh.pipelineId) return;
-    const held = !ports.loadRefreshByKey?.(reservation.key) && refreshCapacityReason(ports, read.merge.repository);
+    const held = !ports.loadRefreshByKey?.(reservation.key)
+      && (refreshCapacityReason(ports, read.merge.repository) ?? mergerHoldReason(ports, current));
     if (held) {
       if (read.merge.reason !== held) await commit(ports, read, live => { live.reason = held; });
       return;
@@ -2099,6 +2120,13 @@ async function startRefresh(read: Pipeline, ports: AutoMergePorts): Promise<void
       if (live.readFailures >= MERGE_READ_FAILURE_LIMIT) block(live, `Delegatus could not start the refresh: ${githubMessage(error)}`, ports.now());
     });
   }
+}
+
+/** A live batch merger of the same project that holds this PR in its
+    authorized scope keeps the refresh lane from starting; so does a scope
+    that cannot be read. */
+function mergerHoldReason(ports: AutoMergePorts, lane: Pipeline): string | null {
+  return ports.mergerScopes ? liveMergerHold(lane, ports.mergerScopes, ports.canonicalProject) : null;
 }
 
 /** Bind dispatch to the exact delivery read before any awaited work. */
@@ -2285,6 +2313,14 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   for await (const id of mergeRows(laneReasons.keys())) {
     performanceSpans.sync("forge.auto-merge.prune", () => { if (!retained.has(id)) laneReasons.delete(id); });
   }
+  const closedReads: { pipeline: Pipeline; pr: { repository: string; number: number }; stop: boolean; due: number }[] = [];
+  const scheduleClosedRead = (pipeline: Pipeline, pr: { repository: string; number: number }, stop: boolean) => {
+    const next = Date.parse(pipeline.merge!.nextReadAt ?? "");
+    if (next > now) return;
+    closedReads.push({ pipeline, pr, stop, due: Number.isFinite(next) ? next : -Infinity });
+    closedReads.sort((a, b) => a.due - b.due || a.pipeline.id.localeCompare(b.pipeline.id));
+    if (closedReads.length > MERGE_BACKLOG_READS_PER_SWEEP) closedReads.pop();
+  };
   for (const { pipeline } of receipts) await stepLane(pipeline, ports, false);
   for await (const pipeline of mergeRows(pipelines)) {
     // Custody survives lane closure and visibility changes; this path only reads.
@@ -2368,8 +2404,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
           live.reason = null;
         });
       } else if (cached === "closed") {
-        const due = Date.parse(merge.nextReadAt ?? "");
-        if (!Number.isFinite(due) || due <= now) await reconcileBatchLanding(pipeline, { repository: merge.repository, number: merge.prNumber! }, ports, true);
+        scheduleClosedRead(pipeline, { repository: merge.repository, number: merge.prNumber! }, true);
       } else if (refreshed?.state === "completed" && !refreshed.merge
         && refreshed.refreshOf?.pipelineId === pipeline.id && refreshed.refreshOf.base === merge.refresh?.base) {
         // A refused successor cannot carry the queue slot. An eligible lane
@@ -2432,8 +2467,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     const cached = pr ? ports.cachedState(pr.repository, pr.number) : null;
     if ((merge.state === "blocked" || merge.state === "cancelled") && pr && cached !== "merged"
       && (merge.reason === MERGE_REASONS.closed || cached === "closed")) {
-      const due = Date.parse(merge.nextReadAt ?? "");
-      if (!Number.isFinite(due) || due <= now) await reconcileBatchLanding(pipeline, pr, ports);
+      scheduleClosedRead(pipeline, pr, false);
       continue;
     }
     if ((merge.state === "blocked" || merge.state === "cancelled") && pr && cached === "merged") {
@@ -2448,6 +2482,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
       });
     }
   }
+  for (const { pipeline, pr, stop } of closedReads) await reconcileBatchLanding(pipeline, pr, ports, stop);
   // A refresh and all its successors occupy the original PR's queue slot.
   // Keep the original completion order even when its current carrier is newer.
   const rows = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
@@ -2504,6 +2539,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     }, 1);
   }
   const limit = refreshLimit(ports);
+  let firstReads = 0;
   for await (const [repository, queue] of mergeRows(queues)) {
     const ordered = [...queue.values()].sort(({ pipeline: left }, { pipeline: right }) => {
       const a = origin(left), b = origin(right);
@@ -2572,6 +2608,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         if (index > 0 && !head.hiddenAt) await retainQueueReason(ports, head, queueReason);
         if (!head.hiddenAt) laneStatus(ports, head.id, mergeStatus(head.merge!));
         continue;
+      }
+      if (head.merge!.state === "queued" && !head.merge!.readAt && head.merge!.prNumber !== null) {
+        if (firstReads >= MERGE_BACKLOG_READS_PER_SWEEP) continue;
+        firstReads++;
       }
       try {
         await stepLane(head, ports, !merged && (refreshOutstanding || readinessExpired || index === 0 || readFailed), capacity, index > 0 ? queueReason : null);
@@ -2676,19 +2716,15 @@ async function reconcileBatchLanding(read: Pipeline, pr: { repository: string; n
   try {
     view = parsePullRequestView(await ports.run(["pr", "view", String(pr.number), "--repo", pr.repository, "--json", PR_FIELDS]));
     if (!view) throw new Error("gh returned no parsable pull request");
-    if (view.state === "CLOSED") admitLocalOutputHead(read, merge, view.headRefOid);
-    if (view.state === "CLOSED" && merge.chain.includes(view.headRefOid)) {
-      const landed = await readBatchLanding(pr.repository, pr.number, view.baseRefName || read.baseBranch, { head: view.headRefOid, repoDir: read.repoDir }, ports.run);
-      if (landed) view = { ...view, state: "MERGED", mergeCommit: landed.commit, mergedAt: landed.mergedAt };
-    }
+    view = await resolveClosedLanding(read, merge, pr, view, ports);
   } catch (error) {
     view = null;
     ports.log?.(`[auto merge] ${read.id}: landing read failed`, error);
   }
   await commit(ports, read, (live) => {
     live.readAt = iso(now);
-    live.nextReadAt = iso(now + MERGE_POLL_MS);
     if (stopClosedRefresh && view?.state === "CLOSED") block(live, MERGE_REASONS.closed, now);
+    live.nextReadAt = iso(now + MERGE_POLL_MS);
     if (view?.state !== "MERGED") return;
     live.chain = merge.chain;
     live.repository = pr.repository;
@@ -2878,6 +2914,8 @@ export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pi
     finishTask: finishBoardTask,
     startRefresh: async (request, options) => (await import("@/lib/pipelines/engine")).createPipelineFromRequest(request, undefined, options),
     updateBase: { plan: request => planBaseUpdate(request), push: request => pushBaseUpdate(request) },
+    mergerScopes: () => liveMergerScopes(agentRegistry().readOnlySnapshot()),
+    canonicalProject,
     activeSeat: async (project) => {
       const seat = (await import("@/lib/orchestrator/seats")).orchestratorSeatFor(project).active;
       return seat ? { srcPath: seat.path, srcConversationId: seat.conversationId } : null;

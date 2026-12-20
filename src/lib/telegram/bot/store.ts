@@ -272,6 +272,26 @@ const telegramIndexes = declaredIndexes([
           WHERE json_extract(value_json, '$.state') = 'pending'`,
 ]);
 
+/** The audit record of one operator-ordered secret delivery. */
+export interface SecretDeliveryRow {
+  callerKey: string;
+  clientRequestId: string;
+  state: "pending" | "sent" | "refused";
+  orderedBy: "operator";
+  orderVia: SecretOrderVia;
+  orderQuote: string;
+  /** `operator`, or the sending seat's conversation id. */
+  sentBy: string;
+  secretClass: string | null;
+  chatId: string;
+  messageId: number | null;
+  createdAt: string;
+  sentAt: string | null;
+  errorCode: string | null;
+}
+
+export type SecretOrderVia = "operator" | "owner_relay";
+
 export class TelegramBotStore {
   private readonly db: import("bun:sqlite").Database;
 
@@ -360,6 +380,14 @@ export class TelegramBotStore {
       if (!messageColumns.has("file_name")) db.exec("ALTER TABLE messages ADD COLUMN file_name TEXT");
       db.exec("CREATE TABLE IF NOT EXISTS sending_bots (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT, connected_at TEXT NOT NULL, token_state TEXT NOT NULL DEFAULT 'ok')");
       db.exec("CREATE TABLE IF NOT EXISTS chat_bots (chat_id TEXT NOT NULL, bot_id TEXT NOT NULL, value_json TEXT NOT NULL, PRIMARY KEY (chat_id, bot_id))");
+      /* One row per operator-ordered secret delivery: who ordered it, who
+         sent it, the class the scan found, the chat and the message. The
+         secret itself, its path and its digest are never stored. */
+      db.exec(`CREATE TABLE IF NOT EXISTS secret_deliveries (
+        caller_key TEXT NOT NULL, client_request_id TEXT NOT NULL, state TEXT NOT NULL,
+        ordered_by TEXT NOT NULL, order_via TEXT NOT NULL, order_quote TEXT NOT NULL, sent_by TEXT NOT NULL,
+        secret_class TEXT, chat_id TEXT NOT NULL, message_id INTEGER, created_at TEXT NOT NULL,
+        sent_at TEXT, error_code TEXT, PRIMARY KEY (caller_key, client_request_id))`);
       for (const [table, column, definition] of [
         ["chats", "forum_known", "INTEGER NOT NULL DEFAULT 0"],
         ["chats", "assigned_bot", "TEXT"], ["chats", "last_delivery", "TEXT"],
@@ -960,6 +988,15 @@ export class TelegramBotStore {
     }
   }
 
+  /** How many send rows one caller key opened after `since`, and the earliest
+      of them: the alert route's rate bound, which a restart cannot reset. */
+  sendsSince(callerKey: string, since: Date): { count: number; earliest: string | null } {
+    const row = this.db.query<{ count: number; earliest: string | null }, [string, string]>(
+      "SELECT COUNT(*) AS count, MIN(created_at) AS earliest FROM sends WHERE caller_key = ?1 AND created_at > ?2",
+    ).get(callerKey, since.toISOString());
+    return { count: row?.count ?? 0, earliest: row?.earliest ?? null };
+  }
+
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
     const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number; clone_keys: string }, [string, string]>(
       "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started, clone_keys FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
@@ -999,6 +1036,35 @@ export class TelegramBotStore {
       const row = query.get(chatId, id);
       return row ? [{ messageId: row.message_id, date: row.date, text: row.text, replyToMessageId: row.reply_to_message_id, topicId: row.topic_id }] : [];
     });
+  }
+
+  /** Opens the audit row of an operator-ordered secret delivery before the
+      file leaves; a retry of the same key starts it again. */
+  beginSecretDelivery(row: Omit<SecretDeliveryRow, "state" | "messageId" | "sentAt" | "errorCode">): void {
+    this.db.query(`INSERT INTO secret_deliveries (caller_key, client_request_id, state, ordered_by, order_via, order_quote,
+        sent_by, secret_class, chat_id, created_at) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+      ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state='pending', ordered_by=?3, order_via=?4, order_quote=?5,
+        sent_by=?6, secret_class=?7, chat_id=?8, created_at=?9, message_id=NULL, sent_at=NULL, error_code=NULL`)
+      .run(row.callerKey, row.clientRequestId, row.orderedBy, row.orderVia, row.orderQuote, row.sentBy, row.secretClass, row.chatId, row.createdAt);
+  }
+
+  /** A definite refusal: nothing was posted. An unconfirmed send stays pending. */
+  refuseSecretDelivery(callerKey: string, clientRequestId: string, errorCode: string): void {
+    this.db.query("UPDATE secret_deliveries SET state='refused', error_code=?3 WHERE caller_key=?1 AND client_request_id=?2 AND state='pending'")
+      .run(callerKey, clientRequestId, errorCode);
+  }
+
+  /** Every audit row, newest first. */
+  secretDeliveries(): SecretDeliveryRow[] {
+    return this.db.query<{ caller_key: string; client_request_id: string; state: string; ordered_by: string; order_via: string;
+      order_quote: string; sent_by: string; secret_class: string | null; chat_id: string; message_id: number | null;
+      created_at: string; sent_at: string | null; error_code: string | null }, []>(
+      "SELECT * FROM secret_deliveries ORDER BY created_at DESC, client_request_id").all().map(row => ({
+      callerKey: row.caller_key, clientRequestId: row.client_request_id, state: row.state as SecretDeliveryRow["state"],
+      orderedBy: row.ordered_by as SecretDeliveryRow["orderedBy"], orderVia: row.order_via as SecretDeliveryRow["orderVia"],
+      orderQuote: row.order_quote, sentBy: row.sent_by, secretClass: row.secret_class, chatId: row.chat_id,
+      messageId: row.message_id, createdAt: row.created_at, sentAt: row.sent_at, errorCode: row.error_code,
+    }));
   }
 
   failSend(callerKey: string, clientRequestId: string, errorCode: string, sentMessageIds: readonly number[], parts?: number): void {
@@ -1068,9 +1134,17 @@ export class TelegramBotStore {
     conversationId: string | null;
     sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | "photo" | "document"; filename?: string }>;
     now: Date;
+    /** Settles the send's secret-delivery audit row in the same transaction. */
+    secretDelivery?: boolean;
   }): void {
     const at = input.now.toISOString();
     this.transaction(() => {
+      if (input.secretDelivery) {
+        const settled = this.db.query(`UPDATE secret_deliveries SET state='sent', chat_id=?3, message_id=?4, sent_at=?5
+          WHERE caller_key=?1 AND client_request_id=?2 AND state='pending'`)
+          .run(input.callerKey, input.clientRequestId, input.chatId, input.sent[0]?.messageId ?? null, at);
+        if (settled.changes !== 1) throw new Error("the secret delivery audit row is missing");
+      }
       const insert = this.db.query(`
         INSERT OR REPLACE INTO messages (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
         VALUES (?1, ?2, 'out', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)

@@ -146,17 +146,30 @@ const TICKETS_FIFO = `CREATE TRIGGER tickets_fifo AFTER INSERT ON tickets BEGIN
       END`;
 export type CpuSlotLease = { owner: ProcessIdentity; slot: string };
 
+export const DEFAULT_GATE_LOCK_DIRECTORY = "/var/tmp";
+
+/** A configured pool must have the same location in every checkout. */
+export function configuredGateLockDirectory(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const absolute = process.platform === "win32"
+    ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/i.test(value)
+    : path.isAbsolute(value);
+  if (!absolute) throw new Error("LLV_GATE_LOCK_DIR must be an absolute path");
+  return value;
+}
+
 /** A continuation retains its parent's admission only while the kernel
  * proves that exact process still holds the slot. Service handoff preserves
  * this proof even though the worker is reparented to the user manager. */
 export function inheritedCpuSlot(env = process.env): CpuSlotLease | null {
+  const directory = configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR) ?? DEFAULT_GATE_LOCK_DIRECTORY;
   if (process.platform !== "linux") return null;
   try {
     const lease = JSON.parse(env.LLV_GATE_SLOT_LEASE ?? "null") as CpuSlotLease | null;
     if (!lease || typeof lease.slot !== "string" || !path.isAbsolute(lease.slot) || !lease.owner || !Number.isSafeInteger(lease.owner.pid) || lease.owner.pid < 1) return null;
     // The cap applies to new admissions. This slot is already counted.
     if (!/^llv-heavy-gate\.slot[1-9]\d*\.lock$/.test(path.basename(lease.slot))
-      || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(env.LLV_GATE_LOCK_DIR ?? "/var/tmp")) return null;
+      || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(directory)) return null;
     const context = signalSandboxContext(env);
     const proc = context?.hostProc ?? "/proc";
     if (cpuOwnerStatus(lease.owner, env) !== "alive") return null;
@@ -172,10 +185,11 @@ export function inheritedCpuSlot(env = process.env): CpuSlotLease | null {
 }
 export function cpuSlotForOwner(owner: ProcessIdentity, env = process.env): CpuSlotLease | null {
   if (process.platform !== "linux") return null;
+  let slot: string;
   try {
-    const slot = fs.readlinkSync(path.join(signalSandboxContext(env)?.hostProc ?? "/proc", String(owner.pid), "fd", "9"));
-    return inheritedCpuSlot({ ...env, LLV_GATE_SLOT_LEASE: JSON.stringify({ owner, slot }) });
+    slot = fs.readlinkSync(path.join(signalSandboxContext(env)?.hostProc ?? "/proc", String(owner.pid), "fd", "9"));
   } catch { return null; }
+  return inheritedCpuSlot({ ...env, LLV_GATE_SLOT_LEASE: JSON.stringify({ owner, slot }) });
 }
 
 const homeSymbol = Symbol.for("delegatus.cpuAdmission.home");
@@ -208,17 +222,20 @@ export function machineHome(): string {
 /** Shared by the live Viewer and gate-slot, including children with
  * sandboxed HOME. Every other instance passes its state directory and keeps
  * its own queue there (cpuAdmissionScope.ts). */
-export function cpuAdmissionFile(isolatedStateDir?: string | null): string {
-  if (!process.env.LLV_GATE_LOCK_DIR && isolatedStateDir) return path.join(isolatedStateDir, "cpu-gate", "admission.sqlite");
-  if (!process.env.LLV_GATE_LOCK_DIR && /\.test\.[cm]?[jt]sx?$/.test(process.argv[1] ?? "")) {
+export function cpuAdmissionFile(isolatedStateDir?: string | null, env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const directory = configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR);
+  // Use the same filesystem traversal as the shell, including symlinks.
+  if (directory) return `${directory}${path.sep}admission.sqlite`;
+  if (isolatedStateDir) return path.join(isolatedStateDir, "cpu-gate", "admission.sqlite");
+  if (/\.test\.[cm]?[jt]sx?$/.test(process.argv[1] ?? "")) {
     // Bun's test process names its first file as argv[1]. Gate helpers name
     // their own script, so the outer heavy command still shares the machine queue.
-    if (!process.env.LLV_STATE_DIR) throw new Error("Test CPU admission requires an isolated LLV_STATE_DIR or LLV_GATE_LOCK_DIR");
-    return path.join(process.env.LLV_STATE_DIR, "cpu-gate", "admission.sqlite");
+    if (!env.LLV_STATE_DIR) throw new Error("Test CPU admission requires an isolated LLV_STATE_DIR or LLV_GATE_LOCK_DIR");
+    return path.join(env.LLV_STATE_DIR, "cpu-gate", "admission.sqlite");
   }
   // The passwd home is stable when agent/test commands sandbox HOME. It is
   // mounted writable into the Viewer image; /var/tmp there is read-only.
-  return path.join(process.env.LLV_GATE_LOCK_DIR || path.join(machineHome(), ".cache", "delegatus-cpu"), "admission.sqlite");
+  return path.join(machineHome(), ".cache", "delegatus-cpu", "admission.sqlite");
 }
 
 /** Admission is committed under SQLite's writer lock, before a caller starts.

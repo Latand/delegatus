@@ -218,7 +218,7 @@ import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
 import { seatTickFenceDetail, seatTickReportedFence } from "@/lib/monitor/seatTickFence";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import type { SeatTickProjectState } from "@/lib/monitor/types";
-import { authorizedManagerSeats, type ManagerAuthoritySources } from "@/lib/orchestrator/authority";
+import { authorizedManagerSeats, rotationSuccessorOf, type ManagerAuthoritySources, type RotationRecord } from "@/lib/orchestrator/authority";
 import { deputiesForSeatIn, productionDeputyPrincipal, readDeputies, spawnParentForCaller } from "@/lib/orchestrator/deputies";
 import { beginSeatDeployment, forgetSeatDeploymentRequest, recordSeatDeployment, seatDeploymentForRequestKey, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import { activeDrain } from "@/lib/selfUpdate/drain";
@@ -227,7 +227,7 @@ import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
@@ -1139,6 +1139,9 @@ export interface ViewerMcpDomainDependencies {
       Optional so partial harnesses fall back to the production resolver. */
   authorizedSeats?(): ReturnType<typeof authorizedManagerSeats>;
   unconfirmedDeliveryRegistry?(): AgentRegistry;
+  /** The rotation record a successor seat's inherited acknowledgement is
+      resolved from. Optional: production reads the seat store. */
+  rotationRecord?(resolve: (conversationId: string) => string): RotationRecord | null;
   /** Resolves a seat identity through the registry's alias chain (#1168), so a
       directive settles the ask of a seat the log recorded under a pre-migration
       id. The attention projection resolves the recorded seat the same way, and
@@ -2911,8 +2914,12 @@ function inferredPipelineSource(dependencies: ViewerMcpDomainDependencies): stri
     ? lookup.conversation(authority.conversationId as `conversation_${string}`) : null;
   const generations = conversation?.generations.filter(row => row.path === receipt?.artifactPath) ?? [];
   const current = conversation?.generations.at(-1);
-  const entries = receipt?.key ? Object.values(snapshot.entries).filter(row => row.artifactPath === receipt.artifactPath
-    && row.key.engine === receipt.key!.engine && row.key.sessionId === receipt.key!.sessionId) : [];
+  // Keep the cardinality check, including duplicate entries. Enumerating the
+  // snapshot here would decode every archived entry on each admission check.
+  const entries = receipt?.key && receipt.artifactPath
+    ? registryRowsMatching(snapshot, "entries", "artifactPath", receipt.artifactPath).filter(row =>
+      row.artifactPath === receipt.artifactPath && row.key.engine === receipt.key!.engine && row.key.sessionId === receipt.key!.sessionId)
+    : [];
   if (!receipt || !conversation || !receipt.conversationId || lookup.canonicalConversationId(receipt.conversationId) !== conversation.id
     || entries.length !== 1 || conversation.engine !== receipt.key?.engine
     || generations.length !== 1 || !generations[0]?.path || !current?.path || current.archivedAt) {
@@ -6610,6 +6617,7 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
     clientRequestId: requestId(args),
     chat: required(args, "chat"),
     document: args.document,
+    ...(args.operatorOrder !== undefined ? { operatorOrder: args.operatorOrder } : {}),
     ...(args.format === "html" || args.format === "plain" ? { format: args.format } : {}),
     ...(typeof args.replyToMessageId === "number" ? { replyToMessageId: args.replyToMessageId } : {}),
     ...(typeof args.topicId === "number" ? { topicId: args.topicId } : {}),
@@ -9048,14 +9056,24 @@ function unconfirmedDeliveryActor(
   const authority = runWithMcpCallerResolution(() => authorityOf(dependencies));
   if (authority.kind === "root" && !hasWorkspaceExecution()) return { kind: "operator", conversationId: authority.conversationId };
   if (authority.kind === "worker") {
-    const caller = registry.withConversationAliases(resolve => ({
-      id: resolve(authority.conversationId), target: resolve(conversationId),
-    }));
-    if (caller.id === caller.target && (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(registry), caller.id))
-      .some(seat => seat.conversationId === caller.id))
+    /* The recipient seat itself, or (16.12) the seat a rotation designated in
+       its place: a rotated-out conversation is read by nobody, so its
+       unconfirmed deliveries pass to the successor the rotation record names.
+       The record decides who that is; the caller names only the target. */
+    const caller = registry.withConversationAliases(resolve => {
+      const id = resolve(authority.conversationId);
+      const target = resolve(conversationId);
+      const record = id === target ? null : (dependencies.rotationRecord ?? rotationRecordOrUnknown)(resolve);
+      return { id, target, successor: record ? rotationSuccessorOf(target, record) : null };
+    });
+    const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(registry), caller.id))
+      .find(candidate => candidate.conversationId === caller.id);
+    if (seat && caller.id === caller.target) return { kind: "seat", conversationId: caller.id };
+    if (seat?.project && caller.successor?.conversationId === caller.id
+      && canonicalOrchestratorProject(seat.project) === canonicalOrchestratorProject(caller.successor.project))
       return { kind: "seat", conversationId: caller.id };
   }
-  throw new McpToolRefusal("only the installation owner or the recipient seat may acknowledge an unconfirmed delivery",
+  throw new McpToolRefusal("only the installation owner, the recipient seat or the seat a rotation designated in its place may acknowledge an unconfirmed delivery",
     { code: "DISMISS_NOT_PERMITTED", status: 403, retryable: false });
 }
 

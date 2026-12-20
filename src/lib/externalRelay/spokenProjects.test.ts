@@ -68,6 +68,12 @@ test("a leading word fits every project it heads, so the caller asks", () => {
   expect(spokenProjectMatches("Атлас Докс", twins, new Set(["repo-a", "repo-b"]))).toEqual(["repo-b"]);
 });
 
+test("whole-name fallback rejects unsupported words instead of dropping them", () => {
+  expect(spokenProjectMatches("AtlasCompose 报告已就绪", projects, all, { wholeName: true })).toEqual([]);
+  expect(spokenProjectMatches("Атлас 报告", projects, all, { wholeName: true })).toEqual([]);
+  expect(spokenProjectMatches("AtlasCompose", projects, all, { wholeName: true })).toEqual(["repo-atlas"]);
+});
+
 test("mentions and links say nothing", () => {
   expect(messageWords("@Relay_bot https://example.invalid/atlas Атлас")).toEqual([spokenForm("Атлас")]);
 });

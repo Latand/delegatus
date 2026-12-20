@@ -269,6 +269,7 @@ test("liveOnly keeps live and starting hosts, excludes stale hosts, and includeG
   }]));
   const bindings = viewerMcpBindings(undefined, undefined, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" }),
     callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }),
     livenessSources: () => ({
       now: () => now,
@@ -280,11 +281,13 @@ test("liveOnly keeps live and starting hosts, excludes stale hosts, and includeG
   } as never);
   const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
   const live = await service.callTool("agent_activity", { clientRequestId: "mixed-live", liveOnly: true, limit: 200 }) as any;
+  expect(live.ok === true, live.error).toBe(true);
   expect(live.count).toBe(11);
   expect(live.excludedGoneCount).toBe(90);
   expect(live.conversations.some((row: any) => row.lifecycle === "starting")).toBe(true);
   files[20]!.activity = "idle";
   const all = await service.callTool("agent_activity", { clientRequestId: "mixed-history", liveOnly: true, includeGone: true, limit: 200, full: true }) as any;
+  expect(all.ok === true, all.error).toBe(true);
   expect(all.count).toBe(101);
   expect(all.conversations.some((row: any) => row.conversationId === "conversation-20")).toBe(true);
 });
@@ -350,6 +353,7 @@ test("expired unhosted busy transcripts leave liveOnly while starting launches s
   }));
   const service = createMcpToolService(viewerMcpBindings(undefined, undefined, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" }),
     callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }),
     livenessSources: () => ({
       now: () => now,
@@ -367,10 +371,12 @@ test("expired unhosted busy transcripts leave liveOnly while starting launches s
     }), refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
   } as never), new MemoryMcpReceiptStore());
   const live = await service.callTool("agent_activity", { clientRequestId: "orphans-live", liveOnly: true, limit: 200, full: true }) as any;
+  expect(live.ok === true, live.error).toBe(true);
   expect(live.count).toBe(2);
   expect(live.excludedGoneCount).toBe(100);
   expect(live.conversations.some((row: any) => row.host.state === "alive")).toBe(true);
   const all = await service.callTool("agent_activity", { clientRequestId: "orphans-all", liveOnly: true, includeGone: true, limit: 200, full: true }) as any;
+  expect(all.ok === true, all.error).toBe(true);
   expect(all.count).toBe(102);
 });
 
@@ -389,6 +395,7 @@ test("multibyte titles and paths obey service byte budgets and paginate without 
     },
   } as never, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" }),
     callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }),
     livenessSources: () => ({
       now: () => now, probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
@@ -402,7 +409,7 @@ test("multibyte titles and paths obey service byte budgets and paginate without 
     const ids: string[] = [];
     for (let page = 0; page < 20; page++) {
       const answer = await service.callTool(tool, { clientRequestId: `unicode-${tool}-${page}`, ...(cursor ? { cursor } : {}) }) as any;
-      expect(answer.ok).toBe(true);
+      expect(answer.ok === true, answer.error).toBe(true);
       console.log(`${tool} multibyte page ${page}: ${Buffer.byteLength(JSON.stringify(answer))} bytes`);
       if (process.env.MCP_SIZE_BASELINE) break;
       expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);

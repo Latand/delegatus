@@ -44,9 +44,13 @@ for (const pool of [false, true]) {
     f.h.ports.resolveProjectSpawn = () => f.now() >= due * 1_000 + 60_000
       ? { kind: "available", account: { engine: "claude", accountId: LIMITED_ACCOUNT, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
       : { kind: "exhausted", resetsAt: due, allowedAccountIds: pool ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT] };
-    while (f.now() < due * 1_000 + 120_000) { f.advance(30_000); await tickPipelines([], f.h.ports); }
+    const resumeAt = due * 1_000 + 60_000;
+    for (const at of [f.now() + 30_000, resumeAt - 60_000, resumeAt - 1, resumeAt, resumeAt + 30_000, resumeAt + 60_000]) {
+      if (at <= f.now()) continue;
+      f.advance(at - f.now());
+      await tickPipelines([], f.h.ports);
+      if (at < resumeAt) expect(f.h.spawnInputs).toHaveLength(1);
+    }
     expect(f.h.spawnInputs).toHaveLength(2);
-    // Several hundred controller passes cover the full reset window; let them
-    // finish before the next fixture replaces their shared isolated store.
   }, 60_000);
 }
