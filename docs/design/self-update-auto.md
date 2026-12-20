@@ -175,12 +175,23 @@ under the state directory, `/proc`, and anonymous GitHub reads.
 
 ### 1.1 The target
 
-The target is the tip the check found, and only when the relation is `behind`
-(the installed revision is an ancestor of the tip). `diverged` and `ahead` are
-left alone (§8). The automatic path never walks back to an older green commit
-when the tip is not green. The next merge on top gets a verdict of its own,
-and with `strict` protection its pull request's checks ran on a tree that
-already contains the earlier commit.
+The target is the newest revision of the tracked branch that is green under
+this section's policy, found by the check while automatic updates are on, and
+only when the relation is `behind` (the installed revision is an ancestor of
+the tip). `diverged` and `ahead` are left alone (§8).
+
+Until 2026-11-22 the automatic path never walked back to an older green
+commit when the tip was not green, so one red merge stopped every update. The
+owner asked for the newest commit whose CI passed instead. The check now walks
+first-parent revisions from the tip back, at most `GREEN_SCAN_LIMIT` (8), and
+judges each through the persisted verdicts of §4 (`autoGreen`): red, pending
+and not-yet-due revisions are skipped, a verdict GitHub could not give stops
+the walk, and a revision that would drop installed history is never reached.
+The result is `autoTarget` in the check slice (`src/lib/selfUpdate/checkState.ts`);
+with none green there is no target, nothing is held, and the switch stays on.
+A managed install additionally requires the target's artifact evidence. The
+Update button uses the same walk under its own required-check policy
+(`self-update.md`), so the two can offer different revisions.
 
 ### Exact post-merge runtime evidence
 

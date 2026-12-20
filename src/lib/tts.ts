@@ -2,6 +2,21 @@ import { redactSecrets } from "@/lib/review";
 
 const INDENTED_CODE_BLOCK = /(?:^|\n)(?:(?: {4}|\t)[^\n]*(?:\n|$))+/g;
 
+/**
+ * The read-aloud providers on offer, in menu order, with their display names.
+ * The speech routes accept exactly these ids, and `ttsBackendInfo` lists one
+ * option for each. Fish Audio was taken off on 2026-12-11 when its free period
+ * ended; a choice saved for it reads as no choice.
+ */
+const TTS_PROVIDER_NAMES = { openai: "OpenAI", elevenlabs: "ElevenLabs", soniox: "Soniox" } as const;
+export type TtsBackend = keyof typeof TTS_PROVIDER_NAMES;
+export const TTS_BACKENDS = Object.keys(TTS_PROVIDER_NAMES) as readonly TtsBackend[];
+
+/** Display name of a read-aloud provider; an unknown id is shown as it came. */
+export function ttsProviderName(id: string): string {
+  return Object.hasOwn(TTS_PROVIDER_NAMES, id) ? TTS_PROVIDER_NAMES[id as TtsBackend] : id;
+}
+
 /** Per-request ceiling: one synthesis chunk never exceeds this. */
 export const MAX_TTS_TEXT_LENGTH = 4000;
 
@@ -59,5 +74,5 @@ export function spokenAnswerText(markdown: string): string {
 
 /** Providers decoded as streamed 24 kHz signed little-endian PCM. */
 export function isPcmTtsBackend(id: string | undefined): boolean {
-  return id === "openai" || id === "soniox" || id === "fishaudio" || id === "elevenlabs";
+  return id === "openai" || id === "soniox" || id === "elevenlabs";
 }

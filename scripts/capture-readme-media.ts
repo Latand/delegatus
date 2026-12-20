@@ -508,6 +508,7 @@ export function buildCaptureEnvironment(root: string, source = process.env): Nod
     /* A stub that exits, so nothing the page triggers reaches a real engine. */
     LLV_CODEX_BINARY: path.join(root, "bin", "codex"),
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     /* The seat-tick monitor sweeps once as the server boots and again every
        few minutes. The demo seat's conversation is not in the agent registry,
