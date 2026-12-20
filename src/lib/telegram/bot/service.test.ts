@@ -283,6 +283,21 @@ test("allowlist refusal: unknown chat, no alias, not allowed, left chat — and 
   expect(service.listChats().chats.map((chat) => chat.chat)).not.toContain("old-project");
 });
 
+test("posting switched on with no alias is enough: the chat gets one and agents send by it and by id", async () => {
+  await connectWithChats([joined(TEAM, 1)]);
+  const status = service.setChat(String(TEAM.id), "", true);
+  expect(status.chats).toEqual([expect.objectContaining({ chatId: String(TEAM.id), alias: "team-reports", postAllowed: true, postable: true })]);
+  transport.script("sendMessage", ok({ message_id: 90, date: T0 + 100 }));
+  transport.script("sendMessage", ok({ message_id: 91, date: T0 + 100 }));
+  const send = (chat: string) => service.send({ conversationId: "conversation_writer", clientRequestId: `auto-${chat}`, chat, text: "hello" });
+  expect(await send("team-reports")).toMatchObject({ chat: "team-reports", chatId: String(TEAM.id) });
+  expect(await send(String(TEAM.id))).toMatchObject({ chatId: String(TEAM.id) });
+  expect(service.listChats().chats).toEqual([expect.objectContaining({ chat: "team-reports", postAllowed: true, postRefusal: null })]);
+  /* Clearing the name while posting is on keeps posting on. */
+  const cleared = service.setChat(String(TEAM.id), "", true);
+  expect(cleared.chats[0]).toMatchObject({ alias: "team-reports", postAllowed: true, postable: true });
+});
+
 test("with no bot connected the reads answer honestly and the send is refused", async () => {
   expect(service.listChats()).toMatchObject({ bot: { connected: false }, chats: [], note: expect.stringContaining("Telegram") });
   expect(service.listChats().limits).toHaveLength(3);
