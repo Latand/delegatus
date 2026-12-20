@@ -155,12 +155,12 @@ describe("discovery", () => {
     const resource = await protectedResourceMetadata(request("/.well-known/oauth-protected-resource/api/observer/mcp")).json();
     const server = await authorizationServerMetadata(request("/.well-known/oauth-authorization-server")).json();
     expect(performance.now() - started).toBeLessThan(1000);
-    expect(resource).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["delegatus.read", "delegatus.manage"] });
+    expect(resource).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["delegatus.read", "delegatus.act"] });
     expect(server).toMatchObject({
       issuer: ORIGIN, authorization_endpoint: `${ORIGIN}/oauth/authorize`, token_endpoint: `${ORIGIN}/oauth/token`,
       registration_endpoint: `${ORIGIN}/oauth/register`, revocation_endpoint: `${ORIGIN}/oauth/revoke`,
       code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
-      client_id_metadata_document_supported: true, scopes_supported: ["delegatus.read", "delegatus.manage", "offline_access"],
+      client_id_metadata_document_supported: true, scopes_supported: ["delegatus.read", "delegatus.act", "delegatus.manage", "offline_access"],
     });
   });
 
@@ -182,7 +182,7 @@ describe("discovery", () => {
     if (verdict.ok) return;
     expect(verdict.response.status).toBe(401);
     expect(verdict.response.headers.get("www-authenticate"))
-      .toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/observer/mcp", scope="delegatus.read delegatus.manage"`);
+      .toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/observer/mcp", scope="delegatus.read delegatus.act"`);
   });
 });
 
@@ -374,6 +374,8 @@ describe("authorization code flow", () => {
   test("scope: no scope means read, management carries read, unknown scopes are refused", () => {
     expect(grantedScope(undefined)).toBe("delegatus.read");
     expect(grantedScope("offline_access")).toBe("delegatus.read offline_access");
+    expect(grantedScope("delegatus.act offline_access")).toBe("delegatus.read delegatus.act offline_access");
+    expect(grantedScope("delegatus.act delegatus.manage")).toBeNull();
     expect(grantedScope("delegatus.manage offline_access")).toBe("delegatus.read delegatus.manage offline_access");
     expect(grantedScope("delegatus.read admin")).toBeNull();
   });

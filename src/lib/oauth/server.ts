@@ -11,7 +11,7 @@ import { existingTeamStore, type TeamStore } from "@/lib/team/store";
 import { OAuthClientError, registerClient, resolveClient, storedClient } from "./clients";
 import {
   ACCESS_TOKEN_MS, AUTHORIZATION_CODE_MS, GRANT_ABSOLUTE_MS, OAUTH_AUTHORIZE_PATH, OAUTH_REGISTER_PATH, OAUTH_REVOKE_PATH, OAUTH_TOKEN_PATH,
-  MANAGE_SCOPE, OBSERVER_SCOPE, REFRESH_IDLE_MS, REQUESTED_SCOPE, SUPPORTED_SCOPES, grantedScope, scopeIncludes, matchingRedirectUri, oauthNotFound, oauthOrigin, observerResource, protectedResourceMetadataUrl,
+  ACT_SCOPE, MANAGE_SCOPE, OBSERVER_SCOPE, REFRESH_IDLE_MS, REQUESTED_SCOPE, SUPPORTED_SCOPES, grantedScope, scopeIncludes, matchingRedirectUri, oauthNotFound, oauthOrigin, observerResource, protectedResourceMetadataUrl,
   withOAuthCors,
 } from "./config";
 import { CONSENT_HEADERS, consentLocale, consentPage, errorPage, type ConsentLocale } from "./consentPage";
@@ -100,7 +100,7 @@ export function protectedResourceMetadata(request: Request): Response {
   return withOAuthCors(Response.json({
     resource: observerResource(origin),
     authorization_servers: [origin],
-    scopes_supported: [OBSERVER_SCOPE, MANAGE_SCOPE],
+    scopes_supported: [OBSERVER_SCOPE, ACT_SCOPE],
     bearer_methods_supported: ["header"],
     resource_name: "Delegatus",
   }, { headers: { "cache-control": "public, max-age=300" } }));
@@ -234,7 +234,8 @@ async function renderConsent(request: NextRequest, store: TeamStore, session: Li
   };
   const redirect = new URL(checked.redirectUri);
   return htmlAnswer(consentPage({ locale, clientName: check.clientName, clientHost: check.clientHost, redirectTarget: `${redirect.protocol}//${redirect.host}`,
-    memberName: session.member.name, owner: session.member.role === "owner", manage: scopeIncludes(checked.scope, MANAGE_SCOPE), fields }));
+    memberName: session.member.name, owner: session.member.role === "owner", manage: scopeIncludes(checked.scope, MANAGE_SCOPE),
+    act: scopeIncludes(checked.scope, ACT_SCOPE), fields }));
 }
 
 export async function authorizePost(request: NextRequest): Promise<Response> {
