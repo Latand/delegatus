@@ -41,7 +41,8 @@ async function publicationFixtureExec(...args: Parameters<typeof realExec>) {
   if (command !== "gh") return realExec(...args);
   const unavailable = { code: 1, stdout: "", stderr: "fixture pull request service unavailable" };
   if (argv[0] !== "pr" || !["list", "view"].includes(argv[1]!)
-    || !argv.includes("number,headRefName,baseRefName,state,headRefOid,isCrossRepository")
+    || !argv.some(value => value === "number,headRefName,baseRefName,state,headRefOid,isCrossRepository"
+      || value === "number,headRefName,baseRefName,state,headRefOid,isCrossRepository,body,title")
     || argv[argv.indexOf("--repo") + 1] !== "example/widgets") return unavailable;
   if (argv[1] === "view" && argv[2] !== "17") return unavailable;
   const branch = await realExec("git", ["symbolic-ref", "--short", "HEAD"], cwd, env, options);
@@ -53,7 +54,7 @@ async function publicationFixtureExec(...args: Parameters<typeof realExec>) {
   if (remote.code !== 0) return unavailable;
   const headRefOid = remote.stdout.trim().split(/\s+/)[0];
   if (!headRefOid) return argv[1] === "list" ? { code: 0, stdout: "[]", stderr: "" } : unavailable;
-  const pr = { number: 17, headRefName, headRefOid, baseRefName: "main", state: "OPEN", isCrossRepository: false };
+  const pr = { number: 17, headRefName, headRefOid, baseRefName: "main", state: "OPEN", isCrossRepository: false, body: "", title: "Fixture change" };
   return { code: 0, stdout: JSON.stringify(argv[1] === "list" ? [pr] : pr), stderr: "" };
 }
 
@@ -754,7 +755,8 @@ for (const timing of ["before execution", "during Git verification", "after fina
         savePipelines([h.lane]);
         const ports = { ...h.ports, remoteActionSupported: () => true, pathForConversation: () => null,
           conversationRuntime: () => null, sourcePathAllowed: (file: string) => file === review.agentPath,
-          durableTurnEvidence: async () => ({ turn: "terminal" as const, lastRecordAt: Date.parse(review.report!.at), message: null }),
+          durableTurnEvidence: async () => ({ turn: "terminal" as const, lastRecordAt: Date.parse(review.report!.at),
+            message: { text: review.report!.summary, ts: Date.parse(review.report!.at) } }),
           conversationRegistered: () => false };
         expect((await patchPipeline(h.lane.id, { action: "skip-stage" }, ports)).error).toBeUndefined();
         const admittedRevision = pipelineRevision(h.current());

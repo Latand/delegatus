@@ -204,7 +204,8 @@ test("issue 3066: a repeated diagnosed callback startup failure remains an autom
   h.ports.sleep = forbiddenSleep;
 
   await tickPipelines([], h.ports);
-  expect(scheduled).toEqual([1_000]);
+  // Provisioning requests an immediate pass before the first retry backoff.
+  expect(scheduled).toEqual([0, 1_000]);
   advance(scheduled.at(-1)!);
   await tickPipelines([], h.ports);
 
@@ -217,7 +218,7 @@ test("issue 3066: a repeated diagnosed callback startup failure remains an autom
     expect.objectContaining({ launchId: durable.receipts[1]!.launchId, error: CALLBACK_EXIT }),
   ]);
   expect(pipeline.runs[0]!.attempts[0]!.controllerWait).toMatchObject({ rounds: 2 });
-  expect(scheduled).toEqual([1_000, 2_000]);
+  expect(scheduled).toEqual([0, 1_000, 2_000]);
 });
 
 test.skipIf(!process.env.LLV_CALLBACK_REPLAY_FILE)("callback persisted budget checkpoint", async () => {
@@ -323,7 +324,7 @@ test.each([HOST_UNAVAILABLE, CALLBACK_EXIT, CALLBACK_TIMEOUT, CALLBACK_SIGNAL])(
     error: failure,
     retiredAt: expect.any(String),
   }]);
-  expect(scheduled).toEqual([1_000]);
+  expect(scheduled).toEqual([0, 1_000]);
 
   advance(scheduled.at(-1)!);
   await tickPipelines([], h.ports);
@@ -393,7 +394,7 @@ test.each([
   const parked = loadPipelines()[0]!;
   expect(spawnCalls).toBe(1);
   expect(claims).toEqual([]);
-  expect(scheduled).toEqual([]);
+  expect(scheduled).toEqual([0]);
   expect(parked).toMatchObject({ state: "needs_decision", stateDetail: HOST_UNAVAILABLE });
   expect(parked.runs[0]!.attempts[0]).toMatchObject({
     state: "needs_decision",
@@ -442,18 +443,18 @@ test.each([HOST_UNAVAILABLE, CALLBACK_EXIT, CALLBACK_SIGNAL])("transport retries
     sleep: forbiddenSleep,
   });
 
-  for (let round = 0; round < 40 && loadPipelines()[0]!.state === "running"; round += 1) {
+  for (let round = 0; round < 40 && (round === 0 || loadPipelines()[0]!.state === "running"); round += 1) {
     const scheduledBefore = scheduled.length;
     await tickPipelines([], h.ports);
     if (loadPipelines()[0]!.state === "running") {
-      expect(scheduled.length).toBe(scheduledBefore + 1);
+      expect(scheduled.length).toBe(scheduledBefore + (round === 0 ? 2 : 1));
       advance(scheduled.at(-1)!);
     }
   }
 
   const parked = loadPipelines()[0]!;
-  expect(spawnCalls).toBe(scheduled.length);
-  expect(scheduled).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 57_000]);
+  expect(spawnCalls).toBe(scheduled.length - 1);
+  expect(scheduled).toEqual([0, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 57_000]);
   const deadline = Date.parse(parked.runs[0]!.attempts[0]!.controllerWait!.startedAt) + 600_000;
   expect(dispatchTimes.every(at => at < deadline)).toBe(true);
   expect(parked).toMatchObject({
@@ -789,7 +790,7 @@ test("an unverified first delivery retains its receipt when the stage transcript
   let pipeline = loadPipelines()[0]!;
   expect(spawnCalls).toBe(1);
   expect(probed).toEqual([]);
-  expect(scheduled).toEqual([]);
+  expect(scheduled).toEqual([0]);
   const waiting = pipeline.runs[0]!.attempts.at(-1)!;
   expect(waiting).toMatchObject({ n: 1, state: "needs_decision",
     launchId: "launch-unverified", conversationId: "conversation_unverified" });
@@ -841,7 +842,7 @@ test("an unverified first delivery never sends a second prompt where the stage t
   expect(spawnCalls).toBe(1);
   /* Nothing was claimed, nothing was retired, and no second prompt was made. */
   expect(claims).toEqual([]);
-  expect(scheduled).toEqual([]);
+  expect(scheduled).toEqual([0]);
   expect(parked).toMatchObject({
     state: "needs_decision",
     stateDetail: `${UNVERIFIED_DELIVERY}; original first-message dispatch outcome is unknown; reconcile the original spawn_message_launch-unverified-live operation; original launch retained, no resend`,
@@ -868,7 +869,7 @@ test("a non-transient spawn failure still parks at once (#1750)", async () => {
 
   const parked = loadPipelines()[0]!;
   expect(spawnCalls).toBe(1);
-  expect(scheduled).toEqual([]);
+  expect(scheduled).toEqual([0]);
   expect(parked).toMatchObject({ state: "needs_decision", stateDetail: "stage worktree is not a git repository" });
   expect(parked.runs[0]!.attempts[0]!.controllerWait).toBeUndefined();
 });
@@ -895,7 +896,7 @@ test.each([HOST_UNAVAILABLE, CALLBACK_EXIT])("a failed receipt that settles befo
 
   const parked = loadPipelines()[0]!;
   expect(spawnCalls).toBe(1);
-  expect(scheduled).toEqual([]);
+  expect(scheduled).toEqual([0]);
   expect(parked).toMatchObject({ state: "needs_decision", stateDetail: failure });
   expect(parked.runs[0]!.attempts[0]).toMatchObject({
     state: "needs_decision",
@@ -1132,7 +1133,7 @@ test("a busy-lock wait alone opens on the budget that outlasts a deploy (#1750)"
     scheduleTick: (delayMs: number) => { scheduled.push(delayMs); },
     sleep: forbiddenSleep,
   });
-  for (let round = 0; round < 8 && loadPipelines()[0]!.state === "running"; round += 1) {
+  for (let round = 0; round < 8 && (round === 0 || loadPipelines()[0]!.state === "running"); round += 1) {
     await tickPipelines([], h.ports);
     if (loadPipelines()[0]!.state === "running") advance(scheduled.at(-1)!);
   }
@@ -1152,7 +1153,7 @@ test("a delivery controller between publications keeps the thirty-second budget 
     scheduleTick: (delayMs: number) => { scheduled.push(delayMs); },
     sleep: forbiddenSleep,
   });
-  for (let round = 0; round < 12 && loadPipelines()[0]!.state === "running"; round += 1) {
+  for (let round = 0; round < 12 && (round === 0 || loadPipelines()[0]!.state === "running"); round += 1) {
     await tickPipelines([], h.ports);
     if (loadPipelines()[0]!.state === "running") advance(scheduled.at(-1)!);
   }

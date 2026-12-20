@@ -94,7 +94,7 @@ test("retry-stage starts a fresh producer after a privacy repair identifies unpu
   try {
     const now = Date.parse(f.h.ports.now()) + 1_000;
     f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: {
-      text: JSON.stringify({ status: "fail", blocked: true, blockedReason: "This privacy refusal requires replacing unpublished commit metadata in a fresh attempt." }), ts: now,
+      text: '```json\n{"status":"fail","blocked":true,"blockedReason":"This privacy refusal requires replacing unpublished commit metadata in a fresh attempt."}\n```', ts: now,
     }, lastRecordAt: now });
     f.h.setConversationActive(false);
     await tickPipelines([], f.h.ports);

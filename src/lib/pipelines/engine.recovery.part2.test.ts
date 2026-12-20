@@ -264,6 +264,8 @@ test("a controller awaiting the staged host owner uses bounded observer backoff"
   await tickPipelines([], f.h.ports);
   const first = f.attempt().controllerWait!;
   expect(first).toBeDefined();
+  expect(scheduled.shift()).toBe(0); // immediate provisioning wake
+  expect(scheduled.length).toBeGreaterThan(0);
   expect(scheduled.every((delay) => delay >= 1_000)).toBe(true);
   f.advance(2_000);
   await tickPipelines([], f.h.ports);

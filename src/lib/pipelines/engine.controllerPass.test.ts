@@ -2678,12 +2678,14 @@ test.each(["success", "failure", "pause", "remove", "branch", "owner"] as const)
 test("four linked provisioning lanes leave capacity for a later independent launch", async () => {
   const h = harness();
   const lane = await create(h.ports, BUILD_ONLY as never, { repoDir: "/linked-0" });
-  const linked = [lane, ...Array.from({ length: 3 }, (_, i) => {
+  // Distinct checkout stripes keep the shared repository as the only contention.
+  const { provisioningStripe } = await import("./provisionCheckoutCustody");
+  const linked = Array.from({ length: 4 }, (_, i) => {
     const row = structuredClone(lane);
-    row.id = `linked-${i + 1}`; row.repoDir = `/linked-${i + 1}`; row.delivery = undefined;
+    row.id = `linked-${i}`; row.repoDir = `/linked-${i}`; row.delivery = undefined;
     Object.assign(row, pipelineIdentity(row.id, row.task, row.repoDir));
     return row;
-  })];
+  });
   savePipelines(linked);
   const entered = latch(), release = latch(), linkedLookups = latch(), independentReady = latch();
   let independent: typeof lane | undefined, lookups = 0, linkedCommands = 0, holding = false;
@@ -2713,9 +2715,11 @@ test("four linked provisioning lanes leave capacity for a later independent laun
     await until(tickPipelinesController([], h.ports));
     await until(entered.promise);
     await until(linkedLookups.promise);
-    const created = await createPipelineFromRequest({ task: "Independent lane", spec: "Provision beside a held repository", repoDir: "/independent", stages: BUILD_ONLY as never, publication: "internal" }, h.ports);
-    expect(created.pipeline).toBeDefined();
-    independent = created.pipeline!;
+    const peer = { ...structuredClone(lane), id: "independent", repoDir: "/independent", delivery: undefined,
+      ...pipelineIdentity("independent", lane.task, "/independent") };
+    expect(new Set([...linked, peer].map(row => provisioningStripe(row.worktreeDir))).size).toBe(5);
+    independent = peer;
+    await withPipelineMutation(async (rows, persist) => { rows.push(peer); await persist([peer]); });
     await until(tickPipelinesController([], h.ports));
     await until(independentReady.promise);
     // The running lane's activation enters the attempt window on a following pass; drive a bounded few.
