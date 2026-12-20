@@ -1349,6 +1349,34 @@ test("auto-rotation captions are absent without a failure or an unknown window",
   const { root } = await mount(); await open(root);
   expect(body().querySelector("[data-seat-tick-auto-rotate-window-unknown]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-auto-rotate-compaction]")).toBeNull();
+});
+
+test("the age limit sits beside the threshold, saves with it and restores the default when cleared", async () => {
+  getAnswer = record();
+  getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, maxAgeHours: 6, defaultAgeHours: 6, maxAgeLimit: 168 };
+  const { root } = await mount(); await open(root);
+  const age = () => body().querySelector("[data-seat-tick-auto-rotate-age]") as HTMLInputElement;
+  expect(age().value).toBe("6");
+  type(age(), "12");
+  const stored = record({ changed: true });
+  stored.autoRotate = { ...stored.autoRotate!, enabled: true, maxAgeHours: 12, defaultAgeHours: 6, maxAgeLimit: 168, updatedAt: ago(0) };
+  putAnswers = [{ status: 200, body: stored }];
+  press(save()); await settle(root);
+  expect(puts()[0]!.body).toEqual({ project: PROJECT, autoRotate: { maxAgeHours: 12 } });
+  expect(age().value).toBe("12");
+  type(age(), "");
+  putAnswers = [{ status: 200, body: { ...stored, autoRotate: { ...stored.autoRotate!, maxAgeHours: 6, updatedAt: ago(-1) } } }];
+  press(save()); await settle(root);
+  expect(puts()[1]!.body).toEqual({ project: PROJECT, autoRotate: { maxAgeHours: null } });
+});
+
+test("an answer from an older server without the age fields still renders the default", async () => {
+  getAnswer = record();
+  getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true };
+  const { root } = await mount(); await open(root);
+  expect((body().querySelector("[data-seat-tick-auto-rotate-age]") as HTMLInputElement).value).toBe("6");
+  expect(save()).toBeNull();
 });
 
 /* The block's copy, read as rendered (#2577 UI check): a caption that says what
@@ -1357,12 +1385,16 @@ test("auto-rotation captions are absent without a failure or an unknown window",
 const HH_MM = String.raw`(?:\S+ \S+,? )?\d{2}:\d{2}`;
 for (const [locale, copy] of [
   ["en", {
-    about: "When its context reaches the threshold, the orchestrator is replaced with a fresh one at its next idle moment, with a handoff.",
+    about: "At the context threshold or the age limit, the orchestrator is replaced with a fresh one at its next idle moment, with a handoff.",
+    age: "Rotate after, hours (0 off)",
+    compaction: "Claude compacts at ~367k tokens, so rotation starts at 331k.",
     label: "Rotate when context reaches, %",
     failed: new RegExp(`^The attempt at ${HH_MM} did not replace the orchestrator; the current one keeps working\\. Next try after ${HH_MM}\\.$`),
   }],
   ["uk", {
-    about: "Коли контекст досягає порогу, у першу ж паузу оркестратора замінює новий, з передачею справ.",
+    about: "Коли контекст досягає порогу або минає заданий час, у першу ж паузу оркестратора замінює новий, з передачею справ.",
+    age: "Ротація через, год (0 — вимк.)",
+    compaction: "Claude стискає контекст на ~367 тис. токенів, тож ротація почнеться з 331 тис.",
     label: "Поріг контексту, %",
     failed: new RegExp(`^Спроба о ${HH_MM} не замінила оркестратора, поточний працює далі\\. Наступна — після ${HH_MM}\\.$`),
   }],
@@ -1371,17 +1403,20 @@ for (const [locale, copy] of [
     setLocale(locale);
     try {
       getAnswer = record();
-      getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, thresholdPercent: 60, lastAttempt: {
+      getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, thresholdPercent: 60,
+        compaction: { compactAtTokens: 367_372, rotateAtTokens: 330_634 }, lastAttempt: {
         id: "fixture-attempt", seatEpoch: 1, conversationId: "conversation_fixture", startedAt: ago(5), tokens: 720000, windowTokens: 1000000,
         thresholdPercent: 60, state: "failed", error: "successor launch failed; the predecessor was restored", told: { report: true, card: true }, nextAttemptAt: ago(-55),
       } };
       const { root } = await mount(); await open(root);
       expect(body().querySelector("[data-seat-tick-auto-rotate-about]")?.textContent).toBe(copy.about);
       expect(body().querySelector("[data-seat-tick-auto-rotate-threshold]")?.closest("label")?.textContent).toBe(copy.label);
+      expect(body().querySelector("[data-seat-tick-auto-rotate-age]")?.closest("label")?.textContent).toBe(copy.age);
       const failed = body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent ?? "";
       expect(failed).toMatch(copy.failed);
       expect(failed).not.toContain("successor");
       expect(failed).not.toContain("predecessor");
+      expect(body().querySelector("[data-seat-tick-auto-rotate-compaction]")?.textContent).toBe(copy.compaction);
     } finally { setLocale("en"); }
   });
 }

@@ -511,3 +511,45 @@ test("Codex project selection skips a primary whose aged reading shows the week 
   expect(selectProjectAccount({ ...input, bindings: [codexBinding(RESERVED)] }))
     .toEqual({ kind: "exhausted", resetsAt: weekReset, allowedAccountIds: [RESERVED] });
 });
+
+/* Accounts the operator hid («Сховати»): never chosen for new work, whoever asks. */
+test.each(["claude", "codex"] as const)("a hidden %s account is never the primary, the fallback or the next choice", engine => {
+  const reset = Math.floor(NOW / 1_000) + 3600;
+  const observations = [{ ...observation(RESERVED, 5, reset), engine }, { ...observation(SPARE, 90, reset), engine }];
+  const base = { project: ATLAS, engine, accounts: ACCOUNTS, observations, now: NOW };
+  /* Unbound: the roomier account wins until it is hidden. */
+  expect(selectProjectAccount({ ...base, bindings: [], inactiveIds: [] })).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount({ ...base, bindings: [], inactiveIds: [RESERVED], preferredId: RESERVED }))
+    .toEqual({ kind: "available", accountId: SPARE });
+  /* Bound: a hidden primary hands work to the fallback; a hidden fallback is never reached. */
+  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
+  expect(selectProjectAccount({ ...base, bindings, inactiveIds: [RESERVED] })).toEqual({ kind: "available", accountId: SPARE });
+  const spentPrimary = [{ ...observation(RESERVED, 100, reset), engine }, observations[1]!];
+  expect(selectProjectAccount({ ...base, observations: spentPrimary, bindings, inactiveIds: [SPARE] }))
+    .toEqual({ kind: "exhausted", resetsAt: reset, allowedAccountIds: [RESERVED] });
+  /* Every account hidden: nothing is available, and no hidden id is reported as consulted. */
+  expect(selectProjectAccount({ ...base, bindings: [], inactiveIds: [RESERVED, SPARE] }))
+    .toEqual({ kind: "unavailable", allowedAccountIds: [] });
+});
+
+test.each(["explicit", "fenced"] as const)("a %s choice naming a hidden account is refused as inactive, never substituted", requestedChoice => {
+  const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS, observations: [observation(RESERVED, 5), observation(SPARE, 5)], now: NOW };
+  expect(selectProjectAccount({ ...input, bindings: [], requestedId: SPARE, requestedChoice, inactiveIds: [SPARE] }))
+    .toEqual({ kind: "inactive", accountId: SPARE, allowedAccountIds: [] });
+  expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED), binding(SPARE)], requestedId: SPARE, requestedChoice, requireCapacity: true, inactiveIds: [SPARE] }))
+    .toEqual({ kind: "inactive", accountId: SPARE, allowedAccountIds: [RESERVED, SPARE] });
+  /* Shown again, the same choice is carried out. */
+  expect(selectProjectAccount({ ...input, bindings: [], requestedId: SPARE, requestedChoice, inactiveIds: [] }))
+    .toEqual({ kind: "available", accountId: SPARE });
+});
+
+test("an automatic move onto a hidden account parks the work; placed work on it does not hold", () => {
+  const observations = [observation(RESERVED, 5), observation(SPARE, 5)];
+  const bindings = [binding(RESERVED), binding(SPARE)];
+  expect(admitAutomaticAccountTarget({ project: ATLAS, engine: "claude", targetId: SPARE, observations, bindings, now: NOW, inactiveIds: [SPARE] }))
+    .toEqual({ kind: "inactive", accountId: SPARE, allowedAccountIds: [RESERVED, SPARE] });
+  expect(admitAutomaticAccountTarget({ project: null, engine: "claude", targetId: SPARE, observations, bindings: [], now: NOW, inactiveIds: [SPARE] }).kind)
+    .toBe("inactive");
+  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [SPARE] })).toBe(false);
+  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [] })).toBe(true);
+});
