@@ -82,8 +82,7 @@ test("the handoff index restores capped, ordered waits from existing rows and fo
 type ProvisioningLane = { id: string; createdAt: string; state: string; runs: unknown[]; hiddenAt?: string;
   provisioningJob?: { version: 1; kind: "provision"; status: string; step: string; since: number; deadlineAt: number; retryAt?: number } };
 
-/** A real store with an overdue backlog of finished lanes, which keep a
- * controller obligation until they are archived, beside provisioning lanes. */
+/** The overdue lanes still owe host reaping. */
 async function provisioningBacklog(lanes: ProvisioningLane[], backlogSize: number, base: number) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "provisioning-priority-"));
   const filename = path.join(dir, "state.sqlite");
@@ -182,4 +181,75 @@ test("provisioning priority is capped per pass and skips parked, excluded, hidde
         .filter(row => row.priority === "provisioning" && never.includes(row.row_key))).toEqual([]);
     }
   } finally { fixture.cleanup(); }
+});
+
+test("settled lanes leave the next due pass to a live wait and return only for fresh work", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-schedule-"));
+  const filename = path.join(dir, "state.sqlite");
+  const now = 1_800_000_000_000;
+  const createdAt = "2026-12-18T00:00:00.000Z";
+  const lanes = Array.from({ length: 300 }, (_, i) => ({
+    id: `done-${i}`, createdAt, state: i % 2 ? "closed" : "completed", terminalReap: { settledAt: createdAt },
+    runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", launchId: `launch-${i}`, verdict: { status: "pass" } }] }],
+  }));
+  const options = { collection: "pipelines", schemaVersion: 1, busyMessage: "busy", key: (row: ProvisioningLane) => row.id,
+    decode: (raw: unknown) => raw as ProvisioningLane, clone: (row: ProvisioningLane) => structuredClone(row) };
+  try {
+    initializeStateCollections(filename, [{ ...options, migrationId: "retirements", loadRecords: () =>
+      [...lanes, { id: "waiting", createdAt, state: "running", runs: [] }] }]);
+    const store = new SqliteStateCollection<ProvisioningLane>(filename, options);
+    const db = new Database(filename);
+    try {
+      const queued = () => db.query("SELECT row_key FROM pipeline_tick_work ORDER BY row_key").all();
+      expect(queued()).toHaveLength(301);
+      db.exec("UPDATE pipeline_tick_work SET dirty=0,due_at=1");
+      db.query("UPDATE pipeline_tick_work SET due_at=? WHERE row_key='waiting'").run(now);
+      expect(store.pipelineTickWork(now, [], 4).some(row => row.row_key === "waiting")).toBe(false);
+      const attempt = "$.runs[0].attempts[0]";
+      db.exec(`UPDATE state_rows SET value_json=json_set(value_json,'${attempt}.gitRetiredLaunchId',
+        json_extract(value_json,'${attempt}.launchId')) WHERE collection='pipelines' AND row_key!='waiting'`);
+      // Reproduce the next pass after earlier acknowledgements. A stale
+      // terminal row would otherwise be dirty and yield a place to due work.
+      db.exec("UPDATE pipeline_tick_work SET dirty=0,due_at=1 WHERE row_key!='waiting'");
+      const pass = store.pipelineTickWork(now, [], 4);
+      expect(pass.map(row => row.row_key)).toEqual(["waiting"]);
+      await store.acknowledgePipelineTick(pass[0]!, -1, now + 30_000);
+      expect(db.query("SELECT due_at FROM pipeline_tick_work WHERE row_key='waiting'").get()).toEqual({ due_at: now + 30_000 });
+      const update = (expr: string) => db.exec(`UPDATE state_rows SET value_json=${expr} WHERE collection='pipelines' AND row_key='done-0'`);
+      update("json_set(value_json,'$.pendingReviewFlowCleanup',json_array('flow'))");
+      expect(queued()).toEqual([{ row_key: "done-0" }, { row_key: "waiting" }]);
+      update("json_remove(value_json,'$.pendingReviewFlowCleanup')");
+      expect(queued()).toEqual([{ row_key: "waiting" }]);
+      update(`json_set(value_json,'${attempt}.launchId','replacement')`);
+      expect(queued()).toEqual([{ row_key: "done-0" }, { row_key: "waiting" }]);
+    } finally { db.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("opening a version two controller rebuilds both projections and replaces old triggers", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-upgrade-"));
+  const filename = path.join(dir, "state.sqlite");
+  const open = () => initializeStateCollections(filename, [{ collection: "pipelines", schemaVersion: 1,
+    migrationId: "upgrade", key: (row: { id: string }) => row.id, loadRecords: () => [{
+      id: "done", state: "completed", terminalReap: { settledAt: "2026-12-18T00:00:00.000Z" },
+      runs: [{ stageId: "stage", attempts: [{ n: 1, state: "passed", launchId: "stage", gitRetiredLaunchId: "stage" }] }],
+    }] }]);
+  try {
+    open();
+    const db = new Database(filename);
+    try {
+      db.exec(`UPDATE pipeline_controller_work_meta SET version=2;
+        INSERT INTO pipeline_controller_work VALUES ('stage-git-retirement','done',0);
+        INSERT INTO pipeline_tick_work VALUES ('done',0,1,0,1,0);
+        DROP TRIGGER pipeline_tick_update;
+        CREATE TRIGGER pipeline_tick_update AFTER UPDATE ON state_rows BEGIN SELECT 1; END`);
+      open();
+      const work = () => db.query("SELECT row_key FROM pipeline_tick_work").all();
+      expect(work()).toEqual([]);
+      expect(db.query("SELECT row_key FROM pipeline_controller_work").all()).toEqual([]);
+      db.exec("UPDATE state_rows SET value_json=json_remove(value_json,'$.runs[0].attempts[0].gitRetiredLaunchId') WHERE collection='pipelines'");
+      expect(work()).toEqual([{ row_key: "done" }]);
+      expect(db.query("SELECT kind FROM pipeline_controller_work").all()).toEqual([{ kind: "stage-git-retirement" }]);
+    } finally { db.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

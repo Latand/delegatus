@@ -21,8 +21,12 @@ const predicates = (value: string) => {
     publication: `${at("delivery.active")} = 1 AND ${at("delivery.operation.state")} = 'running'`,
     "pending-publication": `${at("delivery.active")} = 1 AND ${at("delivery.operation.state")} = 'pending'`,
     "closed-launch": `${at("state")} = 'closed' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
+      AND json_extract(attempt.value, '$.closedLaunchSettledId') IS NOT json_extract(attempt.value, '$.launchId')
+      AND json_extract(attempt.value, '$.conversationId') IS NOT NULL
+      AND json_extract(attempt.value, '$.paneId') IS NULL AND json_extract(attempt.value, '$.report') IS NULL
       AND json_extract(attempt.value, '$.state') != 'failed' AND json_extract(attempt.value, '$.verdict') IS NULL`)}`,
     "stage-git-retirement": attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
+      AND json_extract(attempt.value, '$.gitRetiredLaunchId') IS NOT json_extract(attempt.value, '$.launchId')
       AND (json_extract(attempt.value, '$.state') IN ('passed','failed','skipped')
         OR json_extract(${value}, '$.state') IN ('closed','completed'))`),
     "stage-git-failed-launch": `${at("state")} = 'needs_decision' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
@@ -41,7 +45,7 @@ const predicates = (value: string) => {
 export function pipelineControllerObligationSql(value: string): string {
   const hasHost = someAttempt(value, ["conversationId", "agentPath", "paneId"]
     .map(field => `COALESCE(json_extract(attempt.value,'$.${field}'),'')!=''`).join(" OR "));
-  return `CASE WHEN NOT json_valid(${value}) THEN 1 ELSE (
+  return `CASE WHEN NOT json_valid(${value}) THEN 1 ELSE COALESCE((
     json_extract(${value},'$.state') NOT IN ('closed','completed')
     OR json_array_length(${value},'$.unconfirmedHosts')>0
     OR json_extract(${value},'$.provisioningJob') IS NOT NULL
@@ -49,7 +53,7 @@ export function pipelineControllerObligationSql(value: string): string {
       AND json_extract(${value},'$.terminalReap.settledAt') IS NULL
       AND (json_extract(${value},'$.state')='completed' OR ${hasHost}))
     OR (${Object.values(predicates(value)).join(" OR ")})
-  ) END`;
+  ), 0) END`;
 }
 export type PipelineControllerSelection = keyof ReturnType<typeof predicates>;
 
@@ -119,6 +123,12 @@ export function installProvisioningWaitIndex(db: Database, directory: string): b
   return true;
 }
 
+const controllerVersion = 3;
+
+export function pipelineControllerIndexCurrent(db: Database): boolean {
+  return db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version === controllerVersion;
+}
+
 /** Install and backfill under the caller's initialization transaction. Row
     triggers also cover older peers, keyed patches, moves and replacements;
     their candidate flags commit atomically with the authoritative payload. */
@@ -131,19 +141,15 @@ export function installPipelineControllerIndex(db: Database, directory: string):
   // Ordinary collection reads do not need this optional controller projection.
   if (!mayRunStateStartupMutation(directory)) return;
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_controller_work_meta (version INTEGER NOT NULL)");
-  const version = db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version;
-  if (objects.size === 5 && version === 2) return;
-  const installed = objects.size === 5 && version === 2;
+  if (objects.size === 5 && pipelineControllerIndexCurrent(db)) return;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
     kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
     PRIMARY KEY(kind, row_key)
   )`);
-  if (version !== 2) {
-    db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
+  db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
       DROP TRIGGER IF EXISTS pipeline_controller_work_update;
       DROP TRIGGER IF EXISTS pipeline_controller_work_delete;
       DELETE FROM pipeline_controller_work`);
-  }
   db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
   const kinds = (value: string) => `CASE WHEN json_valid(${value}) THEN json_array(${Object.entries(predicates(value))
     .map(([kind, predicate]) => `CASE WHEN (${predicate}) THEN '${kind}' END`).join(", ")}) ELSE '[]' END`;
@@ -164,10 +170,8 @@ export function installPipelineControllerIndex(db: Database, directory: string):
     WHEN OLD.collection = 'pipelines' BEGIN
       DELETE FROM pipeline_controller_work WHERE row_key = OLD.row_key;
     END`);
-  if (!installed) {
-    db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
+  db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
       SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
       WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
-  }
-  db.exec("DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (2)");
+  db.exec(`DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (${controllerVersion})`);
 }
