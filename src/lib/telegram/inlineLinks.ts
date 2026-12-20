@@ -35,14 +35,15 @@ export function* inlineLinks(source: string): Generator<InlineLink> {
 
   const brackets: number[] = [];
   const tokens = /^(?:[ \t>]*>)? {0,3}(?:(`{3,})(?!`)([^`\n]*)$|(~{3,})([^\n]*))|\\[\s\S]|`+|!?\[|\]|\n/gm;
-  const linePrefix = /([ \t]*)(?:(\r?(?=\n|$))|([-+*]|\d{1,9}[.)])([ \t]+|(?=\r?(?:\n|$))))?/y;
+  const linePrefix = /([ \t]*)(?:([-+*]|\d{1,9}[.)])([ \t]+|(?=\r?(?:\n|$))))?/y;
   const thematicBreak = /([*-])(?:[ \t]*\1){2,}[ \t]*(?=\r?(?:\n|$))/y;
   let afterBlankOrCode = true;
   let listIndent = 0;
   const skipIndentedCode = (start: number) => {
     linePrefix.lastIndex = start;
-    const [, leading, blank, bullet, padding] = linePrefix.exec(source)!;
-    if (blank !== undefined) {
+    const [, leading, bullet, padding] = linePrefix.exec(source)!;
+    const first = source[start + leading.length];
+    if (first === undefined || first === "\n" || first === "\r") {
       afterBlankOrCode = true;
       return;
     }
