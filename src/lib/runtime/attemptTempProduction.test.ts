@@ -657,6 +657,15 @@ const emptyScan = () => ({ ownNamespace: null, processes: [] });
 const workPorts = { scan: emptyScan, availableBytes: () => 412e9 };
 const workMode: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
 
+test("a legacy scratch custody reader sees a newly created check ledger", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "scratch-custody-")); roots.push(root); isolateState(root);
+  savePipelines([finishedLane(root, "2035-01-15T00:00:00Z")]);
+  const { recordedRootHeld } = await import("../recordedChecks/store");
+  expect(recordedRootHeld(root)).toBeFalse();
+  await holdFinishedRoot(root);
+  expect(recordedRootHeld(root)).toBeTrue();
+});
+
 test.skipIf(process.platform !== "linux").each(["completed", "closed"] as const)(
   "a %s lane retires unreleased scratch after grace, a missing checkout and a live holder", async terminal => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "scratch-terminal-")); roots.push(root); isolateState(root);
@@ -674,7 +683,7 @@ test.skipIf(process.platform !== "linux").each(["completed", "closed"] as const)
         effectiveRole: lane.stages[0]!.effectiveRole, sessionId: null, agentPath: null, paneId: null, flowId: null,
         startedAt: new Date(start).toISOString(), completedAt: null, input: null, activatedBy: null, output: null, verdict: null, error: null };
       lane.state = "running"; lane.closedAt = null; lane.runs = [{ stageId: "build", attempts: [attempt] }];
-      const other = { ...lane, ...pipelineIdentity("other", lane.task, repo), id: "other", checkoutVerified: true, runs: [] };
+      const other = { ...lane, ...pipelineIdentity("other", lane.task, repo), id: "other", checkoutVerified: true as const, runs: [{ stageId: "build", attempts: [] }] };
       savePipelines([lane, other]);
       expect(tempOwnerForConversation(registry, "conversation_wrong", launchId).pipelineId).toBeNull();
       const access = await materializeOwnedStructuredHostAccess(false, { ...process.env, HOME: root }, null,

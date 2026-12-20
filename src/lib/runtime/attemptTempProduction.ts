@@ -113,9 +113,10 @@ export async function attemptTempAuthority(owner: AttemptTempOwner, _inventory =
       // An absent consumer checkout cannot link into a settled producer.
       // Keep open producers conservative and revoke on return or read error.
       if (attempt && (pipeline.state === "completed" || pipeline.state === "closed")) {
-        const missing = new Set(checkouts.filter(checkoutAbsent));
-        if (missing.size) return { ...authority, checkouts: checkouts.filter(root => !missing.has(root)),
-          isCurrent: () => authority.isCurrent() && [...missing].every(checkoutAbsent) };
+        const missingCheckouts: string[] = [], present: string[] = [];
+        for (const root of checkouts) (checkoutAbsent(root) ? missingCheckouts : present).push(root);
+        if (missingCheckouts.length) return { ...authority, checkouts: present, missingCheckouts,
+          isCurrent: () => authority.isCurrent() && missingCheckouts.every(checkoutAbsent) };
       }
       return { ...authority, ...(checkouts.length ? { checkouts } : {}) };
     }
