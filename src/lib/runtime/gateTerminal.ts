@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { digest, identitySchema, physical, readEnvelope, writeEnvelope, type RecordedSupervisorObligation } from "../recordedChecks/wire";
+import { custodyClock, digest, identitySchema, physical, readEnvelope, writeEnvelope, type RecordedSupervisorObligation } from "../recordedChecks/wire";
 import { commandStatus } from "./ownedCommandProcess";
 import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited } from "./signalSandboxContext";
 

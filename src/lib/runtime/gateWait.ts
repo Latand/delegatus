@@ -76,7 +76,7 @@ function snapshot(log: string, binding: ReturnType<typeof terminalBinding>): Sna
     return { state: result === null ? "finished outcome=unknown" : `finished exit=${result}`,
       code: result ?? 124, tail, evidence, ...(reason ? { reason } : {}), ...(outcome ? { outcome } : {}) };
   }
-  if (binding && (fs.existsSync(serviceReservation(dir)) || fs.existsSync(path.join(dir, "gate-dispatched"))) && !evidence) {
+  if (binding && (exit !== undefined || !ownerAlive) && (fs.existsSync(serviceReservation(dir)) || fs.existsSync(path.join(dir, "gate-dispatched"))) && !evidence) {
     return { state: "awaiting terminal receipt", code: 124, tail, outcome: "unknown",
       reason: "bound gate runner has not recorded its terminal receipt" };
   }

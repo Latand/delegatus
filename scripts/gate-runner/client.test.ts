@@ -53,7 +53,8 @@ test("the client and the wrapper both look for the runner file under the passwd 
   fs.writeFileSync(path.join(bin, "fake-bun"), `#!/bin/bash\ncase "$1:$2" in\n  */cpu-admission.ts:--reuse-slot) exit 75 ;;\n  */cpu-admission.ts:--wait|*/cpu-admission.ts:--claim|*/cpu-admission.ts:--release-slot) exit 0 ;;\n  */gate-runner/client.ts:*) echo started > ${marker}; echo here > "$LLV_GATE_RUNNER_DECISION"; exit 0 ;;\n  */owned-runner.ts:*) echo owned > ${owned}; exit 0 ;;\n  *) exit 0 ;;\nesac\n`, { mode: 0o755 });
   const wrapper = path.join(REPO, "scripts", "gate-slot.sh");
   const run = (terminalBinding?: string) => spawnSync("/bin/bash", [wrapper, "/bin/true"], {
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), LLV_GATE_BUN: path.join(bin, "fake-bun"), DELEGATUS_AGENT_CPU: "off", LLV_GATE_LOCK_DIR: dir, LLV_GATE_POLL_SECONDS: "0", LLV_GATE_TERMINAL_BINDING: terminalBinding } as unknown as NodeJS.ProcessEnv,
+    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), LLV_GATE_BUN: path.join(bin, "fake-bun"), DELEGATUS_AGENT_CPU: "off", LLV_GATE_LOCK_DIR: dir, LLV_GATE_POLL_SECONDS: "0", LLV_GATE_TERMINAL_BINDING: terminalBinding,
+      LLV_GATE_TERMINAL_PHASE_FILE: terminalBinding ? path.join(dir, "gate-phase") : undefined } as unknown as NodeJS.ProcessEnv,
     encoding: "utf8", timeout: 20_000,
   });
   fs.writeFileSync(path.join(home, ".config", "delegatus", "gate-runner.json"), "{}");

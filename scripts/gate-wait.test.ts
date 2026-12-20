@@ -519,7 +519,7 @@ test("the queued custodian and dispatcher have one atomic phase winner", () => {
 
 test("fixture signaling rejects zero, mismatched and stale process identities", () => {
   let delivered = 0;
-  const send = () => { delivered++; };
+  const send = () => { delivered++; return true as const; };
   const current = cpuOwnerIdentity(process.pid);
   expect(signalFixtureIdentity({ ...current, pid: 0 }, "SIGTERM", send)).toBe(false);
   expect(signalFixtureIdentity({ ...current, startIdentity: "mismatched" }, "SIGTERM", send)).toBe(false);
@@ -719,7 +719,7 @@ console.log(JSON.stringify(await held));
       const closed = new Promise<number | null>(resolve => { child.once("close", resolve); child.once("error", () => resolve(-1)); });
       const result = async () => {
         expect(await closed, diagnostic).toBe(0);
-        const answer = JSON.parse(output.trim().split("\n").at(-1)!);
+        const answer: { success: boolean; contentItems: { text: string }[] } = JSON.parse(output.trim().split("\n").at(-1)!);
         expect(answer.success, answer.contentItems[0].text).toBe(true);
         return JSON.parse(answer.contentItems[0].text);
       };
