@@ -400,6 +400,9 @@ function dischargedThrough(input: SeatTickCheckInput, cursor: number | null): nu
  */
 export const AUTO_ROTATE_COOLDOWN_MS = 60 * 60_000;
 export const AUTO_ROTATE_NUDGE_AFTER_MS = 15 * 60_000;
+/** Below a compaction point Claude is known to use, the rotation trigger sits at
+    this share of it, so a seat between ticks still rotates before Claude compacts. */
+export const AUTO_ROTATE_COMPACTION_MARGIN = 0.9;
 
 export function seatTurnProgressing(seat: SeatTickSeatInput): boolean {
   if (seat.turn !== "busy") return false;
