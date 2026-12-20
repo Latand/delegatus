@@ -115,6 +115,10 @@ const validatedSchemaDigests = new Map<string, true>();
 function approvalSealInput(name: string, server: VoiceToolServer, approval: NonNullable<VoiceToolServer["approval"]>, policies: SecretPolicies) {
   return { name, at: approval.at, digest: approval.digest, policies: Object.fromEntries(secretReferences(server).map(ref => [ref, policies[ref] ?? []])) };
 }
+function validProposalScope(actor: VoiceToolServer["proposedBy"]): boolean {
+  return actor.scope === undefined || (actor.kind === "conversation" && !!actor.conversationId
+    && typeof actor.scope === "string" && /^(?:owner|member|conversation):[^\s]{1,200}$/.test(actor.scope));
+}
 async function parseRegistry(input: unknown, directory: string, policies: SecretPolicies): Promise<VoiceToolsRegistry> {
   if (input === null) return emptyRegistry();
   const registry = input as VoiceToolsRegistry;
@@ -128,8 +132,7 @@ async function parseRegistry(input: unknown, directory: string, policies: Secret
     if (!proposal || Object.hasOwn(config, "name") || !Number.isSafeInteger(generation) || generation < 1 || owner !== "installation" || JSON.stringify(audience) !== '["voice"]' || !["pending", "enabled", "disabled", "rejected", "changed"].includes(state)
       || !proposedBy || !["operator", "conversation"].includes(proposedBy.kind) || typeof proposedBy.at !== "string"
       || !(proposedBy.conversationId === null || typeof proposedBy.conversationId === "string")
-      || proposedBy.scope !== undefined && (proposedBy.kind !== "conversation" || !proposedBy.conversationId
-        || typeof proposedBy.scope !== "string" || !/^(?:owner|member|conversation):[^\s]{1,200}$/.test(proposedBy.scope))
+      || !validProposalScope(proposedBy)
       || !selectionSchema.safeParse(tools).success
       || approval !== null && (!approval || approval.by !== "operator" || typeof approval.at !== "string" || typeof approval.digest !== "string")
       || lastDryRun !== null && (!lastDryRun || typeof lastDryRun.at !== "string" || typeof lastDryRun.digest !== "string" || !probeCodes.has(lastDryRun.code)
@@ -280,7 +283,7 @@ export class VoiceToolsStore {
     options: { authorize?: () => void; restrictToCaller?: boolean } = {}): Promise<void> {
     const shape = proposalSchema.safeParse(input);
     const parsed = shape.success ? validProposal(shape.data, path.join(this.directory, "voice-tools-data", shape.data.name)) : null;
-    if (!parsed) return fail("INVALID_PROPOSAL");
+    if (!parsed || !validProposalScope(actor)) return fail("INVALID_PROPOSAL");
     const { name, ...config } = parsed;
     await this.mutate(registry => {
       if (!Object.hasOwn(registry.servers, name) && Object.keys(registry.servers).length >= voiceToolBounds.servers) return fail("REGISTRY_BOUNDS");

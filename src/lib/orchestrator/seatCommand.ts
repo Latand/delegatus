@@ -1537,10 +1537,10 @@ async function runOrchestratorSeatRequest(
   const hold = agentSeatLaunchHold(project, clientRequestId, triggeredBy, admission?.autonomous);
   if (hold) return hold;
   if (admission?.assertAccount) admission.assertAccount(text(rawBody.accountId));
-  /* A seat holds the grant wherever Telegram is set up, whatever its
-     connection reads this minute: the launch repairs a connection that is down
-     or starts without the tool, and the grant brings the tool back later. */
-  const telegramGrant = telegramSetUp();
+  // A fixed member designation cannot select the installation connector.
+  // Message-bound seats retain their separate Telegram bot grant.
+  const workspace = seatWorkspace(project, admission, triggeredBy, incumbent);
+  const telegramGrant = !legatus && (!workspace.principal || workspace.fromMessage) && telegramSetUp();
   /* The first orchestrator of an installation is asked to read the project and
      offer one form. Requested only for a new spawn, with no incumbent, not by an
      agent, and not on an install that predates the guide; the seat store decides
@@ -1552,13 +1552,13 @@ async function runOrchestratorSeatRequest(
     assertOwner: admission?.assertOwner,
     project,
     mandate,
-    ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
+    ...seatWorkspaceInput(workspace),
     roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
     model: resolvedRuntime.value.config.model,
-    telegramGrant: legatus ? false : telegramGrant,
+    telegramGrant,
     ...(firstRun ? { firstRun: true } : {}),
     automaticReplacement: admission?.automaticReplacement,
     promptVersion,
@@ -1645,7 +1645,7 @@ async function runOrchestratorSeatRequest(
     ...Object.fromEntries(spawnFields.flatMap((field) => (rawBody[field] === undefined ? [] : [[field, rawBody[field]]]))),
     ...spawnRuntime,
     role,
-    ...(!legatus && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
+    ...(!legatus && !begun.seat.workspace && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
     roleParams: rawBody.roleParams ?? (legatus ? {} : { mode: "standard" }),
     project,
     cwd,

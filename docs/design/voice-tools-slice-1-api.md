@@ -68,11 +68,11 @@ requires the verified MCP service tag and has only list, status and proposal
 branches. List and status return connector summaries for the verified caller's
 scope. Role-free roots share proposals within their member binding. The paired
 owner's root can also see operator proposals. Delegates see their own proposals.
-Without a matching conversation capability the service can submit a new name
-only and reads disclose no connectors. A successful proposal acknowledges the
-submitted name in `proposed`.
-The paired owner's settings remain the review queue for all proposals. The
-public UI route refuses internal service and agent claims.
+With no conversation capability the service can submit a new name and reads
+return an empty list. A mismatched capability is refused. A successful proposal
+acknowledges the submitted name in `proposed`. The paired owner's settings remain
+the review queue for all proposals. The public UI route refuses internal service
+and agent claims.
 
 ## Persistence and bounds
 

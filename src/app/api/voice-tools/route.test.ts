@@ -117,7 +117,17 @@ test("MCP status and proposal receipts stay within the verified caller's connect
     const unverified = await proposalPOST(request("POST", { action: "status", clientRequestId: "read-unverified",
       conversationId: owner.id }, internalServiceHeaders("mcp")));
     expect(await unverified.json()).toEqual({ version: 1, servers: {} });
-    team.admitConversationMember(owner.id, teammate.id);
+    const store = voiceToolHub().store;
+    const readStatus = store.callerStatus.bind(store);
+    store.callerStatus = async scope => {
+      const result = await readStatus(scope);
+      team.admitConversationMember(owner.id, teammate.id);
+      return result;
+    };
+    const changed = await call(owner, "status");
+    expect(changed.status).toBe(403);
+    expect(await changed.json()).toEqual({ code: "OPERATOR_REQUIRED" });
+    store.callerStatus = readStatus;
     expect(await (await call(owner, "list")).json()).toEqual({ version: 1, servers: {} });
     expect(await (await call(member, "propose", "private_owner")).json()).toEqual({ code: "INVALID_PROPOSAL" });
     expect(await (await call(delegate, "propose", "team_proposal")).json()).toEqual({ code: "INVALID_PROPOSAL" });

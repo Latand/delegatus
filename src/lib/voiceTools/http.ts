@@ -95,7 +95,7 @@ function voiceToolCallerScope(registry: AgentRegistry, conversationId: `conversa
       throw new VoiceToolsError("MEMBER_REQUIRED");
     if (root && !binding.fromMessage) return `member:${binding.memberId}`;
   } else if (root && team) {
-    const owner = team?.owner();
+    const owner = team.owner();
     let pairedOwner: string | undefined;
     try { pairedOwner = ownerReviewDestination().chatId; } catch { /* A conversation without that proof keeps its own scope. */ }
     if (owner?.status === "active" && pairedOwner && owner.telegram?.userId === pairedOwner

@@ -156,10 +156,8 @@ export function emptyLaunchProfile(
     plan: null,
     ...overrides,
     accountSelection: normalizedAccountSelection(overrides.accountSelection),
-    /* Same bound, enforced again on the durable profile: an allowlist can only
-       ever carry servers the Viewer is allowed to grant, and always carries
-       `viewer` (issue #739). */
-    // This also bounds queued and successor profiles copied outside registry admission.
+    // Workspace-bound launches keep only Viewer, including queued and
+    // successor profiles copied outside registry admission.
     mcpServers: grantedMcpServers(overrides.workspace ? null : overrides.mcpServers, policy),
     /* The grant bound is enforced again here: a durable profile can only ever
        carry plugins the Viewer is allowed to grant (issue #687). */

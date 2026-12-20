@@ -32,7 +32,8 @@ import type { Member } from "@/lib/team/contract";
 import { mintSession, MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
-import { setCallerConversationResolverForTests } from "./operatorAuthority";
+import { ensureOperatorSpawnCapability } from "./operatorCapability";
+import { internalServiceHeaders, setCallerConversationResolverForTests } from "./operatorAuthority";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-telegram-spawn-"));
 const previous = { state: process.env.LLV_STATE_DIR, config: process.env.XDG_CONFIG_HOME,
@@ -229,6 +230,29 @@ async function launchWithAgentCapability(engine: "claude" | "codex", capability:
   return { response, receipt: registry.spawnReceiptForClientAttempt(clientAttemptId) };
 }
 
+function seatLaunchDependencies(engine: "claude" | "codex", probe: ReturnType<typeof deferredLaunch>,
+  headers: Record<string, string> = {}): SeatCommandDependencies {
+  return {
+    resolveProject: project => ({ project, displayName: project }),
+    spawn: async (body, _autonomous, admission) => {
+      const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
+        headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json", ...headers },
+        body: JSON.stringify(body) });
+      const response = await executeSpawnRequest(request, dependencies(engine, { ...probe.overrides, workspacePrincipal: admission?.workspace ?? null }));
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    },
+    deliver: async () => ({ ok: true }),
+    conversationTarget: () => null,
+    summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }),
+    launchSettlement: () => ({ kind: "unknown" }),
+    stampRegistryIdentity: () => {},
+    runtimeIdentity: () => ({ engine: null, model: null }),
+    resolvedConversation: () => null,
+    engineReadiness: () => "connected",
+    now: () => new Date().toISOString(),
+  };
+}
+
 test("only the installation owner or its granting seat can attach Telegram on a team install", async () => {
   const originalState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(sandbox, "team-state");
@@ -272,6 +296,18 @@ test("only the installation owner or its granting seat can attach Telegram on a 
         expect(await denied.response.json()).toMatchObject({ error: "telegram MCP requires the installation owner's grant" });
         expect(denied.receipt).toBeNull();
       }
+      const memberSeatProbe = deferredLaunch("claude", null);
+      const memberSeat = await executeOrchestratorSeatRequest({
+        project: projectForCwd(cwd), clientRequestId: "team-seat-launch", mandate: "Inspect the project",
+        engine: "claude", model: defaultModelFor("claude"), cwd,
+      }, seatLaunchDependencies("claude", memberSeatProbe, {
+        ...internalServiceHeaders("orchestrator"), "x-llv-spawn-capability": ensureOperatorSpawnCapability(),
+      }), null, { workspaceMemberId: teammate.id });
+      expect(memberSeat.status).toBe(202);
+      expect(registry.spawnReceiptForClientAttempt("team-seat-launch")?.launchProfile)
+        .toMatchObject({ workspace: { memberId: teammate.id }, mcpServers: ["viewer"] });
+      await Promise.all(memberSeatProbe.work.map(work => work()));
+      expect(memberSeatProbe.evidence).toMatchObject({ reachedEngine: true, tokenPresent: false, telegramDefinition: undefined });
       const worker = seedWorker();
       const workerReceipt = Object.values(registry.readOnlySnapshot().receipts).find(row => row.conversationId === worker)!;
       const capability = registry.rotateSpawnCapabilityForReceipt(workerReceipt.launchId);
@@ -279,7 +315,8 @@ test("only the installation owner or its granting seat can attach Telegram on a 
       expect(delegate.response.status).toBe(400);
       expect(await delegate.response.json()).toMatchObject({ error: "telegram MCP requires an operator-owned orchestrator seat parent" });
       expect(delegate.receipt).toBeNull();
-      const ownerRoot = await launch("claude", null, ["telegram"], {}, "owner-explicit-root", undefined, ownerHeaders);
+      const delayed = deferredLaunch("claude", token);
+      const ownerRoot = await launch("claude", null, ["telegram"], delayed.overrides, "owner-explicit-root", undefined, ownerHeaders);
       expect(ownerRoot.response.status).toBe(202);
       expect(ownerRoot.receipt?.launchProfile.mcpServers).toEqual(["viewer", "telegram"]);
       const ownerProbe = deferredLaunch("claude", token);
@@ -289,13 +326,17 @@ test("only the installation owner or its granting seat can attach Telegram on a 
       await Promise.all(ownerProbe.work.map(work => work()));
       expect(ownerProbe.evidence).toMatchObject({ reachedEngine: true, tokenPresent: true, tokenMatches: true });
       expect(ownerProbe.evidence.telegramDefinition).toBeTruthy();
+      store.updateMember({ ...owner, status: "revoked", revokedAt: at });
+      await Promise.all(delayed.work.map(work => work()));
+      expect(delayed.evidence.reachedEngine).toBe(false);
+      expect(registry.spawnReceiptForClientAttempt("owner-explicit-root")?.state).toBe("failed");
     });
   } finally {
     setCallerConversationResolverForTests(null);
     resetTeamStoreForTests();
     process.env.LLV_STATE_DIR = originalState;
   }
-});
+}, 30_000);
 
 function endedDeputyCapability(seatId: string): string {
   const project = seatProjects.get(seatId);
@@ -357,6 +398,7 @@ function deferredLaunch(engine: "claude" | "codex", token: string | null, codexS
           },
         },
         codex: {
+          readProtocolVersion: () => "0.162.1",
           spawnProcess: (_binary, _args, options) => {
             evidence.reachedEngine = true;
             evidence.tokenPresent = Boolean(options.env?.[TELEGRAM_CONNECTOR_TOKEN_ENV]);
@@ -417,9 +459,10 @@ class CodexProtocolCapture extends EventEmitter {
           }
         }
         if (message.method === "turn/start") { stop(); continue; }
-        const result = message.method === "initialize" ? { userAgent: "codex_cli_rs/0.159.3 (Linux)" }
+        const result = message.method === "initialize" ? { userAgent: "codex_cli_rs/0.162.1 (Linux)" }
           : message.method === "account/read" ? { account: { type: "chatgpt", planType: "pro" } }
           : message.method === "model/list" ? { data: [] }
+          : message.method === "mcpServerStatus/list" ? { data: [{ name: "viewer", tools: { stage_report: {} } }], nextCursor: null }
           : message.method === "config/read" ? { config: { mcp_servers: this.configuredServers } }
           : {};
         this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
@@ -757,24 +800,7 @@ for (const mode of ["off", "sqlite"] as const) test(`the ${mode} seat builder re
   for (const engine of ["claude", "codex"] as const) {
     const probe = deferredLaunch(engine, token);
     const attempt = `seat_${crypto.randomUUID()}`;
-    const seatDependencies: SeatCommandDependencies = {
-      spawn: async (body) => {
-        const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
-          headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
-          body: JSON.stringify(body) });
-        const response = await executeSpawnRequest(request, dependencies(engine, probe.overrides));
-        return { status: response.status, body: await response.json() as Record<string, unknown> };
-      },
-      deliver: async () => ({ ok: true }),
-      conversationTarget: () => null,
-      summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }),
-      launchSettlement: () => ({ kind: "unknown" }),
-      stampRegistryIdentity: () => {},
-      runtimeIdentity: () => ({ engine: null, model: null }),
-      resolvedConversation: () => null,
-      engineReadiness: () => "connected",
-      now: () => new Date().toISOString(),
-    };
+    const seatDependencies = seatLaunchDependencies(engine, probe);
     const result = await executeOrchestratorSeatRequest({
       project: `proj-${engine}-${crypto.randomUUID()}`, mandate: "own test board",
       clientRequestId: attempt, engine, model: defaultModelFor(engine), cwd,
@@ -1209,24 +1235,7 @@ for (const state of ROTATION_STATES) for (const engine of ["claude", "codex"] as
     repairPort(state.restores);
     const probe = deferredLaunch(engine, state.tool ? token : null);
     const attempt = `rotation_${crypto.randomUUID()}`;
-    const seatDependencies: SeatCommandDependencies = {
-      spawn: async (body) => {
-        const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
-          headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
-          body: JSON.stringify(body) });
-        const response = await executeSpawnRequest(request, dependencies(engine, probe.overrides));
-        return { status: response.status, body: await response.json() as Record<string, unknown> };
-      },
-      deliver: async () => ({ ok: true }),
-      conversationTarget: () => null,
-      summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }),
-      launchSettlement: () => ({ kind: "unknown" }),
-      stampRegistryIdentity: () => {},
-      runtimeIdentity: () => ({ engine: null, model: null }),
-      resolvedConversation: () => null,
-      engineReadiness: () => "connected",
-      now: () => new Date().toISOString(),
-    };
+    const seatDependencies = seatLaunchDependencies(engine, probe);
     /* The production rotation entry: the route and the agent tool both call it. */
     const result = await executeOrchestratorRotation({
       project, clientRequestId: attempt, engine, model: defaultModelFor(engine), cwd,
