@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 
 import {
+  SNAKE_ALPHA,
+  SNAKE_BEAD_BOX,
   SNAKE_LENGTH,
   SNAKE_OVERLAP,
-  snakeBeads,
+  snakeKeyframes,
   snakeOpacityAt,
   snakeOutline,
+  snakePieces,
   snakePointAt,
   snakeRestingTransform,
   type SnakeOutline,
@@ -63,7 +66,8 @@ test("the keyframes trace the SVG ring's outline at a constant speed", () => {
 test("every point of the snake lies under the same number of beads, and they read what the layered strokes read", () => {
   for (const [width, height] of TRACKS) {
     const outline = snakeOutline(width, height)!;
-    const beads = snakeBeads(outline);
+    const pieces = snakePieces(outline);
+    const beads = pieces.filter(piece => piece.kind === "bead");
     const body = (SNAKE_LENGTH / 100) * outline.perimeter;
     for (let behind = 0.01; behind < body; behind += 0.07) {
       const over = beads.filter(bead => bead.front <= behind && behind < bead.back);
@@ -71,32 +75,42 @@ test("every point of the snake lies under the same number of beads, and they rea
       const opacity = 1 - over.reduce((left, bead) => left * (1 - bead.opacity), 1);
       expect(Math.abs(opacity - snakeOpacityAt((behind / outline.perimeter) * 100))).toBeLessThanOrEqual(0.06);
     }
-    /* The head reads as the layered strokes' head, about 0.96, and the tail falls to the last layer's 0.08 or below. */
-    const head = 1 - beads.filter(bead => bead.capFront).reduce((left, bead) => left * (1 - bead.opacity), 1);
-    expect(head).toBeGreaterThan(0.95);
-    const tail = 1 - beads.filter(bead => bead.capBack).reduce((left, bead) => left * (1 - bead.opacity), 1);
-    expect(tail).toBeLessThanOrEqual(0.09);
     expect(beads.every(bead => bead.opacity > 0 && bead.opacity < 1)).toBe(true);
+    /* A bead's drawn length is its box scaled along its heading. */
+    for (const bead of beads) expect(bead.scale * SNAKE_BEAD_BOX).toBeCloseTo(bead.back - bead.front, 9);
+    /* The head's cap reads as all the layers' caps stacked, the tail's as the longest layer's alone. */
+    const caps = pieces.filter(piece => piece.kind === "cap");
+    expect(caps.map(cap => [cap.front, cap.scale])).toEqual([[0, 1], [body, 1]]);
+    expect(caps[0]!.opacity).toBeCloseTo(1 - (1 - SNAKE_ALPHA) ** 40, 9);
+    expect(caps[1]!.opacity).toBe(SNAKE_ALPHA);
   }
 });
 
 test("at time 0 the head is SNAKE_LENGTH per cent into the lap, as the dashes' head was", () => {
   for (const [width, height] of TRACKS) {
     const outline = snakeOutline(width, height)!;
-    const beads = snakeBeads(outline);
-    const leading = beads.filter(bead => bead.capFront);
-    expect(leading.length).toBe(SNAKE_OVERLAP);
-    for (const bead of leading) {
-      /* A leading bead's front cap ends one stroke radius past the head. */
-      const front = bead.phase * outline.perimeter + bead.length / 2;
-      expect(front).toBeCloseTo((SNAKE_LENGTH / 100) * outline.perimeter + 1, 6);
-    }
-    /* Each bead rests where its keyframes start it, on the outline. */
-    for (const bead of beads) {
-      const resting = place(snakeRestingTransform(outline, bead));
-      const exact = snakePointAt(outline, bead.phase * outline.perimeter);
+    const pieces = snakePieces(outline);
+    const head = (SNAKE_LENGTH / 100) * outline.perimeter;
+    for (const piece of pieces) {
+      /* Each piece's centre sits as far behind the head as its place in the body says. */
+      expect(piece.phase * outline.perimeter).toBeCloseTo(head - (piece.front + piece.back) / 2, 6);
+      /* It rests where its keyframes start it, on the outline. */
+      const resting = place(snakeRestingTransform(outline, piece));
+      const exact = snakePointAt(outline, piece.phase * outline.perimeter);
       expect(Math.hypot(resting.x - exact.x, resting.y - exact.y)).toBeLessThan(0.01);
     }
+  }
+});
+
+test("a bead's keyframes are the lap's with its length as a scale along its heading; a cap runs the lap's own", () => {
+  const outline = snakeOutline(112, 24)!;
+  const [bead] = snakePieces(outline);
+  const cap = snakePieces(outline).find(piece => piece.kind === "cap")!;
+  expect(snakeKeyframes(outline, cap)).toEqual(outline.keyframes);
+  const frames = snakeKeyframes(outline, bead!);
+  expect(frames.map(frame => frame.offset)).toEqual(outline.keyframes.map(frame => frame.offset));
+  for (const [index, frame] of frames.entries()) {
+    expect(String(frame.transform)).toBe(`${outline.keyframes[index]!.transform} scaleX(${Math.round(bead!.scale * 10000) / 10000})`);
   }
 });
 

@@ -27,7 +27,7 @@ import {
   seatTickStopWord,
   type SeatTickMotion,
 } from "./seatTickStops";
-import { SNAKE_LAP_MS, SNAKE_STROKE, snakeBeads, snakeOutline, snakeRestingTransform } from "./seatTickSnake";
+import { SNAKE_LAP_MS, snakeKeyframes, snakeOutline, snakePieces, snakeRestingTransform } from "./seatTickSnake";
 import { seatTickLocalTime, type SeatTickReading } from "./seatTickView";
 import type { SeatTickSettingsRead } from "./useSeatTickSettings";
 
@@ -163,7 +163,7 @@ const AutonomyRing = memo(function AutonomyRing() {
     return () => observer.disconnect();
   }, []);
   const outline = useMemo(() => (box ? snakeOutline(box.w, box.h) : null), [box]);
-  const beads = useMemo(() => (outline ? snakeBeads(outline) : []), [outline]);
+  const pieces = useMemo(() => (outline ? snakePieces(outline) : []), [outline]);
   /* Started together in one pass, so every bead shares one clock; each keeps
      its place in the lap through a negative delay. */
   useLayoutEffect(() => {
@@ -171,12 +171,12 @@ const AutonomyRing = memo(function AutonomyRing() {
     if (!snake || !outline || still) return;
     const running: Animation[] = [];
     for (const [index, node] of [...snake.children].entries()) {
-      const bead = beads[index];
-      if (!bead || typeof (node as HTMLElement).animate !== "function") continue;
-      running.push((node as HTMLElement).animate(outline.keyframes, { duration: SNAKE_LAP_MS, delay: -bead.phase * SNAKE_LAP_MS, iterations: Infinity, easing: "linear" }));
+      const piece = pieces[index];
+      if (!piece || typeof (node as HTMLElement).animate !== "function") continue;
+      running.push((node as HTMLElement).animate(snakeKeyframes(outline, piece), { duration: SNAKE_LAP_MS, delay: -piece.phase * SNAKE_LAP_MS, iterations: Infinity, easing: "linear" }));
     }
     return () => { for (const animation of running) animation.cancel(); };
-  }, [outline, beads, still]);
+  }, [outline, pieces, still]);
   const rect = box ? { x: 1, y: 1, width: box.w - 2, height: box.h - 2, rx: (box.h - 2) / 2 } : null;
   return (
     <span
@@ -188,17 +188,15 @@ const AutonomyRing = memo(function AutonomyRing() {
     >
       {outline && !still ? (
         <span ref={snakeRef} className="seat-tick-autonomy-snakes">
-          {beads.map((bead, index) => (
+          {pieces.map((piece, index) => (
             <span
               key={index}
               className="seat-tick-autonomy-snake"
+              data-seat-tick-snake-piece={piece.kind}
               style={{
-                width: bead.length,
-                marginLeft: -bead.length / 2,
+                opacity: Number(piece.opacity.toFixed(4)),
                 /* Where the lap puts it at time 0: what shows if no animation runs. */
-                transform: snakeRestingTransform(outline, bead),
-                opacity: Number(bead.opacity.toFixed(4)),
-                borderRadius: `${bead.capBack ? SNAKE_STROKE / 2 : 0}px ${bead.capFront ? SNAKE_STROKE / 2 : 0}px ${bead.capFront ? SNAKE_STROKE / 2 : 0}px ${bead.capBack ? SNAKE_STROKE / 2 : 0}px`,
+                transform: snakeRestingTransform(outline, piece),
               }}
             />
           ))}

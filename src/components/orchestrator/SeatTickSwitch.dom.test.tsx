@@ -45,7 +45,7 @@ const readingOf = seatTickView.seatTickReading;
 mock.module("./seatTickView", () => ({ ...seatTickView, seatTickReading: (...args: Parameters<typeof readingOf>) => { chipRenders += 1; return readingOf(...args); } }));
 
 const { SeatTickChip } = await import("./SeatTickChip");
-const { snakeBeads, snakeOutline } = await import("./seatTickSnake");
+const { snakeKeyframes, snakeOutline, snakePieces } = await import("./seatTickSnake");
 const { resetSeatTickSettingsCacheForTests } = await import("./useSeatTickSettings");
 const { resetMaintainerRoleCacheForTests } = await import("./useMaintainerRole");
 const { setLocale } = await import("@/lib/i18n");
@@ -717,18 +717,21 @@ async function withSnakeHost(run: (started: Array<{ node: Element; keyframes: Ke
   }
 }
 
-test("full autonomy draws the snake as beads moved by transform alone, one lap in four seconds, sharing one head", async () => {
+test("full autonomy draws the snake as pieces moved by transform alone, one lap in four seconds, sharing one head", async () => {
   autonomyOn = true;
   await withSnakeHost(async (started) => {
     await mount();
     expect(control().getAttribute("data-seat-tick-autonomy")).toBe("on");
     const beads = [...control().querySelectorAll(".seat-tick-autonomy-snake")];
-    const expected = snakeBeads(snakeOutline(112, 24)!);
+    const outline = snakeOutline(112, 24)!;
+    const expected = snakePieces(outline);
     expect(beads.length).toBe(expected.length);
+    expect(beads.map(node => node.getAttribute("data-seat-tick-snake-piece"))).toEqual(expected.map(piece => piece.kind));
     expect(started.map(entry => entry.node)).toEqual(beads);
     for (const [index, entry] of started.entries()) {
       /* Nothing but transform is animated, so no frame needs the main thread. */
       expect(entry.keyframes.flatMap(frame => Object.keys(frame)).filter(name => name !== "offset" && name !== "transform")).toEqual([]);
+      expect(entry.keyframes).toEqual(snakeKeyframes(outline, expected[index]!));
       expect(entry.options).toMatchObject({ duration: 4000, iterations: Infinity, easing: "linear" });
       expect(entry.options.delay).toBeCloseTo(-expected[index]!.phase * 4000, 6);
     }

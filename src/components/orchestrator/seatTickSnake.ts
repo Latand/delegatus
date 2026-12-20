@@ -106,22 +106,29 @@ export function snakePointAt(outline: SnakeOutline, distance: number): { x: numb
   return { x: left + radius * Math.sin(turn), y: centre - radius * Math.cos(turn), heading: (turn * 180) / Math.PI };
 }
 
-export interface SnakeBead {
-  /** Pixels behind the head where this bead's body begins and ends, caps aside. */
+/** The box every bead is drawn in, in CSS pixels: whole, and a whole number of
+    device pixels at the common densities (1, 1.25, 1.5, 1.75, 2), so neither
+    its edges nor its centre are snapped to a pixel. Its length on screen comes
+    from a `scaleX` in the transform, which the compositor applies exactly.
+    Beads sized in layout had their fractional ends snapped, and the overlaps
+    that left at every join showed as stripes. */
+export const SNAKE_BEAD_BOX = 8;
+
+export interface SnakePiece {
+  /** A straight piece of the stroke, or a round cap at the head or the tail. */
+  kind: "bead" | "cap";
+  /** Pixels behind the head where this piece begins and ends; a cap's centre is both. */
   front: number;
   back: number;
-  /** The bead's drawn length, its round caps included. */
-  length: number;
   opacity: number;
-  /** A round cap on the leading end (the head), the trailing end (the tail). */
-  capFront: boolean;
-  capBack: boolean;
-  /** Where in the lap this bead's centre is at time 0, from 0 to 1. */
+  /** The horizontal scale of the SNAKE_BEAD_BOX a bead is drawn in; 1 for a cap. */
+  scale: number;
+  /** Where in the lap this piece's centre is at time 0, from 0 to 1. */
   phase: number;
 }
 
 /**
- * The beads that draw the snake on `outline`. The head is SNAKE_LENGTH per
+ * The pieces that draw the snake on `outline`. The head is SNAKE_LENGTH per
  * cent of a lap into the outline at time 0, as the dashes' head was.
  *
  * The snake's body is cut into slots of about SNAKE_STEP_PX. Bead i covers
@@ -129,43 +136,40 @@ export interface SnakeBead {
  * under exactly OVERLAP beads, the first and last included. A bead's
  * transmission is the layered strokes' at its centre to the power 1/OVERLAP,
  * so the stack over a slot multiplies back to the layered value there,
- * smoothed over the beads' length.
+ * smoothed over the beads' length. The round caps the dashes had are two
+ * discs of the stroke's width: at the head, where all the layers' caps
+ * stacked, and at the tail, where only the longest layer's did.
  */
-export function snakeBeads(outline: SnakeOutline): SnakeBead[] {
+export function snakePieces(outline: SnakeOutline): SnakePiece[] {
   const body = (SNAKE_LENGTH / 100) * outline.perimeter;
   const slots = Math.max(SNAKE_OVERLAP, Math.round(body / SNAKE_STEP_PX));
   const step = body / slots;
-  const cap = SNAKE_STROKE / 2;
-  const beads: SnakeBead[] = [];
+  const phaseOf = (behind: number) => ((((body - behind) / outline.perimeter) % 1) + 1) % 1;
+  const pieces: SnakePiece[] = [];
   for (let index = 0; index < slots + SNAKE_OVERLAP - 1; index++) {
     const front = Math.max(0, (index - SNAKE_OVERLAP + 1) * step);
     const back = Math.min(body, (index + 1) * step);
-    const capFront = front === 0;
-    const capBack = back === body;
     const middle = (front + back) / 2;
     const transmission = (1 - snakeOpacityAt((middle / outline.perimeter) * 100)) ** (1 / SNAKE_OVERLAP);
-    /* The drawn centre moves by half of any cap added at one end only. */
-    const centre = middle + ((capBack ? cap : 0) - (capFront ? cap : 0)) / 2;
-    const at = body - centre;
-    beads.push({
-      front,
-      back,
-      length: back - front + (capFront ? cap : 0) + (capBack ? cap : 0),
-      opacity: 1 - transmission,
-      capFront,
-      capBack,
-      phase: (((at / outline.perimeter) % 1) + 1) % 1,
-    });
+    pieces.push({ kind: "bead", front, back, opacity: 1 - transmission, scale: (back - front) / SNAKE_BEAD_BOX, phase: phaseOf(middle) });
   }
-  return beads;
+  pieces.push({ kind: "cap", front: 0, back: 0, opacity: snakeOpacityAt(0), scale: 1, phase: phaseOf(0) });
+  pieces.push({ kind: "cap", front: body, back: body, opacity: SNAKE_ALPHA, scale: 1, phase: phaseOf(body) });
+  return pieces;
 }
 
-/** A bead's transform at time 0, for a host that runs no animation. */
-export function snakeRestingTransform(outline: SnakeOutline, bead: SnakeBead): string {
-  const { x, y, heading } = snakePointAt(outline, bead.phase * outline.perimeter);
-  return `translate(${round(x)}px, ${round(y)}px) rotate(${round(heading)}deg)`;
+/** The keyframes one piece runs: the lap's, with a bead's length as a scale along its heading. */
+export function snakeKeyframes(outline: SnakeOutline, piece: SnakePiece): Keyframe[] {
+  if (piece.kind === "cap") return outline.keyframes;
+  return outline.keyframes.map(frame => ({ ...frame, transform: `${frame.transform} scaleX(${round(piece.scale)})` }));
+}
+
+/** A piece's transform at time 0, for a host that runs no animation. */
+export function snakeRestingTransform(outline: SnakeOutline, piece: SnakePiece): string {
+  const { x, y, heading } = snakePointAt(outline, piece.phase * outline.perimeter);
+  return `translate(${round(x)}px, ${round(y)}px) rotate(${round(heading)}deg)${piece.kind === "bead" ? ` scaleX(${round(piece.scale)})` : ""}`;
 }
 
 function round(value: number): number {
-  return Math.round(value * 1000) / 1000;
+  return Math.round(value * 10000) / 10000;
 }
