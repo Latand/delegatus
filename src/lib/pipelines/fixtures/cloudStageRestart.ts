@@ -148,6 +148,18 @@ if (process.argv[3] === "hold-settings-lock") {
   ports.cloudClient = { ...container.reads, supportsModel: () => true,
     submit: async () => { throw new Error("a restart must never submit again"); },
     hasEnvironment: async () => { throw new Error("an admitted receipt must reuse its account"); } };
+  const fault = process.argv[6];
+  if (fault === "refusal" || fault === "session" || fault === "late") {
+    const { HostedSessionTimeout, HostedEnvironmentOffline } = await import("../cloudHostedErrors");
+    ports.cloudClient.readDiff = async () => {
+      container.calls.exports++;
+      if (fault === "session") throw new HostedSessionTimeout();
+      if (fault === "refusal") throw new Error("export refused");
+      // The held poll had 30 s. The independent export has a much longer budget.
+      await Bun.sleep(31_000);
+      throw new HostedEnvironmentOffline();
+    };
+  }
   for (let pass = 0; pass < Number(process.argv[7] ?? 2); pass++) {
     await tickPipelines([], ports);
     await settlePipelineControllerJobs();

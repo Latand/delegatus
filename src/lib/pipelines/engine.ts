@@ -10779,11 +10779,13 @@ function failedCloudSave(previous: CloudStageAttempt["save"], error: unknown, ta
   completed = previous?.completed): NonNullable<CloudStageAttempt["save"]> {
   const failures = (previous?.failures ?? 0) + 1;
   const offline = error instanceof HostedEnvironmentOffline ? (previous?.offline ?? 0) + 1 : 0;
-  const outage = !offline && error instanceof HostedCloudError && error.category === "unavailable";
+  const outage = error instanceof HostedSessionTimeout || error instanceof HostedCloudError && error.category === "unavailable"
+    || error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError;
+  const refusals = (previous?.refusals ?? 0) + (offline || outage ? 0 : 1);
   return { failures, nextAt: new Date(now + cloudSaveDelay(failures)).toISOString(), ...(completed ? { completed } : {}),
-    ...(offline ? { offline } : {}),
+    ...(offline ? { offline } : {}), ...(refusals ? { refusals } : {}),
     ...(error instanceof HostedHeadChanged ? { headChanged: true as const } : {}),
-    ...(error instanceof HostedHeadChanged || offline >= CLOUD_SAVE_OFFLINE_LIMIT || !offline && !outage && failures >= 5
+    ...(error instanceof HostedHeadChanged || offline >= CLOUD_SAVE_OFFLINE_LIMIT || refusals >= 5
       ? { ended: hardenedRedact(unsavedCloudDiff(taskId, error).message).slice(0, 2000) } : {}) };
 }
 
@@ -10813,6 +10815,7 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
       const observed = await boundedCloudCall(() => { assertCurrent(); return ports.cloudClient!.poll({ taskId: held.taskId!,
         ...(held.thread ? { thread: structuredClone(held.thread) } : {}), environmentId: held.environmentId, branch: held.branch,
         headSha: held.headSha, account, signal: abort.signal, assertCurrent }); }, abort.signal);
+      clearTimeout(timer); // Only the poll uses this deadline. The export has its own.
       await updateCloudTask(id, stage.id, attempt.n, held, current => {
         current.observed = { state: observed.state, at: ports.now() };
         if (observed.state === "pending") current.save = { failures: 0, nextAt: new Date(unixMs(ports.now()) + CLOUD_POLL_MAX_MS).toISOString() };
@@ -10828,7 +10831,7 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
         return true;
       });
     } finally { clearTimeout(timer); }
-  }, async () => controllerPipelineVersionNow(id));
+  }, async () => controllerPipelineVersionNow(id), "cloud-export");
 }
 
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
@@ -11239,7 +11242,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       const recoverNext = runtime === "claude-cloud" && ambiguousSubmission && !cloud.submissionRecovery;
       // An outage while a finished turn's export is outstanding says nothing about the turn.
       const exporting = !!cloud.save?.completed && !cloud.save.ended && !hasCloudDiff(cloud)
-        && (abort.signal.aborted || unavailable && error.category === "unavailable");
+        && (abort.signal.aborted || outage || contended || error instanceof HostedSessionTimeout);
       await checkpoint({ ...cloud, phase: recoverNext ? "submitting" : retry || exporting ? (held ? "polling" : original.phase) : "failed",
         nextPollAt: exporting ? cloud.save!.nextAt : retry ? new Date(unixMs(ports.now()) + (held ? cloudObserveRetryDelay(cloud.failures) : cloudPollDelay(cloud.failures - 1))).toISOString() : cloud.nextPollAt,
         fallbackEligible: !cloud.taskId && !ambiguousSubmission && cloud.submissionUnresolved === false

@@ -1,6 +1,9 @@
-import { expect, test, patchPipeline, realProvisioningRepo, fs, path, savePipelines, LIMITED_ACCOUNT } from "./engine.fixture";
+import { expect, test, patchPipeline, realProvisioningRepo, fs, path, savePipelines, LIMITED_ACCOUNT, pipelineIdentity, tickPipelines, loadPipelines } from "./engine.fixture";
 import { spawnSync } from "node:child_process";
-import { settlePipelineControllerJobs } from "./controllerJobs";
+import { HostedCloudError, HostedSessionTimeout } from "./cloudHostedErrors";
+import { until } from "./fixtures/ownedStageControl";
+import { assignPipelineDelivery } from "./store";
+import { settlePipelineControllerJobs, waitForPipelineControllerJob } from "./controllerJobs";
 import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
 import { CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_SAVE_WINDOW_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
@@ -214,6 +217,64 @@ test("a diff over 2 MB is exported, verified and committed", async () => {
   } finally { await f.cleanup(); }
 }, 120_000);
 
+test("four paused exports leave six running lanes able to poll", async () => {
+  const { h, client } = await fixture({ stages: [builder] as never });
+  await submitted(h);
+  const template = lane();
+  const copies = Array.from({ length: 10 }, (_, index) => {
+    const id = "12345ab" + index;
+    const row = { ...structuredClone(template), id, ...pipelineIdentity(id, template.task, template.repoDir) };
+    if (index < 4) { row.state = "paused"; row.pausedState = "running"; }
+    const cloud = row.runs[0]!.attempts[0]!.cloud!;
+    cloud.taskId = id;
+    cloud.taskUrl = "https://example.com/cloud/" + id;
+    cloud.branch = row.branch;
+    assignPipelineDelivery(row, { ...template.delivery!.target, branch: "refs/heads/" + row.branch }, false, () => null);
+    return row;
+  });
+  const held = copies.slice(0, 4), running = copies.slice(4);
+  const started = new Map(held.map(row => [row.id, Promise.withResolvers<void>()]));
+  const release = new Map(held.map(row => [row.id, Promise.withResolvers<void>()]));
+  const polls = new Set<string>();
+  let lastPoll = Promise.resolve();
+  client.poll = async ({ taskId }) => {
+    if (started.has(taskId)) return { state: "completed", model: null };
+    polls.add(taskId);
+    // Serialize replies so the exercise measures scheduling independently
+    // of competing state commits.
+    const prior = lastPoll;
+    lastPoll = waitForPipelineControllerJob(taskId, "settlement");
+    await prior;
+    return { state: "pending", model: null };
+  };
+  client.readDiff = async ({ taskId }) => {
+    started.get(taskId)!.resolve();
+    await release.get(taskId)!.promise;
+    throw new HostedCloudError("export interrupted", "unavailable");
+  };
+  try {
+    // Admit one at a time so that a concurrent observation write cannot
+    // abort another watcher's setup before it reaches the export.
+    savePipelines([]);
+    for (const row of held) {
+      savePipelines([...loadPipelines(), row]);
+      await tickPipelines([], h.ports);
+      await until(started.get(row.id)!.promise, 10_000);
+    }
+    savePipelines([...loadPipelines(), ...running]);
+    for (let pass = 0; pass < 3; pass++) {
+      await tickPipelines([], h.ports);
+      await Promise.all(running.map(row => waitForPipelineControllerJob(row.id, "settlement")));
+    }
+    expect([...polls].sort()).toEqual(running.map(row => row.id));
+  } finally {
+    for (const row of held) {
+      release.get(row.id)!.resolve();
+      await Promise.all([waitForPipelineControllerJob(row.id, "cloud-export"), waitForPipelineControllerJob(row.id, "settlement")]);
+    }
+  }
+}, 60_000);
+
 test("a paused lane saves the finished turn without advancing and applies it on resume", async () => {
   const f = await builderLane({ status: "inProgress" });
   try {
@@ -339,9 +400,9 @@ test("an export outage that outlasts the window parks with the task named", asyn
 }, 120_000);
 
 /** One controller pass in a new process, as after a Delegatus restart. */
-function restarted(f: Lane, offline: boolean, passes = 2) {
+function restarted(f: Lane, offline: boolean | "late" | "refusal" | "session", passes = 2) {
   const probe = path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts");
-  const child = spawnSync(process.execPath, [probe, lane().id, "held-container", f.h.ports.now(), f.checkout, offline ? "offline" : "online", String(passes)],
+  const child = spawnSync(process.execPath, [probe, lane().id, "held-container", f.h.ports.now(), f.checkout, typeof offline === "string" ? offline : offline ? "offline" : "online", String(passes)],
     { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
   expect({ status: child.status, error: child.stderr }).toMatchObject({ status: 0 });
   return JSON.parse(child.stdout) as { state: string; exports: number };
@@ -391,6 +452,51 @@ test("the offline give-up count survives restarts", async () => {
     }
     expect(attempt().cloud?.save?.ended).toContain(CONTAINER_TASK);
     expect(restarted(f, true)).toEqual({ state: "needs_decision", exports: 0 });
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test.each(["refusal", "session"] as const)("outage backoff does not spend the refusal budget across restart (%s)", async mode => {
+  const f = await builderLane();
+  try {
+    f.h.ports.cloudClient!.readDiff = async () => {
+      if (mode === "session") throw new HostedSessionTimeout();
+      throw new HostedCloudError("outage", "unavailable");
+    };
+    for (let i = 0; i < 4; i++) await stepAfter(f, 600_000);
+    expect(attempt().cloud?.save?.failures).toBe(4);
+    f.h.advanceWallClock(600_000);
+    expect(restarted(f, mode, 1).exports).toBe(1);
+    expect(attempt().cloud?.save?.ended).toBeUndefined();
+    expect(attempt().cloud?.save?.failures).toBe(5);
+    if (mode === "refusal") {
+      for (let count = 2; count <= 5; count++) {
+        f.h.advanceWallClock(600_000);
+        expect(restarted(f, mode, 1).exports).toBe(1);
+        if (count < 5) expect(attempt().cloud?.save?.ended).toBeUndefined();
+      }
+      expect(attempt().cloud?.save?.ended).toContain("export refused");
+      await step(f.h);
+      expect(lane().state).toBe("needs_decision");
+    } else {
+      f.h.ports.cloudClient!.readDiff = f.container.reads.readDiff;
+      await stepAfter(f, 600_000);
+      await finish(f);
+      await expectCommitted(f);
+    }
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a late fifth offline refusal survives the held poll deadline after restart", async () => {
+  const f = await builderLane({ offline: true });
+  try {
+    await act(f, { action: "pause" });
+    for (let i = 0; i < 4; i++) await stepAfter(f, 600_000);
+    expect(attempt().cloud?.save?.offline).toBe(4);
+    f.h.advanceWallClock(600_000);
+    expect(restarted(f, "late", 1).exports).toBe(1);
+    expect(attempt().cloud?.save).toMatchObject({ offline: 5, ended: expect.stringContaining("offline") });
+    f.h.advanceWallClock(600_000);
+    expect(restarted(f, false).exports).toBe(0);
   } finally { await f.cleanup(); }
 }, 120_000);
 

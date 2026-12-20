@@ -124,9 +124,10 @@ export type CloudStageAttempt = {
   patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean; source?: "provider-record" };
   /** Saving that diff, kept apart from the stage's own polling so a pause or a park
    * does not lose it. `completed` records that the turn finished, so only the
-   * export is outstanding; `offline` counts consecutive offline refusals; `ended`
+   * export is outstanding. All failures back off. Only ordinary refusals
+   * spend `refusals`, and `offline` counts consecutive offline responses. `ended`
    * names why watching stopped without a diff. */
-  save?: { failures: number; nextAt: string; completed?: true; offline?: number; headChanged?: true; ended?: string };
+  save?: { failures: number; nextAt: string; completed?: true; offline?: number; refusals?: number; headChanged?: true; ended?: string };
   /** The provider's last answer about a Codex task, and when it was read (#4773). */
   observed?: { state: CloudTaskObservation["state"]; at: string };
   result?: ParsedStageVerdict | RejectedStageVerdict;
@@ -233,6 +234,7 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
       && Number.isFinite(Date.parse(String(record(row.save).nextAt)))
       && (record(row.save).completed === undefined || record(row.save).completed === true)
       && (record(row.save).offline === undefined || Number.isSafeInteger(record(row.save).offline) && Number(record(row.save).offline) > 0)
+      && (record(row.save).refusals === undefined || Number.isSafeInteger(record(row.save).refusals) && Number(record(row.save).refusals) > 0)
       && (record(row.save).headChanged === undefined || record(row.save).headChanged === true)
       && (record(row.save).ended === undefined || typeof record(row.save).ended === "string"))
     && (row.observed === undefined || ["pending", "completed", "failed"].includes(String(record(row.observed).state))
