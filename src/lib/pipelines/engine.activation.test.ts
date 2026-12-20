@@ -1429,7 +1429,7 @@ test("a removed waiting account stays stopped and starts a linked attempt when a
   expect(cohorts).toEqual([]);
 });
 
-test("a Claude account without a known new reset stays excluded within the native cut chain", async () => {
+test("a Claude retry without a known reset rejects a different account returned by preflight", async () => {
   const h = harness();
   await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
   await tickPipelines([], h.ports);
@@ -1443,16 +1443,17 @@ test("a Claude account without a known new reset stays excluded within the nativ
   h.ports.accountForTranscript = () => ({ accountId: LIMITED_ACCOUNT, label: LIMITED_ACCOUNT_LABEL });
   h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
   h.ports.claudeAccountRecovered = () => true;
+  const requested: Array<string | null | undefined> = [];
   h.ports.resolveProjectSpawn = (_engine, input) => {
-    const available = [SPARE_ACCOUNT, LIMITED_ACCOUNT].find(id => !input.unavailableIds?.includes(id));
-    return available ? { kind: "available", account: { engine: "claude", accountId: available, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } }
-      : { kind: "exhausted", resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] };
+    requested.push(input.requestedId);
+    return { kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed",
+      home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } };
   };
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const waiting = loadPipelines()[0]!;
-  expect(waiting.runs[0]!.attempts).toHaveLength(1);
-  expect(waiting.runs[0]!.attempts[0]!.providerWait?.accountId).toBe(LIMITED_ACCOUNT);
+  for (let tick = 0; tick < 3; tick++) await tickPipelines([], h.ports);
+  const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]!.providerWait?.accountId).toBe(LIMITED_ACCOUNT);
+  expect(requested).toContain(LIMITED_ACCOUNT);
   expect(h.spawnInputs).toHaveLength(1);
 });
 
