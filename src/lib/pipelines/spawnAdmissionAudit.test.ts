@@ -657,3 +657,88 @@ test("a fresh controller process retains an already started admission budget wit
     expect(current.stateDetail).not.toContain("lock");
   } finally { ids.mockRestore(); }
 });
+
+test.each(["failed", "cleanup-busy", "owner-changed"] as const)(
+  "a stage membership writer refusal preserves dispatch custody and permits a safe retry (%s)", async mode => {
+    const ids = identifiers(mode === "failed" ? 31 : mode === "cleanup-busy" ? 32 : 33);
+    const h = await reserveActivationOnly();
+    const advance = frozenWallClock(h);
+    const filename = path.join(process.env.LLV_STATE_DIR!, "membership-admission.json");
+    const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+    setAgentRegistryForTests(registry);
+    const holder = registryLockHolder(filename.replace(/\.json$/, ".sqlite"), "registry.membership-peer", Date.now() - 500);
+    const resolve = spyOn(accountManager, "resolveProjectSpawn").mockImplementation(engine => ({ kind: "available", account: {
+      engine, accountId: "fixture-account", kind: "managed", home: process.env.LLV_STATE_DIR!,
+      transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" },
+    } }));
+    const spawnModule = await import("@/lib/runtime/structuredSpawn");
+    const dispatch = spyOn(spawnModule, "spawnStructuredConversation").mockRejectedValue(new Error("unexpected dispatch"));
+    const write = registry.accountMutationWrite.bind(registry);
+    const admission = spyOn(registry, "accountMutationWrite").mockImplementation(async <T>(
+      label: string, operation: () => T, guard?: () => void, options?: Parameters<typeof registry.accountMutationWrite>[3],
+    ) => {
+      if (label !== "spawn membership record") return write(label, operation, guard, options);
+      await holder.hold();
+      try { return await write(label, operation, guard, { ...options, waitMs: 100 }); }
+      finally {
+        await holder.release();
+        advance(600_001);
+      }
+    });
+    const fail = registry.failStructuredSpawnOffLoop.bind(registry);
+    const cleanup = spyOn(registry, "failStructuredSpawnOffLoop").mockImplementation(async (...args) => {
+      const row = registry.spawnReceipt(args[0])!;
+      if (mode === "cleanup-busy") return { claimed: false, receipt: row, cleanup: null };
+      if (mode === "owner-changed") registry.releaseSpawnActuation(row.launchId, row.admissionOwner!);
+      return fail(...args);
+    });
+    const defaults = defaultPipelinePorts();
+    const spawn = h.ports.spawnAgent;
+    Object.assign(h.ports, { spawnAgent: defaults.spawnAgent, spawnReceipt: defaults.spawnReceipt,
+      failStageLaunch: defaults.failStageLaunch, claimSpawnRetry: defaults.claimSpawnRetry });
+    try {
+      await engineModule.drainStageActivations(h.ports);
+      const lane = loadPipelines()[0]!;
+      const attempt = lane.runs[0]!.attempts[0]!;
+      expect(lane.stateDetail).toContain("spawn membership record");
+      expect(lane.stateDetail).toContain("holder=registry.membership-peer");
+      expect(lane.state).toBe("needs_decision");
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      const launchId = attempt.launchId!;
+      const retry = () => engineModule.patchPipeline(lane.id, mode === "owner-changed"
+        ? { action: "retry-stage" } : { action: "retry-stage", stageId: "plan", launchId }, h.ports);
+      if (mode === "failed") {
+        expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", admissionOwner: null,
+          membershipAdmitted: false, error: expect.stringContaining("observed during contention") });
+      } else {
+        expect(registry.spawnReceipt(launchId)?.state).toBe("starting");
+        if (mode === "cleanup-busy") {
+          expect(await retry()).toMatchObject({ status: 409 });
+          setSystemTime(new Date(Date.now() + 120_001));
+        } else {
+          // A new claimant after the projection wins the transactional check.
+          const stale = defaults.spawnReceipt(launchId)!;
+          expect(stale.abandonedAdmission).toBe(true);
+          const owner = registry.claimStartingStructuredSpawn(launchId);
+          expect(owner.claimed).toBe(true);
+          expect(defaults.failStageLaunch!(launchId, stale.conversationId, "stale recovery", true)).toBe(false);
+          expect(registry.releaseSpawnActuation(launchId, owner.receipt.admissionOwner!).released).toBe(true);
+        }
+      }
+      expect(await retry()).not.toHaveProperty("error");
+      expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", admissionOwner: null,
+        retryClaim: { claimId: `${lane.id}:plan:${launchId}` } });
+      expect(defaultPipelinePorts().spawnReceipt(launchId)?.neverBegan).toBe(true);
+      h.ports.spawnAgent = spawn;
+      h.ports.spawnReceipt = () => null;
+      await engineModule.tickPipelines([], h.ports);
+      await engineModule.tickPipelines([], h.ports);
+      expect(h.spawnInputs).toHaveLength(1);
+      expect(h.spawnInputs[0]!.clientAttemptId).not.toBe(registry.spawnReceipt(launchId)?.clientAttemptId);
+    } finally {
+      await holder.close();
+      cleanup.mockRestore(); admission.mockRestore(); dispatch.mockRestore(); resolve.mockRestore();
+      registry.close(); setAgentRegistryForTests(null); ids.mockRestore();
+    }
+  });

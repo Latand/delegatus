@@ -37,6 +37,8 @@ test.each(["unlocked", "old-budget", "cutoff", "released-at-cutoff", "queue-cuto
       expect(result).toMatchObject({ result: "created", membershipAdmitted: true, unlocked: true });
     } else {
       expect(result.result).toContain("delivery record's write lock");
+      if (!result.failedProbes) expect(result.result).toContain("without a refused SQLite probe");
+      else expect(result.result).toContain("holder=unattributed SQLite writer");
       expect(result.membershipAdmitted).toBe(false);
       expect(Math.max(...result.requestedWaits)).toBeLessThanOrEqual(mode === "old-budget" ? 2_000 : 3_000);
     }
