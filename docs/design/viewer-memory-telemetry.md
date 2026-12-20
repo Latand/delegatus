@@ -46,7 +46,7 @@ the cache or its keys.
 | `scanner/caches` via `session/reader`, `timeline`, `review/reviewOutcome`, `lifecycle/transcript` | Authorship checkpoints, timeline, review outcome, provider progress | Per-file replacement; provider progress caps at 4,096 |
 | `scanner/scanCache` | Full snapshot and pinned snapshots | One current generation; eight pins, oldest first |
 | `scanner/conversationCatalog` | Pagination and project-scoped slices | 16 pagination generations / 20,000 retained rows (one oversized generation can remain); eight slices per weak source/ownership pair |
-| `src/app/api/files/operatorProjection` | Full representations and weak gzip bodies | 32 scopes and 64 MiB of encoded bodies, oldest first. Eviction removes the scope's delta history. Gzip follows representation lifetime. |
+| `src/app/api/files/operatorProjection` | Full representations and weak gzip bodies | 32 scopes and 192 MiB of encoded bodies, oldest first; the newest body always stays, whatever its size. Eviction removes the scope's delta history. Gzip follows representation lifetime. |
 | `boardEncoding` | Structured comparison bases | Four scopes / 96 MiB encoded size / 120 seconds |
 | `boardHistory` | Delta links and encoded/gzip answer reservations | 32 scopes, 32 links per scope, 16 MiB, 120 seconds |
 | `taskFiles/cache` | Committed-file lists per commit pair, resolved file identities, blob bytes | `lists` 128 entries / 8 MiB / 30 minutes idle; `resolved` 512 entries / 60 seconds; `blobs` 48 entries / 24 MiB / 8 MiB per entry / 10 minutes idle; oldest first, expiry checked on access, no timer |
@@ -96,8 +96,9 @@ at first use or replacement. It keeps only the value and the byte count.
 `rows.*` measures the source for recent parses. A replayed owner deletion
 invalidates the raw key even when a delivery still supplies an owner.
 Projection admission measures the encoded response body, including replies
-from workers and disk. An oversized replacement can serve the current request
-and clears the previous body for that scope.
+from workers and disk. Older scopes leave first; the body just admitted always
+stays, because coalesced registry advances answer from it and one full board
+can be larger than the budget.
 
 `bytes` states the amount charged by that cache, with its `basis` alongside:
 encoded JSON bytes, source UTF-16 bytes, source JSONL bytes, buffer bytes or a
