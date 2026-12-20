@@ -98,7 +98,7 @@ test.each([1000, 600_000])("a spent Claude primary admits only its allowed fallb
   const input = { project: ATLAS, engine: "claude" as const, accounts: [...ACCOUNTS, { id: "account-outside", authPresent: true }],
     observations: [sample, observation(SPARE, 31), observation("account-outside", 0)],
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], preferredId: RESERVED, now: NOW };
-  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: age === 1000 ? SPARE : RESERVED });
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
   expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED)] }).kind).toBe(age === 1000 ? "exhausted" : "available");
   expect(selectProjectAccount({ ...input, requestedId: RESERVED })).toEqual({ kind: "available", accountId: RESERVED });
 });
@@ -119,7 +119,7 @@ test("a fresh Claude 100% reading taken after its reset remains exhausted", () =
     .toMatchObject({ kind: "exhausted", resetsAt: null });
 });
 
-test.each(["cache", "transcript"] as const)("a carried Claude spent window remains bounded by its reset, source %s", source => {
+test.each(["cache", "transcript"] as const)("an aged Claude spent window remains eligible across its reset, source %s", source => {
   const reset = Math.floor(NOW / 1000) + 3600;
   const sample = observation(RESERVED, 100, reset);
   sample.observedAt = sample.authCheckedAt = new Date(NOW - 600_000).toISOString();
@@ -420,7 +420,7 @@ test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallba
   for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
     expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
     const singleton = selectProjectAccount({ ...input, ranking, unavailableIds: [SPARE], observations: [primary] });
-    expect(singleton.kind).toBe(engine === "claude" ? "exhausted" : ranking === "seat" ? "unavailable" : "available");
+    expect(singleton.kind).toBe(ranking === "seat" ? "unavailable" : "available");
   }
 });
 

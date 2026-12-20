@@ -18,7 +18,7 @@ import { readPassState } from "@/lib/maintenance/passLedger";
 import { quotaRefreshHealth } from "@/lib/accounts/migration/quotaRefresh";
 import { agentRegistry } from "@/lib/agent/registry";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
-import { accountProjection, currentObservation, freshQuotaObservation, liveFreshObservation } from "@/lib/accounts/accountProjection";
+import { accountProjection, currentObservation, freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";

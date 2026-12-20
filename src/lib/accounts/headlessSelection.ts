@@ -40,7 +40,7 @@ export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined
   const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
   if (!windows.length || windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
-    return !validWindow(window) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
+    return !validWindow(window) || quotaWindowExpired(window, now) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
   })) return null;
   return Math.max(...windows.map(window => window.usedPercent));
 }
@@ -55,7 +55,7 @@ export function seatQuotaFreshWindows(sample: DurableQuotaObservation | undefine
     if (!value) return [];
     const observedAt = quotaWindowTime(value, Date.parse(sample.observedAt));
     const age = now - observedAt;
-    return validWindow(value) && (value.source ?? sample.provenance.source) === "live"
+    return validWindow(value) && !quotaWindowExpired(value, now) && (value.source ?? sample.provenance.source) === "live"
       && age >= 0 && age <= FRESH_QUOTA_MS ? [{ window, observedAt, usedPercent: value.usedPercent }] : [];
   });
 }
@@ -105,7 +105,10 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const age = now - quotaWindowTime(value, observedAt);
       const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
-      if (codex) return recent && !quotaWindowExpired(window, now) ? [window] : [];
+      if (codex) {
+        const capturedAt = source === "transcript" ? observation.limits?.capturedAt : null;
+        return recent && !quotaWindowExpired(window, now, capturedAt) ? [window] : [];
+      }
       // A passed reset expires evidence captured before the reset. A fresh
       // provider reading taken after it can still report the window as spent.
       const sampleAt = quotaWindowTime(value, observedAt);

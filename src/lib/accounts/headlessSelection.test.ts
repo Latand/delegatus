@@ -30,6 +30,13 @@ const accounts = [
 
 const RESET = Math.floor(NOW / 1_000) + 86_400;
 
+test("a reset window cannot trigger seat rotation or establish successor headroom", () => {
+  const sample = observation("incumbent", 100, NOW / 1000);
+  sample.limits!.weekly = { usedPercent: 20, resetsAt: RESET };
+  expect(seatQuotaUsedPercent(sample, NOW)).toBeNull();
+  expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(20);
+});
+
 test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite its stale companion window", freshWindow => {
   const sample = observation("incumbent", 10, RESET);
   sample.limits!.weekly = { usedPercent: 20, resetsAt: RESET + 86_400, observedAt: Math.floor((NOW - 6 * 60_000) / 1_000), source: "live" };
