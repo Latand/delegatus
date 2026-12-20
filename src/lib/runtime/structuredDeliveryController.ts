@@ -1,6 +1,6 @@
 import { finishRelayPredecessor, LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
 import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
-import { readControlProjection } from "@/lib/agentState/controlStore";
+import { controlProjectionForEntry } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
@@ -85,7 +85,7 @@ import { observeCodexSubagentEvent } from "./codexSubagentDetection";
 import { PermissionRequestGuard } from "./permissionGuard";
 import type { RuntimeEvent } from "./engineHost";
 import { permissionDenialRecorder, resolvePermissionAttendance } from "./permissionDenials";
-import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, transcriptCutEvidenceFromRecords, type TurnLivenessDependencies } from "./liveness";
+import { backgroundWorkAwaitedAtCut, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, transcriptCutEvidenceFromRecords } from "./liveness";
 import { hostTurnRecordIdentity, readHostTurnRecord } from "./eventStore";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import {
@@ -911,10 +911,6 @@ export async function bindStructuredDeliveryQueue(
     recover?: StructuredConversationRecovery;
     reconfigure?: Omit<StructuredReconfigureDependencies, "registry" | "ownsOperation">;
     deferStartupWork?: boolean;
-    /** Process and transcript readers behind the severed-turn evidence, so a
-        test can drive this seam against a real process and a real transcript
-        on a clock it controls. */
-    liveness?: TurnLivenessDependencies;
     /** Answers the Claude tool requests nobody can (#2215); tests pass their own. */
     permissionGuard?: PermissionRequestGuard;
     /** How often session rows of ended hosts are settled; 0 leaves it to a
@@ -1856,34 +1852,19 @@ export async function bindStructuredDeliveryQueue(
         },
       }),
     }),
-    async (conversationId) => {
-      const conversation = registry.conversation(conversationId as ViewerConversationId);
+    (conversationId) => registry.agentStateRead((file, antigravityStates) => {
+      const id = resolveConversationAlias(file, conversationId as ViewerConversationId);
+      const conversation = file.conversations[id];
       const generation = conversation?.generations.at(-1);
       if (!conversation || !generation) return null;
-      const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
-      if (!entry) return null;
-      const projection = readControlProjection(registry, entry, conversation.id);
-      if (projection?.facts.process.determined && projection.facts.process.value.status === "dead"
-        && projection.facts.turn.determined) {
-        return projection.facts.turn.value.state === "open" ? "the process owning the open turn ended" : "the recorded host ended after its turn settled";
-      }
-      // A missing or inconclusive projection can coexist with a severed turn.
-      // Read the transcript and process evidence for this conversation only.
-      const liveness = await conversationTurnLiveness(registry, conversationId, {
-        ...dependencies.liveness,
-        snapshot: registry.conversationDeliverySnapshot({ conversationId }),
-      });
-      if (liveness?.state !== "severed") return null;
-      const current = registry.conversation(conversationId as ViewerConversationId);
-      const currentGeneration = current?.generations.at(-1);
-      if (current?.engine !== liveness.key.engine || currentGeneration?.id !== liveness.key.sessionId
-        || currentGeneration.path !== liveness.transcriptPath) return null;
-      const currentEntry = registry.hostEntry(liveness.key);
-      const currentProcess = currentEntry?.structuredHost?.process;
-      if (currentEntry?.claimOwner !== entry.claimOwner || currentEntry?.claimEpoch !== entry.claimEpoch
-        || !currentProcess || !liveness.process || !sameRecordedProcessIdentity(currentProcess, liveness.process)) return null;
-      return liveness.reason;
-    },
+      const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
+      if (!entry || entry.artifactPath !== generation.path) return null;
+      const projection = controlProjectionForEntry(file, entry, id, antigravityStates);
+      const process = projection?.facts.process;
+      const turn = projection?.facts.turn;
+      if (!process?.determined || process.value.status !== "dead" || !turn?.determined) return null;
+      return turn.value.state === "open" ? "the process owning the open turn ended" : "the recorded host ended after its turn settled";
+    }),
     (conversationId) => conversationId.startsWith("conversation_")
       && branchSharesRootHost(registry, registry.conversation(conversationId as `conversation_${string}`))
       ? BRANCH_SHARED_HOST_ERROR
