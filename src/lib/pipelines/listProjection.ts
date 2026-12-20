@@ -226,16 +226,20 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
   if (execution.executionRuntime !== "cloud") return null;
   const cloud = attempt.cloud!;
   // A settled attempt reads its stage output. One that holds the agent's final
-  // message but was never settled (a collection that could not finish) reads
-  // that stored message, so the read does not hide work that already finished.
-  const held = !attempt.report && !attempt.verdict && cloud.result?.output ? hardenedRedact(cloud.result.output).trim() || null : null;
-  const output = cloud.phase === "completed" && attempt.verdict ? attempt.output?.trim() || null : held;
+  // message but was never settled (its collection stopped or has not finished)
+  // reads that stored message instead, flagged as unsettled, so the read does
+  // not hide work that already finished. Earlier phases never expose it.
+  const settled = cloud.phase === "completed" && !!attempt.verdict;
+  const held = !settled && !attempt.report && !attempt.verdict && ["completed", "failed"].includes(cloud.phase) && cloud.result?.output
+    ? hardenedRedact(cloud.result.output).trim() || null : null;
+  const output = settled ? attempt.output?.trim() || null : held;
   const result = attempt.report
     ? (typeof attempt.report.result === "string" ? attempt.report.result : null)
     : clampLine(output, 159);
   return {
     summary: clampChars(attempt.report ? attempt.report.summary : output, summaryLimit),
     result: result !== null && result.length > 160 ? clampChars(result, 159) : result,
+    ...(held ? { resultUnsettled: true as const } : {}),
     ...(cloud.patch?.source ? { diffSource: cloud.patch.source } : {}),
     ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
