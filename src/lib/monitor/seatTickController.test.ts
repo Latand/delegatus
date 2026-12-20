@@ -1354,7 +1354,8 @@ describe("seat authentication recovery through production seams", () => {
       expect(req.url).toBe("/api/relay/v1/targets/first/send");
       cloneSends.push(body as typeof cloneSends[number]);
       if (sendError === "chat_not_allowed") return { status: 403, body: { error: { code: sendError, key_state: "unused" } } };
-      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 2 } } };
+      // A retry beyond the transport deadline leaves the next attempt to the seat tick.
+      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 60 } } };
       if (sendError === "telegram_unavailable") return { status: 503, body: { error: { code: sendError, key_state: "unused" } } };
       if (sendError) return { status: 409, body: { error: { code: sendError, key_state: "uncertain" } } };
       return { body: cloneReceipt(cloneSends.length) };
@@ -2284,6 +2285,18 @@ describe("seat authentication recovery through production seams", () => {
       f.appendTurn("authentication_failed", "2026-10-08T00:08:00Z");
       for (let n = 0; n < 3; n++) await f.check();
       expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
+    });
+  });
+
+  test("authentication recovery parks when the only other account is fallback-only", async () => {
+    await authFixture(true, async f => {
+      const { bindAccountToProject } = await import("@/lib/accounts/projectBindings");
+      expect(bindAccountToProject("claude", f.b.id, PROJECT, () => AUTH_AT, true).ok).toBe(true);
+      await f.check();
+      expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
+      expect(f.spawns).toHaveLength(0);
+      expect(f.seat().seatEpoch).toBe(f.original.seatEpoch);
+      expect(f.reports().map(report => report.class)).toEqual(["blocked"]);
     });
   });
 

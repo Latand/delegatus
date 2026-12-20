@@ -199,6 +199,8 @@ test("production Claude health selection keeps fallback behind every healthy pri
     expect((await resolveHealthySpawnAccount("claude", undefined, project)).accountId).toBe("zzz-primary");
     expect(probed.slice().sort()).toEqual(ids.slice().sort());
     failed.add("zzz-primary");
+    await expect(resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery"))
+      .rejects.toMatchObject({ name: "ProjectAccountRefusedError", resolution: { kind: "unavailable" } });
     expect((await resolveHealthySpawnAccount("claude", undefined, project)).accountId).toBe("aaa-fallback");
     failed.delete("zzz-primary");
     expect((await resolveHealthySpawnAccount("claude", undefined, project)).accountId).toBe("zzz-primary");
@@ -254,10 +256,8 @@ test("Claude health cannot substitute a fallback-only account for an automatic s
         : Response.json({ five_hour: { utilization: 0.45, resets_at: new Date(reset * 1000).toISOString() },
           seven_day: { utilization: 0.45, resets_at: new Date((reset + 3600) * 1000).toISOString() } });
     }) as typeof globalThis.fetch;
-    await expect(resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery"))
-      .rejects.toMatchObject({ name: "ProjectAccountRefusedError", resolution: { kind: "unavailable" } });
-    const selection = await resolveHealthySpawnAccount("claude", undefined, project);
-    expect(selection.accountId).toBe(fallback.id);
+    const selection = await resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery");
+    expect(selection.accountId).toBe(primary.id);
   } finally {
     nowSpy.mockRestore();
     globalThis.fetch = fetchBefore;

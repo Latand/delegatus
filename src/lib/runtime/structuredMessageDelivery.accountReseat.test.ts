@@ -626,15 +626,11 @@ test.each(["none", "lazy", "manual", "started"] as const)("idle host with migrat
   }));
   try {
     process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = "1";
-    const ticks: Promise<void>[] = [];
+    const ticks: (() => Promise<void>)[] = [];
     const result = await enqueueStructuredMessage({
       path: artifactPath, conversationId: id, clientMessageId: `idle-send-${mode}`, text: "start the next turn",
       origin: { kind: "agent", role: "orchestrator", conversationId: sender.id },
-    }, { ...dependencies, requestMigrationTick: () => {
-      if (mode === "started") registry.transitionConversationMigration(id, migration!.revision, ["waiting-turn"], { phase: "preparing" });
-      if (mode === "manual") hostTurn("running");
-      ticks.push(drain.tick());
-    } });
+    }, { ...dependencies, requestMigrationTick: () => ticks.push(() => drain.tick()) });
     if (!result?.ok) throw new Error("expected an admitted send");
     if (mode === "none") {
       expect(result.outcome).toBe("delivered");
@@ -642,9 +638,11 @@ test.each(["none", "lazy", "manual", "started"] as const)("idle host with migrat
       expect(commands).toBe(1);
       return;
     }
-    expect(result).toMatchObject({ outcome: "held", waitReason: mode === "started" ? "switching-accounts" : "switch-after-turn" });
+    expect(result).toMatchObject({ outcome: "held", waitReason: "switch-after-turn" });
     expect(ticks).toHaveLength(1);
-    await ticks[0];
+    if (mode === "started") registry.transitionConversationMigration(id, migration!.revision, ["waiting-turn"], { phase: "preparing" });
+    if (mode === "manual") hostTurn("running");
+    await ticks[0]!();
     const receipt = () => resolveSendReceipt(result.operationId, { registry, client: null, progress: null });
     if (mode === "manual") {
       expect(await receipt()).toMatchObject({ state: "in-flight" });
