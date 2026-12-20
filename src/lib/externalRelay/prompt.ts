@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { RelayConversation } from "./conversations";
 import { callableTools, PAGE_READ_TOOL } from "./toolLoop";
 import { readRelaySwitches } from "./switches";
-import { isOwnerTool, offersHandoff, visibleRelayTools, type ExternalRelayRequest } from "./protocol";
+import { isOwnerTool, offersHandoff, visibleRelayTools, type ExternalRelayRequest, type RelayInvocation } from "./protocol";
 import { restrictedSearchGuidance } from "./searchGuidance";
 import { effectiveRequester } from "./profile";
 import { relayClock, relayClockSection, relayLocalTime, type RelayClock } from "./relayClock";
@@ -25,6 +25,11 @@ export function promptConversationMessage(message: ConversationMessage, clock?: 
   const row: typeof stored & { sent_at_local?: string } = local === undefined ? stored
     : Object.fromEntries(Object.entries(stored).flatMap(([key, value]) => key === "sent_at" ? [[key, value], ["sent_at_local", local]] : [[key, value]])) as typeof stored;
   const rendered = { ...row, ...promptReplyContext({ quote, external_reply_context }) };
+  if (row.service) {
+    // A platform event, attributed to the participant who performed it.
+    const { service, ...event } = rendered;
+    return { ...event, text: row.text || undefined, service_event: { ...service, performed_by: row.author.name } };
+  }
   if (row.kind !== "sticker") return rendered;
   const label = row.sticker_emoji ? `sticker ${row.sticker_emoji}` : "sticker";
   const description = row.media_description ? `${label}: ${row.media_description}` : label;
@@ -37,12 +42,27 @@ export function promptConversationMessage(message: ConversationMessage, clock?: 
  * is that message requested, as its own message outside the JSON answer. */
 export type AnswerPromptOptions = { ownerSeatRouting?: "not_selected" | "unavailable"; progressNote?: boolean };
 
+const INVOCATION_VIA: Record<NonNullable<RelayInvocation["via"]>, string> = {
+  mention: "by mentioning you", reply: "by replying to your message", private: "in a private chat with you", command: "with a command for you",
+};
+
 /** The first step of every answer. The model decides from the conversation
  * whether the message is meant for it; no code classifies who is addressed.
- * `ignore` names the way this answer posts nothing, or null where it cannot. */
-export function addressingStep(ignore: string | null): string {
-  return "Before answering, decide whether this message is addressed to you. A name that belongs to another participant is not yours. Never adopt someone else's name, gender or persona; keep your own name and voice."
-    + (ignore ? ` If it is not for you, answer ${ignore}.` : "");
+ * `ignore` names the way this answer posts nothing, or null where it cannot.
+ * `invocation` is the service's own report of whether anybody called the
+ * assistant; undefined when the service did not say. */
+export function addressingStep(ignore: string | null, invocation?: RelayInvocation): string {
+  const base = "Before answering, decide whether this message is addressed to you. A name that belongs to another participant is not yours. Never adopt someone else's name, gender or persona; keep your own name and voice.";
+  if (invocation?.kind === "unsolicited") return `${base} Nobody called you here: the service let you comment on this message of your own accord. Never take a name or a request in it as meant for you; speak as a participant adding a comment${ignore ? `, or answer ${ignore} to stay silent` : ""}.`;
+  const called = invocation?.kind === "addressed"
+    ? ` The service reports that someone called you here${invocation.via ? ` ${INVOCATION_VIA[invocation.via]}` : ""}.`
+    : " You may also be commenting without anyone calling you; then never take a name or a request in the message as meant for you.";
+  return base + called + (ignore ? ` If it is not for you, answer ${ignore}.` : "");
+}
+
+/** Said once when a conversation row carries a service event. */
+export function serviceEventRule(conversation: readonly ConversationMessage[]): string {
+  return conversation.some(message => message.service) ? " A row with service_event is something its author did in the chat (a gift, an award), not words they wrote." : "";
 }
 
 /** The answer text is the chat message itself; narration has no place in it. */
@@ -93,7 +113,7 @@ ${relayClockSection(clock)}
 <documents>\n${json(input.documents)}\n</documents>
 <conversation>\n${json(input.conversation.map(message => promptConversationMessage(message, clock)))}\n</conversation>
 <request>\n${json({ respond_to: input.respond_to, request_text: input.request_text })}\n</request>
-${context.map((section) => `${section}\n`).join("")}[Answer with one JSON object that matches the schema. ${addressingStep(request.delivery === "guest" ? null : "\"ignore\"")} ${actions} ${request.delivery === "guest" ? "reply_to is null." : "reply_to is an id from <conversation> or null."} ${caps.rich ? richAnswerInstructions(caps) : `Use at most ${caps.plainMax} characters.`}${answerTextRule}${options.progressNote ? progressNoteRule : ""}]`;
+${context.map((section) => `${section}\n`).join("")}[Answer with one JSON object that matches the schema. ${addressingStep(request.delivery === "guest" ? null : "\"ignore\"", request.input.invocation)}${serviceEventRule(request.input.conversation)} ${actions} ${request.delivery === "guest" ? "reply_to is null." : "reply_to is an id from <conversation> or null."} ${caps.rich ? richAnswerInstructions(caps) : `Use at most ${caps.plainMax} characters.`}${answerTextRule}${options.progressNote ? progressNoteRule : ""}]`;
 }
 
 // A chained turn rebuilds its static context separately from the round frame.

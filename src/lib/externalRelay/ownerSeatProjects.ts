@@ -11,7 +11,8 @@ export type OwnerSeatProject = {
   /** The project folder's name, when the catalog recorded one. */
   folder: string | null;
   /** The seat's conversation: conversation_messages reads its recent messages. */
-  seat_conversation_id: string;
+  /** Null while the seat has no conversation to read yet. */
+  seat_conversation_id: string | null;
 };
 
 const MAX_PROJECTS = 60;

@@ -67,7 +67,8 @@ test("a service message with no text keeps its row, its kind and its structured 
   const parse = (message: unknown) => requestSchema.safeParse({
     ...sampleRequest, input: { ...sampleRequest.input, conversation: [message, sampleRequest.input.conversation[0]] },
   });
-  const service = { type: "gift", gift: { name: "Star", star_count: 50 }, from: "Member A", to: "Member B" };
+  // The shape the service drafted; any other object within the size limit is kept as sent.
+  const service = { kind: "gift", actor: row.author.key, recipient: "member-b-key", title: "Star", stars: 50, raw_type: "gift" };
   const gift = { ...row, id: "gift", kind: "service", service };
   const kept = parse(gift);
   expect(kept.success).toBe(true);
@@ -76,10 +77,13 @@ test("a service message with no text keeps its row, its kind and its structured 
   for (const malformed of [{ type: "gift", note: "x".repeat(4001) }, "gift", ["gift"], null]) {
     const parsed = parse({ ...gift, service: malformed });
     expect(parsed.success).toBe(true);
-    expect(parsed.data?.input.conversation[0]).toStrictEqual({ ...row, id: "gift", kind: "service", text: "" });
+    expect(parsed.data?.input.conversation[0]).toEqual({ ...row, id: "gift", kind: "service", text: "" });
+    expect(parsed.data?.input.conversation[0]?.service).toBeUndefined();
   }
   // An overlong kind drops only the kind.
-  expect(parse({ ...gift, kind: "k".repeat(65) }).data?.input.conversation[0]).toStrictEqual({ ...row, id: "gift", service, text: "" });
+  const longKind = parse({ ...gift, kind: "k".repeat(65) }).data?.input.conversation[0];
+  expect(longKind).toEqual({ ...row, id: "gift", service, text: "" });
+  expect(longKind?.kind).toBeUndefined();
 });
 
 test("reply metadata is optional and each malformed field is discarded independently", () => {

@@ -203,8 +203,17 @@ export const uploadedAttachmentSchema = z.object({ attachment_id: id, mime_type:
   byte_size: z.number().int().min(1).max(20971520), sha256: z.string().regex(/^[a-f0-9]{64}$/), expires_at: time });
 export const relayAttachmentLimitsSchema = z.object({ max_items: z.number().int().min(1).max(4),
   max_total_bytes: z.number().int().positive().max(67108864), kinds: z.array(mediaKindSchema).min(1).max(4) });
+/** Whether anybody called the assistant for this request (relay.md, "Invocation").
+ * "unsolicited" is the service's own choice to comment; an absent field is unknown. */
+export const invocationSchema = z.object({
+  kind: z.enum(["addressed", "unsolicited"]),
+  via: z.enum(["mention", "reply", "private", "command"]).optional().catch(undefined),
+});
+export type RelayInvocation = z.infer<typeof invocationSchema>;
 export const inputSchema = z.object({
   format: relayFormatSchema.optional().catch(undefined),
+  // Advertised as RELAY_INVOCATION; a malformed value reads as unknown, never as a refusal.
+  invocation: invocationSchema.optional().catch(undefined),
   instructions: boundedString(32000),
   owner_instructions: boundedString(16000).nullable(),
   documents: z
@@ -238,6 +247,10 @@ export const inputSchema = z.object({
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
 export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
+/** The service says on each request whether somebody called the assistant (input.invocation). */
+export const RELAY_INVOCATION = "relay_invocation";
+/** The service sends chat service events (gifts, awards) as conversation messages with a service object. */
+export const RELAY_SERVICE_MESSAGES = "relay_service_messages";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
 // The service gets chat.type from Telegram's chat on the trigger or callback.

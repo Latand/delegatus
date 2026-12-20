@@ -165,8 +165,10 @@ function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerIns
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
   const quoted = request.input.conversation.filter(message => message.id !== owner.messageId && chain.has(message.id))
     .map(message => {
-      const { id, reply_to, author, text, kind, service, sticker_format, media_description } = promptConversationMessage(message);
-      return { id, reply_to, assistant: author.self, text, kind, service, sticker_format, media_description, ...promptReplyContext(message) };
+      const rendered = promptConversationMessage(message);
+      const { id, reply_to, author, text, kind, sticker_format, media_description } = rendered;
+      const service_event = "service_event" in rendered ? rendered.service_event : undefined;
+      return { id, reply_to, assistant: author.self, text, kind, service_event, sticker_format, media_description, ...promptReplyContext(message) };
     });
   return [
     "Decide whether the verified owner's current instruction asks to send work to a Delegatus project orchestrator.",

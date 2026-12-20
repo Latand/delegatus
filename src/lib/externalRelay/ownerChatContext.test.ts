@@ -65,11 +65,11 @@ test("labels the owner's and the assistant's own rows and keeps media-only rows"
 
 test("a service message with no text stays in the recent rows with its kind and fields", () => {
   const { request, owner, history } = guestChat(6);
-  history[3]!.text = "";
-  history[3]!.kind = "service";
-  history[3]!.service = { type: "gift", from: "Member A" };
+  history[1]!.text = "";
+  history[1]!.kind = "service";
+  history[1]!.service = { kind: "gift", title: "Star" };
   const rows = ownerChatContext(request, owner)!.recent;
-  expect(rows).toContainEqual({ message_id: "row-3", author: "Counterpart", text: '[service] {"type":"gift","from":"Member A"}' });
+  expect(rows).toContainEqual({ message_id: "row-1", author: "Counterpart", text: '[service] {"kind":"gift","title":"Star"}' });
 });
 
 test("a reply to a message outside the rows keeps its quoted part, marked by where it came from", () => {

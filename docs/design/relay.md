@@ -1114,6 +1114,14 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
         },
         "respond_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
         "request_text": { "anyOf": [{ "type": "string", "maxLength": 4000 }, { "type": "null" }] },
+        "invocation": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["addressed", "unsolicited"] },
+            "via": { "enum": ["mention", "reply", "private", "command"] }
+          }
+        },
         "requester": { "anyOf": [{ "$ref": "#/$defs/Requester" }, { "type": "null" }] },
         "short_term_memory": { "anyOf": [{ "type": "string", "maxLength": 16000 }, { "type": "null" }] },
         "tools": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/ServiceTool" } }
@@ -1505,14 +1513,38 @@ What `Input` carries:
 | `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. |
 | `respond_to` | the relay service | The id of the message that triggered the request, or null. |
 | `request_text` | the requester | An explicit instruction (for example the text after a command), or null. |
+| `invocation` | the relay service | Optional, with the `relay_invocation` feature: whether anybody called the assistant for this request (below). |
 
-A platform service message (a gift, an award, a member joining) travels as
-an ordinary row: `text` may be empty or absent, `kind` names it (for example
-`"service"`), and `service` carries its structured fields as the service read
-them, for example `{ "type": "gift", "from": "User A", "gift": "Star" }`. The
-install keeps such a row and shows `kind` and `service` to the agent as they
-arrived; an oversized or malformed `service` drops only that field, never the
-row. The agent reads what arrived; the install does not classify it.
+**Service messages.** A platform service message (a gift, an award, a member
+joining) travels as an ordinary row. Its `author` is the participant who
+performed it, `text` may be empty or absent, `kind` may name it, and `service`
+carries its structured fields. A service that sends such rows lists
+`relay_service_messages` in `Descriptor.features`; the install then returns it
+in `ClaimRequest.features`. The fields the service drafted are
+`{ "kind": "gift" | "unique_gift" | "award" | "other", "actor": <author key>,
+"recipient"?: <author key>, "title"?: string, "stars"?: integer,
+"raw_type": <platform content type> }`, for example
+`{ "kind": "gift", "actor": "author-key-a", "recipient": "author-key-b",
+"title": "Star", "stars": 50, "raw_type": "gift" }`. The install accepts any
+object up to 4000 characters of JSON and any `kind` up to 64 characters, so
+a new field or kind never refuses a request; an oversized or malformed value
+drops only that field, never the row. The agent sees the row as a
+`service_event` attributed by name to its author and is told it is something
+that participant did, not words they wrote. Nothing in the install classifies
+the event by its text.
+
+**Invocation.** With the `relay_invocation` feature (listed in
+`Descriptor.features`, returned in `ClaimRequest.features`), `Input.invocation`
+is `{ "kind": "addressed" | "unsolicited", "via"?: "mention" | "reply" |
+"private" | "command" }`. `unsolicited` means the service chose on its own to
+let the assistant comment, with nobody calling it; `via` appears only when the
+service knows how the assistant was called. An absent or malformed field means
+unknown, never a refusal. The value reaches the agent in the addressing step
+that opens every answer prompt: for `unsolicited` the agent is told nobody
+called it, that no name or request in the message is meant for it, and that it
+speaks as a participant commenting or stays silent; for `addressed` it is told
+how it was called; when unknown it is reminded it may be the one volunteering.
+No code decides from the field who is addressed or drops the request.
 
 The relay service MUST NOT put platform user ids or chat ids into an answer
 request: `author.key` is opaque and stable per target. Media travels only as
@@ -1627,7 +1659,7 @@ guest reply stays the fixed text derived from the handoff receipt. A trusted
 requester's turn carries no seat list. Every answer prompt opens with a step
 in which the agent decides whether the message is addressed to it, keeps its
 own name, gender and persona, and posts nothing when the message is for
-someone else.
+someone else (see Invocation above).
 The install returns `relay_guest_answers` and `requester_context` on every
 claim, including when the service descriptor omits them. Non-owner guest
 execution is ready on the same guest path as owner guest execution, with the
