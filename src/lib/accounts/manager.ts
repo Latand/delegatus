@@ -125,6 +125,7 @@ export async function resolveHealthySpawnAccount(
   project: string | null = null,
   model?: string | null,
   serviceTier?: { id: string; model: string; required: boolean },
+  ranking?: ProjectSpawnRequest["ranking"],
 ): Promise<HealthySpawnAccountResolution> {
   if (engine === "antigravity") {
     return antigravityAccountForSpawn(requested ?? null);
@@ -178,6 +179,7 @@ export async function resolveHealthySpawnAccount(
     bindings,
     preferredId: routing ?? null,
     model,
+    ranking,
     /* Both historical launch hints now share reset-aware capacity ranking. */
     unbound: "engine-default" as const,
   };
@@ -277,7 +279,16 @@ export async function resolveHealthySpawnAccount(
      the machine picked with the fence unread. That is the same thing the Codex
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
-  const accounts = claudeAccounts;
+  const selectionTime = Date.now();
+  const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
+    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
+  const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
+  const accounts = named === null ? claudeAccounts.filter(account => {
+    const capacity = claudeCapacity.get(account.id);
+    return ranking
+      ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
+      : capacity !== "exhausted";
+  }) : claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -790,6 +801,7 @@ export const accountManager: AccountManager = {
       bindings: accountProjectBindings(),
       requestedId: request.requestedId,
       requireCapacity: request.requireCapacity,
+      ranking: request.ranking,
       model: request.model,
       /* The caller's continuity hint outranks the engine's routing as an
          ORDERING, and neither one widens the candidate set. */
@@ -802,9 +814,9 @@ export const accountManager: AccountManager = {
     return { kind: "available", account: contextForSpawn(engine, selected.accountId ?? undefined, request.project),
       ...(engine === "claude" && selected.accountId ? { accountSelection: claudeSelectionSnapshot(observations, selected.accountId, request.model, selectionNow) } : {}) };
   },
-  resolveTranscriptOwner(engine, transcript) {
+  resolveTranscriptOwner(engine, transcript, registry = agentRegistry()) {
     if (engine === "antigravity") {
-      const recorded = agentRegistry().transcriptAccountId("antigravity", transcript);
+      const recorded = registry.transcriptAccountId("antigravity", transcript);
       const accounts = listAntigravityAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return antigravityAccountContext(byRecord);
@@ -813,7 +825,7 @@ export const accountManager: AccountManager = {
       return byHome ? antigravityAccountContext(byHome) : null;
     }
     if (engine === "copilot") {
-      const recorded = agentRegistry().transcriptAccountId("copilot", transcript);
+      const recorded = registry.transcriptAccountId("copilot", transcript);
       const accounts = listCopilotAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return copilotAccountContext(byRecord);
@@ -825,7 +837,7 @@ export const accountManager: AccountManager = {
        names the owning account directly. Path-layout derivation below stays
        as recovery for artifacts the registry never saw — it collapses once
        transcript roots stop being account-scoped. */
-    const recorded = agentRegistry().transcriptAccountId(engine, transcript);
+    const recorded = registry.transcriptAccountId(engine, transcript);
     if (recorded) {
       if (engine === "claude") {
         const item = listClaudeAccounts().find((candidate) => candidate.id === recorded);

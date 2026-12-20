@@ -170,6 +170,37 @@ test("a bound attempt that never left the queue is not a launch", () => {
   expect(identity.model).toBe("opus");
 });
 
+test("a skip that never started an agent is not a launch, so an override since then shows", () => {
+  /* The skip was recorded while the stage still said Codex; the stage now says Opus. */
+  const record = pipeline([BUILD, REVIEW], [
+    { stageId: "build", attempts: [attempt(1, { state: "skipped", conversationId: null, agentPath: null, launchId: null,
+      effectiveRole: role({ engine: "codex", model: "gpt-6.3-astra" }) })] },
+  ]);
+  expect(stageIdentity(record, BUILD)).toEqual({
+    engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
+    source: "configured", modelIsDefault: true, next: null,
+  });
+});
+
+test("a skipped attempt whose agent did start keeps the values it ran on, and names the next ones", () => {
+  const record = pipeline([BUILD, REVIEW], [
+    { stageId: "build", attempts: [attempt(1, { state: "skipped", conversationId: "conversation_skipped", launchId: "launch-1",
+      effectiveRole: role({ engine: "codex", model: "gpt-6.3-astra" }) })] },
+  ]);
+  const identity = stageIdentity(record, BUILD);
+  expect(identity.source).toBe("launched");
+  expect([identity.engine, identity.model]).toEqual(["codex", "gpt-6.3-astra"]);
+  expect(identity.next).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high" });
+});
+
+test("an engine override of a stage that never ran draws the new engine at once, as configuration", () => {
+  const before = { ...REVIEW, effectiveRole: role({ roleId: "reviewer", engine: "codex", model: "gpt-6.3-astra", effort: "high" }) } as PipelineStage;
+  const after = { ...REVIEW, effectiveRole: role({ roleId: "reviewer", engine: "claude", model: "opus", effort: "high" }) } as PipelineStage;
+  const runs = [{ stageId: "build", attempts: [attempt(1, { state: "passed" })] }, { stageId: "review", attempts: [] }];
+  expect(stageIdentity(pipeline([BUILD, before], runs), before)).toMatchObject({ engine: "codex", model: "gpt-6.3-astra", source: "configured", next: null });
+  expect(stageIdentity(pipeline([BUILD, after], runs), after)).toMatchObject({ engine: "claude", model: "opus", source: "configured", next: null });
+});
+
 test("a stage that has run shows the values it was actually launched on, not the stage configuration", () => {
   /* The account fell back to Sonnet at launch; the stage still says Opus. */
   const record = pipeline([BUILD, REVIEW], [

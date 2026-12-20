@@ -1,4 +1,4 @@
-import { expect, test, harness, loadPipelines, savePipelines, tickPipelines, patchPipeline, path, realProvisioningRepo, fs, ORIGIN_MAIN_SHA } from "./engine.fixture";
+import { expect, test, harness, loadPipelines, savePipelines, tickPipelines, patchPipeline, path, realProvisioningRepo, fs } from "./engine.fixture";
 
 import { normalizeStages } from "./engine";
 import { pipelineControllerJobLanes, settlePipelineControllerJobs } from "./controllerJobs";
@@ -16,7 +16,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 import type { PipelineStageInput, PatchPipelineRequest } from "./types";
 import type { BoardTask } from "@/lib/tasks/types";
-import { create, taskId, taskUrl, stage, pass, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
+import { create, taskId, taskUrl, stage, pass, lane, attempt, fixture, provisionBeforeDispatch, step, submitted } from "./engine.cloud.fixture";
 
 test.each(["reject", "edit"] as const)("proactive authority is rechecked before cloud dispatch after %s", async change => {
   const { admitProactiveTask, decideProactiveTask, proactiveDecisionToken } = await import("@/lib/tasks/proactive");
@@ -556,19 +556,21 @@ for (const [id, refuseHook, exhaustedWriter, diffOutage, lateWriter] of [["build
   } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
 }, 30_000);
 
-// Provisioning can reserve the first Cloud stage in the same controller pass.
-const HOSTED_ORIGIN = "https://github.com/sample/project.git";
-function hostedBackend(options: Parameters<typeof stubCloudBackend>[0]) {
-  const backend = stubCloudBackend({ repository: "sample/project", ref: "main", ...options });
-  backend.setHead(ORIGIN_MAIN_SHA);
-  return backend;
+async function provisionHostedProject(h: ReturnType<typeof harness>) {
+  const record = await provisionBeforeDispatch(h);
+  record.delivery!.target.remote = "https://github.com/sample/project.git";
+  record.baseBranch = "main";
+  savePipelines([record]);
+  return record;
 }
 
 for (const createEnvironment of [false, true]) test(`an unconfigured project discovers or creates its account environment through real hosted HTTP/WebSocket transport (create: ${createEnvironment})`, async () => {
   const accountId = createEnvironment ? "cloud-create" : "cloud-discover";
-  const { h, submits } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId });
-  const backend = hostedBackend({ create: createEnvironment });
+  const { h, submits } = await fixture({ enabled: false, accountId });
+  const backend = stubCloudBackend({ create: createEnvironment, repository: "sample/project", ref: "main" });
   try {
+    const record = await provisionHostedProject(h);
+    backend.setHead(record.lastPassedCommit);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     await submitted(h, ["00000000", "0000", "0000", "0000", "000000000000"].join("-"));
     expect(attempt().cloud).toMatchObject({ environmentId: `asenvcfg_${accountId}`, accountId });
@@ -584,9 +586,10 @@ for (const createEnvironment of [false, true]) test(`an unconfigured project dis
 });
 
 test("a missing workspace GitHub connection stops a required Cloud stage durably with its exact prerequisite", async () => {
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId: "cloud-missing" });
-  const backend = hostedBackend({ create: true, missingConnector: true });
+  const { h } = await fixture({ enabled: false, accountId: "cloud-missing" });
+  const backend = stubCloudBackend({ create: true, missingConnector: true, repository: "sample/project", ref: "main" });
   try {
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     for (let i = 0; i < 8 && !h.spawnInputs.length; i++) await step(h);
     expect(attempt().error).toContain("github_connector_not_configured");
@@ -608,9 +611,10 @@ test.each([
   { name: "a stage configuration refusal", replies: { "thread/start": { error: { code: -32600, message: "effort unsupported", data: { codexErrorInfo: "badRequest" } } } },
     fallback: null, refusal: "Codex Cloud RPC refused (thread/start, code badRequest, rpc -32600, category configuration): effort unsupported" },
 ])("$name through the hosted transport records its cause; every cause stops the required Cloud stage", async ({ replies, fallback, refusal }) => {
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId: "cloud-refused" });
-  const backend = hostedBackend({ replies });
+  const { h } = await fixture({ enabled: false, accountId: "cloud-refused" });
+  const backend = stubCloudBackend({ repository: "sample/project", ref: "main", replies });
   try {
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     for (let i = 0; i < 8 && !h.spawnInputs.length && !lane().runs[0]?.attempts.at(-1)?.cloud?.error; i++) await step(h);
     await step(h); await step(h);
@@ -632,12 +636,13 @@ const privateRefusalBodies = [
 
 test.each(privateRefusalBodies.flatMap(body => (["rpc", "preparation"] as const).map(kind => ({ ...body, kind }))))(
   "review privacy: $kind $format body and headers never reach the persisted attempt or fallback reason", async ({ kind, message }) => {
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId: "cloud-refused" });
+  const { h } = await fixture({ enabled: false, accountId: "cloud-refused" });
   const replies = { "command/exec": kind === "rpc"
     ? { error: { code: -32600, message, data: { codexErrorInfo: "providerRefusalFixture" } } }
     : { result: { exitCode: 128, stdout: "", stderr: message } } };
-  const backend = hostedBackend({ replies });
+  const backend = stubCloudBackend({ repository: "sample/project", ref: "main", replies });
   try {
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient(backend.dependencies);
     for (let i = 0; i < 8 && !h.spawnInputs.length; i++) await step(h);
     const expected = kind === "rpc"
@@ -659,9 +664,11 @@ test.each(privateRefusalBodies.flatMap(body => (["rpc", "preparation"] as const)
 });
 
 test("an environment changed after pipeline preparation stops before Cloud work", async () => {
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId: "cloud-changed" });
-  const backend = hostedBackend({});
+  const { h } = await fixture({ enabled: false, accountId: "cloud-changed" });
+  const backend = stubCloudBackend({ repository: "sample/project", ref: "main" });
   try {
+    const record = await provisionHostedProject(h);
+    backend.setHead(record.lastPassedCommit);
     const client = createHostedCloudStageClient(backend.dependencies);
     const prepare = client.prepareEnvironment!;
     client.prepareEnvironment = async input => {
@@ -814,12 +821,12 @@ for (const source of ["explicit", "role", "project-default"] as const) {
 
 test.each([true, false])("a refused connect removes binding readiness and never launches locally (offline: %s)", async offline => {
   const accountId = offline ? "connect-offline" : "connect-conflict";
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId });
-  const backend = hostedBackend({ replies: {
+  const { h } = await fixture({ enabled: false, accountId });
+  const backend = stubCloudBackend({ repository: "sample/project", replies: {
     "command/exec": { error: { code: -32602, message: offline ? "environment registry connect returned 409 Conflict: environment_offline: Environment is not connected." : "environment registry connect returned 409 Conflict" } },
   } });
   try {
-    const record = lane();
+    const record = await provisionHostedProject(h);
     let waits = 0;
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => { waits++; } });
     for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
@@ -836,12 +843,14 @@ test.each([true, false])("a refused connect removes binding readiness and never 
 });
 
 test("a stage with a ready binding survives deferred registry connect and passes in Cloud", async () => {
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId: "connect-success" });
+  const { h } = await fixture({ enabled: false, accountId: "connect-success" });
   const replies: NonNullable<NonNullable<Parameters<typeof stubCloudBackend>[0]>["replies"]> = {
     "command/exec": { error: { code: -32602, message: "environment registry connect returned 409 Conflict: environment_offline: Environment is not connected." } },
   };
-  const backend = hostedBackend({ replies });
+  const backend = stubCloudBackend({ repository: "sample/project", replies });
   try {
+    const record = await provisionHostedProject(h);
+    backend.setHead(record.lastPassedCommit);
     let waits = 0;
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => {
       if (++waits === 8) delete replies["command/exec"];
@@ -861,12 +870,13 @@ test("a stage with a ready binding survives deferred registry connect and passes
 });
 
 test("a fresh controller cannot restart the connect budget after a persisted submitting attempt", async () => {
-  const { h } = await fixture({ origin: HOSTED_ORIGIN, enabled: false, accountId: "connect-restart" });
-  const backend = hostedBackend({ replies: {
+  const { h } = await fixture({ enabled: false, accountId: "connect-restart" });
+  const backend = stubCloudBackend({ repository: "sample/project", replies: {
     "command/exec": { error: { code: -32602, message: "environment registry connect returned 409 Conflict: environment_offline: Environment is not connected." } },
   } });
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   try {
+    await provisionHostedProject(h);
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => { entered.resolve(); await release.promise; } });
     for (let i = 0; i < 4 && !pipelineControllerJobLanes().includes(lane().id); i++) await tickPipelines([], h.ports);
     expect({ jobs: pipelineControllerJobLanes(), error: attempt()?.cloud?.error }).toMatchObject({ jobs: expect.arrayContaining([lane().id]) });

@@ -45,7 +45,19 @@ export class DocumentRefusal extends Error {
 
 export type DocumentEnvironment = { home: string; stateDir: string };
 
-export type LoadedDocument = { file: File; filename: string; caption: string | null };
+export type LoadedDocument = {
+  file: File; filename: string; caption: string | null;
+  /** The class the content scan found when the caller asked for a report
+      instead of a refusal (an operator-ordered secret delivery); otherwise
+      always null, because a hit refuses the document. */
+  contentSecretClass: string | null;
+};
+
+/** `refuse` is every ordinary send. `report` is only the operator-ordered
+    delivery to the paired owner's private chat: the file's own content may
+    then carry the secret it was ordered for. Paths, names and captions are
+    screened either way. */
+export type DocumentContentSecrets = "refuse" | "report";
 
 const MIME: Record<(typeof DOCUMENT_EXTENSIONS)[number], string> = {
   ".md": "text/markdown",
@@ -56,6 +68,7 @@ const MIME: Record<(typeof DOCUMENT_EXTENSIONS)[number], string> = {
   ".csv": "text/csv",
   ".html": "text/html",
   ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -71,7 +84,7 @@ const OFFICE_MAIN_PART = {
   docx: "word/document.xml",
   pptx: "ppt/presentation.xml",
 } as const;
-type DocumentKind = "text" | "pdf" | "image" | keyof typeof OFFICE_MAIN_PART;
+type DocumentKind = "text" | "pdf" | "image" | "video" | keyof typeof OFFICE_MAIN_PART;
 const TYPE_CLASS: Record<(typeof DOCUMENT_EXTENSIONS)[number], DocumentKind> = {
   ".md": "text",
   ".markdown": "text",
@@ -81,6 +94,7 @@ const TYPE_CLASS: Record<(typeof DOCUMENT_EXTENSIONS)[number], DocumentKind> = {
   ".csv": "text",
   ".html": "text",
   ".pdf": "pdf",
+  ".mp4": "video",
   ".png": "image",
   ".jpg": "image",
   ".jpeg": "image",
@@ -523,7 +537,8 @@ function readOpenedFile(requested: string, real: string, maxBytes: number, reche
 /**
  * Checks and loads one document before the caller can contact Telegram.
  */
-export function loadDocument(input: unknown, roots: readonly string[], environment: DocumentEnvironment): LoadedDocument {
+export function loadDocument(input: unknown, roots: readonly string[], environment: DocumentEnvironment,
+  contentSecrets: DocumentContentSecrets = "refuse"): LoadedDocument {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new DocumentRefusal("document_invalid", "document needs {path, filename?, caption?}");
   }
@@ -562,6 +577,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   }, resolved => assertSafeDocumentMetadataAt([{ location: "document.resolved path", value: resolved }]));
 
   const signature = extension === ".pdf" ? bytes.subarray(0, 5).toString("latin1") === "%PDF-"
+    : extension === ".mp4" ? bytes.subarray(4, 8).toString("latin1") === "ftyp"
     : extension === ".png" ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
       : extension === ".jpg" || extension === ".jpeg" ? bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
         : true;
@@ -619,7 +635,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
       throw new DocumentRefusal("document_invalid", "The Office package could not be fully inspected. Its ZIP or XML is damaged, unsupported, encrypted or exceeds inspection limits, or it embeds an object that cannot be inspected.");
     }
   }
-  if (hit) {
+  if (hit && contentSecrets !== "report") {
     throw new DocumentRefusal("document_secret",
       `The file contains what looks like a secret (${hit.secretClass}) in ${hit.location}, line ${hit.line}. Remove it before sending.`, hit.secretClass, hit.line, hit.location);
   }
@@ -629,6 +645,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
     file: new File([Uint8Array.from(bytes)], filename, { type }),
     filename,
     caption: typeof caption === "string" && caption !== "" ? caption : null,
+    contentSecretClass: hit?.secretClass ?? null,
   };
 }
 

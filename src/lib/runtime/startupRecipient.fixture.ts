@@ -119,8 +119,8 @@ export async function waitFor(predicate: () => boolean, attempts = 100): Promise
   throw new Error("startup delivery did not settle");
 }
 
-export function recipientDispatchPipeline(conversationId?: `conversation_${string}`) {
-  const pipeline = buildPipeline({ id: "recipient-dispatch-pipeline", task: "synthetic dispatch authority", project: "synthetic", repoDir: "/repo",
+export function recipientDispatchPipeline(conversationId?: `conversation_${string}`, id = "recipient-dispatch-pipeline") {
+  const pipeline = buildPipeline({ id, task: "synthetic dispatch authority", project: "synthetic", repoDir: "/repo",
     stages: [{ id: "build", kind: "run", prompt: "build", next: null, effectiveRole: { roleId: null, engine: "codex", model: "gpt-5.6-sol", effort: "medium", access: "read-write", promptScaffold: null } }],
     srcPath: null, srcConversationId: null, now: "2026-07-01T00:00:00.000Z" });
   if (conversationId) pipeline.runs[0]!.attempts.push({
@@ -248,6 +248,8 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
   process.env.LLV_STATE_DIR = directory;
   savePipelines([]);
   const { registry, conversation, sessionId, artifactPath } = structuredRestartFixture(directory,"codex","unhosted");
+  const retryStartup = race === "dispatch-retry-pipeline";
+  if (retryStartup) savePipelines([recipientDispatchPipeline(conversation.id)]);
   const key = { engine: "codex" as const, sessionId };
   const socketDirectory = path.join(directory,"socket"); fs.mkdirSync(socketDirectory,{mode:0o700});
   const socketPath = path.join(socketDirectory,"rpc.sock");
@@ -330,7 +332,8 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
     replacementSequence++;
     const entry=registry.startupHostSnapshot(key).entries[`codex:${sessionId}`]!;
     if (race.endsWith("-pipeline")) {
-      const pipeline = recipientDispatchPipeline(race === "dispatch-recipient-pipeline" ? conversation.id : undefined);
+      const pipeline = recipientDispatchPipeline(race === "dispatch-recipient-pipeline" || retryStartup ? conversation.id : undefined);
+      if (retryStartup) pipeline.spec = "updated task";
       savePipelines([pipeline]);
     }
     else if (race.endsWith("-seat")) seats=[activeSeat("recipient-wire", replacementSequence + 1, conversation.id, artifactPath)];
@@ -370,8 +373,10 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
   projectHostedRestart(journal,"codex",conversation.id,sessionId,directory,artifactPath);
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const prepare = registry.prepareReadOnlySnapshot.bind(registry);
+  let interrupted = false;
   const census = spyOn(registry,"prepareReadOnlySnapshot").mockImplementation(async signal => {
     if (phase === "census") { entered.resolve(); await release.promise; }
+    if (interrupted) throw new Error("fixture inventory writer busy");
     return prepare(signal);
   });
   const readEvidence = pipelineState.readCompactPipelineEvidence;
@@ -433,9 +438,10 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
   try {
     await bindStructuredDeliveryQueue([],{registry,client,recover,deferStartupWork:true,
       watchdogIntervalMs:0,settlementSweepMs:0,hostlessSettleIntervalMs:0});
-    startup = adoptStructuredHostsAtStartup({registry,client,orchestratorSeats:() => seats,
+    const boot = () => adoptStructuredHostsAtStartup({registry,client,orchestratorSeats:() => seats,
       refreshTranscriptState:async () => {},schedule:() => ({unref(){}}),adopt:async () => [],adoptClaude:async () => []})
       .then(() => {finished=true;});
+    startup = boot();
     await entered.promise;
     expect(registry.conversationMemberships(conversation.id)).toEqual([]);
     if (custody?.directReconnect) {
@@ -470,6 +476,27 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
       const operation = journal.operationResult("recipient-original")!;
       expect(operation.receipt.status).not.toBe("delivered");
       expect(operation.receipt.operationId).toBe("recipient-original");
+      if (race === "dispatch-refresh-seat" || retryStartup) {
+        // A later pass may renew the proof for this same live recipient.
+        expect(operation.receipt.status).toBe("queued");
+        interrupted = retryStartup;
+        release.resolve();
+        if (retryStartup) {
+          await expect(startup).rejects.toThrow("fixture inventory writer busy");
+          startup = undefined;
+          for (let attempt = 0; attempt < 3; attempt++) await expect(boot()).rejects.toThrow("fixture inventory writer busy");
+          await kick();
+          expect(finished).toBe(false);
+        } else await startup;
+        await observe(sendReturned.promise, "retrying the original admission");
+        expect(journal.operationResult("recipient-original")?.receipt).toMatchObject({
+          status: "delivered", conversationId: conversation.id, idempotencyKey: "recipient-original",
+        });
+        await kick();
+        expect(messages().map(row => row.payload.id)).toEqual(["recipient-original"]);
+        expect(JSON.stringify(messages()[0].payload.input)).toContain("original addressed message");
+        expect(spawns).toBe(0);
+      }
       if (custody) expect(operation.receipt).toMatchObject({ status: "queued", idempotencyKey: "recipient-original",
         conversationId: conversation.id, text: "original addressed message" });
       if (custody && (kind === "live" || custody.timing === "initial")) expect(spawns).toBe(0);
@@ -507,16 +534,22 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
       expect(spawns).toBe(1);
     }
   } finally {
-    census.mockRestore(); pipelineRead.mockRestore(); tail.mockRestore(); dispatch.mockRestore(); preparation.mockRestore(); release.resolve(); await startup;
-    const { structuredDeliveryHostForConversation } = await import("./structuredDeliveryController");
-    const current = structuredDeliveryHostForConversation(conversation.id);
-    await bindStructuredDeliveryQueue([],{registry,client:null});
-    (current as CodexAppServerHost | null)?.detachForViewerRestart();
-    host?.detachForViewerRestart();
-    await stopFixtureTree(engine);
-    journal.close();registry.close();
-    if (oldState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR=oldState;
-    fs.rmSync(directory,{recursive:true,force:true});
+    census.mockRestore(); pipelineRead.mockRestore(); tail.mockRestore(); dispatch.mockRestore(); preparation.mockRestore(); release.resolve();
+    try {
+      if (kind === "live" && replacement && race.startsWith("dispatch-")) {
+        await expect(startup).rejects.toMatchObject({ message: "structured startup host custody changed", hostKey: `codex:${sessionId}` });
+      } else await startup;
+    } finally {
+      const { structuredDeliveryHostForConversation } = await import("./structuredDeliveryController");
+      const current = structuredDeliveryHostForConversation(conversation.id);
+      await bindStructuredDeliveryQueue([],{registry,client:null});
+      (current as CodexAppServerHost | null)?.detachForViewerRestart();
+      host?.detachForViewerRestart();
+      await stopFixtureTree(engine);
+      journal.close();registry.close();
+      if (oldState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR=oldState;
+      fs.rmSync(directory,{recursive:true,force:true});
+    }
   }
 }
 

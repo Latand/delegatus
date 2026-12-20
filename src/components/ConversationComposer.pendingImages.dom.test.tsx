@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { Window } from "happy-dom";
@@ -8,15 +8,18 @@ import { createRoot } from "react-dom/client";
 
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { FileEntry } from "@/lib/types";
+import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
+import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 
 const dom = new Window();
-Object.assign(globalThis, {
+const globals = {
   window: dom,
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
+  Element: dom.Element,
   HTMLElement: dom.HTMLElement,
   HTMLButtonElement: dom.HTMLButtonElement,
   Event: dom.Event,
@@ -28,7 +31,8 @@ Object.assign(globalThis, {
   cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
   localStorage: dom.localStorage,
   sessionStorage: dom.sessionStorage,
-});
+  fetch: async () => Response.json({}, { status: 404 }),
+};
 (dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({
   matches: query.includes("max-width"),
   media: query,
@@ -47,15 +51,26 @@ function publishReceipts(next: RuntimeReceipt[]): void {
   for (const listener of receiptListeners) listener();
 }
 import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
-import { readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
+import { enqueueOutbox, readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { MOBILE_STAGED_STRIP_PX, mobileComposerCeiling } from "@/lib/composerScroll";
-import { translate } from "@/lib/i18n";
+import { getLocale, setLocale, translate } from "@/lib/i18n";
 
 /* Attachment submissions are kept in IndexedDB before they reach the wire. */
-const composerStorage = installComposerStorageForTests();
-afterAll(() => composerStorage.uninstall());
+let composerStorage: ReturnType<typeof installComposerStorageForTests>;
+const previousGlobals = new Map<string, PropertyDescriptor | undefined>();
+let previousLocale: ReturnType<typeof getLocale>;
 
 beforeEach(() => {
+  // Other DOM files install their own globals, including a queued FileReader.
+  previousLocale = getLocale();
+  for (const key of Object.keys(globals)) previousGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  Object.assign(globalThis, globals);
+  dom.localStorage.clear();
+  dom.sessionStorage.clear();
+  setLocale("en");
+  resetOutboxForTests();
+  resetRetainedQueueAdmissionsForTests();
+  composerStorage = installComposerStorageForTests();
   setRuntimeUiEnabledForTests(false);
   setConversationComposerRuntimeDependenciesForTests({
     useRuntimeReceiptsForArtifact: () => useSyncExternalStore(
@@ -69,10 +84,21 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  composerStorage.reset();
-  setConversationComposerRuntimeDependenciesForTests(null);
-  setRuntimeUiEnabledForTests(null);
+afterEach(async () => {
+  try {
+    await dom.happyDOM.abort();
+  } finally {
+    composerStorage.uninstall();
+    resetOutboxForTests();
+    resetRetainedQueueAdmissionsForTests();
+    setConversationComposerRuntimeDependenciesForTests(null);
+    setRuntimeUiEnabledForTests(null);
+    setLocale(previousLocale);
+    for (const [key, descriptor] of previousGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
 
 test("queue-first: a lost image send keeps its own immutable snapshot while retry is blocked until the late delivery settles it", async () => {
@@ -145,6 +171,15 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
+  const untilPayloadSettled = async (key: string) => {
+    let remaining = 200;
+    let retained = await composerSubmissionPayloads.restore({ conversationId: "conv-pending-images", key });
+    while (retained && remaining-- > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      retained = await composerSubmissionPayloads.restore({ conversationId: "conv-pending-images", key });
+    }
+    expect(retained).toBeNull();
+  };
   const lateReceipt = (revision: number): RuntimeReceipt => ({
     operationId: "op-late-delivery",
     idempotencyKey: sentKeys[0]!,
@@ -206,11 +241,105 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     expect(sentKeys).toHaveLength(2);
     expect(sentKeys[1]).not.toBe(sentKeys[0]);
     expect(sentImageCounts[1]).toBe(1);
+    /* Legacy success starts payload settlement without awaiting it. Wait until
+       its durable tombstone and payload release finish before afterEach restores
+       IndexedDB globals for the next fixture. */
+    await untilPayloadSettled(sentKeys[0]!);
+    await untilPayloadSettled(sentKeys[1]!);
   } finally {
     flushSync(() => root.unmount());
+    host.remove();
     publishReceipts([]);
-    sessionStorage.clear();
-    resetOutboxForTests();
+  }
+});
+
+/* Incident 2026-12-19: the operator sent words with two pictures to a fresh
+   seat. The words arrived alone under the message's own key and the pictures
+   stayed on a bubble that was never delivered. The row had been prepared by a
+   composer whose memory this mount does not share (a remount, or a second mount
+   of the same conversation taking the row from the shared queue); the
+   dispatching composer read its own memory, found no pictures, and sent the
+   text. The queued row's own counts now decide, and the sealed copy is the
+   only thing that goes out. */
+function foreignDispatchFile(conversationId: string): FileEntry {
+  return {
+    path: `/${conversationId}.jsonl`, root: "codex-sessions", name: `${conversationId}.jsonl`, project: "viewer",
+    title: "Foreign dispatch", engine: "codex", kind: "session", fmt: "codex", parent: null, mtime: 1, size: 1,
+    activity: "idle", proc: "running", pid: null, conversationId, pendingQuestion: null, waitingInput: null,
+  } as FileEntry;
+}
+
+async function mountForeignDispatcher(conversationId: string, sent: { key: string; text: string; images: number }[]) {
+  globalThis.fetch = (async (input, init) => {
+    if (String(input) !== "/api/conversation-host") return Response.json({}, { status: 404 });
+    const body = JSON.parse(String(init?.body)) as { clientMessageId: string; text: string; images?: unknown[] };
+    sent.push({ key: body.clientMessageId, text: body.text, images: body.images?.length ?? 0 });
+    return { ok: true, status: 200, json: async () => ({ ok: true, outcome: "delivered-to-live" }) } as Response;
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  flushSync(() => root.render(<ConversationComposer file={foreignDispatchFile(conversationId)} />));
+  // This mount hydrates its saved copies before the other composer prepares the row.
+  for (let attempt = 0; attempt < 20; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+  return { host, root };
+}
+
+const twoPictures = [
+  { id: "picture-a", base64: Buffer.from("png-picture-a").toString("base64"), mime: "image/png", preview: "" },
+  { id: "picture-b", base64: Buffer.from("png-picture-b").toString("base64"), mime: "image/png", preview: "" },
+];
+
+test("a queued message with two pictures prepared by another composer goes out with both pictures, never as words alone", async () => {
+  const conversationId = "conv-foreign-dispatch";
+  const key = "op_foreign-dispatch-two-pictures";
+  const text = "here are the two screenshots";
+  const sent: { key: string; text: string; images: number }[] = [];
+  const { host, root } = await mountForeignDispatcher(conversationId, sent);
+  try {
+    /* What the preparing composer leaves behind: the sealed copy in the shared
+       store, its one wire claim, and a queued row that records two pictures. */
+    const ref = await composerSubmissionPayloads.retain({ conversationId, key }, { text, images: twoPictures, files: [], policy: "interrupt-active" });
+    await composerSubmissionPayloads.seal(ref, { route: "legacy", body: {
+      text, images: twoPictures.map(({ base64, mime }) => ({ base64, mime })), idempotencyKey: key, clientMessageId: key,
+      path: `/${conversationId}.jsonl`, origin: { kind: "operator" },
+    } });
+    expect(await composerSubmissionPayloads.beginAttempt(ref)).toBe(true);
+    flushSync(() => enqueueOutbox(conversationId, { id: key, text, images: twoPictures.length, at: Date.now() }));
+    for (let attempt = 0; attempt < 200 && sent.length === 0; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    expect(sent).toEqual([{ key, text, images: 2 }]);
+    for (let attempt = 0; attempt < 200 && readOutbox(conversationId).find((entry) => entry.id === key)?.state !== "delivered"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    expect(readOutbox(conversationId).find((entry) => entry.id === key)?.state).toBe("delivered");
+    for (let attempt = 0; attempt < 200 && await composerSubmissionPayloads.restore({ conversationId, key }); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+  }
+});
+
+test("a queued message whose pictures have no saved copy is refused here and says so, instead of sending its words alone", async () => {
+  const conversationId = "conv-foreign-missing";
+  const key = "op_foreign-dispatch-missing-copy";
+  const sent: { key: string; text: string; images: number }[] = [];
+  const { host, root } = await mountForeignDispatcher(conversationId, sent);
+  try {
+    flushSync(() => enqueueOutbox(conversationId, { id: key, text: "words with two pictures", images: 2, at: Date.now() }));
+    for (let attempt = 0; attempt < 200 && readOutbox(conversationId).find((entry) => entry.id === key)?.state !== "failed"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    const row = readOutbox(conversationId).find((entry) => entry.id === key)!;
+    expect(sent).toEqual([]);
+    expect(row.state).toBe("failed");
+    expect(row.error).toBe(translate("en", "composer.payloadCorrupt"));
+    // The row still says what the message carried, so nothing pretends it was text.
+    expect(row.images).toBe(2);
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
   }
 });
 
@@ -271,7 +400,7 @@ test("staged pictures on the phone grow the composer box by their row and leave 
     expect(height()).toBe(alone);
   } finally {
     flushSync(() => root.unmount());
-    sessionStorage.clear();
+    host.remove();
     if (original) Object.defineProperty(proto, "scrollHeight", original);
     else Reflect.deleteProperty(proto, "scrollHeight");
   }

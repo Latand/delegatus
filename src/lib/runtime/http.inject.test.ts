@@ -14,6 +14,7 @@ import type { RuntimeHostClient } from "./client";
 import { FakeEngineHost, createFakeDeliveryLedger, type FakeDeliveryLedger } from "./fixtures/fakeEngineHost";
 import { admissionInFlight, handleRuntimeAdmissionQuery, handleRuntimeCommand, type RuntimeHttpDependencies } from "./http";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
+import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 
 /**
@@ -53,6 +54,7 @@ interface Chain {
   registry: AgentRegistry;
   ledger: FakeDeliveryLedger;
   journal: RuntimeJournal;
+  host: FakeEngineHost;
   conversationId: string;
   drain(): Promise<void>;
 }
@@ -112,6 +114,7 @@ function chain(name: string, options: { activeTurnRef?: string | null; inject?: 
   return {
     ledger,
     journal,
+    host,
     registry,
     conversationId: conversation.id,
     drain: () => queue.drain().then(() => {}),
@@ -122,6 +125,7 @@ function chain(name: string, options: { activeTurnRef?: string | null; inject?: 
       registry: () => registry,
       enqueue: enqueueStructuredMessage,
       kick: () => {},
+      injectionAck: async (conversationId, operationId) => queue.drainFreshAdmission(conversationId, operationId),
     } as RuntimeHttpDependencies,
   };
 }
@@ -136,9 +140,11 @@ test("an injection posted to the route reaches the engine as an injection", asyn
 
   /* ACCEPTED. A 503 here is the whole defect this file was written for: the
      command enqueue builds must be one the journal will admit. */
-  expect(response.status).toBe(202);
+  expect(response.status).toBe(200);
   const body = await response.json() as { operationId: string; receipt?: { kind: string; status: string } };
-  expect(body.receipt).toMatchObject({ kind: "inject", status: "queued" });
+  expect(body.receipt).toBeDefined();
+  expect(body.receipt!.kind).toBe("inject");
+  expect(["delivering", "delivered"]).toContain(body.receipt!.status);
 
   await link.drain();
 
@@ -154,6 +160,80 @@ test("an injection posted to the route reaches the engine as an injection", asyn
   link.journal.close();
 });
 
+test("a held registry claim and an unreadable same-key status never return injection success", async () => {
+  const link = chain("inject-claim-held");
+  link.registry.beginDeliveryAttemptOffLoop = async () => ({ acquired: false });
+  const body = {
+    conversationId: link.conversationId,
+    text: "keep this synthetic injection pending",
+    idempotencyKey: "inject-claim-held-key",
+  };
+  const first = await handleRuntimeCommand(request(body), "inject", link.dependencies);
+  expect(first.status).toBe(503);
+  expect(await first.json()).toMatchObject({ delivery: "uncertain", error: expect.stringContaining("writer acknowledgement") });
+
+  const client = link.dependencies.client!();
+  if (!client) throw new Error("synthetic runtime client is unavailable");
+  link.dependencies.client = () => ({
+    ...client,
+    operationStatus: async () => { throw new Error("synthetic unreadable journal status"); },
+  } as RuntimeHostClient);
+  const replay = await handleRuntimeCommand(request(body), "inject", link.dependencies);
+  expect(replay.status).toBe(503);
+  expect(await replay.json()).toMatchObject({ delivery: "uncertain", error: expect.stringContaining("writer acknowledgement") });
+  expect(link.ledger.injections).toEqual([]);
+  link.journal.close();
+});
+
+test("a missing delivery controller cannot acknowledge a queued injection", async () => {
+  const link = chain("inject-no-controller");
+  setStructuredDeliveryKick(null);
+  link.dependencies.injectionAck = undefined;
+  try {
+    const response = await handleRuntimeCommand(request({
+      conversationId: link.conversationId,
+      text: "stay open until a writer exists",
+      idempotencyKey: "inject-no-controller-key",
+    }), "inject", link.dependencies);
+    expect(response.status).toBe(409);
+    const body = await response.json() as { operationId: string; error: string };
+    expect(body.error).toEqual(expect.any(String));
+    const receipt = link.journal.operationResult(body.operationId);
+    expect(receipt?.receipt.status).toBe("failed");
+    expect(link.ledger.injections).toEqual([]);
+  } finally {
+    setStructuredDeliveryKick(null);
+    link.journal.close();
+  }
+});
+
+test("the composer route waits for the operation-scoped writer acknowledgement", async () => {
+  const link = chain("inject-ack-wait");
+  let releaseAck!: () => void;
+  let writerEntered!: () => void;
+  const entered = new Promise<void>(resolve => { writerEntered = resolve; });
+  const heldAck = new Promise<void>(resolve => { releaseAck = resolve; });
+  const originalInject = link.host.inject.bind(link.host);
+  link.host.inject = async request => {
+    writerEntered();
+    await heldAck;
+    return originalInject(request);
+  };
+  let responseReady = false;
+  const pending = handleRuntimeCommand(request({
+    conversationId: link.conversationId,
+    text: "wait for writer decision",
+    idempotencyKey: "inject-ack-wait-key",
+  }), "inject", link.dependencies).then(response => { responseReady = true; return response; });
+  await entered;
+  expect(responseReady).toBe(false);
+  releaseAck();
+  const response = await pending;
+  expect(response.status).toBe(200);
+  expect(link.ledger.injections).toHaveLength(1);
+  link.journal.close();
+});
+
 test("an injection posted while a turn is running joins it without interrupting", async () => {
   const link = chain("active", { activeTurnRef: "turn-live" });
   const response = await handleRuntimeCommand(request({
@@ -162,7 +242,7 @@ test("an injection posted while a turn is running joins it without interrupting"
     idempotencyKey: "inject-e2e-active",
   }), "inject", link.dependencies);
 
-  expect(response.status).toBe(202);
+  expect(response.status).toBe(200);
   const body = await response.json() as { operationId: string };
   await link.drain();
 
@@ -184,7 +264,7 @@ test("a file attachment rides the injection as a path in the text", async () => 
     files: [{ name: "spec.md", base64: Buffer.from("# spec\n").toString("base64") }],
   }), "inject", link.dependencies);
 
-  expect(response.status).toBe(202);
+  expect(response.status).toBe(200);
   await link.drain();
 
   expect(link.ledger.injections).toHaveLength(1);
@@ -237,8 +317,8 @@ test("replaying the same key returns the first operation and injects once", asyn
   };
   const first = await handleRuntimeCommand(request(body), "inject", link.dependencies);
   const second = await handleRuntimeCommand(request(body), "inject", link.dependencies);
-  expect(first.status).toBe(202);
-  expect(second.status).toBe(202);
+  expect(first.status).toBe(200);
+  expect(second.status).toBe(200);
   const firstBody = await first.json() as { operationId: string };
   const secondBody = await second.json() as { operationId: string };
   expect(secondBody.operationId).toBe(firstBody.operationId);

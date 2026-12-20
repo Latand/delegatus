@@ -10,6 +10,7 @@ import { scanProcesses } from "./tempSweep";
 import { agentLivenessSnapshot, type AgentLivenessSources } from "./lifecycle/liveness";
 import { blockingWaitRole, recordBlockingWait, registryWaitCallSite, resetBlockingWaitsForTests } from "./blockingWaits";
 import { assertOperationLease } from "./operationLease";
+import { DeletionPlan } from "./maintenance/deletionPlan";
 import { indexMergeSuccessors } from "./pipelines/mergeSuccessor";
 import { retentionBytes } from "./selfUpdate/retentionInspection";
 import { RetentionInspectionError, type RetentionInspection } from "./selfUpdate/retentionWorker";
@@ -142,6 +143,9 @@ test.each([
       performanceSpans: { sync: (_site: string, work: () => unknown) => work() },
       mergeRows: async function* (rows: Iterable<unknown>) { yield* rows; },
       admissionReasons: new Map(), laneReasons: new Map(), indexMergeSuccessors,
+      reconcileDraftReadiness: bind(expressions("src/lib/forge/autoMerge.ts", "reconcileDraftReadiness")[0]!, {
+        draftReadBackoff: () => new Map(),
+      }),
       sweepDeferredPullRequestRefreshes: bind(expressions("src/lib/forge/autoMerge.ts", "sweepDeferredPullRequestRefreshes")[0]!, {}),
       refreshLimit: bind(expressions("src/lib/forge/autoMerge.ts", "refreshLimit")[0]!, {}),
       readForgeCache: () => ({ data: { repositories: {} }, error: null }),
@@ -190,7 +194,7 @@ test.each([false, true])("release retention labels its injected process scan (fa
   };
   const entry = bind(expressions("src/lib/selfUpdate/retention.ts", "retainReleases")[0]!, {
     withViewerOperation: h.operation, fs, path, DAY: 86_400_000,
-    TRASH_JOURNAL: /-trash-.*\.json$/, SweepWalkDeferred, RetentionInspectionError,
+    DeletionPlan, TRASH_JOURNAL: /-trash-.*\.json$/, SweepWalkDeferred, RetentionInspectionError,
     retentionErrorDetails: () => "", startupDiagnosticsQuiet: () => true,
     writeJsonDurably: (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value)),
     console: { log() {}, error() {} },

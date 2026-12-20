@@ -217,6 +217,7 @@ export interface ConversationMessage {
   path: string;
   conversationId?: string | null;
   clientMessageId?: string | null;
+  operationId?: string;
   reservedDeliveryId?: string | null;
   /** In-process fence checked after waits before a fresh local reservation. */
   admissionGuard?: DeliveryAdmissionGuard;
@@ -229,7 +230,8 @@ export interface ConversationMessage {
   origin?: MessageOrigin;
   /** How a structured host treats a turn already running. Absent keeps the
       send default, which interrupts it; `queue` waits until the host is idle,
-      and `context-or-queue` adds native context to a supported active host. */
+      and `context-or-queue` adds native context only when the active host can
+      bind it to that turn; otherwise it waits for idle. */
   policy?: "queue" | "context-or-queue" | "steer-or-queue";
 }
 
@@ -347,6 +349,7 @@ export async function deliverConversationMessage(message: ConversationMessage, o
           path: recovered.path,
           conversationId: recovered.conversationId,
           clientMessageId: message.clientMessageId,
+          ...(message.operationId ? { operationId: message.operationId } : {}),
           // Our admitted successor changes the receipt and host identity. Seat
           // authority still applies when reserving its original-key message.
           admissionGuard: recovered.admissionGuard ?? (recovered.spawned ? recoveryAuthorityGuard : admissionGuard),

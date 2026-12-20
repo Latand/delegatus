@@ -398,6 +398,7 @@ test.skipIf(!required && !fs.existsSync(standaloneServer))(
         LLV_STRUCTURED_HOSTS: "0",
         LLV_RUNTIME_EVENTS: "0",
         LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+        LLV_ACCOUNT_QUOTA_DISABLED: "1",
         LLV_FILES_RESPONSE_WORKER_DISABLED: "1",
       },
       stdin: "ignore",
