@@ -712,7 +712,7 @@ test.skipIf(process.platform !== "linux").each(["completed", "closed"] as const)
       expect(proof.isCurrent()).toBeFalse();
       fs.rmdirSync(other.worktreeDir);
       fd = fs.openSync(file, "r");
-      expect((await tick())?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "process_reference" }));
+      expect((await tick())?.outcomes).toContainEqual(expect.objectContaining({ directory, disposition: "live", reasonCode: "reference_observer_hold" }));
       expect(fs.existsSync(file)).toBeTrue();
       fs.closeSync(fd); fd = undefined;
       clock.mockReturnValue(due + 31 * 60_000);
@@ -1270,7 +1270,8 @@ test.skipIf(process.platform !== "linux")("fresh helpers drain more than one exp
     live.runs = [{ stageId: "build", attempts: [attempt] }];
     const consumer = pausedScratchConsumer(checkout);
     live.repoDir = checkout;
-    live.worktreeDir = checkout;
+    Object.assign(live, pipelineIdentity(live.id, live.task, checkout));
+    fs.mkdirSync(path.join(live.worktreeDir, ".git"), { recursive: true });
     fs.symlinkSync(linked, path.join(checkout, "input"));
     savePipelines([...loadPipelines().filter(lane => lane.id !== live.id), live, consumer]);
     const held = [linked, opened, running];
@@ -1356,7 +1357,7 @@ test.each([
   try {
     const report = await runAttemptTempSweep({ scan: emptyScan, availableBytes: () => freeBytes, references },
       { ...workMode, LLV_ATTEMPT_TEMP_CAP_BYTES: capBytes });
-    expect(report).toMatchObject({ lowSpace, pressure: false, pass: null, rootPageLimit: 32, checked: 1, removed: 1 });
+    expect(report).toMatchObject({ lowSpace, pressure: false, pass: null, rootPageLimit: 32, expiryPage: { checked: 1, removed: 1 }, removed: 1 });
     expect(fs.existsSync(expired!)).toBeFalse();
     expect(fs.readFileSync(path.join(young!, "payload"), "utf8")).toBe("fixture");
     expect(store.activePressurePass()).toBeNull();
@@ -1591,7 +1592,9 @@ test("scheduled mutation fence backoff allows prompt resumption of journaled tra
     const starting = await productionFixtureTick(WORK_TICK + 60_000, ["--fixture-mutation-fence=observe"], env);
     expect(starting).toMatchObject({ pressure: false, removed: 0, fixtureMutationFences: 0,
       outcomes: [expect.objectContaining({ reasonCode: "recovery_binding_scan" })] });
-    const resumed = await productionFixtureTick(WORK_TICK + 120_000, ["--fixture-mutation-fence=observe"], env);
+    const early = await productionFixtureTick(WORK_TICK + 120_000, ["--fixture-mutation-fence=observe"], env);
+    expect(early).toMatchObject({ removed: 0, fixtureMutationFences: 0 });
+    const resumed = await productionFixtureTick(WORK_TICK + 15 * 60_000, ["--fixture-mutation-fence=observe"], env);
     expect(resumed).toMatchObject({ pressure: false, checked: 1, removed: 1, errors: 0 });
     expect(resumed.fixtureMutationFences).toBeGreaterThan(0);
     expect(fs.existsSync(trash)).toBeFalse();
@@ -1653,7 +1656,7 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
       store.defer(directory!, now + 15 * 60_000);
       const starting = await runAttemptTempSweep({ ...workPorts, references }, workMode);
       expect(starting).toMatchObject({ removed: 0, outcomes: [expect.objectContaining({ reasonCode: "recovery_binding_scan" })] });
-      now += 60_000;
+      now += 15 * 60_000;
     }
     let quarantineReads = 0, quarantine: string | undefined, injected = false;
     const report = await runAttemptTempSweep({ ...workPorts,
@@ -1925,7 +1928,7 @@ test.skipIf(process.platform !== "linux")("unregistered retirement refreshes che
   const { runUnregisteredScratchPass } = await import("./unregisteredScratch");
   const { removeTreeWithinAttemptBudget } = await import("./attemptTempRemoval");
   const scratch = statePath("scratch"); fs.mkdirSync(scratch, { recursive: true });
-  const first = path.join(scratch, "llv-stage-boundary-a1"), second = path.join(scratch, "llv-stage-boundary-b2");
+  const first = path.join(scratch, "llv-stage-bndra1"), second = path.join(scratch, "llv-stage-bndrb2");
   const checkout = path.join(root, "consumer"); fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
   for (const directory of [first, second]) { fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "fixture"); }
   const old = new Date(Date.now() - 48 * 60 * 60_000);
@@ -1958,7 +1961,7 @@ test.skipIf(process.platform !== "linux")("unregistered quarantine replay rechec
   const { runUnregisteredScratchPass } = await import("./unregisteredScratch");
   const { removeTreeWithinAttemptBudget } = await import("./attemptTempRemoval");
   const scratch = statePath("scratch"); fs.mkdirSync(scratch, { recursive: true });
-  const directory = path.join(scratch, "llv-stage-quarantine-a1"), checkout = path.join(root, "consumer");
+  const directory = path.join(scratch, "llv-stage-quara1"), checkout = path.join(root, "consumer");
   fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "fixture");
   fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
   const old = new Date(Date.now() - 48 * 60 * 60_000);
