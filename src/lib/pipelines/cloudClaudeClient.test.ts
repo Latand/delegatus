@@ -451,6 +451,7 @@ test("a part that joined the running turn binds through the turn's result, which
 test.each([
   ["no receipt", (_token: string) => '```json\n{"status":"pass","findings":[]}\n```'],
   ["another part's token", (_token: string) => `Receipt ${"f".repeat(32)}\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\``],
+  ["the receipt below its first line", (token: string) => `Done.\nReceipt ${token}\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\``],
 ])("a turn that read the last part and ended with %s is a confirmed failure, never a verdict", async (_name, final) => {
   const fake = provider({ onSend: (text, id) => {
     if (!text.startsWith("Input part")) return null;
@@ -459,10 +460,85 @@ test.each([
   } });
   const client = createClaudeCloudStageClient(fake.dependencies);
   const submitted = await client.submit(submitInput()), bound = access(submitted);
+  /* A right receipt from a turn before the part was read is outside the bound turn. */
+  fake.sessions.get(fake.sessionId)!.events.splice(1, 0, { sequence_num: "1.5", event_type: "assistant", payload: { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `Receipt ${submitted.thread!.turnId}\nEarlier.` }] } } });
   fake.assistant(fake.sessionId, [{ type: "text", text: final(submitted.thread!.turnId) }]);
+  fake.assistant(fake.sessionId, [{ type: "text", text: "Nothing more to add." }]);
   fake.endTurn(fake.sessionId, "last-part");
   expect(await client.poll(bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
   await expect(client.readFinalMessage(bound)).rejects.toThrow("not bound");
+});
+
+/** A writer's turn as a live session ran it: the export, the answer, then a stop hook's message and one more reply before the turn's result. */
+async function hookedWriterTurn() {
+  const fake = provider({ onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last-part", message: { role: "user", content: text } });
+    return { state: "queued" };
+  } });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const submitted = await client.submit(submitInput({ writable: true }));
+  const id = fake.sessionId, nonce = /nonce ([a-f0-9]{32}),/.exec(fake.sent.at(-1)!)![1]!;
+  let calls = 0;
+  const exportPatch = (patch: string) => {
+    const bytes = Buffer.from(patch), call = ++calls;
+    fake.bash(id, `export-${call}`, "git add -A", `DELEGATUS-DIFF ${nonce} ${bytes.length} ${createHash("sha256").update(bytes).digest("hex")}\n1`);
+    fake.bash(id, `blocks-${call}`, "awk", `DELEGATUS-DIFF-BLOCK ${nonce} 1 ${bytes.toString("base64")}`);
+  };
+  const reply = (text: string, model?: string) => fake.assistant(id, [{ type: "text", text }], model);
+  const hook = () => {
+    fake.push(id, { type: "user", uuid: "stop-hook", isSynthetic: true, message: { role: "user", content: "Stop hook feedback: there are uncommitted changes. Please commit and push." } });
+  };
+  return { fake, client, bound: access(submitted), token: submitted.thread!.turnId, exportPatch, reply, hook, end: () => fake.endTurn(id, "last-part") };
+}
+const patchOf = (line: string) => `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+${line}\n`;
+const answer = (token: string, status: string, summary: string) => `Receipt ${token}\n${summary}\n\n\`\`\`json\n{"status":"${status}","findings":[]}\n\`\`\``;
+
+test("a reply a stop hook draws after the receipt changes neither the verdict, the model nor the patch", async () => {
+  const turn = await hookedWriterTurn();
+  turn.exportPatch(patchOf("answered"));
+  turn.reply(answer(turn.token, "needs_decision", "The suite could not run."));
+  turn.hook();
+  /* The later reply edits and exports again without a receipt: the answer keeps the state it described. */
+  turn.exportPatch(patchOf("edited after the answer"));
+  turn.reply("I am not committing or pushing: this session's instructions rule both out.", "claude-haiku-5-5");
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+  const final = await turn.client.readFinalMessage(turn.bound);
+  expect(final).toEqual({ model: "claude-opus-5-5", message: `The suite could not run.\n\n\`\`\`json\n{"status":"needs_decision","findings":[]}\n\`\`\`` });
+  expect(await turn.client.readDiff(turn.bound)).toBe(patchOf("answered"));
+});
+
+test("of two replies carrying the receipt the last one is the result, with the export before it", async () => {
+  const turn = await hookedWriterTurn();
+  turn.exportPatch(patchOf("first"));
+  turn.reply(answer(turn.token, "fail", "First answer."));
+  turn.hook();
+  turn.exportPatch(patchOf("second"));
+  turn.reply(answer(turn.token, "pass", "Second answer."), "claude-sonnet-5-5");
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "completed", model: "claude-sonnet-5-5" });
+  expect((await turn.client.readFinalMessage(turn.bound)).message).toStartWith("Second answer.");
+  expect(await turn.client.readDiff(turn.bound)).toBe(patchOf("second"));
+});
+
+test("an export made only after the answer is no part of it", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(answer(turn.token, "pass", "Nothing exported yet."));
+  turn.hook();
+  turn.exportPatch(patchOf("late"));
+  turn.reply("Exported after the fact.");
+  turn.end();
+  await expect(turn.client.readDiff(turn.bound)).rejects.toThrow("export is missing");
+});
+
+test("a failed turn stays failed although a reply before it carried the receipt", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(answer(turn.token, "pass", "Answered."));
+  turn.hook();
+  turn.fake.endFailedTurn(turn.fake.sessionId, "last-part", "tool exploded");
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("tool exploded") });
+  await expect(turn.client.readFinalMessage(turn.bound)).rejects.toThrow("not bound");
 });
 
 test("an error result settles the stage only when it names the last part's own message", async () => {

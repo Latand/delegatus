@@ -153,7 +153,10 @@ const partHeader = (lead: string, nonce: string, token: string, text: string) =>
 
 /** The bound final turn of the part carrying `token`, in event order: its user
  * event, then an assistant message opening with its receipt, then the end of the
- * turn that read it. Once that turn ended nothing later can bind, so it settles. */
+ * turn that read it. Once that turn ended nothing later can bind, so it settles.
+ * The result is the last message with the receipt: a stop hook can draw a reply
+ * without one after it. `after` stops at the result, so nothing run later can
+ * change the diff it describes. */
 function boundTurn(events: Event[], token: string): { state: "pending" } | { state: "failed"; error: string } | { state: "completed"; message: string; model: string | null; after: Event[] } {
   const start = events.findIndex(event => carriesPart(event, token));
   if (start < 0) return { state: "pending" };
@@ -163,11 +166,11 @@ function boundTurn(events: Event[], token: string): { state: "pending" } | { sta
   if (result.payload.is_error === true || (result.payload.subtype !== undefined && result.payload.subtype !== "success")) {
     return { state: "failed", error: `Claude Cloud turn ended with ${String(result.payload.subtype ?? "an error")}: ${String(result.payload.result ?? "").slice(0, 500)}` };
   }
-  const final = turn.filter(event => event.type === "assistant" && assistantText(event) !== null).at(-1);
-  const [first, ...rest] = (final ? assistantText(final)! : "").split("\n");
-  if (!final || first?.trim() !== `Receipt ${token}`) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
+  const at = turn.findLastIndex(event => event.type === "assistant" && assistantText(event)?.split("\n")[0]!.trim() === `Receipt ${token}`);
+  const final = turn[at];
+  if (!final) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
   const model = record(final.payload.message).model;
-  return { state: "completed", message: rest.join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn };
+  return { state: "completed", message: assistantText(final)!.split("\n").slice(1).join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn.slice(0, at) };
 }
 
 async function claudeLogin(account: AccountContext, dependencies: ClaudeCloudDependencies): Promise<ClaudeLogin> {
@@ -517,6 +520,7 @@ function claudeRuntimeLines(branch: string, head: string, nonce: string, writabl
     `Work only after the last input part has arrived. First run: git fetch origin ${branch} && git checkout --detach ${head}`,
     "Never push, and open or comment on nothing on GitHub.",
     "Begin your final message with the line `Receipt <token>`, copying the token from the header of the last input part. The verdict follows it.",
+    "If a hook then asks you to commit or push, do neither. Your final message already stands, so do not begin that reply with `Receipt`: a later message that begins with it replaces your whole result.",
     ...(writable ? [
       "As the last step before your final message, export your changes exactly like this, in one turn, and change nothing afterwards:",
       `git add -A && git diff --cached --binary ${head} > ${file} && printf 'DELEGATUS-DIFF ${nonce} %s %s\\n' "$(wc -c < ${file})" "$(sha256sum ${file} | cut -d' ' -f1)" && base64 -w 0 ${file} | fold -w ${DIFF_BLOCK_BYTES} > ${blocks} && awk 'END {print NR}' ${blocks}`,
