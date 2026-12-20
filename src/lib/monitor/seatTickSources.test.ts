@@ -3323,8 +3323,17 @@ test("each new decision attempt wakes the seat and an unlanded park stays eligib
     expect(wake.commit.reportsOwed).toMatchObject([{ key: "lane:pipeline_a1:parked" }]);
     expect(wake.commit.acknowledgmentLines?.map(proof => proof.key)).toContain(`lane:${key}`);
     const versionsShown = wake.commit.itemsShown ?? [];
-    expect(versionsShown).toHaveLength(1);
-    versions.add(versionsShown[0]!);
+    /* A park whose attempt has not moved is also a persisted stall. The stall
+       keeps its own version on that line, and the decision attempt earns a
+       separate credit beside it, shown on the same line. */
+    const decisionCredits = versionsShown.filter(version => version.startsWith("decision:"));
+    const lineVersions = versionsShown.filter(version => !version.startsWith("decision:"));
+    expect(lineVersions).toHaveLength(1);
+    expect(decisionCredits).toEqual(attempt > 1 ? [`decision:${key}`] : []);
+    for (const credit of decisionCredits) {
+      expect(wake.commit.itemLines?.find(line => line.version === credit)?.line).toContain("parked on a decision");
+    }
+    versions.add(lineVersions[0]!);
 
     if (attempt === 2) {
       expect(wake.decision.state.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:1"]);
