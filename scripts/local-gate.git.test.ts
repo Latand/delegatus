@@ -65,6 +65,25 @@ test("pre-push hook resolves an explicit base and runs named touched tests in a 
   const rejected = spawnSync("git", ["push", "origin", "HEAD:blocked"], { cwd: f.dir, env: { ...f.env, HOOK_FAIL: "tsc" }, encoding: "utf8" });
   expect(rejected.status).not.toBe(0);
 }, 20_000);
+test("privacy:check runs only the pre-push privacy command with the same base and catalog", () => {
+  const f = hookFixture();
+  f.git("commit", "--allow-empty", "-m", "check commit surfaces");
+  const env = { ...f.env, LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: "ignored.json" };
+  const run = (...args: string[]) => spawnSync(process.execPath, args, { cwd: f.dir, env, encoding: "utf8" });
+  const hook = run("scripts/local-gate.ts", "pre-push");
+  expect(hook.status, hook.stderr).toBe(0);
+  const calls = f.calls();
+  const privacy = calls.find(call => call.args[0] === "scripts/privacy-publication-gate.ts")!;
+  expect(privacy.args).toContain(f.git("rev-parse", "HEAD^").toString().trim());
+  expect(privacy.known).toBe(path.join(f.dir, "scripts/privacy-known-value-fingerprints.json"));
+  const manifest = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  writeFileSync(f.writablePath("package.json"), JSON.stringify({ scripts: { "privacy:check": manifest.scripts["privacy:check"] } }));
+  const manual = run("run", "privacy:check");
+  expect(manual.status, manual.stderr).toBe(hook.status);
+  expect(f.calls().slice(calls.length).map(({ args, known }) => ({ args, known })))
+    .toEqual([{ args: privacy.args, known: privacy.known }]);
+}, 20_000);
+
 test("linked-worktree pre-push clears Git selectors and preserves the complete shared config", () => {
   const f = hookFixture();
   const linkedRoot = mkdtempSync(path.join(tmpdir(), "linked-push-")); roots.push(linkedRoot);

@@ -1098,8 +1098,7 @@ function loadKnownValues(): { error: boolean; fingerprints: KnownValueFingerprin
   };
 }
 
-function compileKnownValues() {
-  const known = loadKnownValues();
+function compileKnownValues(known = loadKnownValues()) {
   return {
     error: known.error,
     hasFingerprints: known.fingerprints.length > 0,
@@ -3174,6 +3173,13 @@ export function runPublicationGate(arguments_: string[], landed?: LandedPushEvid
 
 async function runCli() {
   const args = process.argv.slice(2);
+  const known = loadKnownValues();
+  // Reject missing inputs before waiting for admission. Compile the validated
+  // snapshot under the slot so queued scans do not build matchers in parallel.
+  if (args.includes("--check-commits") && args.includes("--require-known-values") && (known.error || !known.fingerprints.length)) {
+    console.error("Known-value configuration unavailable. Set LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE to the committed scripts/privacy-known-value-fingerprints.json, or check LLV_PRIVACY_KNOWN_VALUES_FILE, LLV_PRIVACY_KNOWN_VALUES and LLV_PRIVACY_KNOWN_VALUES_FORMAT.");
+    return reportPrivacyFindings(new Map([["configuration_error", 1]]));
+  }
   const localCommitGate = process.env.CI === undefined && args.includes("--check-commits");
   let release: (() => void) | undefined;
   if (localCommitGate) {
@@ -3187,7 +3193,7 @@ async function runCli() {
     }
   }
   try {
-    knownValues = compileKnownValues();
+    knownValues = compileKnownValues(known);
     runPublicationGate(args);
   } finally { release?.(); }
 }

@@ -677,16 +677,8 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 
    README anchors are checked by eye against `grep -n '^##' README.md` after
    rebasing on main, because the release lane may rename headings.
-4. **Privacy.** The local gate on the new files, with the fingerprints the
-   hooks use (`--paths` must come last):
-
-   ```bash
-   LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE=scripts/privacy-known-value-fingerprints.json \
-   bun scripts/privacy-publication-gate.ts --require-known-values \
-     --paths docs/guide/README.md docs/guide/getting-started.md docs/guide/concepts.md docs/guide/workflows.md docs/guide/OUTLINE.md README.md
-   ```
-
-   The pre-commit and pre-push hooks run the same gate.
+4. **Privacy.** Commit the intended changes and run `bun run privacy:check`
+   to reproduce the pre-push privacy step.
 5. **Contradiction pass.** Read each page beside the README section it links;
    where the README and the code disagree, the page follows the code only if
    the README is silent on the point, and otherwise follows the README and
