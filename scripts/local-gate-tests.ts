@@ -79,7 +79,7 @@ export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   // These process-isolation fixtures await a second Bun test runner. Reserve
   // capacity before starting the parent so sibling files cannot occupy it.
-  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|rolePrivacyEffects(?:\.part[23])?)\.test\.ts$/.test(relative)) return true;
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|mechanicalRecovery(?:\.launch)?|rolePrivacyEffects(?:\.part[23])?)\.test\.ts$/.test(relative)) return true;
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
     || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)

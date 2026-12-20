@@ -408,7 +408,8 @@ test("PR test shards cover every selected file once and spread comparator fixtur
 });
 
 test("pipeline fixtures that await child test runners share the nested runner budget", () => {
-  const fixtures = ["claudeLimit", "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
+  const fixtures = ["claudeLimit", "fencedMessage", "launchLease", "mechanicalRecovery", "mechanicalRecovery.launch",
+    "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
     .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
   const ordinary = ["accountGuard", "routing", "spawnRetry", "accountSelection"].map(name => `src/lib/pipelines/engine.${name}.test.ts`);
   expect(comparisonFileWorkers(ordinary, 4)).toBe(4);

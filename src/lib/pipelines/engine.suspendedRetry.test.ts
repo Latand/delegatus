@@ -1,4 +1,5 @@
 import { expect, test, harness, create, tickPipelines, loadPipelines, savePipelines, patchPipeline, PASS_TEXT, fs, path } from "./engine.fixture";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
 import { ProjectAccountRefusedError } from "@/lib/accounts/manager";
@@ -268,7 +269,7 @@ test.each([false, true])("a fresh controller consumes a pending explicit retry f
     process.exit(0);
   `], { env: { ...process.env, LLV_TEST_RETRY_ACCOUNTS: snapshot }, stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(30_000) });
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  assertStateChildSuccess(code, stderr);
   expect(JSON.parse(stdout.trim())).toEqual([{ n: 1, engine: "codex", account: changed ? "account-a" : null }, { n: 2, engine: changed ? "claude" : "codex", account: null }]);
   f.h.ports.conversationDeliveryOutstanding = () => false;
   await tickPipelines([], f.h.ports);
