@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  CpuContainmentUnavailable, cpuScopeProperties, cpuSettings, invalidateCpuContainmentProbe, planAgentCpu, probeCpuContainment, resetCpuDiagnosticsForTests,
+  CpuContainmentUnavailable, cpuScopeProperties, cpuSettings, gateServiceProperties, invalidateCpuContainmentProbe, planAgentCpu, probeCpuContainment, resetCpuDiagnosticsForTests,
   verifyCpuScope, workAggregateCpuQuota, workloadForMemberships, workSliceProperties, wrapWorkCommand, type CpuContainment,
 } from "./cpuPlacement";
 
@@ -27,6 +27,13 @@ test("the work slice gets three quarters of the logical CPUs and each work scope
   expect(cpuScopeProperties({ weight: 100, quotaPercent: 300, periodMs: 20 })).toEqual(["-p", "CPUWeight=100", "-p", "CPUQuota=300%", "-p", "CPUQuotaPeriodSec=20ms"]);
   expect(cpuScopeProperties({ weight: 1000, quotaPercent: null, periodMs: 20 })).toEqual(["-p", "CPUWeight=1000"]);
   expect(workSliceProperties(1800)).toEqual(["CPUWeight=100", "CPUQuota=1800%", "CPUQuotaPeriodSec=20ms"]);
+});
+
+test("systemd gates stay on the agents branch with and without work quotas", () => {
+  const weights = ["-p", "CPUWeight=10", "-p", "IOWeight=10"];
+  expect(gateServiceProperties({ DELEGATUS_AGENT_CPU: "off" })).toEqual(["--slice=delegatus-agents.slice", ...weights]);
+  expect(gateServiceProperties({ LLV_OWNED_RUN_CPU_SLICE: "delegatus-agents-work.slice", LLV_OWNED_RUN_CPU_QUOTA: "300" }))
+    .toEqual(["--slice=delegatus-agents-work.slice", ...weights, "-p", "CPUQuota=300%", "-p", "CPUQuotaPeriodSec=20ms"]);
 });
 
 test("pipeline and flow members are work; seats and bare conversations serve the operator", () => {

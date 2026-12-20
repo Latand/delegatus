@@ -4,30 +4,71 @@ import type { LandedPushEvidence } from "./privacy-publication-gate";
 
 const signatureQuery = `query($owner: String!, $name: String!, $oid: GitObjectID!) {
   repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit {
-    oid signature { isValid wasSignedByGitHub } parents(first: 1) { totalCount }
+    oid messageHeadline signature { isValid wasSignedByGitHub } parents(first: 1) { totalCount }
   } } }
 }`;
 
 /* GitHub composes a squash's Co-authored-by trailers from the identities of the
    pull request's commits, so those identities are the only addresses a landed
    trailer may carry. Both the author and the committer address are read. */
-const identitiesQuery = `query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
+const pullIdentities = `id number merged baseRefName baseRepository { nameWithOwner } headRefOid mergeCommit { oid }
+  commits(first: 100, after: $after) {
+    nodes { commit { author { email } committer { email } } }
+    pageInfo { hasNextPage endCursor }
+  }`;
+
+const associatedIdentitiesQuery = `query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
   repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit {
     oid
     associatedPullRequests(first: 1) {
       pageInfo { hasNextPage }
-      nodes {
-        id merged baseRefName baseRepository { nameWithOwner } headRefOid mergeCommit { oid }
-        commits(first: 100, after: $after) {
-          nodes { commit { author { email } committer { email } } }
-          pageInfo { hasNextPage endCursor }
-        }
-      }
+      nodes { ${pullIdentities} }
     }
   } } }
 }`;
 
+const numberedIdentitiesQuery = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${pullIdentities} } }
+}`;
+
+function squashSubjectPullNumber(headline: unknown): number | undefined {
+  if (typeof headline !== "string") return undefined;
+  const suffix = / \(#([1-9][0-9]{0,9})\)$/.exec(headline);
+  const number = Number(suffix?.[1]);
+  // GraphQL Int is signed and 32-bit.
+  return number <= 2_147_483_647 ? number : undefined;
+}
+
 type Lookup = (url: string, init: RequestInit) => Promise<Response>;
+
+type CommitActor = { email: string | null };
+type CommitPageInfo = { hasNextPage: boolean; endCursor: string | null };
+type PullIdentityEvidence = {
+  id: string;
+  number: number;
+  merged: boolean;
+  baseRefName: string;
+  baseRepository: { nameWithOwner: string } | null;
+  headRefOid: string | null;
+  mergeCommit: { oid: string } | null;
+  commits: {
+    nodes: ({ commit: { author: CommitActor | null; committer: CommitActor | null } } | null)[] | null;
+    pageInfo: CommitPageInfo;
+  };
+};
+type RepositoryEvidence = {
+  object?: {
+    oid: string;
+    messageHeadline?: string;
+    signature?: { isValid: boolean; wasSignedByGitHub: boolean } | null;
+    parents?: { totalCount: number };
+    associatedPullRequests?: {
+      pageInfo: { hasNextPage: boolean };
+      nodes: (PullIdentityEvidence | null)[] | null;
+    };
+  } | null;
+  pullRequest?: PullIdentityEvidence | null;
+};
 
 /* A stack can land as one push, one squash per pull request, so each commit the
    forge committed is verified on its own. The bound keeps the request count
@@ -64,20 +105,23 @@ export async function landedPushEvidence(env: NodeJS.ProcessEnv, range: string, 
 
   const verify = async (landed: FirstParentCommit) => {
     const signal = AbortSignal.timeout(10_000);
-    const request = async (query: string, page?: { after: string | null }) => {
+    const request = async (
+      query: string,
+      variables: { oid: string; after?: string | null } | { number: number; after: string | null },
+    ): Promise<RepositoryEvidence | null | undefined> => {
       const response = await lookup("https://api.github.com/graphql", {
         method: "POST", redirect: "error", signal,
         headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-        body: JSON.stringify({ query, variables: { owner: repo[1], name: repo[2], oid: landed.commit, ...page } }),
+        body: JSON.stringify({ query, variables: { owner: repo[1], name: repo[2], ...variables } }),
       });
       if (!response.ok) return undefined;
-      const result = await response.json();
-      const commit = result?.data?.repository?.object;
-      return !result?.errors && commit?.oid === landed.commit ? commit : undefined;
+      const result: { errors?: unknown; data?: { repository?: RepositoryEvidence | null } | null } | null = await response.json();
+      return result?.errors ? undefined : result?.data?.repository;
     };
 
-    const signed = await request(signatureQuery).catch(() => undefined);
-    if (signed?.signature?.isValid !== true || signed.signature.wasSignedByGitHub !== true) return { signed: false };
+    const objectVariables = { oid: landed.commit };
+    const signed = (await request(signatureQuery, objectVariables).catch(() => undefined))?.object;
+    if (signed?.oid !== landed.commit || signed.signature?.isValid !== true || signed.signature.wasSignedByGitHub !== true) return { signed: false };
 
     /* A signature proves GitHub signed these bytes; the squash message can still
        be edited before signing. So a trailer is exempt only when its address is
@@ -91,11 +135,24 @@ export async function landedPushEvidence(env: NodeJS.ProcessEnv, range: string, 
       const cursors = new Set<string>();
       let after: string | null = null;
       let pullId: string | undefined;
+      let pullNumber: number | undefined;
       while (!signal.aborted) {
-        const commit = await request(identitiesQuery, { after });
-        const associated = commit?.associatedPullRequests;
-        if (associated?.pageInfo?.hasNextPage !== false || !Array.isArray(associated.nodes) || associated.nodes.length !== 1) break;
-        const pull = associated.nodes[0];
+        let pull: PullIdentityEvidence | null | undefined;
+        if (pullNumber === undefined) {
+          const commit = (await request(associatedIdentitiesQuery, { ...objectVariables, after }))?.object;
+          const associated = commit?.associatedPullRequests;
+          if (commit?.oid !== landed.commit || associated?.pageInfo?.hasNextPage !== false || !Array.isArray(associated.nodes)) break;
+          if (after === null && associated.nodes.length === 0) {
+            // The association can be empty for a landed squash. The signed
+            // headline supplies a lookup hint. The PR must still prove the merge.
+            pullNumber = squashSubjectPullNumber(signed.messageHeadline);
+          }
+          pull = associated.nodes.length === 1 ? associated.nodes[0] : undefined;
+        }
+        if (pullNumber !== undefined) {
+          pull = (await request(numberedIdentitiesQuery, { number: pullNumber, after }))?.pullRequest;
+          if (pull?.number !== pullNumber) break;
+        }
         if (typeof pull?.id !== "string" || (pullId !== undefined && pullId !== pull.id) ||
             pull.merged !== true || pull.baseRefName !== env.PRIVACY_DEFAULT_BRANCH ||
             pull.baseRepository?.nameWithOwner !== repository || pull.mergeCommit?.oid !== landed.commit ||
@@ -107,7 +164,7 @@ export async function landedPushEvidence(env: NodeJS.ProcessEnv, range: string, 
             if (typeof person?.email === "string" && person.email) addresses.add(person.email);
           }
         }
-        const page = pull.commits.pageInfo;
+        const page: CommitPageInfo = pull.commits.pageInfo;
         if (page?.hasNextPage === false) return { signed: true, squashAddresses: [...addresses] };
         if (page?.hasNextPage !== true || typeof page.endCursor !== "string" ||
             !page.endCursor || cursors.has(page.endCursor)) break;

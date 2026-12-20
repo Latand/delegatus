@@ -156,7 +156,8 @@ export function selectDecisionEvidence(after: string, through: string, reviewedI
   const filename = statePath("state.sqlite");
   const db = databaseFileIdentity(filename) ? sharedStateReadonlyDatabase(filename) : null;
   const adopted = db?.query<unknown, [string]>(
-    "SELECT 1 FROM state_rows WHERE collection='role_memory' AND row_key=?",
+    `SELECT 1 FROM state_rows WHERE collection='role_memory' AND row_key=?
+      AND json_extract(value_json,'$.source.origin')='decision' AND json_extract(value_json,'$.versionOf') IS NULL`,
   );
   const excluded = (id: string) => reviewed.has(id) || !!adopted?.get(`r:${id}`);
   const selected = [...(db ? recentForms(db, after, through, excluded) : []), ...(project ? recentMessages(project, after, through, excluded) : [])]

@@ -1,11 +1,20 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clonePairing, cloneReceipt, cloneTargets } from "@/lib/externalRelay/clone.fixture";
-import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
+import { CloneDirectory, cloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone, type CloneSendInput } from "@/lib/externalRelay/cloneSend";
+import { cloneMethodDescriptor } from "@/lib/externalRelay/cloneMethods.fixture";
+import { destinationTarget } from "@/lib/externalRelay/ownerDestination.fixture";
+import { recordManagerReport } from "@/lib/bridge/service";
+import * as authority from "@/lib/orchestrator/authority";
+import { setReportTelegram } from "@/lib/projects/settings";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { refreshRelayDescriptorFeatures } from "@/lib/externalRelay/poller";
+import { updateRelayStore } from "@/lib/externalRelay/store";
+import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { TelegramBotService, productionTelegramBotDependencies } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
 import { outboundState } from "./outbound";
@@ -28,20 +37,33 @@ let service: TelegramBotService, bot: FakeBotTransport, server: Awaited<ReturnTy
 let directory: CloneDirectory, port: ClonePostingPort, relay: ReturnType<typeof clonePairing>;
 let store: ReturnType<ReturnType<typeof productionTelegramBotDependencies>["openStore"]>;
 let sends: CloneSendInput[], discoveries: number, answer: (input: CloneSendInput) => ReturnType<Parameters<typeof startTestRelay>[0]>;
+let descriptorFeature: boolean | "unavailable" | "wrong-api", descriptorReads: number;
+let beforeDescriptor: (() => Promise<void>) | undefined;
 let now: number, sequence = 0;
 beforeEach(async () => {
   now = Date.parse("2026-10-20T12:00:00Z"); sends = []; discoveries = 0;
+  descriptorFeature = "unavailable"; descriptorReads = 0; beforeDescriptor = undefined;
   process.env.LLV_STATE_DIR = path.join(root, String(++sequence));
   answer = () => ({ body: cloneReceipt(100 + sends.length) });
-  server = await startTestRelay((req, body) => {
+  server = await startTestRelay(async (req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      descriptorReads++;
+      await beforeDescriptor?.();
+      if (descriptorFeature === "unavailable") return { status: 404 };
+      const descriptor = cloneMethodDescriptor(server.origin);
+      return { body: { ...descriptor, api_base: descriptorFeature === "wrong-api" ? `${server.origin}/other/v1` : descriptor.api_base,
+        features: descriptorFeature ? [...descriptor.features, "relay_publication_kind"] : descriptor.features } };
+    }
     if (req.url!.includes("include=chats")) { discoveries++; return { body: cloneTargets() }; }
     if (!req.url!.endsWith("/send")) throw new Error("unexpected relay route");
     sends.push(body as CloneSendInput); return answer(body as CloneSendInput);
   });
   relay = clonePairing(server.origin);
+  relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
-    confirmationSender: chat => directory.confirmationSender(chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
+    privateRefusal: () => directory.privateRefusal(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -56,6 +78,152 @@ beforeEach(async () => {
   store = productionTelegramBotDependencies().openStore();
   store.recordLookedUpChat(group, "member", new Date(now)); service.setChat(String(group.id), "reports", true);
   await directory.route(String(group.id));
+});
+
+test("owner text fallback rechecks the verified clone before dispatch and refuses a changed pairing", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  const send = port.send;
+  let preparing = false;
+  port.send = (route, input, options) => {
+    preparing = true;
+    updateRelayStore(s => ({ ...s, relays: s.relays.map(pairing => ({ ...pairing, paused: true })) }));
+    return send(route, input, options);
+  };
+  try {
+    await expect(service.sendOwnerReview({ clientRequestId: "owner-pairing-change",
+      message: { markdown: "Decision", images: [] } })).rejects.toMatchObject({ code: "chat_not_allowed" });
+    expect(preparing).toBe(true);
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+    expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { known.mockRestore(); }
+});
+
+test.each([
+  ["owner", "advertised"], ["owner", "absent"], ["owner", "unavailable"], ["owner", "wrong-api"],
+  ["owner", "held"],
+  ["other private chat", "advertised"], ["group", "advertised"],
+] as const)("stored bridge report in %s with descriptor feature %s", async (destination, feature) => {
+  descriptorFeature = feature === "advertised" ? true : feature === "absent" ? false : feature === "held" ? "unavailable" : feature;
+  const project = "repo-fixture-reports";
+  const conversationId = "conversation_fixture_seat";
+  const chatId = destination === "group" ? String(group.id) : destination === "owner" ? relay.owner.id : "700000102";
+  if (destination !== "group") {
+    store.recordLookedUpChat({ id: Number(chatId), type: "private" }, "member", new Date(now));
+    service.setChat(chatId, "private-reports", true);
+  }
+  const reportChat = destination === "group" ? "reports" : "private-reports";
+  const html = "<b>Stored report</b>";
+  setReportTelegram(project, { chat: reportChat, name: "Fixture" }, "operator");
+  const report = recordManagerReport({ key: "stored-report", project, class: "completed", at: new Date(now).toISOString(),
+    body: "Stored report", origin: { kind: "manager", role: "orchestrator", conversationId }, telegram: { chat: reportChat, html } })!;
+  const caller = spyOn(authority, "authorizedManagerSeats").mockReturnValue([{ project, path: null, conversationId }]);
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  port.supportsPublicationKind = route => cloneDirectory().supportsPublicationKind(route);
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  const held = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  if (feature === "held") beforeDescriptor = async () => { entered.resolve(); await held.promise; };
+  const refresh = refreshRelayDescriptorFeatures(relay.id);
+  setTelegramBotServiceForTests(service);
+  setCallerConversationResolverForTests(() => conversationId);
+  const post = (body: Record<string, unknown>) => agentPost(new NextRequest("http://127.0.0.1/api/telegram/bot/agent", {
+    method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) },
+    body: JSON.stringify({ op: "send", ...body }),
+  }));
+  try {
+    if (feature === "held") await entered.promise;
+    else await refresh;
+    const request = { reportId: report.id, clientRequestId: `bridge-report:${report.id}` };
+    // The held descriptor stays at its barrier until the POST result is verified.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const posting = post(request);
+    const published = await (feature === "held" ? Promise.race([posting, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("report waited for the descriptor")), 2000);
+    })]).finally(() => clearTimeout(timer)) : posting).catch(async error => {
+      held.resolve();
+      await posting;
+      throw error;
+    });
+    expect(published.status, await published.clone().text()).toBe(200);
+    expect(await published.json()).toMatchObject({ messageIds: [101] });
+    expect((await post(request)).status).toBe(200);
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ chat_id: Number(chatId), text: html, parse_mode: "HTML", silent: true });
+    if (destination === "owner" && feature === "advertised") expect(sends[0]).toHaveProperty("publication_kind", "report");
+    else expect(sends[0]).not.toHaveProperty("publication_kind");
+
+    const ordinary = await post({ chat: reportChat, clientRequestId: "ordinary", text: "Ordinary message",
+      publication_kind: "report", publicationKind: "form" });
+    expect(ordinary.status).toBe(200);
+    expect(sends).toHaveLength(2);
+    expect(sends[1]).toMatchObject({ chat_id: Number(chatId), text: "Ordinary message" });
+    expect(sends[1]).not.toHaveProperty("publication_kind");
+    expect(descriptorReads).toBe(1);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  } finally {
+    held.resolve();
+    await refresh;
+    known.mockRestore();
+    caller.mockRestore();
+    setTelegramBotServiceForTests(null);
+    setCallerConversationResolverForTests(null);
+  }
+});
+test.each(["unused", "uncertain", "received"] as const)("the other private destination uses the clone, with fallback governed by %s", async mode => {
+  const id = "700000102";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "member", new Date(now));
+  service.setChat(id, "fixture-private", true);
+  answer = () => mode === "received" ? { body: cloneReceipt() }
+    : { status: 403, body: { error: { code: "chat_not_allowed", key_state: mode } } };
+  const input = { conversationId: null, clientRequestId: "other-private", chat: "fixture-private", text: "Fixture private" };
+  if (mode === "uncertain") {
+    await expect(service.send(input)).rejects.toMatchObject({ code: "send_uncertain" });
+    await expect(service.send(input)).rejects.toMatchObject({ code: "send_uncertain" });
+  } else {
+    const result = await service.send(input);
+    if (mode === "unused") {
+      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }]);
+      expect(service.listChats({ includeInactive: true }).chats.find(chat => chat.chatId === id)?.lastDelivery)
+        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: "Posting to the chat is not allowed" }] });
+    }
+    else expect(result).toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
+  }
+  // A same-key retry of an uncertain clone send asks Celestia again under the recorded key.
+  expect(sends.map(send => send.chat_id)).toEqual(mode === "uncertain" ? [Number(id), Number(id)] : [Number(id)]);
+  expect(new Set(sends.map(send => send.client_key)).size).toBe(1);
+  expect(bot.callsOf("sendMessage").map(call => call.params.chat_id)).toEqual(mode === "unused" ? [Number(id)] : []);
+});
+test("a kicked receiving bot does not prevent an allowed private chat from using its valid clone route", async () => {
+  const id = "700000103";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
+  service.setChat(id, "fixture-kicked-private", true);
+  expect(await service.send({ conversationId: null, clientRequestId: "kicked-private", chat: "fixture-kicked-private", text: "Fixture" }))
+    .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
+  expect(sends.map(value => value.chat_id)).toEqual([Number(id)]);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+test("a local posting guard after selection never falls back to the Bot API", async () => {
+  const send = port.send;
+  port.send = (route, input, options) => {
+    service.setChat(String(group.id), "reports", false);
+    return send(route, input, options);
+  };
+  await expect(service.send({ conversationId: null, clientRequestId: "local-guard", chat: "reports", text: "Fixture" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+test("a kicked private receiving bot is ineligible for fallback after a clone refusal", async () => {
+  const id = "700000104";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
+  service.setChat(id, "fixture-kicked-refusal", true);
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
+  await expect(service.send({ conversationId: null, clientRequestId: "kicked-refusal", chat: "fixture-kicked-refusal", text: "Fixture" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
 afterEach(async () => { store.close(); await service.remove(); await server.close(); });
 afterAll(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
@@ -100,7 +268,7 @@ test("pairing-only clone discovery, allowlisting and idempotent send work withou
   discoveries = 0;
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
-    confirmationSender: chat => directory.confirmationSender(chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     invalidate: (r, kind) => directory.invalidate(r, kind), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -123,13 +291,15 @@ test("pairing-only clone discovery, allowlisting and idempotent send work withou
   expect(calls).toEqual([]);
   expect(fs.existsSync(telegramBotTokenPath())).toBe(false);
 });
-test("unused-key refusal records the clone before bot fallback", async () => {
-  answer = () => ({ status: 409, body: { error: { code: "clone_not_in_chat" } } });
+test("Relay destination refusal reaches status before bot fallback", async () => {
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
   bot.handlers.sendMessage = () => {
-    expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("bot_not_in_chat");
+    expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("chat_not_allowed");
+    expect(service.listChats().chats.find(chat => chat.alias === "reports")?.lastDelivery)
+      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }] });
     return ok({ message_id: 201, date: Math.floor(now / 1000) });
   };
-  expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "bot_not_in_chat" }] });
+  expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed" }] });
   expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(1);
 });
 test("cache persistence failure after clone_not_in_chat still falls back and settles the claim once", async () => {
@@ -142,6 +312,28 @@ test("cache persistence failure after clone_not_in_chat still falls back and set
   expect(await send()).toMatchObject({ alreadySent: true, messageIds: [201] });
   expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(1);
 });
+test("a group answer retries only the limited part before continuing, including a following send", async () => {
+  const start = now, times: number[] = [];
+  port.send = (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options,
+    now: () => now, sleep: async ms => { now += ms; } });
+  answer = () => {
+    times.push(now - start);
+    if (sends.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (sends.length === 5) return { status: 429, body: { error: { code: "rate_limited" }, parameters: { retry_after: 3 } } };
+    return { body: cloneReceipt(100 + sends.length) };
+  };
+  const parts = ["a".repeat(4096), "b".repeat(4096), "end"];
+  const text = parts.join("");
+  expect(await send("ordered", text)).toMatchObject({ messageIds: [101, 103, 104], parts: 3 });
+  expect(await send("ordered", text)).toMatchObject({ alreadySent: true, messageIds: [101, 103, 104] });
+  expect(await send("following", "next")).toMatchObject({ messageIds: [106] });
+  expect(times).toEqual([0, 0, 2000, 2000, 2000, 5000]);
+  expect(sends.map(part => part.text)).toEqual([parts[0], parts[1], parts[1], parts[2], "next", "next"]);
+  expect(sends[2]).toEqual(sends[1]);
+  expect(sends[5]).toEqual(sends[4]);
+  expect(new Set(sends.map(part => part.client_key)).size).toBe(4);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
 test("429 refuses with a wait, releases only the unsent claim, and the same key later sends", async () => {
   answer = () => ({ status: 429, body: { error: { code: "rate_limited", retry_after_s: 7 } } });
   await expect(send()).rejects.toMatchObject({ code: "rate_limited", message: "Celestia is rate-limiting sends; retry after 7 s", extra: { retryAfterSeconds: 7 } });
@@ -153,15 +345,19 @@ test("429 refuses with a wait, releases only the unsent claim, and the same key 
 test("uncertainty stays pending and blocks bot fallback and repeated logical sends", async () => {
   answer = () => ({ status: 409, body: { error: { code: "send_uncertain" } } });
   await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
+  // The retry re-asks Celestia under the same key and never reaches a bot.
   await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
-  expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(sends).toHaveLength(2); expect(sends[1]!.client_key).toBe(sends[0]!.client_key);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
   expect(store.sendRow("text:fixture-writer", "fixture-send")?.state).toBe("pending");
 });
-test("multipart keys differ; a later refusal stays on the clone and reports the delivered prefix", async () => {
+test("an ambiguous later multipart refusal keeps the prefix fenced under the same request key", async () => {
   answer = () => sends.length === 1 ? { body: cloneReceipt() } : { status: 403, body: { error: { code: "chat_not_allowed" } } };
-  await expect(send("parts", "x".repeat(5000))).rejects.toMatchObject({ code: "send_partial", extra: { sentMessageIds: [101] } });
+  await expect(send("parts", "x".repeat(5000))).rejects.toMatchObject({ code: "send_uncertain", extra: { sentMessageIds: [101] },
+    message: expect.stringContaining("same clientRequestId") });
   expect(sends).toHaveLength(2); expect(sends[0]!.client_key).not.toBe(sends[1]!.client_key);
   expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(store.sendRow("text:fixture-writer", "parts")).toMatchObject({ state: "pending", messageIds: [101] });
 });
 test("bridge HTML, silent, reply and topic reach the relay; operator test posts use the same candidate", async () => {
   await service.send({ conversationId: "fixture-seat", clientRequestId: "bridge-copy", chat: "reports", text: "<b>Fixture report</b>",
@@ -170,7 +366,7 @@ test("bridge HTML, silent, reply and topic reach the relay; operator test posts 
   await service.testPost("reports", "Fixture test");
   expect(sends).toHaveLength(2); expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
-test("assigned bots, private chats, uncovered groups and rich reviews stay on the bot", async () => {
+test("the clone route handles covered chats and unsupported or uncovered sends stay fenced", async () => {
   await service.assignBot(String(group.id), "fixture_bot"); await send("assigned");
   await service.assignBot(String(group.id), null);
   store.recordLookedUpChat({ id: 700000101, type: "private", first_name: "Fixture owner" }, "member", new Date(now));
@@ -178,12 +374,16 @@ test("assigned bots, private chats, uncovered groups and rich reviews stay on th
   await service.send({ conversationId: null, clientRequestId: "private", chat: "owner", text: "Fixture private" });
   store.recordLookedUpChat({ ...group, id: -1000000000202 }, "member", new Date(now));
   service.setChat("-1000000000202", "other", true);
-  await service.send({ conversationId: null, clientRequestId: "other", chat: "other", text: "Uncovered" });
+  await expect(service.send({ conversationId: null, clientRequestId: "other", chat: "other", text: "Uncovered" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
   bot.handlers.sendRichMessage = () => ok({ message_id: 301, date: Math.floor(now / 1000) });
-  await service.sendRichMessage({ clientRequestId: "review", chat: "reports", message: { markdown: "Review", images: [] } });
-  expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(3);
+  await expect(service.sendRichMessage({ clientRequestId: "review", chat: "reports", message: { markdown: "Review", images: [] } }))
+    .rejects.toMatchObject({ code: "clone_files_unsupported" });
+  expect(sends.map(send => send.chat_id)).toEqual([group.id, 700000101]);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
 });
-test("media and documents stay on the bot even when a clone covers the group", async () => {
+test("media and documents refuse when the covering clone has no file capabilities", async () => {
   const handoff = path.join(root, "handoff"); fs.mkdirSync(handoff, { recursive: true });
   const sharp = (await import("sharp")).default;
   const photo = path.join(handoff, "fixture-frame.png"), document = path.join(handoff, "fixture-report.md");
@@ -192,9 +392,11 @@ test("media and documents stay on the bot even when a clone covers the group", a
   bot.handlers.sendPhoto = () => ok({ message_id: 401, date: Math.floor(now / 1000) });
   bot.handlers.sendDocument = () => ok({ message_id: 402, date: Math.floor(now / 1000) });
   const common = { conversationId: "fixture-writer", chat: "reports" };
-  await service.sendMedia({ ...common, clientRequestId: "photo", images: [{ path: photo, caption: "Fixture frame" }] });
-  await service.sendDocument({ ...common, clientRequestId: "document", document: { path: document } });
-  expect(sends).toHaveLength(0); expect(bot.callsOf("sendPhoto")).toHaveLength(1); expect(bot.callsOf("sendDocument")).toHaveLength(1);
+  await expect(service.sendMedia({ ...common, clientRequestId: "photo", images: [{ path: photo, caption: "Fixture frame" }] }))
+    .rejects.toMatchObject({ code: "clone_files_unsupported" });
+  await expect(service.sendDocument({ ...common, clientRequestId: "document", document: { path: document } }))
+    .rejects.toMatchObject({ code: "clone_files_unsupported" });
+  expect(sends).toHaveLength(0); expect(bot.callsOf("sendPhoto")).toHaveLength(0); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 test.each(["document", "media"] as const)("MCP %s reports unavailable clone file capabilities without changing delivery", async kind => {
   const handoff = path.join(root, "handoff"); fs.mkdirSync(handoff, { recursive: true });
@@ -228,19 +430,17 @@ test.each(["document", "media"] as const)("MCP %s reports unavailable clone file
     expect(refusal).toMatchObject({ ok: false, code: "clone_files_unsupported", retryable: false,
       error: 'The paired clone "Report clone" has no verified current relay file capabilities.',
       details: { refusals: [
-        expect.objectContaining({ bot: { name: "Fixture bot", username: "fixture_bot" }, code: "bot_not_in_chat" }),
         expect.objectContaining({ bot: { name: "Report clone", username: null }, code: "clone_files_unsupported",
           reason: 'The paired clone "Report clone" has no verified current relay file capabilities.', source: "check" }),
       ] } });
     expect(await call("clone-file-refused")).toMatchObject({ ...refusal as object, replayed: true });
     expect(store.sendRow(`${kind}:fixture-writer`, "clone-file-refused")).toMatchObject({ state: "failed",
-      errorCode: "clone_files_unsupported", attempts: [expect.objectContaining({ code: "bot_not_in_chat" }),
-        expect.objectContaining({ code: "clone_files_unsupported", bot: { name: "Report clone", username: null } })] });
+      errorCode: "clone_files_unsupported", attempts: [expect.objectContaining({ code: "clone_files_unsupported", bot: { name: "Report clone", username: null } })] });
     expect(sends).toEqual([]); expect(bot.callsOf(method)).toHaveLength(0);
     expect(bot.callsOf("sendMessage")).toHaveLength(0);
 
     await service.assignBot(String(group.id), "fixture_bot");
-    expect(await call("assigned-file")).toMatchObject({ ok: false, code: "bot_not_in_chat" });
+    expect(await call("assigned-file")).toMatchObject({ ok: false, code: "clone_files_unsupported" });
     await service.assignBot(String(group.id), null);
     const route = port.route;
     try {
@@ -255,12 +455,12 @@ test.each(["document", "media"] as const)("MCP %s reports unavailable clone file
     expect(store.sendRow(`${kind}:fixture-writer`, "revoked-file")).toMatchObject({ state: "failed", errorCode: "clone_files_unsupported", messageIds: [] });
     expect(sends).toEqual([]); expect(bot.callsOf(method)).toHaveLength(0);
 
-    // A real local file sender still wins, and its receipt replays once.
+    // A local Bot API sender cannot take over a destination covered by this pairing.
     bot.handlers.getChatMember = () => ok({ status: "administrator" });
     await service.refresh();
-    expect(await call("local-file")).toMatchObject({ ok: true, messageIds: [401], sentBy: { name: "Fixture bot" } });
-    expect(await call("local-file")).toMatchObject({ ok: true, alreadySent: false, replayed: true });
-    expect(bot.callsOf(method)).toHaveLength(1); expect(sends).toEqual([]);
+    expect(await call("local-file")).toMatchObject({ ok: false, code: "clone_files_unsupported" });
+    expect(await call("local-file")).toMatchObject({ ok: false, code: "clone_files_unsupported", replayed: true });
+    expect(bot.callsOf(method)).toHaveLength(0); expect(sends).toEqual([]);
 
     // Proven clone text delivery exercises the same real relay observer.
     expect(await send("text-after-file")).toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
@@ -269,9 +469,9 @@ test.each(["document", "media"] as const)("MCP %s reports unavailable clone file
     bot.handlers.getChatMember = () => ok({ status: "kicked" });
     await service.refresh();
     relay.paused = true;
-    expect(await call("uncovered-file")).toMatchObject({ ok: false, code: "bot_not_in_chat",
-      details: { refusals: [expect.objectContaining({ code: "bot_not_in_chat", bot: { name: "Fixture bot", username: "fixture_bot" } })] } });
-    expect(bot.callsOf(method)).toHaveLength(1); expect(sends).toHaveLength(1);
+    expect(await call("uncovered-file")).toMatchObject({ ok: false, code: "chat_not_allowed",
+      details: { refusals: [expect.objectContaining({ code: "chat_not_allowed", clone: true, bot: { name: "Celestia", username: null } })] } });
+    expect(bot.callsOf(method)).toHaveLength(0); expect(sends).toHaveLength(1);
 
     // The receiving bot, eight sending bots and the clone all keep a reason.
     relay.paused = false;
@@ -283,14 +483,14 @@ test.each(["document", "media"] as const)("MCP %s reports unavailable clone file
     const allRefused = await call("all-local-bots-absent");
     expect(allRefused).toMatchObject({ ok: false, code: "clone_files_unsupported" });
     const refusals = (allRefused as { details: { refusals: unknown[] } }).details.refusals;
-    expect(refusals).toHaveLength(10);
+    expect(refusals).toHaveLength(1);
     expect(refusals.at(-1)).toMatchObject({ bot: { name: "Report clone", username: null }, code: "clone_files_unsupported" });
     try {
       port.route = async chat => { const found = await route(chat); return found && { ...found, name: "R".repeat(1024) }; };
       expect(await call("long-clone-name")).toMatchObject({ ok: false, code: "clone_files_unsupported",
         error: `The paired clone "${"R".repeat(128)}" has no verified current relay file capabilities.` });
     } finally { port.route = route; }
-    expect(bot.callsOf(method)).toHaveLength(1); expect(sends).toHaveLength(1);
+    expect(bot.callsOf(method)).toHaveLength(0); expect(sends).toHaveLength(1);
   } finally {
     await client.close(); listener.stop(true);
     setMcpHttpDependenciesForTests(null); setTelegramBotServiceForTests(null); setCallerConversationResolverForTests(null);
@@ -310,7 +510,7 @@ test.each(["document", "media"] as const)("pairing-only MCP %s reports unavailab
   store = deps.openStore();
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
-    confirmationSender: chat => directory.confirmationSender(chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     invalidate: (r, reason) => directory.invalidate(r, reason), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -350,11 +550,14 @@ test.each(["document", "media"] as const)("pairing-only MCP %s reports unavailab
     if (oldToken === undefined) delete process.env.LLV_VIEWER_CONTROL_TOKEN; else process.env.LLV_VIEWER_CONTROL_TOKEN = oldToken;
   }
 });
-test("an unsupported directory keeps the bot path unchanged", async () => {
+test("an unsupported directory blocks bot delivery without a proved clone refusal", async () => {
   const route = await directory.route(String(group.id));
   directory.invalidate(route!, "unsupported");
-  expect(await send()).toMatchObject({ messageIds: [201], sentBy: { name: "Fixture bot" } });
+  await expect(send()).rejects.toMatchObject({ code: "chat_not_allowed" });
   expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(service.listChats({ includeInactive: true }).chats.find(chat => chat.chatId === String(group.id))?.lastDelivery)
+    .toMatchObject({ state: "refused", refusals: [expect.objectContaining({ reason: expect.stringContaining("reports") })] });
 });
 test("allowlist and authority changes during lookup or HTTP preparation prevent all sends", async () => {
   service.setChat(String(group.id), "reports", false);
@@ -366,6 +569,29 @@ test("allowlist and authority changes during lookup or HTTP preparation prevent 
   port.route = original; service.setChat(String(group.id), "reports", true);
   const originalSend = port.send;
   port.send = (r, input, options) => { relay.paused = true; return originalSend(r, input, options); };
-  expect(await send("paused-before-emission")).toMatchObject({ messageIds: [201] });
-  expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(1);
+  await expect(send("paused-before-emission")).rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a text-only clone receives escaped link HTML and a rejected mention retries as its label", async () => {
+  answer = () => sends.length === 1 ? { status: 422, body: { error: { code: "telegram_rejected", key_state: "unused" } } }
+    : { body: cloneReceipt(102) };
+  const source = '<b> [Person & Co](tg://user?id=7) [site](https://example.org/?x=1&y=2)';
+  await send("clone-links", source);
+  const link = '<a href="https://example.org/?x=1&amp;y=2">site</a>';
+  expect(sends.map(post => [post.parse_mode, post.text])).toEqual([
+    ["HTML", `&lt;b&gt; <a href="tg://user?id=7">Person &amp; Co</a> ${link}`],
+    ["HTML", `&lt;b&gt; Person &amp; Co ${link}`],
+  ]);
+  expect(sends[0]!.client_key).not.toBe(sends[1]!.client_key);
+  expect(await send("clone-links", source)).toMatchObject({ alreadySent: true, messageIds: [102] });
+  expect(sends).toHaveLength(2);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a plain message still fits a clone when its escaped HTML would exceed the wire limit", async () => {
+  const prefix = "&".repeat(4095);
+  await send("clone-label-only", prefix + "[P](tg://user?id=7)");
+  expect(sends).toHaveLength(1);
+  expect(sends[0]).toMatchObject({ text: prefix + "P", parse_mode: null });
 });

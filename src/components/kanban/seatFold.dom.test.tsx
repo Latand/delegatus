@@ -68,10 +68,12 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntimeFlow: () => null,
   refreshRuntime: () => Promise.resolve(false),
 }));
+/* The transcript lines the seat's feed reads; empty unless a case writes one. */
+let tailLines: string[] = [];
 mock.module("@/hooks/useLogTail", () => ({
   ...actualLogTail,
   useLogTail: () => ({
-    lines: [], linesStart: 0, size: 0, loading: false, error: null, tickTime: null,
+    lines: tailLines, linesStart: 0, size: 0, loading: false, error: null, tickTime: null,
     paused: false, setPaused: () => undefined, clear: () => undefined,
     hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0,
   }),
@@ -150,6 +152,7 @@ afterEach(() => {
   roots.clear();
   dom.document.body.replaceChildren();
   globalThis.fetch = realFetch;
+  tailLines = [];
   setLocale("en");
 });
 
@@ -406,6 +409,129 @@ test("a height dragged before the taller default is dropped; one dragged since i
   expect(section(kept).style.getPropertyValue("--seat-h")).toBe("420px");
 });
 
+test("the height grip announces its floor, the window's stop and the height it sets, and its arrows reach past the window", async () => {
+  /* Never dragged: the default, three quarters of the 900 px window; the stop is one and a half windows. */
+  const fresh = mountSeat();
+  await settle();
+  const grip = fresh.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(grip.getAttribute("aria-valuemin")).toBe("160");
+  expect(grip.getAttribute("aria-valuemax")).toBe("1350");
+  expect(grip.getAttribute("aria-valuenow")).toBe("675");
+  expect(section(fresh).style.getPropertyValue("--seat-h")).toBe("");
+
+  /* A height near the stop steps over the old 75% stop and ends at the new one. */
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1320, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const tall = mountSeat();
+  await settle();
+  const tallGrip = tall.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(tallGrip.getAttribute("aria-valuenow")).toBe("1320");
+  keyOn(tallGrip, "ArrowDown");
+  await settle();
+  expect(stored().height).toBe(1350);
+  expect(section(tall).style.getPropertyValue("--seat-h")).toBe("1350px");
+  expect(tallGrip.getAttribute("aria-valuenow")).toBe("1350");
+  keyOn(tallGrip, "ArrowDown");
+  await settle();
+  expect(stored().height).toBe(1350);
+  keyOn(tallGrip, "ArrowUp");
+  await settle();
+  expect(stored().height).toBe(1310);
+});
+
+test("a tall height kept from a larger window announces this window's stop and stays stored for when the window grows", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const host = mountSeat();
+  await settle();
+  const grip = () => host.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(grip().getAttribute("aria-valuenow")).toBe("1300");
+  try {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 820 }));
+    await settle();
+    expect(grip().getAttribute("aria-valuemax")).toBe("1230");
+    expect(grip().getAttribute("aria-valuenow")).toBe("1230");
+    /* The stored height is untouched; the stylesheet draws it at this window's stop. */
+    expect(stored().height).toBe(1300);
+    expect(section(host).style.getPropertyValue("--seat-h")).toBe("1300px");
+  } finally {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 900 }));
+  }
+  await settle();
+  expect(grip().getAttribute("aria-valuemax")).toBe("1350");
+  expect(grip().getAttribute("aria-valuenow")).toBe("1300");
+});
+
+test("a height kept from a taller window steps from this window's stop: the first ArrowUp moves the seat", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 820 }));
+  try {
+    const host = mountSeat();
+    await settle();
+    const grip = host.querySelector('[data-seat-grip=""]') as HTMLElement;
+    expect(grip.getAttribute("aria-valuenow")).toBe("1230");
+    keyOn(grip, "ArrowUp");
+    await settle();
+    expect(stored().height).toBe(1190);
+    expect(grip.getAttribute("aria-valuenow")).toBe("1190");
+  } finally {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 900 }));
+  }
+});
+
+test("a dragged seat's composer may grow it up to the grip's stop; one nobody dragged keeps the default's cap", async () => {
+  /* The stylesheet reads --seat-grow-to as the seat's max-height, the room
+     `seatGrowth` and `seatComposerBudget` measure (kanbanBoard.css). */
+  const fresh = mountSeat();
+  await settle();
+  expect(section(fresh).style.getPropertyValue("--seat-grow-to")).toBe("");
+  flushSync(() => fresh.remove());
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const dragged = mountSeat();
+  await settle();
+  expect(section(dragged).style.getPropertyValue("--seat-h")).toBe("300px");
+  expect(section(dragged).style.getPropertyValue("--seat-grow-to")).toBe("var(--seat-stop-h)");
+});
+
+test("arrow keys on the grip wait for the seat's own height transition only, once, and stop waiting when the grip loses focus", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1350, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const host = mountSeat();
+  await settle();
+  const seatSection = section(host);
+  const grip = host.querySelector('[data-seat-grip=""]') as HTMLElement;
+  let scrolled = 0;
+  grip.scrollIntoView = () => { scrolled += 1; };
+  grip.focus();
+  /* At the stop, as under reduced motion, the seat's height never transitions. */
+  for (let press = 0; press < 5; press += 1) keyOn(grip, "ArrowDown");
+  await settle();
+  await settle();
+  expect(stored().height).toBe(1350);
+  scrolled = 0;
+  const transitionEnd = (target: HTMLElement, propertyName: string) => {
+    const event = new dom.Event("transitionend", { bubbles: true });
+    Object.defineProperty(event, "propertyName", { value: propertyName });
+    flushSync(() => target.dispatchEvent(event as unknown as Event));
+  };
+  /* A transition inside the card, a button's hover, bubbles up and moves nothing. */
+  const child = seatSection.querySelector("button") as HTMLElement;
+  transitionEnd(child, "background-color");
+  transitionEnd(seatSection, "width");
+  expect(scrolled).toBe(0);
+  /* The seat's own height arriving keeps the grip in view once, not once per press. */
+  transitionEnd(seatSection, "height");
+  transitionEnd(seatSection, "height");
+  expect(scrolled).toBe(1);
+
+  keyOn(grip, "ArrowUp");
+  await settle();
+  await settle();
+  scrolled = 0;
+  /* Focus that left and came back without a key: the wait ended with the blur. */
+  grip.blur();
+  grip.focus();
+  transitionEnd(seatSection, "height");
+  expect(scrolled).toBe(0);
+});
+
 /* `currentTask` is the answer's own account of the live seat's notes task: its
    id, its title and whether it holds notes. Null stands for a seat whose launch
    minted no task at all. */
@@ -531,20 +657,20 @@ function mountNode(node: ReactNode): HTMLElement {
 test("phone: the sheet row reads Seat notes with the live seat alone, and the list carries the live seat first", () => {
   const status = (read: never) => (read as unknown as { status: never }).status;
   /* No previous seats: the live seat's notes are still reachable. */
-  const alone = mountNode(<MobilePreviousSeatsRow status={status(withPrevious([]))} onOpen={() => {}} />);
+  const alone = mountNode(<MobilePreviousSeatsRow project="atlas" status={status(withPrevious([]))} onOpen={() => {}} />);
   const row = alone.querySelector("[data-mobile-previous-seats]") as HTMLElement;
   expect(row.getAttribute("data-mobile-previous-seats")).toBe("0");
   expect(row.textContent).toContain(translate("en", "orchPanel.seatNotesOnly"));
   expect(row.querySelector("svg.lucide-chevron-right")).not.toBeNull();
   /* Neither a task for the live seat nor a previous one: no row. */
-  expect(mountNode(<MobilePreviousSeatsRow status={status(withPrevious([], null))} onOpen={() => {}} />).querySelector("[data-mobile-previous-seats]")).toBeNull();
+  expect(mountNode(<MobilePreviousSeatsRow project="atlas" status={status(withPrevious([], null))} onOpen={() => {}} />).querySelector("[data-mobile-previous-seats]")).toBeNull();
 
   /* A live seat whose task holds no notes: no row on the sheet either, since
      the list would have nothing for it to open. */
-  expect(mountNode(<MobilePreviousSeatsRow status={status(withPrevious([], { taskId: "task-quiet", title: "Quiet seat", hasNotes: false }))} onOpen={() => {}} />)
+  expect(mountNode(<MobilePreviousSeatsRow project="atlas" status={status(withPrevious([], { taskId: "task-quiet", title: "Quiet seat", hasNotes: false }))} onOpen={() => {}} />)
     .querySelector("[data-mobile-previous-seats]")).toBeNull();
 
-  const list = mountNode(<MobilePreviousSeatsScreen status={status(withPrevious(PREVIOUS))} onBack={() => {}} />);
+  const list = mountNode(<MobilePreviousSeatsScreen project="atlas" status={status(withPrevious(PREVIOUS))} onBack={() => {}} />);
   const rows = [...list.querySelectorAll("[data-seat-row]")].map((node) => [node.getAttribute("data-seat-row"), node.getAttribute("data-seat-current")]);
   expect(rows).toEqual([[CONVERSATION, "1"], ["conversation_prev_new", "0"], ["conversation_prev_old", "0"]]);
   /* The phone carries no task list, so the live seat is named by the answer
@@ -557,7 +683,7 @@ test("phone: the sheet row reads Seat notes with the live seat alone, and the li
   expect(list.querySelector("[data-mobile-previous-back]")?.textContent?.trim()).toBe(translate("en", "orchPanel.title"));
 
   /* And a retired seat with no notes draws no button on the phone either. */
-  const quietPrevious = mountNode(<MobilePreviousSeatsScreen status={status(withPrevious([{ ...PREVIOUS[0], hasNotes: false }]))} onBack={() => {}} />);
+  const quietPrevious = mountNode(<MobilePreviousSeatsScreen project="atlas" status={status(withPrevious([{ ...PREVIOUS[0], hasNotes: false }]))} onBack={() => {}} />);
   expect(quietPrevious.querySelector('[data-seat-row="conversation_prev_new"] [data-seat-notes-toggle]')).toBeNull();
 });
 
@@ -736,3 +862,127 @@ test("the return strip is absent while the seat is folded or docked at the side,
   expect(section(host).getAttribute("data-placement")).toBe("side");
   expect(returnStrip(host)).toBeNull();
 });
+
+/* ── Slice 14a: the words on Legatus's own seat ──────────────────────────── */
+
+const LEGATUS = "legatus:install-1";
+/** Everything a person reads or hears from the page: text, accessible names, tooltips and placeholders. */
+const spoken = () => {
+  const body = dom.document.body as unknown as HTMLElement;
+  const named = [...body.querySelectorAll("[aria-label],[title],[placeholder]")]
+    .flatMap((node) => ["aria-label", "title", "placeholder"].map((name) => node.getAttribute(name) ?? ""));
+  return [body.textContent ?? "", ...named].join("\n");
+};
+const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
+
+function mountRotated(project: string, projectName: string): HTMLElement {
+  const file = { ...seatFile, project, proc: "done", pid: null, activity: "idle", title: "Watch every seat" } as unknown as FileEntry;
+  const rotated = withPrevious([{ ...PREVIOUS[0], title: null, taskId: null, hasNotes: false }], null) as unknown as { status: { seat: object } };
+  const read = { ...(seatRead as unknown as object), status: { ...rotated.status, seat: { ...rotated.status.seat, project, predecessorConversationId: "conversation_prev_new" } } } as never;
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  flushSync(() => root.render(<KanbanSeat project={project} projectName={projectName} files={[file]} boardId="board" seatRead={read} />));
+  return host as unknown as HTMLElement;
+}
+
+for (const locale of ["en", "uk"] as const) {
+  test(`a rotated, finished Legatus seat says Legatus in its header, its previous seats and its feed (${locale})`, async () => {
+    setLocale(locale);
+    tailLines = [JSON.stringify({ type: "assistant", timestamp: "2026-09-19T10:05:00.000Z", uuid: "a1", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } })];
+    const name = translate(locale, "legatus.title");
+    const host = mountRotated(LEGATUS, name);
+    await settle();
+    const control = host.querySelector("[data-previous-seats]") as HTMLButtonElement;
+    expect(control.querySelector(".word")!.textContent).toBe(locale === "uk" ? "Попередні легати" : "Previous Legatus seats");
+    expect(control.getAttribute("aria-label")).toBe(locale === "uk" ? "Попередні легати: 1" : "Previous Legatus seats, 1");
+    expect(host.textContent).toContain(translate(locale, "legatus.form.orchPanel.resumable"));
+    expect(host.querySelector('[data-orchestrator-conversation] [data-role-avatar]')!.getAttribute("data-role-avatar")).toBe("legatus");
+    click(control);
+    const popover = dom.document.querySelector("[data-previous-seats-popover]") as unknown as HTMLElement;
+    expect(popover.querySelector('[data-seat-row="conversation_prev_new"] .title')!.textContent).toBe(locale === "uk" ? "Легат" : "Legatus seat");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+    flushSync(() => (document as Document).dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
+    /* The side rail draws the holder's own mark, and the replacement draft names it. */
+    click(host.querySelector("[data-seat-placement]") as HTMLElement);
+    click(host.querySelector("[data-seat-collapse]") as HTMLElement);
+    expect(host.querySelector("[data-seat-rail] [data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+    click(host.querySelector("[data-seat-rail]") as HTMLElement);
+    click(host.querySelector("[data-orchestrator-rotate]") as HTMLElement);
+    await settle();
+    expect(host.querySelector('[data-orchestrator-draft="rotate"] h2')!.textContent).toBe(translate(locale, "legatus.form.orchPanel.rotateHeading"));
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+  });
+
+  test(`a rotated project seat keeps the orchestrator's words and headset (${locale})`, async () => {
+    setLocale(locale);
+    tailLines = [JSON.stringify({ type: "assistant", timestamp: "2026-09-19T10:05:00.000Z", uuid: "a1", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } })];
+    const host = mountRotated(PROJECT, "Atlas");
+    await settle();
+    const control = host.querySelector("[data-previous-seats]") as HTMLButtonElement;
+    expect(control.querySelector(".word")!.textContent).toBe(translate(locale, "orchPanel.previousSeats"));
+    expect(host.textContent).toContain(translate(locale, "orchPanel.resumable"));
+    expect(host.querySelector('[data-orchestrator-conversation] [data-role-avatar]')!.getAttribute("data-role-avatar")).toBe("orchestrator");
+    click(control);
+    const popover = dom.document.querySelector("[data-previous-seats-popover]") as unknown as HTMLElement;
+    expect(popover.querySelector('[data-seat-row="conversation_prev_new"] .title')!.textContent).toBe(translate(locale, "orchPanel.seatUntitled"));
+    expect(host.querySelector("[data-orchestrator-panel]")!.getAttribute("aria-label")).toBe(translate(locale, "orchPanel.regionAria", { project: "Atlas" }));
+  });
+
+  test(`the phone's previous-seats list of a Legatus seat names Legatus (${locale})`, () => {
+    setLocale(locale);
+    const status = (withPrevious([{ ...PREVIOUS[0], title: null, taskId: null, hasNotes: false }], null) as unknown as { status: { seat: object } }).status;
+    const legatus = { ...status, seat: { ...status.seat, project: LEGATUS } } as never;
+    const list = mountNode(<MobilePreviousSeatsScreen project={LEGATUS} status={legatus} onBack={() => {}} />);
+    expect(list.querySelector("[data-mobile-previous-back]")!.textContent!.trim()).toBe(translate(locale, "legatus.title"));
+    expect(list.textContent).toContain(locale === "uk" ? "Попередні легати" : "Previous Legatus seats");
+    const row = mountNode(<MobilePreviousSeatsRow project={LEGATUS} status={legatus} onOpen={() => {}} />);
+    expect(row.querySelector("[data-mobile-previous-seats]")!.getAttribute("aria-label")).toBe(locale === "uk" ? "Попередні легати: 1" : "Previous Legatus seats, 1");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+  });
+}
+
+test("the retired seat's banner and the feed's seat speaker follow whose seat it was", async () => {
+  const { RetiredOrchestratorBanner } = await import("@/components/orchestrator/RetiredOrchestratorBanner");
+  const { SeatSpeakerLine } = await import("@/components/conversation/DeputyBlock");
+  const { ConversationRoleScope } = await import("@/components/brand/RoleAvatar");
+  const retirement = { successorConversationId: "conversation_next", pending: false };
+  const legatus = mountNode(<><RetiredOrchestratorBanner project={LEGATUS} retirement={retirement} /><ConversationRoleScope value="legatus"><SeatSpeakerLine /></ConversationRoleScope></>);
+  expect(legatus.textContent).toContain("Previous Legatus");
+  expect(legatus.textContent).toContain("Open current Legatus");
+  expect(legatus.querySelector("[data-seat-speaker-name]")!.textContent).toBe("Legatus");
+  expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+  const project = mountNode(<><RetiredOrchestratorBanner project={PROJECT} retirement={retirement} /><ConversationRoleScope value="orchestrator"><SeatSpeakerLine /></ConversationRoleScope></>);
+  expect(project.textContent).toContain(translate("en", "retiredOrchestrator.title"));
+  expect(project.querySelector("[data-seat-speaker-name]")!.textContent).toBe(translate("en", "roleCopy.orchestrator.name"));
+});
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the project bar's seat toggle carries the holder's name (${locale})`, async () => {
+    const { BarPanelToggles } = await import("@/components/ProjectBar");
+    setLocale(locale);
+    const toggle = { open: false, onToggle: () => {} };
+    const legatus = mountNode(<BarPanelToggles project={LEGATUS} orchestrator={toggle} />).querySelector("[data-orchestrator-toggle]")!;
+    expect(legatus.textContent).toBe(translate(locale, "legatus.title"));
+    expect(legatus.getAttribute("aria-label")).toBe(locale === "uk" ? "Панель Легата" : "Legatus panel");
+    const project = mountNode(<BarPanelToggles project={PROJECT} orchestrator={toggle} />).querySelector("[data-orchestrator-toggle]")!;
+    expect(project.textContent).toBe(translate(locale, "orchPanel.title"));
+    expect(project.getAttribute("aria-label")).toBe(translate(locale, "orchPanel.toggleAria"));
+  });
+}
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the phone board of Legatus's project says Legatus in its footer and draws its helmet (${locale})`, async () => {
+    const { MobileBoardDock } = await import("@/components/mobile/MobileBoard");
+    setLocale(locale);
+    const legatus = mountNode(<MobileBoardDock project={LEGATUS} onTell={() => {}} />);
+    expect(legatus.querySelector("[data-mobile2-board-dock]")!.getAttribute("aria-label")).toBe(locale === "uk" ? "Скажіть Легатові, що треба зробити" : "Tell Legatus what should get done");
+    expect(legatus.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+    const project = mountNode(<MobileBoardDock project={PROJECT} onTell={() => {}} />);
+    expect(project.querySelector("[data-mobile2-board-dock]")!.getAttribute("aria-label")).toBe(translate(locale, "mobile2.board.tellOrchestratorLabel"));
+    expect(project.querySelector("img[data-role-avatar]")).toBeNull();
+  });
+}

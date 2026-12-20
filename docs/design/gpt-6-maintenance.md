@@ -299,7 +299,7 @@ describes.
 
 | Fact | Where |
 | --- | --- |
-| Board maintenance: a maintainer run on the seat tick, at most once per interval, default 3 hours, off by default | `src/lib/monitor/seatTickSettings.ts:417-418`, `docs/design/board-maintainer.md:96-120` |
+| Board maintenance: a maintainer run on the seat tick, at most once per interval, default 3 hours, on by default | `src/lib/monitor/seatTickSettings.ts:417-418`, `docs/design/board-maintainer.md:96-120` |
 | Memory curation: a curator run, default every 6 hours, on by default | `src/lib/monitor/seatTickSettings.ts:401-402` |
 | The maintenance brief carries the previous run's card summary, changes, questions and left-alone list, then says the record is history and every decision is confirmed from current state | `src/lib/boardMaintenance/text.ts:57-76` |
 | The maintainer may not edit files; writes go through `create_task` and `update_task` only | `src/lib/roles/defaults.ts:366` |

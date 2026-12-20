@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, mkdirSync, openSync, promises as fs, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
+import { createDependencyScratch, dependencyScratchPath, dependencyScratchPrefix, publishNoReplace, recoverDependencyScratch, resumeDependencyScratch } from "./dependencyScratch";
 import { containedDependencyExec } from "./lockedDependencies";
 import { observeLegacyInstaller, type LegacyInstallerObservation } from "./provisionLegacyInstaller";
 import { hasCheckoutRelativeDependencies, stageWorktreeDependencyCopy, worktreeDependencyInputs } from "./worktreeDependencies";
@@ -30,7 +30,6 @@ type PrivateInstallPorts = {
 };
 
 class UnverifiedPrivateInstall extends Error {}
-const requireRuntime = createRequire(import.meta.url);
 const sameDirectory = (left: BigIntStats, right: BigIntStats | null) => right !== null && right.isDirectory()
   && left.dev === right.dev && left.ino === right.ino;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -55,30 +54,12 @@ async function fileBytes(file: string, limit: number): Promise<Buffer> {
   } finally { await handle.close(); }
 }
 
-function publishNoReplace(source: string, target: string): boolean {
-  if (process.platform !== "linux" && process.platform !== "darwin") throw new UnverifiedPrivateInstall();
-  try {
-    const ffi = requireRuntime(`bun:${"ffi"}`) as typeof import("bun:ffi");
-    const { ptr, i32, u32 } = ffi.FFIType;
-    const from = Buffer.from(source + "\0"), to = Buffer.from(target + "\0");
-    if (process.platform === "linux") {
-      const library = ffi.dlopen("libc.so.6", { renameat2: { args: [i32, ptr, i32, ptr, u32], returns: i32 } });
-      try { return library.symbols.renameat2(-100, ffi.ptr(from), -100, ffi.ptr(to), 1) === 0; }
-      finally { library.close(); }
-    }
-    const library = ffi.dlopen("/usr/lib/libSystem.B.dylib", { renamex_np: { args: [ptr, ptr, u32], returns: i32 } });
-    try { return library.symbols.renamex_np(ffi.ptr(from), ffi.ptr(to), 4) === 0; }
-    finally { library.close(); }
-  } catch { throw new UnverifiedPrivateInstall(); }
-}
-
 async function supportsNoReplacePublish(directory: string): Promise<boolean> {
   const source = path.join(directory, `.publish-probe-${randomUUID()}`);
   const target = `${source}-target`;
   await fs.mkdir(source, { mode: 0o700 });
   try {
-    try { return publishNoReplace(source, target); }
-    catch (error) { if (error instanceof UnverifiedPrivateInstall) return false; throw error; }
+    return publishNoReplace(source, target);
   } finally {
     await Promise.all([fs.rm(source, { recursive: true, force: true }), fs.rm(target, { recursive: true, force: true })]);
   }
@@ -122,7 +103,7 @@ async function workspaceMembers(checkout: string, manifest: string): Promise<str
     for await (const file of new Bun.Glob(filename).scan({ cwd: checkout })) {
       const member = path.dirname(file);
       if (member === "." || path.isAbsolute(member) || member.split("/").some(part =>
-        ["", ".", "..", ".git", "node_modules"].includes(part) || part.startsWith(".delegatus-dependencies-"))) continue;
+        ["", ".", "..", ".git", "node_modules"].includes(part) || part.startsWith(dependencyScratchPrefix))) continue;
       // Bun applies negative globs to discovered members. Explicit paths win.
       if (!literal && excluded.some(glob => glob.match(member))) continue;
       members.add(member);
@@ -331,8 +312,23 @@ export async function preparePrivateDependencies(repository: string, checkout: s
     for (const [name, value] of files) digest.update(JSON.stringify([name, value.length])).update(value);
     return { files, digest: digest.digest("hex") };
   };
+  let previous: Awaited<ReturnType<typeof resumeDependencyScratch>>;
+  const releasePrevious = async () => {
+    if (!previous) return;
+    const lease = previous;
+    previous = undefined;
+    try {
+      await permit("private-cleanup");
+      await lease.remove();
+    } finally { lease.close(); }
+  };
   try {
     await census();
+    if (priorIntent) {
+      previous = await resumeDependencyScratch(checkout, priorIntent.claim);
+      if (previous === null) return false;
+    }
+    await recoverDependencyScratch(checkout, () => permit("private-cleanup"), priorIntent?.claim);
     // Keep the digest of existing install receipts stable across worker versions.
     const selected = await inputs(checkout, INSTALL_FILES);
     const copyInputs = await inputs();
@@ -398,7 +394,7 @@ export async function preparePrivateDependencies(repository: string, checkout: s
     if (!canCopy && !canInstall) return false;
     if (relative && (process.platform !== "linux" || (before && !priorIntent))) return false;
     if (priorIntent && !before && !relative && process.platform !== "win32") {
-      const priorScratch = path.join(checkout, `.delegatus-dependencies-${priorIntent.claim}`);
+      const priorScratch = previous?.owns(previous.seed) ? previous.seed : dependencyScratchPath(checkout, priorIntent.claim);
       const priorRoot = await entry(priorScratch);
       const staged = path.join(priorScratch, "node_modules");
       const stagedEntry = await entry(staged);
@@ -423,8 +419,15 @@ export async function preparePrivateDependencies(repository: string, checkout: s
               if (sameDirectory(stagedEntry, await entry(target)) && (await inputs(checkout, INSTALL_FILES)).digest === selected.digest) {
                 await ports.receipt({ claim: priorIntent.claim, inputs: selected.digest, device: priorIntent.device,
                   inode: priorIntent.inode, mode: "staged" });
-                await permit("private-cleanup");
-                if (sameDirectory(priorRoot, await entry(priorScratch))) await fs.rm(priorScratch, { recursive: true, force: true });
+                if (!previous) {
+                  // The legacy receipt proves only the staged modules directory.
+                  await permit("private-cleanup");
+                  if (sameDirectory(priorRoot, await entry(priorScratch))) {
+                    await fs.rmdir(priorScratch).catch(error => {
+                      if (!["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+                    });
+                  }
+                }
                 return true;
               }
               throw new UnverifiedPrivateInstall();
@@ -436,10 +439,10 @@ export async function preparePrivateDependencies(repository: string, checkout: s
         }
       }
     }
-    const scratch = path.join(checkout, `.delegatus-dependencies-${claim}`);
+    await releasePrevious();
     await permit("private-scratch");
-    await fs.mkdir(scratch, { mode: 0o700 });
-    const owns = (await entry(scratch))!;
+    const lease = await createDependencyScratch(checkout, claim);
+    const { scratch, owns } = lease;
     const reference = path.join(scratch, "node_modules");
     try {
       const atomicPublish = await supportsNoReplacePublish(scratch);
@@ -487,7 +490,7 @@ export async function preparePrivateDependencies(repository: string, checkout: s
       if (!canInstall) return false;
       if (relative || !atomicPublish) {
         try {
-          return await installInPlace({ checkout, target, scratch, claim, manifest, inputs: selected.digest, budgetMs,
+          return await installInPlace({ checkout, target, scratch, scratchFd: lease.fd, claim, manifest, inputs: selected.digest, budgetMs,
             prior: priorIntent, original: before, permit, verify: async () => { await census(); return (await inputs(checkout, INSTALL_FILES)).digest === selected.digest; }, ports });
         } catch (error) {
           if (error instanceof SyntaxError || workspacePathChanged(error)) return false;
@@ -497,7 +500,7 @@ export async function preparePrivateDependencies(repository: string, checkout: s
       for (const [name, value] of selected.files) await fs.writeFile(path.join(scratch, name), value, { flag: "wx" });
       await permit("private-install");
       const installed = await containedDependencyExec(process.execPath, ["--no-env-file", "install", "--frozen-lockfile", "--ignore-scripts", "--backend=copyfile"],
-        scratch, { NODE_ENV: "development" }, { timeoutMs: budgetMs });
+        scratch, { NODE_ENV: "development" }, { timeoutMs: budgetMs, inheritFd: lease.fd });
       if (installed.code !== 0 || !sameDirectory(owns, await entry(scratch))) return false;
       if (!await entry(reference)) await fs.mkdir(reference);
       const current = async () => (await inputs(checkout, INSTALL_FILES)).digest === selected.digest;
@@ -511,19 +514,16 @@ export async function preparePrivateDependencies(repository: string, checkout: s
       await ports.receipt({ claim, inputs: selected.digest, device: String(foreign.dev), inode: String(foreign.ino), mode: "handoff" });
       return true;
     } finally {
-      if (sameDirectory(owns, await entry(scratch))) {
-        await permit("private-cleanup");
-        if (sameDirectory(owns, await entry(scratch))) await fs.rm(scratch, { recursive: true, force: true });
-      }
+      await lease.dispose(() => permit("private-cleanup"));
     }
   } catch (error) {
     if (error instanceof UnverifiedPrivateInstall) return false;
     throw error;
-  }
+  } finally { await releasePrevious(); }
 }
 
-async function installInPlace({ checkout, target, scratch, claim, manifest, inputs, budgetMs, prior, original, permit, verify, ports }: {
-  checkout: string; target: string; scratch: string; claim: string; manifest: string; inputs: string; budgetMs: number;
+async function installInPlace({ checkout, target, scratch, scratchFd, claim, manifest, inputs, budgetMs, prior, original, permit, verify, ports }: {
+  checkout: string; target: string; scratch: string; scratchFd: number; claim: string; manifest: string; inputs: string; budgetMs: number;
   prior?: PrivateInstallIntent; original: BigIntStats | null; permit: (effect: PrivateInstallEffect) => Promise<void>;
   verify: () => Promise<boolean>; ports: PrivateInstallPorts;
 }): Promise<boolean> {
@@ -598,7 +598,7 @@ async function installInPlace({ checkout, target, scratch, claim, manifest, inpu
       const installed = await containedDependencyExec(process.execPath,
         ["--no-env-file", ports.workerEntry ?? process.argv[1]!, "install-bound", ...workspaces.map((_, index) => String(index + 5))], checkout,
         { NODE_ENV: "development", BUN_INSTALL_CACHE_DIR: path.join(scratch, "cache"), TMPDIR: scratch },
-        { timeoutMs: budgetMs, inheritFd: boundDirectoryFd, additionalInheritedFds: [cache.fd, ...workspaces.map(directory => directory.fd)] });
+        { timeoutMs: budgetMs, inheritFd: boundDirectoryFd, additionalInheritedFds: [cache.fd, ...workspaces.map(directory => directory.fd), scratchFd] });
       if (installed.code !== 0 || !sameDirectory(identity, await entry(target))) return false;
       const workspaceDigest = members.length ? await currentWorkspaceOutputDigest(checkout) : undefined;
       const retained = JSON.parse((await fileBytes(path.join(anchored, INTENT), 4096)).toString());

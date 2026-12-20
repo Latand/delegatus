@@ -8,12 +8,14 @@ import { HostedCloudError as CloudRpcError, HostedSessionTimeout, HostedRpcRefus
 import type { HostedCloudDependencies } from "../src/lib/pipelines/cloudHostedClient";
 import type { CloudCheckConfig } from "./cloud-check-config";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
+import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap } from "./gate-test-slots";
 export { CloudRpcError, rpcFailure };
 
 /** Cloud and local execute the same admitted pre-push plan. Only infrastructure
  * failures permit a confirmed, single local fallback; check failures never do. */
 export type CloudCheckInputs = Record<string, string | null | { file: string }>;
-export interface CloudJob { head: string; tree: string; base: string; inputs: CloudCheckInputs; bundle: string; timeoutMs: number; deadlineAt?: number; testFiles?: string[] }
+export interface CloudJob { head: string; tree: string; base: string; inputs: CloudCheckInputs; bundle: string; timeoutMs: number; deadlineAt?: number; testFiles?: string[]; cappedComparator?: boolean }
+const comparatorSetupRefusal = "DELEGATUS_ENVIRONMENT: trusted comparator lacks the required runner cap protocol; update the Cloud setup checkout and rerun environment setup";
 export interface CloudDiagnostic {
   category: "connect/transport" | "environment" | "task failed" | "test failure" | "timeout" | "missing receipt" | "invalid receipt" | "account-limit" | "cloud-limit" | "cancelled";
   reason: string;
@@ -132,7 +134,7 @@ function inputName(name: string): void {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || ["PATH", "HOME", "TMPDIR", "NODE_ENV", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR",
     "GEMINI_CLI_HOME", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "LLV_LANG", "LLV_LAUNCHER_REEXEC", "LLV_LAUNCHER_CHECKOUT", "LLV_TOKEN", "LLV_DEBUG", "LLV_SKIP_HOOKS", "DELEGATUS_DEBUG"].includes(name)
     || /^(?:XDG_|LLV_(?:STATE|INBOX|VIEWER|SIGNAL|CPU|OWNED)_|DELEGATUS_|GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|CONFIG(?:_COUNT|_PARAMETERS|_KEY_\d+|_VALUE_\d+)?)$)/.test(name)
-    || (name.startsWith("LLV_GATE_") && !["LLV_GATE_CHECK_ENV", "LLV_GATE_BUN"].includes(name))) {
+    || (name.startsWith("LLV_GATE_") && !["LLV_GATE_CHECK_ENV", "LLV_GATE_BUN", "LLV_GATE_TEST_RUNNERS"].includes(name))) {
     throw new Error("Unsupported Cloud check input name");
   }
 }
@@ -141,6 +143,7 @@ function inputName(name: string): void {
  * remapped to the candidate checkout. Host files and compound path options
  * cannot silently disappear or read a different Cloud file. */
 export function cloudCheckInputs(root: string, env: Partial<NodeJS.ProcessEnv>): CloudCheckInputs {
+  for (const name of (env.LLV_GATE_CHECK_ENV ?? "").split(",").map(value => value.trim()).filter(Boolean)) inputName(name);
   const canonical = checkInputEnvironment(checkEnvironment(env));
   // Tool routing is selected by the trusted Cloud command below. It is not a
   // candidate-controlled portable input and must never cross input capture.
@@ -189,6 +192,15 @@ export function cloudCommand(job: CloudJob, upload?: { directory: string; source
   const files = Object.values(job.inputs).filter((value): value is { file: string } => value !== null && typeof value === "object")
     .map(value => `test -f "$PWD"/${quote(value.file)}`).join("\n");
   const environment = `env -i PATH="$PATH" ${inputs} LLV_GATE_CANONICAL_TOOLS=1 LLV_GATE_CANONICAL_COMPARATOR="$setup_source/scripts/local-gate-tests.ts" LLV_GATE_CHECKPOINT_CLEANUP=cloud-owned-runner HOME="$root/home" XDG_CONFIG_HOME="$root/config" TMPDIR="$root/tmp" LLV_STATE_DIR="$root/state"`;
+  const inputCap = job.inputs[TEST_RUNNER_CAP_ENV];
+  if (job.cappedComparator && inputCap != null && typeof inputCap !== "string") throw new Error("Cloud test runner cap must be a scalar input");
+  const cap = job.cappedComparator ? testRunnerCap(typeof inputCap === "string" ? inputCap : undefined) : undefined;
+  const comparatorPreflight = cap === undefined ? "" : `if ! comparator_protocol=$(${environment} bun "$setup_source/scripts/local-gate-tests.ts" --probe-runner-cap ${cap} 2>/dev/null) ||
+   [ "$comparator_protocol" != ${quote(`${TEST_RUNNER_PROTOCOL} ${cap}`)} ]; then
+  printf '%s\\n' ${quote(comparatorSetupRefusal)} >&2
+  exit 78
+fi
+`;
   const deadlineAt = job.deadlineAt ?? Date.now() + job.timeoutMs;
   return `set -eu
 setup_source=${upload ? quote(upload.source) : '"$PWD"'}
@@ -218,7 +230,7 @@ test "$(git status --porcelain --untracked-files=normal)" = ""
 ${files}
 mkdir -p "$root/home" "$root/config" "$root/tmp" "$root/state"
 ${environment} bun scripts/cloud-check-dependencies.ts "$setup_source"
-set +e
+${comparatorPreflight}set +e
 ${environment} LLV_SKIP_HOOKS=0 LLV_GATE_PUSH_HEAD=${quote(job.head)} LLV_GATE_PUSH_DEADLINE=${quote(String(deadlineAt))} LLV_GATE_RUNNER=off LLV_GATE_EXECUTION=local DELEGATUS_AGENT_CPU=off bun scripts/local-gate.ts pre-push --admitted
 code=$?
 set -e
@@ -370,6 +382,8 @@ export class AppServerCloudTransport implements CloudTransport {
           ...(item.exitCode !== 0 ? { diagnostic: { category: "test failure" as const, reason: `admitted checks exited ${item.exitCode}${failedStep ? ` (${failedStep})` : ""}` } } : {}) };
       }
       // Terminal exact-command evidence is decisive before another page or RPC.
+      if (item.exitCode === 78 && output.trimEnd().endsWith(comparatorSetupRefusal)) return { kind: "invalid", code: 78,
+        diagnostic: { category: "environment", reason: "Cloud setup comparator lacks capped test runner support. Update the setup checkout and rerun environment setup." } };
       if (/^DELEGATUS_ENVIRONMENT: installed dependencies do not match setup; rerun environment setup$/m.test(item.aggregatedOutput ?? "")) return { kind: "invalid", code: item.exitCode,
         diagnostic: { category: "environment", reason: "Cloud installed dependencies do not match the candidate lockfile, manifest or patches; rerun environment setup" } };
       if (/Repository lacks these prerequisite commits/.test(item.aggregatedOutput ?? "")) return { kind: "invalid",

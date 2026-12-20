@@ -7,8 +7,8 @@ import path from "node:path";
 
 import { stateDir, statePath } from "@/lib/configDir";
 import { hotStateSqliteWriterReady } from "@/lib/state/hotStateAuthority";
-import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
-import { claudeCredentialFileState, readClaudeCredentials, type ClaudeCredentialRead } from "./claudeCredentials";
+import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, inactiveIdsOf, readAccountSource, writeAccountSource } from "./accountsStore";
+import { claudeCredentialFileState, readClaudeCredentials, readClaudeCredentialsAsync, type ClaudeCredentialRead } from "./claudeCredentials";
 import { AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { providerSecretsAtHome, retainProviderRedactionSecrets } from "./providerSecretRedaction";
 import { AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountHistoryInventory, accountRemovalBlockers, accountRemovalInFlight, cleanupAccountProviderSidecars, normalizeAccountRemovalJournal, recoverManagedAccountRemoval, removeHistoryFreeAccountHome, removeManagedAccountIntoArchive, AccountArchiveUnavailableError, retireAccountInPlace, retiredAccountArchive, withAccountRemovalJournal, type AccountArchiveRemovalReport, type AccountHistoryInventoryReport, type AccountOrphanCleanupReport, type AccountRemovalJournalEntry, type AccountRemovalJournalPhase } from "./removal";
@@ -44,8 +44,11 @@ type StoredAccount = { id: string; label: string; kind: "managed"; createdAt: nu
 type RetiredAccount = { id: string; label: string; retiredAt: number; archived?: true };
 /** `removals` journals account removals in flight (issue #1857).
     `legacyHidden`: the operator removed Main; it is neither listed nor
-    picked, and its home stays untouched on disk. */
-type Registry = { version: number; active: string; accounts: StoredAccount[]; retired: RetiredAccount[]; removals: AccountRemovalJournalEntry[]; legacyHidden?: true };
+    picked, and its home stays untouched on disk.
+    `inactive`: accounts the operator hid from work. They stay listed in the
+    accounts panel's «Неактивні» group with their home, sign-in and project
+    bindings intact; no launch picks or names them. */
+type Registry = { version: number; active: string; accounts: StoredAccount[]; retired: RetiredAccount[]; removals: AccountRemovalJournalEntry[]; legacyHidden?: true; inactive?: string[] };
 type Loaded = { registry: Registry; corrupt: boolean };
 
 export class UnknownClaudeAccountError extends Error { constructor(id: string) { super(`unknown Claude account: ${id}`); this.name = "UnknownClaudeAccountError"; } }
@@ -246,7 +249,10 @@ function normalize(value: unknown): Loaded {
   }
   const removals = normalizeAccountRemovalJournal(raw.removals, (id) => ACCOUNT_ID.test(id) && id !== DEFAULT_ID);
   if (!removals) return { registry: defaults(), corrupt: true };
-  return { registry: { version: VERSION, active: raw.active, accounts, retired, removals, ...(raw.legacyHidden === true ? { legacyHidden: true as const } : {}) }, corrupt };
+  /* Only an account still listed can be hidden; a removed one leaves the list with its row. */
+  const inactive = inactiveIdsOf(raw).filter((id) => id === DEFAULT_ID ? raw.legacyHidden !== true
+    : accounts.some((item) => item.id === id) && !removals.some((item) => item.id === id));
+  return { registry: { version: VERSION, active: raw.active, accounts, retired, removals, ...(raw.legacyHidden === true ? { legacyHidden: true as const } : {}), ...(inactive.length ? { inactive } : {}) }, corrupt };
 }
 
 /* The registry is the `accounts` collection of state.sqlite (#1870, slice 7).
@@ -333,6 +339,11 @@ function withCredentialState(item: ClaudeAccountLocation): ClaudeAccount {
   return { ...item, ...(item.provider
     ? { authPresent: readClaudeProviderToken(item.home) !== null } : credentialPresence(item.home)) };
 }
+async function withCredentialStateAsync(item: ClaudeAccountLocation): Promise<ClaudeAccount> {
+  if (item.provider) return { ...item, authPresent: readClaudeProviderToken(item.home) !== null };
+  const credentials = await readClaudeCredentialsAsync(item.home);
+  return { ...item, authPresent: credentials.state === "present", credentialState: credentials.state };
+}
 
 function account(stored: StoredAccount): ClaudeAccount {
   return withCredentialState(accountLocation(stored));
@@ -361,6 +372,11 @@ function listedClaudeLocations(only?: ReadonlySet<string>): ClaudeAccountLocatio
 export function listClaudeAccounts(only?: ReadonlySet<string>): ClaudeAccount[] {
   return listedClaudeLocations(only).map(withCredentialState);
 }
+/** Credential-aware catalog for event-loop paths that may traverse every
+ * account. Keychain access is asynchronous and each lookup has a hard timeout. */
+export async function listClaudeAccountsAsync(only?: ReadonlySet<string>): Promise<ClaudeAccount[]> {
+  return Promise.all(listedClaudeLocations(only).map(withCredentialStateAsync));
+}
 /** True once the operator removed Main from Delegatus. */
 export function claudeLegacyAccountHidden(): boolean { return readRegistry().registry.legacyHidden === true; }
 /** Whether `id` is one of the listed accounts, from persisted membership only. */
@@ -386,8 +402,33 @@ export function activeClaudeAccountId(): string {
      the id resolves to no account and a launch says so. */
   return fallbackAccountId(registry, DEFAULT_ID) ?? DEFAULT_ID;
 }
+/** Accounts the operator hid from work, from persisted membership only. */
+export function claudeInactiveAccountIds(): Set<string> { return new Set(readRegistry().registry.inactive ?? []); }
+/** Hides a listed account from work, or shows it again. Bindings, home and
+    sign-in are untouched. The caller decides whether the engine default may be
+    hidden; this only refuses an id the registry does not list. */
+export function setClaudeAccountInactive(id: string, inactive: boolean): void {
+  withAccountMutationLock(() => {
+    const registry = mutable();
+    if (id === DEFAULT_ID ? registry.legacyHidden : !registry.accounts.some((item) => item.id === id)) throw new UnknownClaudeAccountError(id);
+    if (registry.removals.some((item) => item.id === id)) throw new UnknownClaudeAccountError(id);
+    const current = registry.inactive ?? [];
+    if (current.includes(id) === inactive) return;
+    const next = inactive ? [...current, id] : current.filter((item) => item !== id);
+    write({ ...registry, inactive: next });
+  });
+}
 export function claudeAccountsMutationLocked(): boolean { return readRegistry().corrupt; }
-export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> { const found = listClaudeAccounts().find((item) => item.id === (requested ?? activeClaudeAccountId())); if (!found) throw new UnknownClaudeAccountError(requested ?? ""); if (found.kind === "managed" && (!managedClaudeHomeIsSafe(found.id, true) || (found.provider ? !found.authPresent : !managedClaudeCredentialIsSafe(found.home)))) throw new UnsafeClaudeHomeError(); return { id: found.id, kind: found.kind, home: found.home, projectsDir: found.projectsDir, provider: found.provider }; }
+export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> {
+  const id = requested ?? activeClaudeAccountId();
+  const found = listedClaudeLocations(new Set([id]))[0];
+  if (!found) throw new UnknownClaudeAccountError(id);
+  if (found.kind === "managed" && (!managedClaudeHomeIsSafe(found.id, true)
+    || (found.provider ? readClaudeProviderToken(found.home) === null : !managedClaudeCredentialIsSafe(found.home)))) {
+    throw new UnsafeClaudeHomeError();
+  }
+  return { id: found.id, kind: found.kind, home: found.home, projectsDir: found.projectsDir, provider: found.provider };
+}
 export function setActiveClaudeAccount(id: string): void {
   withAccountMutationLock(() => {
     const registry = mutable();
@@ -997,13 +1038,13 @@ export function claudeAccountEnvironment(account: Pick<ClaudeAccount, "home" | "
   return env;
 }
 export function claudeProviderForHome(home: string): ClaudeProviderConfig | null {
-  const account = listClaudeAccounts().find((item) => item.home === home);
-  if (account?.provider && !account.authPresent) throw new UnsafeClaudeHomeError();
+  const account = listedClaudeLocations().find((item) => item.home === home);
+  if (account?.provider && readClaudeProviderToken(account.home) === null) throw new UnsafeClaudeHomeError();
   return account?.provider ?? null;
 }
 /** Publish the secret-free launcher into the account home shared by host and Viewer. */
 export function claudeProviderLauncherPath(home: string): string {
-  const owner = listClaudeAccounts().find((item) => item.home === home && item.provider);
+  const owner = listedClaudeLocations().find((item) => item.home === home && item.provider);
   if (!owner || !managedClaudeHomeIsSafe(owner.id, true)) throw new UnsafeClaudeHomeError();
   const directory = path.join(home, ".llv");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -1020,4 +1061,4 @@ export function claudeProviderLauncherPath(home: string): string {
   }
   return path.join(directory, "claude-provider-launch.mjs");
 }
-export function isManagedClaudeHome(home: string): boolean { return listClaudeAccounts().some((item) => item.kind === "managed" && item.home === home && managedClaudeHomeIsSafe(item.id, true)); }
+export function isManagedClaudeHome(home: string): boolean { return listedClaudeLocations().some((item) => item.kind === "managed" && item.home === home && managedClaudeHomeIsSafe(item.id, true)); }

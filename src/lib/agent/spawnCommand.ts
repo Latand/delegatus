@@ -1,3 +1,6 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { preflightCodexProtocol } from "@/lib/accounts/codexPinnedProtocol";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
@@ -10,6 +13,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
+
+export function admittedSpawnCwd(rawCwd: string): string {
+  return path.resolve(rawCwd === "~" || rawCwd.startsWith("~/") ? path.join(os.homedir(), rawCwd.slice(1)) : rawCwd);
+}
+export function admittedSpawnProject(rawCwd: string): string | null {
+  return projectForCwd(admittedSpawnCwd(rawCwd.trim()));
+}
 
 import { codexLaunchTier, CodexServiceTierUnavailableError, hiddenAccountsTierRefusal } from "@/lib/accounts/codexServiceTiers";
 import { NextRequest, NextResponse } from "next/server";
@@ -37,7 +47,7 @@ import { codexModelSupportsImages, defaultModelFor, modelFromBody, validateLaunc
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
-import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadiness, type EngineReadiness } from "@/lib/accounts/engineConnection";
+import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadinessAsync, type EngineReadiness } from "@/lib/accounts/engineConnection";
 import { assertDarwinStructuredRuntime } from "@/lib/proc/darwinIdentity";
 import { spawnAdmissionBodyDigest, spawnContentDigest, spawnParentSelector, spawnRequestDigests } from "@/lib/agent/spawnIdentity";
 import { resolveSpawnLineageOffLoop, SpawnParentError } from "@/lib/agent/spawnParent";
@@ -68,8 +78,9 @@ import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
-import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAllows, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
@@ -92,12 +103,13 @@ import { launchRuntimeLabel, variantForParams } from "@/lib/roles/paramConfig";
 import { conversationRuntime } from "./conversationRuntime";
 import { AGENT_SPAWN_LINEAGE_ERROR, agentSpawnLineageError, authenticatedAgentSpawnCaller, isAgentInitiatedSpawn, mandatoryReviewsError, spawnLineageSelectorForCaller, type AuthenticatedSpawnCaller } from "@/app/api/spawn/admission";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
+import { CONTROL_REQUEST_HEADER, requestTime } from "@/lib/mcp/controlRequest";
 import { spawnAccountErrorResponse } from "@/app/api/spawn/accountError";
 import { NoHealthyClaudeAccountError } from "@/lib/accounts/spawnHealth";
 import { attributeNamedAccountChoice } from "@/lib/accounts/accountOverrides";
 import { machinePassAuthority } from "@/lib/memory/curation/store";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { attestDeployerGrant } from "@/lib/orchestrator/deployerGrant";
+import { attestDeployerGrant, attestUpdatePanelGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 
 const SUGGEST_SCAN_LIMIT = 80;
 const SUGGEST_MAX = 10;
@@ -128,11 +140,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });
@@ -202,12 +215,15 @@ export interface SpawnCommandDependencies {
    */
   internalGrant?(): { sessionClass: McpSessionClass; mcpServers: readonly string[] } | null;
 
+  /** One verified SHA authorized by the server for an Update panel launch. */
+  deployerGrant?(): DeployerGrantApproval | null;
+
   /** The activity dashboard's request ledger; never throws. */
   recordOperatorRequest?: typeof recordOperatorRequest;
   /** Whether an engine's command resolves and it has a signed-in account
       (#1876). A role-shaped launch onto an engine that is not ready is refused
       before any receipt exists; absent means no check. */
-  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness;
+  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness | Promise<EngineReadiness>;
   /** Why a Copilot launch cannot start here (the CLI is missing), or null.
       Injected by tests; production probes the binary. */
   copilotBinaryGap?(): string | null;
@@ -223,8 +239,11 @@ export interface SpawnCommandDependencies {
   /** Trusted automatic target restriction, checked under the account lock
       immediately before a fresh launch receipt is reserved. */
   assertAccountAdmission?(accountId: string): void;
+  /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
+  seatRecovery?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
+  assertLaunchReservation?(): void;
   prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
 }
 
@@ -254,7 +273,7 @@ export const productionSpawnCommandDependencies: SpawnCommandDependencies = {
     .flatMap(pipeline => pipeline.taskIds))],
 
   recordOperatorRequest,
-  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadiness(engine, project) : "connected",
+  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadinessAsync(engine, project) : "connected",
 };
 
 /** Record a request-bound pre-reservation refusal. The shared durable fence is
@@ -491,9 +510,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (diskCleaner && body.allowSubagents === true) return refuse("disk cleaner cannot enable subagents");
   /* #1876: a role's launch onto an engine nobody is signed in to is refused in
      words, before a receipt exists, and never moved onto the other engine. */
-  const readiness = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
+  const readinessCheck = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
     ? dependencies.engineReadiness?.(engine, typeof body.project === "string" ? body.project : null) ?? "connected"
     : "connected";
+  const readiness = readinessCheck instanceof Promise ? await readinessCheck : readinessCheck;
   if (role.value && (engine === "claude" || engine === "codex" || engine === "antigravity") && readiness !== "connected") {
     const refusal = { role: role.value.role, engine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -563,6 +583,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
+  const controlRequest = req.headers.get(CONTROL_REQUEST_HEADER);
+  // Only the MCP service can attest which durable claim dispatched this launch.
+  const requesterService = clientAttemptId && controlRequest && requestTime(controlRequest) !== null
+    ? internalServiceClaim(req, { readOnly: true }) : null;
+  const mcpDispatchId = requesterService?.claim === "valid" && requesterService.service === "mcp" ? controlRequest : null;
   if (!explicitTitle && !derivedTitle && !existingAttempt) {
     return NextResponse.json({ error: SPAWN_TITLE_REQUIRED_ERROR }, { status: 400 });
   }
@@ -586,9 +611,18 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
      validated here and admitted as the conversation's durable projectOwnership.
      Sidebar selection or worker-initiated spawns never create ownership. */
   let explicitProject: string | null = null;
+  let legatusServiceLaunch = false;
   if (body.project !== undefined && body.project !== null) {
     explicitProject = typeof body.project === "string" ? validExplicitProject(body.project) : null;
     if (!explicitProject) return NextResponse.json({ error: "project must be a valid project key" }, { status: 400 });
+    if (isLegatusProject(explicitProject)) {
+      const claim = internalServiceClaim(req, { readOnly: true });
+      if (claim.claim !== "valid" || claim.service !== "orchestrator"
+        || explicitProject !== localLegatusProject() || body.role !== "legatus" || body.taskId != null) {
+        return NextResponse.json({ error: "the service project belongs to the Legatus seat" }, { status: 403 });
+      }
+      legatusServiceLaunch = true;
+    }
     if (agentInitiated && authenticatedCaller?.kind !== "operator") {
       return NextResponse.json({ error: "explicit project requires an authenticated Viewer operator spawn" }, { status: 403 });
     }
@@ -623,7 +657,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
 
   const rawCwd = typeof body.cwd === "string" ? body.cwd.trim() : "";
   if (!rawCwd) return NextResponse.json({ error: "working directory is required" }, { status: 400 });
-  const cwd = path.resolve(rawCwd === "~" || rawCwd.startsWith("~/") ? path.join(os.homedir(), rawCwd.slice(1)) : rawCwd);
+  const cwd = admittedSpawnCwd(rawCwd);
   let stat: fs.Stats;
   try {
     stat = fs.statSync(cwd);
@@ -637,9 +671,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
-    if (workspacePrincipal && (!workspacePrincipalAllows(workspacePrincipal, explicitProject ?? projectForCwd(cwd))
-      || !workspacePrincipalAllows(workspacePrincipal, projectForCwd(cwd))
-      || !workspacePrincipalAllows(workspacePrincipal, projectForCwd(fs.realpathSync(cwd))))) throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+    if (workspacePrincipal) {
+      const allows = workspacePrincipalAccess(workspacePrincipal);
+      const cwdProject = projectForCwd(cwd);
+      if ((!legatusServiceLaunch && !allows(explicitProject ?? cwdProject))
+        || !allows(cwdProject) || !allows(projectForCwd(fs.realpathSync(cwd)))) {
+        throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+      }
+    }
     if (workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && (receipt?.accountId ?? workspaceAccountId)) {
       const project = explicitProject ?? projectForCwd(cwd);
       const allowed = allowedAccountIdsForProject(project, engine);
@@ -896,6 +935,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
        the same durable launch identity. Keep the request assembled at this
        seam so the terminal receipt retains the lineage, origin, grants and
        pipeline evidence a runnable receipt would carry. */
+    const deployerTarget = [role.value?.role, role.value?.params, cwd, explicitProject] as const;
+    const updatePanelGrant = dependencies.deployerGrant
+      ? attestUpdatePanelGrant(dependencies.deployerGrant(), ...deployerTarget) : null;
+    if (dependencies.deployerGrant && !updatePanelGrant) {
+      return NextResponse.json({ error: "The Update panel deploy grant does not match this launch" }, { status: 409 });
+    }
     const canonicalSpawnRequest = (
       accountId: string,
       launchProfile: ReturnType<typeof emptyLaunchProfile>,
@@ -910,9 +955,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       parentSource,
       telegramSeatGrant,
-      deployGrant: deployerService?.claim === "valid" && deployerService.service === "mcp"
-        ? attestDeployerGrant(registry, body.deployerLauncher, role.value?.role, role.value?.params, cwd, explicitProject)
-        : null,
+      deployGrant: updatePanelGrant ?? (deployerService?.claim === "valid" && deployerService.service === "mcp"
+        ? attestDeployerGrant(registry, body.deployerLauncher, ...deployerTarget) : null),
       parentSessionKey,
       parentArtifactPath,
       role: role.value?.role ?? null,
@@ -930,6 +974,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       launcher: launcher.value,
       launchProfile,
       clientAttemptId,
+      ...(mcpDispatchId ? { mcpDispatchId } : {}),
       scheduledCleanerRunId: scheduledCleanerRunProvenance(clientAttemptId, body),
       requestDigest,
       ...(taskIds?.length ? { taskIds } : {}),
@@ -953,6 +998,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         },
       }] : [],
     });
+    const signalOperatorLaunch = (receipt: SpawnReceipt) => {
+      if (receipt.operatorLaunchWake?.state !== "pending") return;
+      try { notifyLegatus(); }
+      catch { console.error("[seat tick] operator launch notification failed; the wake is pending"); }
+    };
     const preflightLaunchProfile = emptyLaunchProfile({
       cwd,
       model: selectedModel.model,
@@ -966,7 +1016,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ...(explicitProject ? { project: explicitProject } : {}),
     });
     const beginAccountSpawnRequest = async (request: SpawnRequest, guard?: () => void) => {
-      try { return await registry.beginSpawnRequestAsync(request, guard); }
+      try { return await registry.beginSpawnRequestAsync(request, () => {
+        dependencies.assertLaunchReservation?.();
+        guard?.();
+      }); }
       catch (error) {
         // Reservation and deferred task membership share the same retryable
         // admission response. Later launch failures keep their own handling.
@@ -1026,11 +1079,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       }
     };
     let account: HealthySpawnAccountResolution;
+    const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
-        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model, launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined);
+        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking);
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1187,13 +1242,20 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const commitAccountAdmission = existingAttempt ? undefined : await dependencies.prepareAccountAdmission?.(account.accountId);
     // Retry deferred membership without holding the registry writer. Keeping
     // the original reservation result also keeps responsibility for dispatch.
-    const begun = await beginAccountSpawnRequest(canonicalSpawnRequest(
+    const launchRequest = canonicalSpawnRequest(
       receiptAccountId,
       spec.launchProfile,
       digest,
       existingAttempt?.accountPin ?? (requestedAccount !== undefined),
-    ), () => {
+    );
+    const operatorLaunchProject = spawnProject && !isLegatusProject(spawnProject)
+      && !body.src && !body.parent && !body.parentConversationId && !parentConversationId ? spawnProject : null;
+    const begun = await beginAccountSpawnRequest(launchRequest, () => {
       authorizeLaunch();
+      if (operatorLaunchProject) {
+        // The writer admits this provenance alongside the original receipt.
+        launchRequest.operatorLaunchWakeProject = directOperatorActivityAuthority(req).ok ? operatorLaunchProject : undefined;
+      }
       assertRequestedAccountBinding();
       const autonomous = authenticatedCaller?.kind === "agent" || req.headers.get(VIEWER_AUTONOMOUS_SPAWN_HEADER) === "1";
       if ((dependencies.autonomousAdmissionHeld?.() || (autonomous && activeDrain()))
@@ -1218,6 +1280,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           || current.accountId !== account.accountId || current.kind !== account.kind
           || current.home !== account.home || current.transcriptRoot !== account.transcriptRoot) {
           throw new AccountAdmissionChangedError();
+        }
+        if (ranking && (engine === "claude" || engine === "codex")) {
+          const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+          if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
         commitAccountAdmission?.();
@@ -1322,6 +1390,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         parentArtifactPath,
         pipelineSourceConversationId,
       }, queuedTitle)));
+      signalOperatorLaunch(queuedReceipt);
     }
     const adoptMaterializedAttempt = async (receipt: typeof begun.receipt, agentPath: string): Promise<void> => {
       if (!pipelineSourceConversationId || !dependencies.adoptPipelineAttemptFromSource) return;
@@ -1500,7 +1569,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       try { imageRefs = dependencies.storeImages(images); }
       catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
       const now = dependencies.runtimeAdmissionRetry?.now?.() ?? Date.now();
-      return registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {
+      const queued = await registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {
         const current = registry.spawnReceipt(receipt.launchId);
         if (current?.queuedPinnedSpawn) return current;
         return registry.queuePinnedSpawn(receipt.launchId, {
@@ -1512,6 +1581,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           parentArtifactPath, pipelineSourceConversationId,
         }, receipt.launchProfile.title ?? launchTitle);
       });
+      signalOperatorLaunch(queued);
+      return queued;
     };
     if (begun.kind === "replay") {
       const structured = identityMaterializationFence(registry.readOnlySnapshot()).isStructured(queuedReceipt);
@@ -1530,7 +1601,33 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
             /* The durable registry receipt remains available during runtime resynchronization. */
           }
         }
-        const admission = (await registry.deliveryWriteOrBusy({ label: "registry.claimStartingStructuredSpawn" }, registry.claimStartingStructuredSpawn.bind(registry, receipt.launchId)));
+        /* A reservation nothing ever dispatched starts its launch from here, so
+           it passes the same trusted admission a fresh one did: an account or
+           replacement guard that refused after membership committed must not
+           be skipped by the same-key replay that claims the custody it
+           released. The guard and the claim share the account lock. */
+        const current = registry.spawnReceipt(receipt.launchId) ?? receipt;
+        const fromScratch = (candidate: SpawnReceipt) => registry.spawnReceiptDispatchStranded(candidate);
+        const commitReplayAdmission = fromScratch(current)
+          ? await dependencies.prepareAccountAdmission?.(account.accountId) : undefined;
+        const revalidate = () => {
+          const latest = registry.spawnReceipt(receipt.launchId);
+          if (!latest || !fromScratch(latest)) return;
+          if (!fromScratch(current)) throw new AccountAdmissionChangedError();
+          dependencies.assertLaunchReservation?.();
+          if (ranking && (engine === "claude" || engine === "codex")) {
+            const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+            if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
+          }
+          dependencies.assertAccountAdmission?.(account.accountId);
+          commitReplayAdmission?.();
+        };
+        const claimed = await registry.accountMutationWrite("spawn replay dispatch admission",
+          () => registry.claimStartingStructuredSpawn(receipt.launchId), revalidate);
+        if (!claimed.acquired) throw new AccountMutationBusyError();
+        const admission = claimed.value;
         receipt = admission.receipt;
         if (admission.claimed) {
           try { receipt = await persistStructuredPayload(receipt); }
@@ -1630,6 +1727,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (error instanceof SpawnChildLimitError) return NextResponse.json({ error: error.message }, { status: 429 });
     if (error instanceof RuntimeImageStorageError) return NextResponse.json({ error: error.message }, { status: 503 });
     if (error instanceof UnknownAccountError || error instanceof UnknownClaudeAccountError) return NextResponse.json({ error: error.message }, { status: 400 });
+    /* An MCP dispatch refused for a changed or busy account before it reserved
+       anything leaves no receipt, and the MCP service never re-dispatches its
+       key, so without a fence recovery reads "execution remains possible" for
+       ever. The fence shares the reservation's lock and receipt check: a launch
+       that already holds the key keeps it, and a later reservation under the
+       key is refused. Other callers replay the same key, so they get none. */
+    if (isAccountAdmissionRetryable(error) && mcpDispatchId && clientAttemptId && !existingAttempt && !launchId) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, 409,
+        `${error.message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
     const accountError = spawnAccountErrorResponse(error);
     if (accountError) return accountError;
     if (receipt?.pane) {

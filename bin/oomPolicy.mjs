@@ -1,3 +1,4 @@
+import { serviceUnitFromComponent } from "./launcher-service-proof.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -5,7 +6,7 @@ export function viewerServiceUnit(cgroup) {
   const line = cgroup.split("\n").find((entry) => entry.startsWith("0::"));
   if (!line || !/\/user@\d+\.service\//.test(line)) return null;
   const unit = line.slice(3).split("/").pop();
-  return /^(?:[a-zA-Z0-9_:@.-]|\\x[0-9a-fA-F]{2})+\.service$/.test(unit) ? unit : null;
+  return serviceUnitFromComponent(unit);
 }
 export function oomPolicyNotice(unit, policy, lang = "en") {
   if (!unit || !["stop", "kill"].includes(policy.trim())) return null;

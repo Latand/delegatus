@@ -123,7 +123,7 @@ version stays and the rest moves, *move* means it leaves the README.
 | 283-286 | Wires from the orchestrator | move | `interface.md` → The board |
 | 288-293 | Agent window, Alt+J / Alt+K, Esc | move | `interface.md` → The agent window |
 | 295-301 | Overview, header row, **Hidden** | move | `interface.md` → The board header and the Overview |
-| 303-313 | Sidebar, system block, **All windows**, disk line | move | `interface.md` → The sidebar |
+| 303-313 | Sidebar, system block, **Windows + priority**, disk line | move | `interface.md` → The sidebar |
 | 315 | `board.svg` | keep in tour | also `interface.md` |
 | 319-334 | Stages, roles, verdicts, fail routing | shorten to two sentences | `pipelines.md` → Stages and roles; → Verdicts and fail edges (deployer corrected, 3.3) |
 | 336-342 | Review rounds, last fix, **Accept as is** | shorten to one sentence | `pipelines.md` → Review rounds and the budget |

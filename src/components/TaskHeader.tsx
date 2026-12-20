@@ -11,6 +11,7 @@ import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
 import type { Capability } from "./agentCapabilities";
 import { useAgentCapabilities } from "./useAgentCapabilities";
+import { turnLeftOpen } from "./turnDuration";
 import type { FileEntry } from "@/lib/types";
 
 export function ProcessStatusChip({ file }: { file: FileEntry }) {
@@ -22,10 +23,15 @@ export function ProcessStatusChip({ file }: { file: FileEntry }) {
       </Badge>
     );
   }
-  if (file.proc === "killed" || file.activity === "stalled") {
+  /* An agent's host that went away after its turn settled is how every
+     finished agent ends (#1487), and reads as finished, never as a fault
+     (operator, 2026-12-01). A host lost over an open turn, a stalled one, or
+     a stopped background command still reads interrupted. */
+  const finishedAgent = file.proc === "killed" && file.engine !== "shell" && file.activity !== "stalled" && !turnLeftOpen(file);
+  if (!finishedAgent && (file.proc === "killed" || file.activity === "stalled")) {
     return <Badge tone="danger">{t("task.interruptedBadge")}</Badge>;
   }
-  if (file.proc === "done") {
+  if (file.proc === "done" || finishedAgent) {
     return <Badge tone="neutral">{t("task.finishedBadge")}</Badge>;
   }
   return null;

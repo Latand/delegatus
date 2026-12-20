@@ -2,14 +2,15 @@ import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
-import { differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
+import { agentScopeProcesses, type BackgroundCommandSpare } from "./backgroundCommandSpare";
+import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { recordHostStop, withHostStopOrigin, type HostStopOrigin } from "./hostExit";
 import fs from "node:fs";
 import { recordedOwnerHeld } from "@/lib/recordedChecks/store";
 import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 import { branchSharesRootHost } from "@/lib/conversation/branchControl";
 
-import { agentRegistry, type ProcessIdentity, type RegistryFile, type StructuredHostCustody } from "@/lib/agent/registry";
+import { agentRegistry, structuredClaimIdentity, type ProcessIdentity, type RegistryFile, type StructuredHostCustody } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { hotRegistryRows, registryConversationsForEntryKey, registryHasEntryKeyIndex } from "@/lib/agent/sqliteRegistryStore";
@@ -124,23 +125,6 @@ export interface StructuredHostOwnerGeneration {
   status: ProcessIdentityStatus | "unrecorded";
 }
 
-const STRUCTURED_CLAIM_OWNER_PREFIX = "structured-host:";
-
-function structuredClaimOwnerIdentity(owner: string | null): ProcessIdentity | null {
-  if (!owner?.startsWith(STRUCTURED_CLAIM_OWNER_PREFIX)) return null;
-  try {
-    const parsed = JSON.parse(owner.slice(STRUCTURED_CLAIM_OWNER_PREFIX.length)) as Partial<ProcessIdentity>;
-    if (!Number.isInteger(parsed.pid) || parsed.pid! <= 0) return null;
-    return {
-      pid: parsed.pid!,
-      startIdentity: typeof parsed.startIdentity === "string" ? parsed.startIdentity : null,
-      ...(typeof parsed.bootEpoch === "string" ? { bootEpoch: parsed.bootEpoch } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
 /** One line for a report: which generation started the host and whether it
     is still there. */
 export function describeStructuredHostOwnerGeneration(owner: StructuredHostOwnerGeneration): string {
@@ -181,7 +165,7 @@ export function structuredHostKillRefFromRegistry(
 ): StructuredHostRegistryRef {
   const file = (dependencies.snapshot ?? (() => agentRegistry().readOnlySnapshot()))();
   const entry = file.entries[sessionKeyId(key)] ?? null;
-  const ownerIdentity = structuredClaimOwnerIdentity(entry?.claimOwner ?? null);
+  const ownerIdentity = entry?.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
   const owner: StructuredHostOwnerGeneration = {
     identity: ownerIdentity,
     status: ownerIdentity ? processIdentityStatus(ownerIdentity, dependencies.identityProbe) : "unrecorded",
@@ -261,16 +245,16 @@ function currentStructuredHostState(
   const entry = file.entries[sessionKeyId(key)] ?? null;
   const process = entry?.structuredHost?.process ?? null;
   if (process === null || !sameRecordedProcessIdentity(process, expected)) return null;
-  const conversation = Object.values(file.conversations)
-    .find((candidate) => candidate.generations.some((generation) => generation.id === key.sessionId)) ?? null;
+  const candidates = registryConversationsForEntryKey(file, sessionKeyId(key));
+  const conversation = candidates.find(candidate => candidate.generations.at(-1)?.id === key.sessionId) ?? candidates[0] ?? null;
   if (!entry && !conversation) return null;
   const memberships = conversation ? file.memberships[conversation.id] ?? [] : [];
   const artifactPath = entry?.artifactPath || null;
+  const turnBusy = conversation === null || conversation.turn.state === "unknown" ? null : conversation.turn.state === "busy";
+
   return {
     seat: conversation === null ? null : memberships.some((membership) => membership.kind === "orchestrator"),
-    turnBusy: conversation === null || conversation.turn.state === "unknown"
-      ? null
-      : conversation.turn.state === "busy",
+    turnBusy,
     lastActiveMs: artifactPath ? (dependencies.transcriptMtimeMs ?? transcriptMtimeMs)(artifactPath) : null,
   };
 }
@@ -366,6 +350,11 @@ export type StructuredHostTerminationOutcome =
       stale?: true;
     };
 
+/** A `verified` termination found processes outside the captured tree still
+    in the recorded scope. Nothing was signalled there; the row keeps its scope
+    and refuses a successor until systemd collects it. */
+export const VERIFIED_SCOPE_STILL_LOADED = "the agent scope still holds processes outside the recorded host tree; they were left running and the scope is retired once systemd collects it";
+
 export interface StructuredHostTerminationDependencies {
   stopOrigin?: HostStopOrigin;
   /** Time left to acquire the recorded-check host fence. */
@@ -400,6 +389,27 @@ export interface StructuredHostTerminationDependencies {
   registryCustody?: StructuredHostCustody | null;
   scope?: AgentScopeIdentity | null;
   stopScope?: typeof stopAgentScope;
+  /** Which members of the recorded agent scope this termination may signal.
+      `all` (the default, for an explicit stop) kills every process in the
+      cgroup once the captured tree is gone. `verified` signals only the
+      identities captured from the recorded root's tree and retained
+      survivors: whatever else the scope still holds was started there but
+      can no longer be proven part of this host (a detached test run outlives
+      its exited engine for hours), so the scope is left to finish and the
+      row is retired only once systemd has collected it. Automatic recovery
+      uses `verified`. */
+  scopeMembers?: "all" | "verified";
+  /** systemd LoadState of the recorded scope, read by `verified`. */
+  scopeLoadState?(scope: AgentScopeIdentity): Promise<string>;
+  /** `verified` only: the agent's own running background commands, which this
+      termination leaves running. They are never captured or signalled, and
+      a scope that still holds nothing but them is released to them: the row
+      retires and a successor starts in its own scope. A function is asked
+      once, only when the live engine has descendants or the scope is still
+      loaded, so a stop with nothing to spare reads no transcript. */
+  spareBackgroundCommands?: BackgroundCommandSpare | null | (() => Promise<BackgroundCommandSpare | null>);
+  /** Every pid the recorded scope holds, read when spared commands remain. */
+  scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
   /** Previously captured descendants whose root may have exited between retries. */
   retainedSurvivors?: readonly ProcessIdentity[];
   protectedPids?(): Set<number>;
@@ -599,12 +609,43 @@ async function terminateStructuredHostTreeFenced(
     || !sameRecordedProcessIdentity(registryCustody.process, expected))) {
     return { ok: false, status: 409, error: "structured scope belongs to a different host", remaining: [], survivors: [], stale: true };
   }
+  const spareSource = dependencies.scopeMembers === "verified" ? dependencies.spareBackgroundCommands ?? null : null;
+  let spareRead: Promise<BackgroundCommandSpare | null> | null = null;
+  const readSpare = () => spareRead ??= typeof spareSource === "function" ? spareSource() : Promise.resolve(spareSource);
+  /* The scope stays loaded while spared commands run in it. It is released
+     to them only when every process it still holds is one of them. */
+  const onlySparedRemain = async (target: AgentScopeIdentity): Promise<boolean> => {
+    const spare = await readSpare();
+    if (!spare) return false;
+    const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(target);
+    return spare.covers(members, ppids());
+  };
   let scopeEnded = false;
   const endScope = async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
     if (!scope || scopeEnded) return null;
     try {
       const denied = await dependencies.authorizeAsync?.();
       if (denied) throw new Error(denied.error);
+      if (dependencies.scopeMembers === "verified") {
+        // Observe collection; never signal the cgroup. Members outside the
+        // captured tree are not proven to be this host's.
+        const refusal = dependencies.authorize?.();
+        if (refusal) throw new Error(refusal.error);
+        const current = bootEpoch();
+        if (!scope.bootEpoch) throw new Error("agent scope boot identity changed");
+        // A previous kernel cannot retain its transient unit, and a current
+        // unit reusing its name is unrelated: it receives no query either.
+        if (!differentKernelBoot(scope.bootEpoch, current)) {
+          if (scope.bootEpoch !== current) throw new Error("agent scope boot identity changed");
+          const state = await (dependencies.scopeLoadState
+            ?? ((target: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", target.unit])))(scope);
+          if (state !== "not-found" && !await onlySparedRemain(scope)) throw new Error(VERIFIED_SCOPE_STILL_LOADED);
+        }
+        const deniedAfter = await dependencies.authorizeAsync?.() ?? dependencies.authorize?.();
+        if (deniedAfter) throw new Error(deniedAfter.error);
+        scopeEnded = true;
+        return null;
+      }
       await (dependencies.stopScope ?? stopAgentScope)(scope, { bootEpoch, authorizeAsync: async () => {
         const denied = await dependencies.authorizeAsync?.();
         if (denied) throw new Error(denied.error);
@@ -700,6 +741,20 @@ async function terminateStructuredHostTreeFenced(
         tree.push(candidate);
       }
     }
+  }
+  /* The agent's own running background commands leave the capture: they
+     are never signalled, and the group signal is given up when one of them
+     shares the engine's process group. */
+  const spare = spareSource && tree.some(candidate => candidate !== pid) ? await readSpare() : null;
+  const spared = spare ? spare.spared(tree, processParents) : new Set<number>();
+  spared.delete(pid);
+  let groupSignalAllowed = true;
+  if (spared.size > 0) {
+    if (groupLeader !== null && [...spared].some(candidate => groupOf(candidate) === groupLeader)) {
+      groupLeader = null;
+      groupSignalAllowed = false;
+    }
+    for (let index = tree.length - 1; index >= 0; index--) if (spared.has(tree[index]!)) tree.splice(index, 1);
   }
   const identities = new Map<number, ProcessIdentity>([[pid, expected]]);
   for (const retained of dependencies.retainedSurvivors ?? []) {
@@ -882,11 +937,17 @@ async function terminateStructuredHostTreeFenced(
         // setsid during the first census. Receipt I/O and writer admission let
         // it finish that transition. Ask again before choosing the signal's
         // scope, while the recorded root still proves ownership of its group.
-        if (groupLeader === null && processIdentityStatus(expected, identityProbe) === "alive" && groupOf(pid) === pid) {
+        if (groupLeader === null && groupSignalAllowed && processIdentityStatus(expected, identityProbe) === "alive" && groupOf(pid) === pid) {
           groupLeader = pid;
           let added = false;
           for (const candidate of ppids().keys()) {
             if (identities.has(candidate) || groupOf(candidate) !== groupLeader) continue;
+            if (spared.has(candidate)) {
+              // A spared command in the group: signal each captured process alone.
+              groupLeader = null;
+              groupSignalAllowed = false;
+              break;
+            }
             const identity = identityOf(candidate);
             if (identity === null) {
               if (alive(candidate)) return { ok: false, status: 409, error: `process ${candidate} identity is unknown before signalling`, remaining: survivors(), ...partialEvidence() };

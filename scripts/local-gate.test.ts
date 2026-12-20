@@ -164,11 +164,14 @@ test("scope uses executed import closure and the workflow test lists", () => {
   expect(() => pinnedBunVersion("npm install -g bun@1.4.0\nnpm install -g bun@1.3.3")).toThrow();
 }, 20_000);
 
-test("the hook prints the admitted runner refusal before preserving its exit", () => {
+test.each([false, true])("the hook prints admitted runner refusals and preserves exit status (capture=%s)", capture => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-admitted-output-")); roots.push(dir);
   const script = `import { runAdmittedChecks, endHook } from ${JSON.stringify(path.join(root, "scripts/local-gate.ts"))};
-try { await runAdmittedChecks(["bash", "-c", "exit 17"], ${JSON.stringify(root)}, process.env, null); }
+try { await runAdmittedChecks(["bash", "-c", "echo 'pre-push: touched tests: failed (17)' >&2; exit 17"],
+  ${JSON.stringify(root)}, process.env, null, undefined, ${JSON.stringify(capture ? path.join(dir, "admitted.log") : undefined)}); }
 catch (error) { endHook("pre-push", error); }`;
   const result = spawnSync(process.execPath, ["-e", script], { env: process.env, encoding: "utf8", timeout: 10_000 });
   expect(result.status).toBe(17);
+  expect(result.stderr).toContain("pre-push: touched tests: failed (17)");
   expect(result.stderr).toContain("admitted checks exited 17");
 });

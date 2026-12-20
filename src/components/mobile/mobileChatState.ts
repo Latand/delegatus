@@ -33,7 +33,9 @@ import { workingSince } from "../workingSince";
  * `killed` is the process state read together with the turn the host left
  * behind (#1487): a host that died mid-turn is killed; a host stopped after
  * its turn settled — the ordinary end of every finished stage — reads as the
- * finished conversation it is, in the neutral tone.
+ * finished conversation it is. Both take the neutral tone: an agent that has
+ * stopped is an outcome, never a fault, and a message brings it back by itself
+ * (operator, 2026-12-01). The word «stopped» tells the two apart.
  */
 export type ChatStateKey =
   | "offline"
@@ -66,7 +68,7 @@ export type ChatTone = "danger" | "warning" | "success" | "accent" | "neutral";
 
 const TONES: Record<ChatStateKey, ChatTone> = {
   offline: "neutral",
-  killed: "danger",
+  killed: "neutral",
   stalled: "danger",
   limit: "warning",
   held: "warning",

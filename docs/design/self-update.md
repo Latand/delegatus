@@ -68,11 +68,14 @@ prototype's check against a bare repository the Viewer keeps at
 `<state>/self-update/check.git`, whose object store borrows the deploy
 adapter's canonical mirror through git alternates (read-only; nothing is
 written into the mirror). The installed revision is the release target
-(`viewer-release.json`). "Update" makes the request
-`POST /api/runtime/deployments` makes, with the exact revision the check
-showed (`{revision, idempotencyKey: "self-update-<sha12>-<press id>"}`), so
-what ships is what the changelog described; a remote that moved since is not
-deployed silently. The request id is written to
+(`viewer-release.json`). The check selects the newest tracked-main revision
+that passed every check, and "Update" makes the request
+`POST /api/runtime/deployments` makes for it (`{trackedRevision,
+idempotencyKey: "self-update-<sha12>-<press id>"}`), so what ships is what the
+changelog described. A newer revision still being measured is named as such
+and blocks nothing; no version can be chosen by hand
+([newest verified version](update-newest-verified-agent-fallback.md)). The
+request id is written to
 `<state>/self-update/managed.json`, because the web process that asked is
 replaced during the deployment and the next one carries on reading the same
 deployment. Progress is the deployment record, read the way
@@ -85,7 +88,8 @@ hand over runtime host). The web block shows "switching" while web is
 promoted and the host block shows "handing over" during the fence handoff.
 Neither block has a restart button: in this install a restart is what a
 deployment does, never a signal. A failed deployment says whether it was
-rolled back, and "Deploy again" makes a new deployment of the same revision.
+rolled back and offers the same "Update" and "Let an agent update", which
+starts a deployer for that failure or opens the one already working on it.
 
 **Checkout install** (`src/lib/selfUpdate/steps.ts`, `release.ts`,
 `launcher.ts`, `bin/self-update-supervisor.mjs`). The step runner is the
@@ -125,7 +129,9 @@ answers, and offers to reload once a different web process is healthy.
 
 **Routes.** `GET /api/self-update` (Snapshot), `GET /api/self-update/events`
 (SSE, polling fallback in the client), `POST /api/self-update/check`,
-`POST /api/self-update/update` (`{key, retry?}`), `POST
+`POST /api/self-update/update` (`{key, retry?}`; a managed install answers
+`retry` with `use-update`), `POST /api/self-update/agent` (`{updateId}`, a
+signed-in owner browser only), `POST
 /api/self-update/restart` (`{role, confirm}`, `confirm:true` required for the
 runtime host), `GET /api/self-update/steps/:step/log`. Every POST passes the
 operator gate above: only the operator may update or restart.
@@ -471,8 +477,17 @@ computes the delta locally (`<installed>` is the installed release's SHA):
 The poll is `ls-remote` alone; the fetch happens only when something is new.
 A tip that is an ancestor of the installed release (it is ahead) is reported as
 `up-to-date` with "Ahead of origin/main by N". A tip that neither contains nor
-is contained by it is `update-available` with "Diverged" in the summary;
-the update still checks out the exact tip.
+is contained by it is `update-available` with "Diverged" in the summary.
+
+**The offered revision is the newest green one** (owner request 2026-11-22).
+With a GitHub remote, the check walks the branch's first-parent revisions
+from the tip back (at most `GREEN_SCAN_LIMIT`, 8; `src/lib/selfUpdate/git.ts`)
+and offers the newest one whose CI passes Update's own policy (the branch's
+required checks, `manual-update` in `green.ts`). Red and unfinished revisions
+are skipped. The walk never goes past a revision that would drop installed
+history, and stops at a verdict GitHub could not give; with no green revision
+it offers the tip, and the Update admission names the failing checks. The
+commit list, count and changelog delta run up to the offered revision.
 
 **Changelog delta.** Parse both files into `{ heading, sections: { type,
 items[] } }` where an item is its bullet text joined to one line. The delta is
@@ -499,8 +514,8 @@ stopping at the first failure, never starting or stopping a process
 
 | step | command (cwd) | done when |
 | --- | --- | --- |
-| fetch | `git fetch --no-tags <remote> +refs/heads/<branch>:refs/self-update/tip` (checkout) | exit 0 and `git rev-parse refs/self-update/tip` equals the target recorded at update start; else failed with "The remote moved since the last check. Check again." |
-| checkout | `git worktree add --detach <release> <target sha>` (checkout); when `<release>` exists from an earlier attempt, `git checkout --detach <target sha>` (release) | exit 0 |
+| fetch | `git fetch --no-tags <remote> +refs/heads/<branch>:refs/self-update/tip` (checkout) | exit 0 and the target recorded at update start is `refs/self-update/tip` or its ancestor (`git merge-base --is-ancestor`); else failed with "The remote moved since the last check. Check again." |
+| checkout | `git worktree add --detach <release> <target sha>` (checkout); when `<release>` exists from an earlier attempt and holds nothing unproven, `git checkout --detach <target sha>` (release). A refusal to reuse that directory fails the step with its own reason, never as a command exit | exit 0 |
 | install | `<bun> install --frozen-lockfile` (release) | exit 0 |
 | build | `<bun> run build` (release) | exit 0 (`next build --webpack && bun scripts/build-mcp.ts`) |
 | ready | `git rev-parse HEAD` in `<release>` equals target and `<release>/.next/BUILD_ID` is readable; then `release.json` is published | both true |
@@ -537,7 +552,7 @@ All copy is English. `HH:MM` is local time.
 | idle, available | heading `Update to a1b2c3d (1.2.3)` · primary button `Update` · `This builds the new version. Nothing restarts until you choose to.` |
 | running | button replaced by `Updating… step 4 of 5` · steps as below |
 | done | `Built a1b2c3d in 4 m 12 s.` then, counting a process only once it is `healthy` on the build: `The running processes still serve the previous release. Restart web, then the runtime host, to run it.` / `Web runs it; restart the runtime host to run it there too.` / `Web and the runtime host now run it.` · button `Update` hidden |
-| failed | `Update stopped at build after 1 m 03 s. The running processes were not touched; the build happens in its own release directory.` and, in mono, the step's last `fatal:`/`error` line · button `Retry from build` |
+| failed | heading `Update to a1b2c3d (1.2.3) failed` · `Update stopped at build after 1 m 03 s. The running processes were not touched; the build happens in its own release directory.` and, in mono, the step's last `fatal:`/`error` line · one action row: `Retry from build` and `Let an agent update` |
 
 Step rows, one per step, in order: `fetch` → `Fetch a1b2c3d`, `checkout` →
 `Check out a1b2c3d`, `install` → `Install dependencies`, `build` → `Build`,

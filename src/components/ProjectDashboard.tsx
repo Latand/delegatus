@@ -1,9 +1,14 @@
 "use client";
 
+import { takeNewAgentRequest, useNewAgentRequest } from "./legatus/newAgentRequest";
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
+import { seatRole } from "@/lib/roleFrames";
+import { seatKey as seatWordKey } from "@/lib/seatWords";
 import { usePipelineCreationCards } from "@/hooks/useFiles";
 
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { queueColumnOpen, useBoardState } from "@/hooks/useBoardState";
 import { FavoritesProvider, type FavoritesApi } from "./favorites/FavoritesContext";
@@ -36,6 +41,7 @@ import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
 import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
+import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
 import { useOrchestratorIncumbent } from "./orchestrator/useOrchestratorIncumbent";
 import { planBoardConvergence, planClose } from "./projectBoardMutations";
@@ -107,7 +113,6 @@ import {
 } from "./projectModel";
 import { ArchiveRestore } from "./icons";
 import { ArchiveProjectButton, DeleteProjectButton } from "./ProjectTrash";
-import { AsksYouRow } from "./AsksYouRow";
 import { BridgeReportsRow } from "./BridgeReportsRow";
 import { MergeOnReviewRow } from "./MergeOnReviewRow";
 import { PipelineStageRuntimeRow } from "./PipelineStageRuntimeRow";
@@ -179,6 +184,9 @@ interface Props {
       badge, the arrival for the banner slot, the search palette and the sheets
       the Viewer owns. Absent on the desktop. */
   mobileShell?: MobileShellHost | null;
+  /** A standing alarm that belongs to no one project (Legatus's own recovery):
+      every project board draws it first, in the slot its own alerts use. */
+  boardAlarm?: ReactNode;
   /** Opens the global message search (issue #1054) — the same affordance the
       overview header carries, so the search is one target away from anywhere. */
   onOpenSearch?: () => void;
@@ -285,17 +293,19 @@ function gotoProject(project: string) {
  * without duplicating either control.
  */
 function EmptyProjectLeaf({
+  project,
   projectName,
   onOrchestrator,
   onAgent,
   agentDisabled = false,
 }: {
+  project: string;
   projectName: string;
   onOrchestrator?: () => void;
   onAgent?: () => void;
   agentDisabled?: boolean;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   return (
     <div className="flex flex-1 items-center justify-center px-4 py-5 text-center" data-testid="project-empty">
       <div className="flex max-w-[440px] flex-col items-center gap-2">
@@ -360,6 +370,7 @@ function ProjectDashboardView({
   onArchive,
   onUnarchive,
   mobileShell = null,
+  boardAlarm = null,
   onOpenSearch,
   orchestratorPanelOpen = false,
   onKanbanFace,
@@ -407,11 +418,14 @@ function ProjectDashboardView({
     ? { ...cachedSeatRead, status: null }
     : cachedSeatRead;
   const seatId = seatRead.status?.seat?.conversationId ?? null;
-  // The card and footer share the sheet's existing status read. Keep its slower
-  // poll sheet-gated, and retain the resolved identity when the sheet closes.
+  // The card and footer share the sheet's existing status read. Its slower poll
+  // runs while the seat or rotate sheet is open, and while the runtime snapshot
+  // claims a host: after a Viewer restart that claim can outlive the engine, and
+  // only this read lets the closed card show the confirmed exit.
+  const seatHostClaimed = useSeatHostClaimed({ files, conversationId: seatId, seatPath: seatRead.status?.seat?.path ?? null });
   const seatIncumbentRead = useOrchestratorIncumbent(isMobile ? project : null,
     boardIsMobileLeaf && Boolean(seatRead.status?.exists && seatId)
-      && (mobileNavState.sheet === "seat" || mobileNavState.sheet === "rotate"));
+      && (mobileNavState.sheet === "seat" || mobileNavState.sheet === "rotate" || seatHostClaimed));
   const seatIncumbent = seatIncumbentRead.incumbent?.project === project
     && seatIncumbentRead.incumbent.conversationId === seatId ? seatIncumbentRead.incumbent : null;
   const seatFile = resolveSeatFile({ files, conversationId: seatId,
@@ -1346,6 +1360,13 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
+  /* The sidebar's «New agent» lands here as the board's own new draft. */
+  const newAgentNonce = useNewAgentRequest();
+  useEffect(() => {
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
+    if (loaded && takeNewAgentRequest()) addDraft();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
+  }, [newAgentNonce, loaded]);
 
   /* Band-local «+ Agent» (#1586): the draft carries its band so the band layout
      seats it after the band's last member, and the launch request carries the
@@ -2001,7 +2022,7 @@ function ProjectDashboardView({
   }, [projectView, schemeAvailable, listAvailable, historyRows, isMobile, boardWindowSignature, board.selection, mobileBoardSignature]);
 
   const pendingCreationNotice = creationCards.find(card => !card.receipt);
-  const pipelinesAlert = <>{pendingCreationNotice ? <div className="shrink-0 border-b border-border px-3 py-1.5 text-body text-secondary" role="status" data-creation-notice={pendingCreationNotice.status}>
+  const pipelinesAlert = <>{boardAlarm}{pendingCreationNotice ? <div className="shrink-0 border-b border-border px-3 py-1.5 text-body text-secondary" role="status" data-creation-notice={pendingCreationNotice.status}>
     {t(`pipelineCreation.${pendingCreationNotice.status}`)}
   </div> : null}{pipelinesError ? (
     <div className="shrink-0 border-b border-border bg-warning-soft px-3 py-1.5 text-[11.5px] text-warning" role="alert">
@@ -2080,9 +2101,6 @@ function ProjectDashboardView({
       { kind: "custom", key: "bridge-reports", node: <BridgeReportsRow project={project} variant="sheet" /> },
       /* Role memory's rules window: always on, so a way in and no switch (docs/design/role-memory.md §3.1). */
       { kind: "custom", key: "learned-rules", node: <LearnedRulesRow project={project} size="sheet" /> },
-      /* "Asks you" is the installation's, not the project's; it sits here
-         because this is where the operator looks for what reports to them. */
-      { kind: "custom", key: "asks-you", node: <AsksYouRow variant="sheet" /> },
     ];
     if (archived) {
       rules.push({ kind: "divider", key: "d4" }, {
@@ -2140,6 +2158,7 @@ function ProjectDashboardView({
     return (
     <>
       <BarPanelToggles
+        project={project}
         tail={extra?.panelsTail}
         orchestrator={onToggleOrchestratorPanel ? {
           open: orchestratorOpen,
@@ -2163,7 +2182,7 @@ function ProjectDashboardView({
                   >
                     {/* The toggle's own name and a panel's icon: the seat's settings below are the section «Orchestrator», with the bot. */}
                     <PanelRight className="h-[15px] w-[15px] shrink-0" aria-hidden />
-                    <span className="min-w-0 flex-1">{t("orchPanel.toggleAria")}</span>
+                    <span className="min-w-0 flex-1">{t(seatWordKey(project, "orchPanel.toggleAria"))}</span>
                     {orchestratorDot ? <span className="min-w-0 truncate text-[11px] font-normal text-muted">{orchestratorDot.label}</span> : null}
                     {orchestratorOpen ? <Check className="h-[15px] w-[15px] shrink-0 text-accent" aria-hidden /> : null}
                   </button>
@@ -2203,9 +2222,8 @@ function ProjectDashboardView({
                 <PipelineStageRuntimeRow project={project} variant="menu" />
                 <ShareProjectRow project={project} variant="menu" />
               </BarMenuSection>
-              <BarMenuSection id="seat" title={t("dash.menu.seat")} icon={<Bot className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
+              <BarMenuSection id="seat" title={t(seatWordKey(project, "dash.menu.seat"))} icon={seatRole(project) === "legatus" ? <RoleAvatar role="legatus" size={15} /> : <Bot className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
                 <BridgeReportsRow project={project} variant="menu" />
-                <AsksYouRow variant="menu" />
               </BarMenuSection>
               <BarMenuSection id="project" title={t("dash.menu.project")} icon={<Archive className="h-[15px] w-[15px] shrink-0" aria-hidden />}>
                 {archived ? (
@@ -2416,11 +2434,11 @@ function ProjectDashboardView({
                which is the seat card's own sheet, so both halves of a board
                with no orchestrator lead to the one place that makes one. */
             dock={mobileBoardLeaf && boardReady
-              ? <MobileBoardDock create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
+              ? <MobileBoardDock project={project} create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
               /* While the board loads the footer is already there, neutral, so
                  the bottom edge never pops in when the rows land (#2071). */
               : !boardReady && mobileConversationKey === null
-                ? <MobileBoardDock unresolved onTell={() => mobileNav.openSheet("seat")} />
+                ? <MobileBoardDock project={project} unresolved onTell={() => mobileNav.openSheet("seat")} />
                 : undefined}
           >
             {pipelinesAlert}
@@ -2545,7 +2563,7 @@ function ProjectDashboardView({
                   {listAvailable ? (
                     <ConversationList project={project} enabled={loaded && projectView === "list"} onOpen={openFullCatalogFile} />
                   ) : (
-                    <EmptyProjectLeaf projectName={projectName} />
+                    <EmptyProjectLeaf project={project} projectName={projectName} />
                   )}
                 </>
               )}
@@ -2607,6 +2625,7 @@ function ProjectDashboardView({
               />
             ) : (
               <EmptyProjectLeaf
+                project={project}
                 projectName={projectName}
                 onOrchestrator={onToggleOrchestratorPanel}
                 onAgent={addDraft}

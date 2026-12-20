@@ -2,7 +2,7 @@ import { codexServiceTierRefusal, tierOffers, CodexServiceTierUnavailableError }
 import { accountsCollectionRevision } from "./accountsStore";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { accountForSpawn, activeCodexAccountId, codexAccountListed, codexAccountsMutationLocked, codexHomeOwningSessionPath, CorruptCodexAccountsError, createManagedCodexAccount, listCodexAccounts, setActiveCodexAccount, UnknownAccountError, type CodexAccount } from "./codex";
-import { activeClaudeAccountId, claudeAccountForSpawn, claudeAccountListed, claudeAccountsMutationLocked, claudeHomeOwningTranscript, claudeAccountEnvironment, CorruptClaudeAccountsError, createManagedClaudeAccount, listClaudeAccounts, readClaudeProviderRuntime, setActiveClaudeAccount, UnknownClaudeAccountError } from "./claude";
+import { activeClaudeAccountId, claudeAccountForSpawn, claudeAccountListed, claudeAccountsMutationLocked, claudeHomeOwningTranscript, claudeAccountEnvironment, CorruptClaudeAccountsError, createManagedClaudeAccount, listClaudeAccounts, listClaudeAccountsAsync, readClaudeProviderRuntime, setActiveClaudeAccount, UnknownClaudeAccountError } from "./claude";
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "./claudeLogin";
 import { managedCodexRuntime } from "./codexRuntime";
 import { activeAntigravityAccountId, antigravityAccountContext, antigravityAccountForSpawn, antigravityAuthCheckedAt, antigravityHomeOwningSessionPath, listAntigravityAccounts } from "./antigravity";
@@ -15,6 +15,7 @@ import { afterAccountMutationAdmission, accountProbeSnapshot, accountProbeIdenti
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, allowedAccountIdsForProject, fallbackAccountIdsForProject, projectAccountRefusalDetail, hiddenAccountsSelectionRefusal, type AccountProjectBinding } from "./projectBindings";
 import { selectProjectAccount } from "./projectSelection";
+import { inactiveAccountIds, InactiveAccountChoiceError, setAccountInactive } from "./inactiveAccounts";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import { refreshStaleExhaustion, type LiveLimitsDeps } from "./liveLimits";
@@ -33,6 +34,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     resetsAt: value?.resetsAt ?? null,
   })).slice(0, 3);
   const verdict = accountQuotaVerdict(observations, accountId, now, model);
+  const authAge = now - Date.parse(observation?.authCheckedAt ?? "");
   return {
     model: model ?? null,
     selectedAccountId: accountId,
@@ -42,7 +44,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     observationAt: observation?.observedAt ?? null,
     authCheckedAt: observation?.authCheckedAt ?? null,
     observationFresh: !!observation && now >= Date.parse(observation.observedAt) && now - Date.parse(observation.observedAt) <= 300_000,
-    authFresh: !!observation && now >= Date.parse(observation.authCheckedAt) && now - Date.parse(observation.authCheckedAt) <= 300_000,
+    authFresh: authAge >= 0 && authAge <= 300_000,
     windows,
   };
 }
@@ -124,6 +126,7 @@ export async function resolveHealthySpawnAccount(
   project: string | null = null,
   model?: string | null,
   serviceTier?: { id: string; model: string; required: boolean },
+  ranking?: ProjectSpawnRequest["ranking"],
 ): Promise<HealthySpawnAccountResolution> {
   if (engine === "antigravity") {
     return antigravityAccountForSpawn(requested ?? null);
@@ -166,14 +169,18 @@ export async function resolveHealthySpawnAccount(
   const allowed = allowedAccountIds === null ? null : new Set(allowedAccountIds);
   const registry = agentRegistry();
   const routing = routedAccountId(engine) ?? undefined;
+  const claudeAccounts = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
+    ? recordUnreadable && named ? new Set([named]) : undefined
+    : new Set([...allowed, ...(named === null ? [] : [named])])) : [];
   const selectionInput = {
     project,
     engine,
-    accounts: engine === "claude" ? listClaudeAccounts() : listCodexAccounts(),
+    accounts: engine === "claude" ? claudeAccounts : listCodexAccounts(),
     observations: registry.quotaObservations(engine),
     bindings,
     preferredId: routing ?? null,
     model,
+    ranking,
     /* Both historical launch hints now share reset-aware capacity ranking. */
     unbound: "engine-default" as const,
   };
@@ -273,10 +280,16 @@ export async function resolveHealthySpawnAccount(
      the machine picked with the fence unread. That is the same thing the Codex
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
-  const accounts = recordUnreadable
-    ? listClaudeAccounts().filter((account) => account.id === named)
-    : listClaudeAccounts().filter((account) =>
-      allowed === null || allowed.has(account.id) || account.id === named);
+  const selectionTime = Date.now();
+  const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
+    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
+  const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
+  const accounts = named === null ? claudeAccounts.filter(account => {
+    const capacity = claudeCapacity.get(account.id);
+    return ranking
+      ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
+      : capacity !== "exhausted";
+  }) : claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -613,6 +626,7 @@ function selectAccountLocked(engine: "claude" | "codex", id: string, routing: Ro
         return codexAccount.loginPane !== null || managedCodexRuntime().peekLogin(codexAccount).attemptState === "pending";
       })();
   if (loginPending) throw new AccountLoginPendingError(engine, id);
+  if (inactiveAccountIds(engine).has(id)) throw new InactiveAccountChoiceError(engine, id);
   if (!account.authPresent) throw new AccountAuthenticationRequiredError(engine, id);
 
   const previousCatalogId = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
@@ -664,6 +678,15 @@ export async function selectAccount(engine: AccountEngineName, id: string, routi
     if (committed) return summary(engine, id);
   }
   throw new AccountAdmissionChangedError();
+}
+
+/** Hides an account from work («Сховати») or shows it again. The engine's
+    default — routed or catalogued — is refused: make another one default first. */
+export async function setEngineAccountInactive(engine: "claude" | "codex", id: string, inactive: boolean, routing: Pick<AgentRegistry, "engineRouting"> = agentRegistry()): Promise<void> {
+  await setAccountInactive(engine, id, inactive, () => [
+    routing.engineRouting(engine).activeAccountId ?? null,
+    engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId(),
+  ]);
 }
 
 /** Narrow boundary used by all launch paths. Filesystem account details remain behind it. */
@@ -789,6 +812,7 @@ export const accountManager: AccountManager = {
       bindings: accountProjectBindings(),
       requestedId: request.requestedId,
       requireCapacity: request.requireCapacity,
+      ranking: request.ranking,
       model: request.model,
       /* The caller's continuity hint outranks the engine's routing as an
          ORDERING, and neither one widens the candidate set. */
@@ -801,9 +825,9 @@ export const accountManager: AccountManager = {
     return { kind: "available", account: contextForSpawn(engine, selected.accountId ?? undefined, request.project),
       ...(engine === "claude" && selected.accountId ? { accountSelection: claudeSelectionSnapshot(observations, selected.accountId, request.model, selectionNow) } : {}) };
   },
-  resolveTranscriptOwner(engine, transcript) {
+  resolveTranscriptOwner(engine, transcript, registry = agentRegistry()) {
     if (engine === "antigravity") {
-      const recorded = agentRegistry().transcriptAccountId("antigravity", transcript);
+      const recorded = registry.transcriptAccountId("antigravity", transcript);
       const accounts = listAntigravityAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return antigravityAccountContext(byRecord);
@@ -812,7 +836,7 @@ export const accountManager: AccountManager = {
       return byHome ? antigravityAccountContext(byHome) : null;
     }
     if (engine === "copilot") {
-      const recorded = agentRegistry().transcriptAccountId("copilot", transcript);
+      const recorded = registry.transcriptAccountId("copilot", transcript);
       const accounts = listCopilotAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return copilotAccountContext(byRecord);
@@ -824,7 +848,7 @@ export const accountManager: AccountManager = {
        names the owning account directly. Path-layout derivation below stays
        as recovery for artifacts the registry never saw — it collapses once
        transcript roots stop being account-scoped. */
-    const recorded = agentRegistry().transcriptAccountId(engine, transcript);
+    const recorded = registry.transcriptAccountId(engine, transcript);
     if (recorded) {
       if (engine === "claude") {
         const item = listClaudeAccounts().find((candidate) => candidate.id === recorded);

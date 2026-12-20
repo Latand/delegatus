@@ -1,3 +1,4 @@
+import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
@@ -72,8 +73,8 @@ export function roundMedia(round: PrototypeReviewRound): PrototypeMedia[] {
 }
 /** One round's read-modify-write. A null task names the seat's own round,
     which has no task to hand the change (docs/design/operator-decision-forms.md §2.2). */
-export function mutatePrototypeRound<T>(taskId: string | null, reviewId: string, change: (round: PrototypeReviewRound, task: BoardTask | null) => T): T {
-  if (taskId === null) return mutateSeatRound(reviewId, round => change(round, null));
+export function mutatePrototypeRound<T>(taskId: string | null, reviewId: string, change: (round: PrototypeReviewRound, task: BoardTask | null) => T, recordConsent = false): T {
+  if (taskId === null) return mutateSeatRound(reviewId, round => change(round, null), recordConsent);
   return mutateTaskPrototypeRound(taskId, reviewId, (round, task) => {
     if (!round || !task) throw new PrototypeError("review not found", 404);
     return change(round, task);
@@ -96,15 +97,18 @@ export const prototypePublicationId = (publicationKey: string) => `pr_${crypto.c
     A null task is the seat asking without one: the round goes to the seat's
     collection under `seatProject`. beforeWrite rechecks server authority
     inside the metadata commit, after publication preparation and admission. */
-export async function publishPrototype(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void): Promise<PrototypeReviewRound> {
-  return withViewerOperation("prototype.publish", () => publishRound(input, taskId, source, seatProject, critic, beforeWrite));
+/** `serverLinks` are the exact action links the calling service built beside
+    GitHub's; the agent publication schema admits no links at all. */
+export async function publishPrototype(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void, serverLinks?: ReadonlySet<string>): Promise<PrototypeReviewRound> {
+  return withViewerOperation("prototype.publish", () => publishRound(input, taskId, source, seatProject, critic, beforeWrite, serverLinks));
 }
-async function publishRound(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void): Promise<PrototypeReviewRound> {
+async function publishRound(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void, serverLinks?: ReadonlySet<string>): Promise<PrototypeReviewRound> {
   for (const question of input.questions ?? []) {
     if (question.links && (question.links.length > 2 || question.links.some(link => {
       try {
         const url = new URL(link.href);
-        return !link.label.trim() || link.label.length > 2000 || /[\s<>]/u.test(link.href) || [...link.href].some(char => char.charCodeAt(0) < 32) || url.protocol !== "https:" || url.hostname !== "github.com" || !!url.username || !!url.password || !!url.port;
+        return !link.label.trim() || link.label.length > 2000 || /[\s<>]/u.test(link.href) || [...link.href].some(char => char.charCodeAt(0) < 32) || !!url.username || !!url.password
+          || (!serverLinks?.has(link.href) && (url.protocol !== "https:" || url.hostname !== "github.com" || !!url.port));
       } catch { return true; }
     }))) throw new PrototypeError("invalid server question links");
   }
@@ -221,6 +225,8 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
         return { tasks, result: undefined };
       }));
       committed = true;
+      try { notifyLegatus(); }
+      catch { console.error("[seat tick] form wake notification deferred"); }
       for (const old of removed) await fs.rm(roundDirectory(old),{ recursive: true, force: true });
       return round;
     } finally {

@@ -23,6 +23,6 @@ export async function POST(req: NextRequest) {
     const { token: _token, ...publicPeer } = peer;
     return NextResponse.json({ peer: publicPeer, states: projectLinkStates() });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof LinkError ? error.code : "unreachable" }, { status: 409 });
+    return NextResponse.json({ error: error instanceof LinkError ? error.code : "unreachable", ...(error instanceof LinkError && error.detail ? { detail: error.detail } : {}) }, { status: 409 });
   }
 }

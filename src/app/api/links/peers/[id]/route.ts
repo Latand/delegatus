@@ -14,7 +14,7 @@ export async function POST(req: NextRequest, context: Context) {
     const result = await syncPeer((await context.params).id, { recover: true });
     const { token: _token, ...peer } = result.peer;
     return NextResponse.json({ peer, states: projectLinkStates() });
-  } catch (error) { return NextResponse.json({ error: error instanceof LinkError ? error.code : "unreachable", states: projectLinkStates() }, { status: 409 }); }
+  } catch (error) { return NextResponse.json({ error: error instanceof LinkError ? error.code : "unreachable", ...(error instanceof LinkError && error.detail ? { detail: error.detail } : {}), states: projectLinkStates() }, { status: 409 }); }
 }
 export async function DELETE(req: NextRequest, context: Context) {
   const denied = rejectCrossOrigin(req);

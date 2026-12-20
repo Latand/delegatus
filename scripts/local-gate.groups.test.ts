@@ -41,6 +41,46 @@ test("a group's steps run at once and report each verdict", async () => {
   expect(runner.lines[0]).toBe(`pre-push: ${NATIVE_GROUP}`);
   for (const name of ["a", "b", "c"]) expect(runner.lines).toContainEqual(expect.stringMatching(new RegExp(`^pre-push: ${name}: passed in \\d+ s$`)));
 }, 20_000);
+
+test("pre-push shares runner slots between comparators, native versions, and direct tests", async () => {
+  const runnerCap = 2;
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-runner-slots-")); roots.push(dir);
+  const native = ["native Codex A", "native Codex B"].map(name => ({ name, command: ["bun", "scripts/verify-native-codex-runtime.ts"] }));
+  const comparators = ["touched tests", "Linux tests", "native Codex shared contracts"].map(name => ({ name, command: [] }));
+  const direct = ["runtime verdict tests", "MCP size budgets", "audit retry tests"].map(name => ({ name, command: ["bun", "test"] }));
+  const steps = [...native, ...comparators, ...direct].map(step => ({ ...step, group: "push checks" }));
+  const entered: string[] = [];
+  const nativeReady = Promise.withResolvers<void>();
+  const releaseNative = Promise.withResolvers<void>();
+  const comparisonReady = Promise.withResolvers<void>();
+  const releaseComparison = Promise.withResolvers<void>();
+  const pending = runSteps("pre-push", steps, { root: dir, deadline: soon(15_000), logDir: dir, runnerCap, say: () => {},
+    prepare: async (step, _until, signal) => {
+      entered.push(step.name);
+      if (step === steps[1]) nativeReady.resolve();
+      if (step === steps[2]) comparisonReady.resolve();
+      const release = step === steps[0] || step === steps[1] ? releaseNative : step === steps[2] ? releaseComparison : undefined;
+      if (release) {
+        const abort = () => release.resolve();
+        signal?.addEventListener("abort", abort, { once: true });
+        await release.promise;
+        signal?.removeEventListener("abort", abort);
+      }
+      return { command: ["true"], env: process.env };
+    },
+  });
+  try {
+    await Promise.race([nativeReady.promise, pending]);
+    expect(entered).toEqual(native.map(step => step.name));
+    releaseNative.resolve();
+    await Promise.race([comparisonReady.promise, pending]);
+    expect(entered).toEqual(steps.slice(0, 3).map(step => step.name));
+  } finally {
+    releaseNative.resolve(); releaseComparison.resolve();
+    await pending;
+  }
+  expect(entered).toEqual(steps.map(step => step.name));
+}, 20_000);
 test("a caller's deadline leaves a deferrable check to the hosted job and says so; a decisive one that finished keeps its verdict", async () => {
   const runner = stepRunner(soon(2_500), () => ({ engine: "sleep 0.5", tail: "sleep 60" }));
   const started = performance.now();

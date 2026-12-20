@@ -6,14 +6,31 @@ import path from "node:path";
 
 // Set roots before importing the service: even a refused call must be isolated.
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-sizes-"));
+const fixtureEnvironment: Record<string, string> = {
+  LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+  LLV_RUNTIME_HOST_SOCKET: path.join(sandbox, "absent.sock"),
+  LLV_RUNTIME_HOST_CONTROL_SOCKET: path.join(sandbox, "absent-control.sock"),
+};
 for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "TMPDIR"]) {
-  process.env[key] = path.join(sandbox, key);
-  fs.mkdirSync(process.env[key]!, { recursive: true });
+  const directory = path.join(sandbox, key);
+  fs.mkdirSync(directory, { recursive: true });
+  fixtureEnvironment[key] = directory;
 }
-process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
-process.env.LLV_RUNTIME_HOST_SOCKET = path.join(sandbox, "absent.sock");
-process.env.LLV_RUNTIME_HOST_CONTROL_SOCKET = path.join(sandbox, "absent-control.sock");
-afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+const previousEnvironment = Object.fromEntries(Object.keys(fixtureEnvironment).map(key => [key, process.env[key]]));
+Object.assign(process.env, fixtureEnvironment);
+const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+// Receipt authorization reads the process registry even with a memory receipt store.
+const registry = new AgentRegistry();
+setAgentRegistryForTests(registry);
+afterAll(() => {
+  setAgentRegistryForTests(null);
+  registry.close();
+  for (const [key, value] of Object.entries(previousEnvironment)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 
 const bindingModule = process.env.MCP_SIZE_BINDINGS ?? "./bindings";
 const { persistProjectAliases } = await import("@/lib/projects/aliases");
@@ -252,6 +269,7 @@ test("liveOnly keeps live and starting hosts, excludes stale hosts, and includeG
   }]));
   const bindings = viewerMcpBindings(undefined, undefined, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" }),
     callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }),
     livenessSources: () => ({
       now: () => now,
@@ -263,11 +281,13 @@ test("liveOnly keeps live and starting hosts, excludes stale hosts, and includeG
   } as never);
   const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
   const live = await service.callTool("agent_activity", { clientRequestId: "mixed-live", liveOnly: true, limit: 200 }) as any;
+  expect(live.ok === true, live.error).toBe(true);
   expect(live.count).toBe(11);
   expect(live.excludedGoneCount).toBe(90);
   expect(live.conversations.some((row: any) => row.lifecycle === "starting")).toBe(true);
   files[20]!.activity = "idle";
   const all = await service.callTool("agent_activity", { clientRequestId: "mixed-history", liveOnly: true, includeGone: true, limit: 200, full: true }) as any;
+  expect(all.ok === true, all.error).toBe(true);
   expect(all.count).toBe(101);
   expect(all.conversations.some((row: any) => row.conversationId === "conversation-20")).toBe(true);
 });
@@ -333,6 +353,7 @@ test("expired unhosted busy transcripts leave liveOnly while starting launches s
   }));
   const service = createMcpToolService(viewerMcpBindings(undefined, undefined, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" }),
     callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }),
     livenessSources: () => ({
       now: () => now,
@@ -350,10 +371,12 @@ test("expired unhosted busy transcripts leave liveOnly while starting launches s
     }), refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
   } as never), new MemoryMcpReceiptStore());
   const live = await service.callTool("agent_activity", { clientRequestId: "orphans-live", liveOnly: true, limit: 200, full: true }) as any;
+  expect(live.ok === true, live.error).toBe(true);
   expect(live.count).toBe(2);
   expect(live.excludedGoneCount).toBe(100);
   expect(live.conversations.some((row: any) => row.host.state === "alive")).toBe(true);
   const all = await service.callTool("agent_activity", { clientRequestId: "orphans-all", liveOnly: true, includeGone: true, limit: 200, full: true }) as any;
+  expect(all.ok === true, all.error).toBe(true);
   expect(all.count).toBe(102);
 });
 
@@ -372,6 +395,7 @@ test("multibyte titles and paths obey service byte budgets and paginate without 
     },
   } as never, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" }),
     callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }),
     livenessSources: () => ({
       now: () => now, probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
@@ -385,7 +409,7 @@ test("multibyte titles and paths obey service byte budgets and paginate without 
     const ids: string[] = [];
     for (let page = 0; page < 20; page++) {
       const answer = await service.callTool(tool, { clientRequestId: `unicode-${tool}-${page}`, ...(cursor ? { cursor } : {}) }) as any;
-      expect(answer.ok).toBe(true);
+      expect(answer.ok === true, answer.error).toBe(true);
       console.log(`${tool} multibyte page ${page}: ${Buffer.byteLength(JSON.stringify(answer))} bytes`);
       if (process.env.MCP_SIZE_BASELINE) break;
       expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);
