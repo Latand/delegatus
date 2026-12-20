@@ -20,7 +20,7 @@ import { assertCleanerSandboxAvailable } from "./cleanerSandboxProbe";
 import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnvironment";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
-import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { DEPLOY_ADMISSION_BUDGET_MS, STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS, structuredSetupStartedAt } from "./admissionBudget";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
@@ -122,7 +122,7 @@ const ADMISSION_RETRY_MAX_BACKOFF_MS = 2_000;
  * lifetime, then hands cleanup to durable reconciliation. Engine evidence can
  * establish a concrete failure earlier; this bound supplies no causal claim.
  */
-export const STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS = 5 * 60_000;
+export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
 const SETUP_WRITER_RETRY_MS = 2_000;
 const PRE_EXEC_WRITER_RETRY_MS = 5_000;
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
@@ -3023,7 +3023,7 @@ function processKey(identity: ProcessIdentity): string {
 /** Merge one cleanup observation into another without discarding identities. */
 export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanupEvidence,
   from: Partial<StructuredSetupCleanupEvidence>): void {
-  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld"] as const) {
+  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld", "execAckWithheld"] as const) {
     const incoming = from[field];
     if (!incoming?.length) continue;
     const known = new Set((into[field] ?? []).map(processKey));
@@ -3056,7 +3056,9 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
   }
   const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
     ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
-  const remaining = roots.filter(root => !proven.has(processKey(root)));
+  const withheldExec = [...(setup?.execAckWithheld ?? []), ...(evidence.execAckWithheld ?? [])];
+  const remaining = roots.filter(root => !proven.has(processKey(root))
+    && !withheldExec.some(known => known.bootEpoch === root.bootEpoch && sameRecordedProcessIdentity(known, root)));
   // An uncontained resume can fork during TERM, after the last census.
   const requireContainment = receipt?.engine === "claude" && receipt.purpose === "resume-successor";
   mergeStructuredSetupCleanupEvidence(evidence, captureStructuredSetupCleanupTree(remaining, requireContainment));
@@ -3958,6 +3960,9 @@ export async function spawnStructuredConversation(
         contain: (roots: ProcessIdentity[], members: ProcessIdentity[]) => {
           if (input.engine === "claude" && resumeKey)
             mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: roots, cleanupSurvivors: members });
+        },
+        execAckWithheld: (roots: readonly ProcessIdentity[]) => {
+          mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { execAckWithheld: [...roots] });
         },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           // Native wait-owner abort reports the processes from a census.

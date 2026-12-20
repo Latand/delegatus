@@ -38,7 +38,7 @@ export function renderTelegram(cut: CutReport, pullRequests: PullRequestLookup =
     ...sectionLines(section, cut.locale).map((line) => `• ${text(line)}`),
   ].join("\n"));
   const html = blocks.length > 0
-    ? `${lines.join("\n")}\n<blockquote expandable>${blocks.join("\n\n")}</blockquote>`
+    ? `${lines.join("\n")}\n<blockquote expandable>${blocks.join("\n────────\n")}</blockquote>`
     : lines.join("\n");
   /* The shared cut bounds the displayed text. Escaping can make the HTML
      longer than 4 096 characters; Telegram measures after entity parsing. */

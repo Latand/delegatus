@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -42,7 +43,14 @@ export function clonePayloadSupported(input: CloneSendInput): boolean {
 }
 const unused: Record<number, TelegramBotErrorCode> = { 400: "bad_request", 401: "chat_not_allowed", 403: "chat_not_allowed",
   404: "bot_not_in_chat", 413: "bad_request", 422: "bad_request", 426: "telegram_failed", 503: "telegram_failed" };
-const relayKeyState = (error: ExternalRelayError) => (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state;
+const relayKeyState = (error: ExternalRelayError) => {
+  const envelope = (error.payload as { error?: { key_state?: unknown } | { key_state?: unknown }[] } | undefined)?.error;
+  // The legacy 429 envelope is an array. Do not extend unused-key fallback
+  // to other statuses or accept contradictory entries as a refusal.
+  if (Array.isArray(envelope))
+    return error.status !== 429 ? undefined : envelope.length === 1 ? envelope[0]?.key_state : "unknown";
+  return envelope?.key_state;
+};
 /** Only a documented unused-key response permits a second transport. */
 export function classifyCloneFailure(error: unknown, methods = false): CloneSendResult | null {
   if (error instanceof ExternalRelayError) {
@@ -51,6 +59,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
     if (error.status === 409 && error.code === "idempotency_conflict") return { kind: "uncertain", cause: "idempotency_conflict" };
     if (state === "uncertain" || state === "taken") return { kind: "uncertain", cause: state === "taken" ? "idempotency_conflict" : "send_uncertain" };
     if (state === "pending") return { kind: "uncertain", cause: "send_in_progress" };
+    if (error.status === 429 && error.code !== "rate_limited") return null;
     if (state === "unused") {
       const code: TelegramBotErrorCode = error.code === "not_enough_rights" ? "not_enough_rights"
         : error.code === "unsupported_media_type" ? "document_type" : error.code === "too_large" ? "document_too_large"
@@ -125,6 +134,8 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
     let unresolvedAttempt = false;
     try {
       while (now() < deadline && !options.signal?.aborted) {
+        // A previous 429 proves nothing about the attempt we are about to make.
+        outcome = { kind: "uncertain" };
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), Math.min(attemptMs, deadline - now()));
         const abort = () => controller.abort();
@@ -174,18 +185,29 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
             await options.onPublicationRefused?.(input);
             continue;
           }
-          if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
-          unresolvedAttempt = true;
-          if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
-            delay = Math.max(100, Math.ceil((error.retryAfterSeconds ?? 1) * 1000));
-          // Unknown 4xx responses have no unused-key guarantee.
-          else if (error instanceof ExternalRelayError && error.status >= 300 && error.status < 500) break;
+          if (classified) {
+            outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified;
+            // Hold the caller's part cursor here. The next iteration rechecks
+            // authority and submits the identical body under the same key.
+            if (outcome.kind !== "refused" || outcome.code !== "rate_limited"
+              || !(error instanceof ExternalRelayError) || error.status !== 429) break;
+            delay = (outcome.retryAfterSeconds ?? 1) * 1000;
+          } else {
+            unresolvedAttempt = true;
+            if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
+              delay = Math.max(100, Math.ceil((error.retryAfterSeconds ?? 1) * 1000));
+            // Unknown 4xx responses have no unused-key guarantee.
+            else if (error instanceof ExternalRelayError && error.status >= 300 && error.status < 500) break;
+          }
         } finally {
           clearTimeout(timer);
           options.signal?.removeEventListener("abort", abort);
         }
         if (now() + delay >= deadline || options.signal?.aborted) break;
-        await (options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(delay);
+        if (options.sleep) await options.sleep(delay);
+        else await sleep(delay, undefined, { signal: options.signal }).catch(error => {
+          if (!options.signal?.aborted) throw error;
+        });
       }
       return outcome;
     } finally {

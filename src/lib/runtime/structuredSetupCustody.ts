@@ -19,6 +19,8 @@ interface SetupCustody {
   /** A verified PID namespace contains the engine and every descendant.
    * Its init must exit before these launch roots can be released. */
   contain?(roots: ProcessIdentity[], members: ProcessIdentity[]): void;
+  /** Roots reaped after the guarded fallback withheld its native exec acknowledgement. */
+  execAckWithheld?(roots: readonly ProcessIdentity[]): void;
   /** Roots whose whole tree the adapter stopped and verified gone. */
   cleanupCovered?(roots: readonly ProcessIdentity[]): void;
   /** An adapter that already awaits readiness retains the same process while
@@ -26,6 +28,7 @@ interface SetupCustody {
   recordOffLoop?(process: ProcessIdentity, unit?: string | null): Promise<void>;
 }
 const custody = new AsyncLocalStorage<SetupCustody>();
+export const structuredSetupWaiter = Symbol("structuredSetupWaiter");
 function activeCustody(): SetupCustody | undefined {
   const current = custody.getStore();
   return current?.enabled?.() === false ? undefined : current;
@@ -47,6 +50,10 @@ export function structuredSetupCustodyActive(): boolean { return activeCustody()
 
 export function recordStructuredSetupStartWithheld(waiter: ProcessIdentity): void {
   activeCustody()?.startWithheld?.(waiter);
+}
+
+export function recordStructuredSetupExecAckWithheld(roots: readonly ProcessIdentity[]): void {
+  activeCustody()?.execAckWithheld?.(roots);
 }
 
 /** Positive proof only: the adapter snapshotted each root while it was alive
