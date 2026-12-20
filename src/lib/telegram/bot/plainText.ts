@@ -6,40 +6,29 @@ type LinkEntity = { offset: number; length: number } & (
 );
 export interface MessageText { text: string; entities?: LinkEntity[]; parse_mode?: "HTML" }
 
-// Capture the authority of explicit URLs, bare dotted names and IPv6 literals.
-// Consume the path and query up to surrounding punctuation, including Unicode quotes.
-const LABEL_ADDRESSES = new RegExp(
-  /(?<![\p{L}\p{M}\p{N}_%-])/u.source + "(?:"
-  + /(?:[a-z][a-z\d+.-]*:)?\/\/([^\s\p{Quotation_Mark}/?#<>(),;`]*)/u.source + "|"
-  + /((?:[\w.%+-]+(?::[\w.%+-]*)?@)?(?:\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}_%-]+(?:[.。．｡][\p{L}\p{M}\p{N}_%-]+)+[.。．｡]?)(?::\d+)?)/u.source
-  + ")" + /(?:[/?#][^\s\p{Quotation_Mark}<>(),;`]*)?/u.source,
-  "giu",
-);
-
 function usableWebUrl(target: string): URL | null {
   if (/[\s\p{Cc}\\]/u.test(target)) return null;
   const authority = /^https?:\/\/(?:([^@/?#]*)@)?(\[[\da-f:.]+\]|[^:/?#@[\]]+)(?::\d+)?(?=[/?#]|$)/i.exec(target);
   if (!authority) return null;
   // TDLib checks the authority as written, before browser-style host normalization.
-  const [, userInfo, host] = authority;
-  if (userInfo !== undefined) return null;
+  const [, userInfo = "", host] = authority;
   const ipv6 = host.startsWith("[");
   if (!ipv6 && (!host.includes(".") || host === ".")) return null;
   const allowed = /^(?:[\w.!$&'()*+,;=:~-]|\P{ASCII}|%[\da-fA-F]{2})*$/u;
-  if (!ipv6 && !allowed.test(host)) return null;
+  if (!allowed.test(userInfo) || (!ipv6 && !allowed.test(host))) return null;
   const url = URL.parse(target);
   return url?.port === "0" ? null : url;
 }
 
 function misleadingLinkLabel(label: string, target: URL): boolean {
-  const hostname = target.hostname.replace(/\.$/, "");
-  for (const [, explicit, bare] of label.matchAll(LABEL_ADDRESSES)) {
-    const authority = explicit ?? bare;
-    if (authority.includes("@")) return true;
-    const address = URL.parse(`https://${authority}`);
-    if (address ? address.hostname.replace(/\.$/, "") !== hostname : explicit !== undefined) return true;
-  }
-  return false;
+  const value = label.trim();
+  const prefix = /^(?:[a-z][a-z\d+.-]*:)?\/\//i.exec(value);
+  const remainder = value.slice(prefix?.[0].length ?? 0);
+  const [authority] = remainder.split(/[/?#]/, 1);
+  if (!prefix && !authority.includes(".") && !authority.startsWith("[")) return false;
+  const address = URL.parse(`https://${remainder}`);
+  if (!address) return !!prefix;
+  return address.hostname !== target.hostname || !!address.username || !!address.password;
 }
 
 export function plainTelegramText(source: string): MessageText {

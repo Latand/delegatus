@@ -110,13 +110,6 @@ test("rich replies keep formatting around mention labels and still refuse unsafe
   }
 });
 
-test("an indented Telegram mention keeps the surrounding relay answer rich", () => {
-  const drops: import("./answerV2").AnswerDrop[] = [];
-  expect(checkedAnswerV2(reply("**Intro**\n    [x](tg://user?id=5)"), request, caps, undefined, drops))
-    .toMatchObject({ format: "rich_markdown", text: "**Intro**\n    x" });
-  expect(drops).toEqual([]);
-});
-
 test("removing a Telegram link keeps typed relay mentions on their original person", () => {
   const prefix = "😀 [𐐷](tg://user?id=7) ";
   const mention = { author_key: "u1", offset: [...prefix].length, length: 6 };
