@@ -8865,7 +8865,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "cardState.progress.byOperator": "оператор",
   "cardState.progress.byAgent": "агент",
   "taskSpend.title": "Витрати задачі",
-  "taskSpend.section": "Витрати задачі",
   "taskSpend.aria": "Витрати задачі: {parts}",
   "taskSpend.aria.tokens": "{engine} {tokens} токенів",
   "taskSpend.tokens": "{tokens} токенів",

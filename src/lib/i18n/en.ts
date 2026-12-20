@@ -8936,7 +8936,6 @@ export const en = {
   "cardState.progress.byOperator": "operator",
   "cardState.progress.byAgent": "agent",
   "taskSpend.title": "Task usage",
-  "taskSpend.section": "Task usage",
   "taskSpend.aria": "Task usage: {parts}",
   "taskSpend.aria.tokens": "{engine} {tokens} tokens",
   "taskSpend.tokens": "{tokens} tokens",

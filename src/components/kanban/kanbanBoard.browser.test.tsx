@@ -22915,8 +22915,8 @@ describe("task API prices on paired Claude and Codex cards", () => {
           const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, theme, lang, "reduce", touch);
           const frame = (state: string) => page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${touch ? "touch" : "hover"}-${state}.png`) });
           const cases = [
-            ["t-search", "claude", "claude-opus-5-5", "18", "72"],
-            [width <= 440 ? "t-upload" : "t-interrupt", "codex", "gpt-6.3-astra", lang === "en" ? "29.8" : "29,8", lang === "en" ? "238.4" : "238,4"],
+            ["t-search", "claude", "Opus 5.5", "18", lang === "en" ? "72.00" : "72,00"],
+            [width <= 440 ? "t-upload" : "t-interrupt", "codex", "GPT-6.3 Astra", lang === "en" ? "29.8" : "29,8", lang === "en" ? "238.40" : "238,40"],
           ] as const;
           try {
             if (touch) await page.locator('[data-phone-kanban-tab="assigned"]').click();
@@ -22946,7 +22946,9 @@ describe("task API prices on paired Claude and Codex cards", () => {
               await details.waitFor({ timeout: 10_000 });
               if (touch) await details.scrollIntoViewIfNeeded();
               const text = await details.innerText();
-              expect(text).toContain(model);
+              expect(await details.locator(".model-id").innerText()).toBe(model);
+              if (touch) expect(await page.locator("[data-phone-task-agent] [data-mobile2-model]").first().innerText()).toBe(model);
+              expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
               expect(text).toContain(count);
               expect(text).toContain("≈$" + cost);
               expect(text.match(/USD/g)).toHaveLength(1);
@@ -23272,11 +23274,14 @@ describe("task limit spend: token totals on the card and API prices in the popov
       const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-model]")].map(el => el.textContent);
       const accounts = root.querySelectorAll("[data-spend-account]").length;
       const brokenIds = [...root.querySelectorAll<HTMLElement>(".model-id")].filter((el) => { const range = document.createRange(); range.selectNodeContents(el); return new Set([...range.getClientRects()].map((b) => Math.round(b.top))).size > 1; }).map((el) => el.textContent ?? "");
-      return { rows, accounts, brokenIds, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
+      const heading = root.querySelector("h2, .pop-title")?.textContent?.replace(/\s+/g, " ");
+      return { rows, accounts, brokenIds, heading, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
     }, scope);
     const judge = (label: string, id: string, got: Awaited<ReturnType<typeof shape>>, guest: boolean) => {
       if (got.text.match(/USD/g)?.length !== 1 || !got.text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
       if (!got.rows.length || !got.text.includes("≈$")) failures.push(`${label} ${id}: missing model or price`);
+      if (/\d{4}-\d{2}-\d{2}|\$\d+[.,]\d(?!\d)/.test(got.text)) failures.push(`${label} ${id}: raw date or single decimal in ${got.text}`);
+      if (id === "t-search" && !got.heading?.match(/ · 160(m tokens| млн токенів)$/)) failures.push(`${label}: missing total in ${got.heading}`);
       if (id === "t-export" && (!got.text.includes("claude-preview-x") || !got.text.includes("gpt-6.3-sol-preview")
         || !/No API price|Ціни API немає/.test(got.text))) failures.push(`${label} ${id}: missing unpriced models`);
       if (got.brokenIds.length) failures.push(`${label} ${id}: a model id breaks across lines: ${got.brokenIds.join(", ")}`);

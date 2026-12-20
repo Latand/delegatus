@@ -2314,7 +2314,7 @@
 .spend-pop[data-spend-compact] [data-spend-pop] > .pop-block { margin-top: 0; }
 /* Its rows sit on the line height alone: the band it is chosen for is short. */
 .spend-pop[data-spend-compact] .meter-note { margin-top: 0; }
-.spend-pop .pop-total { font-weight: 400; color: var(--color-muted); }
+:is(.spend-pop, [data-phone-task-spend]) .pop-total { font-weight: 400; color: var(--color-muted); }
 .spend-pop .pop-row { display: flex; align-items: flex-start; gap: 5px; }
 .spend-pop .pop-block { display: block; }
 /* A provider's block (headline, account lines, note) stands apart from the next one. */

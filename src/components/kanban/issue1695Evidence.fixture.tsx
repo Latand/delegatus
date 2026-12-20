@@ -3886,6 +3886,7 @@ if (SPEND === "pair") {
     ["t-search", "claude", "claude-opus-5-5", 18_000_000, 72],
     [phone ? "t-upload" : "t-interrupt", "codex", "gpt-6.3-astra", 29_800_000, 238.4],
   ] as const) {
+    if (id === "t-upload") Object.assign(uploadUi, { engine, model, fmt: "codex", root: "codex-sessions" });
     SPEND_PAIR[id] = { providers: [criticProvider(engine, [], {
       tokens, apiUsd, apiPricedTokens: tokens, models: [{ model, tokens, apiUsd, apiPricedTokens: tokens }],
     })] };

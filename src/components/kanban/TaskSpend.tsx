@@ -3,11 +3,13 @@
 import { useEffect, useId, useReducer, useRef, useState } from "react";
 
 import { intlLocale } from "@/components/activity/format";
-import { compact } from "@/components/activity/tokenParts";
+import { compact, modelName } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { PLACEMENT_PENDING, TooltipBubble, type BubblePosition } from "@/components/TooltipBubble";
 import type { TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
+import { ENGINE_MODELS } from "@/lib/agent/models";
+import { dateTimeFormatter } from "@/lib/dateTimeFormatter";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
 import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendRanker, windowTextScanner, type Box, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
@@ -68,13 +70,16 @@ function Marks({ summary }: { summary: TaskSpendSummary }) {
 
 function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
   const { t, locale } = useLocale();
-  const dollars = new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 2 });
+  const dollars = new Intl.NumberFormat(intlLocale(locale), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const price = (usd: number | null, partial: boolean) => {
     if (usd === null) return t("taskSpend.noApi");
     const value = usd > 0 && usd < 0.01 ? `<$${dollars.format(0.01)}` : `≈$${dollars.format(usd)}`;
     return partial ? t("taskSpend.partialApi", { value }) : value;
   };
   const tokens = (n: number) => t("taskSpend.tokens", { tokens: compact(n, locale) });
+  const label = (id: string, priced = false) =>
+    priced || provider.engine === "claude" || ENGINE_MODELS.codex.some(option => option.id === id)
+      ? modelName(id, provider.engine, t) : id;
   const models = provider.models ?? [];
   const single = models.length === 1 && models[0].tokens === provider.tokens;
   const missing = provider.tokens - models.reduce((sum, m) => sum + m.tokens, 0);
@@ -89,7 +94,7 @@ function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
       </span>
       {models.map(m => (
         <span key={m.model} className="pop-sub meter-note" data-spend-model={m.model}>
-          <span className="model-id">{m.model}</span>
+          <span className="model-id">{label(m.model, m.apiUsd !== null)}</span>
           {single ? null : <> · {tokens(m.tokens)} · {price(m.apiUsd, m.apiPricedTokens < m.tokens)}</>}
           {m.apiUsd !== null && m.apiPricedTokens < m.tokens
             ? <> · {t("taskSpend.unpriced", { tokens: compact(m.tokens - m.apiPricedTokens, locale) })}</> : null}
@@ -100,7 +105,7 @@ function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
       </span> : null}
       {!models.length && provider.unpricedTokens > 0 ? <span className="pop-sub meter-note">
         {provider.apiUsd !== null ? t("taskSpend.unpriced", { tokens: compact(provider.unpricedTokens, locale) }) : null}
-        {provider.unpricedModels.length ? " " + provider.unpricedModels.join(", ") : null}
+        {provider.unpricedModels.length ? " " + provider.unpricedModels.map(id => label(id)).join(", ") : null}
       </span> : null}
       {provider.floor ? <span className="pop-sub meter-note pop-warn">{t("taskSpend.floor.before-counting")}</span> : null}
       {provider.issues.includes("historicalPriceCoverage")
@@ -109,15 +114,26 @@ function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
   );
 }
 
-/** Desktop and phone use one explanation for all engines. */
-function SpendLines({ summary, total = false }: { summary: TaskSpendSummary; total?: boolean }) {
+function SpendTitle({ summary }: { summary: TaskSpendSummary }) {
   const { t, locale } = useLocale();
   const tokens = summary.providers.reduce((sum, p) => sum + p.tokens, 0);
   return (
     <>
+      {t("taskSpend.title")}
+      {summary.providers.length > 1 ? <span className="pop-total"> · {t("taskSpend.tokens", { tokens: compact(tokens, locale) })}</span> : null}
+    </>
+  );
+}
+
+/** Desktop and phone use one explanation for all engines. */
+function SpendLines({ summary }: { summary: TaskSpendSummary }) {
+  const { t, locale } = useLocale();
+  const date = dateTimeFormatter(intlLocale(locale), "UTC", { day: "numeric", month: "short", year: "numeric" })
+    .format(new Date(PRICE_TABLE_DATE));
+  return (
+    <>
       {summary.providers.map(provider => <SpendProvider key={provider.engine} provider={provider}/>)}
-      {total && summary.providers.length > 1 ? <span>{t("taskSpend.tokens", { tokens: compact(tokens, locale) })}</span> : null}
-      <span className="pop-note">{t("taskSpend.comparison", { date: PRICE_TABLE_DATE })}</span>
+      <span className="pop-note">{t("taskSpend.comparison", { date })}</span>
     </>
   );
 }
@@ -390,10 +406,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
         <TooltipBubble id={bubbleId} anchorRef={ref} side="top" align="right" className="card-state-pop spend-pop"
           place={(bubble) => timedPlacement(() => placeOnCard(bubble))}>
           <span data-spend-pop={taskId}>
-            <span className="pop-title">
-              {t("taskSpend.title")}
-              {summary.providers.length > 1 ? <span className="pop-total"> · {t("taskSpend.tokens", { tokens: compact(summary.providers.reduce((sum, p) => sum + p.tokens, 0), locale) })}</span> : null}
-            </span>
+            <span className="pop-title"><SpendTitle summary={summary} /></span>
             <SpendLines summary={summary} />
           </span>
         </TooltipBubble>
@@ -409,15 +422,14 @@ export function useTaskSpendLabel(taskId: string | null): string | null {
   return summary?.providers.length ? taskSpendAria(t, summary, locale) : null;
 }
 
-/** The phone task screen's «Limits» section: the popover's lines, always open. */
+/** The phone task screen's usage section: the popover's lines, always open. */
 export function PhoneTaskSpend({ taskId, headingClass }: { taskId: string; headingClass: string }) {
-  const { t } = useLocale();
   const summary = useTaskSpend(taskId);
   if (!summary?.providers.length) return null;
   return (
     <section data-phone-task-spend={taskId} className="flex shrink-0 flex-col gap-2">
-      <h2 className={`${headingClass} m-0`}>{t("taskSpend.section")}</h2>
-      <div className="phone-spend"><SpendLines summary={summary} total /></div>
+      <h2 className={`${headingClass} m-0`}><SpendTitle summary={summary} /></h2>
+      <div className="phone-spend"><SpendLines summary={summary} /></div>
     </section>
   );
 }

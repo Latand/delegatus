@@ -3,6 +3,7 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
+import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 
 const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
@@ -66,6 +67,7 @@ const TASKS: Record<string, TaskSpendSummary> = {
       { model: "preview", tokens: 2e6, apiUsd: null, apiPricedTokens: 0 },
     ],
   }] },
+  subcent: { providers: [provider("codex", [account("codex:a", "A", "pro", null, 1000, null)])] },
   tiny: { providers: [provider("claude", [account("claude:a", "A", "max", 0.3, 17e6, null, 0.3)])] },
 };
 
@@ -193,9 +195,9 @@ test("a card that mounts while a read is out is asked for after the settle delay
 test("partly priced tiers and unpriced models retain their tokens and never add a guessed amount", async () => {
   await mount(<TaskSpendMarks taskId="models" interactive />);
   const pop = await open("models");
-  expect(pop.querySelector(".pop-main")!.textContent).toBe("Codex 5m tokens · ≈$24 for priced tokens");
+  expect(pop.querySelector(".pop-main")!.textContent).toBe("Codex 5m tokens · ≈$24.00 for priced tokens");
   expect(pop.querySelector("[data-spend-model='gpt-6.3-astra']")!.textContent)
-    .toBe("gpt-6.3-astra · 3m tokens · ≈$24 for priced tokens · No API price for 1m tokens");
+    .toBe("GPT-6.3 Astra · 3m tokens · ≈$24.00 for priced tokens · No API price for 1m tokens");
   expect(pop.querySelector("[data-spend-model='preview']")!.textContent).toBe("preview · 2m tokens · No API price");
 });
 
@@ -207,7 +209,7 @@ test("a screen reader reaches the popover's lines: the open marks are described 
   const described = document.getElementById(trigger.getAttribute("aria-describedby")!)!;
   expect(described.getAttribute("role")).toBe("tooltip");
   const text = described.textContent!;
-  for (const line of ["193m tokens", "33m tokens", "gpt-6.3-astra", "claude-opus-5-5", "API prices"] ) expect(text).toContain(line);
+  for (const line of ["193m tokens", "33m tokens", "GPT-6.3 Astra", "Opus 5.5", "API prices"] ) expect(text).toContain(line);
   await act(async () => trigger.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
   expect(trigger.hasAttribute("aria-describedby")).toBe(false);
 });
@@ -231,14 +233,21 @@ test("a tap opens the popover and the next tap closes it: a touch pointer neithe
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
 });
 
+test("a single engine keeps its only total in the row and a sub-cent cost stays visible", async () => {
+  const host = await mount(<PhoneTaskSpend taskId="subcent" headingClass="h" />);
+  expect(host.querySelector("h2")!.textContent).toBe("Task usage");
+  expect(host.querySelector(".spend-unit")!.textContent).toBe("<$0.01");
+});
+
 test("the compact popover marks estimates and shows one total token line", async () => {
   await mount(<TaskSpendMarks taskId="two" interactive />);
   const pop = await open("two");
   expect(pop).not.toBeNull();
   const text = pop.textContent!;
-  expect(text).toContain("Claude 193m tokens · ≈$19.3");
-  expect(text).toContain("Codex 33m tokens · ≈$3.3");
+  expect(text).toContain("Claude 193m tokens · ≈$19.30");
+  expect(text).toContain("Codex 33m tokens · ≈$3.30");
   expect(text.match(/API prices/g)).toHaveLength(1);
+  expect(text).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("en-GB", { dateStyle: "medium", timeZone: "UTC" }));
   expect(text).toContain("Actual payments aren’t shown");
   expect(pop.querySelectorAll(".pop-row")).toHaveLength(2);
 
@@ -258,8 +267,10 @@ test("Ukrainian phone and desktop share the same model breakdown and coverage wa
   for (const root of [pop, document.querySelector("[data-phone-task-spend='large']")!]) {
     expect(root.querySelector("[data-spend-account]")).toBeNull();
     expect(root.querySelectorAll("[data-spend-model]")).toHaveLength(2);
-    expect(root.textContent!.replace(/\s/g, " ")).toContain("Claude 610 млн токенів · ≈$61");
-    expect(root.textContent).toContain("≈$65,2");
+    expect(root.textContent!.replace(/\s/g, " ")).toContain("Claude 610 млн токенів · ≈$61,00");
+    expect(root.textContent).toContain("≈$65,20");
+    expect(root.textContent).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("uk-UA", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }));
+    expect(root.querySelector("h2 .pop-total, .pop-title .pop-total")!.textContent!.replace(/\s/g, " ")).toContain("1,3 млрд токенів");
     expect(root.textContent).toContain("Роботу до початку обліку не враховано");
     expect(root.textContent!.match(/Фактичну оплату/g)).toHaveLength(1);
   }
@@ -270,7 +281,8 @@ test("the phone's face is passive, and its task screen lists the numbers; a refu
   const face = host.querySelector("[data-spend='two']")!;
   expect(face.getAttribute("role")).toBeNull();
   expect(face.getAttribute("aria-hidden")).toBe("true");
-  expect(host.querySelector("[data-phone-task-spend='two'] h2")!.textContent).toBe("Task usage");
+  expect(host.querySelector("[data-phone-task-spend='two'] h2")!.textContent).toBe("Task usage · 226m tokens");
+  expect(host.querySelector(".phone-spend")!.textContent).not.toContain("226m");
   expect(host.querySelectorAll("[data-phone-task-spend='two'] .pop-row").length).toBe(2);
 
   for (const root of roots.splice(0)) act(() => root.unmount());
@@ -283,14 +295,14 @@ test("the phone's face is passive, and its task screen lists the numbers; a refu
 test("legacy summaries still name unpriced models and flag partial history without subscription details", async () => {
   await mount(<><TaskSpendMarks taskId="noFixedLimit" interactive /><TaskSpendMarks taskId="unpriced" interactive /><TaskSpendMarks taskId="partial" interactive /></>);
   const noLimit = (await open("noFixedLimit")).textContent!;
-  expect(noLimit).toContain("100m tokens · ≈$10");
+  expect(noLimit).toContain("100m tokens · ≈$10.00");
   expect(noLimit).not.toContain("plan");
   const unpriced = (await open("unpriced")).textContent!;
   expect(unpriced).toContain("Claude 100m tokens · No API price");
   expect(unpriced).toContain("fixture-model");
   expect(unpriced).not.toContain("$");
   const partial = (await open("partial")).textContent!;
-  expect(partial).toContain("≈$10 for priced tokens");
+  expect(partial).toContain("≈$10.00 for priced tokens");
   expect(partial).toContain("No API price for 100m tokens fixture-model");
   expect(partial).toContain("Some older tokens have no separate price history");
 });
