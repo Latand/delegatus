@@ -10,6 +10,7 @@ import {
 } from "./ci-pr-tests";
 import { batchTests, discover } from "./gate-plan";
 import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
+import { comparisonFileWorkers } from "./local-gate-tests";
 import { isolatedEnvironment } from "./local-gate";
 
 /* The job in `bun-runtime.yml` is the answer to "nobody here can reproduce
@@ -404,6 +405,19 @@ test("PR test shards cover every selected file once and spread comparator fixtur
   expect([0, 1, 2, 3].map(index => shardFiles([...files, ...files].sort(), index, 4, file => sizes[file]!))).toEqual(plan);
   expect(shardFiles(files, 0, 1, file => sizes[file]!)).toEqual([...files].sort());
   expect(() => shardFiles(files, 4, 4, () => 1)).toThrow("Invalid shard 5/4");
+});
+
+test("pipeline fixtures that await child test runners share the nested runner budget", () => {
+  const fixtures = ["claudeLimit", "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  const ordinary = ["accountGuard", "routing", "spawnRetry", "accountSelection"].map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(ordinary, 4)).toBe(4);
+  expect(comparisonFileWorkers(fixtures, 4)).toBe(1);
+  expect(comparisonFileWorkers([...fixtures, ordinary[0]!], 4)).toBe(2);
+  const files = [...ordinary, ...fixtures];
+  const shards = fixtures.map((_, index) => shardFiles(files, index, fixtures.length, file => ordinary.includes(file) ? 10 : 1));
+  expect(shards.flat().sort()).toEqual([...files].sort());
+  expect(shards.map(shard => shard.filter(file => fixtures.includes(file)).length)).toEqual(fixtures.map(() => 1));
 });
 
 test("PR test arguments select one shard or one browser driver", () => {
