@@ -150,7 +150,7 @@ test.each((["valid", "engine", "cwd", "member", "duplicate"] as const)
 test("the first spawning checkpoint already contains the restartable activation", async () => {
   const h = harness();
   await create(h.ports, BUILD_ONLY as never);
-  await tickPipelines([], h.ports);
+  // The provisioning tick also starts the stage (#4460): observe that tick.
   const prototype = SqliteStateCollection.prototype as InstanceType<typeof SqliteStateCollection<Pipeline>>;
   const original = prototype.reconcileSnapshot;
   let checkpoint: Pipeline | undefined;

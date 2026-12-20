@@ -51,6 +51,8 @@ const STATUS: Record<TelegramBotErrorCode, number> = {
   timed_out: 503,
   telegram_failed: 503,
   storage_unsafe: 500,
+  secret_order_refused: 403,
+  secret_order_chat_refused: 403,
 };
 
 /** The global service may belong to another compiled route's module graph. */

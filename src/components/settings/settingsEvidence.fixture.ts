@@ -181,7 +181,7 @@ let services = [
   feature("memory", "openrouter", ["openrouter", "openai"]),
   feature("rules", "openrouter", ["openrouter", "openai"]),
   feature("dictation", "chatgpt", ["local", "chatgpt", "elevenlabs", "soniox", "openai"]),
-  feature("read", "elevenlabs", ["elevenlabs", "soniox", "fishaudio", "openai"]),
+  feature("read", "elevenlabs", ["elevenlabs", "soniox", "openai"]),
   feature("voice", String(voice.backend === "api" ? "api" : "codex"), ["codex", "api"]),
 ];
 
