@@ -798,7 +798,7 @@ processTest("between-test errors match across private roots without hiding a cha
 });
 
 test("pipeline restart fixtures share one nested reservation at the four-runner cap", () => {
-  const restart = ["mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
+  const restart = ["launchLease", "mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
     "rolePrivacy", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3", "routing"]
     .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
   const ordinary = "src/lib/pipelines/engine.providerSignals.test.ts";
