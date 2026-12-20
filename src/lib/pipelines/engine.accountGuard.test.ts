@@ -614,7 +614,7 @@ test("a never-launched attempt that launches again on another account keeps its 
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", suspension: { hold: { accountId: "account-a", resetsAt: againReset } } });
 });
 
-test("the same exhausted reading, still fresh when its reset passes, keeps the reset and the hold ends there", async () => {
+test("a weekly reset releases the hold immediately even when the last reading is still fresh", async () => {
   const f = await guardedAccountClock();
   await tickPipelines([], f.h.ports);
   expect(f.attempts()[0]!.suspension?.hold).toMatchObject({ resetsAt: f.resetsAt });
@@ -623,9 +623,9 @@ test("the same exhausted reading, still fresh when its reset passes, keeps the r
   await tickPipelines([], f.h.ports);
   f.advance(120_000);
   await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(1);
+  expect(f.attempts()).toHaveLength(2);
   expect(f.attempts()[0]!.suspension?.hold).toBeUndefined();
-  // No new reading: once the old one ages, one replacement launches.
+  // Aging the same reading must not schedule another replacement.
   f.advance(10 * 60_000);
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
@@ -655,15 +655,16 @@ test("a stage moved to Claude before it starts launches on Claude with no Codex 
   }
 });
 
-test.each(["aged spent week", "fresh headroom", "unreadable"] as const)("a stage pin is honoured at launch unless its account's reading shows it spent (%s)", async kind => {
+test.each(["aged spent week", "fresh spent week", "fresh headroom", "unreadable"] as const)("a stage pin is honoured at launch unless its account's reading shows it spent (%s)", async kind => {
   const h = harness();
   const now = Date.parse(h.ports.now());
   const weekReset = Math.floor(now / 1_000) + 6 * 86_400;
+  const exhausted = kind === "aged spent week" || kind === "fresh spent week";
   const at = kind === "aged spent week" ? now - 9 * 60 * 60_000 : now;
   const observations: DurableQuotaObservation[] = [{ engine: "codex", accountId: "account-a", authenticated: true,
     authCheckedAt: new Date(at).toISOString(), observedAt: new Date(at).toISOString(), bootId: "fixture",
     provenance: { source: "live", reason: null, staleSince: null },
-    limits: { session: null, weekly: { usedPercent: kind === "aged spent week" ? 100 : 40, resetsAt: weekReset }, plan: "pro", capturedAt: at / 1000 } }];
+    limits: { session: null, weekly: { usedPercent: exhausted ? 100 : 40, resetsAt: weekReset }, plan: "pro", capturedAt: at / 1000 } }];
   h.ports.accountQuota = (engine, id, model) => {
     if (kind === "unreadable") throw new Error("fixture: quota store unreadable");
     return accountQuotaVerdict(observations, id, now, model);
@@ -674,7 +675,7 @@ test.each(["aged spent week", "fresh headroom", "unreadable"] as const)("a stage
   await tickPipelines([], h.ports);
   const input = h.spawnInputs.at(-1)!;
   const lane = loadPipelines()[0]!;
-  if (kind === "aged spent week") {
+  if (exhausted) {
     // The launch leaves the pin for the project's own selection, which never sees the spent account.
     expect(input).toMatchObject({ requestedAccountId: null, requireAccountCapacity: true });
     expect(input.unavailableAccountIds).toContain("account-a");

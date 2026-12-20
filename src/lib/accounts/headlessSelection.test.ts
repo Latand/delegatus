@@ -330,3 +330,18 @@ test("spendable paid credits still admit a Codex account whose aged reading show
   const spent = agedSpentWeekly("default", Math.floor(NOW / 1_000) + 86_400);
   expect(selectHeadlessAccount([accounts[0]!], [spent], "default", [], NOW, null, () => true)).toEqual({ kind: "available", accountId: "default" });
 });
+
+test("a Codex weekly sample expires at reset even inside the freshness interval", () => {
+  const reset = NOW / 1_000;
+  const sample = observation("default", 10, RESET);
+  sample.limits!.weekly = { usedPercent: 100, resetsAt: reset, observedAt: reset - 2 };
+  const verdict = (time: number) => accountQuotaVerdict([sample], "default", time).capacity;
+  expect(verdict(NOW - 1)).toBe("exhausted");
+  expect(verdict(NOW)).toBe("unknown");
+  expect(verdict(NOW + 1)).toBe("unknown");
+  expect(selectHeadlessAccount(accounts.slice(0, 1), [sample], "default", [], NOW))
+    .toEqual({ kind: "available", accountId: "default" });
+  // A later read can independently confirm exhaustion.
+  sample.limits!.weekly.observedAt = reset + 1;
+  expect(verdict(NOW + 1_000)).toBe("exhausted");
+});

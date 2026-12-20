@@ -96,10 +96,16 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
     : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
   if (codex && reached) return { kind: "exhausted", resetsAt: null };
   if (authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
+  // A weekly reset can fall inside the freshness interval. Use the window's
+  // own sample time even if a newer session reading refreshed the envelope.
+  const week = codex ? observation.limits?.weekly : null;
+  const expiredWeek = week && week.usedPercent >= 100 && validReset(week) && week.resetsAt !== null
+    && week.resetsAt > 0 && week.resetsAt <= nowSeconds && quotaWindowTime(week, observedAt) <= week.resetsAt * 1_000;
   if ((codex || observation.engine === "claude") && (!paidCredits || ranking)) {
     // A terminal window has its own clock. It can hold while auth is unknown
     // or another window's reading is stale.
     const spent = gatingWindows(observation.engine, observation.limits, model).flatMap(({ window: key, value }) => {
+      if (expiredWeek && key === "weekly") return [];
       if (!value || !Number.isFinite(value.usedPercent) || value.usedPercent < 100) return [];
       const source = value.source ?? observation.provenance.source;
       const age = now - quotaWindowTime(value, observedAt);
@@ -140,7 +146,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
      to read beside it (a workspace member's reading can carry none); it names
      no reset, and holds only while the live reading is fresh. */
   if (!observation.limits) return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
-  if (codex && !codexWindowsAreLive(observation.limits, observedAt, now)) {
+  if (expiredWeek || codex && !codexWindowsAreLive(observation.limits, observedAt, now)) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
   /* A tier weekly (issues #1358, #1796) gates an unattended spawn like the

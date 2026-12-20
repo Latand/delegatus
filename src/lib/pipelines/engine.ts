@@ -10237,6 +10237,7 @@ function exhaustedStagePin(attempt: PipelineStageAttempt, pin: string | null, po
   const accountId = pin?.trim() || null;
   if (!accountId || !ports.accountQuota) return null;
   const engine = attempt.effectiveRole.engine;
+  if (engine !== "codex") return null;
   let quota: ReturnType<typeof accountQuotaVerdict>;
   try { quota = ports.accountQuota(engine, accountId, attempt.effectiveRole.model); }
   catch { return null; }

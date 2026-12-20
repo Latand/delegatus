@@ -337,19 +337,14 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     now = raceAuthAt;
     const authRead = Promise.withResolvers<QuotaObservation>();
     const finish = Promise.withResolvers<void>();
-    const peerHome = path.join(directory, "peer");
-    const peer = { ...account, id: "account-peer", home: peerHome, sessionsDir: path.join(peerHome, "sessions"), authPresent: false };
     const delayedProbe: QuotaProbePort = {
       ...probe,
-      list: () => refresh === "periodic" ? [account, peer] : [account],
       async probe(engine, candidate, at, options) {
-        if (candidate.id === peer.id) {
-          await finish.promise;
-          return liveQuotaProbe.probe(engine, candidate, at, options);
-        }
         const result = await liveQuotaProbe.probe(engine, candidate, at, options);
         authRead.resolve(result);
-        if (refresh === "manual") await finish.promise;
+        // Periodic probes commit independently. Hold this account's result
+        // until the concurrent refresh has saved its transcript reading.
+        await finish.promise;
         return result;
       },
     };

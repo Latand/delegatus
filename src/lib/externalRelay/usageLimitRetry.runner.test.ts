@@ -2,6 +2,8 @@ import { afterAll, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createManagedCodexAccount } from "@/lib/accounts/codex";
+import { agentRegistry } from "@/lib/agent/registry";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { runClaimedRequest } from "./runner";
@@ -130,4 +132,30 @@ test("a second usage-limit refusal is not retried again", async () => {
     expect(ran).toEqual(["spent", "second"]);
     expect(handed).toBe(1);
   } finally { accountManager.resolveHeadlessSpawn = previous; }
+});
+
+test("an unbound first turn skips the routed account while its aged week remains spent", async () => {
+  for (const id of ["spent", "roomy"]) {
+    const { home } = createManagedCodexAccount(id, { id });
+    fs.writeFileSync(path.join(home, "auth.json"), "{}");
+    fs.copyFileSync(path.join(root, "homes", id, "models_cache.json"), path.join(home, "models_cache.json"));
+  }
+  const registry = agentRegistry();
+  registry.setEngineRouting("codex", "spent");
+  const now = Math.floor(Date.now() / 1_000);
+  const capturedAt = now - 9 * 3600;
+  const observedAt = new Date(capturedAt * 1_000).toISOString();
+  registry.recordQuotaObservation({
+    engine: "codex", accountId: "spent", authenticated: true, observedAt, authCheckedAt: observedAt,
+    bootId: "relay-first-turn", provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: 100, resetsAt: now + 86_400 }, capturedAt, plan: "pro" },
+  });
+  const stub = accountManager.resolveHeadlessSpawn;
+  accountManager.resolveHeadlessSpawn = original;
+  try {
+    const { outcome, ran, record } = await ask("rq_usage_first", WALL, null);
+    expect(outcome?.outcome).toBe("answered");
+    expect(ran).toEqual(["roomy"]);
+    expect(record?.quotaRetry).toBeUndefined();
+  } finally { accountManager.resolveHeadlessSpawn = stub; }
 });
