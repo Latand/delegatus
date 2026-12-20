@@ -51,7 +51,7 @@ The pinned acceptance adds, in summary:
 | Document preview | One sheet mounted by the shell, opened through `previewBus`. It reads `GET /api/artifact?mode=meta`, then ranged content pinned by `If-Match`. Markdown renders through the feed's own grammar; HTML renders in a sandboxed frame; text, image and PDF panes exist. | `src/components/preview/ArtifactPreviewHost.tsx:159-452`, `src/components/preview/previewBus.ts:27`, `src/components/preview/DocumentPanes.tsx:59-124` |
 | Preview layer | The sheet paints at `above("reader")` = 65, below `modal` = 66. Opened from the album, it would sit under the album dialog. | `ArtifactPreviewHost.tsx:388-391`, `src/components/layers.ts:58-64` |
 | Markdown safety | `MarkdownDocument` builds React elements. Raw HTML in the text stays text. The only `dangerouslySetInnerHTML` is highlight.js output for code blocks, which escapes its input. React 19.2.8 replaces a `javascript:` href with a blocked URL. | `src/components/feed/markdownDocument.tsx:236-254`, `src/components/feed/markdown.tsx:100`; the guard string ships in `react-dom-client` |
-| Bytes on disk | `/api/artifact` admits registered project folders, worktrees and stage scratch; evidence roots serve rasters only. It applies lexical then realpath admission, the workspace check, an `O_NOFOLLOW` open pinned to its place, a sniff, a 64 MiB bound and sandboxing headers. | `src/app/api/artifact/route.ts:92-203`, `src/lib/artifact/localFile.ts:61-93`, `src/lib/artifact/serve.ts:86` |
+| Bytes on disk | `/api/artifact` admits registered project folders, worktrees and stage scratch; evidence roots serve rasters only, and answer any other type there with 415 `unsupported` (a path outside every root stays 403 `access-denied`; see [Where a document goes](#where-a-document-goes)). It applies lexical then realpath admission, the workspace check, an `O_NOFOLLOW` open pinned to its place, a sniff, a 64 MiB bound and sandboxing headers. | `src/app/api/artifact/route.ts:92-203`, `src/lib/artifact/localFile.ts:61-93`, `src/lib/artifact/serve.ts:86` |
 | A lane's changed files | `laneChangeFiles` lists `base..head` with `--numstat` and `--name-status`; `resolveLaneRevisions` pins head (branch tip, else last passed commit) and base (merge base with `origin/<base>`, else `baseRef`). The route is owner-only, opened from the lane's ⋯ menu, and is a diff review. | `src/lib/pipelines/laneChanges.ts:50-96`, `src/lib/team/workspaceRoutes.ts:117` |
 | Live worktree reads | `laneChangeSummary` also runs `git status --porcelain` inside a running stage's worktree. | `laneChanges.ts:104-108`, `src/lib/pipelines/git.ts:1065` |
 | Declared outputs | A read-only stage may declare repository-relative output files or directories; the controller alone commits them. The report's provenance records whether each was present. | `src/lib/pipelines/types.ts:129-131`, `:318-321` |
@@ -802,3 +802,25 @@ costs about 30 ms of Git; a warm open of a cached blob spawns nothing after the
 - The existing album dialog has no Tab trap of its own (`TaskAlbum.tsx:106`
   uses only the escape stack). This design leaves that unchanged; the sheet it
   opens traps Tab while it is open.
+
+## Where a document goes
+
+A Markdown or text report that an operator should open from chat belongs where
+the preview serves documents: the project checkout (or a registered worktree)
+or the stage scratch (`$TMPDIR`, which lasts as long as the stage). The
+evidence directory (`$LLV_EVIDENCE_DIR`, `<state>/evidence/…`) is durable and
+kept by retention, but the reader serves only rasters from it; this was
+decided on purpose (`docs/security-audit-low-findings.md`,
+`docs/design/document-link-repair.md`), because an evidence root can be a
+shared, world-writable folder (the legacy `/var/tmp` root) and text served
+from it would reach files no project owns. HTML reports there keep their
+metadata-only admission and sandboxed frame.
+
+The refusal says which problem it is. A non-image path under an evidence root
+answers `415 unsupported` (the preview shows "This file type cannot be
+previewed"), judged from the path alone, so it is the same whether or not the
+file exists and no file is opened. A path outside the roots, a hidden name, a
+fenced store, or a link that leaves its root answers `403 access-denied`.
+`evidenceTypeRefused` in `src/lib/artifact/localFile.ts` is the one check, and
+only `src/app/api/artifact/route.ts` calls it; `/api/image`, the album and the
+report frame keep their admission unchanged.

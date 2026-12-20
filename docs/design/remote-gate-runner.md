@@ -528,9 +528,13 @@ Reads of this revision, 13:20Z to 13:50Z, read-only in the same way:
 A command goes remote when all of these hold:
 
 1. **Call.** It reaches `scripts/gate-slot.sh` as a top-level call (no
-   inherited slot), `LLV_GATE_RUNNER` is not `off`, and `NODE_ENV` is not
-   `test`. `bun test` sets `NODE_ENV=test`, so a caller with that value is
-   inside a test run and its wrapper calls are fixtures.
+   inherited slot) with `LLV_GATE_RUNNER` other than `off`. Unrecorded
+   calls with `NODE_ENV=test` stay local. For `--record LOG COMMAND`, the
+   recorder uses the test preload's `LLV_TEST_STARTUP_HOME` to identify
+   fixtures because lanes also set `NODE_ENV=test`. Manifest recordings
+   require local supervisor receipts and stay local. The remote start
+   record marks `LOG.gate/running`, and the recorder publishes the client's
+   exit after the stream closes, including exit 75 for a missing verdict.
 2. **Tree.** The tree is the nearest ancestor of the working directory that
    contains `scripts/gate-slot.sh` and `scripts/gate-runner/`, and it is one
    of:
@@ -713,7 +717,15 @@ so a local run carries no extra process. Everything else is the client's job,
      its first parent with three lines of context, a binary blob whole, and
      a merge through its combined diff. What a lane file shares with the
      merge base is main's, and public. The files `T` changes on top of the
-     head have no commit to read and are scanned whole with `--paths`;
+     head have no commit to read and are scanned whole with `--paths`.
+     During a merge in progress (`MERGE_HEAD` present, as when a pre-commit
+     step runs on the merge commit), the capture records each incoming
+     commit that `origin/main` already holds. A file `T` holds exactly as
+     such a parent is main's published content and is not read again, so
+     only a file that differs from the head and from every such parent (a
+     conflict resolution, an edit made during the merge) is read whole. A
+     merge of a branch main does not hold reads everything `T` changes on
+     top of the head, as before;
    - in a review export, a plain directory holding `T`, scanned with
      `--paths <the files that differ between the bundle's parent and C>`
      (§8.4). No commit message of the lane travels from an export, so there
@@ -739,8 +751,8 @@ so a local run carries no extra process. Everything else is the client's job,
    (`remoteScanReuse.test.ts` merges main into such a lane).
 
    The answer is cached by object ids only: the kind, `C`, head, the merge
-   base or parent, and a digest of the known values and every other
-   `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
+   base or parent, the public merge parents of a merge in progress, and a
+   digest of the known values and every other `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
    tip and the bundle's prerequisite are left out of the key: what they
    exclude is public, and the phases of one push often fetch main in between.
    One scan runs per key at a time: the first caller claims
@@ -1383,7 +1395,7 @@ off Linux, as `scripts/gate-slot.test.ts:101` does.
 | T23 | The client's config lookup (through `machineHome()`) and the shell branch's, run with `HOME` and `XDG_CONFIG_HOME` set to temporary directories | Either resolves under `HOME`, or under anything other than field 6 of `getent passwd <uid>`. |
 | T30 | `scanBudget` with and without a push deadline, an enclosing owned run or `timeout`, and a set budget; then a captured tree whose privacy gate records its pid and holds while a hold file exists, scanned with a 10 s bound, then released and scanned again | The budget is not what is left of the push budget less a minute (at least 30 s), or 15 minutes without one; the held scan is a refusal, is cached, or returns while the gate's process still lives; the released scan is not scanned again and cached. |
 | T31 | Callers read from a synthetic `/proc`: an owned runner's launch record, environment and default; GNU `timeout` durations; the gate's import closure against the gate inputs; which first bytes make a file reusable | An allowance, duration or label is wrong, a path reaches a label, or a gate import is not a gate input. |
-| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; a lane that edits a 1,500-line file main carries and merges main twice, once with the value in a lane version the merge replaced; three concurrent captures of one tree | The commit scan drops `--check-commits` or `--added-lines`, or a committed lane file or main's shared file is read whole; any planted value passes; the concurrent captures run more than one whole scan. |
+| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; a lane that edits a 1,500-line file main carries and merges main twice, once with the value in a lane version the merge replaced; a merge of main in progress that brings a 1,500-line file and 60 more files, with a conflict resolution and an edit made during the merge, then with the value in each, then without a conflict, and a merge of a branch main does not hold; three concurrent captures of one tree | The commit scan drops `--check-commits` or `--added-lines`, or a committed lane file or main's shared file is read whole; during a merge of main in progress a file equal to main's side is read whole, or the resolution, the edit or the unpublished branch's file is not; any planted value passes; the concurrent captures run more than one whole scan. |
 | T33 | A held scan stopped by TERM to the client's process group, by TERM to the gate alone, and run under `timeout 60` | The stopped command writes `here` or exits other than 143 without a `cancelled` line naming the step and budget; the gate alone ending is a cached refusal or unnamed; under `timeout` the scan does not end first at half of what is left, naming that budget. |
 
 The cases live in `scripts/gate-runner/`: `client.test.ts` holds the fast
@@ -1855,16 +1867,34 @@ unchanged, and so does the privacy-publication gate.
    checkpoints; the verdict is the same.
 4. **Budgets.** Every launch passes dg-run an explicit `--queue-timeout`
    (slot and cache wait) and `--timeout` (execution), so dg-run's three-hour
-   queue default never applies. With a publication deadline both come from
-   what is left of it, less a finish margin of up to 15 seconds: the
-   execution timeout is all of that, and the queue timeout leaves room for
-   the step's execution reserve (types 8 minutes, touched tests and Linux
-   tests 6, eslint 2, Linux backend and audit retry tests 1, at most half). Queue wait plus execution therefore ends before the
-   controller's deadline, and the wrapper stops dg-run at that point if it
-   is still running. The queue wait is not credited to the CPU wait ledger;
-   the deadline stays where the publisher set it. Without a deadline the
-   budgets are 20 minutes of queue and 60 of execution. When too little is
-   left to queue and run, nothing is launched.
+   queue default never applies. The queue budget comes from the runner's own
+   account of the step's slot class, read with `dg-run -p NAME status` just
+   before the launch: one typical job length (8 minutes regular, 3 light) for
+   every wave of jobs ahead (the queued requests divided by the slots, plus
+   one when the class is full), plus one job length of headroom, at least 10
+   and at most 45 minutes, and 20 when the status names no load. Lane
+   publications and hand pushes get the same budget from the same rule, so a
+   request keeps its place in the runner's first-come queue: on 2026-12-18 a
+   fixed budget of about 400 seconds gave that place up on four of four
+   merge-batch pushes while the regular slots stayed full.
+   While the job waits for a slot the wrapper records the wait in every CPU
+   wait ledger its caller named (`LLV_CPU_WAIT_ROOTS`), exactly as a CPU
+   admission wait is recorded. The step's timer, the hook, its slot
+   supervisor and the publisher all exclude such waits from their execution
+   budgets, so the publication's deadline moves by the queue wait, bounded by
+   the queue budget, and a long queue never shortens the run: the execution
+   timeout is all that is left of the deadline at launch less a finish
+   margin of up to 15 seconds, and the wrapper stops dg-run at that deadline
+   moved by the credited wait. A later step's deadline includes the waits
+   already credited earlier in the plan. Without a ledger the wait cannot be
+   credited, so the queue comes out of the deadline and leaves the step's
+   execution reserve (types 8 minutes, touched tests and Linux tests 6,
+   eslint 2, Linux backend and audit retry tests 1, at most half). Without a
+   deadline execution gets 60 minutes. When less than two seconds are left,
+   nothing is launched. The launch prints both budgets and their sum, which
+   any caller's own timeout around the push must exceed, and a queued job
+   prints a progress line every minute with the time waited, the budget and
+   the runner's last queue position.
 5. **The verdict.** The exit status is the command's own, taken from dg-run's
    result record and only after the remote side said the command started.
    The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
@@ -1901,9 +1931,13 @@ remote script against a stub dg-run on a fixture repository. It covers:
   missing dg-run), with their retries and status reads;
 - the budgets: a queue timeout, a job still running at the deadline and a
   deadline too close to launch, each a named verdict that ends before the
-  deadline, and the budget arithmetic itself. The wrapper's clock is injected
-  so each launch sits a fixed time before the deadline, and the capture and
-  scan before it take five seconds;
+  deadline, and the budget arithmetic itself (an empty, a full and a deep
+  queue, the ceiling, an unknown depth, and the deadline split with and
+  without a ledger). The wrapper's clock is injected so each launch sits a
+  fixed time before the deadline, and the capture and scan before it take
+  five seconds;
+- a job that queues past the hook's deadline and still runs to its verdict,
+  with progress lines while it waits;
 - a privacy refusal and an unfinished scan, both of which send nothing;
 - a left-out source file under `build/` (no verdict naming it) and a
   left-out log (listed in the receipt, the check runs);

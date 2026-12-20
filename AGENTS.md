@@ -209,9 +209,11 @@ hook's `types`, `eslint`, `touched tests`, `Linux tests`, `Linux backend` and
 `audit retry tests` steps run on the test machine through `dg-run`
 (`scripts/dg-run-step.ts`, §8.15) and never fall back here.
 The privacy scan of the SSH client runs on the capture first, and its refusal
-sends nothing. Each launch passes dg-run an explicit `--queue-timeout` and
-`--timeout` taken from the publication deadline, so queue wait plus execution
-ends before it. Without a remote verdict a step ends with `gate-runner: no
+sends nothing. Each launch passes dg-run an explicit `--queue-timeout` sized
+from the runner's reported queue depth (10 to 45 minutes) and a `--timeout`
+from what is left of the publication deadline. The queue wait is credited to
+the CPU wait ledgers like a CPU admission wait, so it never shortens the run.
+Without a remote verdict a step ends with `gate-runner: no
 verdict: <kind>: <cause>` and exit 75, the kind being
 `remote-runner-queue-timeout`, `remote-runner-deadline` or
 `remote-runner-unavailable`; a tracked path dg-run leaves out that the check
@@ -327,10 +329,12 @@ after.
 **Both halves run on every PR into main and nightly on main**, under the pin
 read from the Dockerfile. CI dispatch also runs both unless
 `native_queue_campaign` is enabled. The stable `runtime-gate` context waits
-for `bun-runtime` and native Codex on the newest reviewed pin for ordinary PRs.
-For `batch/*` PRs into main, nightly runs, main pushes and dispatches without
-that campaign, it waits for `bun-runtime` and the full three-version native
-Codex window. Locally they run
+for `runtime-controls` (the checks that need no build, including the host
+rehearsal), `bun-runtime` (one Viewer build, then its package, README and serve
+checks at once) and three native Codex shards on the newest reviewed pin for
+ordinary PRs. For `batch/*` PRs into main, nightly runs, main pushes and
+dispatches without that campaign, the native shards cover the full
+three-version window. Locally they run
 when `Dockerfile`, `src/runtime-host/**` or `bin/**` changes. After this workflow lands, the seat
 adds `runtime-gate` to main branch protection; older PRs need a new push or reopen.
 `scripts/verify-viewer-runtime.ts` loads every compiled

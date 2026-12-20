@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CreatePipelineRequest, Pipeline, PipelineRefresh } from "@/lib/pipelines/types";
 import type { MergeOnReviewSetting } from "@/lib/projects/settings";
+import type { LiveMergerScope } from "@/lib/runtime/checkoutMergerRecovery";
 import { mergeEligible } from "./autoMerge";
 import { pipelineHasPullRequest } from "./resolve";
 
@@ -57,14 +58,61 @@ export function refreshWasRequested(lane: Pipeline, pipelines: readonly Pipeline
     && merge.prNumber === lane.merge!.prNumber && merge.refresh?.base === base && merge.refresh.head === head);
 }
 
-/** Account and tier are selected against live capacity at each stage launch. */
+/** PR numbers named by a merger's authorized scope (`N@reviewedSha` pairs,
+ * separated by commas, semicolons or whitespace), or null when a token is not
+ * such a pair. An empty scope names none. */
+export function mergerScopePullRequests(prs: string): number[] | null {
+  const numbers: number[] = [];
+  for (const token of prs.split(/[\s,;]+/).filter(Boolean)) {
+    const pair = /^#?(\d+)@[0-9a-f]{7,40}$/i.exec(token);
+    if (!pair) return null;
+    numbers.push(Number(pair[1]));
+  }
+  return numbers;
+}
+
+/** Why no refresh lane may start for this PR while a live standalone merger
+ * of the lane's project holds it in its authorized scope, or while that hold
+ * cannot be read; null when no merger holds it. A merger of another project
+ * holds nothing here; one whose project or scope cannot be read holds
+ * whatever it might name. */
+export function liveMergerHold(lane: Pipeline, scopes: () => readonly LiveMergerScope[], canonical: (project: string) => string = project => project): string | null {
+  const pr = lane.merge?.prNumber;
+  if (!pr) return null;
+  let read: readonly LiveMergerScope[];
+  try { read = scopes(); }
+  catch (error) {
+    return `refresh skipped: merger ownership of PR #${pr} could not be read: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const project = canonical(lane.project);
+  for (const scope of read) {
+    if (scope.project !== null && canonical(scope.project) !== project) continue;
+    if (scope.prs === null) {
+      return `refresh skipped: live merger ${scope.conversationId} recorded no authorized PR scope, so its ownership of PR #${pr} could not be read`;
+    }
+    const numbers = mergerScopePullRequests(scope.prs);
+    if (numbers === null) {
+      return `refresh skipped: live merger ${scope.conversationId} has an unreadable authorized PR scope, so its ownership of PR #${pr} could not be read`;
+    }
+    if (!numbers.includes(pr)) continue;
+    if (scope.project === null) {
+      return `refresh skipped: live merger ${scope.conversationId} names PR #${pr} but no project, so its ownership could not be read`;
+    }
+    return `refresh held: live merger ${scope.conversationId} holds PR #${pr} in its authorized scope`;
+  }
+  return null;
+}
+
+/** Account and tier are selected against live capacity at each stage launch.
+ * The stages name their roles only: their engine, model, effort and service
+ * tier come from the project's role resolution at creation, as for any other
+ * stage with a role and no explicit runtime. */
 export function refreshRequest(lane: Pipeline, legacyBase = "main"): CreatePipelineRequest {
   const merge = lane.merge!;
   const refresh = merge.refresh!;
   const target = lane.delivery!.target;
   const base = refresh.baseBranch ?? legacyBase;
   const facts = `PR #${merge.prNumber}; finished lane ${lane.id}; base ${base} at ${refresh.base}; admitted PR head ${refresh.head}; delivery ${target.branch}.`;
-  const runtime = { engine: "codex" as const, model: "gpt-6.1-sol", effort: "high", preferredServiceTier: "ultrafast" };
   const merger = { roleId: "merger" as const, params: { prs: `${merge.prNumber}@${refresh.head}` } };
   return {
     task: `#${merge.prNumber} ${lane.task.split("\n")[0]!.slice(0, 60)}: merge current ${base}, review the merge resolution only`,
@@ -81,15 +129,15 @@ A content-preserving refresh from ${base} gets one review of the resolution only
 ${facts}
 Both sides keep their behaviour. Use the Git publication identity and attribution chosen at launch. Keep the engine's noreply Co-Authored-By trailer. Never rebase, force-push or call GitHub update-branch. A semantic conflict parks needs_decision with its file:line and @@ hunk. Review only the resolution. The project's checks must pass.`,
     stages: [
-      { id: "refresh", kind: "run", role: merger, ...runtime, next: "review", onFail: null,
+      { id: "refresh", kind: "run", role: merger, next: "review", onFail: null,
         "prompt": `Merge current origin/${base} into this PR's delivery branch ${target.branch} as a merge commit on top of ${refresh.head}. ${facts}
 Resolve every conflict so the PR keeps its behaviour and ${base} keeps everything it merged. Never rebase, force-push or call GitHub update-branch. Use the Git publication identity and attribution chosen at launch. Keep your engine's noreply Co-Authored-By trailer.
 Identify the tests covering the resolution for the controller to run after review. Only parse or compile changed sources before review.
 If resolving a conflict would change either side's behaviour, run git merge --abort and report needs_decision with exactly one finding naming the file:line, the @@ hunk header and the behaviour each resolution would change. This stage has no fail edge. Never guess.` },
-      { id: "review", kind: "run", role: { roleId: "reviewer" }, ...runtime, next: null,
+      { id: "review", kind: "run", role: { roleId: "reviewer" }, next: null,
         onFail: { to: "fix", maxRounds: 1, onExhausted: "advance" },
         "prompt": `Review only the refresh merge on PR #${merge.prNumber}: git show --remerge-diff of the merge commit on top of the admitted PR head ${refresh.head}, plus ${base}'s changes to files the PR touches (git diff ${refresh.head}...<merge>^2 -- <those files>). Confirm no hunk of either side was lost or changed in behaviour and check the coverage of the resolution by static inspection.` },
-      { id: "fix", kind: "run", role: merger, ...runtime, next: "review", onFail: null,
+      { id: "fix", kind: "run", role: merger, next: "review", onFail: null,
         "prompt": `Fix the resolution findings on this PR's delivery branch ${target.branch}. Never rebase, force-push or call update-branch. Your verdict is pass unless blocked.` },
     ],
   };

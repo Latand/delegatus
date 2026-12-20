@@ -1606,6 +1606,47 @@ export function readPipelineRowsForTasks(filename: string, taskIds: readonly str
   return rows.map(row => parseSqliteJson(row.value_json, db));
 }
 
+/** The facts filesystem retention reads from every active lane, cut out of
+    each stored record inside SQLite so the reader never parses a whole lane.
+    The `->` operator keeps each value's JSON type (`true` stays `true`), and
+    a missing field reads as `null`; `json()` marks each subquery's array as
+    JSON, which a subquery boundary does not carry on older SQLite. A row SQLite cannot parse as JSON throws,
+    as the full load does, rather than dropping that lane's directories.
+    `texts` adds the brief fields storage retention matches names in. Returns
+    `null` before the pipeline collections exist. */
+export function readPipelineRetentionFacts(filename: string, texts: boolean): unknown[] | null {
+  const revisions = readStateCollectionRevisions(filename, ["pipelines"]);
+  if (revisions.get("pipelines") == null) return null;
+  const db = sharedStateReadonlyDatabase(filename);
+  const statement = db.prepare<{ facts: string }, []>(`
+    SELECT json_object(
+      'id', value_json -> '$.id', 'state', value_json -> '$.state', 'pausedState', value_json -> '$.pausedState',
+      'worktreeDir', value_json -> '$.worktreeDir', 'repoDir', value_json -> '$.repoDir',
+      'closeTeardown', value_json -> '$.closeTeardown', 'closeReport', value_json -> '$.closeReport',
+      'activationCloseRequested', value_json -> '$.activationCloseRequested',
+      'delivery', CASE WHEN value_json -> '$.delivery' IS NULL THEN NULL ELSE json_object(
+        'active', value_json -> '$.delivery.active',
+        'operation', json_object('state', value_json -> '$.delivery.operation.state')) END,
+      'checkoutVerified', value_json -> '$.checkoutVerified', 'lastPassedCommit', value_json -> '$.lastPassedCommit',
+      'provisioningJob', CASE WHEN value_json -> '$.provisioningJob' IS NULL THEN NULL
+        ELSE json_object('step', value_json -> '$.provisioningJob.step') END,
+      'runs', json((SELECT json_group_array(json_object('attempts', json((SELECT json_group_array(json_object(
+          'historical', a.value -> '$.historical', 'launchId', a.value -> '$.launchId',
+          'retiredLaunches', a.value -> '$.retiredLaunches'))
+        FROM json_each(r.value, '$.attempts') a)))) FROM json_each(value_json, '$.runs') r))
+      ${texts ? `, 'task', value_json -> '$.task', 'spec', value_json -> '$.spec', 'inputContext', value_json -> '$.inputContext',
+      'stages', json((SELECT json_group_array(json_object('prompt', s.value -> '$.prompt')) FROM json_each(value_json, '$.stages') s))` : ""}
+    ) AS facts
+    FROM state_rows WHERE collection = 'pipelines' ORDER BY row_order, row_key
+  `);
+  try {
+    const rows: unknown[] = [];
+    // One row's facts at a time: no statement result holds every lane at once.
+    for (const row of statement.iterate()) rows.push(parseSqliteJson(row.facts, db));
+    return rows;
+  } finally { statement.finalize(); }
+}
+
 type TaskPipelineMembership = TaskPipelineKey & { row_order: number; taskIds: string[] };
 /** `clock` names the evidence index the membership rows were read under: its
     file and schema, the clock revision they are complete through, and the two
@@ -2689,6 +2730,8 @@ export class SqliteStateCollection<T> {
   }
 
   async recordPipelineTickSelection(work: PipelineTickWork, now: number): Promise<void> {
+    // A priority pick was taken outside the walks; their positions stand.
+    if (work.priority) return;
     await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
       db.query("UPDATE pipeline_tick_cursor SET row_order=?,row_key=? WHERE id=1").run(work.row_order, work.row_key);
       if (work.dirty === 1 || work.due_at <= now) {
@@ -2967,6 +3010,28 @@ export class SqliteStateCollection<T> {
       const record = this.decodeRow(row.value_json);
       if (record === null) throw new Error("cannot verify ownership of an unreadable state row");
       rows.push(project(record));
+    }
+    this.assertReadContext(context);
+    return rows;
+  }
+
+  /** The rows under one key prefix whose top-level `field` is not `excluded`,
+   * streamed and decoded one at a time without warming the list cache. A row
+   * without the field, or with another value, is returned for the caller's
+   * own decoder to judge. */
+  rowsWithFieldNot(keyPrefix: string, field: string, excluded: string): T[] {
+    if (!/^[A-Za-z0-9_]+$/.test(field)) throw new Error(`invalid state row field: ${field}`);
+    const context = this.refreshReadCache();
+    const rows: T[] = [];
+    // The key range keeps the primary-key seek: every key starting with the
+    // prefix sorts below the prefix with its last character advanced.
+    const upper = keyPrefix.slice(0, -1) + String.fromCharCode(keyPrefix.charCodeAt(keyPrefix.length - 1) + 1);
+    for (const row of this.readDb.query<{ value_json: string }, [string, string, string, string]>(
+      `SELECT value_json FROM state_rows WHERE collection=? AND row_key>=? AND row_key<?
+        AND (value_json ->> '$.${field}') IS NOT ? ORDER BY row_order, row_key`,
+    ).iterate(this.options.collection, keyPrefix, upper, excluded)) {
+      const record = this.decodeRow(row.value_json);
+      if (record !== null) rows.push(record);
     }
     this.assertReadContext(context);
     return rows;

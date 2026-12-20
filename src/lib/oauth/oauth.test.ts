@@ -12,7 +12,7 @@ import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore, type TeamStore } from "@/lib/team/store";
 
 import { clientFromMetadataDocument, isMetadataDocumentClientId, isPublicAddress, OAuthClientError, pinnedMetadataFetcher, setMetadataFetcherForTests } from "./clients";
-import { allowedRedirectUri, grantedScope, OBSERVER_CALLS_PER_MINUTE } from "./config";
+import { allowedRedirectUri, grantedScope, matchingRedirectUri, OBSERVER_CALLS_PER_MINUTE } from "./config";
 import {
   authorizationServerMetadata, authorizeGet, authorizePost, protectedResourceMetadata, registerEndpoint, revokeEndpoint, setOAuthClockForTests,
   tokenEndpoint, verifyObserverBearer,
@@ -155,12 +155,12 @@ describe("discovery", () => {
     const resource = await protectedResourceMetadata(request("/.well-known/oauth-protected-resource/api/observer/mcp")).json();
     const server = await authorizationServerMetadata(request("/.well-known/oauth-authorization-server")).json();
     expect(performance.now() - started).toBeLessThan(1000);
-    expect(resource).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["delegatus.read"] });
+    expect(resource).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["delegatus.read", "delegatus.manage"] });
     expect(server).toMatchObject({
       issuer: ORIGIN, authorization_endpoint: `${ORIGIN}/oauth/authorize`, token_endpoint: `${ORIGIN}/oauth/token`,
       registration_endpoint: `${ORIGIN}/oauth/register`, revocation_endpoint: `${ORIGIN}/oauth/revoke`,
       code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
-      client_id_metadata_document_supported: true, scopes_supported: ["delegatus.read", "offline_access"],
+      client_id_metadata_document_supported: true, scopes_supported: ["delegatus.read", "delegatus.manage", "offline_access"],
     });
   });
 
@@ -182,7 +182,7 @@ describe("discovery", () => {
     if (verdict.ok) return;
     expect(verdict.response.status).toBe(401);
     expect(verdict.response.headers.get("www-authenticate"))
-      .toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/observer/mcp", scope="delegatus.read"`);
+      .toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/observer/mcp", scope="delegatus.read delegatus.manage"`);
   });
 });
 
@@ -291,6 +291,50 @@ describe("authorization code flow", () => {
     expect(fetches).toBe(1);
   });
 
+  test("Claude Code's published document: a loopback callback on an ephemeral port completes the flow, the token step stays exact", async () => {
+    /* A copy of the document Claude Code publishes at its client_id, as served on 2026-12-18. */
+    const id = "https://claude.ai/oauth/claude-code-client-metadata";
+    const document = { client_id: id, client_name: "Claude Code", client_uri: "https://claude.ai", redirect_uris: ["http://localhost/callback", "http://127.0.0.1/callback"],
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], application_type: "native", token_endpoint_auth_method: "none" };
+    setMetadataFetcherForTests(async () => JSON.stringify(document));
+    const callback = "http://localhost:53682/callback";
+    const { verifier, challenge } = pkce();
+    const redirect = await consent(member, id, challenge, "allow", { redirect_uri: callback });
+    expect(`${redirect.origin}${redirect.pathname}`).toBe(callback);
+    expect(redirect.searchParams.get("state")).toBe("state-1");
+    const code = redirect.searchParams.get("code")!;
+    /* The code is bound to the exact redirect used at authorize: the same callback on another port is refused, and spends the code. */
+    expect((await exchange(id, code, verifier, { redirect_uri: "http://localhost:53683/callback" })).body).toMatchObject({ error: "invalid_grant" });
+    const again = pkce();
+    const second = await consent(member, id, again.challenge, "allow", { redirect_uri: "http://127.0.0.1:41000/callback" });
+    const issued = await exchange(id, second.searchParams.get("code")!, again.verifier, { redirect_uri: "http://127.0.0.1:41000/callback" });
+    expect(issued.status).toBe(200);
+    expect(bearerStatus(String(issued.body.access_token))).toBe(200);
+
+    for (const refused of ["http://example.com:53682/callback", "http://localhost:53682/oauth/callback", "http://localhost:53682/other", "https://localhost:53682/callback",
+      "http://localhost:53682/callback?x=1", "http://LOCALHOST:53682/callback", "http://[::1]:53682/callback"]) {
+      const page = await authorizeGet(request(`/oauth/authorize?${authorizeQuery(id, challenge, { redirect_uri: refused })}`, { actor: member }));
+      expect(page.status, refused).toBe(400);
+      expect(page.headers.get("location"), refused).toBeNull();
+    }
+    const hosted = await register();
+    const otherPort = await authorizeGet(request(`/oauth/authorize?${authorizeQuery(hosted, challenge, { redirect_uri: "https://claude.ai:8443/api/mcp/auth_callback" })}`, { actor: member }));
+    expect(otherPort.status).toBe(400);
+    expect(otherPort.headers.get("location")).toBeNull();
+  });
+
+  test("redirect matching: https exact, loopback http with scheme, host and path exact on any port", () => {
+    const loopback = ["http://localhost/callback", "http://127.0.0.1/callback"];
+    expect(matchingRedirectUri(loopback, "http://localhost:53682/callback")).toBe("http://localhost/callback");
+    expect(matchingRedirectUri(loopback, "http://127.0.0.1:1/callback")).toBe("http://127.0.0.1/callback");
+    expect(matchingRedirectUri(["http://localhost:6274/oauth/callback"], "http://localhost:9999/oauth/callback")).toBe("http://localhost:6274/oauth/callback");
+    expect(matchingRedirectUri(["http://localhost/callback"], "http://127.0.0.1:53682/callback")).toBeNull();
+    expect(matchingRedirectUri(["http://localhost/callback"], "http://localhost:53682/oauth/callback")).toBeNull();
+    expect(matchingRedirectUri([CLAUDE_CALLBACK], CLAUDE_CALLBACK)).toBe(CLAUDE_CALLBACK);
+    expect(matchingRedirectUri([CLAUDE_CALLBACK], "https://claude.ai:8443/api/mcp/auth_callback")).toBeNull();
+    expect(matchingRedirectUri(["https://claude.ai:8443/api/mcp/auth_callback"], CLAUDE_CALLBACK)).toBeNull();
+  });
+
   test("refusals: wrong verifier spends the code, plain PKCE, foreign redirect, wrong resource, cross-site consent, a stranger's consent form", async () => {
     const clientId = await register();
     const { verifier, challenge } = pkce();
@@ -327,9 +371,10 @@ describe("authorization code flow", () => {
     expect(bearerStatus(access)).toBe(401);
   });
 
-  test("scope: no scope means read, unknown scopes are refused", () => {
+  test("scope: no scope means read, management carries read, unknown scopes are refused", () => {
     expect(grantedScope(undefined)).toBe("delegatus.read");
     expect(grantedScope("offline_access")).toBe("delegatus.read offline_access");
+    expect(grantedScope("delegatus.manage offline_access")).toBe("delegatus.read delegatus.manage offline_access");
     expect(grantedScope("delegatus.read admin")).toBeNull();
   });
 });

@@ -179,7 +179,9 @@ export function discover(root: string, base: string, files: readonly string[], m
   }
   const platform = Bun.YAML.parse(closures.platformText ?? readFileSync(path.join(root, platformWorkflow), "utf8")) as Workflow;
   const bun = Bun.YAML.parse(closures.runtimeText ?? readFileSync(path.join(root, runtimeWorkflow), "utf8")) as Workflow;
-  const runtimeEntries = workflowEntries(jobSource(bun.jobs["bun-runtime"]!));
+  // The hosted runtime verdict is split between a job that needs no build and
+  // the build job; the local gate runs the tests of both.
+  const runtimeEntries = workflowEntries(["runtime-controls", "bun-runtime"].flatMap(name => bun.jobs[name] ? [jobSource(bun.jobs[name])] : []).join("\n"));
   const runtimeChanged = files.some(file => file === "Dockerfile" || file.startsWith("src/runtime-host/") || file.startsWith("bin/"));
   return {
     base, existing, tests, privacySelfTests,

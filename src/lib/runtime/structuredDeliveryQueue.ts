@@ -23,7 +23,7 @@ import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
 import { MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { evidenceAgrees, readEvidence, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
+import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
 import { NATIVE_INJECT_CAPABILITY } from "./codexCapabilityFlags";
 import { hostSupportsCompact, hostSupportsInject, StructuredDispatchDeferredError, StructuredAnswerError, StructuredCompactError, StructuredInjectError, StructuredSendRefusedError } from "./engineHost";
@@ -1002,7 +1002,7 @@ export class StructuredDeliveryQueue {
         caller here treats as a reason to keep waiting — and so is a read that
         could not be made at all, which {@link readSeveredHostReason} keeps
         separate rather than letting it out as a thrown drain pass (#1131). */
-    private readonly severedHostReason: (conversationId: string) => Promise<string | null> = async () => null,
+    private readonly severedHostReason: (conversationId: string) => string | null | Promise<string | null> = () => null,
     /** Refuses historical branch kills during recovery before host resolution. */
     private readonly killRefusal: StructuredKillRefusal = () => null,
     timing: Partial<StructuredDeliveryQueueTiming> = {},
@@ -3451,24 +3451,15 @@ export class StructuredDeliveryQueue {
     throw new StructuredSendRefusedError("stale-turn");
   }
 
-  /**
-   * Whether the evidence says this conversation's turn is severed, when a
-   * control has no host left to resolve (#1281).
-   *
-   * The liveness decision behind it already refuses to answer `severed` from
-   * anything it could not read — that is the whole of what it is for — so a
-   * null here means only "not shown to be severed". The read reaching it can
-   * still fail, though: it goes to the registry snapshot and to a transcript on
-   * disk, and letting that failure out would abort the drain pass for every
-   * other conversation sharing it. Unreadable joins `unknown` on the side that
-   * settles nothing, which is the same answer both this fence and the liveness
-   * decision give the question separately.
-   */
-  private readSeveredHostReason(conversationId: string): Promise<Evidence<string | null>> {
-    return readEvidence(
-      () => this.severedHostReason(conversationId),
-      "structured host liveness evidence is unavailable",
-    );
+  /** Keep a synchronous registry decision in the same turn as settlement. */
+  private readSeveredHostReason(conversationId: string): Evidence<string | null> | Promise<Evidence<string | null>> {
+    const unavailable = "structured host liveness evidence is unavailable";
+    const evidence = readEvidenceSync(() => this.severedHostReason(conversationId), unavailable);
+    if (!evidence.readable) return evidence;
+    const reason = evidence.value;
+    return typeof reason === "string" || reason === null
+      ? { readable: true, value: reason }
+      : readEvidence(() => reason, unavailable);
   }
 
   /** A blocked control may produce no journal or host event of its own. Keep
@@ -4291,7 +4282,8 @@ export class StructuredDeliveryQueue {
          nothing left to answer. Evidence is also all it is: `unknown` and a
          read that could not be made both leave the control held, which is what
          this queue does with every other unreadable fence (#1131). */
-      const severed = await this.readSeveredHostReason(effect.conversationId);
+      const evidence = this.readSeveredHostReason(effect.conversationId);
+      const severed = "readable" in evidence ? evidence : await evidence;
       if (!severed.readable) {
         this.retrySoon();
         return { blocked: true, terminated: false };
@@ -4464,5 +4456,14 @@ function awaitingTurnDetail(effect: DeliveryEffect, host: EngineHost, health: Ho
     : effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind !== "operator"
       ? "only an operator's message joins a running turn without interrupting it"
     : "it starts the next turn";
-  return `waits for ${turn} to end: ${why}; an interrupt ends the turn sooner`;
+  /* A send this host would read at its next tool boundary, had it the
+     capability, also names what keeps the host from it: a stage can stay in
+     one turn for hours, and its sender reads this on the receipt. Waits the
+     route itself explains (an answer, an explicit next turn, a seat inbox, a
+     relay hold) keep their own reason alone. */
+  const hostHold = health.status !== "attention" && !route.seatInbox && !route.relay
+    && effect.kind === "send" && effect.turnId !== null && effect.policy !== "context-or-queue" && !effect.onlyIfIdle
+    && host.sendWaitsForRunningTurn === true && typeof host.midTurnInputUnavailable === "string" && host.midTurnInputUnavailable
+    ? `; ${host.midTurnInputUnavailable}` : "";
+  return `waits for ${turn} to end: ${why}${hostHold}; an interrupt ends the turn sooner`;
 }
