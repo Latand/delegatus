@@ -78,7 +78,8 @@ import { activeDrain, type DrainLease } from "@/lib/selfUpdate/drain";
 import { tryConversationActuation, withConversationActuation } from "@/lib/deliveryActuation";
 import { codexServiceTierRefusal, hiddenAccountsTierRefusal, tierOffers, CodexServiceTierUnavailableError } from "@/lib/accounts/codexServiceTiers";
 import { codexSessionRoots, listCodexAccounts } from "@/lib/accounts/codex";
-import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
+import { antigravitySessionRoots, listAntigravityAccounts } from "@/lib/accounts/antigravity";
+import { isAntigravityTranscriptPath } from "@/lib/scanner/antigravityNative";
 import { accountManager, AccountAuthenticationRequiredError, ProjectAccountRefusedError, resolveProjectSpawnAfterLiveRead } from "@/lib/accounts/manager";
 import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot";
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
@@ -604,7 +605,7 @@ export interface PipelinePorts {
   headCwd(transcriptPath: string): string | null;
   lastMessage(entry: FileEntry): { text: string; ts: number } | null;
   pathForConversation(conversationId: string): string | null;
-  sourcePathAllowed(pathname: string): boolean;
+  sourcePathAllowed(pathname: string, reportEngine?: EffectivePipelineRole["engine"]): boolean;
   conversationIdForPath(pathname: string): string | null;
   /** The seat a live deputy of an orchestrator stands for
       (docs/design/ghost-seat.md §4 rule 3): a lane a deputy creates is the
@@ -3153,7 +3154,18 @@ export function defaultPipelinePorts(
     pathForConversation: (conversationId) => conversationId.startsWith("conversation_")
       ? identityFence().pathForConversation(conversationId as ViewerConversationId)
       : null,
-    sourcePathAllowed: transcriptAllowed,
+    sourcePathAllowed: (pathname, reportEngine) => {
+      if (reportEngine !== "antigravity") return transcriptAllowed(pathname);
+      // Only a stage report may use this extra root. Spawn parent admission
+      // and other source lookups retain their own transcript policy.
+      try {
+        const real = fs.realpathSync(pathname);
+        return fs.statSync(real).isFile() && antigravitySessionRoots().some(root => {
+          try { return isAntigravityTranscriptPath(fs.realpathSync(root), real); }
+          catch { return false; }
+        });
+      } catch { return false; }
+    },
     conversationIdForPath: (pathname) => {
       if (!identityFence().allowsPath(pathname)) return null;
       for (const conversation of registryConversationsForPath(snapshot(), pathname)) {
@@ -3963,7 +3975,7 @@ function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAtte
 
 function reportTurnFinished(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
   return Boolean(attempt.report && durable?.turn === "terminal"
-    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
+    && (durable.terminalAt ?? durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
 }
 
 /** Reports settle only after their turn and outstanding background work end. */
@@ -3975,15 +3987,25 @@ async function settleOnRecordedReport(
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
   const pathname = attempt.agentPath ?? (attempt.conversationId ? ports.pathForConversation(attempt.conversationId) : null)
     ?? receipt?.transcript ?? receipt?.stagedTranscript ?? null;
-  const durable = evidence === undefined && pathname && ports.sourcePathAllowed(pathname)
+  const durable = evidence === undefined && pathname && ports.sourcePathAllowed(pathname, attempt.effectiveRole.engine)
     ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname, attempt.report.at, attemptEvidenceFloor(attempt))
     : evidence;
   const active = attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
     : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null;
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
-  if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
-  if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
+  const finished = reportTurnFinished(attempt, durable);
+  const background = durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
+  if (active !== false && (background || !finished && !(stopped && active !== true))) {
+    // The session projection can be missing or still running after the host
+    // dies. A kill request alone is insufficient evidence of exit.
+    if (attempt.paneId || !attempt.conversationId) return false;
+    const exited = ports.conversationHostExited?.(attempt.conversationId, attempt.launchId);
+    const host = await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true });
+    if (host?.state === "alive") return false;
+    if (host?.state !== "gone" && !(exited && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId))) return false;
+  }
+  if (durable?.snapshot && !stageTurnEvidenceCurrent(durable)) return false;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
