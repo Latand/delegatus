@@ -6204,3 +6204,59 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
 }
+
+/**
+ * The answer timer's folded rows (docs/design/legatus/build-plan.md, slice 6),
+ * read inside the page for the kanban and phone drivers alike: every folded
+ * row under `scope` that carries a timer chip, with its whole title and chip
+ * measured from text ranges against the row, the scope and the visible band
+ * (under the phone's pinned bar when there is one). Self-contained, so
+ * `page.evaluate` can ship it.
+ */
+export function readTimerFoldedRows(scope: string) {
+  const root = document.querySelector<HTMLElement>(scope);
+  const frame = root?.getBoundingClientRect();
+  const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+  const top = Math.max(0, bar?.bottom ?? 0, frame?.top ?? 0);
+  const bottom = Math.min(innerHeight, frame?.bottom ?? innerHeight);
+  const rects = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+  const inside = (rect: DOMRect, box: { left: number; right: number; top: number; bottom: number }) =>
+    rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+  const rows = [...(root?.querySelectorAll<HTMLElement>("[data-decision-row]") ?? [])].filter((row) => row.querySelector("[data-timer-chip]"));
+  return rows.map((row) => {
+    const box = row.getBoundingClientRect();
+    const title = row.querySelector<HTMLElement>("[data-decision-row-title]");
+    const chip = row.querySelector<HTMLElement>("[data-timer-chip]")!;
+    const titleRects = title ? rects(title) : [];
+    const chipRects = rects(chip);
+    const band = { left: frame?.left ?? 0, right: frame?.right ?? innerWidth, top, bottom };
+    return {
+      title: title?.textContent ?? "",
+      chip: chip.textContent?.trim() ?? "",
+      tone: chip.getAttribute("data-timer-chip"),
+      lines: new Set(titleRects.map((rect) => Math.round(rect.top))).size,
+      /* A one-line clamp leaves scrollWidth past clientWidth; an ellipsis is drawn, never in the text. */
+      clipped: Boolean(title && (title.scrollWidth > title.clientWidth + 0.5 || title.scrollHeight > title.clientHeight + 0.5)),
+      titleWhole: titleRects.length > 0 && titleRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      chipWhole: chipRects.length > 0 && chipRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      overlap: titleRects.some((a) => chipRects.some((b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5)),
+      pulsing: getComputedStyle(chip.querySelector("[data-timer-ring]") ?? chip).animationName !== "none",
+    };
+  });
+}
+
+/** Whether every text range of `selector`'s element sits on one line (their vertical
+    centres agree, so a smaller badge on the same line still counts), and inside the viewport. */
+export function readOneLine(selector: string) {
+  const node = document.querySelector<HTMLElement>(selector);
+  if (!node) return null;
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+  const centres = rects.map((rect) => (rect.top + rect.bottom) / 2);
+  return {
+    text: node.textContent?.trim() ?? "",
+    oneLine: rects.length > 0 && Math.max(...centres) - Math.min(...centres) < 3,
+    inView: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+  };
+}
