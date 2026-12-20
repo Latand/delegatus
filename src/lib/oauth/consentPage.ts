@@ -30,6 +30,13 @@ const TEXT = {
     allow: "Allow read access",
     deny: "Deny",
     errorTitle: "This connection request cannot be used",
+    manageAsks: (client: string) => `<strong>${client}</strong> asks to manage ${PRODUCT_NAME} on your behalf.`,
+    manageScopeOwner: "You are the owner, so it will be able to do everything you can do, in every project.",
+    manageScopeMember: "It will be able to do what you can do, only in the projects of your workspaces.",
+    manageItems: ["read the board, Legatus, conversations, events, deployments and pull requests", "create and change tasks, start and steer pipelines, answer forms",
+      "send messages to agents and orchestrators, and use every other Delegatus tool your role allows"],
+    manageWarning: "It will act as you: what it does is recorded under your name and cannot always be undone. Allow only an application you trust.",
+    manageAllow: "Allow it to act for me",
   },
   uk: {
     title: "Підключення застосунку",
@@ -45,6 +52,13 @@ const TEXT = {
     allow: "Дозволити читання",
     deny: "Відмовити",
     errorTitle: "Цей запит на підключення не можна використати",
+    manageAsks: (client: string) => `<strong>${client}</strong> просить керувати ${PRODUCT_NAME} від вашого імені.`,
+    manageScopeOwner: "Ви власник, тож він зможе робити все, що можете ви, в усіх проєктах.",
+    manageScopeMember: "Він зможе робити те, що можете ви, лише в проєктах ваших робочих просторів.",
+    manageItems: ["читати дошку, Legatus, розмови, події, деплої й pull request-и", "створювати й змінювати задачі, запускати й вести конвеєри, відповідати на форми",
+      "надсилати повідомлення агентам і оркестраторам та користуватися всіма іншими інструментами Delegatus, які дозволяє ваша роль"],
+    manageWarning: "Він діятиме як ви: його дії записуються на ваше ім'я, і не все можна скасувати. Дозволяйте лише застосунку, якому довіряєте.",
+    manageAllow: "Дозволити діяти від мого імені",
   },
 } as const;
 
@@ -93,23 +107,30 @@ export interface ConsentView {
   clientHost: string | null;
   redirectTarget: string;
   memberName: string;
+  /** The grant carries `delegatus.manage`: the application will act, not only read. */
+  manage?: boolean;
+  /** The signed-in person is the owner, whose authority is installation-wide. */
+  owner?: boolean;
   fields: Record<string, string>;
 }
 
 export function consentPage(view: ConsentView): string {
   const t = TEXT[view.locale];
   const hidden = Object.entries(view.fields).map(([name, value]) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`).join("");
+  const list = (items: readonly string[]) => `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`;
+  const scope = view.manage
+    ? `<p>${escapeHtml(view.owner ? t.manageScopeOwner : t.manageScopeMember)}</p>${list(t.manageItems)}<p><strong>${escapeHtml(t.manageWarning)}</strong></p>`
+    : `<p>${escapeHtml(t.reads)}</p>${list(t.items)}<p><strong>${escapeHtml(t.never)}</strong></p>`;
   return page(view.locale, t.title, `<h1>${escapeHtml(t.title)}</h1>`
-    + `<p>${t.asks(escapeHtml(view.clientName))}</p>`
+    + `<p>${(view.manage ? t.manageAsks : t.asks)(escapeHtml(view.clientName))}</p>`
     + `<p class="muted">${view.clientHost ? t.verified(escapeHtml(view.clientHost)) : escapeHtml(t.unverified)}</p>`
     + `<p>${t.as(escapeHtml(view.memberName))}</p>`
-    + `<p>${escapeHtml(t.reads)}</p><ul>${t.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
-    + `<p><strong>${escapeHtml(t.never)}</strong></p>`
+    + scope
     + `<p class="muted">${t.redirect(escapeHtml(view.redirectTarget))}</p>`
     + `<p class="muted">${escapeHtml(t.revoke)}</p>`
     + `<form method="post" action="/oauth/authorize">${hidden}<div class="actions">`
     + `<button type="submit" name="decision" value="deny">${escapeHtml(t.deny)}</button>`
-    + `<button type="submit" name="decision" value="allow" class="allow">${escapeHtml(t.allow)}</button></div></form>`);
+    + `<button type="submit" name="decision" value="allow" class="allow">${escapeHtml(view.manage ? t.manageAllow : t.allow)}</button></div></form>`);
 }
 
 export function errorPage(locale: ConsentLocale, message: string): string {
