@@ -327,9 +327,17 @@ then id.
   Overdue and unstarted rows keep their existing versions and credits
   (`reminder:overdue:…` with `overdue-date`/`overdue-sweep`,
   `reminder:task:…`). Waiting rows get `reminder:waiting:<sha256(task id)>`.
-  The waiting key is the task id alone, so a seat that edits a hold does not
-  bring the row back at once; that would turn a hold edit into a new wake,
-  the loop PR #3917 measured.
+  An elapsed hold adds its deadline in milliseconds to this key. Delivering
+  that row credits both keys, so renewing the hold keeps the daily limit
+  while the next expiry can still surface. A delayed pre-expiry row only
+  credits the original key.
+- A task routed directly to the seat occupies one ask line. New decisions
+  arrive immediately. Unresolved decisions share the task page schedule
+  at the configured project interval. Each visible line records its own last
+  delivery to prevent early repeats. Other events cannot reset these clocks.
+  For older delivered lines without a timestamp the last wake provides a
+  one-time upper bound. Fresh outcomes and stalls precede repeat decisions,
+  which precede routine child status.
 - Each wake renders due rows in order, at most **10 rows and 1,800
   characters**; a row that does not fit is left whole for the next page.
 - Each rendered row joins the commit plan's `itemsShown` and `itemLines`

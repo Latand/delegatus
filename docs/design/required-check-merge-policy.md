@@ -26,7 +26,20 @@ alone require a complete rules read before the queue can use the fallback.
 Update the declaration on the target branch before relying on changes to the
 required checks. A lane can proceed after every required check settles green on
 its reviewed head. A missing or invalid declaration blocks with the plan
-restriction. After installing or correcting the file, use `retry-merge`.
+restriction and names the next step: declare the checks in that file on the
+base branch and retry the merge, or merge the PR by hand. A PR with no checks
+at all still needs a check to declare. After installing or correcting the
+file, use `retry-merge`. The first read after `retry-merge` reads the branch
+rules again instead of the cached answer.
+
+## Draft readiness
+
+Lane PRs open as drafts. Each pass marks a draft ready once its exact
+published head has every required check green. It never turns a ready PR back
+into a draft, whoever readied it. A ready PR leaves its draft stop to the merge
+step, which judges it on the same evidence: a changed head, a red or missing
+required check, or an unknown requirement set still blocks the merge. The only
+undo is of the pass's own ready, when the confirming read no longer holds.
 
 After reserving a merge and acquiring any App credential, the queue reads the
 live target and required contexts again. A retarget blocks the merge. A policy

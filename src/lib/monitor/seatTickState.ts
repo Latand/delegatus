@@ -80,7 +80,9 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     ...(raw.urgentLegatus && typeof raw.urgentLegatus === "object"
       && "project" in raw.urgentLegatus && typeof raw.urgentLegatus.project === "string"
       && "conversationId" in raw.urgentLegatus && typeof raw.urgentLegatus.conversationId === "string"
-      ? { urgentLegatus: { project: raw.urgentLegatus.project, conversationId: raw.urgentLegatus.conversationId } } : {}),
+      ? { urgentLegatus: { project: raw.urgentLegatus.project, conversationId: raw.urgentLegatus.conversationId,
+        ...("senderEpoch" in raw.urgentLegatus && typeof raw.urgentLegatus.senderEpoch === "number"
+          && Number.isSafeInteger(raw.urgentLegatus.senderEpoch) ? { senderEpoch: raw.urgentLegatus.senderEpoch } : {}) } } : {}),
     ...(raw.diskPressure && typeof raw.diskPressure === "object" && "episode" in raw.diskPressure && "version" in raw.diskPressure && typeof raw.diskPressure.episode === "string" && typeof raw.diskPressure.version === "string" ? { diskPressure: { episode: raw.diskPressure.episode, version: raw.diskPressure.version } } : {}),
     ...(isoOrNull(raw.deployResumeThrough) ? { deployResumeThrough: isoOrNull(raw.deployResumeThrough)! } : {}),
     ...(raw.catchUp && typeof raw.catchUp === "object" && typeof (raw.catchUp as Record<string, unknown>).key === "string"

@@ -11,6 +11,10 @@ import { dependencyPayloadScan } from "./dependencyPayloadScan";
 const CACHE_VERSION = "v4";
 const BUDGET_MS = 180_000;
 const VALIDATION_RETRY_MS = 100;
+/** A worktree's earlier private `node_modules` is moved aside when the shared
+ * link replaces it, so an in-flight command keeps a complete tree. A day
+ * later nothing still runs from it, and the store removes it. */
+export const PRESERVED_DEPENDENCIES_MS = 24 * 60 * 60_000;
 const CONFIG = ["package.json", "bun.lock", "bun.lockb", ".npmrc", "bunfig.toml"];
 type CliLink = { file: string; target: string };
 
@@ -179,6 +183,30 @@ async function statBigInt(filename: string): Promise<BigIntStats | undefined> {
 
 function entryNow(filename: string): BigIntStats | undefined {
   return filesystem.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+}
+
+/** Removes earlier `preserved-*` trees older than a day: an owned directory
+ * that holds nothing but the moved `node_modules`. Anything else in it, or a
+ * link in its place, is left for inspection. Returns how many were removed. */
+export async function prunePreservedDependencies(cache: string, now: number, check: () => void): Promise<number> {
+  let removed = 0;
+  let names: string[];
+  try { names = await fs.readdir(cache); } catch { return 0; }
+  for (const name of names.filter(name => /^preserved-[A-Za-z0-9]{6}$/.test(name)).sort()) {
+    check();
+    const directory = path.join(cache, name);
+    const entry = await stat(directory);
+    if (!entry?.isDirectory() || now - entry.mtimeMs < PRESERVED_DEPENDENCIES_MS) continue;
+    const contents = await fs.readdir(directory);
+    if (contents.some(child => child !== "node_modules")) continue;
+    const modules = path.join(directory, "node_modules");
+    if (contents.length && !(await stat(modules))?.isDirectory()) continue;
+    await dependencyPermissions(modules, true, check);
+    check();
+    await fs.rm(directory, { recursive: true });
+    removed++;
+  }
+  return removed;
 }
 
 /** Only owned install trees reach this walker. Never follow package symlinks. */
@@ -802,6 +830,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
           if (!sealed?.isFile() || JSON.parse(await fs.readFile(oldGraph.receipt, "utf8")).key !== name) continue;
           unused.push({ directory: oldGraph.target, used: sealed.mtimeMs });
         }
+        await prunePreservedDependencies(cache, Date.now(), assertWriter);
         unused.sort((a, b) => b.used - a.used || a.directory.localeCompare(b.directory));
         for (const old of unused.slice(3)) {
           await options.beforeEffect?.("prune-cache");
@@ -955,6 +984,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
         const destination = readlinkSync(link);
         if (previous && !previous.isSymbolicLink()) {
           assertWriter();
+          await prunePreservedDependencies(cache, Date.now(), assertWriter);
           preserved = await fs.mkdtemp(path.join(cache, "preserved-"));
         }
         assertWriter();

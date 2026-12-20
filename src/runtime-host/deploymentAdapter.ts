@@ -29,7 +29,7 @@ import { MAX_REHEARSAL_ATTEMPTS } from "./candidatePerformanceMetrics";
 import { candidatePerformanceDetail, candidatePerformanceEvidence, type CandidatePerformanceEvidence } from "./candidatePerformance";
 import { adapterFailureReason } from "./deploymentFailureReport";
 import { candidateLogExcerpt } from "./deploymentHealth";
-import { PROMOTE_ACTION_TIMEOUT_MS, ROLLBACK_ACTION_TIMEOUT_MS } from "./deploymentHotState";
+import { HANDOFF_BLOCKING_MARKERS, HANDOFF_PHASE_MAX_LENGTH, PROMOTE_ACTION_TIMEOUT_MS, ROLLBACK_ACTION_TIMEOUT_MS } from "./deploymentHotState";
 import type { McpHealthProbeAdmissions } from "./mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
@@ -150,11 +150,12 @@ function clearProcessRecord(filename: string, expected?: AdapterProcessRecord): 
 function readAdapterPhase(filename: string, action: AdapterAction): string | null {
   try {
     const value = JSON.parse(fs.readFileSync(filename, "utf8")) as Partial<AdapterPhaseRecord>;
-    return value.action === action
-      && typeof value.phase === "string"
-      && /^[A-Za-z0-9 -]{1,160}$/.test(value.phase)
-      ? value.phase
-      : null;
+    if (value.action !== action || typeof value.phase !== "string") return null;
+    const phase = value.phase;
+    if (/^[A-Za-z0-9 -]{1,160}$/.test(phase)) return phase;
+    return action === "verify-promoted" && phase.length <= HANDOFF_PHASE_MAX_LENGTH
+      && phase.startsWith("waiting for live-work handoff - adopted ") && phase.includes(HANDOFF_BLOCKING_MARKERS)
+      && /^[A-Za-z0-9:_ -]+$/.test(phase) ? phase : null;
   } catch {
     return null;
   }
@@ -693,8 +694,9 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
       const phaseLog = setInterval(() => {
         const phase = readAdapterPhase(phaseFile, action);
         if (phase === null) return;
-        if (ceilingMs !== null && !seenPhases.has(phase)) {
-          seenPhases.add(phase);
+        const progress = phase.split(HANDOFF_BLOCKING_MARKERS, 1)[0]!;
+        if (ceilingMs !== null && !seenPhases.has(progress)) {
+          seenPhases.add(progress);
           armDeadline();
         }
         if (phase === reportedPhase) return;

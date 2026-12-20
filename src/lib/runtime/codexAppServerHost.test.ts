@@ -109,7 +109,10 @@ test("memory source table reaches fresh and adopted Codex argv and thread overri
 
 let metadataState: string;
 installCodexHostFixture(directory => { metadataState = directory; });
-const DENIED_FEATURE_ARGS = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"', "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false", "-c", "features.future_worker=false", "-c", "features.collab=false", "-c", "features.plugins=false"];
+const DENIED_FEATURE_ARGS = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"', "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false", "-c", "features.collab=false", "-c", "features.plugins=false"];
+/* A reported feature the policy turns off goes to `app-server --disable`:
+   Codex 0.178.0 refuses `-c features.<name>` for some listed features. */
+const APP_SERVER_ARGS = ["app-server", "--disable", "future_worker", "--enable", "realtime_conversation"];
 
 function deliveryDedup(operationId: string): string {
   return createHash("sha256").update(operationId).digest("hex");
@@ -119,6 +122,9 @@ test.each([
   { version: "0.173.0", format: undefined },
   { version: "0.174.0", format: undefined },
   { version: "0.174.0", format: "structuredContent" },
+  { version: "0.175.0", format: "structuredContent" },
+  { version: "0.177.1", format: "structuredContent" },
+  { version: "0.178.0", format: "structuredContent" },
 ])("a native gate callback uses the offered result format without operator attention (%j)", async ({ version, format }) => {
   const server = new FakeAppServer("gate-wait-thread");
   server.autoResolveServerRequests = false;
@@ -358,7 +364,7 @@ test("negotiates provider and per-model capabilities independently of userAgent"
   } finally { await host.release(); }
 });
 
-test.each(["0.162.7", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1", "0.173.0", "0.174.0"])("compatible CLI %s reaches thread/start and turn/start under its reviewed pin", async version => {
+test.each(["0.162.7", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1", "0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0"])("compatible CLI %s reaches thread/start and turn/start under its reviewed pin", async version => {
   // Exact pins load their own schema; other CLIs stand on a newer real schema above their pin.
   const unpinned: Record<string, { pin: string; schema: string }> = { "0.162.7": { pin: "0.162.1", schema: "0.163.0" }, "0.172.1": { pin: "0.172.0", schema: "0.172.0" } };
   const pin = unpinned[version]?.pin ?? version;
@@ -410,7 +416,7 @@ test("a self-updated CLI with a breaking schema is refused before spawning", asy
     cwd: "/repo", readProtocolVersion: () => "0.162.8", eventStore: new MemoryEventStore(),
     spawnProcess: (...args) => { spawned = true; return fakeSpawn(server)(...args); },
     generateProtocolSchemas: async () => ({ stable: '{"definitions":{}}', experimental: '{"definitions":{}}' }),
-  })).rejects.toThrow("CLI 0.162.8; Supported: 0.174.0, 0.173.0, 0.172.0; cause: not an additive extension of pin 0.162.1");
+  })).rejects.toThrow("CLI 0.162.8; Supported: 0.178.0, 0.177.1, 0.175.0; cause: not an additive extension of pin 0.162.1");
   expect(spawned).toBe(false);
 });
 
@@ -606,8 +612,12 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
         expect(config).not.toHaveProperty("approvals_reviewer");
         expect(params).not.toHaveProperty("approvalsReviewer");
       }
+      /* multi_agent_v2 stays a `-c` key; any other reported feature is
+         disabled after the subcommand, which Codex 0.178.0 still accepts. */
+      expect(captured.args?.includes("features.multi_agent_v2=false")).toBe(!allowed);
+      const disabled = captured.args?.some((arg, index) => arg === "--disable" && captured.args?.[index + 1] === "future_worker");
+      expect(disabled).toBe(!allowed);
       for (const feature of ["multi_agent_v2", "future_worker"]) {
-        expect(captured.args?.includes(`features.${feature}=false`)).toBe(!allowed);
         if (!allowed) expect(config).toMatchObject({ features: { [feature]: false } });
       }
     } finally { await host.release(); }
@@ -1017,7 +1027,7 @@ describe("CodexAppServerHost", () => {
       spawnProcess: fakeSpawn(server, captured),
     });
 
-    expect(captured.args).toEqual([...DENIED_FEATURE_ARGS, ...codexProcessCleanupArgs(), "app-server", "--enable", "realtime_conversation"]);
+    expect(captured.args).toEqual([...DENIED_FEATURE_ARGS, ...codexProcessCleanupArgs(), ...APP_SERVER_ARGS]);
     expect(server.requests.find((request) => request.method === "thread/start")?.params).toMatchObject({
       config: {
         mcp_servers: {
@@ -1053,7 +1063,7 @@ describe("CodexAppServerHost", () => {
         ...codexProcessCleanupArgs(),
         "-c", `default_permissions=${JSON.stringify(permissionProfile)}`,
         "-c", permissionProfileConfig,
-        "app-server", "--enable", "realtime_conversation",
+        ...APP_SERVER_ARGS,
       ]);
       expect(captured.options?.env?.GH_CONFIG_DIR).toBe("/shared/config/gh");
       const method = threadId ? "thread/resume" : "thread/start";
@@ -2505,9 +2515,7 @@ describe("CodexAppServerHost", () => {
       ...codexProcessCleanupArgs(codexHome),
       "-c",
       "cli_auth_credentials_store=file",
-      "app-server",
-      "--enable",
-      "realtime_conversation",
+      ...APP_SERVER_ARGS,
     ]);
     expect(captured.options?.env?.CODEX_HOME).toBe(codexHome);
     expect(captured.options?.detached).toBeTrue();

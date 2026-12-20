@@ -8,6 +8,7 @@ type FileScannerWorkerRequest = {
   type: "scan";
   options: Omit<FileScanOptions, "onResourceSnapshot">;
   lockWaitMs?: number;
+  resource?: boolean;
 };
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -37,7 +38,7 @@ async function run(value: unknown): Promise<void> {
   });
   const snapshot = await listFilesWithProjectCatalog(undefined, {
     ...request.options,
-    onResourceSnapshot: (resource) => send("resource", resource),
+    onResourceSnapshot: request.resource === false ? undefined : (resource) => send("resource", resource),
   });
   send("complete", snapshot);
 }

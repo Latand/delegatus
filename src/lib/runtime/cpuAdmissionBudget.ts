@@ -13,7 +13,9 @@ export const CPU_WAIT_UNKNOWN_RECOVERY_MS = 10 * 60_000;
 /** Each bounded ancestor owns a private wait ledger; nested gates report to
  * all of them. Concurrent intervals count once, and cancellation stays live. */
 export function cpuWaitBudget(env: NodeJS.ProcessEnv) {
-  const root = path.dirname(cpuAdmissionFile());
+  const queueEnv = Object.hasOwn(env, "LLV_GATE_LOCK_DIR")
+    ? { ...process.env, LLV_GATE_LOCK_DIR: env.LLV_GATE_LOCK_DIR } : process.env;
+  const root = path.dirname(cpuAdmissionFile(undefined, queueEnv));
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(root, "budget-"));
   fs.chmodSync(dir, 0o700);
