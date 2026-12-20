@@ -1257,9 +1257,12 @@ export type PipelineCloseTeardown = {
     every host confirmed gone, no close waits on a spawn, and no delivery is in
     flight. A completed or closed pipeline that fails this still owns its
     checkout. */
-export function pipelineActivitySettled(
-  pipeline: Pick<Pipeline, "closeTeardown" | "closeReport" | "activationCloseRequested" | "delivery">,
-): boolean {
+export function pipelineActivitySettled(pipeline: {
+  closeTeardown?: Pick<PipelineCloseTeardown, "phase"> | null;
+  closeReport?: Pick<PipelineCloseReport, "stillRunning" | "unconfirmed"> | null;
+  activationCloseRequested?: boolean | null;
+  delivery?: { active?: boolean | null; operation?: { state?: string | null } | null } | null;
+}): boolean {
   if (pipeline.closeTeardown && (pipeline.closeTeardown.phase !== "settled" || pipeline.closeReport?.stillRunning.length || pipeline.closeReport?.unconfirmed.length)) return false;
   if (pipeline.activationCloseRequested) return false;
   if (pipeline.delivery?.active || pipeline.delivery?.operation?.state === "running") return false;
@@ -1503,6 +1506,8 @@ export type PipelineMerge = {
   /** A proactive write began without a terminal forge receipt. Only receipt
       reconciliation, never a repeated write, may advance it automatically. */
   effectUncertain?: boolean;
+  /** A definitive author refusal leaves one retry without the override. */
+  authorRetry?: { repository: string; prNumber: number; head: string; attempt: number };
   /** Enrolled when this release automatically lands the PR. */
   postMergeWatch?: boolean;
   /** Required main checks passed on this exact merge commit. */

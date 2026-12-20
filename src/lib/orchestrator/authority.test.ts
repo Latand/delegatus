@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { authorizedManagerSeats, deputyPrincipal, type DeputyPrincipalSources, type ManagerAuthoritySources, type ManagerConversationFacts } from "./authority";
+import { authorizedManagerSeats, deputyPrincipal, rotationPredecessorsOf, rotationSuccessorOf, type DeputyPrincipalSources, type ManagerAuthoritySources, type ManagerConversationFacts, type RotationRecord } from "./authority";
 import type { OrchestratorDeputy } from "./deputies";
 import type { OrchestratorRevocation, OrchestratorSeat } from "./seats";
 
@@ -269,5 +269,55 @@ describe("deputyPrincipal", () => {
     expect(deputyPrincipal("conversation_ghost", principalSources({ revocations: () => [revoked] }))).toBeNull();
     const older: OrchestratorRevocation = { ...revoked, seatEpoch: 6 };
     expect(deputyPrincipal("conversation_ghost", principalSources({ revocations: () => [older] }))).not.toBeNull();
+  });
+});
+
+describe("rotation successor (16.12: a successor seat inherits its predecessor's unconfirmed deliveries)", () => {
+  const LEGATUS = "legatus:fixture";
+  const revocation = (conversationId: string, seatEpoch: number, successorConversationId: string | null, project = LEGATUS): OrchestratorRevocation =>
+    ({ project, conversationId, seatEpoch, revokedAt: `2026-12-${String(10 + seatEpoch).padStart(2, "0")}T00:00:00.000Z`, successorConversationId });
+  const record = (revocations: OrchestratorRevocation[], active: Record<string, string>, extra: Partial<RotationRecord> = {}): RotationRecord => ({
+    revocations,
+    activeSeat: project => active[project] ? { conversationId: active[project]! } : null,
+    revoked: new Set(revocations.map(entry => entry.conversationId).filter(id => !Object.values(active).includes(id))),
+    ...extra,
+  });
+
+  test("the chain follows each rotation to the project's designated seat", () => {
+    const chain = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_c")],
+      { [LEGATUS]: "conversation_c" });
+    expect(rotationSuccessorOf("conversation_a", chain)).toEqual({ conversationId: "conversation_c", project: LEGATUS });
+    expect(rotationSuccessorOf("conversation_b", chain)).toEqual({ conversationId: "conversation_c", project: LEGATUS });
+    expect(rotationPredecessorsOf({ conversationId: "conversation_c", project: LEGATUS }, chain)).toEqual(["conversation_a", "conversation_b"]);
+  });
+
+  test("the record decides; a conversation no rotation ended or that holds a seat again inherits nothing", () => {
+    const chain = record([revocation("conversation_a", 1, "conversation_b")], { [LEGATUS]: "conversation_b", other: "conversation_x" });
+    expect(rotationSuccessorOf("conversation_x", chain)).toBeNull();
+    expect(rotationSuccessorOf("conversation_b", chain)).toBeNull();
+    const redesignated = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_a")],
+      { [LEGATUS]: "conversation_a" });
+    expect(rotationSuccessorOf("conversation_a", redesignated)).toBeNull();
+    expect(rotationSuccessorOf("conversation_b", redesignated)).toEqual({ conversationId: "conversation_a", project: LEGATUS });
+  });
+
+  test("a chain that crosses into another project, loops, or ends at no seat names no successor", () => {
+    const crossing = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_c", "elsewhere")],
+      { [LEGATUS]: "conversation_c", elsewhere: "conversation_c" });
+    expect(rotationSuccessorOf("conversation_a", crossing)).toBeNull();
+    expect(rotationPredecessorsOf({ conversationId: "conversation_c", project: LEGATUS }, crossing)).toEqual([]);
+    const loop = record([revocation("conversation_a", 1, "conversation_b"), revocation("conversation_b", 2, "conversation_a")], {});
+    expect(rotationSuccessorOf("conversation_a", loop)).toBeNull();
+    const vacant = record([revocation("conversation_a", 1, "conversation_b")], {});
+    expect(rotationSuccessorOf("conversation_a", vacant)).toBeNull();
+    const unrecorded = record([revocation("conversation_a", 1, null)], { [LEGATUS]: "conversation_b" });
+    expect(rotationSuccessorOf("conversation_a", unrecorded)).toBeNull();
+  });
+
+  test("aliases resolve on both sides of the chain", () => {
+    const aliases: Record<string, string> = { conversation_old_b: "conversation_b" };
+    const resolve = (id: string) => aliases[id] ?? id;
+    const chain = record([revocation("conversation_a", 1, "conversation_old_b")], { [LEGATUS]: "conversation_b" }, { resolve });
+    expect(rotationSuccessorOf("conversation_a", chain)).toEqual({ conversationId: "conversation_b", project: LEGATUS });
   });
 });

@@ -5,7 +5,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 /* #1664 against the real journal, the real agent registry and (when a Codex
@@ -33,6 +33,7 @@ const { NativeCodexQueue } = await import("./nativeCodexQueue");
 const { CodexAppServerHost } = await import("./codexAppServerHost");
 const { FileRuntimeEventStore } = await import("./eventStore");
 const { parseRuntimeCommand } = await import("./commands");
+const { setCodexFeatureReaderForTest } = await import("@/lib/agent/codexSpawnPolicy");
 type AgentRegistryType = import("@/lib/agent/registry").AgentRegistry;
 type RuntimeJournalType = import("@/runtime-host/journal").RuntimeJournal;
 type RuntimeHostClient = import("./client").RuntimeHostClient;
@@ -42,6 +43,13 @@ type NativeQueueRecord = import("./nativeQueueContracts").NativeQueueRecord;
 type NativeQueueProof = import("./nativeQueueContracts").NativeQueueProof;
 type NativeQueuedSubmission = import("./nativeCodexQueue").NativeQueuedSubmission;
 type ViewerConversationId = `conversation_${string}`;
+
+/* The real interpreter refuses `app-server --disable` for a feature it does
+   not report, so its launches read its own inventory, never the preload's
+   fake one (codexSpawnPolicyTestFixtures.ts). */
+let restoreFeatureReader = () => {};
+beforeEach(() => { restoreFeatureReader = setCodexFeatureReaderForTest(undefined); });
+afterEach(() => restoreFeatureReader());
 
 afterAll(() => {
   for (const [name, value] of Object.entries(ambientEnvironment)) {

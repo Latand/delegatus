@@ -26,3 +26,5 @@ parentPort?.on("message", (message: unknown) => {
     }),
   );
 });
+// The thread can be online before this bundle's async imports have settled.
+parentPort?.postMessage({ type: "seat-tick-journal-ready" });

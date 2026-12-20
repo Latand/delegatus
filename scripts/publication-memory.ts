@@ -34,7 +34,10 @@ export function publicationHeadroom(env: Partial<NodeJS.ProcessEnv> = process.en
     const root = path.resolve(env.LLV_GATE_CGROUP_ROOT ?? "/sys/fs/cgroup");
     const member = /^0::(\/[^\n]*)$/m.exec(read(env.LLV_GATE_CGROUP_FILE ?? path.join(proc, "self/cgroup")) ?? "")?.[1] ?? "/";
     // A leaf may be unlimited while an ancestor has the effective limit.
-    for (let group = path.join(root, path.posix.resolve(member)); ; group = path.dirname(group)) {
+    // A process at its cgroup namespace's root (a container job) reads `0::/`,
+    // and path.join kept its trailing slash, so the walk never met `root` and
+    // spun on `/memory.max`. A resolved path always reaches `root` and stops.
+    for (let group = path.resolve(root, `.${path.posix.resolve(member)}`); ; group = path.dirname(group)) {
       const max = read(path.join(group, "memory.max"));
       if (max !== undefined && max !== "max") {
         const current = read(path.join(group, "memory.current"));
