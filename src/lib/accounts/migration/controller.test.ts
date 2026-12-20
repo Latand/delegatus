@@ -187,16 +187,21 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
   }
 });
 
-test("quota worker reaches its timer without preparing a full registry snapshot", async () => {
-  const registry = new AgentRegistry(path.join(stateDir, "quota-startup-keyed.json"));
+// The quota sidecar inherits the Viewer's environment, including the switch
+// that turns automatic account migration off; it polls either way.
+test.each([undefined, "1"])("quota worker reaches its timer without preparing a full registry snapshot (migration switched off: %s)", async disabled => {
+  const registry = new AgentRegistry(path.join(stateDir, `quota-startup-keyed-${disabled ?? "on"}.json`));
   const globals = globalThis as unknown as Record<string, unknown>;
   const previousStop = globals.__llvAccountQuotaStopPolling;
   const previousWorker = process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER;
+  const previousDisabled = process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
   const prepare = spyOn(registry, "prepareReadOnlySnapshot");
   setAgentRegistryForTests(registry);
   try {
     delete globals.__llvAccountQuotaStopPolling;
     process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER = "1";
+    if (disabled === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = disabled;
     await startAccountMigrationController();
     expect(prepare).not.toHaveBeenCalled();
     expect(typeof globals.__llvAccountQuotaStopPolling).toBe("function");
@@ -206,6 +211,8 @@ test("quota worker reaches its timer without preparing a full registry snapshot"
     else globals.__llvAccountQuotaStopPolling = previousStop;
     if (previousWorker === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER;
     else process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER = previousWorker;
+    if (previousDisabled === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = previousDisabled;
     setAgentRegistryForTests(null);
     registry.close();
   }
