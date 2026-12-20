@@ -4052,11 +4052,24 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     if (rejectRetiredSend(outboxId)) return;
     const originalKey = deliveryAttemptKey(idempotencyKey.current, retry?.clientMessageId);
     const knownPayload = payloadRows.find(row => row.ref.key === originalKey);
+    /* The queued row itself says how many pictures and files the message has.
+       This mount's memory and its payload rows may know nothing of them: the
+       composer that prepared the row can have been remounted, or another mount
+       of the same conversation can take the row from the shared queue. Reading
+       only those sent the words alone under the message's own key and left the
+       pictures on a bubble that would never be delivered (incident 2026-12-19). */
+    const queuedRow = outboxId ? readOutbox(cardId).find((entry) => entry.id === outboxId) : undefined;
+    const recordedImages = queuedRow?.images ?? 0;
+    const recordedFiles = queuedRow?.files ?? 0;
     let durable: RestoredComposerSubmission | null = null;
-    if (knownPayload || (outboxId && ((outboxImages.current.get(outboxId)?.length ?? 0) + (outboxFiles.current.get(outboxId)?.length ?? 0) > 0))) {
+    if (knownPayload || recordedImages + recordedFiles > 0
+      || (outboxId && ((outboxImages.current.get(outboxId)?.length ?? 0) + (outboxFiles.current.get(outboxId)?.length ?? 0) > 0))) {
       try {
         durable = await composerSubmissionPayloads.restore(knownPayload?.ref ?? { conversationId: cardId, key: originalKey });
         if (!durable?.envelope) throw new Error("Original envelope unavailable");
+        if (durable.submission.images.length < recordedImages || durable.submission.files.length < recordedFiles) {
+          throw new Error("Original attachments unavailable");
+        }
       } catch {
         if (outboxId) updateOutbox(cardId, outboxId, { state: "failed", originalOperationOnly: true, error: t("composer.payloadCorrupt") });
         setStatus({ kind: "err", text: t("composer.payloadCorrupt") });
