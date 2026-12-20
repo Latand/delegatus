@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 export interface DurableWriteOptions {
@@ -20,6 +21,27 @@ export interface DurableWriteOptions {
 export function writeJsonDurably(target: string, value: unknown, options: DurableWriteOptions = {}): void {
   const space = options.space ?? 2;
   writeTextDurably(target, `${space > 0 ? JSON.stringify(value, null, space) : JSON.stringify(value)}\n`);
+}
+
+/** Flush the temporary file off-loop, then check authority immediately before
+ * publishing its name. The caller serializes competing writers. */
+export async function writeJsonDurablyIfCurrent(target: string, value: unknown, current: () => boolean,
+  flush = (file: FileHandle) => file.sync()) {
+  const temp = target + "." + crypto.randomUUID() + ".tmp";
+  const handle = await fs.promises.open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify(value) + "\n");
+      await flush(handle);
+    } finally { await handle.close(); }
+    if (!current()) return false;
+    fs.renameSync(temp, target);
+    if (process.platform !== "win32") {
+      const directory = await fs.promises.open(path.dirname(target), "r");
+      try { await directory.sync(); } finally { await directory.close(); }
+    }
+    return true;
+  } finally { await fs.promises.rm(temp, { force: true }); }
 }
 
 /** fsync one file by path, for a writer that owns its own temp-and-rename steps.

@@ -3,14 +3,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { statePath } from "@/lib/configDir";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOpenTasksForRetention } from "@/lib/tasks/store";
 import type { TemporaryDataAuthority } from "@/lib/runtime/temporaryDataRetention";
 import type { TemporaryDataCandidate } from "@/lib/runtime/temporaryDataStore";
 import type { BoardTask } from "@/lib/tasks/types";
 
 const taskText = new WeakMap<BoardTask, string>();
 
-function resolveReferencedPath(input: string): string {
+export function resolveReferencedPath(input: string): string {
   const root = path.parse(input).root;
   if (!path.isAbsolute(input)) throw new Error("task evidence path must be absolute");
   const pending = input.slice(root.length).split(path.sep).filter(Boolean);
@@ -31,7 +31,7 @@ function resolveReferencedPath(input: string): string {
   return current;
 }
 
-function evidenceTargets(body: string): string[] {
+export function evidenceTargets(body: string): string[] {
   const values = new Set<string>();
   for (const match of body.matchAll(/file:\/\/[^\s<>"')\]]+/g)) {
     try {
@@ -60,7 +60,7 @@ export function openTaskReferencesEvidence(row: TemporaryDataCandidate, authorit
   const laneIds = authority.pipelineIds ?? [];
   const linked = new Set(laneIds.flatMap(id => pipelineRecordReader(id).read()?.taskIds ?? []));
   const evidenceOwner = path.basename(path.dirname(row.directory));
-  return loadTasksForList(statePath("tasks.json")).some(task => {
+  return loadOpenTasksForRetention(statePath("tasks.json")).some(task => {
     if (task.status === "done") return false;
     if (linked.has(task.id) || row.kind === "agent-evidence" && task.assignments.some(assignment => assignment.launchId === row.owner)) return true;
     let body = taskText.get(task);

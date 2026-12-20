@@ -6,9 +6,13 @@ import os from "node:os";
 import path from "node:path";
 
 import { procBackend } from "@/lib/proc";
+import { descendantPids } from "@/lib/proc/memory";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 import { AgentInstaller, downloadScript, InstallCanceled, InstallError, type AgentInstallPorts, type InstallJobRecord } from "./job";
 import { installFixturePorts, scriptSources, VIEWER_ONLY, type InstallFixtureClock } from "./job.fixture";
+import { signalRecordedGroup } from "./runner";
 import type { InstallJobView } from "./sources";
 
 /* The job against a stub server on a port the system assigns. Every home is a fresh folder under the temp root, and no
@@ -32,7 +36,7 @@ echo "started"
 while [ ! -e "$HOME/go" ]; do sleep 0.05; done
 kill $! 2>/dev/null
 mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\\necho "2.1.332 (Claude Code)"\\n' > "$HOME/.local/bin/claude"
+printf '#!/bin/sh\\necho "2.1.334 (Claude Code)"\\n' > "$HOME/.local/bin/claude"
 chmod +x "$HOME/.local/bin/claude"
 `;
 
@@ -53,22 +57,56 @@ function work(routes: Record<string, Served>, overrides: Partial<AgentInstallPor
   const clock: InstallFixtureClock = { now: 1_700_000_000_000 };
   const ports = installFixturePorts(root, base, clock, overrides);
   const installer = new AgentInstaller(ports);
-  /* Only what this test started is stopped: the pids its own installer script wrote down, each checked before the signal. */
-  cleanups.push(async () => {
+  /* Only what this test started is stopped: each pid its own installer script writes down is recorded with its
+     start identity as soon as it appears, and only that recorded identity is ever signalled. The runner leaves a
+     guard in each installer's group, which outlives a leader that was ended alone by up to a second, so every
+     process descending from a leader recorded alive is recorded as well, and each recorded group is ended whole. */
+  const reported = new Map<number, ProcessIdentity>();
+  const leaders: ProcessIdentity[] = [];
+  const members = new Map<string, ProcessIdentity>();
+  const recordReported = () => {
     for (const name of ["leader.pid", "child.pid"]) {
       const pid = pidAt(path.join(ports.home, name));
-      if (pid && running(pid)) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+      if (!pid || reported.has(pid)) continue;
+      const identity = captureProcessIdentity(pid);
+      reported.set(pid, identity);
+      if (name === "leader.pid") leaders.push(identity);
     }
-    await server.stop(true);
-    fs.rmSync(root, { recursive: true, force: true });
+    const live = leaders.filter((leader) => identityRuns(leader));
+    if (!live.length) return;
+    const parents = procBackend.ppidMap();
+    for (const leader of live) {
+      for (const pid of descendantPids(leader.pid, parents)) {
+        const identity = captureProcessIdentity(pid);
+        /* Recorded only while the leader that started it still runs, so the edge is the installer's own. */
+        if (identity.startIdentity && identityRuns(leader)) members.set(`${pid}:${identity.startIdentity}`, identity);
+      }
+    }
+  };
+  const recording = setInterval(recordReported, 20);
+  const reportedIdentity = (pid: number) => { recordReported(); return reported.get(pid); };
+  cleanups.push(async () => {
+    clearInterval(recording);
+    recordReported();
+    try {
+      for (const leader of leaders) signalRecordedGroup(leader, "SIGKILL");
+      const owned = [...reported.values(), ...members.values()];
+      for (const identity of owned) signalFixtureIdentity(identity, "SIGKILL");
+      await until(() => !owned.some((identity) => identityRuns(identity)), "the recorded installer processes to end", 5_000);
+    } finally {
+      await server.stop(true);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
   const record = (operationId: string) => JSON.parse(fs.readFileSync(path.join(ports.directory, operationId, "job.json"), "utf8")) as InstallJobRecord;
   const settle = async (view: InstallJobView) => { await installer.settled(view.operationId); return installer.get(view.operationId, true)!; };
-  return { root, base, clock, ports, installer, requests, record, settle, home: ports.home };
+  return { root, base, clock, ports, installer, requests, record, settle, reportedIdentity, home: ports.home };
 }
 
 const pidAt = (file: string): number | null => { try { return Number(fs.readFileSync(file, "utf8").trim()) || null; } catch { return null; } };
 const running = (pid: number) => procBackend.pidAlive(pid) && !procBackend.processExited(pid);
+/* A recorded process still runs: the same start identity, and not yet a zombie. */
+const identityRuns = (identity: ProcessIdentity) => processIdentityStatus(identity) === "alive" && !procBackend.processExited(identity.pid);
 async function until(condition: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!condition()) {
@@ -79,13 +117,14 @@ async function until(condition: () => boolean, what: string, timeoutMs = 10_000)
 /* A process the job never started, in its own group: a stop that reached further than the job's own group would end it. */
 function bystander(): ChildProcess {
   const child = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
-  cleanups.push(() => { child.kill("SIGKILL"); });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  cleanups.push(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; });
   return child;
 }
 
 describe("the install job", () => {
   test("downloads the script to its own folder, records its path and SHA-256, runs it and finds the program", async () => {
-    const script = VERSIONED("claude", "2.1.332 (Claude Code)");
+    const script = VERSIONED("claude", "2.1.334 (Claude Code)");
     const { installer, record, settle, requests, ports, home, clock } = work({ "/claude/install.sh": { body: script } });
     const started = installer.start("claude");
     expect(started).toMatchObject({ operationId: "operation-0001", program: "claude", state: "running", step: "download", elapsedMs: 0, failure: null });
@@ -99,7 +138,7 @@ describe("the install job", () => {
     /* The file on record is the file that ran. */
     expect(fs.readFileSync(file, "utf8")).toBe(script);
     expect(row.source).toBe(ports.sources.claude.kind === "script" ? ports.sources.claude.url : "");
-    expect(row.installed).toEqual({ path: "~/.local/bin/claude", version: "2.1.332" });
+    expect(row.installed).toEqual({ path: "~/.local/bin/claude", version: "2.1.334" });
     expect(row.process?.pid).toBeGreaterThan(0);
     /* Details name the address, the folder and the installer's own last lines, with the home as "~". */
     expect(ended.details).toMatchObject({ source: row.source, folder: "~/.local/bin", sha256: row.script!.sha256 });
@@ -176,7 +215,7 @@ describe("the install job", () => {
       const pathname = new URL(request.url).pathname;
       requests.push(pathname);
       if (pathname === "/claude/install.sh") return new Response(null, { status: 302, headers: { location: "/releases/latest.sh" } });
-      if (pathname === "/releases/latest.sh") return new Response(VERSIONED("claude", "2.1.332 (Claude Code)"));
+      if (pathname === "/releases/latest.sh") return new Response(VERSIONED("claude", "2.1.334 (Claude Code)"));
       return new Response(null, { status: 307, headers: { location: `/loop/${requests.length}` } });
     } });
     cleanups.push(async () => { await server.stop(true); fs.rmSync(root, { recursive: true, force: true }); });
@@ -229,7 +268,7 @@ describe("the install job", () => {
   });
 
   test("an address that is not HTTPS is refused before any request", async () => {
-    const { installer, settle, requests } = work({ "/claude/install.sh": { body: VERSIONED("claude", "2.1.332") } }, { requireHttps: true });
+    const { installer, settle, requests } = work({ "/claude/install.sh": { body: VERSIONED("claude", "2.1.334") } }, { requireHttps: true });
     const ended = await settle(installer.start("claude"));
     expect(ended.failure).toEqual({ code: "download_failed", exitCode: null, started: false });
     expect(requests).toEqual([]);
@@ -295,7 +334,7 @@ exit 3
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-install-")));
-    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch() { await held; return new Response(VERSIONED("claude", "2.1.332")); } });
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch() { await held; return new Response(VERSIONED("claude", "2.1.334")); } });
     cleanups.push(async () => { release(); await server.stop(true); fs.rmSync(root, { recursive: true, force: true }); });
     const ports = installFixturePorts(root, `http://127.0.0.1:${server.port}`);
     const installer = new AgentInstaller(ports);
@@ -306,13 +345,13 @@ exit 3
   });
 
   test("less than 1 GB free stops the install before anything is downloaded", async () => {
-    const { installer, settle, requests } = work({ "/claude/install.sh": { body: VERSIONED("claude", "2.1.332") } }, { freeBytes: () => 1024 * 1024 * 1024 - 1 });
+    const { installer, settle, requests } = work({ "/claude/install.sh": { body: VERSIONED("claude", "2.1.334") } }, { freeBytes: () => 1024 * 1024 * 1024 - 1 });
     expect((await settle(installer.start("claude"))).failure).toEqual({ code: "no_space", exitCode: null, started: false });
     expect(requests).toEqual([]);
   });
 
   test("a system with no build is refused before anything is downloaded", async () => {
-    const { installer, settle, requests } = work({ "/claude/install.sh": { body: VERSIONED("claude", "2.1.332") } }, { arch: "riscv64" });
+    const { installer, settle, requests } = work({ "/claude/install.sh": { body: VERSIONED("claude", "2.1.334") } }, { arch: "riscv64" });
     expect((await settle(installer.start("claude"))).failure).toEqual({ code: "unsupported_platform", exitCode: null, started: false });
     expect(requests).toEqual([]);
   });
@@ -332,7 +371,7 @@ exit 3
       if (mode === "hold") await new Promise<never>((_, reject) => context.signal.addEventListener("abort", () => reject(new InstallCanceled()), { once: true }));
       context.step("install");
       fs.mkdirSync(path.join(context.home, ".local/bin"), { recursive: true });
-      fs.writeFileSync(path.join(context.home, ".local/bin/codex"), "#!/bin/sh\necho 'codex-cli 0.172.0'\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(context.home, ".local/bin/codex"), "#!/bin/sh\necho 'codex-cli 0.173.0'\n", { mode: 0o755 });
     };
     /* The success, exit and cancel runs have an ample deadline; only the hold that never ends gets a short one, in its own installer. */
     const main = work({}, { installPackage: packagePort });
@@ -372,6 +411,7 @@ describe("the install job across a Viewer restart", () => {
     const code = await new Promise<number | null>((resolve) => viewer.once("exit", resolve));
     if (code !== 0) throw new Error(`the first Viewer exited ${code}: ${err}`);
     await until(() => pidAt(path.join(made.home, "child.pid")) !== null, "the orphaned installer to write its pids");
+    for (const name of ["leader.pid", "child.pid"]) made.reportedIdentity(pidAt(path.join(made.home, name))!);
     return { ...made, operationId: out.trim(), leader: pidAt(path.join(made.home, "leader.pid"))!, child: pidAt(path.join(made.home, "child.pid"))! };
   }
 
@@ -408,9 +448,10 @@ describe("the install job across a Viewer restart", () => {
   }, 40_000);
 
   test("an install whose process is gone is closed as failed, and the row is free", async () => {
-    const { ports, operationId, home, record, root, base, leader, child } = await diedMidInstall();
-    /* The installer ends by itself with nothing installed: its group is this test's own, named by the pids it wrote. */
-    for (const pid of [child, leader]) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    const { ports, operationId, home, record, root, base, leader, child, reportedIdentity } = await diedMidInstall();
+    /* The installer ends by itself with nothing installed: its group is this test's own, named by the pids it wrote
+       and recorded with their identities when they appeared. */
+    for (const pid of [child, leader]) { const identity = reportedIdentity(pid); if (identity) signalFixtureIdentity(identity, "SIGKILL"); }
     await until(() => !running(leader) && !running(child), "the installer to end");
     const next = new AgentInstaller(installFixturePorts(root, base, undefined, { operationId: () => "operation-0002" }));
     expect(next.get(operationId, false)).toBeNull();

@@ -10,7 +10,7 @@ import { registerPipelineTick } from "./controllerSignal";
 import * as engine from "./engine";
 import { loadPipelines, savePipelines } from "./store";
 import { writeDrain, drainFile, releaseDrain } from "../selfUpdate/drain";
-import { realExec } from "../workflows/provision";
+import { realExec, type ExecResult } from "../workflows/provision";
 import { closeAgentRegistryForTests } from "../agent/registry";
 
 registerPipelineTick(async () => {});
@@ -41,11 +41,13 @@ afterEach(async () => {
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
-async function until(check: () => boolean) {
-  const deadline = performance.now() + 15_000;
+const FIXTURE_BARRIER_MS = 15_000;
+
+async function until(check: () => boolean, advance = () => Bun.sleep(10), barrier = "its barrier") {
+  const deadline = performance.now() + FIXTURE_BARRIER_MS;
   while (!check()) {
-    if (performance.now() > deadline) throw new Error("CPU polling fixture did not reach its barrier");
-    await Bun.sleep(10);
+    if (performance.now() > deadline) throw new Error(`CPU polling fixture did not reach ${barrier}`);
+    await advance();
   }
 }
 
@@ -56,7 +58,7 @@ async function harness(words = ["one", "two"]) {
   const db = new Database(cpuAdmissionFile());
   db.exec("PRAGMA busy_timeout=5000");
   const abort = new AbortController();
-  let release!: () => void, hookCode: number | null | undefined;
+  let release!: () => void, hookResult: ExecResult | undefined;
   const held = new Promise<void>(resolve => { release = resolve; });
   const pressureFile = path.join(directory, "pressure");
   fs.writeFileSync(pressureFile, "some avg10=90.00 total=1\n"); // A stable gate hold makes the queue barrier observable.
@@ -73,11 +75,11 @@ async function harness(words = ["one", "two"]) {
       const pipeline = loadPipelines().find(p => p.worktreeDir === cwd);
       if (args[0] === "remote" && args[1] === "get-url") return { code: 2, stdout: "", stderr: "no such remote" };
       if (args[0] === "commit") {
-        const result = await realExec("bash", ["scripts/gate-slot.sh", "true"], process.cwd(), {
+        // The real gate starts helpers before and after the accounted CPU wait.
+        hookResult = await realExec("bash", ["scripts/gate-slot.sh", "true"], process.cwd(), {
           ...process.env, DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "on",
           LLV_GATE_PSI_FILE: pressureFile, LLV_GATE_POLL_SECONDS: "0.02", LLV_GATE_PSI_RELEASE_SECONDS: "0", LLV_GATE_SLOT_LEASE: "",
-        }, { signal: abort.signal, timeoutMs: 1000 });
-        hookCode = result.code;
+        }, { signal: abort.signal, timeoutMs: FIXTURE_BARRIER_MS });
         await held; // Keep the main tick held after the real hook settles.
         return { code: 1, stdout: "", stderr: "fixture stops after the hook" };
       }
@@ -106,14 +108,26 @@ async function harness(words = ["one", "two"]) {
     durableTurnEvidence: async () => null, lastMessage: () => null,
     scheduleTick: () => {}, monotonicNow: Date.now, now: () => new Date().toISOString(),
   } as unknown as engine.PipelinePorts;
-  for (const word of words) {
-    const result = await engine.createPipelineFromRequest({ task: word, spec: "CPU queue", repoDir: path.join(directory, word),
-      src: "/fixture/creator.jsonl", publication: "internal", baseRef: "a".repeat(40),
-      stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null, onFail: null }] }, ports);
-    expect(result.error).toBeUndefined();
+  const stageTicket = db.query("SELECT key FROM tickets WHERE owner IS NULL AND key LIKE ?");
+  const driveQueue = async () => {
+    await engine.tickPipelines([], ports);
+    await Bun.sleep(10);
+  };
+  try {
+    for (const word of words) {
+      const result = await engine.createPipelineFromRequest({ task: word, spec: "CPU queue", repoDir: path.join(directory, word),
+        src: "/fixture/creator.jsonl", publication: "internal", baseRef: "a".repeat(40),
+        stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null, onFail: null }] }, ports);
+      expect(result.error).toBeUndefined();
+      const key = `stage:%:${result.pipeline!.id}:build:%`;
+      // Provisioning can outlast a tick. Establish FIFO order from real
+      // tickets before changing a queued lane or ageing the head.
+      await until(() => stageTicket.get(key) !== null, driveQueue, `the queued CPU ticket for ${word}`);
+    }
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  await engine.tickPipelines([], ports);
-  await engine.tickPipelines([], ports);
   const age = () => db.query("UPDATE tickets SET since = ? WHERE owner IS NULL").run(Date.now() - 100 * CPU_QUEUE_MAX_WAIT_MS);
   db.query("UPDATE tickets SET since = ? WHERE seq = (SELECT MIN(seq) FROM tickets)").run(Date.now() - CPU_QUEUE_MAX_WAIT_MS);
   await engine.tickPipelines([], ports);
@@ -126,7 +140,11 @@ async function harness(words = ["one", "two"]) {
   savePipelines(rows);
   return { ports, launches, admissions, db, age, release, abort,
     releaseCpu: () => fs.writeFileSync(pressureFile, "some avg10=0.00 total=1\n"),
-    hookCode: () => hookCode,
+    hookFinished: () => hookResult !== undefined,
+    waitForHook: async () => {
+      await until(() => hookResult !== undefined);
+      if (hookResult?.code !== 0) throw new Error(`Fixture commit hook failed (${hookResult?.code}): ${hookResult?.stderr}`);
+    },
     hookQueued: () => !!db.query("SELECT key FROM tickets WHERE owner IS NOT NULL").get(),
     close: () => db.close() };
 }
@@ -139,10 +157,9 @@ test("expired pipeline heads start in FIFO with real spacing while their predece
     await until(h.hookQueued);
     h.age();
     await until(() => h.launches.length === 3);
-    expect(h.hookCode()).toBeUndefined();
+    expect(h.hookFinished()).toBe(false);
     h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(finished).toBe(false);
     expect(h.launches.map(item => item.title)).toEqual(["one · build", "two · build", "three · build"]);
     expect(h.admissions).toHaveLength(3);
@@ -164,8 +181,7 @@ test.each(["pause", "close", "update"] as const)("pipeline %s releases a head fo
     if (action === "update") writeDrain(drainFile(), { id: "update", target: "candidate", since: new Date().toISOString(), until: 0, persistent: true });
     else expect((await engine.patchPipeline(second.id, { action }, h.ports)).error).toBeUndefined();
     h.age(); h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(finished).toBe(false);
     expect(h.launches).toHaveLength(1);
     if (action === "update") {
@@ -192,8 +208,7 @@ test.each(["failure", "snapshot"] as const)("pipeline admission retries a transi
     h.age();
     await until(() => h.launches.length === 2);
     h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(h.launches).toHaveLength(2);
     expect(errors.mock.calls).toHaveLength(kind === "snapshot" ? 0 : 1);
   } finally { h.abort.abort(); h.release(); await pending; errors.mockRestore(); h.close(); }
@@ -216,8 +231,7 @@ test("a slow admitted launch leaves later CPU heads polling and their reserved a
     h.age();
     await until(() => loadPipelines()[2]!.runs[0]!.attempts.at(-1)!.activation?.phase === "reserved");
     h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(finished).toBe(false);
     expect(h.launches).toHaveLength(2);
     expect(loadPipelines()[2]!.runs[0]!.attempts.at(-1)!.activation?.phase).toBe("reserved");
@@ -234,8 +248,7 @@ test.each(["unbound", "rebinding"] as const)("a %s delivery controller suspends 
     await until(h.hookQueued);
     h.ports.structuredDeliveryPublication = () => publication;
     h.age(); h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(h.launches).toHaveLength(1);
     h.ports.structuredDeliveryPublication = () => "ready";
     await until(() => h.launches.length === 2);
@@ -260,8 +273,7 @@ test.each(["memory", "controller", "provider"] as const)("a future %s retry susp
     h.age();
     await until(() => h.launches.length === 2);
     h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(h.launches.map(item => item.title)).toEqual(["one · build", "three · build"]);
     expect(h.db.query<{ seq: number }, [string]>("SELECT seq FROM tickets WHERE key = ?").get(key.key)?.seq).toBe(key.seq);
     const fresh = loadPipelines(), retry = fresh[1]!.runs[0]!.attempts.at(-1)!;
@@ -296,8 +308,7 @@ test("an expired run head progresses when a queued review becomes retired", asyn
     h.age();
     await until(() => h.launches.length === 2);
     h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(h.launches.map(item => item.title)).toEqual(["one · build", "three · build"]);
     expect(await engine.patchPipeline(rows[1]!.id, { action: "close" }, h.ports)).toMatchObject({ code: "STAGE_KIND_RETIRED" });
   } finally { releaseObservation(); h.abort.abort(); h.release(); await pending; h.close(); }
@@ -312,8 +323,7 @@ test("a retired review releases its CPU ticket without advancing its stored lane
     stage.kind = "review-loop"; stage.access = "read-only"; stage.effectiveRole.access = "read-only";
     savePipelines(rows);
     h.releaseCpu();
-    await until(() => h.hookCode() !== undefined);
-    expect(h.hookCode()).toBe(0);
+    await h.waitForHook();
     expect(loadPipelines()[1]!.state).toBe("running");
     expect(h.launches).toHaveLength(1);
   } finally { h.abort.abort(); h.release(); await pending; h.close(); }

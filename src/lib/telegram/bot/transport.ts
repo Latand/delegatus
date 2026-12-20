@@ -13,8 +13,8 @@ import { scrubTelegramDiagnostic } from "./diagnostics";
  *
  * The Bot API puts the token in the request PATH, so a fetch rejection, a
  * `Response.url` or a logged request would carry it. Everything past this file
- * receives a {@link BotTransport} whose only member is `call`: the token sits in
- * that function's closure, so `JSON.stringify` and `util.inspect` of a
+ * receives a {@link BotTransport} whose members are `call` and `download`: the
+ * token sits in those functions' closures, so `JSON.stringify` and `util.inspect` of a
  * transport show nothing, every fetch failure comes back as a code, and a
  * description Telegram sends is passed through with the token cut out of it.
  */
@@ -41,14 +41,33 @@ export type BotCallResult<T = unknown> =
     description: string | null;
     retryAfterSeconds: number | null;
     migrateToChatId: string | null;
-    /** A trusted transport's fixed classification; never read from the wire. */
-    classified?: { code: import("./contracts").TelegramBotErrorCode; fallback: boolean };
+    /** A trusted transport's fixed classification; never read from the wire.
+        `reason` selects a fixed explanation of a clone relay outcome. */
+    classified?: { code: import("./contracts").TelegramBotErrorCode; fallback: boolean; reason?: CloneOutcomeReason };
     /** Items acknowledged before a later part made the overall request uncertain. */
     confirmedMessages?: unknown[];
   };
 
+/** A file's bytes from the Bot API's file endpoint, or why there are none.
+    `too_large` is a file over the caller's byte bound, never read whole. */
+export type BotDownloadResult =
+  | { ok: true; bytes: Uint8Array; contentType: string | null }
+  | { ok: false; kind: BotCallFailureKind | "too_large"; status: number | null };
+
+/** Why a clone relay send ended without a receipt, as a fixed vocabulary. */
+export type CloneOutcomeReason = "key_pending" | "key_uncertain" | "key_taken" | "front_end_too_large";
+
 export interface BotTransport {
   call<T = unknown>(method: string, params: Record<string, unknown>, options?: { signal?: AbortSignal; timeoutMs?: number; partIndex?: number }): Promise<BotCallResult<T>>;
+  /** Reads a `file_path` that `getFile` returned. Absent on transports that
+      cannot reach the Bot API's file endpoint (a clone relay). */
+  download?(filePath: string, options: { maxBytes: number; signal?: AbortSignal; timeoutMs?: number }): Promise<BotDownloadResult>;
+}
+
+/** What `getFile` may return as a `file_path`: relative segments of plain
+    characters, never a parent step, a query or a scheme. */
+export function validBotFilePath(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256 && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9]+)?(?:\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9]+)?)*$/.test(value);
 }
 
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
@@ -140,7 +159,55 @@ export function createBotApiTransport(token: string, fetchImpl: FetchLike = (inp
     const description = typeof envelope?.description === "string" ? scrubTokenText(envelope.description, token) : null;
     return failure("http", status, description, envelope?.parameters);
   };
-  return Object.freeze({ call });
+  const download = async (filePath: string, options: { maxBytes: number; signal?: AbortSignal; timeoutMs?: number }): Promise<BotDownloadResult> => {
+    if (!validBotFilePath(filePath)) return { ok: false, kind: "http", status: 400 };
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+    try {
+      /* As in `call`: the URL carries the token and goes nowhere else. */
+      const response = await fetchImpl(`${API_ORIGIN}/file/bot${token}/${filePath}`, { method: "GET", redirect: "error", signal: controller.signal });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return { ok: false, kind: "http", status: response.status };
+      }
+      const declared = Number(response.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > options.maxBytes) {
+        await response.body?.cancel().catch(() => {});
+        return { ok: false, kind: "too_large", status: response.status };
+      }
+      /* Read up to the bound and stop: a missing or false length never makes
+         the whole body land in memory. */
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      const reader = response.body?.getReader();
+      if (reader) for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > options.maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, kind: "too_large", status: response.status };
+        }
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      return { ok: true, bytes, contentType: response.headers.get("content-type") };
+    } catch (error) {
+      if (timedOut) return { ok: false, kind: "timed_out", status: null };
+      const code = (error as { code?: unknown } | null)?.code;
+      return { ok: false, kind: typeof code === "string" && NOT_SENT_CODES.has(code) ? "unreachable" : "network_failed", status: null };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
+  };
+  return Object.freeze({ call, download });
 }
 
 /* ------------------------------------------------------------------------ */

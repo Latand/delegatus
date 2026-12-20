@@ -9,7 +9,7 @@ import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox
 import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CPU_QUEUE_STALE_GRACE_MS } from "../src/lib/runtime/cpuAdmission";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { realExec } from "../src/lib/workflows/provision";
-import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
+import { admittedChecksLog, fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
 import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
 import { createPublicationFixtures, stubOlderPublicationChecks } from "./publicationHook.fixture";
 
@@ -71,21 +71,19 @@ test.skipIf(process.platform !== "linux").each(["bun", "bun-1.4.0"])("installed 
   } finally { f.close(); }
 });
 
-test.skipIf(process.platform !== "linux")("installed admission routing without an interpreter runs gate-slot under the caller's PATH Bun", () => {
+test.skipIf(process.platform !== "linux")("native admission runs gate-slot even when PATH shadows the installed Bun", () => {
   const f = fixture();
   try {
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
-    // The caller's only Bun is a copy; the routed launcher must not name the
-    // interpreter that generated it (in the image, a container-only binary).
     const bin = path.join(f.dir, "caller-bin");
     fs.mkdirSync(bin);
-    fs.copyFileSync(process.execPath, path.join(bin, "bun"), fs.constants.COPYFILE_FICLONE);
+    fs.writeFileSync(path.join(bin, "bun"), "#!/bin/bash\nexit 42\n", { mode: 0o700 });
     const inherited: NodeJS.ProcessEnv = f.env;
-    const PATH = [bin, ...(inherited.PATH ?? "").split(path.delimiter).filter((entry: string) => entry && !fs.existsSync(path.join(entry, "bun")))].join(path.delimiter);
+    const PATH = [bin, inherited.PATH].join(path.delimiter);
     const env: NodeJS.ProcessEnv = { ...inherited, PATH, LLV_GATE_RUNNER: "off" };
     delete env.LLV_GATE_BUN;
     const routed = installedGateAdmissionEnv(env);
-    expect(fs.readFileSync(routed.LLV_GATE_BUN!, "utf8")).not.toContain(process.execPath);
+    expect(routed.LLV_GATE_BUN).toBeDefined();
     const result = Bun.spawnSync(f.command("routed"), { env: { ...env, ...routed } });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("routed\n");
@@ -610,7 +608,7 @@ test.skipIf(!hasUserManager).each([false, true])("the real publication preparer 
     `);
     const env: NodeJS.ProcessEnv = { ...hook.env, ...f.env, PATH: hook.env.PATH,
       LLV_GATE_BUN: process.execPath, LLV_GATE_SLOTS: "1", LLV_GATE_RUNNER: "off", LLV_GATE_SANDBOX_RECORD: undefined,
-      LLV_GATE_PUSH_DEADLINE: undefined, BUN_OPTIONS: `--preload=${preload}`, CPU_SLOT_STDERR: stderr };
+      LLV_GATE_PUSH_DEADLINE: undefined, BUN_OPTIONS: `--preload=${preload}`, CPU_SLOT_STDERR: stderr, TMPDIR: hook.tempRoot };
     withoutInheritedGate(env, { keepSandbox: true });
     f.db.query("UPDATE admission SET last = ?").run(Date.now() - CPU_QUEUE_SPACING_MS);
     pending = realExec("bash", ["-c", 'exec "$@" 2>"$CPU_SLOT_STDERR"', "fixture", process.execPath,
@@ -619,7 +617,7 @@ test.skipIf(!hasUserManager).each([false, true])("the real publication preparer 
     expect(JSON.parse(fs.readFileSync(proofPath, "utf8"))).toEqual({ equal: true });
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     if (mismatch) {
-      await until(() => fs.readFileSync(stderr, "utf8").includes("legacy heavy commands to drain"), 8_000);
+      await until(() => admittedChecksLog(hook.tempRoot).includes("legacy heavy commands to drain"), 8_000);
       expect(fs.existsSync(hook.receipt)).toBe(false);
     } else {
       const result = await pending;

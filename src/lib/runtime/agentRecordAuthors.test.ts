@@ -1,6 +1,43 @@
 import { expect, test } from "bun:test";
 import { fixtureInboxBatch } from "./fixtures/inboxBatch";
 import { FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
+import { decodeCodexStructuredUserText, encodeCodexStructuredUserText } from "./codexStructuredUserText.server";
+import { decodeCodexStructuredUserText as decodeCodexMarker } from "./codexStructuredUserText";
+import { structuredContent } from "./structuredContent";
+import { readStructuredUserProvenance } from "@/lib/selection/structuredUserMetadata";
+import { linkedSeatRelayMessageText } from "@/lib/orchestrator/relayText";
+import { parseMessageOrigin, sameMessageOrigin, type LinkedSeatOrigin, type MessageOrigin } from "./messageOrigin";
+import type { AgentRecordAuthor } from "./agentRecordAuthors";
+
+test("linked seat scope survives the Codex metadata and Claude delivery ledger", async () => {
+  const { agentRecordAuthors } = await import("./agentRecordAuthors");
+  const linkedSeat: LinkedSeatOrigin = {
+    project: `repo-${"1".repeat(32)}`, installationLabel: "Source fixture", decisionScope: "foreign-only",
+    source: { installationId: ["11223344", "5566", "4777", "8899", "000000000001"].join("-"), seatEpoch: 17, seatId: "0123456789abcdef" },
+  };
+  const author: AgentRecordAuthor = { kind: "agent", role: "orchestrator", project: "Fixture project on Source fixture", linkedSeat };
+  const origin: MessageOrigin = author;
+  const text = linkedSeatRelayMessageText("Legatus message: go.", author.project!, linkedSeat);
+  // The frozen sender name already names the installation; it is not repeated.
+  expect(text.startsWith("Linked-seat relay from the orchestrator of project Fixture project on Source fixture (installation ")).toBe(true);
+  const encoded = await encodeCodexStructuredUserText(text, undefined, null, origin);
+  expect(decodeCodexStructuredUserText(encoded)).toMatchObject({ text, origin });
+  const ref = decodeCodexMarker(encoded).metadataRef!;
+  expect(readStructuredUserProvenance([ref])[ref]).toMatchObject({ origin: "agent", linkedSeat });
+
+  const sessionId = "linked-seat-author";
+  const records = [{ seq: 1, role: "user", ts: "2026-10-17T06:00:00Z", text, sourceId: "linked-seat-uuid" }];
+  const ledger = new FileClaudeDeliveryLedger();
+  ledger.recordQueued(sessionId, { id: "linked-seat-operation", ...structuredContent(text, []), origin }, "turn-started");
+  ledger.confirmDelivered(sessionId, "linked-seat-operation", "linked-seat-uuid");
+  for (const [engine, rows] of [["claude", records], ["codex", [{ ...records[0]!, sourceText: encoded }]]] as const) {
+    expect(agentRecordAuthors(`/fixtures/${sessionId}.jsonl`, engine, rows).get(0)).toEqual(author);
+  }
+  const unverified = parseMessageOrigin({ ...origin, linkedSeat: { ...linkedSeat, source: { ...linkedSeat.source, seatEpoch: 0 } } });
+  expect(unverified?.linkedSeat).toEqual({ project: linkedSeat.project, installationLabel: linkedSeat.installationLabel, decisionScope: "foreign-only" });
+  expect(sameMessageOrigin(origin, unverified ?? undefined)).toBe(false);
+  expect(parseMessageOrigin({ ...origin, kind: "operator" })).toEqual({ kind: "operator" });
+});
 
 
 test("seat inbox conversation records keep per-part authors and no whole-row operator attribution", async () => {

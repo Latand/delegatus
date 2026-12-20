@@ -126,8 +126,14 @@ export interface RuleDeparture {
 }
 
 export interface RoleMemoryRule {
+  /** Original operator decisions incorporated through one or more merges. */
+  acceptedDecisionIds?: string[];
+  /** Number of mergedFrom entries whose inherited decision IDs were recovered. */
+  decisionAncestrySize?: number;
   /** This rule includes a lesson prompted by an operator correction. */
   operatorCorrection?: true;
+  /** Latest correction requiring review. Older rows used changedAt. */
+  correctionAt?: string;
   kind: "rule";
   id: string;
   scope: string;
@@ -139,6 +145,8 @@ export interface RoleMemoryRule {
   mergedInto?: string;
   /** When this rule was merged; split descendants ignore merges added afterward. */
   mergedAt?: string;
+  /** Evidence retained when restoring a lesson that arrived as a correction duplicate. */
+  originalCorrectionMerge?: { into: string; at: string };
   hints: RulePrivacyHint[];
   source: RuleSource;
   createdAt: string;
@@ -147,6 +155,8 @@ export interface RoleMemoryRule {
       and on departures recorded before the log existed. */
   departures?: RuleDeparture[];
   versionOf?: string;
+  /** Digest of the displaced wording, used for exact citation receipt lookups. */
+  snapshotHash?: string;
   versions?: string[];
   revisedBy?: RuleRevision;
   /** Provenance of the current wording; metadata-only moves never change it. */
@@ -191,7 +201,8 @@ export interface ScopeHistoryEntry {
   revertedAt?: string;
   undoSkipped?: string[];
   added: string[];
-  merged: { from: string; into: string }[];
+  /** Agent merges record whether the incoming lesson carried a correction. */
+  merged: { from: string; into: string; operatorCorrection?: boolean }[];
   archived: string[];
   restored?: string[];
   rewritten?: { id: string; version: string }[];
@@ -259,6 +270,7 @@ export interface LessonInput {
 
 /** What the window and the card read: no conversation ids leave the server. */
 export interface RuleView {
+  operatorAccepted?: true;
   operatorCorrection?: true;
   id: string;
   rule: string;

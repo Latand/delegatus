@@ -400,7 +400,7 @@ test.each(["ancestor", "active"])("a newly inserted foreign %s invalidates a vie
     const row = tx.get(`s:${SCOPE}`) as RoleMemoryScopeRow;
     tx.put({ ...row, active: [...row.active, missing] });
   });
-  curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: AT }));
+  curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: AT, decisionArchiveSweepCompletedAt: AT }));
   const get = memory.get.bind(memory);
   let inserted = false;
   const observed = spyOn(memory, "get").mockImplementation(key => {

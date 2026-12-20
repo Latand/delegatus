@@ -8,6 +8,7 @@ import { CheckAdmission, acquireCheckSlot, checkAdmissionFile, checkCapacity, te
 import { onlineCpuCount } from "../src/lib/runtime/cpuPlacement";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity, type ProcessIdentityStatus } from "../src/lib/processIdentity";
 import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+import { OWNED_GUARDIAN_FINISH_MS } from "../src/lib/testing/ownedDrain";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 
 // The runner gives its command 500 ms before escalation, then waits for its
@@ -329,11 +330,16 @@ test.skipIf(process.platform !== "linux")("fixture cancellation lets the real ru
   fs.writeFileSync(preload, `import fs from "node:fs";
     if (process.argv[1]?.endsWith("/test-child-guardian.ts")) {
       fs.writeFileSync(${JSON.stringify(ledgerFile)}, JSON.stringify({ ledger: process.argv[2], pid: process.pid }));
-      while (!fs.existsSync(${JSON.stringify(released)})) await Bun.sleep(10);
+      // Hold cleanup only after the guardian has acknowledged startup.
+      const sleep = Bun.sleep;
+      Bun.sleep = async ms => {
+        while (!fs.existsSync(${JSON.stringify(released)})) await sleep(10);
+        return sleep(ms);
+      };
     } else {
       const rawSleep = Bun.sleep;
       Bun.sleep = ((ms) => {
-        if (ms !== 3000) return rawSleep(ms);
+        if (ms !== ${OWNED_GUARDIAN_FINISH_MS}) return rawSleep(ms);
         fs.writeFileSync(${JSON.stringify(deadlineReady)}, "ready");
         return (async () => {
           while (!fs.existsSync(${JSON.stringify(released)})) await rawSleep(10);

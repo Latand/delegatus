@@ -20,12 +20,13 @@
  * file with other content is left alone unless --force is given.
  */
 import fs from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AGENT_SLICE, AGENT_WEIGHT, SERVICE_SLICE, VIEWER_WEIGHT, effectiveWeights, viewerCgroup } from "./service-priority.mjs";
+import { AGENT_SLICE, AGENT_WEIGHT, SERVICE_SLICE, VIEWER_WEIGHT, readCgroupWeights, weightsMatch, userServiceCgroup } from "./service-priority.mjs";
+import { SERVICE_UNIT, unitRunsLauncher } from "./launcher-service-proof.mjs";
 import { managerConfigHome, SERVICE_NAME, serviceCommand } from "./service-manager.mjs";
 
 const serviceDropIn = (weight = VIEWER_WEIGHT) =>
@@ -79,7 +80,7 @@ export function activationSteps(unit = "delegatus.service", memoryHigh = undefin
     "# A restart is not enough: while a process the stop spared stays in the old cgroup, systemd starts the service there again.",
     "# A checkout installation runs scripts/deploy-checkout.py (docs/deploy-checkout.md). By hand, cleanup starts on exit, including stop/wait errors and HUP/INT/TERM:",
     `( trap 'status=$?; trap - EXIT HUP INT TERM; systemctl --user start "${unit}" || exit $?; exit "$status"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; systemctl --user stop '${unit}' || exit $?; for _ in $(seq 60); do group=$(systemctl --user show '${unit}' -p ControlGroup --value) || exit $?; [ -z "$group" ] && break; sleep 1 || exit $?; done )`,
-    `# ControlGroup must end in delegatus.slice/${unit}; an unchanged path names a process that outlived the stop.`,
+    "# ControlGroup must place this unit directly under delegatus.slice.",
     `systemctl --user show -p Slice -p ControlGroup -p CPUWeight -p IOWeight '${unit}' ${AGENT_SLICE}`,
     "systemctl --user show delegatus-agents-work.slice -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec",
     ...(memoryHigh === undefined ? [] : [
@@ -133,7 +134,8 @@ export async function applyCpuPlacement({ unit, dir, run = systemctl, forceReloa
   const loadedDropIns = () => loaded.every((output, index) => {
     const names = /^DropInPaths=(.*)$/m.exec(output)?.[1];
     const file = results[index].path;
-    return names !== undefined && (` ${names} `.includes(` ${file} `) || ` ${names} `.includes(` ${file.replaceAll(" ", "\\x20")} `));
+    const escaped = file.replaceAll("\\", "\\\\").replaceAll(" ", "\\x20");
+    return names !== undefined && [file, file.replaceAll(" ", "\\x20"), escaped].some(spelling => ` ${names} `.includes(` ${spelling} `));
   });
   if (forceReload || results.some(result => result.outcome === "written" || result.outcome === "replaced")
       || !loadedDropIns() || loaded.some(output => output.includes("NeedDaemonReload=yes"))) {
@@ -145,20 +147,37 @@ export async function applyCpuPlacement({ unit, dir, run = systemctl, forceReloa
 }
 
 /** Update only the service that owns the running launcher. */
-export async function refreshLauncherCpuPlacement() {
+export async function refreshLauncherCpuPlacement(installRoot) {
   const testFixture = process.env.NODE_ENV === "test";
   const membershipsPath = testFixture ? process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS : undefined;
   if (process.platform !== "linux" || !process.env.INVOCATION_ID && !membershipsPath) return;
   const cgroupRoot = testFixture ? process.env.LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT || "/sys/fs/cgroup" : "/sys/fs/cgroup";
-  const groups = viewerCgroup(await readFile(membershipsPath || "/proc/self/cgroup", "utf8"));
+  const groups = userServiceCgroup(await readFile(membershipsPath || "/proc/self/cgroup", "utf8"));
   if (!groups) return;
-  await applyCpuPlacement({ unit: SERVICE_NAME, dir: await managerUnitDirectory() });
-  const [viewer, agents] = await Promise.all([
-    effectiveWeights(path.join(cgroupRoot, groups.viewer), VIEWER_WEIGHT),
-    effectiveWeights(path.join(cgroupRoot, groups.agents), AGENT_WEIGHT),
+  if (groups.unit !== SERVICE_NAME) {
+    // A terminal or transient agent service can also launch the CLI. Only
+    // install drop-ins for a persistent service that actually owns it.
+    const shown = await systemctl(["show", groups.unit, "-p", "Transient", "-p", "ExecStart", "-p", "WorkingDirectory", "-p", "MainPID"]).catch(error => {
+      // System can still read this process's cgroup while the manager is offline.
+      process.env.LLV_PRIORITY_SERVICE_UNIT = groups.unit;
+      throw error;
+    });
+    if (!shown.split("\n").includes("Transient=no")) return;
+    if (!unitRunsLauncher(groups.unit, installRoot, process.pid, { show: () => shown })) return;
+  }
+  process.env.LLV_PRIORITY_SERVICE_UNIT = groups.unit;
+  await applyCpuPlacement({ unit: groups.unit, dir: await managerUnitDirectory() });
+  const agentDirectory = path.join(cgroupRoot, groups.agents);
+  const [viewer, agents, activeAgents] = await Promise.all([
+    readCgroupWeights(path.join(cgroupRoot, groups.viewer)),
+    readCgroupWeights(agentDirectory),
+    stat(agentDirectory).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }),
   ]);
-  if (!groups.siblings || viewer.cpu !== VIEWER_WEIGHT || viewer.io !== VIEWER_WEIGHT
-      || (agents.cpu !== null && agents.cpu !== AGENT_WEIGHT) || (agents.io !== null && agents.io !== AGENT_WEIGHT)) {
+  if (!groups.siblings || !weightsMatch(viewer, VIEWER_WEIGHT)
+      || (activeAgents && !weightsMatch(agents, AGENT_WEIGHT))) {
     throw new Error("the kernel has not applied the required service priority");
   }
 }
@@ -178,7 +197,7 @@ async function main(argv) {
   }
   if (process.platform !== "linux") { process.stderr.write("CPU placement files are for a Linux systemd user manager.\n"); return 2; }
   const unit = option("--unit") ?? "delegatus.service";
-  if (!/^[\w:@.-]+\.service$/.test(unit)) { process.stderr.write(`not a service unit name: ${unit}\n`); return 2; }
+  if (!SERVICE_UNIT.test(unit)) { process.stderr.write(`not a service unit name: ${unit}\n`); return 2; }
   const apply = argv.includes("--apply");
   if (apply) {
     if (argv.includes("--force") || argv.includes("--memory-high")) return 2;

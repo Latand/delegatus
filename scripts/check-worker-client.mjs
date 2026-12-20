@@ -23,6 +23,9 @@ function entryProof() {
 /** The broker verifies its own kernel-held lease for this exact descendant.
  * No new admission is taken. */
 export function reuseGateSlot(env = process.env) {
+  if (process.platform !== "linux") return Promise.resolve(false);
+  const directory = env.LLV_GATE_LOCK_DIR || "/var/tmp";
+  if (!path.posix.isAbsolute(directory)) return Promise.reject(new Error("LLV_GATE_LOCK_DIR must be an absolute path"));
   if (!env.LLV_GATE_SLOT_BROKER || !env.LLV_GATE_SLOT_LEASE) return Promise.resolve(false);
   // A child can select another gate pool before entering a service. Its old
   // issuer is no authority for that pool and may be outside the new tree.
@@ -31,7 +34,7 @@ export function reuseGateSlot(env = process.env) {
     const lease = JSON.parse(env.LLV_GATE_SLOT_LEASE);
     const slot = typeof lease?.slot === "string" && /^llv-heavy-gate\.slot[1-9]\d*\.lock$/.test(path.basename(lease.slot));
     if (!slot || !path.isAbsolute(lease.slot)
-      || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(env.LLV_GATE_LOCK_DIR ?? "/var/tmp")) return Promise.resolve(false);
+      || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(directory)) return Promise.resolve(false);
   } catch { return Promise.resolve(false); }
   const broker = JSON.parse(env.LLV_GATE_SLOT_BROKER);
   return new Promise((resolve, reject) => {
@@ -44,7 +47,7 @@ export function reuseGateSlot(env = process.env) {
       const boundary = env.LLV_SIGNAL_SANDBOX ? JSON.parse(env.LLV_SIGNAL_SANDBOX) : null;
       const hostPid = boundary ? Number(fs.readlinkSync(`${boundary.hostProc}/self`)) : undefined;
       socket.write(JSON.stringify({ nonce: broker.nonce, pid: process.pid, hostPid, kind: "slot", lease: env.LLV_GATE_SLOT_LEASE,
-        directory: path.resolve(env.LLV_GATE_LOCK_DIR ?? "/var/tmp"), slots: env.LLV_GATE_SLOTS ?? "6" }) + "\n");
+        directory, slots: env.LLV_GATE_SLOTS ?? "6" }) + "\n");
     });
     socket.on("data", data => {
       response += String(data);

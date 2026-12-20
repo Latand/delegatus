@@ -428,6 +428,13 @@ class AdapterContracts(unittest.TestCase):
         adapter.command = command
         self.assertEqual(adapter.placement()["expected"], manager + "/delegatus.slice/" + adapter.unit)
 
+        adapter.unit = "_viewer.service"
+        viewer_group = manager + "/app.slice/__viewer.service"
+        self.assertEqual(adapter.placement()["expected"], manager + "/delegatus.slice/__viewer.service")
+        viewer_group = manager + "/app.slice/another.service"
+        with self.assertRaisesRegex(RuntimeError, "does not name the configured unit"):
+            adapter.placement()
+
     def test_stable_unit_applies_priority_with_the_shipped_writer(self):
         adapter = object.__new__(deploy.Checkout)
         adapter.unit = "delegatus.service"
@@ -440,9 +447,16 @@ class AdapterContracts(unittest.TestCase):
         self.assertEqual(pathlib.Path(args[1]).name, "install-cpu-placement.mjs")
         self.assertEqual(args[2:], ["--unit", "delegatus.service", "--apply"])
         self.assertEqual(timeout, 25)
-        adapter.unit = "fixture.service"
+        adapter.unit = "_viewer.service"
+        adapter.show = lambda units, prop: "Transient=yes"
         adapter.apply_priority()
         self.assertEqual(len(calls), 1)
+        adapter.show = lambda units, prop: "Transient=no"
+        adapter.apply_priority()
+        self.assertEqual(calls[-1][0][2:], ["--unit", "_viewer.service", "--apply"])
+        adapter.show = lambda units, prop: ""
+        with self.assertRaisesRegex(RuntimeError, "persistence unreadable"):
+            adapter.apply_priority()
 
     def test_priority_checks_both_units_and_distinguishes_io_delegation(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -472,6 +486,8 @@ class AdapterContracts(unittest.TestCase):
                 (parent / name / "io.bfq.weight").write_text(f"default {value}\n")
             self.assertEqual(adapter.priority(viewer_group)[adapter.unit]["io.bfq.weight"], 181)
             self.assertEqual(adapter.priority(viewer_group)["delegatus-agents.slice"]["io.bfq.weight"], 20)
+            (parent / adapter.unit / "io.bfq.weight").write_text("181\n")
+            self.assertEqual(adapter.priority(viewer_group)[adapter.unit]["io.bfq.weight"], 181)
             (parent / "delegatus-agents.slice" / "io.bfq.weight").write_text("default 21\n")
             with self.assertRaisesRegex(RuntimeError, "required I/O weight"):
                 adapter.priority(viewer_group)
@@ -2282,6 +2298,8 @@ class CheckoutIntegration(unittest.TestCase):
             return ""
         state = "ActiveState=" + ("active" if self.active else "inactive")
         if "show" in args:
+            if "Transient" in args:
+                return "Transient=yes"
             if "Id" in args:
                 return "\n\n".join("\n".join(key + "=" + value for key, value in self.scopes.get(name, {}).items())
                                    for name in args[3:args.index("-p")])
@@ -3843,6 +3861,18 @@ except BlockingIOError:
         with patch.dict(os.environ, {"LLV_STATE_DIR": ""}):
             with self.assertRaises(RuntimeError):
                 deploy.Checkout(self.plan)
+
+    def test_plan_accepts_custom_service_names_and_refuses_unsafe_spellings(self):
+        plan = json.loads(self.plan.read_text())
+        for unit in ["viewer:blue.service", r"viewer@blue\x20team.service", "../viewer.service", r"viewer\bad.service", "--help.service"]:
+            with self.subTest(unit=unit):
+                deploy.write_json(self.plan, dict(plan, unit=unit))
+                if unit.startswith(("viewer:", "viewer@")):
+                    adapter = deploy.Checkout(self.plan, mcp_factory=lambda *args: self.adapter.mcp)
+                    self.assertEqual(adapter.unit, unit)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "one named service required"):
+                        deploy.Checkout(self.plan)
 
     def test_live_serving_identity_is_independent_of_a_new_pointer(self):
         self.adapter.preflight()

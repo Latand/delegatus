@@ -6,6 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { hardenedRedact } from "@/lib/view/compactText";
+import { bridgeShim, secureExecEnter } from "@/lib/runtime/dockerBridge.fixture";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-provider-test-"));
 const oldState = process.env.LLV_STATE_DIR;
@@ -20,6 +21,7 @@ const { claudeStructuredHostOptions } = await import("@/lib/runtime/structuredSp
 const { applyClaudeSpawnPolicy } = await import("@/lib/agent/spawnPolicy");
 const { selectHealthyClaudeAccount } = await import("./spawnHealth");
 const { readClaudeAccountLimits } = await import("@/lib/limits");
+const { spawnHeadlessSignalSandbox } = await import("@/lib/runtime/agentSignalSandbox");
 const { reviewerCommand } = await import("@/lib/agent/headless");
 const { claudeQuotaObservation } = await import("@/lib/accounts/migration/quotaController");
 const { GET: providerStatus } = await import("@/app/api/accounts/claude/[id]/status/route");
@@ -523,6 +525,25 @@ test("container-bound headless reviewer resolves the host CLI and reaches the pr
     else process.env.LLV_DOCKER_NSENTER_SHIMS = oldShims;
     server.stop();
   }
+});
+
+test.skipIf(process.platform !== "linux")("a provider reviewer's engine child inherits the Docker agent priorities", async () => {
+  const account = accounts.createManagedClaudeAccount("Priority fixture", { config: provider, token });
+  const built = reviewerCommand({ engine: "claude", model: "haiku", effort: null }, "Fixture review", path.join(sandbox, "review.md"), sandbox,
+    null, { home: account.home, projectsDir: account.projectsDir, managed: true });
+  const shim = bridgeShim(sandbox, "/usr/bin/python3", process.execPath, built.command);
+  const engine = path.join(sandbox, "priority-engine"), reading = path.join(sandbox, "priority-reading");
+  fs.writeFileSync(engine, `#!/bin/sh
+sh -c 'ps -o ni= -p "$$"; ionice -p "$$"' > "$FIXTURE_READING"
+`, { mode: 0o700 });
+  const args = [...built.args];
+  args[args.indexOf("--") + 1] = engine;
+  const child = spawnHeadlessSignalSandbox(shim, args, { cwd: sandbox, stdio: "ignore",
+    env: { ...built.env, HOME: sandbox, TMPDIR: sandbox, LLV_GATE_SLOT_LEASE: "fixture-lease", LLV_DOCKER_NSENTER_SHIMS: "1",
+      LC_ALL: "C", FIXTURE_ENTER: secureExecEnter(sandbox), FIXTURE_READING: reading } });
+  const status = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  expect(status).toBe(0);
+  expect(fs.readFileSync(reading, "utf8").trim().split("\n")).toEqual([String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7"]);
 });
 
 test("provider health admits unknown limits and reports its own authentication failure", async () => {

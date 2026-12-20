@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
+import { browserOriginForRequest, rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { configuredPublicOrigin, publicOriginForRequest } from "@/lib/publicOrigin";
 
 import { MEMBER_REQUIRED_CODE, type TeamPublicInfo } from "./contract";
@@ -86,30 +86,27 @@ export function relyingParty(req: NextRequest): RelyingParty | null {
   return relyingPartyFor(req.headers.get("host"), requestIsHttps(req));
 }
 
-/** The origin a link should carry: the one this request arrived on. */
+/** The origin a link should carry: the one this request arrived on (`browserOriginForRequest`). */
 export function requestOrigin(req: NextRequest): string {
-  const publicOrigin = publicOriginForRequest(req);
-  if (publicOrigin) return publicOrigin.origin;
-  const host = req.headers.get("host") ?? req.nextUrl.host;
-  return `${requestIsHttps(req) ? "https" : "http"}://${host}`;
+  return browserOriginForRequest(req);
 }
 
 const LOOPBACK_HOST = /^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::\d+)?$/i;
 
 /**
- * A link someone else can open: this request's origin, or the tailnet's when
- * the owner is on loopback (a link to 127.0.0.1 reaches nobody else). It
+ * A link someone else can open: this request's origin, or, when the owner is
+ * on loopback (a link to 127.0.0.1 reaches nobody else), the configured public
+ * origin and then the tailnet's. It
  * carries no access key: on a team install the perimeter lets anyone reach
  * `/join/`, and the session the link mints is the joiner's way past it from
  * then on (§9). The key would outlive the membership, so it goes into a link
  * only when `withAccessKey` says the link is the owner's own (their phone QR).
  */
 export function shareableLink(req: NextRequest, pathname: string, { withAccessKey = false }: { withAccessKey?: boolean } = {}): string {
-  const host = req.headers.get("host") ?? req.nextUrl.host;
   let base = requestOrigin(req);
-  const tailnet = process.env.LLV_TS_URL;
-  if (LOOPBACK_HOST.test(host) && tailnet) {
-    try { base = new URL(tailnet).origin; } catch { /* keep the request origin */ }
+  const shared = configuredPublicOrigin()?.origin ?? process.env.LLV_TS_URL;
+  if (LOOPBACK_HOST.test(new URL(base).host) && shared) {
+    try { base = new URL(shared).origin; } catch { /* keep the request origin */ }
   }
   const url = new URL(pathname, base);
   const token = process.env.LLV_TOKEN;

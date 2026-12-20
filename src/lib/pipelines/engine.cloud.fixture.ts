@@ -3,6 +3,7 @@ import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines,
 import crypto from "node:crypto";
 
 import { settlePipelineControllerJobs } from "./controllerJobs";
+import { advanceProvisioningJob } from "./provisioningJob";
 
 import { claudeCloudTaskFingerprint, setCodexCloudEnvironmentId, setClaudeCloudTasks } from "@/lib/projects/settings";
 import { type CloudStageClient } from "./cloudStage";
@@ -84,6 +85,16 @@ export async function fixture(options: { accountId?: string; enabled?: boolean; 
     ? setClaudeCloudTasks(lane().project, [{ accountId: options.accountId ?? "cloud-account", taskId: "task-fixture" }])
     : setCodexCloudEnvironmentId(lane().project, options.enabled === false ? "" : "env-fixture")).toBe(true);
   return { h, submits, reads, client };
+}
+
+// A full tick can submit the first stage in the same pass that provisions
+// the checkout. Stop at the durable boundary for pre-admission changes.
+export async function provisionBeforeDispatch(h: ReturnType<typeof harness>) {
+  await advanceProvisioningJob(lane(), h.ports, { parked: () => {} });
+  const record = lane();
+  expect(record.state).toBe("running");
+  expect(record.runs[0]!.attempts).toHaveLength(0);
+  return record;
 }
 
 export async function step(h: ReturnType<typeof harness>) {

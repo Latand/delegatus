@@ -33,7 +33,6 @@ const STATUS: Record<TelegramBotErrorCode, number> = {
   document_too_large: 413,
   document_secret: 422,
   document_roots_invalid: 400,
-  confirmation_invalid: 409,
   format_invalid: 400,
   reaction_invalid: 400,
   reaction_not_allowed: 403,
@@ -52,10 +51,14 @@ const STATUS: Record<TelegramBotErrorCode, number> = {
   timed_out: 503,
   telegram_failed: 503,
   storage_unsafe: 500,
+  intake_not_owner_group: 403,
+  intake_unavailable: 409,
+  secret_order_refused: 403,
+  secret_order_chat_refused: 403,
 };
 
 /** The global service may belong to another compiled route's module graph. */
-function isTelegramBotError(error: unknown): error is TelegramBotError {
+export function isTelegramBotError(error: unknown): error is TelegramBotError {
   if (!error || typeof error !== "object") return false;
   const refusal = error as Partial<TelegramBotError>;
   return refusal.name === "TelegramBotError"
@@ -73,8 +76,9 @@ export function telegramBotFailure(error: unknown): NextResponse {
       ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}),
       ...(error.extra.sentMessageIds ? { sentMessageIds: error.extra.sentMessageIds } : {}),
       ...(error.extra.refusals ? { refusals: error.extra.refusals } : {}),
-      ...(error.extra.confirmation ? { confirmation: error.extra.confirmation } : {}),
       ...(error.extra.secretClass ? { secretClass: error.extra.secretClass } : {}),
+      ...(error.extra.line !== undefined ? { line: error.extra.line } : {}),
+      ...(error.extra.location ? { location: error.extra.location } : {}),
     }, { status: STATUS[error.code] ?? 400 });
   }
   if (error instanceof UnsafeTelegramSessionError) {

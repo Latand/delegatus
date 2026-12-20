@@ -26,6 +26,10 @@ import { playSlice, playSound, soundGraphFor, type PlaySliceOptions, type SoundI
  *   one graph with a typing bus, an event bus and a limiter (`./synth`), so a
  *   typing slice and an event sound share the duck and the limiter.
  *
+ * The one exception is an iPhone under the lock screen, where iOS interrupts
+ * this context: there the call's bed is carried by a media element for as long
+ * as the page is hidden (`./lockScreenBed`, `./mediaElementLoop`).
+ *
  * Everything degrades to `null` — never an exception, never a log line. A locked
  * context (autoplay policy) and an undecoded buffer are the same answer to the
  * caller: not now.
@@ -154,6 +158,8 @@ export interface WebAudioTransports {
   /** Decode assets ahead of the first event, so the first cue is not the one
       that pays for the fetch. Safe to call repeatedly. */
   warm(sources: readonly string[]): void;
+  /** The decoded buffer for `src`, once it has decoded. */
+  decoded(src: string): AudioBufferLike | null;
   /** Test/teardown seam: forget every decoded buffer. */
   reset(): void;
 }
@@ -429,6 +435,9 @@ export function createWebAudioTransports(
               cancelPark();
               return true;
             },
+            position() {
+              return position();
+            },
             stop(seconds) {
               if (released) return;
               cancelPark();
@@ -454,6 +463,8 @@ export function createWebAudioTransports(
       if (!context) return;
       for (const src of sources) ensureBuffer(context, src);
     },
+
+    decoded: (src) => buffers.get(src) ?? null,
 
     reset(): void {
       buffers.clear();

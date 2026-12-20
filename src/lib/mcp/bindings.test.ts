@@ -14,6 +14,10 @@ import { SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { TurnSilence } from "@/lib/runtime/turnSilence";
+import type { HostState } from "@/lib/runtime/engineHost";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { FeedItem } from "@/components/feed/FeedItem";
@@ -24,6 +28,8 @@ import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/l
 import { applyBoardCommand } from "@/lib/board/command";
 import { boardFor, mutateBoard, patchBoard } from "@/lib/board/store";
 import { DeadlineExceededError } from "@/lib/deadline";
+import { THERMAL_POLICY_FILE_NAME } from "@/lib/runtime/thermalPolicy";
+import { intelMachine, thermalFixture } from "@/lib/runtime/thermalPolicy.fixture";
 import { CORPUS_BODY_MARKERS, pipelineCorpus } from "@/lib/pipelines/fixtures/corpus";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -243,13 +249,13 @@ test("spawn_agent rejects an explicit model outside the engine catalog before co
     (error: unknown) => error as Error & { details?: { violations?: Array<{ field: string; message: string; expected: string }> } },
   );
 
-  const message = "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra";
+  const message = "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra";
   expect(refusal?.name).toBe("McpToolRefusal");
   expect(refusal?.message).toBe(message);
   expect(refusal?.details?.violations).toEqual([{
     field: "model",
     message,
-    expected: "one of: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+    expected: "one of: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
   }]);
   expect(requests).toEqual([]);
 });
@@ -1863,6 +1869,36 @@ test("deployment_status uses Viewer HTTP while resources keeps its resource read
   ]);
 });
 
+test("resources quotes this machine's thermal policy from its own critical temperature and override", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-thermal-"));
+  sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = sandbox;
+  const previousRoot = process.env.LLV_THERMAL_ROOT;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    readResources: async () => ({ system: null, sessions: [] }),
+  } as never);
+  const read = async (root: string) => {
+    process.env.LLV_THERMAL_ROOT = root;
+    return (await bindings.resources({ clientRequestId: `thermal-${path.basename(root)}`, fresh: false })).thermal as {
+      policy: { critC: number; sampleStopC: number; rollingStopC: number; source: string; override: { status: string } };
+      reading: { packageC: number | null };
+    };
+  };
+  try {
+    const hot = thermalFixture(intelMachine({ critC: 100, packageC: 61 }), sandbox);
+    const cool = thermalFixture(intelMachine({ critC: 90, packageC: 55, machineId: "fedcba9876543210fedcba9876543210" }), sandbox);
+    expect(await read(hot)).toMatchObject({ policy: { critC: 100, sampleStopC: 99, rollingStopC: 92, source: "derived", override: { status: "absent" } }, reading: { packageC: 61 } });
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 82, source: "derived" }, reading: { packageC: 55 } });
+
+    fs.writeFileSync(path.join(sandbox, THERMAL_POLICY_FILE_NAME), JSON.stringify({ version: 1, machines: { fedcba9876543210fedcba9876543210: { rollingStopC: 80 } } }));
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 80, source: "override", override: { status: "applied" } } });
+    expect(await read(hot)).toMatchObject({ policy: { rollingStopC: 92, source: "derived", override: { status: "none-for-machine" } } });
+  } finally {
+    if (previousRoot === undefined) delete process.env.LLV_THERMAL_ROOT;
+    else process.env.LLV_THERMAL_ROOT = previousRoot;
+  }
+});
+
 test.each(["kill", "interrupt", "resume", "compact"])("conversation_action dispatches %s through Viewer controls with a stable receipt", async (action) => {
   const requests: Record<string, unknown>[] = [];
   const abort = new AbortController();
@@ -2632,6 +2668,27 @@ test("a refused pipeline close exposes its host report through MCP, not only pro
   expect(pauseActor).toEqual({ kind: "agent", role: "orchestrator", conversationId: "conversation_orchestrator" });
 });
 
+test("skip-stage keeps orchestrator role separate from verified seat designation", async () => {
+  const actors: unknown[] = [];
+  for (const caller of [
+    { kind: "manager" as const, conversationId: "conversation_designated_seat", role: "orchestrator" },
+    { kind: "agent" as const, conversationId: "conversation_ordinary_agent", role: "orchestrator" },
+  ]) {
+    const bindings = viewerMcpBindings(undefined, undefined, {
+      patchPipeline: async (_id: string, _request: unknown, _ports: unknown, actor: unknown) => {
+        actors.push(actor);
+        return { pipeline: { id: "pipeline_1", state: "running" } };
+      },
+      callerAttribution: () => caller,
+    } as never);
+    await bindings.pipeline_action({ clientRequestId: `skip-${caller.kind}`, pipelineId: "pipeline_1", action: "skip-stage" });
+  }
+  expect(actors).toEqual([
+    { kind: "agent", role: "orchestrator", conversationId: "conversation_designated_seat", designatedSeat: true },
+    { kind: "agent", role: "orchestrator", conversationId: "conversation_ordinary_agent" },
+  ]);
+});
+
 test("a graph edit through MCP carries the calling conversation and answers with its journal entry (graph slice 1)", async () => {
   const actors: Array<[string | undefined, unknown]> = [];
   const dismissals: unknown[] = [];
@@ -2778,6 +2835,95 @@ test("agent_activity reports the liveness snapshot and journals the stalls it fi
     lastRecordAt: "2026-07-26T02:27:33.000Z",
   });
   expect(journaled).toHaveLength(1);
+});
+
+test("agent_activity dates a Claude API stall from the request across bookkeeping", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-activity-claude-request-"));
+  sandboxes.push(directory);
+  process.env.LLV_STATE_DIR = directory;
+  const transcript = path.join(directory, "fixture.jsonl");
+  const requestAt = "2026-11-25T07:00:00.000Z";
+  const opened = Date.parse(requestAt);
+  const bookkeepingAt = new Date(opened + DEFAULT_STALL_AFTER_MS - 1).toISOString();
+  const request = { type: "api-request", id: "fixture-request", timestamp: requestAt };
+  const bookkeeping = { type: "session-owner", timestamp: bookkeepingAt };
+  const sessionId = "fixture-claude-api";
+  const turnId = "fixture-active";
+  const write = (...events: object[]) => fs.writeFileSync(transcript, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  write({ type: "user", timestamp: new Date(opened - 60_000).toISOString(), message: { role: "user", content: "Run the check." } }, request, bookkeeping);
+  let now = opened + DEFAULT_STALL_AFTER_MS - 1;
+  let live = true;
+  let childStartedAt: number | null = null;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    livenessSources: () => ({
+      now: () => now,
+      probe: { now: () => now, pidAlive: () => live, processIdentity: () => live ? "fixture-host" : null },
+      workProcesses: (pid: number) => pid === 42 && childStartedAt !== null
+        ? [{ startedAt: childStartedAt, command: "bun test fixture.test.ts" }] : [],
+      listFiles: async () => [{
+        path: transcript, project: "viewer", title: "Claude fixture", engine: "claude",
+        mtime: opened / 1000, conversationId: "conversation_request",
+      }],
+      registrySnapshot: () => ({ entries: {
+        [`claude:${sessionId}`]: { key: { engine: "claude", sessionId }, artifactPath: transcript,
+          status: "live", host: null, pendingAction: null, claimEpoch: 1,
+          structuredHost: { kind: "claude-broker", process: { pid: 42, startIdentity: "fixture-host" },
+            activeTurnRef: turnId, pendingAttention: [], eventCursor: 1, writerClaimEpoch: 1 } },
+      }, conversations: {} }),
+      pipelines: () => [],
+      describeTranscript: async () => null,
+      transcriptEvidence: readLivenessTranscriptEvidence,
+    }),
+    refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  expect(await bindings.agent_activity({})).toMatchObject({ count: 1, stalledCount: 0 });
+  now++;
+  const stalled = { conversationId: "conversation_request", lifecycle: "stalled", turnState: "busy",
+    verified: true, reason: "claude_api_request_stalled", apiRequestAt: requestAt,
+    stalledForMs: DEFAULT_STALL_AFTER_MS, silentForMs: 1 };
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 1, conversations: [stalled] });
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({
+    stalledCount: 1, conversations: [{ ...stalled, lastRecordAt: bookkeepingAt }],
+  });
+  live = false;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({
+    stalledCount: 1,
+    conversations: [{ lifecycle: "stalled", reason: "host_gone_turn_open", turnState: "busy" }],
+  });
+  live = true;
+  const response = { type: "assistant", uuid: "fixture-answer", timestamp: new Date(now).toISOString(),
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Finished." }] } };
+  write(request, bookkeeping, response);
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  write(request, bookkeeping, { ...request, id: "fixture-retry", timestamp: response.timestamp });
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  fs.appendFileSync(transcript, '{"type":');
+  now += DEFAULT_STALL_AFTER_MS;
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  live = true;
+  write(request);
+  let activityAt = opened - 1_000;
+  const watchdog = new TurnSilence({ engine: "claude", artifactPath: () => transcript,
+    state: () => ({ sessionKey: sessionId } as HostState), current: () => true, expire: () => {}, hold: () => {},
+  }, { now: () => activityAt, schedule: () => () => {} });
+  watchdog.observe({ kind: "turn-started", turnId });
+  activityAt = now - 1_000;
+  watchdog.observe({ kind: "delta", turnId, text: "Fixture provider progress." });
+  expect(await bindings.agent_activity({})).toMatchObject({
+    stalledCount: 0, conversations: [{ lifecycle: "running", turnState: "busy" }],
+  });
+  watchdog.stop();
+  now = opened + DEFAULT_STALL_AFTER_MS + 30_000;
+  write({ type: "user", timestamp: new Date(opened - 60_000).toISOString(),
+    message: { role: "user", content: "Run the check." } }, request);
+  childStartedAt = opened - 30_000;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({ stalledCount: 0,
+    conversations: [{ verified: true, lifecycle: "running", activity: { state: "checking", check: "bun test fixture.test.ts" } }],
+  });
+  childStartedAt = opened - 90_000;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({ stalledCount: 1,
+    conversations: [{ ...stalled, stalledForMs: DEFAULT_STALL_AFTER_MS + 30_000, silentForMs: DEFAULT_STALL_AFTER_MS + 30_000 }],
+  });
 });
 
 test("agent_activity exposes a provider throttle retryAt without journaling a stall", async () => {
@@ -3182,7 +3328,7 @@ test("create_pipeline batches every invalid stage model with each engine catalog
     "stages[0].model",
     "stages[1].model",
   ]);
-  expect(refusal?.message).toContain("valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra");
+  expect(refusal?.message).toContain("valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra");
   expect(refusal?.message).toContain("valid claude model ids: opus, fable, claude-fable-5-2, claude-fable-5-1, sonnet, claude-sonnet-5-5, haiku, claude-haiku-5-5, claude-haiku-4-5");
 });
 
@@ -4971,7 +5117,7 @@ test("board reads keep main's exact-key selection only for a domain without a ca
   expect(rowReads).toBe(0);
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`spawn_agent admits ${model} before control-plane dispatch`, async () => {
     const requests: Record<string, unknown>[] = [];
     const spawn = viewerMcpBindings(undefined, { post: async (pathname, body) => {

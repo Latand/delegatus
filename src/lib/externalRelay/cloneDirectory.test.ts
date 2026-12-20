@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { CloneDirectory, cloneSenderIdentity, type CloneDirectoryPorts } from "./cloneDirectory";
+import { CloneDirectory, type CloneDirectoryPorts } from "./cloneDirectory";
 import { clonePairing, cloneTargets } from "./clone.fixture";
 import { mergeRelayTargets, readRelayStoreAsync, updateRelayStoreAsync } from "./store";
 import { startTestRelay } from "./testRelay";
@@ -46,7 +46,7 @@ test("both private recipients route to an active clone for service authorization
   f.relay.owner.id = "700000102";
   expect(f.directory.valid(route!, "700000101")).toBe(false);
 });
-test("private routes and confirmations keep the same active install clone across persisted target refreshes", async () => {
+test("private routes keep the same active install clone across persisted target refreshes", async () => {
   const service = cloneTargets().targets[0]!;
   const first = { ...service, target_id: "install-first", chats: [] };
   const second = { ...first, target_id: "install-second" };
@@ -69,10 +69,8 @@ test("private routes and confirmations keep the same active install clone across
   await updateRelayStoreAsync(store => ({ ...store, relays: [f.relay] }));
   f.ports.readRelays = async () => (await readRelayStoreAsync()).relays;
   const owner = f.relay.owner.id;
-  const sender = cloneSenderIdentity({ relay: f.relay, targetId: first.target_id });
   const route = await f.directory.route(owner);
   expect(route).toMatchObject({ targetId: first.target_id, privateChat: true });
-  expect(f.directory.confirmationSender(owner)).toBe(sender);
   expect(f.directory.valid(route!, owner)).toBe(true);
 
   targets = [service, second, first, inactive, disabled];
@@ -86,13 +84,11 @@ test("private routes and confirmations keep the same active install clone across
   expect(requests).toBe(2);
   expect(f.directory.peek(owner)).toMatchObject({ targetId: first.target_id });
   expect(await f.directory.route(owner)).toMatchObject({ targetId: first.target_id });
-  expect(f.directory.confirmationSender(owner)).toBe(sender);
   expect(f.directory.valid(route!, owner)).toBe(true);
 
   const preferred = { relayId: f.relay.id, targetId: service.target_id };
   expect(f.directory.peek(owner, preferred)).toMatchObject({ targetId: service.target_id });
   expect(await f.directory.route(owner, { preferred })).toMatchObject({ targetId: service.target_id });
-  expect(f.directory.confirmationSender(owner, preferred)).toBe(cloneSenderIdentity({ relay: f.relay, targetId: service.target_id }));
 });
 test("a service-only pairing refuses default private routing and still covers its group", async () => {
   const f = await fixture(() => ({ body: cloneTargets() }));
@@ -100,23 +96,19 @@ test("a service-only pairing refuses default private routing and still covers it
   binding.answered_by = "service";
   const owner = f.relay.owner.id;
   await f.directory.refreshAuthoritySnapshot();
-  expect(f.directory.confirmationSender(owner)).toBeNull();
   expect(await f.directory.route(owner)).toBeNull();
   expect(f.directory.peek(owner)).toBeNull();
-  expect(f.directory.confirmationSender(owner)).toBeNull();
   expect(f.directory.privateRefusal()).toContain("no verified active clone");
   expect(await f.directory.route(chat)).toMatchObject({ targetId: binding.id });
-  expect(f.directory.confirmationSender(chat)).toBe(cloneSenderIdentity({ relay: f.relay, targetId: binding.id }));
 });
-test("private confirmation requires active discovery coverage even with a sole install binding", async () => {
+test("private routing requires active discovery coverage even with a sole install binding", async () => {
   const f = await fixture(() => ({ body: { targets: [{ ...cloneTargets().targets[0]!, active: false }] } }));
   const binding = f.relay.targets[0]!;
   f.relay.targets.unshift({ ...binding, id: "service-clone", answered_by: "service" });
   const owner = f.relay.owner.id;
   await f.directory.refreshAuthoritySnapshot();
-  expect(f.directory.confirmationSender(owner)).toBeNull();
   expect(await f.directory.route(owner)).toBeNull();
-  expect(f.directory.confirmationSender(owner)).toBeNull();
+  expect(f.directory.peek(owner)).toBeNull();
 });
 test("synchronous refusal checks use the already-loaded authority snapshot", async () => {
   let syncReads = 0, asyncReads = 0;

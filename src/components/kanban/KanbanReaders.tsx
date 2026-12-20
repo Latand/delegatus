@@ -18,7 +18,7 @@ import { useProcessKill } from "@/components/TaskHeader";
 import { RoleFrameMark } from "@/components/RoleFrameMark";
 import { ConversationRoleScope, RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useAgentCapabilities } from "@/components/useAgentCapabilities";
-import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatTitleKey, type FrameRole } from "@/lib/roleFrames";
 import { cleanTitle, conversationModelLabel, fmtAge } from "@/components/utils";
 
 import { ConversationAccountChip } from "./AccountPicker";
@@ -236,7 +236,7 @@ export function readerFrameRole(view: Pick<ReaderView, "file" | "owner" | "seat"
 export function readerNames(t: TFunction, view: Pick<ReaderView, "file" | "owner" | "seat">): { name: string; card: string | null } {
   const { file, owner } = view;
   const place = owner?.stage ? stageAttemptPlace(owner.stage.pipeline, owner.stage.stage.id, file) : null;
-  const name = owner?.stage && place ? stageCardLabel(t, owner.stage.stage, place) : view.seat ? t("orchPanel.title") : cleanTitle(file.title ?? "", 90) || t("kanban.untitledConversation");
+  const name = owner?.stage && place ? stageCardLabel(t, owner.stage.stage, place) : view.seat ? t(seatTitleKey(file.project)) : cleanTitle(file.title ?? "", 90) || t("kanban.untitledConversation");
   const card = owner?.cardTitle && owner.cardTitle !== name ? owner.cardTitle : null;
   return { name, card };
 }

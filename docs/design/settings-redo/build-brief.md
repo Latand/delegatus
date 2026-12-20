@@ -52,8 +52,9 @@ Sections come from `HEADER_LAYOUTS` settings items plus a new `telegram` item. E
 | General | Desktop `language`, `push`; phone `sound`, `awake`, `stop` |
 | Memory | `MemoryPanel` (only with a project), `MemorySourceRow`, under `MemoryReadingProvider`; state word beside the heading |
 | Keys | `KeysMenuPage`, with `KeysImportPage` and `OpenAiFeaturePage` as sub-pages; state word beside the heading |
-| Roles and workers | `mapping` opener row, `WorkerLimitSettingsRow` |
-| Dictation, Linked, Chat relay | Close the window, call the existing opener |
+| Roles and workers | `mapping` row opening the agent mapping as a page under the back row, whose sign-in opens the Accounts page with its own back row to the mapping (2026-12-02); `WorkerLimitSettingsRow` |
+| Dictation | The setup guide's Voice step as the section's own page (2026-12-02; it was a hand-off to the guide's dialog) |
+| Linked, Chat relay | Close the window, call the existing opener |
 | Privacy, Telegram, Voice | Native |
 
 Changes to existing files:

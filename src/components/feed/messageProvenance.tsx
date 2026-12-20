@@ -34,7 +34,9 @@ export interface ProvenanceLookup {
   /** Delivery evidence for one feed row — the Claude ledger's id join first,
       then the occurrence join — or null when nothing proves its authorship. */
   forItem(item: Item): MatchedDeliveryProvenance | null;
-  inboxPartsFor?(engineMessageId: string): DeliveredMessageProvenance["parts"];
+  /** The ledger's evidence for one delivered Claude record by its engine id:
+      its author, or the parts of a batched delivery. */
+  messageFor?(engineMessageId: string): DeliveredMessageProvenance | undefined;
   /**
    * WHICH submission a delivery identity belongs to (#1950 round 2): the
    * `dedup` token a structured Codex record carries in its own marker,
@@ -429,7 +431,7 @@ function lookupFor(
   const memoryKey = (item: Item) => item.structuredUserRef ?? nativeUserRefFor(item) ?? (item.kind === "sysmsg" ? item.deliveredMessage?.engineMessageId : null);
   return {
     forItem,
-    inboxPartsFor: id => data.messages[id]?.parts,
+    messageFor: id => data.messages[id],
     memoryFor: item => {
       const key = memoryKey(item);
       return key ? data.memoryOffers?.[key] ?? [] : [];

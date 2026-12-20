@@ -1,4 +1,4 @@
-import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, processTest, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 import { BudgetExhausted, comparatorEnding, compareTests, mergeFileRetry } from "./local-gate-tests";
 const assertion: TestSite = { file: "example.test.ts", suite: "", name: "target", kind: "test", occurrence: 0 };
 const run = (failures: TestSite[], passed: TestSite[] = []): TestRun =>
@@ -223,16 +223,34 @@ test("an extra candidate diagnostic occurrence remains a refusal after a peer de
   expect(comparatorEnding(error).line).toContain("NEW example.test.ts: <hook error> shared detail");
 });
 
-test.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
+// One comparator process runs within this wall-clock bound, so the CPU
+// admission waits it credits stay inside it. A clock jump past the rerun
+// budget by this bound plus the one injected wait exhausts it on any load.
+const DRIVER_TIMEOUT_MS = 30_000;
+const CREDITED_WAIT_MS = 10_000;
+processTest.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "retry-assertion-runs");
+  // The comparator's clock excludes CPU admission waits credited to its own
+  // ledger. The first head rerun credits a queue wait to every ledger the
+  // comparator opened, as a loaded runner's admissions do, so the clock jump
+  // below must still exhaust the rerun budget whatever the admissions credit.
+  const callerLedgers: string[] = JSON.parse(f.env.LLV_CPU_WAIT_ROOTS ?? "[]");
   const scheduled = `import { test, expect, describe } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
+import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
 const side = basename(process.cwd()) === "baseline" ? "base" : "head";
 const marker = ${JSON.stringify(marker)} + "-" + side;
 const run = existsSync(marker) ? Number(readFileSync(marker, "utf8")) + 1 : 1;
 writeFileSync(marker, String(run));
+if (side === "head" && run === 2) {
+  const caller = ${JSON.stringify(callerLedgers)};
+  const ledgers = (JSON.parse(process.env.LLV_CPU_WAIT_ROOTS ?? "[]") as string[]).filter(root => !caller.includes(root));
+  const end = Date.now();
+  for (const root of ledgers) writeFileSync(join(root, randomUUID() + ".json"), JSON.stringify({ start: end - ${CREDITED_WAIT_MS}, end, closed: true }));
+  writeFileSync(${JSON.stringify(marker)} + "-credited", String(ledgers.length));
+}
 test("A initial assertion", () => expect(side === "base" || run > 2).toBe(true));
 test("B retry regression", () => expect(side === "base"
   ? ${JSON.stringify(mode)} !== "pre-existing retry refusal"
@@ -246,21 +264,24 @@ describe("diagnostic", () => { if (side === "head" && run === 1) throw new Error
 import { publicationDeadlineOnly } from ${JSON.stringify(path.join(root, "src/lib/pipelines/publication.ts"))};
 // Only the comparator clock advances. The real test processes complete their
 // reports and cleanup before the next whole-file sample is denied admission.
+// The comparator subtracts credited CPU admission waits from this clock, so
+// the jump clears the budget by more than any wait one run can credit.
 let now = 0;
 Object.defineProperty(performance, "now", { value: () => now });
 try {
   const result = await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ["example.test.ts"], { log: line => {
     console.log(line);
-    if (${JSON.stringify(mode)} !== "completed" && line.startsWith("touched-tests: head rerun file ")) now = FLAKY_BUDGET_MS + 1;
+    if (${JSON.stringify(mode)} !== "completed" && line.startsWith("touched-tests: head rerun file ")) now = FLAKY_BUDGET_MS + ${DRIVER_TIMEOUT_MS + CREDITED_WAIT_MS} + 1;
   } });
   console.log("retryable=false"); process.exitCode = result.introduced.length ? 1 : 0;
 } catch (error) { const ending = comparatorEnding(error); console.log(ending.line); console.log("retryable=" + publicationDeadlineOnly(ending.line)); process.exitCode = ending.code; }`);
   for (let attempt = 0; attempt < 2; attempt++) {
-    for (const side of ["base", "head"]) writeFileSync(marker + "-" + side, "0");
-    const outcome = spawnSync(process.execPath, [driver], { cwd: f.dir, env: f.env, encoding: "utf8", timeout: 30000 });
+    for (const side of ["base", "head", "credited"]) writeFileSync(marker + "-" + side, "0");
+    const outcome = spawnSync(process.execPath, [driver], { cwd: f.dir, env: f.env, encoding: "utf8", timeout: DRIVER_TIMEOUT_MS });
     expect(outcome.status, outcome.stdout + outcome.stderr).toBe(1);
     expect(outcome.stdout).toContain("retryable=false");
     expect(outcome.stdout).toContain("touched-tests: head rerun file example.test.ts:");
+    expect(Number(readFileSync(marker + "-credited", "utf8"))).toBeGreaterThan(0);
     if (mode === "deadline" || mode === "completed") expect(outcome.stdout).toContain("NEW example.test.ts: B retry regression");
     else expect(outcome.stdout).not.toContain("NEW example.test.ts: B retry regression");
     expect(outcome.stdout).toContain("NEW example.test.ts: <between-tests error>");
@@ -299,7 +320,7 @@ test.each(["base", "head"] as const)("diagnostic retry assertions retain later %
   }
 });
 
-test("the shared retry deadline blocks before another child starts", async () => {
+processTest("the shared retry deadline blocks before another child starts", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), source(false));
   let clock: ReturnType<typeof spyOn> | undefined;
@@ -313,7 +334,7 @@ test("the shared retry deadline blocks before another child starts", async () =>
   } finally { clock?.mockRestore(); }
 });
 
-test("a whole-file confirmation that exceeds its file budget retains the runner verdict", async () => {
+processTest("a whole-file confirmation that exceeds its file budget retains the runner verdict", async () => {
   const f = scheduledFixture([], [1, 2, 3, 4]);
   writeFileSync(path.join(f.dir, "example.test.ts"), `${scheduledSource(f.marker, [], [1, 2, 3, 4])}
 if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);`);
@@ -325,7 +346,7 @@ if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffe
   expect(ending.line).toContain("no verdict");
 }, 30000);
 
-test("an owned file deadline retries an assertion printed before JUnit exists", async () => {
+processTest("an owned file deadline retries an assertion printed before JUnit exists", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
 import { basename } from "node:path";

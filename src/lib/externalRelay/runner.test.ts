@@ -22,7 +22,7 @@ import type { AccountContext } from "@/lib/accounts/contracts";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import { advertisedSlots, completeRelayRequest, HANDOFF_DETAIL, memberLimitDetail, runClaimedRequest as runClaimedRequestWithLeaseWorker, runningCount } from "./runner";
 import { relayActivity, relayOutcomeLabel } from "./activity";
-import { changeRun, dropRun, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, type PairedRelay } from "./store";
+import { changeRun, dropRun, dropRunAsync, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, withFileLockAsync, type PairedRelay } from "./store";
 import { confirmRelayPairing } from "./pairing";
 import { relayReply, contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 import { countMemberAnswers, listAnswerRecords, readAnswerRecord, settleInterruptedAnswer } from "./answers";
@@ -35,6 +35,7 @@ import { RelayLeaseTransport } from "./relayLeaseTransport";
 import { answerCapabilities, checkedAnswerV2 } from "./answerV2";
 import { cloneReceipt } from "./clone.fixture";
 import { richRequest } from "./rich.fixture";
+import { relayClock, relayClockSection } from "./relayClock";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-runner-test-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -373,7 +374,7 @@ for (const scenario of ["references", "lease-lost", "revoked", "revoked-with-two
   } finally { await server.close(); }
 });
 
-for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} text follows the ordinary relay path`, async () => {
+for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} leaves decisions intact and only members use ordinary routing`, async () => {
   const round = telegramRound();
   const held = telegramTask([round]);
   if (scenario === "decided") round.decision = { chosen: [1], comment: "Earlier", at: round.createdAt,
@@ -394,8 +395,11 @@ for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "su
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_ordinary" } }; },
         observe: async () => ({ state: "ended", finalText: relayReply("Normal") }), stop: async () => {}, pollMs: 5 },
     });
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Normal" } });
-    expect(launches).toBe(scenario === "member" || scenario === "owner-off-unknown" ? 0 : 1);
+    const expected = scenario === "member" ? "Normal"
+      : scenario === "decided" ? `Рішення для форми «${round.title}» уже записано`
+      : scenario === "superseded" ? `Термін дії форми «${round.title}» минув` : "Ця форма недоступна";
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining(expected) } });
+    expect(launches).toBe(0);
     expect(JSON.stringify(loadTasks())).toBe(before);
   } finally { await server.close(); }
 });
@@ -712,6 +716,31 @@ test("heartbeats continue through silence, newest progress is sent, completion f
     expect(relayActivity(paired.id).lastProgress).toMatchObject({ targetId: "target_1", label: "Checking notes" });
     expect(completed).toHaveLength(1);
     expect(runningCount(paired.id, "target_1")).toBe(0);
+    expect(readRunLedger().runs).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
+test.each(["repeated", "only"] as const)("the requested progress line never reaches the answer text (%s)", async kind => {
+  const completed: { outcome?: string; reason?: string; answer?: { text?: string } }[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) {
+      completed.push(body as typeof completed[number]);
+      return { body: { status: "accepted", duplicate: false } };
+    }
+    return { body: { status: "ok" } };
+  });
+  const note = "Writing a short reply.";
+  const text = kind === "repeated" ? `${note}\n\nHi there` : note;
+  const script = stub(`const a=process.argv.slice(2);await Bun.stdin.text();console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(note)}}}));await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:${JSON.stringify(text)},reply_to:'m1'}));`);
+  try {
+    const paired = relay(`${server.origin}/v1`);
+    const outcome = await runClaimedRequest(paired, { ...sampleRequest, request_id: `progress-note-${kind}` }, undefined, { command: script });
+    if (kind === "repeated") expect(outcome).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Hi there", reply_to: "m1" } });
+    else expect(outcome).toMatchObject({ outcome: "failed", reason: "invalid_answer" });
+    expect(completed).toHaveLength(1);
+    expect(JSON.stringify(completed[0])).not.toContain(note);
     expect(readRunLedger().runs).toEqual([]);
   } finally {
     await server.close();
@@ -1397,6 +1426,7 @@ for (const engine of ["codex", "claude"] as const)
     const script = stub(engine === "codex"
       ? `await Bun.stdin.text();console.log(JSON.stringify({type:'item.started',item:{type:'command_execution',command:'false'}}));await Bun.sleep(5000);`
       : `await Bun.stdin.text();console.log(JSON.stringify({type:'system',subtype:'init',tools:['StructuredOutput','Bash'],mcp_servers:[]}));await Bun.sleep(5000);`);
+    const journal = spyOn(console, "info").mockImplementation(() => {});
     const start = Date.now();
     try {
       const paired = relay(`${server.origin}/v1`);
@@ -1405,11 +1435,16 @@ for (const engine of ["codex", "claude"] as const)
         ...sampleRequest, request_id: `rq_violation_${engine}`,
       }, undefined, { command: script });
       expect(outcome).toMatchObject({ outcome: "failed", reason: "profile_violation" });
+      const finished = journal.mock.calls.find(([label]) => label === "External relay request finished");
+      expect(JSON.parse(String(finished?.[1]))).toMatchObject({
+        profileViolation: engine === "codex" ? "unexpected Codex item" : "unexpected Claude tools",
+      });
       expect(completions).toHaveLength(1);
       expect(Date.now() - start).toBeLessThan(4000);
       expect(readRunLedger().runs).toEqual([]);
       expect(runningCount(paired.id, "target_1")).toBe(0);
     } finally {
+      journal.mockRestore();
       await server.close();
     }
   });
@@ -2343,7 +2378,9 @@ test("both owner switches preserve non-owner relay runs and reject offered owner
       const on = await runLoopCase({ ...options, ownerTier: true });
       expect(on.completion).toMatchObject({ outcome: "answered" });
       expect({ ...on.completion, duration_ms: 0 }).toEqual({ ...off.completion, duration_ms: 0 });
-      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt, schema }));
+      // The two runs read the wall clock a moment apart; the rest of each surface must match exactly.
+      const withoutClock = (text: string) => text.replace(/<owner_clock>\n[^\n]*\n<\/owner_clock>/u, "<owner_clock/>");
+      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt: withoutClock(prompt), schema }));
       expect(surfaces(on)).toEqual(surfaces(off));
       expect(on.calls).toEqual([]);
       expect(on.record!.profile).not.toHaveProperty("owner");
@@ -2656,6 +2693,30 @@ for (const settled of ["ok", "error", "denied"] as const)
     expect(run.calls[1]).toEqual(run.calls[0]);
     expect(run.record?.toolCalls?.[0]).toMatchObject({ outcome });
     expect(run.completions).toHaveLength(1);
+  });
+
+// The service can post its own result for an action and say so with
+// `delivered: true`. A done outcome it announced gets no second confirmation;
+// every other outcome still reaches the chat from the install.
+for (const [status, delivered] of [["ok", true], ["ok", false], ["error", false], ["error", true]] as const)
+  test(`trigger ${status} ${delivered ? "announced by the service" : "without a service announcement"} confirms in the chat once`, async () => {
+    const request = x1Request("actions_admin");
+    request.request_id = `trigger_announced_${status}_${delivered}`;
+    request.input.request_text = "Створи правило тригера";
+    const run = await runLoopCase({ request,
+      plan: actionPlan("request_trigger_rule_update", `{...reply,text:'A second confirmation.'}`),
+      response: body => ({ body: { ...actionResponse("action_ok", body).body, status, delivered, calls_remaining: 0 } }) });
+    const announced = status === "ok" && delivered;
+    expect(run.completion).toMatchObject({ outcome: "answered", answer: announced
+      ? { action: "ignore", text: "", reply_to: null }
+      : { action: "reply", text: status === "ok" ? "Виконано: оновлення правила тригера." : "Не виконано: оновлення правила тригера." } });
+    expect(run.rounds).toHaveLength(1);
+    expect(run.calls).toHaveLength(1);
+    expect(run.completions).toHaveLength(1);
+    const row = run.record?.toolCalls?.[0];
+    expect(row).toMatchObject({ outcome: status === "ok" ? "done" : "not_done", effect: "action" });
+    expect(row?.delivered).toBe(delivered ? true : undefined);
+    expect(run.record?.answer).toMatchObject({ action: announced ? "ignore" : "reply" });
   });
 
 test("a post-execution switch-off denial prevents a changed-reason ban after switch-on", async () => {
@@ -3348,6 +3409,12 @@ test("owner tier run keeps an enrolment code in chat history out of its run ledg
 });
 
 
+// A row becomes visible before its async writer releases the lock. Let that
+// writer finish before exercising a synchronous ledger operation.
+function waitForRunWriter() {
+  return withFileLockAsync(externalRelayFile("runs"), () => {}, Date.now() + 2000);
+}
+
 for (const phase of ["running", "pending"] as const) test(`owner cutoff through PATCH stops ${phase} host work and withholds late reply`, async () => {
   const { NextRequest } = await import("next/server");
   const { PATCH } = await import("@/app/api/external-relay/relays/[id]/route");
@@ -3364,8 +3431,9 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
   const paired = relay(`${service.origin}/v1`); paired.targets[0]!.ownerTier = true;
   updateRelayStore(s => ({ ...s, relays: [paired] }));
   const requestId = `cutoff_${phase}`;
+  let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
-    const done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId,
+    done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId,
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       timeoutMs: 2000, ownerPorts: {
         launch: async () => {
@@ -3378,6 +3446,7 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
       },
     });
     await reached;
+    if (phase === "pending") await waitForRunWriter();
     const origin = "http://127.0.0.1:8899";
     const response = await PATCH(new NextRequest(`${origin}/api/external-relay/relays/${paired.id}`, {
       method: "PATCH", headers: { cookie: `llv_operator=${soloBrowserSession()}`, origin, host: "127.0.0.1:8899", "content-type": "application/json" },
@@ -3397,7 +3466,11 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
     const { sweepExternalRelayOrphans } = await import("./poller");
     await sweepExternalRelayOrphans();
     expect(readRunLedger().runs).toEqual([]);
-  } finally { release(); await service.close(); }
+  } finally {
+    release();
+    try { await done; await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
+  }
 });
 
 test("owner admission rechecks current store even when the claimed target object is stale", async () => {
@@ -3675,12 +3748,14 @@ for (const worker of [false, true]) test(`owner runner exception with a refused 
     // Later recovery confirms the stop and sends nothing more.
     recover = true;
     while (!readRunLedger().runs.find(r => r.requestId === requestId)?.ownerTurn?.confirmed) await Bun.sleep(5);
+    await waitForRunWriter();
     await sweepExternalRelayOrphans(ports);
     expect(readRunLedger().runs.find(r => r.requestId === requestId)).toBeUndefined();
     expect(completions).toHaveLength(1);
   } finally {
     recover = true; await done; writer.mockRestore(); logging.mockRestore();
-    dropRun(requestId); await service.close();
+    try { await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
   }
 }, 15000);
 
@@ -3720,7 +3795,8 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
       if (row?.ownerTurn?.cancel && row.ownerTurn.failureReply) process.exit(0);
       await Bun.sleep(5);
     }`], { cwd: process.cwd(), env: { ...process.env, FIXTURE_HOME: home, FIXTURE_REQUEST: JSON.stringify(request),
-    FIXTURE_CONVERSATION: conversationId, FIXTURE_REASON: `${reason} ${paired.credential}` }, stdout: "pipe", stderr: "pipe" });
+    FIXTURE_CONVERSATION: conversationId, FIXTURE_REASON: `${reason} ${paired.credential}` },
+    stdout: "ignore", stderr: "inherit", timeout: 20_000 });
   const logging = spyOn(console, "error").mockImplementation(() => {});
   try {
     expect(await child.exited).toBe(0);
@@ -3761,7 +3837,7 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
     expect(completions.length).toBe(recovery === "completed" ? 0 : 1);
     expect(JSON.stringify(completions)).not.toContain(paired.credential);
   } finally {
-    child.kill(); await child.exited; logging.mockRestore(); dropRun(requestId); await service.close();
+    logging.mockRestore(); dropRun(requestId); await service.close();
   }
 }, 30000);
 
@@ -4306,7 +4382,9 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
       : { status: 503, body: { conversationId } },
     observe: async () => ({ state: "failed" as const, conversationId,
       failure: { kind: "launch-failed" as const, detail: "receipt failed before cleanup was confirmed" } }),
-    stop: async () => { if (++stops === 3) reached(); if (!recover) throw Error("control receipt pending"); }, stopRetryMs: 1,
+    // The recovered conversation is bound after the first three refusals,
+    // before the next control attempt starts.
+    stop: async () => { if (++stops === 4) reached(); if (!recover) throw Error("control receipt pending"); }, stopRetryMs: 1,
   };
   let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
@@ -4314,7 +4392,6 @@ for (const admission of ["failed_receipt", "lost_response"] as const) test(`owne
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { ownerPorts: ports });
     void done.then(() => { finished = true; });
     await refused;
-    await new Promise<void>(r => setImmediate(r));
     expect(finished).toBe(false);
     expect(readRunLedger().runs[0]).toMatchObject({ conversationId, ownerTurn: { cancel: "kill", admissionComplete: true } });
     expect(readAnswerRecord(paired.id, "target_1", admission)?.conversationId).toBe(conversationId);
@@ -4919,6 +4996,23 @@ test("a chain tool loop resumes its session and sends only each new result batch
 });
 
 
+test("every round of a chain tool loop carries the owner's clock as it reads at that round", async () => {
+  const start = Date.parse("2026-01-20T13:45:10.000Z"), step = 7 * 60_000;
+  let now = start;
+  const run = await runLoopCase({ chainConversations: true, runtime: { now: () => now },
+    plan: `return round<=2?{action:'call',text:'',reply_to:null,calls:[call('search_docs',{query:'round '+round})]}:reply;`,
+    response: body => { now += step; return { body: { ...x1Results.ok, call_id: body.call_id } }; } });
+  expect(run.completion).toMatchObject({ outcome: "answered" });
+  expect(run.calls).toHaveLength(2); expect(run.rounds).toHaveLength(3);
+  run.rounds.forEach((round: { prompt: string }, index: number) =>
+    expect(round.prompt).toContain(relayClockSection(relayClock(start + index * step))));
+  // Later rounds stay compact: the new result batch alone, without the conversation or the static sections.
+  for (const round of run.rounds.slice(1)) {
+    expect(round.prompt).not.toContain("<conversation>\n"); expect(round.prompt).not.toContain("<service_instructions>");
+  }
+  expect(projectionsOf(run, 1)).toHaveLength(1); expect(projectionsOf(run, 2)).toHaveLength(1);
+});
+
 test("owner pins survive member subthreads and refuse another chat or requester", async () => {
   const { readConversations } = await import("./conversations");
   const server = await startTestRelay(() => ({ body: { status: "ok" } }));
@@ -5436,6 +5530,58 @@ for (const scenario of ["public", "loopback-dns", "private-redirect"] as const) 
     expect(readAnswerRecord(paired.id, "target_1", `page_${engine}_${scenario}`)?.profile).toMatchObject({ pageRead: true });
     expect(readAnswerRecord(paired.id, "target_1", `page_${engine}_${scenario}`)?.toolCalls?.[0]).toMatchObject({ local: true, status: scenario === "public" ? "ok" : "denied" });
   } finally { await service.close(); page.closeAllConnections(); await new Promise<void>(resolve => page.close(() => resolve())); }
+});
+
+test.each(["codex", "claude"] as const)("%s answers a large chained group request using the advertised local reader", async engine => {
+  setRelaySwitch("chain_conversations", true);
+  const completions: unknown[] = [], reads: string[] = [];
+  const service = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: completions.length ? "accepted" : "ok" } };
+  });
+  const paired = relay(`${service.origin}/v1`);
+  paired.targets[0]!.engine = engine;
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  const request = { ...sampleRequest, request_id: `group_page_${engine}`, chat: { key: "group-page-fixture", type: "group" },
+    input: { ...sampleRequest.input, requester: { ...contextRequest.input.requester, is_admin: false, can_restrict_members: false },
+      documents: Array.from({ length: 5 }, (_, i) => ({ title: String(i), text: "x".repeat(13600) })) } };
+  // Select a reader from the structured catalogue and the actual CLI schema.
+  // Without a matching reader the native open cannot prove its URL.
+  const script = stub(`
+    const p = await Bun.stdin.text(), args = process.argv;
+    const arg = name => args[args.indexOf(name) + 1];
+    const codex = args.includes('--output-schema');
+    const emit = event => console.log(JSON.stringify(event));
+    if (!codex) emit({type:'system',subtype:'init',session_id:arg(args.includes('--resume')?'--resume':'--session-id'),
+      tools:['StructuredOutput','WebSearch'],mcp_servers:[]});
+    const schema = codex ? await Bun.file(arg('--output-schema')).json() : JSON.parse(arg('--json-schema'));
+    const section = name => JSON.parse(p.split('<'+name+'>\\n')[1]?.split('\\n</'+name+'>')[0] ?? '[]');
+    const [page] = section('tool_results');
+    let answer = {action:'reply',text:page?.output ?? 'unchecked',reply_to:null,calls:[]};
+    if (!page) {
+      const reader = section('tools').find(t => t.mode==='direct' && t.effect==='read' &&
+        t.parameters?.properties?.url && schema.properties.calls.items.properties.tool.enum.includes(t.name));
+      if (reader) answer = {action:'call',text:'',reply_to:null,calls:[
+        {tool:reader.name,arguments:JSON.stringify({url:'https://example.org/page'}),cursor:null}]};
+      else if (codex) emit({type:'item.completed',item:{type:'web_search',action:{type:'open_page'}}});
+      else emit({type:'assistant',message:{content:[{type:'tool_use',name:'WebFetch'}]}});
+    }
+    if (codex) await Bun.write(arg('--output-last-message'),JSON.stringify(answer));
+    else emit({type:'result',subtype:'success',structured_output:answer});
+  `);
+  try {
+    const completion = await runClaimedRequest(paired, request, undefined, { command: script,
+      pageReader: { ...createPageReader(), async readPublicPage(url) {
+        reads.push(url);
+        return { status: "ok", output: "Checked", truncated: false };
+      } } });
+    expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Checked" } });
+    expect(completions).toHaveLength(1);
+    expect(reads).toEqual(["https://example.org/page"]);
+    const record = readAnswerRecord(paired.id, request.target_id, request.request_id);
+    expect(record?.chain?.promptBytes).toBeGreaterThan(68000);
+    expect(record?.toolCalls).toMatchObject([{ tool: "read_page", local: true, status: "ok" }]);
+  } finally { setRelaySwitch("chain_conversations", false); await service.close(); }
 });
 
 for (const engine of ["codex", "codex-cloud"] as const)

@@ -26,6 +26,10 @@ libc.process_vm_readv.restype = c.c_ssize_t
 MACHINES = {"x86_64": (0xC000003E, 317, (2, 257, 437), (59, 322)),
             "aarch64": (0xC00000B7, 277, (56, 437), (221, 281))}
 RECV, SEND, ID_VALID = 0xC0502100, 0xC0182101, 0x40082102
+# How long a finished command's adopted children may take to finish leaving
+# before they are survivors. It is OWNED_PROCESS_DRAIN_MS in
+# src/lib/testing/ownedDrain.ts, which the other owned-process checks share.
+OWNED_PROCESS_DRAIN_SECONDS = 3.0
 
 
 class Filter(c.Structure):
@@ -270,7 +274,11 @@ def cancel_children(sig):
     return signal_children(sig)
 
 
-def finish_children(cancelled, survivor_record=None):
+def finish_children(cancelled, survivor_record=None, drain_seconds=OWNED_PROCESS_DRAIN_SECONDS):
+    # `cancelled` is a flag or a callable read again while draining, so a
+    # cancellation that arrives then ends the drain at once.
+    is_cancelled = cancelled if callable(cancelled) else lambda: cancelled
+
     def reap():
         while True:
             try:
@@ -280,10 +288,8 @@ def finish_children(cancelled, survivor_record=None):
             if not pid:
                 return
 
-    settle_deadline = time.monotonic() + 0.02
-    while True:
-        reap()
-        remaining = set()
+    def running():
+        live = set()
         for pid in child_pids(os.getpid()):
             try:
                 fd = os.pidfd_open(pid)
@@ -293,22 +299,41 @@ def finish_children(cancelled, survivor_record=None):
                     exited = select.poll()
                     exited.register(fd, select.POLLIN)
                     if not exited.poll(0):
-                        remaining.add(pid)
+                        live.add(pid)
                 finally:
                     os.close(fd)
             except (FileNotFoundError, ProcessLookupError):
                 pass
+        return live
+
+    settle_deadline = None
+    drain_deadline = time.monotonic() + drain_seconds
+    while True:
+        reap()
+        remaining = running()
         # Terminal parents can have forked another child after our snapshot.
         # Reap them and refresh adoption before certifying an empty tree.
         reap()
         if remaining:
-            break
+            # An adopted child may still be acting on its teardown signal or
+            # ending because it saw its owner go. Judge it after the shared
+            # bounded drain; a cancellation cleans up at once.
+            if is_cancelled() or time.monotonic() >= drain_deadline:
+                break
+            settle_deadline = None
+            time.sleep(0.02)
+            continue
         pending = child_pids(os.getpid())
         if not pending:
             return False
+        # A child that exited between the reap and this snapshot gets its own
+        # short settle window, including one that ended while draining.
+        if settle_deadline is None:
+            settle_deadline = time.monotonic() + 0.02
         if time.monotonic() >= settle_deadline:
             remaining = pending
             break
+    cancelled = is_cancelled()
     leaked = not cancelled
     if leaked:
         # This is the owned runner's cleanup verdict even when the subreaper
@@ -378,7 +403,7 @@ def reuse_listener(survivor_record):
             pid, status = os.waitpid(-1, 0)
             if pid == child:
                 result = os.waitstatus_to_exitcode(status)
-                leaked = finish_children(cancelled, survivor_record)
+                leaked = finish_children(lambda: cancelled, survivor_record)
                 return result or int(leaked)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -538,7 +563,9 @@ def main():
                 replace(b"LLV_OWNED_TEST_RUN_CGROUP", os.fsencode(scope))
             keys = [b"LLV_CHECK_ENTRY_PID"]
             if kind == "test":
-                keys.append(b"LLV_PORTABLE_TEST_RUNNER_PID")
+                # A guarded service keeps the portable placeholder at zero.
+                if not group or "LLV_ISOLATED_PHASE" not in env:
+                    keys.append(b"LLV_PORTABLE_TEST_RUNNER_PID")
                 if "LLV_OWNED_TEST_RUNNER_PID" in env:
                     keys.append(b"LLV_OWNED_TEST_RUNNER_PID")
             for key in keys:
@@ -807,7 +834,7 @@ def main():
                 if ticket[3] and time.monotonic() >= ticket[4]:
                     refuse(pid, "admission connect deadline expired")
                     close_ticket(pid)
-        leaked = finish_children(cancelled, survivor_record)
+        leaked = finish_children(lambda: cancelled, survivor_record)
         return result or int(leaked)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
