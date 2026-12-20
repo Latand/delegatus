@@ -158,7 +158,7 @@ test("unconfirmed rows stop spinning and copy the original words without sending
   const copied: string[] = [];
   clipboard.writeText = async text => { copied.push(text); };
   const original = globalThis.fetch;
-  globalThis.fetch = (async () => Response.json({ operatorMessages: [] })) as typeof fetch;
+  globalThis.fetch = (async () => Response.json({ operatorMessages: [] })) as unknown as typeof fetch;
   try {
     for (const projected of [false, true]) {
       await act(async () => root.render(projected
