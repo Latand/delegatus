@@ -739,6 +739,7 @@ for (const timing of ["before execution", "during Git verification", "after fina
         const review = h.lane.runs[1]!.attempts[0]!;
         review.state = "needs_decision"; review.verdict = null; review.completedAt = null;
         review.conversationId = "conversation_fixture_review";
+        review.agentPath = path.join(h.root, "review.jsonl");
         review.error = "host unavailable before terminal verdict settlement";
         review.reviewedHead = h.head;
         review.report = { seq: 1, at: new Date().toISOString(),
@@ -752,7 +753,9 @@ for (const timing of ["before execution", "during Git verification", "after fina
         h.lane.stateDetail = review.error;
         savePipelines([h.lane]);
         const ports = { ...h.ports, remoteActionSupported: () => true, pathForConversation: () => null,
-          conversationRuntime: () => null, sourcePathAllowed: () => false, conversationRegistered: () => false };
+          conversationRuntime: () => null, sourcePathAllowed: (file: string) => file === review.agentPath,
+          durableTurnEvidence: async () => ({ turn: "terminal" as const, lastRecordAt: Date.parse(review.report!.at), message: null }),
+          conversationRegistered: () => false };
         expect((await patchPipeline(h.lane.id, { action: "skip-stage" }, ports)).error).toBeUndefined();
         const admittedRevision = pipelineRevision(h.current());
         let delayed = false;
@@ -1344,9 +1347,13 @@ test("the publication hook environment drops the Viewer's settings and keeps the
     LLV_DOCKER_NSENTER_SHIMS: "1" });
   // Viewer controls are removed while the container's host-user lookup shim
   // remains available to the isolated native-tool admission path.
-  expect(Object.values(env).filter(value => value !== undefined)).toEqual(["1"]);
-  expect(env.LLV_DOCKER_NSENTER_SHIMS).toBe("1");
-  expect(Object.keys(env).sort()).toEqual(["DELEGATUS_DEBUG", "LLV_DOCKER_NSENTER_SHIMS", "LLV_LANG", "LLV_LAUNCHER_CHECKOUT", "LLV_LAUNCHER_REEXEC", "LLV_SKIP_HOOKS", "LLV_STATE_OWNER", "LLV_TOKEN", "NEXT_RUNTIME", "NODE_ENV"]);
+  const { BUN_INSTALL_CACHE_DIR, UV_CACHE_DIR, GOMODCACHE, LLV_DOCKER_NSENTER_SHIMS, ...removed } = env;
+  expect(BUN_INSTALL_CACHE_DIR).toBe(path.join("/sandbox/home", ".bun", "install", "cache"));
+  expect(UV_CACHE_DIR).toBe(path.join("/sandbox/home", ".cache", "uv"));
+  expect(GOMODCACHE).toBe(path.join("/sandbox/home", "go", "pkg", "mod"));
+  expect(LLV_DOCKER_NSENTER_SHIMS).toBe("1");
+  expect(Object.values(removed).every(value => value === undefined)).toBe(true);
+  expect(Object.keys(removed).sort()).toEqual(["DELEGATUS_DEBUG", "LLV_LANG", "LLV_LAUNCHER_CHECKOUT", "LLV_LAUNCHER_REEXEC", "LLV_SKIP_HOOKS", "LLV_STATE_OWNER", "LLV_TOKEN", "NEXT_RUNTIME", "NODE_ENV"]);
 });
 
 test("a publisher that died with its Viewer retries at once, and that retry is counted against the same bound", async () => {

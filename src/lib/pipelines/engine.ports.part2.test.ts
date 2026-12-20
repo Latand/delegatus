@@ -762,6 +762,8 @@ test("held pending cursors let the real controller idle and release one successo
   const heartbeats: import("./controller").FlowPipelineControllerHeartbeat[] = [];
   h.ports.drainHold = () => held ? { id: "hold", target: "a".repeat(40), since: "2026-01-01T00:00:00Z", until: Number.MAX_SAFE_INTEGER } : null;
   await create(h.ports);
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.cursor?.state).toBe("pending");
   const controller = new FlowPipelineController({
     tickPipelines: (entries) => tickPipelines(entries, h.ports),
     scan: async () => ({ files: [], complete: true }),
@@ -983,10 +985,11 @@ test("pipeline account admission retains reserved custody without parking or con
   let ticking: ReturnType<typeof tickPipelines> | undefined;
   let lock: ReturnType<typeof spyOn<typeof mutation, "withAccountMutationLockAsync">> | undefined;
   try {
-    await create(h.ports); await tickPipelines([], h.ports);
+    await create(h.ports);
     locking = nativeLock(async () => { entered(); await gate; }); await acquired;
     lock = spyOn(mutation, "withAccountMutationLockAsync").mockImplementation((...args) => { queued(); return nativeLock(...args); });
-    ticking = tickPipelines([], h.ports); await waiting;
+    ticking = tickPipelines([], h.ports);
+    expect(await Promise.race([waiting.then(() => true), ticking.then(() => false)])).toBe(true);
     drain.writeDrain(drain.drainFile(), { id: "legacy-admission", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
     resume(); await locking; await ticking;
     expect(spawn).not.toHaveBeenCalled();

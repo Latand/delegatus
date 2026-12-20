@@ -90,7 +90,7 @@ test("retry-stage replaces a timed-out repair on an idle resident host without r
 });
 
 test("retry-stage starts a fresh producer after a privacy repair identifies unpublished commit metadata", async () => {
-  const f = await refusedFixture("privacy", true);
+  const f = await refusedFixture("privacy", "accepted");
   try {
     const now = Date.parse(f.h.ports.now()) + 1_000;
     f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: {
@@ -142,12 +142,17 @@ fi
 exit 1
 `, { mode: 0o700 });
     await f.commit("first implementation"); await f.finish();
-    const typeFix = await f.commit("types fixed"); clock += 1_000;
+    // The passed attempt's Git guard has retired. The controller commits
+    // the repair output when the continuation finishes.
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "types fixed\n");
+    clock += 1_000;
     f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: { text: "type repair completed", ts: clock }, lastRecordAt: clock });
     for (let n = 0; n < 3; n++) await tickPipelines([], f.h.ports);
     expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome).toEqual({ status: "accepted" });
     expect(current().runs[0]!.attempts).toHaveLength(2);
     expect(current().runs[0]!.attempts[1]!.input).toContain("remaining publication assertion");
+    const typeFix = await f.git(f.lane(), "rev-parse", "HEAD");
+    expect(await f.git(f.lane(), "show", "HEAD:file.txt")).toBe("types fixed");
     expect(current().lastPassedCommit).toBe(typeFix);
     expect(f.h.spawnInputs).toHaveLength(2);
     const final = await f.commit("all fixed"); await f.finish(2);

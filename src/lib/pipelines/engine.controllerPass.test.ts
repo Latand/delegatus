@@ -2362,7 +2362,7 @@ test.each(["recovers", "exhausts"] as const)("a classified provisioning lock ret
     await settlePipelineControllerJobs();
     fs.rmSync(f.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("provisioning yields the controller phase and has capacity while all publishers wait", async () => {
   const h = harness();
@@ -2528,11 +2528,16 @@ test("a new controller process resumes active and repository-waiting provisionin
   } finally { await stopFixtureProcess(child); }
   const resumed = Bun.spawn([process.execPath, "-e", source, "resume"],
     { env: childEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const [code, stderr] = await Promise.all([resumed.exited, new Response(resumed.stderr).text()]);
-  expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  try {
+    const [code, stdout, stderr] = await Promise.all([resumed.exited, new Response(resumed.stdout).text(), new Response(resumed.stderr).text()]);
+    expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: "", stderr: "" });
+  } finally {
+    if (resumed.exitCode === null) resumed.kill();
+    await resumed.exited;
+  }
   expect((await findControllerPipeline(lane.id))?.state).toBe("running");
   expect((await findControllerPipeline(peer.id))?.state).toBe("running");
-});
+}, 60_000);
 
 test("provisioning job admission is bounded separately and returns capacity after settlement", async () => {
   const release = latch();

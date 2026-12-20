@@ -6,6 +6,19 @@ import type { AgentRegistry as AgentRegistryInstance } from "@/lib/agent/registr
 import fs from "node:fs";
 import os from "node:os";
 
+
+// Provision the checkout under a drain so no real activation precedes the
+// interrupted attempt that the restart cases install.
+async function provisionInterruptedAttempt(h: ReturnType<typeof harness>) {
+  await tickPipelines([], { ...h.ports, drainHold: () => ({
+    id: "restart", target: ORIGIN_MAIN_SHA, since: h.ports.now(), until: Number.MAX_SAFE_INTEGER,
+  }) });
+  expect(h.spawnInputs).toHaveLength(0);
+  const lane = loadPipelines()[0]!;
+  expect(lane.cursor?.state).toBe("pending");
+  lane.runs[0]!.attempts = [];
+  savePipelines([lane]);
+}
 test("a pass whose commit failed retries settlement without rerunning stage work before publishing", async () => {
   const h = harness();
   const box = publishHarness(h);
@@ -178,7 +191,6 @@ const CALLBACK_TIMEOUT = "Codex callback listener failed before dispatch: timed 
 test("issue 3066: a repeated diagnosed callback startup failure remains an automatic launch retry", async () => {
   const h = harness();
   await create(h.ports, CODEX_RETRY_STAGES as never);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const scheduled: number[] = [];
   const durable = durableRetryReceipts(h, CALLBACK_EXIT);
@@ -230,7 +242,6 @@ test.skipIf(!process.env.LLV_CALLBACK_REPLAY_FILE)("callback persisted budget ch
 test("callback retry budget survives a real controller process restart", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   frozenWallClock(h);
   h.ports.spawnAgent = async (_input, onReserved) => {
     await onReserved({ launchId: "launch-before-restart", conversationId: "conversation_before_restart" });
@@ -266,7 +277,6 @@ test("callback retry budget survives a real controller process restart", async (
 test.each([HOST_UNAVAILABLE, CALLBACK_EXIT, CALLBACK_TIMEOUT, CALLBACK_SIGNAL])("a transient transport failure after reservation retries the same attempt from its failed receipt: %s", async (failure) => {
   const h = harness();
   const created = await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const receipts = new Map<string, ReturnType<PipelinePorts["spawnReceipt"]>>();
@@ -340,7 +350,6 @@ test.each([
 ])("callback ownership and ambiguous legacy failures stay refused: %s", async (failure) => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   let calls = 0;
   const claims: string[] = [];
   h.ports.spawnAgent = async (_input, onReserved) => {
@@ -364,7 +373,6 @@ test.each([
 ] as const)("a runtime-host transport failure with $fate parks without re-dispatching (#1678)", async ({ receipt }) => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const scheduled: number[] = [];
   const claims: string[] = [];
   let spawnCalls = 0;
@@ -399,7 +407,6 @@ test.each([
 test.each([null, "starting"] as const)("a callback launch with %s evidence stays fenced", async (state) => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   let calls = 0;
   const claims: string[] = [];
   h.ports.spawnAgent = async (_input, onReserved) => {
@@ -419,7 +426,6 @@ test.each([null, "starting"] as const)("a callback launch with %s evidence stays
 test.each([HOST_UNAVAILABLE, CALLBACK_EXIT, CALLBACK_SIGNAL])("transport retries are bounded and preserve repeated causes: %s", async (failure) => {
   const h = harness();
   await create(h.ports, CODEX_RETRY_STAGES as never);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const scheduled: number[] = [];
   const dispatchTimes: number[] = [];
@@ -473,7 +479,6 @@ test.each([HOST_UNAVAILABLE, CALLBACK_EXIT, CALLBACK_SIGNAL])("transport retries
 test("a busy account mutation after reservation retries once its receipt has failed (#1678)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
@@ -518,7 +523,7 @@ test("a busy account mutation after reservation retries once its receipt has fai
 test("a spawn interrupted by a restart retries from a transient failed receipt instead of parking (#1678)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionInterruptedAttempt(h);
   const pipeline = loadPipelines()[0]!;
   pipeline.runs[0]!.attempts.push({
     n: 1,
@@ -570,7 +575,7 @@ test("a spawn interrupted by a restart retries from a transient failed receipt i
 test("a spawn interrupted by a restart still parks on a deterministic failed receipt (#1678)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionInterruptedAttempt(h);
   const pipeline = loadPipelines()[0]!;
   pipeline.runs[0]!.attempts.push({
     n: 1,
@@ -748,7 +753,6 @@ test("a spawn that throws leaves its own failed receipt readable through the sam
 test("an unverified first delivery retains its receipt when the stage transcript was never created", async () => {
   const h = harness();
   const created = await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
@@ -805,7 +809,6 @@ test("an unverified first delivery retains its receipt when the stage transcript
 test("an unverified first delivery never sends a second prompt where the stage transcript exists (#1750)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const scheduled: number[] = [];
   const claims: string[] = [];
   let spawnCalls = 0;
@@ -850,7 +853,6 @@ test("an unverified first delivery never sends a second prompt where the stage t
 test("a non-transient spawn failure still parks at once (#1750)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const scheduled: number[] = [];
   let spawnCalls = 0;
   h.ports.spawnAgent = async () => {
@@ -875,7 +877,6 @@ test("a non-transient spawn failure still parks at once (#1750)", async () => {
 test.each([HOST_UNAVAILABLE, CALLBACK_EXIT])("a failed receipt that settles before its retry claim parks instead of re-dispatching: %s", async (failure) => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const scheduled: number[] = [];
   let spawnCalls = 0;
   h.ports.spawnAgent = async (_input, onReserved) => {
@@ -909,7 +910,6 @@ test("a failed staged read-write startup keeps dirty work and automatically rela
   await create(h.ports, [
     { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}}", next: null },
   ] as never);
-  await tickPipelines([], h.ports);
   const baseExec = h.ports.exec;
   h.ports.exec = (command, args, cwd) => args[0] === "status"
     ? { code: 0, stdout: " M src/partial-edit.ts\n", stderr: "" } : baseExec(command, args, cwd);
@@ -953,7 +953,6 @@ test("a failed staged read-write startup keeps dirty work and automatically rela
 test("a failed receipt that staged a session still retries a read-only stage (#1678 review)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
   let spawnCalls = 0;
@@ -988,7 +987,6 @@ test("a read-write launch the deploy handover failed after staging waits and rel
   await create(h.ports, [
     { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}}", next: null },
   ] as never);
-  await tickPipelines([], h.ports);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
   let spawnCalls = 0;
@@ -1030,7 +1028,7 @@ test("a read-write launch the deploy handover failed after staging waits and rel
 test("a spawn interrupted by a long restart starts its retry budget at the first sighting (#1678 review)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionInterruptedAttempt(h);
   const scheduled: number[] = [];
   Object.assign(h.ports, { scheduleTick: (delayMs: number) => { scheduled.push(delayMs); } });
   const twentyMinutesAgo = new Date(Date.parse(h.ports.now()) - 20 * 60_000).toISOString();
@@ -1049,7 +1047,7 @@ test("a spawn interrupted by a long restart starts its retry budget at the first
 test("a spawn interrupted by a restart with its wait already spent parks with the rounds and seconds (#1678 review)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionInterruptedAttempt(h);
   const claims: string[] = [];
   h.ports.claimSpawnRetry = (launchId) => { claims.push(launchId); return "claimed"; };
   const now = Date.parse(h.ports.now());
@@ -1071,7 +1069,6 @@ test("a spawn interrupted by a restart with its wait already spent parks with th
 test("a busy lock a minute into a runtime-host wait keeps the host's ten-minute budget (#1678 review 2)", async () => {
   const h = harness();
   await create(h.ports, CODEX_RETRY_STAGES as never);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
@@ -1128,7 +1125,6 @@ test("a busy lock a minute into a runtime-host wait keeps the host's ten-minute 
 test("a busy-lock wait alone opens on the budget that outlasts a deploy (#1750)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const scheduled: number[] = [];
   h.ports.spawnAgent = async () => { throw new Error("account mutation is busy; retry shortly"); };
@@ -1149,7 +1145,6 @@ test("a busy-lock wait alone opens on the budget that outlasts a deploy (#1750)"
 test("a delivery controller between publications keeps the thirty-second budget (#1750)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const scheduled: number[] = [];
   h.ports.spawnAgent = async () => { throw new Error("structured delivery controller is unavailable"); };
@@ -1170,7 +1165,6 @@ test("a delivery controller between publications keeps the thirty-second budget 
 test("a retry after an in-activation handshake retry never reuses a client attempt id (#1678 review 2)", async () => {
   const h = harness();
   const created = await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const clientAttemptIds: string[] = [];
@@ -1211,7 +1205,7 @@ test("a retry after an in-activation handshake retry never reuses a client attem
 test("a retry after a restart never reuses the retired launch's client attempt id (#1678 review 2)", async () => {
   const h = harness();
   const created = await create(h.ports);
-  await tickPipelines([], h.ports);
+  await provisionInterruptedAttempt(h);
   Object.assign(h.ports, { scheduleTick: () => {} });
   interruptedSpawnAttempt(h, h.ports.now());
 
@@ -1232,7 +1226,6 @@ test("a retry after a restart never reuses the retired launch's client attempt i
 test("a spawn call is counted before it is made, so a restart that interrupts it cannot hand its client attempt id to the retry (#1678 review 2)", async () => {
   const h = harness();
   const created = await create(h.ports, CODEX_RETRY_STAGES as never);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const clientAttemptIds: string[] = [];
