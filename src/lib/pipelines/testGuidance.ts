@@ -20,6 +20,6 @@ export function resolveStageTestGuidance(toolingCwd = process.cwd()): string {
     "On Codex, call wait_for_check once with the recorder's runId and a reason naming the check. It returns the exit and a bounded tail after cleanup. If the tool is unavailable, end the turn after the recorder publishes its runId.",
     "On Claude, end the turn after recording starts, or keep the recorder as a harness background task. The same stage resumes when the check exits. If the recorder dies without an exit, preserve the original run and treat its result as unknown.",
     "Skip polling, observer shells and sleeps for check progress. Keep the attempt open while the check runs. For a checkpoint that transfers custody, retain an immutable buildManifest and an accepted recorded_check handoff.",
-    "The owned runner ends detached descendants on deadline or cancellation. Use it for lifecycle tests.",
+    "The owned runner ends detached descendants on deadline or cancellation. You must never bypass it for lifecycle tests.",
   ].join(" ");
 }
