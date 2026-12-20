@@ -5207,6 +5207,7 @@ async function reconcileHistoricalAttempts(pipeline: Pipeline, entries: FileEntr
             attempt.accountId = receipt.accountId ?? attempt.accountId ?? null;
             if (receipt.state === "failed" || receipt.state === "conflicted") {
               await retireStageGitGuard(receipt.launchId);
+              attempt.gitRetiredLaunchId = receipt.launchId;
               attempt.state = "failed";
               attempt.completedAt = ports.now();
               attempt.error = `historical spawn ended in receipt state ${receipt.state}`;
@@ -5222,7 +5223,9 @@ async function reconcileHistoricalAttempts(pipeline: Pipeline, entries: FileEntr
         changed = JSON.stringify(attempt) !== before || changed;
         continue;
       }
-      await retireStageGitGuard(attempt.launchId);
+      const launchId = attempt.launchId;
+      await retireStageGitGuard(launchId);
+      if (launchId) attempt.gitRetiredLaunchId = launchId;
       const parsed = parsePipelineStageVerdict(durable.message!.text);
       attempt.completedAt = new Date(durable.message!.ts).toISOString();
       attempt.output = null;
