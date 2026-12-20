@@ -1,8 +1,9 @@
-import { expect, test, patchPipeline, realProvisioningRepo, fs, path, savePipelines, LIMITED_ACCOUNT, pipelineIdentity, tickPipelines, loadPipelines } from "./engine.fixture";
+import { expect, test, patchPipeline, realProvisioningRepo, fs, path, savePipelines, LIMITED_ACCOUNT, pipelineIdentity, loadPipelines } from "./engine.fixture";
 import { spawnSync } from "node:child_process";
 import { HostedCloudError, HostedSessionTimeout } from "./cloudHostedErrors";
 import { until } from "./fixtures/ownedStageControl";
-import { assignPipelineDelivery } from "./store";
+import { tickPipelinesController } from "./controllerPass";
+import { assignPipelineDelivery, withPipelineMutation } from "./store";
 import { settlePipelineControllerJobs, waitForPipelineControllerJob } from "./controllerJobs";
 import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
@@ -135,21 +136,57 @@ test("a moved container head cannot supply a snapshot for an offline retry", asy
   } finally { await f.cleanup(); }
 }, 120_000);
 
-test("a receipt write conflict retries the prepared patch after immediate container loss", async () => {
-  const f = await builderLane();
-  f.h.ports.cloudClient!.readDiff = async input => {
-    const diff = await f.container.reads.readDiff(input);
-    f.container.state.offline = true;
-    injectStateWriteFaultForTests({ site: "commit", collection: "pipelines", times: 1, error: new StateSnapshotChangedError() });
-    return diff;
-  };
-  try {
-    await finish(f);
-    expect(f.container.calls.exports).toBe(1);
-    expect(attempt().n).toBe(1);
-    await expectCommitted(f);
-  } finally { injectStateWriteFaultForTests(null); await f.cleanup(); }
-}, 120_000);
+for (const state of ["paused", "running"] as const) {
+  test.each(["backoff", "restart", "withdrawal"] as const)(`a real writer holds the prepared ${state} receipt through %s`, async mode => {
+    const f = await builderLane();
+    const execute = f.h.ports.exec;
+    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let writer: Promise<void> | undefined, applications = 0;
+    f.h.ports.exec = async (command, args, cwd, env, options) => {
+      const result = await execute(command, args, cwd, env, options);
+      if (args[0] === "apply" && args[1] === "--index") applications++;
+      if (args[0] === "write-tree" && env?.GIT_INDEX_FILE && !writer) {
+        f.container.state.offline = true;
+        writer = withPipelineMutation(async (rows, persist) => {
+          held.resolve();
+          if (mode === "restart") await until(release.promise, 10_000);
+          else await Bun.sleep(350);
+          if (mode === "withdrawal") {
+            rows[0]!.runs[0]!.attempts[0]!.cloud!.submissionAbandoned = { at: f.h.ports.now(), reason: "withdrawn" };
+            await persist(rows);
+          }
+        });
+        await until(held.promise);
+      }
+      return result;
+    };
+    try {
+      if (state === "paused") await act(f, { action: "pause" });
+      await stepAfter(f, 5_000);
+      expect(writer).toBeDefined();
+      release.resolve();
+      await writer;
+      expect(f.container.calls.exports).toBe(1);
+      if (mode === "withdrawal") {
+        expect(attempt().cloud?.patch).toBeUndefined();
+        expect(attempt().cloud?.submissionAbandoned?.reason).toBe("withdrawn");
+        expect(applications).toBe(0);
+        return;
+      }
+      if (mode === "restart") {
+        expect(attempt().cloud?.patch).toBeUndefined();
+        f.h.advanceWallClock(600_000);
+        expect(restarted(f, true, 1)).toEqual({ state, exports: 0 });
+      }
+      await expectSavedOnly(f);
+      if (state === "paused") await act(f, { action: "resume" });
+      await finish(f);
+      await expectCommitted(f);
+      expect(applications).toBe(1);
+      expect(f.container.calls.exports).toBe(1);
+    } finally { release.resolve(); await writer; await f.cleanup(); }
+  }, 120_000);
+}
 
 test.each(["online", "offline", "retry", "applying"] as const)("legacy reconstructed receipt requires a complete export (%s)", async mode => {
   const f = await builderLane();
@@ -217,14 +254,14 @@ test("a diff over 2 MB is exported, verified and committed", async () => {
   } finally { await f.cleanup(); }
 }, 120_000);
 
-test("four paused exports leave six running lanes able to poll", async () => {
+async function concurrentBuilders(paused: boolean) {
   const { h, client } = await fixture({ stages: [builder] as never });
   await submitted(h);
   const template = lane();
   const copies = Array.from({ length: 10 }, (_, index) => {
     const id = "12345ab" + index;
     const row = { ...structuredClone(template), id, ...pipelineIdentity(id, template.task, template.repoDir) };
-    if (index < 4) { row.state = "paused"; row.pausedState = "running"; }
+    if (paused && index < 4) { row.state = "paused"; row.pausedState = "running"; }
     const cloud = row.runs[0]!.attempts[0]!.cloud!;
     cloud.taskId = id;
     cloud.taskUrl = "https://example.com/cloud/" + id;
@@ -232,47 +269,75 @@ test("four paused exports leave six running lanes able to poll", async () => {
     assignPipelineDelivery(row, { ...template.delivery!.target, branch: "refs/heads/" + row.branch }, false, () => null);
     return row;
   });
-  const held = copies.slice(0, 4), running = copies.slice(4);
-  const started = new Map(held.map(row => [row.id, Promise.withResolvers<void>()]));
-  const release = new Map(held.map(row => [row.id, Promise.withResolvers<void>()]));
-  const polls = new Set<string>();
-  let lastPoll = Promise.resolve();
+  return { h, client, held: copies.slice(0, 4), running: copies.slice(4) };
+}
+
+test("four simultaneous paused completions export on the first pass under a real writer", async () => {
+  const { h, client, held } = await concurrentBuilders(true);
+  const ready = Promise.withResolvers<void>(), answer = Promise.withResolvers<void>();
+  const polls = new Set<string>(), exports: string[] = [];
   client.poll = async ({ taskId }) => {
-    if (started.has(taskId)) return { state: "completed", model: null };
     polls.add(taskId);
-    // Serialize replies so the exercise measures scheduling independently
-    // of competing state commits.
-    const prior = lastPoll;
-    lastPoll = waitForPipelineControllerJob(taskId, "settlement");
-    await prior;
-    return { state: "pending", model: null };
+    if (polls.size === held.length) ready.resolve();
+    await answer.promise;
+    return { state: "completed", model: null };
+  };
+  client.readDiff = async ({ taskId }) => { exports.push(taskId); return ""; };
+  savePipelines(held);
+  try {
+    await tickPipelinesController([], h.ports);
+    await until(ready.promise, 10_000);
+    await withPipelineMutation(async () => {
+      answer.resolve();
+      await Bun.sleep(350);
+    });
+    await settlePipelineControllerJobs();
+    expect(exports.sort()).toEqual(held.map(row => row.id));
+    for (const row of loadPipelines()) {
+      expect(row.state).toBe("paused");
+      expect(row.runs[0]!.attempts[0]!.cloud).toMatchObject({
+        observed: { state: "completed" }, patch: { digest: expect.any(String) },
+      });
+    }
+  } finally { answer.resolve(); await settlePipelineControllerJobs(); }
+}, 60_000);
+
+test.each(["paused", "running"] as const)("four %s exports leave six running lanes able to poll", async state => {
+  const { h, client, held, running } = await concurrentBuilders(state === "paused");
+  const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const polls = new Set<string>(), exports: string[] = [];
+  client.poll = async ({ taskId }) => {
+    if (held.some(row => row.id === taskId)) return { state: "completed", model: null };
+    polls.add(taskId);
+    // A fifth completed turn must wait for the same pool in either mode.
+    return { state: taskId === running[0]!.id ? "completed" : "pending", model: null };
   };
   client.readDiff = async ({ taskId }) => {
-    started.get(taskId)!.resolve();
-    await release.get(taskId)!.promise;
-    throw new HostedCloudError("export interrupted", "unavailable");
+    exports.push(taskId);
+    if (exports.length === held.length) ready.resolve();
+    if (held.some(row => row.id === taskId)) await release.promise;
+    return "";
   };
   try {
-    // Admit one at a time so that a concurrent observation write cannot
-    // abort another watcher's setup before it reaches the export.
-    savePipelines([]);
-    for (const row of held) {
-      savePipelines([...loadPipelines(), row]);
-      await tickPipelines([], h.ports);
-      await until(started.get(row.id)!.promise, 10_000);
-    }
+    savePipelines(held);
+    await tickPipelinesController([], h.ports);
+    await until(ready.promise, 10_000);
     savePipelines([...loadPipelines(), ...running]);
-    for (let pass = 0; pass < 3; pass++) {
-      await tickPipelines([], h.ports);
+    for (let pass = 0; pass < 7 && polls.size < running.length; pass++) {
+      await tickPipelinesController([], h.ports);
       await Promise.all(running.map(row => waitForPipelineControllerJob(row.id, "settlement")));
     }
     expect([...polls].sort()).toEqual(running.map(row => row.id));
-  } finally {
-    for (const row of held) {
-      release.get(row.id)!.resolve();
-      await Promise.all([waitForPipelineControllerJob(row.id, "cloud-export"), waitForPipelineControllerJob(row.id, "settlement")]);
+    expect(exports.sort()).toEqual(held.map(row => row.id));
+    release.resolve();
+    await settlePipelineControllerJobs();
+    h.advanceWallClock(30_000);
+    for (let pass = 0; pass < 7 && !exports.includes(running[0]!.id); pass++) {
+      await tickPipelinesController([], h.ports);
+      await settlePipelineControllerJobs();
     }
-  }
+    expect(exports).toContain(running[0]!.id);
+  } finally { release.resolve(); await settlePipelineControllerJobs(); }
 }, 60_000);
 
 test("a paused lane saves the finished turn without advancing and applies it on resume", async () => {

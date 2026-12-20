@@ -296,7 +296,7 @@ export function pipelineControllerJobLanes(): string[] {
  * This owner holds only scheduling custody. The existing executors retain
  * their kernel locks, inherited child descriptors and durable receipts until
  * every child and checkpoint settles, including after a phase deadline. */
-export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity: (wait: Promise<void>) => Promise<void>) => Promise<unknown>, version: () => Promise<string>, kind: JobKind = "settlement"): boolean {
+export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity: (wait: Promise<void>) => Promise<void>, takeExportSlot: () => boolean) => Promise<unknown>, version: () => Promise<string>, kind: JobKind = "settlement"): boolean {
   assertOperationLease();
   const identity = key(id, kind);
   // Publishers can wait on CPU admission for minutes. Settlement and
@@ -314,6 +314,18 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   }
   grants.delete(identity);
   active.add(identity);
+  // A running poll discovers it needs a transfer only after admission.
+  // Keep the original job (and its lane exclusion and waiters) until it
+  // settles, but charge the rest of that job to the shared export pool.
+  let slot = identity;
+  const takeExportSlot = () => {
+    if (kind !== "settlement" || slot !== identity || !hasCapacity("cloud-export")) return false;
+    active.delete(identity);
+    slot = key(id, "cloud-export");
+    active.add(slot);
+    resumeWaitingJobs();
+    return true;
+  };
   const waitOutsideCapacity = async (wait: Promise<void>) => {
     // Keep scheduling custody while a repository predecessor owns the work.
     // Its completion must reacquire capacity before this job can execute again.
@@ -340,7 +352,7 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
         throw error;
       }
       if (handoff) forgetControllerCapacityWait(id, kind);
-      try { await run(waitOutsideCapacity); }
+      try { await run(waitOutsideCapacity, takeExportSlot); }
       finally {
         try { changed = await version() !== before; }
         catch (error) { console.error("[pipelines] controller job result revision unavailable", error); }
@@ -349,7 +361,7 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
     .catch(error => console.error("[pipelines] controller job failed; durable intent retained", error))
     .finally(() => {
       jobs.delete(identity);
-      active.delete(identity);
+      active.delete(slot);
       resumeWaitingJobs();
       if (changed) {
         changes.add(root);

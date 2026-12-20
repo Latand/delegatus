@@ -22,7 +22,7 @@ import { CLOUD_CODEX_TURN_LIMIT_MS, cloudObserveRetryDelay, cloudTaskDeadlineMs,
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
-import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
+import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
@@ -10695,6 +10695,9 @@ function cloudTaskCustody(lane: Pipeline | null, stageId: string, n: number, clo
   if (!lane || lane.state === "closed" || lane.closedAt || lane.hiddenAt || lane.cursor?.stageId !== stageId) return null;
   const current = currentAttempt(lane, stageId), held = current?.cloud;
   return current?.n === n && !current.historical && held?.taskId === cloud.taskId && held.headSha === cloud.headSha
+    && held.thread?.threadId === cloud.thread?.threadId && held.thread?.turnId === cloud.thread?.turnId
+    && held.branch === cloud.branch && held.environmentId === cloud.environmentId
+    && (!cloud.accountId || (held.accountId ?? current.accountId) === cloud.accountId)
     && !held.submissionAbandoned && !held.fallback ? current : null;
 }
 
@@ -10711,21 +10714,44 @@ function cloudTaskAccount(pipeline: Pipeline, attempt: PipelineStageAttempt, clo
 
 /** Record something about a held task without moving the lane. */
 async function updateCloudTask(pipelineId: string, stageId: string, n: number, cloud: CloudStageAttempt,
-  update: (held: CloudStageAttempt) => boolean): Promise<void> {
-  await withControllerPipelineScope([pipelineId], () => withAllPipelineControllerMutation(async (lanes, persist) => {
+  update: (held: CloudStageAttempt) => boolean): Promise<boolean> {
+  return withControllerPipelineScope([pipelineId], () => withAllPipelineControllerMutation(async (lanes, persist) => {
     const lane = lanes.find(item => item.id === pipelineId);
     const current = cloudTaskCustody(lane ?? null, stageId, n, cloud);
-    if (lane && current?.cloud && update(current.cloud)) await persist([lane]);
+    if (!lane || !current?.cloud || !update(current.cloud)) return false;
+    await persist([lane]);
+    return true;
   }, undefined, true));
+}
+
+function cloudDiffJournal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) {
+  return pendingCloudDiff(cloudPatchDirectory(pipeline, stage, attempt), JSON.stringify([
+    pipeline.id, stage.id, attempt.n, cloud.taskId, cloud.thread?.threadId, cloud.thread?.turnId,
+    cloud.accountId ?? attempt.accountId, cloud.environmentId, cloud.branch, cloud.headSha,
+  ]));
+}
+
+/** A restart can finish the local checkpoint even before the next provider
+ * read. A busy writer costs neither another export nor a remote refusal. */
+async function recoverCloudDiff(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  cloud: CloudStageAttempt, ports: PipelinePorts): Promise<boolean> {
+  const receipt = await cloudDiffJournal(pipeline, stage, attempt, cloud).read().catch(error => {
+    // Never promote a damaged receipt. A fresh verified export may still
+    // be possible, under the ordinary offline and refusal bounds.
+    console.error("[pipelines] cannot recover prepared cloud diff", pipeline.id, error);
+    return null;
+  });
+  if (!receipt) return false;
+  await saveCloudDiff(pipeline, stage, attempt, cloud, ports, receipt);
+  return true;
 }
 
 /** Export a finished turn's diff from its live container, verify it against the
  * accepted head and keep it. Nothing is applied: the fence here is custody of
  * the task, so a pause or a park during the export does not discard it. */
 async function saveCloudDiff(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, cloud: CloudStageAttempt,
-  ports: PipelinePorts): Promise<NonNullable<CloudStageAttempt["patch"]>> {
+  ports: PipelinePorts, prepared?: PreparedCloudDiff): Promise<PreparedCloudDiff["patch"] | null> {
   const abort = new AbortController();
-  // The transport bounds each step; this is only the ceiling on the whole export.
   const timer = setTimeout(() => abort.abort(), CLOUD_SAVE_MAX_MS);
   try {
     const account = cloudTaskAccount(pipeline, attempt, cloud, ports);
@@ -10733,31 +10759,51 @@ async function saveCloudDiff(pipeline: Pipeline, stage: PipelineStage, attempt: 
     const reader = pipelineRecordReader(pipeline.id);
     const assertCurrent = () => {
       if (abort.signal.aborted) throw new HostedCloudError("Codex Cloud operation timed out", "unavailable");
-      if (!cloudTaskCustody(reader.read(), stage.id, attempt.n, cloud)) throw new Error("Codex Cloud task custody was withdrawn");
+      const current = cloudTaskCustody(reader.read(), stage.id, attempt.n, cloud);
+      if (!current || (current.cloud?.accountId ?? current.accountId) !== account.accountId || cloudDiffRefusal(current.cloud!))
+        throw new Error("Codex Cloud task custody was withdrawn");
       if (cloudTaskAccount(pipeline, attempt, cloud, ports).home !== account.home
         || cloudAccountVersion(account) !== credentials) throw new Error("Codex Cloud account credentials changed");
     };
-    const access: CloudTaskAccess = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
-      environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
-    const diff = await boundedCloudCall(() => { assertCurrent(); return ports.cloudClient!.readDiff(access); }, abort.signal);
-    const patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), diff, cloud.headSha, pipeline.worktreeDir,
-      async (command, args, cwd, env, options) => ports.exec(command, args, cwd, env, { ...options, signal: abort.signal }),
-      assertCurrent, "Codex Cloud");
-    // A competing writer can invalidate the snapshot after the container
-    // has gone. Retry only the local transaction, rechecking custody each time.
-    for (let retry = 0; ; retry++) {
+    const journal = cloudDiffJournal(pipeline, stage, attempt, cloud);
+    if (!prepared) {
+      const access: CloudTaskAccess = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
+        environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
+      const diff = await boundedCloudCall(() => { assertCurrent(); return ports.cloudClient!.readDiff(access); }, abort.signal);
+      const patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), diff, cloud.headSha, pipeline.worktreeDir,
+        async (command, args, cwd, env, options) => ports.exec(command, args, cwd, env, { ...options, signal: abort.signal }),
+        assertCurrent, "Codex Cloud");
+      prepared = { patch, observed: cloud.observed! };
+      await journal.save(prepared, assertCurrent);
+    }
+    const { patch, observed } = prepared;
+    // The controller takes a zero-wait lease. Never sleep inside a mutation,
+    // and re-read custody and credentials after each asynchronous wait.
+    const deadline = performance.now() + 2_000;
+    for (let delay = 25; ; delay = Math.min(400, delay * 2)) {
+      assertCurrent();
       try {
-        await updateCloudTask(pipeline.id, stage.id, attempt.n, cloud, held => {
+        const saved = await updateCloudTask(pipeline.id, stage.id, attempt.n, cloud, held => {
           assertCurrent();
           if (hasCloudDiff(held)) return false;
-          held.patch = structuredClone(patch); delete held.save;
+          held.observed = observed;
+          held.patch = structuredClone(patch);
+          delete held.save;
           return true;
         });
-        return patch;
+        if (!saved) return null;
+        break;
       } catch (error) {
-        if (!(error instanceof StateSnapshotChangedError) || retry >= 2) throw error;
+        if (!(error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError)) throw error;
+        if (performance.now() + delay > deadline) {
+          console.warn("[pipelines] cloud diff checkpoint busy, prepared receipt retained", pipeline.id);
+          return null;
+        }
+        await withViewerOperation("pipelines.controller-checkpoint", () => new Promise<void>(resolve => setTimeout(resolve, delay)));
       }
     }
+    await journal.clear().catch(error => console.warn("[pipelines] could not retire cloud diff receipt", error));
+    return patch;
   } catch (error) {
     if (abort.signal.aborted) throw new HostedCloudError("Codex Cloud diff export timed out", "unavailable");
     throw error;
@@ -10806,8 +10852,10 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
     await phaseDone;
     if (!cloudTaskCustody(pipelineRecordReader(id).read(), stage.id, attempt.n, held)) return;
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 30_000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      if (await recoverCloudDiff(pipeline, stage, attempt, held, ports)) return;
+      timer = setTimeout(() => abort.abort(), 30_000);
       const account = cloudTaskAccount(pipeline, attempt, held, ports);
       const assertCurrent = () => {
         if (!cloudTaskCustody(pipelineRecordReader(id).read(), stage.id, attempt.n, held)) throw new Error("Codex Cloud task custody was withdrawn");
@@ -10816,17 +10864,22 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
         ...(held.thread ? { thread: structuredClone(held.thread) } : {}), environmentId: held.environmentId, branch: held.branch,
         headSha: held.headSha, account, signal: abort.signal, assertCurrent }); }, abort.signal);
       clearTimeout(timer); // Only the poll uses this deadline. The export has its own.
+      held.observed = { state: observed.state, at: ports.now() };
+      if (observed.state !== "pending") {
+        await saveCloudDiff(pipeline, stage, attempt, held, ports);
+        return;
+      }
       await updateCloudTask(id, stage.id, attempt.n, held, current => {
-        current.observed = { state: observed.state, at: ports.now() };
-        if (observed.state === "pending") current.save = { failures: 0, nextAt: new Date(unixMs(ports.now()) + CLOUD_POLL_MAX_MS).toISOString() };
+        current.observed = held.observed;
+        current.save = { failures: 0, nextAt: new Date(unixMs(ports.now()) + CLOUD_POLL_MAX_MS).toISOString() };
         return true;
       });
-      if (observed.state !== "pending") await saveCloudDiff(pipeline, stage, attempt, held, ports);
     } catch (error) {
       // A poll that outlasted its own deadline is an outage like any other.
       const failure = abort.signal.aborted ? new HostedCloudError("Codex Cloud operation timed out", "unavailable") : error;
       await updateCloudTask(id, stage.id, attempt.n, held, current => {
         if (hasCloudDiff(current)) return false;
+        current.observed = held.observed;
         current.save = failedCloudSave(current.save, failure, held.taskId!, unixMs(ports.now()));
         return true;
       });
@@ -10848,7 +10901,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     return !!lane && lane.cursor?.stageId === stageId && current?.n === n && !current.historical
       && cloudExecutionFence(lane, stageId) === authority && JSON.stringify(current.cloud) === JSON.stringify(original);
   };
-  return startPipelineControllerJob(id, async () => {
+  return startPipelineControllerJob(id, async (_wait, takeExportSlot) => {
     await phaseDone;
     let expected = original;
     const checkpoint = async (next: CloudStageAttempt, accountId?: string, receiptOnly = false): Promise<boolean> =>
@@ -10889,6 +10942,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     let submissionDispatched = false;
     let recordConnectFailure: ((code: NonNullable<CloudSubmissionNotStartedError["environmentFailure"]>) => Promise<void>) | undefined;
     try {
+      if (observing && savesCloudDiff(stage, attempt) && !hasCloudDiff(original)
+        && await recoverCloudDiff(pipeline, stage, attempt, original, ports)) return;
       if (remaining <= 0 && !observing) throw new Error(`${label} stage timed out`);
       if (recovering) {
         cloud.submissionRecovery = { state: "running", deadlineAt: new Date(unixMs(ports.now()) + Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining)).toISOString() };
@@ -11134,10 +11189,12 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         const saves = savesCloudDiff(stage, attempt);
         let unsaved: unknown;
         if (observed.state !== "pending" && saves && !hasCloudDiff(cloud)) {
+          if (!takeExportSlot()) { ports.scheduleTick?.(1000); return; }
           clearTimeout(timer);
           try {
             const patch = await saveCloudDiff(pipeline, stage, attempt, cloud, ports);
-            cloud.patch = structuredClone(patch); expected = { ...expected, patch };
+            if (!patch) return;
+            cloud.patch = structuredClone(patch); expected = { ...expected, observed: cloud.observed, patch };
             delete cloud.save; delete expected.save;
           } catch (error) {
             unsaved = error;
