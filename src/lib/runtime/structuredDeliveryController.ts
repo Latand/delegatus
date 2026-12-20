@@ -1,6 +1,6 @@
 import { finishRelayPredecessor, LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
 import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
-import { readControlProjection } from "@/lib/agentState/controlStore";
+import { controlProjectionForEntry } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
@@ -27,7 +27,7 @@ import { assertPipelineTurnAllowed, enforceAccountCreditGuard, pipelineRequiresR
 import { assertProactiveTaskExecution, proactiveConversationContext, proactiveConversationTaskIds, proactiveTasksRequireDispatchGuard, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
-import { ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
+import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEAD_STAGE_HOST_REASON, deadStageHostReason, StructuredStageHostGoneError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_PREFIX } from "./stageGitEnvironment";
 import { findPipelineRecord } from "@/lib/pipelines/store";
@@ -55,7 +55,7 @@ import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activi
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 
-import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
 import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
@@ -84,7 +84,7 @@ import { observeCodexSubagentEvent } from "./codexSubagentDetection";
 import { PermissionRequestGuard } from "./permissionGuard";
 import type { RuntimeEvent } from "./engineHost";
 import { permissionDenialRecorder, resolvePermissionAttendance } from "./permissionDenials";
-import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, transcriptCutEvidenceFromRecords, type TurnLivenessDependencies } from "./liveness";
+import { backgroundWorkAwaitedAtCut, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, transcriptCutEvidenceFromRecords } from "./liveness";
 import { hostTurnRecordIdentity, readHostTurnRecord } from "./eventStore";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import {
@@ -910,10 +910,6 @@ export async function bindStructuredDeliveryQueue(
     recover?: StructuredConversationRecovery;
     reconfigure?: Omit<StructuredReconfigureDependencies, "registry" | "ownsOperation">;
     deferStartupWork?: boolean;
-    /** Process and transcript readers behind the severed-turn evidence, so a
-        test can drive this seam against a real process and a real transcript
-        on a clock it controls. */
-    liveness?: TurnLivenessDependencies;
     /** Answers the Claude tool requests nobody can (#2215); tests pass their own. */
     permissionGuard?: PermissionRequestGuard;
     /** How often session rows of ended hosts are settled; 0 leaves it to a
@@ -1157,6 +1153,10 @@ export async function bindStructuredDeliveryQueue(
          switch is doing. Only the rest are lost wakes. */
       unlistedWakeDue: (records) => {
         let lost = false;
+        /* Asked at the first lost wake, so its record can name the cause when
+           nothing in this process claims a send left assigned. The pass runs
+           on a later microtask, after every note below is written. */
+        let drainAvailable: boolean | null = null;
         for (const record of records) {
           let reservation: HeldDelivery | null = null;
           try {
@@ -1173,14 +1173,19 @@ export async function bindStructuredDeliveryQueue(
             recordWait(progressStore, registry, reservation, { reason: "switching-accounts" });
             continue;
           }
+          drainAvailable ??= requestAccountMigrationTick();
           progressStore.note(record.operationId, record.conversationId, {
             waitReason: "wake-lost",
-            detail: "no delivery pass reached it when due",
+            detail: drainAvailable ? "no delivery pass reached it when due" : HELD_DELIVERY_DRAIN_ABSENT,
             nextWakeMs: ACCOUNT_MIGRATION_PASS_INTERVAL_MS,
           });
           lost = true;
         }
-        if (lost) requestAccountMigrationTick();
+        if (lost && drainAvailable === false) {
+          controllerDiagnosticError("[structured delivery] accepted sends wait for a held-delivery drain this process does not run", {
+            operations: records.length,
+          });
+        }
       },
       coalescesConversation: (conversationId) => isCurrentOrchestratorSeat(
         conversationIdsResolvingTo(registry.readOnlySnapshot(), conversationId as ViewerConversationId)),
@@ -1347,7 +1352,7 @@ export async function bindStructuredDeliveryQueue(
         const delivery = owner ? snapshot.heldDeliveries[owner.deliveryId] : undefined;
         const conversationId = delivery?.conversationId;
         return !ownerRelaySpawnAuthorized(receipt?.clientAttemptId)
-          || !!conversationId && !ownerRelayOperationAuthorized(operationId, conversationId)
+          || !!conversationId && operationId.startsWith("relay-owner-") && !ownerRelayOperationAuthorized(operationId, conversationId)
           || sendIsSettled(snapshot, operationId)
           || sendFailureWarningSuppressed(registry, operationId);
       },
@@ -1365,8 +1370,11 @@ export async function bindStructuredDeliveryQueue(
           }
         }
         authorizeAccountDispatch(conversationId);
-        if (!ownerRelayOperationAuthorized(operationId, conversationId))
-          throw new StructuredSendRefusedError("owner relay continuation authorization revoked");
+        const clientMessageId = origin?.kind === "agent" && origin.role === "owner-relay"
+          ? registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.clientMessageId ?? undefined : undefined;
+        if (!ownerRelayOperationAuthorized(operationId, conversationId, clientMessageId))
+          throw new StructuredSendRefusedError(isLegatusHandoffKey(clientMessageId ?? operationId)
+            ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
         if (!operationId.startsWith("spawn_message_")) return;
         const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
         if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
@@ -1570,7 +1578,7 @@ export async function bindStructuredDeliveryQueue(
         if (!onlyIfIdle) return true;
         if (stopped || state.activeQueue !== queue) return false;
         const snapshot = registry.readOnlySnapshot();
-        if (Object.values(snapshot.heldDeliveries).some(delivery => delivery.conversationId === conversationId
+        if (registryRowsMatching(snapshot, "heldDeliveries", "conversationId", conversationId).some(delivery => delivery.conversationId === conversationId
           && ["held", "assigned", "delivery-uncertain"].includes(delivery.state))) return false;
         try {
           if (handoffQueue().rows().some(row => (row.conversationId === conversationId
@@ -1838,34 +1846,19 @@ export async function bindStructuredDeliveryQueue(
         },
       }),
     }),
-    async (conversationId) => {
-      const conversation = registry.conversation(conversationId as ViewerConversationId);
+    (conversationId) => registry.agentStateRead((file, antigravityStates) => {
+      const id = resolveConversationAlias(file, conversationId as ViewerConversationId);
+      const conversation = file.conversations[id];
       const generation = conversation?.generations.at(-1);
       if (!conversation || !generation) return null;
-      const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
-      if (!entry) return null;
-      const projection = readControlProjection(registry, entry, conversation.id);
-      if (projection?.facts.process.determined && projection.facts.process.value.status === "dead"
-        && projection.facts.turn.determined) {
-        return projection.facts.turn.value.state === "open" ? "the process owning the open turn ended" : "the recorded host ended after its turn settled";
-      }
-      // A missing or inconclusive projection can coexist with a severed turn.
-      // Read the transcript and process evidence for this conversation only.
-      const liveness = await conversationTurnLiveness(registry, conversationId, {
-        ...dependencies.liveness,
-        snapshot: registry.conversationDeliverySnapshot({ conversationId }),
-      });
-      if (liveness?.state !== "severed") return null;
-      const current = registry.conversation(conversationId as ViewerConversationId);
-      const currentGeneration = current?.generations.at(-1);
-      if (current?.engine !== liveness.key.engine || currentGeneration?.id !== liveness.key.sessionId
-        || currentGeneration.path !== liveness.transcriptPath) return null;
-      const currentEntry = registry.hostEntry(liveness.key);
-      const currentProcess = currentEntry?.structuredHost?.process;
-      if (currentEntry?.claimOwner !== entry.claimOwner || currentEntry?.claimEpoch !== entry.claimEpoch
-        || !currentProcess || !liveness.process || !sameRecordedProcessIdentity(currentProcess, liveness.process)) return null;
-      return liveness.reason;
-    },
+      const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
+      if (!entry || entry.artifactPath !== generation.path) return null;
+      const projection = controlProjectionForEntry(file, entry, id, antigravityStates);
+      const process = projection?.facts.process;
+      const turn = projection?.facts.turn;
+      if (!process?.determined || process.value.status !== "dead" || !turn?.determined) return null;
+      return turn.value.state === "open" ? "the process owning the open turn ended" : "the recorded host ended after its turn settled";
+    }),
     (conversationId) => conversationId.startsWith("conversation_")
       && branchSharesRootHost(registry, registry.conversation(conversationId as `conversation_${string}`))
       ? BRANCH_SHARED_HOST_ERROR

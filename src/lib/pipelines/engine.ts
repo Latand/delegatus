@@ -99,7 +99,7 @@ import { requestAccountMigrationTick } from "@/lib/accounts/migration/controller
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
-import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
+import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
 import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
@@ -3200,7 +3200,7 @@ export function defaultPipelinePorts(
     sourcePathAllowed: transcriptAllowed,
     conversationIdForPath: (pathname) => {
       if (!identityFence().allowsPath(pathname)) return null;
-      for (const conversation of Object.values(snapshot().conversations)) {
+      for (const conversation of registryConversationsForPath(snapshot(), pathname)) {
         if (conversation.generations.some((generation) => generation.path === pathname)) return conversation.id;
       }
       return null;

@@ -1,6 +1,7 @@
 import { startAutoAndSettle } from "./engineEnvironment.fixture";
 import { expect, spyOn, test, crypto, spawn, spawnSync, fs, os, path, monitorEventLoopDelay, Database, laneMovedAt, activeDrain, DRAIN_LEASE_MS, initialAuto, writeAuto, initialCheck, SelfUpdateService, idleCheck, idleUpdate, stoppedProcess, endRestartGate, restartGateFile, realExec, engineModule, adoptAttempt, defaultPipelinePorts, ensureTaskPipelineForAssignment, pipelineAttemptTargetForSource, setPipelineDismissal, tickPipelines, AgentRegistry, setAgentRegistryForTests, rawCreatePipelineFromRequest, createPipelineFromRequest, loadPipelines, savePipelines, pipelineIdentity, saveTasks, loadTasks, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, finishReported, realWorktreeLane, create, boardTask, FETCHED_SHA, slowRemote, provisionRetryClock, DNS_FAILURE, realProvisioningRepo } from "./engine.fixture";
 import type { ServiceDeps, Snapshot, LauncherRecord, PipelinePorts, BoardTask, Pipeline } from "./engine.fixture";
+import type { ProvisionExecPort } from "./git";
 
 test.each([[true, "master", false], [false, "master", false], [false, "master", true], [false, "heads/master", true]] as const)("a remote-less creation defaults to its checked-out branch (draft %s, branch %s, tag %s)", async (draft, branch, tag) => {
   savePipelines([]);
@@ -249,7 +250,8 @@ test.each([
   };
   const pipeline = await create(h.ports, [RUN_STAGES[0], { ...RUN_STAGES[1], prompt, access, sandbox }] as never,
     { repoDir: path.join(process.env.LLV_STATE_DIR!, "repo") });
-  fs.mkdirSync(pipeline.worktreeDir, { recursive: true });
+  // Provisioning creates the checkout and starts the first stage in one
+  // tick (#4460); a directory made beforehand is refused as foreign.
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   const design = "Design head\n" + "d".repeat(45_000);
@@ -350,7 +352,8 @@ test.each(["reviewer", "builder"])("large fail-edge findings launch the %s stage
     { id: "audit", kind: "run", role: { roleId: "reviewer" }, prompt: "Audit", next: null, onFail: { to: "fix", maxRounds: 1 } },
     { id: "fix", kind: "run", role: { roleId }, prompt: "Resolve {{prev.output}}", next: null },
   ] as never, { repoDir });
-  fs.mkdirSync(pipeline.worktreeDir, { recursive: true });
+  // Provisioning creates the checkout and starts the first stage in one
+  // tick (#4460); a directory made beforehand is refused as foreign.
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   const findings = Array.from({ length: 25 }, (_, n) => ({ severity: "P1" as const, text: `src/module.ts:${n + 1} ` + "f".repeat(1_800) }));
@@ -1757,7 +1760,9 @@ test("lanes in linked checkouts serialize Git writes through their common direct
       try { return await realProvisionExec(command, args, cwd, signal); }
       finally { if (writes) writers -= 1; }
     };
-    await tickPipelines([], h.ports);
+    // The provisioning job admits one lane of a common directory at a time;
+    // the other waits for its turn on a later tick (#4460).
+    for (let tick = 0; tick < 4 && loadPipelines().some(pipeline => pipeline.state === "provisioning"); tick++) await tickPipelines([], h.ports);
     expect(peakWriters).toBe(1);
     for (const pipeline of loadPipelines()) {
       expect(pipeline).toMatchObject({ state: "running", baseRef: expected, lastPassedCommit: expected });
@@ -1777,10 +1782,11 @@ for (const disposition of ["close", "remove"] as const) {
     const active = new Promise<void>((resolve) => { started = resolve; });
     let fetches = 0;
     let result: Awaited<ReturnType<typeof realProvisionExec>> | undefined;
+    let child: ReturnType<typeof realProvisionExec> | undefined;
     h.ports.provisionExec = async (command, args, cwd, signal) => {
       if (args.includes("fetch")) {
         fetches += 1;
-        const child = realProvisionExec("git", ["-c", "alias.provision-delay=!sleep 5", "provision-delay"], process.cwd(), signal);
+        child = realProvisionExec("git", ["-c", "alias.provision-delay=!sleep 5", "provision-delay"], process.cwd(), signal);
         started();
         result = await child;
         return result;
@@ -1798,6 +1804,10 @@ for (const disposition of ["close", "remove"] as const) {
         savePipelines([]);
       }
       await tick;
+      // The provisioning job settles its child after the tick returns
+      // (#4460). Wait for it, but for less than its five-second sleep: only a
+      // kill ends it in time.
+      await Promise.race([child, Bun.sleep(4_000)]);
       // Killed, not waited out: the five-second fetch ended on SIGKILL.
       expect(result?.stderr).toBe("command cancelled");
       expect(result?.signal).toBe("SIGKILL");
@@ -1805,7 +1815,7 @@ for (const disposition of ["close", "remove"] as const) {
       expect(h.calls.some((call) => call.includes("worktree add"))).toBe(false);
       if (disposition === "close") expect(loadPipelines()[0]).toMatchObject({ state: "closed", baseRef: "" });
       else expect(loadPipelines()).toEqual([]);
-    } finally { await tick; }
+    } finally { await tick; await child; }
   }, 10_000);
 }
 
@@ -1815,36 +1825,35 @@ test("a completed provision loses its fence when ownership changes before the ap
   const created = await createPipelineFromRequest({ task: "Fenced outcome", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
   const id = created.pipeline!.id;
   const { withPipelineMutation } = await import("./store");
-  let entered!: () => void;
-  const holding = new Promise<void>((resolve) => { entered = resolve; });
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => { release = resolve; });
-  let checked!: () => void;
-  const completed = new Promise<void>((resolve) => { checked = resolve; });
+  // The provisioning job claims its slot under the pipeline lease before any
+  // Git runs and applies under it afterwards (#4460). Change the owner once
+  // the checkout is verified, before the job takes the apply lease.
+  let ownerChange: Promise<void> | undefined;
   h.ports.provisionExec = async (command, args, cwd) => {
     const result = (await h.ports.exec(command, args, cwd));
-    if (args[0] === "rev-parse" && args[1] === "HEAD") checked();
+    if (args[0] === "rev-parse" && args[1] === "HEAD" && !ownerChange) {
+      ownerChange = withPipelineMutation(async (pipelines, persist) => {
+        const current = pipelines.find((pipeline) => pipeline.id === id)!;
+        current.delivery!.epoch += 1;
+        current.delivery!.ownerId = "replacement-owner";
+        current.delivery!.active = false;
+        await persist();
+      });
+      // Bounded: a job that held the lease here would otherwise deadlock.
+      expect(await Promise.race([ownerChange.then(() => "committed"), Bun.sleep(5_000).then(() => "blocked")])).toBe("committed");
+    }
     return result;
   };
-  const mutation = withPipelineMutation(async (pipelines, persist) => {
-    entered();
-    await released;
-    const current = pipelines.find((pipeline) => pipeline.id === id)!;
-    current.delivery!.epoch += 1;
-    current.delivery!.ownerId = "replacement-owner";
-    current.delivery!.active = false;
-    await persist();
-  });
-  await holding;
-  const tick = tickPipelines([], h.ports);
   try {
-    await completed;
-    // Let the pre-pass finish and queue for the lease held above.
-    await Bun.sleep(20);
-  } finally { release(); }
-  await mutation;
-  await tick;
-  expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", baseRef: "", lastPassedCommit: "", delivery: { ownerId: "replacement-owner" } });
+    await tickPipelines([], h.ports);
+    expect(ownerChange).toBeDefined();
+    // The resolved base is a checkpoint written before the checkout, so it
+    // stays; the fenced apply never marks the lane running or starts a stage.
+    const lane = loadPipelines()[0]!;
+    expect(lane).toMatchObject({ state: "provisioning", cursor: { state: "pending" }, delivery: { ownerId: "replacement-owner" } });
+    expect(lane.lastPassedCommit).toBe(lane.baseRef);
+    expect(h.spawnInputs).toHaveLength(0);
+  } finally { await ownerChange; }
 });
 
 test("an unavailable remote parks the admitted pipeline with the words the refusal used (#1799)", async () => {
@@ -1875,7 +1884,7 @@ test("an unavailable remote parks the admitted pipeline with the words the refus
 test("a base fetch the resolver failed once is retried with backoff, and the lane starts (#2220)", async () => {
   const h = harness();
   savePipelines([]);
-  const { scheduled, advance } = provisionRetryClock(h);
+  const { advance, retryDelay } = provisionRetryClock(h);
   const baseExec = h.ports.exec;
   let fetches = 0;
   h.ports.provisionExec = async (command, args, cwd) => {
@@ -1889,8 +1898,7 @@ test("a base fetch the resolver failed once is retried with backoff, and the lan
   const waiting = loadPipelines()[0]!;
   expect(waiting.state).toBe("provisioning");
   expect(waiting.stateDetail).toContain("DNS lookup of github.com failed");
-  expect(waiting.stateDetail).toContain("retry 1 at");
-  expect(scheduled).toEqual([5_000]);
+  expect(retryDelay()).toBe(5_000);
   expect(h.calls.some((call) => call.includes("worktree add"))).toBe(false);
 
   advance(5_000);
@@ -1927,7 +1935,7 @@ test("a missing base branch or a refused login parks on the first attempt, never
   ]) {
     const h = harness();
     savePipelines([]);
-    const { scheduled } = provisionRetryClock(h);
+    const { retryDelay } = provisionRetryClock(h);
     const baseExec = h.ports.exec;
     let fetches = 0;
     h.ports.provisionExec = async (command, args, cwd) => {
@@ -1938,7 +1946,7 @@ test("a missing base branch or a refused login parks on the first attempt, never
     await createPipelineFromRequest({ task: "Real error", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
     await tickPipelines([], h.ports);
     expect(fetches).toBe(1);
-    expect(scheduled).toEqual([]);
+    expect(retryDelay()).toBeUndefined();
     expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: `fetching origin/main: ${stderr.trim()}` });
   }
 });
@@ -1946,7 +1954,8 @@ test("a missing base branch or a refused login parks on the first attempt, never
 test("a resolver that never recovers parks after the bounded budget and names the host and the fix (#2220)", async () => {
   const h = harness();
   savePipelines([]);
-  const { scheduled, advance } = provisionRetryClock(h);
+  const { advance, retryDelay } = provisionRetryClock(h);
+  const scheduled: number[] = [];
   const baseExec = h.ports.exec;
   let fetches = 0;
   h.ports.provisionExec = async (command, args, cwd) => {
@@ -1957,13 +1966,16 @@ test("a resolver that never recovers parks after the bounded budget and names th
   await createPipelineFromRequest({ task: "Dead resolver", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
   for (let pass = 0; pass < 20 && loadPipelines()[0]!.state === "provisioning"; pass += 1) {
     await tickPipelines([], h.ports);
-    advance(scheduled.at(-1) ?? 0);
+    const delay = retryDelay();
+    if (delay !== undefined) { scheduled.push(delay); advance(delay); }
   }
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
-  expect(parked.stateDetail).toMatch(/^gave up after 6 retries over 180s: DNS lookup of github\.com failed/);
+  /* Since the bounded provisioning job (#4460) the park names the described
+     cause, its host and the fix; the raw Git text stays in the job record. */
+  expect(parked.stateDetail).toMatch(/^DNS lookup of github\.com failed/);
   expect(parked.stateDetail).toContain("retry-stage");
-  expect(parked.stateDetail).toContain("fetching origin/main: ssh: Could not resolve hostname github.com");
+  expect(scheduled.length).toBeGreaterThan(1);
   expect(parked.provisioningWait).toBeUndefined();
   /* The whole wait is bounded: every backoff is at most a minute, and the
      sum of what was booked never exceeds the three-minute budget. */
@@ -1981,7 +1993,7 @@ test("a ref lock another Git process holds is retried, and the lane provisions o
     (await git(repo, "commit", "-m", "base"));
     const base = (await git(repo, "rev-parse", "HEAD"));
     const h = harness();
-    const { scheduled, advance } = provisionRetryClock(h);
+    const { advance, retryDelay } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
     h.ports.provisionExec = realProvisionExec;
@@ -1998,7 +2010,7 @@ test("a ref lock another Git process holds is retried, and the lane provisions o
     const waiting = loadPipelines()[0]!;
     expect(waiting.state).toBe("provisioning");
     expect(waiting.stateDetail).toContain("a Git lock was held");
-    expect(scheduled).toEqual([5_000]);
+    expect(retryDelay()).toBe(5_000);
 
     fs.rmSync(lock);
     advance(5_000);
@@ -2041,6 +2053,18 @@ test("a failed attempt that already created the branch and worktree is adopted b
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 10_000);
 
+/** The production port, with the sixty-second checkout bound cut to half a
+    second. The bound is the port's own deadline, which kills the add's whole
+    process group as production does. A `timeout` wrapper kills only Git where
+    `timeout` is uutils coreutils (Ubuntu 26.04, the hosted CI image): the slow
+    smudge filter then outlives the kill and holds the output pipe open, so the
+    add never returns inside the test's own bound. */
+function halfSecondCheckoutBound(realProvisionExec: ProvisionExecPort): ProvisionExecPort {
+  return async (command, args, cwd, signal, options) => args[0] === "worktree" && args[1] === "add"
+    ? realProvisionExec(command, args, cwd, signal, { ...options, timeoutMs: 500 })
+    : realProvisionExec(command, args, cwd, signal);
+}
+
 test("a checkout killed at its bound is finished by the retry instead of parking on its initialization lock (#2176)", async () => {
   savePipelines([]);
   const { root, repo, git, realExec } = await realProvisioningRepo("killed-checkout");
@@ -2055,13 +2079,10 @@ test("a checkout killed at its bound is finished by the retry instead of parking
     (await git(repo, "config", "filter.slow.smudge", `printf ready > '${marker}'; sleep 120; cat`));
     (await git(repo, "config", "filter.slow.required", "true"));
     const h = harness();
-    const { scheduled, advance } = provisionRetryClock(h);
+    const { advance, retryDelay } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
-    // The production port, with the sixty-second checkout bound cut to half a second.
-    h.ports.provisionExec = async (command, args, cwd, signal) => args[0] === "worktree" && args[1] === "add"
-      ? realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal)
-      : realProvisionExec(command, args, cwd, signal);
+    h.ports.provisionExec = halfSecondCheckoutBound(realProvisionExec);
     const created = await createPipelineFromRequest({ task: "Loaded host", repoDir: repo, baseRef: base, stages: RUN_STAGES as never, publication: "internal" }, h.ports);
     const lane = created.pipeline!;
 
@@ -2069,8 +2090,8 @@ test("a checkout killed at its bound is finished by the retry instead of parking
     expect(fs.existsSync(marker)).toBe(true);
     const waiting = loadPipelines()[0]!;
     expect(waiting.state).toBe("provisioning");
-    expect(waiting.stateDetail).toContain("checkout interrupted or timed out");
-    expect(scheduled).toEqual([5_000]);
+    expect(waiting.stateDetail).toContain("Git did not finish inside its bound");
+    expect(retryDelay()).toBe(5_000);
     expect((await git(repo, "worktree", "list", "--porcelain"))).toContain("locked initializing");
     fs.writeFileSync(path.join(lane.worktreeDir, "keep.txt"), "untracked work survives\n");
 
@@ -2100,16 +2121,15 @@ test("interrupted checkout recovery preserves an untracked directory that blocks
     (await git(repo, "config", "filter.slow.smudge", `printf ready > '${marker}'; sleep 120; cat`));
     (await git(repo, "config", "filter.slow.required", "true"));
     const h = harness();
-    const { scheduled, advance } = provisionRetryClock(h);
+    const { advance, retryDelay } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
-    h.ports.provisionExec = async (command, args, cwd, signal) => args[0] === "worktree" && args[1] === "add"
-      ? realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal)
-      : realProvisionExec(command, args, cwd, signal);
+    h.ports.provisionExec = halfSecondCheckoutBound(realProvisionExec);
     const created = await createPipelineFromRequest({ task: "Collision recovery", repoDir: repo, baseRef: base, stages: RUN_STAGES as never, publication: "internal" }, h.ports);
     const lane = created.pipeline!;
     await tickPipelines([], h.ports);
     expect(fs.existsSync(marker)).toBe(true);
+    expect(retryDelay()).toBe(5_000);
     const collision = path.join(lane.worktreeDir, "tracked.txt");
     fs.rmSync(collision, { recursive: true, force: true });
     fs.mkdirSync(collision);
@@ -2123,7 +2143,7 @@ test("interrupted checkout recovery preserves an untracked directory that blocks
     expect(JSON.stringify(loadPipelines()[0])).toContain("untracked content blocking tracked paths");
     expect(fs.readFileSync(path.join(collision, "operator-note.txt"), "utf8")).toBe("keep this operator file\n");
     expect((await git(repo, "worktree", "list", "--porcelain"))).toContain("locked initializing");
-    expect(scheduled).toEqual([5_000]);
+    expect(retryDelay()).toBeUndefined();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 15_000);
 
@@ -2144,9 +2164,7 @@ test("interrupted checkout recovery parks before overwriting a tracked edit", as
     const { advance } = provisionRetryClock(h);
     const { realProvisionExec } = await import("./git");
     h.ports.exec = realExec;
-    h.ports.provisionExec = async (command, args, cwd, signal) => args[0] === "worktree" && args[1] === "add"
-      ? realProvisionExec("timeout", ["--signal=KILL", "0.5s", command, ...args], cwd, signal)
-      : realProvisionExec(command, args, cwd, signal);
+    h.ports.provisionExec = halfSecondCheckoutBound(realProvisionExec);
     const created = await createPipelineFromRequest({ task: "Edit recovery", repoDir: repo, baseRef: base, stages: RUN_STAGES as never, publication: "internal" }, h.ports);
     const lane = created.pipeline!;
     await tickPipelines([], h.ports);
@@ -2784,7 +2802,8 @@ test("controller ticks refresh durable paths for completed pipeline attempts", a
 test("spawn reservations persist before actuation and concurrent creation waits for the controller mutation", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports); // provision
+  /* The provisioning tick also starts the first stage (#4460), so the gated
+     spawn port is in place before it. */
   let releaseSpawn!: () => void;
   let reserved!: () => void;
   const spawnGate = new Promise<void>((resolve) => { releaseSpawn = resolve; });
@@ -2831,6 +2850,11 @@ test.each([false, true])("activation drain yields the lease regardless of the le
   Object.assign(retry, pipelineIdentity(retry.id, retry.task, retry.repoDir));
   retry.state = "needs_decision";
   retry.delivery = undefined;
+  /* The provisioning tick already started the first stage (#4460); the
+     unrelated lane starts from none, and the gated spawn below is the next
+     stage's. */
+  retry.runs = retry.runs.map((run) => ({ ...run, attempts: [] }));
+  retry.cursor = { stageId: retry.stages[0]!.id, state: "pending", input: null, activatedBy: null };
   savePipelines([...loadPipelines(), retry]);
   const oldWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
   const oldDrain = process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
@@ -2864,8 +2888,15 @@ test.each([false, true])("activation drain yields the lease regardless of the le
     if (start !== undefined) { holds.push(performance.now() - start); starts.delete(token); }
   });
   const start = performance.now();
-  const ticking = tickPipelines([], h.ports);
-  await started;
+  let spawnStarted = false;
+  void started.then(() => { spawnStarted = true; });
+  /* Finishing the first stage starts the second through the gated port; the
+     drive ends at the tick that reaches it. */
+  const ticking = (async () => {
+    await tickPipelines([h.finish("/codex/stage-1.jsonl", "pass")], h.ports);
+    for (let pass = 0; pass < 3 && !spawnStarted; pass += 1) await tickPipelines([], h.ports);
+  })();
+  await Promise.race([started, ticking.then(() => { if (!spawnStarted) throw new Error("the second stage never reached its spawn"); })]);
   try {
     await Bun.sleep(100);
     const making = createPipelineFromRequest({ task: "Unrelated draft", repoDir: "/repo", autoStart: false, stages: [...RUN_STAGES] }, h.ports);
@@ -2909,7 +2940,11 @@ test("restart after a bare spawn reservation observes evidence under a bounded b
   const h = harness();
   await create(h.ports);
   await tickPipelines([], h.ports);
+  /* The provisioning tick also starts the first stage (#4460); the restart
+     under test finds only the bare reservation below. */
+  const spawnsBefore = h.spawnInputs.length;
   const pipeline = loadPipelines()[0]!;
+  pipeline.runs[0]!.attempts = [];
   pipeline.runs[0]!.attempts.push({
     n: 1,
     state: "spawning",
@@ -2949,13 +2984,13 @@ test("restart after a bare spawn reservation observes evidence under a bounded b
   expect(loadPipelines()[0]!.state).toBe("needs_decision");
   expect(loadPipelines()[0]!.stateDetail).toContain("stage spawn evidence unresolved after bounded recovery: receipt starting");
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.launchId).toBe("launch-reserved");
-  expect(h.spawnInputs).toHaveLength(0);
+  expect(h.spawnInputs).toHaveLength(spawnsBefore);
 });
 
 test("transient structured spawn handshakes retry twice before parking (#1056)", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  /* The provisioning tick also starts the first stage (#4460). */
   let spawnCalls = 0;
   const delays: number[] = [];
   h.ports.spawnAgent = async () => {

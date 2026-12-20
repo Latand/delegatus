@@ -16,7 +16,6 @@ import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { AgentRegistry, RegistryWriterBusyError, type ProcessIdentity } from "@/lib/agent/registry";
 import { spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { procBackend } from "@/lib/proc";
-import { stopAgentScope } from "./agentScope";
 import { captureProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { conversationTurnLiveness } from "./liveness";
 import { resolveSpawnRole } from "@/lib/roles/registry";
@@ -1298,9 +1297,7 @@ test.each(["off", "sqlite"] as const)("the next send recovers an idle host with 
           unverifiableAdmissionDelivery = await conversationDeliverabilityFromRecord(unverifiableSnapshot, { conversationId: response.conversationId });
           resumeAdmissionEvidence.hostState = (await health()).conversations[0]?.host.state ?? null;
           return spawnStructuredConversation(input, { startHost: async () => { starts += 1; return host; },
-            orphanStop: { stopScope: (scope, options) => stopAgentScope(scope, {
-              ...options, command: async () => "not-found",
-            }) } });
+            orphanStop: { scopeLoadState: async () => "not-found" } });
         },
       }), kick: () => {} } satisfies NonNullable<Parameters<typeof enqueueStructuredMessage>[1]>;
     const delivered = await enqueueStructuredMessage(request, dependencies);
@@ -6001,7 +5998,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
     },
   });
   try {
-    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client, liveness: severedLiveness }).catch(error => {
+    await bindStructuredDeliveryQueue([{ key, host: registeredHost }], { registry, client }).catch(error => {
       expect(String(error)).toContain("the kill was refused");
     });
     for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -6067,7 +6064,7 @@ test("a partial structured kill retains child identity across a root-dead retry"
 
     refuseChildSignals = false;
     await Bun.sleep(1_100);
-    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client, liveness: severedLiveness });
+    await bindStructuredDeliveryQueue([], { registry: reopenedRegistry, client });
     await kickStructuredDeliveryQueue();
 
     expect(procBackend.pidAlive(childPid!)).toBeFalse();

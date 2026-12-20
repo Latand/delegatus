@@ -79,7 +79,7 @@ ${original}`);
   let scratches = 0;
   const scratch = () => { const dir = path.join(h.root, `ship-${scratches++}`); fs.mkdirSync(dir); return dir; };
   const captured = ship(checkout, scratch(), h.base);
-  expect(await privacy(checkout, captured, h.env({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "10000" }))).toEqual({ ok: false, line: "it did not finish within 10 s", unfinished: true });
+  expect(await privacy(checkout, captured, h.env({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "10000" }))).toEqual({ ok: false, line: "it did not finish within 10 s (LLV_GATE_RUNNER_SCAN_TIMEOUT_MS)", unfinished: true });
   // The gate was stopped at its bound, never waited out: it started, it is
   // still held, and its process is gone.
   const started = fs.readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number);

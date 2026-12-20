@@ -117,6 +117,10 @@ export interface UseComposerOptions {
       gives that row up and the field keeps the height it had without them;
       `stripRoom` is how much the box grows right now. */
   stripGrowsBox?: boolean;
+  /** The draft's own storage key. Dictation keeps a recording's audio in this
+      browser under it until a transcription succeeds, so the retry is offered by
+      this composer, also after a reload. Without one no audio is kept. */
+  dictationScope?: string;
 }
 
 /**
@@ -127,7 +131,7 @@ export interface UseComposerOptions {
  * own delivery (`submit`) and its own surrounding chrome; everything below the
  * text lives in `ComposerBar`.
  */
-export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0, stripGrowsBox = false }: UseComposerOptions) {
+export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0, stripGrowsBox = false, dictationScope }: UseComposerOptions) {
   /* A remount mid-typing (column reshuffles, draft handovers) restores the
      draft from storage; the ref always holds the latest text so async
      dictation callbacks append to what the user typed meanwhile instead of
@@ -316,10 +320,21 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   /* onUnclaimedText catches the cap auto-stop, whose transcript no stop()
      promise waits for — it goes into the input for review, never auto-sent.
      onLiveCommit lands realtime segments in the draft while still talking. */
+  /* A retried transcription replaces the words a failure kept in the field for the
+     same audio, where they still stand unedited; otherwise it is appended. */
+  const replaceSpoken = (text: string, shown: string) => {
+    const current = draft.current;
+    const at = shown ? current.lastIndexOf(shown) : -1;
+    if (at < 0) { if (text) insertSpoken(text); return; }
+    if (text && text !== shown) setText(current.slice(0, at) + text + current.slice(at + shown.length));
+    setStatus(null);
+  };
   const dictation = useDictation({
     onError: (message) => setStatus({ kind: "err", text: message }),
     onUnclaimedText: insertSpoken,
     onLiveCommit: insertSpoken,
+    onRecoveredText: replaceSpoken,
+    scope: dictationScope,
   });
   useLayoutEffect(() => { liveTextRef.current = dictation.liveText; });
 

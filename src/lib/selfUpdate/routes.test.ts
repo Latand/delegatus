@@ -2832,7 +2832,10 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     await until((next) => next.check.state === "up-to-date");
     expect((await snapshot()).auto?.availability).toBe("hand-managed");
     expect((await postUpdate(post("/update", { key: "rebuild" }))).status).toBe(202);
-    await until((next) => next.update.state === "failed");
+    // The installed revision is still on the tracked branch, behind its tip,
+    // so the rebuild completes; it used to fail as "the remote moved".
+    const rebuilt = await until((next) => next.update.state === "done");
+    expect(rebuilt.update.target).toBe(firstSha);
   });
 
   /** The launcher's side, played by its own request watcher: each request
@@ -2882,7 +2885,9 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     expect(getStepLog("everything").status).toBe(404);
   });
 
-  test("a moved remote can be checked again and built after the failed state is restored", async () => {
+  // A branch that only advanced still contains the checked target, which is
+  // built; a rewritten one fails closed.
+  test("a rewritten remote can be checked again and built after the failed state is restored", async () => {
     const movingRemote = mkdtempSync(join(root, "moving-remote-"));
     const movingWork = mkdtempSync(join(root, "moving-work-"));
     await git(root, "clone", "--bare", remote, movingRemote);
@@ -2895,8 +2900,8 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     writeFileSync(join(movingWork, "package.json"), `${JSON.stringify({ version: "1.0.2" })}\n`);
     writeFileSync(join(movingWork, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Remote recovery (#8)\n\n## [1.0.0] — 2026-09-01\n\n### Added\n\n- First release (#1)\n");
     await git(movingWork, "add", ".");
-    await git(movingWork, "commit", "-m", "Remote recovery");
-    await git(movingWork, "push", "origin", "main");
+    await git(movingWork, "commit", "--amend", "-m", "Remote recovery");
+    await git(movingWork, "push", "--force", "origin", "main");
     const movedSha = await git(movingWork, "rev-parse", "HEAD");
 
     expect((await postUpdate(post("/update", { key: "press-stale" }))).status).toBe(202);
