@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { CODEX_SINGLE_AGENT_FEATURES, codexSubagentArgs, codexSubagentConfig, parseCodexFeatures, readCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
+import { CODEX_SINGLE_AGENT_FEATURES, codexAppServerFeatureArgs, codexSubagentArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, parseCodexFeatures, readCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { reviewerCommand, prepareHeadlessPublication } from "./headless";
 import { buildEphemeralCommand } from "./ephemeral";
 import type { AccountContext } from "@/lib/accounts/contracts";
@@ -398,4 +398,22 @@ test("feature discovery excludes operator credentials from the real child", () =
     fs.writeFileSync(binary, `#!${process.execPath}\nif (${JSON.stringify(names)}.some(name=>process.env[name]!==undefined)) process.exit(9);\nif(JSON.stringify(process.argv.slice(2))!==JSON.stringify(["features","list"])) process.exit(10);\nconsole.log("multi_agent stable true");\n`, { mode: 0o700 });
     expect(readCodexFeatures(binary, { ...process.env, ...Object.fromEntries(names.map(name => [name, "fixture"])) })).toEqual([{ name: "multi_agent", stage: "stable", enabled: true }]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("app-server feature args send reported denials through --disable and keep config keys, aliases and enabled values in -c", () => {
+  const reported = parseCodexFeatures("multi_agent stable true\nmulti_agent_v2 stable false\nmemories stable true\nchatgpt_account_switching under development false\npets stable true\nplugins stable true");
+  expect(codexAppServerFeatureArgs({ multi_agent: false, multi_agent_v2: false, chatgpt_account_switching: false, pets: false, collab: false, plugins: true, memories: false }, reported)).toEqual({
+    config: ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false", "-c", "features.collab=false", "-c", "features.plugins=true", "-c", "features.memories=false"],
+    disable: ["--disable", "chatgpt_account_switching", "--disable", "pets"],
+  });
+});
+
+test("only GPT-6.3 Astra keeps the Video Understanding app, and every other app stays off", () => {
+  expect([codexVideoAppModel("gpt-6.3-astra"), codexVideoAppModel("gpt-6.2-sol"), codexVideoAppModel(undefined)]).toEqual([true, false, false]);
+  expect(codexVideoAppArgs()).toEqual(["-c", "features.apps=true", "-c", "features.connectors=true", "-c", "apps._default.enabled=false",
+    "-c", "apps._default.destructive_enabled=false", "-c", "apps._default.open_world_enabled=false", "-c", "apps.connector_openai_video_tool.enabled=true"]);
+  expect(codexVideoAppThreadConfig()).toEqual({
+    features: { apps: true, connectors: true },
+    apps: { _default: { enabled: false, destructive_enabled: false, open_world_enabled: false }, connector_openai_video_tool: { enabled: true } },
+  });
 });

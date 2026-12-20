@@ -39,7 +39,7 @@ import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { existingPrototypeDismissal } from "@/lib/attention/dismissals";
-import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID, issueReportOptions } from "@/lib/issueReports/approvalForm";
 import { issueReportOperatorProof, issueReportPairedOwner } from "@/lib/issueReports/policy";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
@@ -371,7 +371,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     let answers: PrototypeDecision["answers"];
     try { if (questionnaire) answers = input.skip ? recommendedAnswers(round.questions!) : normalizePrototypeAnswers(round.questions!, input.answers, input.comment, ownerReply, ownerReply || inProcess(request) && request.kind === "autonomous-seat"); }
     catch (error) { throw new PrototypeError((error as Error).message); }
-    if (issueReportApproval && (input.skip || !explicitIssueReportApproval(answers))) {
+    if (issueReportApproval && (input.skip || !explicitIssueReportApproval(answers, ISSUE_REPORT_QUESTION_ID, issueReportOptions(round)))) {
       throw new PrototypeError("Choose the exact report approval option explicitly or leave this form for the operator", 403);
     }
     const skipped = input.skip ? true : undefined;

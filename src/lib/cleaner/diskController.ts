@@ -20,8 +20,14 @@ import { SweepMemoryCapExceeded, SweepTimeCapExceeded, SweepWalkDeferred } from 
 import { backoffUntil, passWaitHeld, recordPass, recordWaiting, type PassOutcome, type PassWaiting } from "@/lib/maintenance/passLedger";
 import { diskBaseline, diskWorsened } from "@/lib/maintenance/diskWorsening";
 import { diskCleanerMode } from "./mode";
+import { SKIPPED_PROTECTED } from "@/lib/maintenance/protectedPaths";
 
 const DEFAULT_FREE_GB = 150;
+/** The early tier: a pass starts while a volume still has this share free,
+ * well before the warning level (10% capped at 100 GiB) that stays the
+ * emergency tier. On a 1.8 TB disk the absolute 150 GB alone waited until
+ * free space was down to about 8%. */
+const DEFAULT_FREE_PERCENT = 20;
 export const DISK_CLEANER_COOLDOWN_MS = 15 * 60_000;
 const UNCHANGED_RETRY_MS = 60 * 60_000;
 const PASS_BUDGET_MS = 20 * 60_000;
@@ -34,9 +40,23 @@ export function diskCleanerThreshold(env: Readonly<Record<string, string | undef
   return Number.isFinite(value * 1e9) && value >= 0 ? value * 1e9 : DEFAULT_FREE_GB * 1e9;
 }
 
-function needsCleaning(pressure: DiskPressure, threshold: number, readings: CleanerSpace[]) {
+/** The share of a volume the cleaner keeps free, from `LLV_CLEANER_FREE_PERCENT`
+ * (0 turns the tier off). */
+export function diskCleanerFreeShare(env: Readonly<Record<string, string | undefined>> = process.env) {
+  const raw = env.LLV_CLEANER_FREE_PERCENT?.trim();
+  const value = raw ? Number(raw) : DEFAULT_FREE_PERCENT;
+  return Number.isFinite(value) && value >= 0 && value < 100 ? value / 100 : DEFAULT_FREE_PERCENT / 100;
+}
+
+/** Whether a volume is below the cleaner's absolute or relative free-space floor. */
+export function needsCleaning(pressure: DiskPressure, threshold: number, readings: CleanerSpace[], share = DEFAULT_FREE_PERCENT / 100) {
+  const key = (row: { volume?: string; roles: string[] }) => row.volume ?? `unknown:${row.roles.join("/")}`;
+  const totals = new Map(pressure.volumes.filter(row => row.totalBytes).map(row => [key(row), row.totalBytes!]));
+  const below = (free: number | null, total: number | undefined) => free !== null
+    && (free < threshold || share > 0 && total !== undefined && free < share * total);
   return pressure.volumes.some(row => row.level === "warning" || row.level === "critical")
-    || [...pressure.volumes, ...readings].some(row => row.freeBytes !== null && row.freeBytes < threshold);
+    || pressure.volumes.some(row => below(row.freeBytes, row.totalBytes))
+    || readings.some(row => below(row.freeBytes, totals.get(row.volume)));
 }
 
 function pressureWorsened(pressure: DiskPressure, levels: Record<string, "ok" | "warning" | "critical" | "unknown"> | undefined,
@@ -137,13 +157,13 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
     if (ports.measure) return ports.measure(pressure);
     return measureCleanerSpace(pressure, !after);
   };
-  const threshold = diskCleanerThreshold(env);
+  const threshold = diskCleanerThreshold(env), share = diskCleanerFreeShare(env);
   const cooling = (pass: DiskCleanerPass | null, project: string) => {
     if (!pass?.finished || pass.mode !== mode || pass.project !== project) return false;
     const { finished } = pass;
-    // A pass that removed nothing and failed waits out its growing back-off,
-    // across pressure episodes. Only a disk that got worse since that pass ends
-    // the wait early, judged on the free space as it reads now.
+    // A pass that removed nothing and failed waits out its back-off, across
+    // pressure episodes. Only a disk that got worse since that pass ends the
+    // wait early, judged on the free space as it reads now.
     const scope = `${project}:${mode}`;
     if (passWaitHeld("disk-cleaner", now(), scope)) {
       return backoffUntil("disk-cleaner", now(), scope, diskBaseline(pressure, readSpace())) !== null;
@@ -157,7 +177,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
   };
   const existing = readDiskCleanerPass();
   const before = readSpace();
-  if ((!existing || existing.finished && existing.card) && !needsCleaning(pressure, threshold, before)) return;
+  if ((!existing || existing.finished && existing.card) && !needsCleaning(pressure, threshold, before, share)) return;
   try {
     await withFileTransactionAsync(file, "automatic disk cleaner", async () => {
       if (!active()) return;
@@ -196,11 +216,12 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       }
       if (!active() || pass?.finished && (!pass.card || cooling(pass, currentProject))) return;
       const before = readSpace();
-      if (!needsCleaning(pressure, threshold, before)) return;
+      if (!needsCleaning(pressure, threshold, before, share)) return;
       const project = currentProject;
       const run: DiskCleanerPass = pass && !pass.finished
         ? { ...pass, deferredAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
         : { id: randomUUID(), project, mode: mode!, episode: pressure.episode, startedAt: now(), before,
+          scratchScope: "installation",
           // A pass that ended before the last scratch page hands its place on,
           // so every page gets its turn across capped passes.
           scratchCursor: pass?.project === project && pass.mode === mode ? pass.scratchCursor ?? "" : "",
@@ -244,7 +265,9 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
           (run.errorFallback ??= []).push(...records.map(record => ({ ...record, writeError })));
         }
       };
-      const next = (slice: CleanerSlice & Partial<CleanerSweepResult>) => {
+      const next = (slice: CleanerSlice & Partial<CleanerSweepResult>, kind: "release" | "evidence" | "attempt-temp") => {
+        const skipped = slice.kept.filter(row => row.reason.startsWith(SKIPPED_PROTECTED)).length;
+        if (skipped) run.skippedProtected = { ...run.skippedProtected, [kind]: (run.skippedProtected?.[kind] ?? 0) + skipped };
         if (slice.kept.length || slice.more) {
           const page = createHash("sha256").update(JSON.stringify([run.phase, slice.more, slice.next, slice.progress]));
           for (const row of slice.kept) page.update(JSON.stringify([row.path, row.reason, row.bytes]) + "\n");
@@ -256,14 +279,14 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       // The pass's walking time, kept across its deferred invocations. Waiting
       // for the shared sweep worker's turn is not walking.
       let walkedMs = run.activeMs ?? 0;
-      const attempt = async <T extends CleanerSlice>(name: string, operation: () => Promise<T>) => {
+      const attempt = async <T extends CleanerSlice>(name: string, operation: () => Promise<T>, kind: "release" | "evidence" | "attempt-temp" = "attempt-temp") => {
         const started = performance.now();
         const walked = (reported?: number) => { walkedMs += reported ?? performance.now() - started; };
         try {
           const slice = await operation();
           walked((slice as Partial<CleanerSweepResult>).walkMs);
           await recordErrors(name, slice.errors, slice.errorDetails ?? []);
-          next(slice);
+          next(slice, kind);
           if ((slice as Partial<CleanerSweepResult>).ownersUnreadable) ownersUnreadable = true;
           return slice;
         }
@@ -277,7 +300,8 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
           const reason = cleanerErrorReason(error);
           await recordErrors(name, 1, [{ reason }]);
           incomplete = true;
-          failure = error instanceof SweepMemoryCapExceeded ? "memory-cap" : error instanceof SweepTimeCapExceeded ? "time-cap" : "failed";
+          failure = error instanceof SweepMemoryCapExceeded && error.termination === "rss" ? "memory-cap"
+            : error instanceof SweepTimeCapExceeded ? "time-cap" : "failed";
           console.error("[disk cleaner] sweep failed", reason);
           return null;
         }
@@ -288,14 +312,15 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         if (slice && !ownersUnreadable) { run.phase = "releases"; writeJsonDurably(file, run); }
       }
       if (run.phase === "releases" && mayContinue()) {
-        const slice = await attempt("release retention", () => ports.releases(run.id));
+        const slice = await attempt("release retention", () => ports.releases(run.id), "release");
         if (slice) { run.phase = "evidence"; writeJsonDurably(file, run); }
       }
       let evidenceMore = run.phase === "evidence";
       for (let page = run.evidenceSlices ?? 0; page < EVIDENCE_SLICES && evidenceMore && mayContinue(); page++) {
-        const slice = await attempt("evidence retention", () => ports.sweep({ id: run.id, class: "evidence" }));
+        const slice = await attempt("evidence retention", () => ports.sweep({ id: run.id, class: "evidence" }), "evidence");
         if (slice) {
           run.evidenceSlices = page + 1;
+          if (slice.deferred) incomplete = true;
           if (!slice.more) { run.phase = "scratch"; evidenceMore = false; }
           writeJsonDurably(file, run);
         }
@@ -331,7 +356,11 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         recordPass("disk-cleaner", { at: new Date(pass.finished!.at).toISOString(), durationMs: Math.round(run.activeMs),
           outcome: ownersUnreadable ? "owners-unreadable" : failure ?? (run.activeMs >= PASS_BUDGET_MS ? "time-cap" : "done"),
           removed: pass.finished!.removedCount ?? 0, errors: pass.finished!.errors },
-          { scope: `${run.project}:${run.mode}`, disk: diskBaseline(pressure, pass.finished!.after) });
+          // A pass only starts below the free-space trigger, so its failure
+          // wait never outlasts the retry of an unchanged disk: on 2026-12-18
+          // one pass with 54 errors held the cleaner off for a day at 17.8%
+          // free against a 20% trigger.
+          { scope: `${run.project}:${run.mode}`, disk: diskBaseline(pressure, pass.finished!.after), maxWaitMs: UNCHANGED_RETRY_MS });
         await recordDiskCleanerReport(pass);
         if (await ports.card(pass)) writeJsonDurably(file, { ...pass, card: true });
       }

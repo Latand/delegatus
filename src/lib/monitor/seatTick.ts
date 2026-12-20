@@ -1,12 +1,12 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { agendaVersionFor, type SeatAgendaEntry } from "./seatAgenda";
+import { agendaVersionFor, legatusAgendaItem, type SeatAgendaEntry } from "./seatAgenda";
 import { seatWakeResponseBound } from "./seatWakeResponse";
 import { seatTickFormPage } from "./seatTickForms";
-import { seatTickTaskPage } from "./seatTickReminders";
+import { reminderStamps, SEAT_TASK_REPEAT_KEY, seatTickTaskPage, taskKey } from "./seatTickReminders";
 import { shortId } from "@/lib/shortIds";
 import { autonomyActive, pendingAutonomyReports, autonomyEndInstructions } from "./autonomy";
 import { createHash } from "node:crypto";
-import { seatTickBullet } from "./report";
+import { renderedSeatTickBullet } from "./report";
 import { redactMonitorText } from "./redact";
 import { maintenanceItemLabel, stuckLaneItemLabel, triageCounts } from "@/lib/boardMaintenance/text";
 import { maintenanceAnnouncements, maintenancePageToken } from "./seatMaintenanceDelivery";
@@ -400,6 +400,9 @@ function dischargedThrough(input: SeatTickCheckInput, cursor: number | null): nu
  */
 export const AUTO_ROTATE_COOLDOWN_MS = 60 * 60_000;
 export const AUTO_ROTATE_NUDGE_AFTER_MS = 15 * 60_000;
+/** Below a compaction point Claude is known to use, the rotation trigger sits at
+    this share of it, so a seat between ticks still rotates before Claude compacts. */
+export const AUTO_ROTATE_COMPACTION_MARGIN = 0.9;
 
 export function seatTurnProgressing(seat: SeatTickSeatInput): boolean {
   if (seat.turn !== "busy") return false;
@@ -1177,11 +1180,12 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
   const items = page.map((entry): SeatTickItem => ({
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
-    label: entry.kind === "legatus-message" ? `Legatus message: ${JSON.stringify(entry.text)}`
-      : entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
+    ...(entry.kind === "legatus-message" ? legatusAgendaItem(entry) : {
+      label: entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
       : entry.reportDigest ? `Delegatus issue report ${entry.reportDigest} in ${entry.source_project}`
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}${entry.text ? ` — ${entry.text}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
+    }),
     itemVersion: agendaVersionFor(entry),
   }));
   const reasons = [...new Set(page.map(entry => entry.kind))]
@@ -1336,7 +1340,9 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const endReports = pendingAutonomyReports(input.settings, input.now);
   const reminders = seatTickReminders(input);
   const stoppedLanes = seatTickStoppedLanes(input, reminders);
-  const seatOwnedLanes = (input.workerAsks ?? []).flatMap(ask => ask.seatOwnedLane ? [ask.seatOwnedLane] : [])
+  const asks = input.workerAsks ?? [];
+  const seatOwnedTasks = asks.filter(ask => !ask.seatOwnedLane && ask.waitingTaskIds?.includes(ask.id));
+  const seatOwnedLanes = asks.flatMap(ask => ask.seatOwnedLane ? [ask.seatOwnedLane] : [])
     .sort((a, b) => (a.sinceMs ?? Number.POSITIVE_INFINITY) - (b.sinceMs ?? Number.POSITIVE_INFINITY) || a.id.localeCompare(b.id));
   const overdueIds = new Set((input.overdueTasks ?? []).map(task => task.id));
   const unstarted = input.tasks.filter((task) => !overdueIds.has(task.id) && !taskIsOverdue(task, input.now) && (isUnstarted(task, input.now, input.policy.backlogAfterMs)
@@ -1345,7 +1351,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const intervalDue = seatTickWakeDue(input.state.lastWakeAt, input.now, input.settings.wakeIntervalMs);
   const taskPageDue = seatTickWakeDue(input.state.lastTaskWakeAt ?? input.state.lastWakeAt, input.now, input.settings.wakeIntervalMs);
   const taskPage = taskPageDue ? seatTickTaskPage(input, unstarted) : undefined;
-  const openWork = hasOpenWork(input) || seatOwnedLanes.length > 0 || (taskPage?.due ?? 0) > 0;
+  const openWork = hasOpenWork(input) || seatOwnedLanes.length > 0 || seatOwnedTasks.length > 0 || (taskPage?.due ?? 0) > 0;
   /* The bound shortens while the seat's own children are moving (#1881): a
      child that settled or stalled since the last wake is due at the next
      check, and running children bring the lane news interval to a quarter of
@@ -1452,11 +1458,9 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
      due on the next check like a settled child. The delivered-item ledger
      suppresses duplicate first alerts; lanes still owned by the seat repeat
      at cadence until the board routes them elsewhere or clears them. */
-  const asks = input.workerAsks ?? [];
   if (asks.length > 0) {
     const more = asks.length > 1 ? ` and ${asks.length - 1} more` : "";
-    const taskAsk = asks.some(ask => ask.waitingTaskIds?.includes(ask.id) && !ask.seatOwnedLane);
-    candidates.push({ kind: "worker-ask", detail: taskAsk
+    candidates.push({ kind: "worker-ask", detail: seatOwnedTasks.length > 0
       ? "A task or agent needs the seat’s next step. Follow the action on each Waiting on seat line."
       : `a worker or stage waits on you first and is off the operator's list${more}: answer each where it asked, ${autonomous ? "decide yourself and record the decision with an undo path" : "or ask the operator in a decision form (publish_prototype_review) and dismiss_attention escalate {reviewId}"}` });
   }
@@ -1544,18 +1548,40 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
 
   const periodicLaneIds = new Set(input.pipelines.filter(lane => isOpenLane(lane) && !lane.pausedBy).map(lane => lane.id));
   const periodicChildIds = new Set(liveChildren.map(child => child.conversationId));
-  // Showing a lane's detail cannot discharge a wait the board still owns.
-  const periodicAskIds = new Set(seatOwnedLanes.map(lane => lane.id));
-  const periodicItem = (item: SeatTickItem) => (item.kind === "pipeline" && periodicLaneIds.has(item.id) && !item.stallToken)
-    || (item.kind === "child" && periodicChildIds.has(item.id) && !item.outcomeIds?.length && !item.stallToken)
-    || (wakeDue && item.kind === "ask" && periodicAskIds.has(item.id));
-  const hasPeriodicWork = (taskPage?.due ?? 0) > 0 || periodicLaneIds.size > 0 || periodicChildIds.size > 0 || periodicAskIds.size > 0;
+  // The board can route a wait directly to the seat without a parked lane.
+  // Keep that task on the project clock even when a child has a shorter one.
+  const periodicAskIds = new Set(wakeDue ? seatOwnedLanes.map(lane => lane.id) : []);
+  const taskAskKeys = new Map(seatOwnedTasks.map(task => [task.id, taskKey(task.id, "seat-ask")]));
+  const taskAskTimes = taskAskKeys.size ? reminderStamps(input.state.itemsShown ?? []) : undefined;
+  const legacyTimes: string[] = [];
   const shownItems = new Set(input.state.itemsShown ?? []);
   const composed = wakeItems({ input, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
     .map(item => {
       const itemVersion = agendaVersion(item, input);
+      const askKey = item.kind === "ask" && taskAskKeys.get(item.id);
+      if (askKey) {
+        item.creditVersions = [...(item.creditVersions ?? []), `${askKey}@${input.now}`];
+        if (itemVersion && shownItems.has(itemVersion)) {
+          const last = taskAskTimes?.get(askKey);
+          // Older receipts carry only the ask hash. Freeze the latest possible
+          // delivery once, before an unrelated wake can move lastWakeAt.
+          if (last === undefined && Number.isFinite(lastWake)) legacyTimes.push(`${askKey}@${lastWake}`);
+          const due = last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs;
+          // Repeat on the same cadence as task pages. Alternating the two
+          // would keep lastWakeAt too recent for the pull request scan.
+          if (taskPageDue && due) {
+            periodicAskIds.add(item.id);
+            item.creditVersions.push(`${SEAT_TASK_REPEAT_KEY}@${input.now}`);
+          }
+        }
+      }
       return itemVersion ? { ...item, itemVersion } : item;
     });
+  if (legacyTimes.length) observed.itemsShown = [...(input.state.itemsShown ?? []), ...legacyTimes];
+  const periodicItem = (item: SeatTickItem) => (item.kind === "pipeline" && periodicLaneIds.has(item.id) && !item.stallToken)
+    || (item.kind === "child" && periodicChildIds.has(item.id) && !item.outcomeIds?.length && !item.stallToken)
+    || (item.kind === "ask" && periodicAskIds.has(item.id));
+  const hasPeriodicWork = (taskPage?.due ?? 0) > 0 || periodicLaneIds.size > 0 || periodicChildIds.size > 0 || periodicAskIds.size > 0;
   const pendingItems = composed.filter(item => !item.itemVersion || !shownItems.has(item.itemVersion)
     // A newly owed settlement remains deliverable even if its PR was shown.
     || (item.laneAnnouncement && !input.state.announcedLanes.includes(item.laneAnnouncement)));
@@ -1566,7 +1592,11 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const repeats = composed.filter(item => periodicItem(item) && !pendingItems.includes(item));
   const repeatedAsks = repeats.filter(item => item.kind === "ask").sort((a, b) =>
     (detailOrder.get(a.itemVersion ?? "") ?? -1) - (detailOrder.get(b.itemVersion ?? "") ?? -1));
-  const all = [...pendingItems, ...repeatedAsks, ...repeats.filter(item => item.kind !== "ask")];
+  // Only status lines lack child state tokens. A host may have disappeared
+  // while its turn still looks running. Keep fresh stalls and outcomes first.
+  const childStatus = (item: SeatTickItem) => item.kind === "child" && !item.stateTokens?.length;
+  const all = [...pendingItems.filter(item => !childStatus(item)), ...repeatedAsks,
+    ...pendingItems.filter(childStatus), ...repeats.filter(item => item.kind !== "ask")];
   const forReason = (kind: SeatTickWakeReasonKind): SeatTickItem[] => all.filter(item => {
     switch (kind) {
       case "unmerged-pr": return item.kind === "pull-request";
@@ -1603,7 +1633,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
        versioned work remains eligible to initialize it past an exhausted
        whole-reason retry guard. */
     const unseenPage = pending.some(item => item.itemVersion && !shownItems.has(item.itemVersion));
-    if (!(reason.kind === "interval" && hasPeriodicWork) && !(reason.kind === "worker-ask" && wakeDue && periodicAskIds.size > 0) && reason.kind !== "autonomy-ended" && !(reason.kind === "autonomy-idle" && !input.state.autonomyShown?.startsWith(`${input.settings.autonomy?.startedAt}:`)) && !unseenPage && guardCount(input.state, reason.kind, input.changeFingerprint) >= input.policy.retryGuard) {
+    if (!(reason.kind === "interval" && hasPeriodicWork) && !(reason.kind === "worker-ask" && periodicAskIds.size > 0) && reason.kind !== "autonomy-ended" && !(reason.kind === "autonomy-idle" && !input.state.autonomyShown?.startsWith(`${input.settings.autonomy?.startedAt}:`)) && !unseenPage && guardCount(input.state, reason.kind, input.changeFingerprint) >= input.policy.retryGuard) {
       guardHeld += 1;
       cards.push({
         ref: seatTickRetryGuardRef(reason.kind),
@@ -2355,7 +2385,7 @@ export function seatTickWakeCommitPlan(
   const pageRows = verdict.kind === "wake" ? [...(verdict.taskPage?.rows ?? []), ...(verdict.lanePage?.rows ?? [])]
     .filter(row => carries(redactMonitorText(row.line))) : [];
   if (verdict.kind === "proactive") return { ...response, proposal: true, reasons: [], fingerprint, eventsThrough, children: [], announcedLanes: [], announcedDeploys: [], announcedMaintenance: [], shownChildren: [], ...note, ...(formPage ? { formPage } : {}), ...(context.wakeIntervalMs ? { wakeIntervalMs: context.wakeIntervalMs } : {}) };
-  const items = verdict.items.filter(item => carries(redactMonitorText(item.manifestLine ?? seatTickBullet(item))));
+  const items = verdict.items.filter(item => carries(renderedSeatTickBullet(item)));
   // Delivery advances past only the merges its complete bullets carried.
   // A merge held back by the item or text bound keeps the cursor in front of it.
   const deliveredMerges = new Set(items.flatMap(item => item.mergeEventSeq === undefined ? [] : [item.mergeEventSeq]));
@@ -2424,7 +2454,7 @@ export function seatTickWakeCommitPlan(
       ...(item.stallToken ? [`stall:${item.stallToken}`] : []),
       ...seatTickOwedOutcomes([item]).filter(outcome => owedKeys.has(outcome.key)).map(outcome => `report:${outcome.key}`),
     ];
-    return keys.map(key => ({ key, line: redactMonitorText(item.manifestLine ?? seatTickBullet(item)) }));
+    return keys.map(key => ({ key, line: renderedSeatTickBullet(item) }));
   });
   if (catchUp && context.bridgeReports) {
     const line = context.frozenText?.split("\n").find(line => line.includes(`key ${catchUp.key} and coversOwed: true`));
@@ -2447,7 +2477,7 @@ export function seatTickWakeCommitPlan(
     ...(telegramFailuresShown.length ? { telegramFailuresShown } : {}),
     itemsShown: [...pageRows.flatMap(row => [row.item.itemVersion!, ...(row.item.creditVersions ?? [])]), ...items.flatMap(item => [item.itemVersion, ...(item.creditVersions ?? [])].filter((version): version is string => !!version))],
     itemLines: [...pageRows.flatMap(row => [row.item.itemVersion!, ...(row.item.creditVersions ?? [])].map(version => ({ version, line: redactMonitorText(row.line) }))), ...items.flatMap(item => [item.itemVersion, ...(item.creditVersions ?? [])].filter((version): version is string => !!version)
-      .map(version => ({ version, line: redactMonitorText(item.manifestLine ?? seatTickBullet(item)) })))],
+      .map(version => ({ version, line: renderedSeatTickBullet(item) })))],
     acknowledgmentLines,
     ...(reportsOwed.length > 0 ? { reportsOwed } : {}),
     ...(reportedStalls.length > 0 ? { reportedStalls } : {}),
@@ -2523,7 +2553,8 @@ export function seatTickWakeCommit(
   const carried = commit.reasons;
   const agendaVersions = visibleAgendaVersions(state, commit);
   // A mixed wake spends the task interval only when a task row reached the seat.
-  const deliveredTaskPage = agendaVersions.some(version => /^reminder:(task|overdue|waiting):/.test(version));
+  const deliveredTaskReminder = agendaVersions.some(version =>
+    /^reminder:(task|overdue|waiting):/.test(version) || version.startsWith(`${SEAT_TASK_REPEAT_KEY}@`));
   /* A wake that changed nothing, counted the same way the guard reads it — an
      hour whose pull-request half was unreadable is an hour that showed no
      movement, so it accrues rather than resetting (#1298). A blind source
@@ -2542,7 +2573,7 @@ export function seatTickWakeCommit(
     unreachableSince: clearsOutage ? null : state.unreachableSince,
     unreachableBacklogSince: clearsOutage ? null : state.unreachableBacklogSince,
     lastWakeAt: received,
-    lastTaskWakeAt: deliveredTaskPage ? received : state.lastTaskWakeAt ?? state.lastWakeAt ?? received,
+    lastTaskWakeAt: deliveredTaskReminder ? received : state.lastTaskWakeAt ?? state.lastWakeAt ?? received,
     lastWakeReasons: carried,
     lastWakeFingerprint: commit.fingerprint,
     wakesWithoutChange,

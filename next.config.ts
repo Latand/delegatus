@@ -28,6 +28,11 @@ const nextConfig: NextConfig = {
     "*": ["node_modules/@img/**", "node_modules/sharp/**"],
   },
   outputFileTracingIncludes: {
+    "/api/memory-profile/publication": [
+      "scripts/privacy-publication-gate.ts", "scripts/privacy-known-value-fingerprints.json",
+      "scripts/generate-privacy-known-value-fingerprints.ts", "scripts/privacy-{safe-path,text-preparation,markup,fingerprint-cache,generator-runtime}.ts",
+      "src/lib/environmentIsolation.ts", "src/lib/privacy/{canonicalText,mailbox,staticDetectors}.ts", "node_modules/entities/**/*",
+    ],
     "/*": [
       "src/lib/accounts/protocol/*/stable.json",
       "src/lib/accounts/protocol/*/experimental.json",
@@ -148,7 +153,13 @@ export default function configureNext(phase: string): NextConfig {
       },
       // Runtime gates use Next's freshly generated route/page validators in
       // the single full-project check. Ordinary/hosted builds keep their scope.
-      typescript: { tsconfigPath: process.env.LLV_GATE_FULL_TYPES === process.cwd() ? "tsconfig.json" : "tsconfig.production.json" },
+      typescript: {
+        tsconfigPath: process.env.LLV_GATE_FULL_TYPES === process.cwd() ? "tsconfig.json" : "tsconfig.production.json",
+        // A pull request's runtime build leaves types to its required
+        // `typecheck` check, which types the whole repository against
+        // `next typegen` output. Every other build keeps its own pass.
+        ...(process.env.LLV_NEXT_BUILD_TYPES === "off" ? { ignoreBuildErrors: true } : {}),
+      },
     };
   }
   return nextConfig;

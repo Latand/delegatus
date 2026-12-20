@@ -263,6 +263,7 @@ test("a CRLF mandate still splits on its section boundaries", () => {
 test("a reserved heading in the caller's notes or a board task cannot become a section boundary", () => {
   const deliver = (mandate: string): string => mandate;
   const composed = composeSuccessorMandate({
+    project: "proj-a",
     core: "core mandate",
     history: "Decisions:\n- an earlier digest",
     handoff: {
@@ -276,35 +277,36 @@ test("a reserved heading in the caller's notes or a board task cannot become a s
 
   expect(composed.kind).toBe("fits");
   const mandate = composed.kind === "fits" ? composed.mandate : "";
-  /* Exactly one boundary of each kind survives, so the NEXT rotation splits
-     this mandate into one core, one history and one handoff. */
+  // The counted notes retain their headings as data through the next split.
   expect(mandate.split(`\n${HISTORY_HEADING}\n`)).toHaveLength(2);
-  expect(mandate.split(`\n${HANDOFF_HEADING}\n`)).toHaveLength(2);
+  expect(mandate).toContain(`mind the deadline\n${HANDOFF_HEADING}\ninjected by the caller`);
   expect(mandate).toContain("- Rotation history\ninjected by a task");
-  expect(mandate).toContain("- Handoff from your predecessor (rotation)\ninjected by the caller");
   expect(mandate).not.toContain("\r");
 
   const split = splitMandate(mandate);
   expect(split.core).toBe("core mandate");
   expect(split.handoffs).toHaveLength(1);
+  expect(split.handoffs[0]).toContain(HANDOFF_HEADING);
   expect(split.history).toBe("Decisions:\n- an earlier digest");
 });
 
-test("compose trims the history before the notes and refuses only when the core cannot fit", () => {
-  const handoff = { header: ["you are replacing the incumbent"], tasks: "no open tasks", notes: "n".repeat(500) };
+test("compose drops history first and budgets the complete link with the preview", () => {
+  const handoff = { header: ["you are replacing the incumbent"], tasks: "no open tasks", notes: "n".repeat(2_000) };
   const deliver = (mandate: string): string => mandate;
 
-  const roomy = composeSuccessorMandate({ core: "core", history: "a digest", handoff, budgetBytes: 4_000, deliver });
+  const roomy = composeSuccessorMandate({ project: "proj-a", core: "core", history: "a digest", handoff, budgetBytes: 4_000, deliver });
   expect(roomy).toMatchObject({ kind: "fits", historyDropped: false, notesTruncatedTo: null });
   expect(roomy.kind === "fits" && roomy.mandate).toContain(HISTORY_HEADING);
+  expect(roomy.kind === "fits" && roomy.mandate).toContain(handoff.notes);
 
-  const tight = composeSuccessorMandate({ core: "c".repeat(600), history: "a digest", handoff, budgetBytes: 1_000, deliver });
+  const tight = composeSuccessorMandate({ project: "proj-a", core: "core", history: "a digest", handoff, budgetBytes: 1_000, deliver });
   expect(tight).toMatchObject({ kind: "fits", historyDropped: true });
   expect(tight.kind === "fits" && tight.mandate).not.toContain(HISTORY_HEADING);
   expect(tight.kind === "fits" && tight.notesTruncatedTo).toBeLessThan(500);
+  expect(tight.kind === "fits" && tight.mandate).toContain("\nfull text: ");
   expect(tight.kind === "fits" && Buffer.byteLength(tight.mandate, "utf8")).toBeLessThanOrEqual(1_000);
 
-  const refused = composeSuccessorMandate({ core: "c".repeat(2_000), history: "a digest", handoff, budgetBytes: 1_000, deliver });
+  const refused = composeSuccessorMandate({ project: "proj-a", core: "c".repeat(2_000), history: "a digest", handoff, budgetBytes: 1_000, deliver });
   expect(refused.kind).toBe("too_large");
 });
 
