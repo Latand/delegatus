@@ -277,6 +277,9 @@ if (args[0] === "--namespace-guardian") {
   producerReport("portable", commandIdentity, { ...await execution(), phase: "close", commandExit, commandSignal, cancellation, cleanup: cleanupFailed || !guardianConfirmed ? "unknown" : "confirmed" });
   // An observed exit or signal is a completed command; the caller judges its status.
   if ((commandExit !== null || commandSignal !== null) && !cleanupFailed && guardianConfirmed) writeCompletionReceipt();
+  // The guardian may observe the recorder loss and stop the command before the next parent poll.
+  if (cancellation?.reason === "owner") interrupted ||= 137;
+  if (cancellation?.reason === "deadline") interrupted ||= 124;
   const runnerExit = cleanupFailed ? 1 : interrupted || code || guardian.exitCode || 0;
   if (terminal) recordGatePortableExit(terminal, { command: { exit: commandExit, signal: commandSignal },
     stop: cancellation?.reason ?? null, cleanup: cleanupFailed || !guardianConfirmed ? "unknown" : "confirmed", runnerExit });
