@@ -24,6 +24,8 @@ afterEach(() => restoreFeatureReader());
 // the Viewer requires a subscription account, while this local Responses
 // provider deliberately has no credentials. No operator environment is copied.
 const codexBinary = process.env.LLV_CODEX_BINARY ?? "codex";
+// Touched-test shards may lack Codex. An explicit native gate pin must always run.
+const missingCodex = process.env.LLV_CODEX_BINARY === undefined && !Bun.which(codexBinary);
 // Real app-server startup shares the gate's CPU and I/O budget. Keep the
 // production RPC deadline and add setup time to each case's assertion budget.
 const STARTUP_ALLOWANCE_MS = 30_000;
@@ -196,7 +198,7 @@ plugins = false
   };
 }
 
-test("real Codex: the next model input on the original turn carries the additional context once", async () => {
+test.skipIf(missingCodex)("real Codex: the next model input on the original turn carries the additional context once", async () => {
   const f = await fixture();
   try {
     expect(f.host.supportsActiveTurnInject).toBe(false);
@@ -218,7 +220,7 @@ test("real Codex: the next model input on the original turn carries the addition
   } finally { await f.stop(); }
 }, 45_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: idle injection persists with no generation", async () => {
+test.skipIf(missingCodex)("real Codex: idle injection persists with no generation", async () => {
   const f = await fixture();
   try {
     const at = f.rpcOut.length;
@@ -231,7 +233,7 @@ test("real Codex: idle injection persists with no generation", async () => {
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: live context refusal leaves interrupt independent and writes nothing", async () => {
+test.skipIf(missingCodex)("real Codex: live context refusal leaves interrupt independent and writes nothing", async () => {
   const f = await fixture();
   try {
     const send = await f.host.send({ id: "start-interrupted-turn", text: "start fixture turn" });
@@ -246,7 +248,7 @@ test("real Codex: live context refusal leaves interrupt independent and writes n
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: writer generation drift after admission produces zero injections", async () => {
+test.skipIf(missingCodex)("real Codex: writer generation drift after admission produces zero injections", async () => {
   const f = await fixture();
   try {
     const receipt = f.admit();
@@ -259,7 +261,7 @@ test("real Codex: writer generation drift after admission produces zero injectio
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
 for (const loss of ["child exit", "host release"] as const) {
-  test(`real Codex: lost acknowledgement followed by ${loss} remains uncertain without replay`, async () => {
+  test.skipIf(missingCodex)(`real Codex: lost acknowledgement followed by ${loss} remains uncertain without replay`, async () => {
     const f = await fixture();
     try {
       f.dropAck();
@@ -275,7 +277,7 @@ for (const loss of ["child exit", "host release"] as const) {
   }, 20_000 + STARTUP_ALLOWANCE_MS);
 }
 
-test("real Codex: a resumed thread's next model request carries the Telegram notice once", async () => {
+test.skipIf(missingCodex)("real Codex: a resumed thread's next model request carries the Telegram notice once", async () => {
   const f = await fixture();
   let resumed: CodexAppServerHost | undefined;
   try {
