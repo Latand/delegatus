@@ -605,7 +605,7 @@ export interface PipelinePorts {
   headCwd(transcriptPath: string): string | null;
   lastMessage(entry: FileEntry): { text: string; ts: number } | null;
   pathForConversation(conversationId: string): string | null;
-  sourcePathAllowed(pathname: string, reportEngine?: EffectivePipelineRole["engine"]): boolean;
+  sourcePathAllowed(pathname: string): boolean;
   conversationIdForPath(pathname: string): string | null;
   /** The seat a live deputy of an orchestrator stands for
       (docs/design/ghost-seat.md §4 rule 3): a lane a deputy creates is the
@@ -3148,24 +3148,27 @@ export function defaultPipelinePorts(
       return remaining !== null && remaining.percent > 0;
     },
     sleep: (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
-    durableTurnEvidence: durableStageTurnEvidence,
+    durableTurnEvidence: async (engine, pathname, ...options) => {
+      // Check the native path on both the early report read and the later
+      // recovery read. Spawn parent admission keeps its own source policy.
+      if (engine === "antigravity") {
+        try {
+          const real = fs.realpathSync(pathname);
+          if (!fs.statSync(real).isFile() || !antigravitySessionRoots().some(root => {
+            try { return isAntigravityTranscriptPath(fs.realpathSync(root), real); }
+            catch { return false; }
+          })) return null;
+          pathname = real;
+        } catch { return null; }
+      }
+      return durableStageTurnEvidence(engine, pathname, ...options);
+    },
     headCwd: (transcriptPath) => headCwd(transcriptPath),
     lastMessage: lastAssistantMessage,
     pathForConversation: (conversationId) => conversationId.startsWith("conversation_")
       ? identityFence().pathForConversation(conversationId as ViewerConversationId)
       : null,
-    sourcePathAllowed: (pathname, reportEngine) => {
-      if (reportEngine !== "antigravity") return transcriptAllowed(pathname);
-      // Only a stage report may use this extra root. Spawn parent admission
-      // and other source lookups retain their own transcript policy.
-      try {
-        const real = fs.realpathSync(pathname);
-        return fs.statSync(real).isFile() && antigravitySessionRoots().some(root => {
-          try { return isAntigravityTranscriptPath(fs.realpathSync(root), real); }
-          catch { return false; }
-        });
-      } catch { return false; }
-    },
+    sourcePathAllowed: transcriptAllowed,
     conversationIdForPath: (pathname) => {
       if (!identityFence().allowsPath(pathname)) return null;
       for (const conversation of registryConversationsForPath(snapshot(), pathname)) {
@@ -3987,7 +3990,8 @@ async function settleOnRecordedReport(
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
   const pathname = attempt.agentPath ?? (attempt.conversationId ? ports.pathForConversation(attempt.conversationId) : null)
     ?? receipt?.transcript ?? receipt?.stagedTranscript ?? null;
-  const durable = evidence === undefined && pathname && ports.sourcePathAllowed(pathname, attempt.effectiveRole.engine)
+  const durable = evidence === undefined && pathname
+    && (attempt.effectiveRole.engine === "antigravity" || ports.sourcePathAllowed(pathname))
     ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname, attempt.report.at, attemptEvidenceFloor(attempt))
     : evidence;
   const active = attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
@@ -4005,7 +4009,9 @@ async function settleOnRecordedReport(
     if (host?.state === "alive") return false;
     if (host?.state !== "gone" && !(exited && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId))) return false;
   }
-  if (durable?.snapshot && !stageTurnEvidenceCurrent(durable)) return false;
+  // A new turn raced the host lookup. Leave the report for the next tick
+  // without letting the fenced-verdict fallback consume the old snapshot.
+  if (durable?.snapshot && !stageTurnEvidenceCurrent(durable)) return true;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"

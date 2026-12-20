@@ -1,6 +1,6 @@
 import { antigravityDefaultSessionsDir } from "@/lib/accounts/antigravity";
 import {
-  defaultPipelinePorts, durableStageTurnEvidence, entry, expect, fs, harness, loadPipelines, path,
+  defaultPipelinePorts, entry, expect, fs, harness, loadPipelines, path,
   recoveryReport, runningStructuredStage, savePipelines, stageTranscript, test, tickPipelines,
 } from "./engine.fixture";
 
@@ -12,6 +12,8 @@ async function reported(engine: typeof engines[number]) {
   const lane = loadPipelines()[0]!;
   const attempt = lane.runs[0]!.attempts[0]!;
   attempt.effectiveRole.engine = engine;
+  attempt.effectiveRole.model = { claude: "fable", codex: "gpt-5.6-sol", antigravity: "gemini-4-neon" }[engine];
+  lane.stages[0]!.effectiveRole = { ...attempt.effectiveRole };
   attempt.report = recoveryReport(h.ports.now());
   savePipelines([lane]);
   h.setConversationActive(true);
@@ -30,9 +32,9 @@ for (const engine of engines) {
       ? path.join(antigravityDefaultSessionsDir(), "stage-1", "events.jsonl")
       : stageTranscript(engine, []);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    h.ports.pathForConversation = () => file;
-    h.ports.sourcePathAllowed = engine === "antigravity" ? defaultPipelinePorts().sourcePathAllowed : name => name === file;
-    h.ports.durableTurnEvidence = durableStageTurnEvidence;
+    h.ports.pathForConversation = id => id === "conversation_stage_1" ? file : null;
+    h.ports.sourcePathAllowed = name => engine !== "antigravity" && name === file;
+    h.ports.durableTurnEvidence = defaultPipelinePorts().durableTurnEvidence;
     const append = (offset: number, record: object) => fs.appendFileSync(file,
       JSON.stringify({ timestamp: new Date(at + offset).toISOString(), ...record }) + "\n");
     fs.writeFileSync(file, "");
@@ -70,6 +72,27 @@ for (const engine of engines) {
   });
 }
 
+test("an idle Antigravity host settles only the latest turn if activity changes during lookup", async () => {
+  const { h, tick, at } = await reported("antigravity");
+  const file = path.join(antigravityDefaultSessionsDir(), "changed", "events.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const line = (type: string, offset: number) => JSON.stringify({ type, timestamp: new Date(at + offset).toISOString(),
+    data: type === "assistant.turn_end" ? { stopReason: "end_turn" } : {} }) + "\n";
+  fs.writeFileSync(file, line("assistant.turn_end", 1));
+  h.ports.pathForConversation = id => id === "conversation_stage_1" ? file : null;
+  h.ports.durableTurnEvidence = defaultPipelinePorts().durableTurnEvidence;
+  h.ports.conversationHostProcess = async () => ({ state: "alive", pid: 42 });
+  let changed = false;
+  h.ports.conversationAgentActive = async () => {
+    if (!changed) fs.appendFileSync(file, line("assistant.turn_start", 2));
+    changed = true;
+    return null;
+  };
+  expect((await tick()).state).toBe("running");
+  fs.appendFileSync(file, line("assistant.turn_end", 3));
+  expect((await tick()).state).toBe("passed");
+});
+
 test("a launch exit must still match after checking for a live successor", async () => {
   const { h, tick, attempt } = await reported("antigravity");
   h.setConversationActive(null);
@@ -84,15 +107,15 @@ test("a launch exit must still match after checking for a live successor", async
   expect((await tick()).state).toBe("passed");
 });
 
-test("only stage reports can read an Antigravity session file and links cannot escape its root", () => {
-  const { sourcePathAllowed } = defaultPipelinePorts();
+test("Antigravity stage evidence rejects links outside its root and leaves source admission unchanged", async () => {
+  const { sourcePathAllowed, durableTurnEvidence } = defaultPipelinePorts();
   const dir = path.join(antigravityDefaultSessionsDir(), "path-check");
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "events.jsonl");
   fs.writeFileSync(file, "");
   expect(sourcePathAllowed(file)).toBe(false);
-  expect(sourcePathAllowed(file, "antigravity")).toBe(true);
+  expect(await durableTurnEvidence("antigravity", file)).toBeTruthy();
   fs.unlinkSync(file);
   fs.symlinkSync(stageTranscript("outside", []), file);
-  expect(sourcePathAllowed(file, "antigravity")).toBe(false);
+  expect(await durableTurnEvidence("antigravity", file)).toBeNull();
 });
