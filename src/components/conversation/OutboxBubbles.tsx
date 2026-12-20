@@ -177,12 +177,12 @@ export function ConversationMessageRow({
       aria-expanded={open}
       title={row.transport}
       onClick={() => setOpen((was) => !was)}
-      className={affordanceClass(coarse)}
+      className={row.uncertain ? `mt-1 text-caption text-warning ${ROW_ACTION}` : affordanceClass(coarse)}
     >
-      <Loader2
+      {row.uncertain ? t("composer.deliveryCheckEnded") : <Loader2
         className={`${coarse ? "h-4 w-4" : "h-3 w-3"} animate-spin motion-reduce:animate-none`}
         aria-hidden
-      />
+      />}
       {/* The row's ONE accessible status, and it does not change while the
           transport does: a reader is told the message is in and waiting for
           confirmation, once, instead of following the queue's bookkeeping. */}
@@ -381,9 +381,10 @@ export function ConversationMessageRow({
           {t(entry!.files ? "composer.attachmentsCount" : "composer.imagesCount", { count: attachments })}
         </span>
       ) : null}
-      action={action}
-      below={below || detail ? (
+      action={row?.uncertain ? undefined : action}
+      below={below || detail || row?.uncertain ? (
         <>
+          {row?.uncertain ? action : null}
           {below}
           {detail}
         </>

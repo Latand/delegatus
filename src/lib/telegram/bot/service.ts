@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { BotSelector, botRows, publicBot, publicRefusals, type PostingAuthority, type PostingBot } from "./multiBot";
+import { BotSelector, botRows, publicBot, publicRefusals, type PostingAuthority, type PostingBot, type PostingCapability } from "./multiBot";
 import { cloneInput, clonePayloadSupported, productionClonePosting, type ClonePostingPort } from "./clone";
-import { TelegramBotError, sendFailure } from "./errors";
+import { TelegramBotError, cloneOutcomeText, sendFailure } from "./errors";
 export { TelegramBotError } from "./errors";
 import path from "node:path";
 import { plainTelegramText, telegramCaption, type MessageText } from "./plainText";
@@ -46,8 +46,10 @@ import {
   type TelegramBotSendAnswer,
   type TelegramBotStatusPayload,
 } from "./contracts";
+import type { SecretOrderVia } from "./store";
 import { assertSafeDocumentMetadataAt, checkPhotoBytes, defaultDocumentRoots, DocumentRefusal, loadDocument, normalizeDocumentRoots, readUnderRoots, type DocumentEnvironment } from "./documents";
-import { TelegramBotStore, type BotRow, type ChatRow, type TgChat, type TgUpdate, type TgUser } from "./store";
+import { ensureGroupIntake, ownerGroupMembership, productionGroupIntakePorts, wakeGroupIntake } from "./groupIntake";
+import { TelegramBotStore, type BotRow, type ChatRow, type GroupIntakeState, type SendRow, type TgChat, type TgUpdate, type TgUser } from "./store";
 import { admitReportReplies, drainReportReplies, productionReportReplyPorts, type ReportReplyPorts } from "./reportReplies";
 import { outboundPostingAllowed, recordOutbound, outboundState, type OutboundMessage, type PublicationTarget } from "./outbound";
 import { OutboundPublication } from "./outboundPublication";
@@ -58,6 +60,7 @@ import {
   saveSendingBotToken, removeSendingBotToken, removeSendingBotTokens, withSendingBotTokens,
   saveBotToken,
   withStoredBotToken,
+  validBotFilePath,
   type BotCallResult,
   type BotTransport,
 } from "./transport";
@@ -153,18 +156,54 @@ export interface TelegramBotDependencies {
   /** The Viewer host's home (for the default document root) and the state
       directory no document may come from. */
   documentEnvironment(): DocumentEnvironment;
+  /** The paired owner's Telegram private chat id, or null while no current
+      pairing names one. The only destination of an operator-ordered secret. */
+  ownerChatId?(): string | null;
   /** The team module's `/start <code>` hook: the reply to send, or null. */
   signInHook?(input: { from: TgUser | undefined; chatType: string; text: string | undefined }): string | null;
   reportReplies?: ReportReplyPorts;
   publicationTarget?(botId: string): PublicationTarget | null;
   /** History publication follows the durable local receipt. */
   publishMessage?(receipt: TelegramPublishReceipt, authorize?: () => void): unknown;
+  /** False while no store file exists, so a background reader never creates one. */
+  storeExists?(): boolean;
+  /** Group intake: whether the pairing's owner is in the group, and the reader to wake. */
+  ownerGroupMembership?(chatId: string): Promise<"member" | "not_member" | "unavailable">;
+  wakeGroupIntake?(): void;
 }
 
 export type PollStep = { next: "continue"; delayMs: number } | { next: "stop" };
 
+/** An explicit operator order to deliver a secret, resolved by the agent
+    route: `sentBy` comes from the caller's verified identity, never from an
+    argument. */
+export interface TelegramSecretOrder {
+  quote: string;
+  via: SecretOrderVia;
+  /** `operator`, or the sending seat's conversation id. */
+  sentBy: string;
+}
+
+const SECRET_ORDER_QUOTE_MAX_CHARS = 2000;
+
+/** The order as the route forwarded it, checked again here: a quote is
+    required and may not itself carry a secret. */
+function checkedSecretOrder(order: TelegramSecretOrder): TelegramSecretOrder {
+  const quote = typeof order.quote === "string" ? order.quote.trim() : "";
+  if (!quote || quote.length > SECRET_ORDER_QUOTE_MAX_CHARS)
+    throw new TelegramBotError("secret_order_refused", `operatorOrder.quote must quote the operator's order in 1 to ${SECRET_ORDER_QUOTE_MAX_CHARS} characters`);
+  if (order.via !== "operator" && order.via !== "owner_relay")
+    throw new TelegramBotError("secret_order_refused", "operatorOrder.via must be operator or owner_relay");
+  if (typeof order.sentBy !== "string" || !order.sentBy)
+    throw new TelegramBotError("secret_order_refused", "the sender of an ordered secret could not be identified");
+  assertSafeDocumentMetadataAt([{ location: "operatorOrder.quote", value: quote }]);
+  return { quote, via: order.via, sentBy: order.sentBy };
+}
+
 export interface TelegramFileSendInput {
   conversationId: string | null;
+  /** Only `send_document`; see {@link TelegramSecretOrder}. */
+  operatorOrder?: TelegramSecretOrder;
   clientRequestId: unknown;
   chat: unknown;
   document?: unknown;
@@ -253,7 +292,7 @@ function postRefusal(chat: ChatRow): { code: TelegramBotErrorCode; reason: strin
   if (!chat.alias || !chat.postAllowed) {
     return {
       code: "chat_not_allowed",
-      reason: `the operator has not allowed posting to ${chat.title}; ask them to allow it in the Telegram panel (a chat needs an alias and "Agents may post" switched on)`,
+      reason: `the operator has not allowed posting to ${chat.title}; ask them to switch "Agents may post" on for it in the Telegram panel`,
     };
   }
   return null;
@@ -397,8 +436,43 @@ function lookupFailure(result: Extract<BotCallResult, { ok: false }>): TelegramB
   return new TelegramBotError("chat_unknown", "Telegram knows no chat by that id or username that this bot can see; add the bot to the chat first");
 }
 
+/** What {@link TelegramBotService.chatPhoto} read. */
+export type ChatPhotoRead = { kind: "photo"; bytes: Uint8Array } | { kind: "none" } | { kind: "failed" };
+
+type TelegramTextSendInput = {
+  conversationId: string | null;
+  clientRequestId: unknown;
+  chat: unknown;
+  text: unknown;
+  format?: unknown;
+  replyToMessageId?: unknown;
+  topicId?: unknown;
+  silent?: unknown;
+  publicationKind?: "report";
+};
+
+/** A pending agent send whose clone can be asked again under its recorded key. */
+function resumeAuthority(claim: { claimed: true; resume?: SendRow } | { claimed: false }): { senderId?: string; resumeClone?: boolean } {
+  const row = claim.claimed ? claim.resume : undefined;
+  return row?.state === "pending" && row.cloneSenderId ? { senderId: row.cloneSenderId, resumeClone: true } : {};
+}
+
+/** A pending send that no transport here can settle: the Bot API has no
+    idempotency key, and a clone send for another chat has no route here. */
+function unsettledPendingText(what: string): string {
+  return `an earlier ${what} under this clientRequestId never finished and cannot be re-checked from here, so it may already be posted. Check the chat; if the post is not there, send it again under a new clientRequestId`;
+}
+
+/** A resumed send whose file can no longer be loaded keeps its claim pending. */
+function resumeLoadRefusal(error: unknown): TelegramBotError {
+  const reason = error instanceof TelegramBotError ? error.message : "the file could not be checked on the Viewer host";
+  return new TelegramBotError("send_uncertain", `This retry could not load the file again (${reason}), so the earlier send under this clientRequestId was not re-checked and may already be posted. Restore the same file and retry with the same clientRequestId, or check the chat`);
+}
+
 export class TelegramBotService {
   readonly #sendingTransports = new Map<string, { fingerprint: string; transport: BotTransport }>();
+  /** Agent sends running in this process, by kind, caller and request key. */
+  readonly #sendsInFlight = new Set<string>();
   private selectorCache: BotSelector | null = null;
   private transportCache: BotTransport | null = null;
   private storeCache: TelegramBotStore | null = null;
@@ -504,7 +578,7 @@ export class TelegramBotService {
   private receiptFields(row: import("./store").SendRow) {
     return { ...(row.botIdentity ? { sentBy: row.botIdentity } : {}), ...(row.attempts.length ? { refusals: publicRefusals(row.attempts) } : {}) };
   }
-  private selection(chat: ChatRow, caller: string, key: string, capability: "canPost" | "canSendPhotos" | "canSendDocuments",
+  private selection(chat: ChatRow, caller: string, key: string, capability: PostingCapability,
     authority?: PostingAuthority & { owner?: () => void }) {
     if (!authority?.publicationFallbacks) {
       const saved = this.store().sendRow(caller, key)?.cloneKeys.__publication_fallbacks;
@@ -582,6 +656,13 @@ export class TelegramBotService {
     return this.storeCache;
   }
 
+  /** The store when it already exists; null otherwise, without creating it. */
+  existingStore(): TelegramBotStore | null {
+    if (this.storeCache) return this.storeCache;
+    if (this.deps.storeExists && !this.deps.storeExists()) return null;
+    return this.store();
+  }
+
   private connectedStore(): TelegramBotStore {
     if (this.storedBotId() === null) {
       throw new TelegramBotError("bot_not_connected", "no Telegram bot is connected; the operator connects one in the Telegram panel");
@@ -616,6 +697,7 @@ export class TelegramBotService {
     const bot = connected ? store.bot() : null;
     const bots = connected ? this.postingBots() : [];
     const receiving = connected ? this.receiving(bot) : "stopped";
+    const intakes = new Map(store.groupIntakes().map(({ chatId, state }) => [chatId, state]));
     return {
       connected,
       ...(connected ? { bots: bots.map(({ name, username, receiving, tokenState }) => ({ name, username, receiving, tokenState })) } : {}),
@@ -644,6 +726,7 @@ export class TelegramBotService {
           lastPostAt: chat.lastPostAt,
           lastPostBy: this.lastPostBy(chat),
           storedMessages: chat.storedMessages,
+          ...(chat.type === "group" || chat.type === "supergroup" ? { intake: groupIntakeView(intakes.get(chat.chatId)) } : {}),
         }];
       }),
       ...(connected ? { documents: this.documentRoots(store),
@@ -814,6 +897,30 @@ export class TelegramBotService {
     if (outcome === "chat_unknown") throw new TelegramBotError("chat_unknown", "no such chat");
     if (outcome === "alias_invalid") throw new TelegramBotError("alias_invalid", "an alias is 1–32 lowercase letters, digits, - or _, starting with a letter or digit, and not digits alone");
     if (outcome === "alias_taken") throw new TelegramBotError("alias_taken", "another chat already has that alias");
+    return this.status();
+  }
+
+  /**
+   * The operator's per-group switch for storing what a paired clone sees
+   * there. On only for a group Celestia lists among the pairing owner's own
+   * groups, asked at the moment of the switch; off always succeeds and keeps
+   * the stored messages and the cursor.
+   */
+  async setGroupIntake(chatId: unknown, enabled: unknown): Promise<TelegramBotStatusPayload> {
+    const store = this.store();
+    const id = validTelegramChatId(chatId);
+    const chat = id === null ? null : store.chat(id);
+    if (id === null || !chat) throw new TelegramBotError("chat_unknown", "no such chat");
+    if (enabled === true) {
+      if ((chat.type !== "group" && chat.type !== "supergroup") || !id.startsWith("-")) {
+        throw new TelegramBotError("intake_not_owner_group", "only a group the paired owner belongs to can store its messages");
+      }
+      const membership = await (this.deps.ownerGroupMembership?.(id) ?? Promise.resolve("unavailable" as const));
+      if (membership === "not_member") throw new TelegramBotError("intake_not_owner_group", "Celestia does not list this group among the paired owner's groups");
+      if (membership !== "member") throw new TelegramBotError("intake_unavailable", "owner group history is unavailable; check the Celestia pairing and owner tools");
+    }
+    store.setGroupIntakeEnabled(id, enabled === true);
+    this.deps.wakeGroupIntake?.();
     return this.status();
   }
 
@@ -1169,6 +1276,51 @@ export class TelegramBotService {
     };
   }
 
+  /** The numeric id of a chat this Viewer knows by its alias or id, or null.
+      The avatar route looks up only such chats, so it cannot be used to
+      probe Telegram for arbitrary ones. */
+  knownChatId(reference: string): string | null {
+    try {
+      return this.store().resolveChat(reference)?.chatId ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A known chat's small Telegram photo: `getChat` → `photo.small_file_id` →
+   * `getFile` → the file endpoint, through each native bot in turn until one
+   * can see the chat. For a private chat that is the person's profile photo as
+   * the bot sees it. `none` is a chat without a photo, or one no bot can see or
+   * whose photo exceeds `maxBytes`; `failed` is a transient failure (network,
+   * Telegram's 5xx or flood wait) worth asking again later. Nothing here holds
+   * or returns the token: each request goes through the bot's transport.
+   */
+  async chatPhoto(chatId: string, options: { maxBytes: number; signal?: AbortSignal; timeoutMs?: number }): Promise<ChatPhotoRead> {
+    if (!this.storedBotId() || !/^-?\d{1,20}$/.test(chatId) || !Number.isSafeInteger(Number(chatId))) return { kind: "none" };
+    const timeoutMs = options.timeoutMs ?? 8_000;
+    const transient = (result: { kind: string; status: number | null }) => result.kind !== "http" || result.status === 429 || (result.status ?? 0) >= 500;
+    let failed = false;
+    for (const bot of this.postingBots()) {
+      if (bot.clone || !bot.transport.download) continue;
+      const found = await bot.transport.call<{ id?: unknown; photo?: { small_file_id?: unknown } }>("getChat", { chat_id: Number(chatId) }, { signal: options.signal, timeoutMs });
+      if (!found.ok) { failed ||= transient(found); continue; }
+      if (String(found.result?.id) !== chatId) continue;
+      const fileId = found.result.photo?.small_file_id;
+      if (typeof fileId !== "string" || fileId === "") return { kind: "none" };
+      const file = await bot.transport.call<{ file_path?: unknown; file_size?: unknown }>("getFile", { file_id: fileId }, { signal: options.signal, timeoutMs });
+      if (!file.ok) { failed ||= transient(file); continue; }
+      const filePath = file.result?.file_path;
+      if (!validBotFilePath(filePath)) { failed = true; continue; }
+      if (typeof file.result.file_size === "number" && file.result.file_size > options.maxBytes) return { kind: "none" };
+      const read = await bot.transport.download(filePath, { maxBytes: options.maxBytes, signal: options.signal, timeoutMs });
+      if (read.ok) return { kind: "photo", bytes: read.bytes };
+      if (read.kind === "too_large") return { kind: "none" };
+      failed ||= transient(read);
+    }
+    return { kind: failed ? "failed" : "none" };
+  }
+
   private resolveChat(store: TelegramBotStore, reference: unknown): ChatRow {
     const chat = typeof reference === "string" ? store.resolveChat(reference) : null;
     if (!chat) {
@@ -1276,22 +1428,59 @@ export class TelegramBotService {
     };
   }
 
+  /** One agent send per key at a time in this process. A same-key retry that
+      arrives while the first call still runs would otherwise upload again. */
+  async #exclusiveSend<T>(kind: "text" | "media" | "document", conversationId: string | null | undefined, clientRequestId: unknown,
+    run: () => Promise<T>): Promise<T> {
+    const id = typeof clientRequestId === "string" ? clientRequestId.trim() : "";
+    if (!id) return run();
+    const key = JSON.stringify([kind, conversationId ?? null, id]);
+    if (this.#sendsInFlight.has(key)) throw new TelegramBotError("send_uncertain",
+      "The earlier send under this clientRequestId is still running; retry with the same clientRequestId after it finishes");
+    this.#sendsInFlight.add(key);
+    try { return await run(); } finally { this.#sendsInFlight.delete(key); }
+  }
+
   /**
    * Posts to an allowlisted chat, attributed to the calling conversation that
    * the ROUTE resolved from the forwarded capability — never an argument.
    * Every allowlist refusal happens before the transport is touched.
    */
-  async send(input: {
-    conversationId: string | null;
-    clientRequestId: unknown;
-    chat: unknown;
-    text: unknown;
-    format?: unknown;
-    replyToMessageId?: unknown;
-    topicId?: unknown;
-    silent?: unknown;
-    publicationKind?: "report";
-  }): Promise<TelegramBotSendAnswer> {
+  async send(input: TelegramTextSendInput): Promise<TelegramBotSendAnswer> {
+    return this.#exclusiveSend("text", input.conversationId, input.clientRequestId, () => this.sendText(input));
+  }
+
+  /**
+   * The alert route's send (`POST /api/telegram/bot/notify`): plain text to
+   * the one configured chat, under the alert key's own caller key
+   * (`alert:<key id>`), so its request ids never meet an agent's. A key opens
+   * at most `limit` send rows per rolling `windowMs`, counted from the stored
+   * rows so a restart does not reset the bound. A request id the store
+   * already settled answers its receipt without counting again. The count and
+   * the claim run in one synchronous stretch, so no other request of this
+   * process lands between them.
+   */
+  async sendAlert(input: { alertKeyId: string; chat: string; clientRequestId: string; text: string; limit: number; windowMs: number }): Promise<TelegramBotSendAnswer> {
+    const callerKey = `alert:${input.alertKeyId}`;
+    return this.#exclusiveSend("text", callerKey, input.clientRequestId, () => {
+      const store = this.store();
+      const sendKey = `text:${callerKey}`;
+      const existing = store.sendRow(sendKey, input.clientRequestId);
+      const reclaims = !existing || (existing.state === "failed" && existing.messageIds.length === 0);
+      if (reclaims) {
+        const now = this.deps.now().getTime();
+        const recent = store.sendsSince(sendKey, new Date(now - input.windowMs));
+        if (recent.count >= input.limit) {
+          const freesAt = recent.earliest ? Date.parse(recent.earliest) + input.windowMs : now + input.windowMs;
+          const retryAfterSeconds = Math.max(1, Math.ceil((freesAt - now) / 1000));
+          throw new TelegramBotError("rate_limited", `this alert key already sent ${input.limit} alerts in the last hour; retry later`, { retryAfterSeconds });
+        }
+      }
+      return this.sendText({ conversationId: null, clientRequestId: input.clientRequestId, chat: input.chat, text: input.text, format: "plain" }, callerKey);
+    });
+  }
+
+  private async sendText(input: TelegramTextSendInput, alertCallerKey?: string): Promise<TelegramBotSendAnswer> {
     const connected = this.storedBotId() !== null;
     const store = this.store();
     if (!connected && (typeof input.chat !== "string" || !store.resolveChat(input.chat))) {
@@ -1309,13 +1498,13 @@ export class TelegramBotService {
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const callerKey = input.conversationId ?? "unidentified";
+    const callerKey = alertCallerKey ?? input.conversationId ?? "unidentified";
     const clientRequestId = input.clientRequestId.trim();
-    const legacyRow = store.sendRow(callerKey, clientRequestId);
+    const legacyRow = alertCallerKey ? null : store.sendRow(callerKey, clientRequestId);
     const legacyKind = legacyRow ? store.sendKind(callerKey, clientRequestId) : null;
     const sendCallerKey = legacyRow && legacyKind !== "photo" ? callerKey : `text:${callerKey}`;
 
-    const claim = store.claimSend(sendCallerKey, clientRequestId, chat.chatId, this.deps.now());
+    const claim = store.claimSend(sendCallerKey, clientRequestId, chat.chatId, this.deps.now(), undefined, { resumeClonePending: true });
     if (!claim.claimed) {
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
@@ -1332,10 +1521,10 @@ export class TelegramBotService {
       if (claim.row.state === "failed") {
         throw new TelegramBotError("send_partial", `an earlier send under this clientRequestId posted only part of its text (message ids ${claim.row.messageIds.join(", ")}); send only the remaining text, under a new clientRequestId`, { sentMessageIds: claim.row.messageIds });
       }
-      throw new TelegramBotError("send_uncertain", "an earlier send under this clientRequestId may already be posted; keep the same send key", { refusals: publicRefusals(claim.row.attempts) });
+      throw new TelegramBotError("send_uncertain", unsettledPendingText("send"), { refusals: publicRefusals(claim.row.attempts) });
     }
 
-    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost", { publicationKind: input.publicationKind });
+    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost", { publicationKind: input.publicationKind, ...resumeAuthority(claim) });
     const transport = selection.transport;
     let chatId = chat.chatId;
     let migrated = false;
@@ -1371,7 +1560,7 @@ export class TelegramBotService {
             });
           }
           const why = result.kind === "timed_out" ? "Telegram did not answer in time" : "the connection to Telegram failed mid-request";
-          throw new TelegramBotError("send_uncertain", `${why}; this part may already be posted. Retry only with the same clientRequestId`, {
+          throw new TelegramBotError("send_uncertain", cloneOutcomeText(result) ?? `${why}; this part may already be posted. Retry only with the same clientRequestId`, {
             sentMessageIds: sent.map(message => message.messageId), refusals: selection.fields().refusals,
           });
         }
@@ -1773,6 +1962,10 @@ export class TelegramBotService {
   /** One photo or one atomic Telegram album, using the text send's claim and
       outgoing-message journal. Every image is loaded before transport starts. */
   async sendMedia(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
+    return this.#exclusiveSend("media", input.conversationId, input.clientRequestId, () => this.sendMediaOnce(input));
+  }
+
+  private async sendMediaOnce(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
     assertSafeDocumentMetadataAt([
       { location: "chat", value: input.chat }, { location: "conversationId", value: input.conversationId },
     ]);
@@ -1789,14 +1982,15 @@ export class TelegramBotService {
     const legacyKind = legacyRow ? store.sendKind(callerKey, legacyClientRequestId) : null;
     const sendCallerKey = legacyRow && legacyKind !== "text" ? callerKey : `media:${callerKey}`;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const claim = store.claimSend(sendCallerKey, sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId, chat.chatId, this.deps.now());
+    const claim = store.claimSend(sendCallerKey, sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId, chat.chatId, this.deps.now(),
+      undefined, { resumeClonePending: true });
     const sendRequestId = sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId;
     if (!claim.claimed) {
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
         return { chat: current?.alias ?? claim.row.chatId, chatId: claim.row.chatId, messageIds: claim.row.messageIds, sentAt: claim.row.sentAt ?? this.deps.now().toISOString(), attributedTo, parts: claim.row.parts, ...this.receiptFields(claim.row), alreadySent: true };
       }
-      throw new TelegramBotError("send_uncertain", "an earlier media send under this clientRequestId never finished, so it may already be posted; keep the same clientRequestId", { refusals: publicRefusals(claim.row.attempts) });
+      throw new TelegramBotError("send_uncertain", unsettledPendingText("media send"), { refusals: publicRefusals(claim.row.attempts) });
     }
 
     const format = input.format === "html" ? "html" : "plain";
@@ -1820,11 +2014,12 @@ export class TelegramBotService {
         images.push({ caption: checkedCaption, blob: await photoBlob(filename, index, roots, environment) });
       }
     } catch (error) {
+      if (resumeAuthority(claim).resumeClone) throw resumeLoadRefusal(error);
       store.failSend(sendCallerKey, sendRequestId, error instanceof TelegramBotError ? error.code : "photo_invalid", []);
       throw error;
     }
 
-    const selection = this.selection(chat, sendCallerKey, sendRequestId, "canSendPhotos");
+    const selection = this.selection(chat, sendCallerKey, sendRequestId, "canSendPhotos", resumeAuthority(claim));
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
@@ -1870,7 +2065,7 @@ export class TelegramBotService {
       }
     }
     if (!result.ok) {
-      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the media send, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
+      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", cloneOutcomeText(result) ?? "Telegram did not confirm the media send, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
       const error = sendFailure(result);
       store.failSend(sendCallerKey, sendRequestId, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
@@ -1892,57 +2087,93 @@ export class TelegramBotService {
     return { chat: current?.alias ?? chatId, chatId, messageIds: sent.map((message) => message.messageId), sentAt: now.toISOString(), attributedTo, parts: sent.length, ...selection.fields(), alreadySent: false };
   }
 
-  /** One file as a Telegram document, under the text send's claim and
+  /** One file as a Telegram document or streaming video, under the text send's claim and
       outgoing-message journal. The file is checked against the operator's
       document roots, its type, its size and the secret scan, and loaded,
       before Telegram is called; any refusal settles the claim as failed with
       nothing posted, so a corrected retry under the same key may send. */
   async sendDocument(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
+    return this.#exclusiveSend("document", input.conversationId, input.clientRequestId, () => this.sendDocumentOnce(input));
+  }
+
+  private async sendDocumentOnce(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
     assertSafeDocumentMetadataAt([
       { location: "chat", value: input.chat }, { location: "conversationId", value: input.conversationId },
     ]);
     const clientRequestId = checkedFileSendRequestId(input.clientRequestId);
+    const order = input.operatorOrder === undefined ? null : checkedSecretOrder(input.operatorOrder);
     const store = await this.fileSendStore(input);
     const chat = this.resolveChat(store, input.chat);
     assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
-    const refusal = postRefusal(chat);
-    if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
+    /* An ordered secret goes to the paired owner's own private chat and
+       nowhere else; that check, repeated before the file leaves, stands in
+       for the allowlist. Every other send keeps the allowlist. */
+    const ownerChat = () => {
+      const owner = this.deps.ownerChatId?.() ?? null;
+      const current = this.store().chat(chat.chatId);
+      if (!owner || !/^[1-9]\d{0,19}$/.test(owner) || current?.chatId !== owner || current.type !== "private")
+        throw new TelegramBotError("secret_order_chat_refused",
+          "an operator-ordered secret goes only to the paired owner's private chat with the bot; this chat is not it");
+    };
+    if (order) ownerChat();
+    else {
+      const refusal = postRefusal(chat);
+      if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
+    }
     if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
-    const callerKey = `document:${input.conversationId ?? "unidentified"}`;
+    const callerKey = order ? `secret-document:${order.sentBy}` : `document:${input.conversationId ?? "unidentified"}`;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const retired = store.retiredDocumentReceipt(input.conversationId, clientRequestId, chat.chatId);
+    const retired = order ? null : store.retiredDocumentReceipt(input.conversationId, clientRequestId, chat.chatId);
     if (retired === "uncertain") throw new TelegramBotError("send_uncertain",
       "An earlier approval under this clientRequestId may already have delivered the document. Check the original destination and keep the same clientRequestId to avoid a duplicate.");
-    const claim = retired ? { claimed: false as const, row: retired } : store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now());
+    const claim = retired ? { claimed: false as const, row: retired }
+      : store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now(), undefined, { resumeClonePending: true });
     if (!claim.claimed) {
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
-        return { chat: current?.alias ?? claim.row.chatId, chatId: claim.row.chatId, messageIds: claim.row.messageIds, sentAt: claim.row.sentAt ?? this.deps.now().toISOString(), attributedTo, parts: claim.row.parts, ...this.receiptFields(claim.row), alreadySent: true };
+        const audited = order ? store.secretDeliveries().find(row => row.callerKey === callerKey && row.clientRequestId === clientRequestId) : undefined;
+        return { chat: current?.alias ?? claim.row.chatId, chatId: claim.row.chatId, messageIds: claim.row.messageIds, sentAt: claim.row.sentAt ?? this.deps.now().toISOString(), attributedTo, parts: claim.row.parts, ...this.receiptFields(claim.row), alreadySent: true,
+          ...(order ? { secretDelivery: { secretClass: audited?.secretClass ?? null } } : {}) };
       }
-      throw new TelegramBotError("send_uncertain", "an earlier document send under this clientRequestId never finished, so it may already be posted; keep the same clientRequestId", { refusals: publicRefusals(claim.row.attempts) });
+      throw new TelegramBotError("send_uncertain", unsettledPendingText("document send"), { refusals: publicRefusals(claim.row.attempts) });
     }
 
     let document: ReturnType<typeof loadDocument>;
     let caption: ReturnType<typeof telegramCaption> | null;
     const format = input.format === "html" ? "html" : "plain";
     try {
-      document = loadDocument(input.document, this.documentRoots(store).roots, this.deps.documentEnvironment());
+      document = loadDocument(input.document, this.documentRoots(store).roots, this.deps.documentEnvironment(), order ? "report" : "refuse");
       caption = document.caption === null ? null : checkedFileCaption(document.caption, format, "document.caption");
     } catch (error) {
       const refused = error instanceof TelegramBotError ? error : error instanceof DocumentRefusal
         ? new TelegramBotError(error.code, error.message, error.secretClass ? { secretClass: error.secretClass, line: error.line, location: error.location } : {})
         : new TelegramBotError("document_invalid", "the document could not be checked on the Viewer host");
+      if (resumeAuthority(claim).resumeClone) throw resumeLoadRefusal(refused);
       store.failSend(callerKey, clientRequestId, refused.code, []);
       throw refused;
     }
 
-    const selection = this.selection(chat, callerKey, clientRequestId, "canSendDocuments");
+    const video = document.file.type === "video/mp4";
+    const method = video ? "sendVideo" : "sendDocument";
+    const selection = this.selection(chat, callerKey, clientRequestId, video ? "canSendVideos" : "canSendDocuments",
+      order ? { ...resumeAuthority(claim), owner: ownerChat } : resumeAuthority(claim));
+    if (order) {
+      try {
+        ownerChat();
+        store.beginSecretDelivery({ callerKey, clientRequestId, orderedBy: "operator", orderVia: order.via, orderQuote: order.quote,
+          sentBy: order.sentBy, secretClass: document.contentSecretClass, chatId: chat.chatId, createdAt: this.deps.now().toISOString() });
+      } catch (error) {
+        const refused = error instanceof TelegramBotError ? error : new TelegramBotError("storage_unsafe", "the secret delivery audit could not be recorded, so nothing was sent");
+        store.failSend(callerKey, clientRequestId, refused.code, []);
+        throw refused;
+      }
+    }
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const params: Record<string, unknown> = {
       chat_id: Number(chat.chatId),
-      document: document.file,
+      ...(video ? { video: document.file, supports_streaming: true } : { document: document.file }),
       ...caption,
       ...(replyTo !== null ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
       ...(topicId !== null ? { message_thread_id: topicId } : {}),
@@ -1950,17 +2181,18 @@ export class TelegramBotService {
     };
     let chatId = chat.chatId;
     const publication = this.publicationMetadata(null, "agent", `${callerKey}:${clientRequestId}`, input.conversationId, replyTo);
-    let result = await transport.call<TgSent>("sendDocument", params);
+    let result = await transport.call<TgSent>(method, params);
     if (!result.ok && result.migrateToChatId) {
       store.migrateChat(chatId, result.migrateToChatId);
       chatId = result.migrateToChatId;
       selection.migrate(chatId);
-      result = await transport.call<TgSent>("sendDocument", { ...params, chat_id: Number(chatId) });
+      result = await transport.call<TgSent>(method, { ...params, chat_id: Number(chatId) });
     }
     if (!result.ok) {
-      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the document, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
+      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", cloneOutcomeText(result) ?? "Telegram did not confirm the document, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
       const error = sendFailure(result);
       store.failSend(callerKey, clientRequestId, error.code, []);
+      if (order) store.refuseSecretDelivery(callerKey, clientRequestId, error.code);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
     const message = result.result;
@@ -1970,10 +2202,15 @@ export class TelegramBotService {
     const sent = [{ messageId: message.message_id, date: message.date, text: caption?.caption ?? null, replyToMessageId: replyTo, topicId, kind: "document" as const, filename: document.filename }];
     await this.publishConfirmed(selection.botId, message, chatId, topicId, (message.caption ?? caption?.caption ?? "") || `[Document: ${document.filename}]`, { ...publication, target: selection.target });
     const now = this.deps.now();
-    store.completeSend({ callerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now });
+    if (!order) store.completeSend({ callerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now });
+    else {
+      try { store.completeSend({ callerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now, secretDelivery: true }); }
+      catch { throw new TelegramBotError("send_uncertain", "Telegram confirmed the ordered document but its receipt and audit could not be committed; keep the same clientRequestId"); }
+    }
     await selection.delivery("sent");
     const current = store.chat(chatId);
-    return { chat: current?.alias ?? chatId, chatId, messageIds: [message.message_id], sentAt: now.toISOString(), attributedTo, parts: 1, ...selection.fields(), alreadySent: false };
+    return { chat: current?.alias ?? chatId, chatId, messageIds: [message.message_id], sentAt: now.toISOString(), attributedTo, parts: 1, ...selection.fields(), alreadySent: false,
+      ...(order ? { secretDelivery: { secretClass: document.contentSecretClass } } : {}) };
   }
 }
 
@@ -1993,6 +2230,12 @@ export function productionTelegramBotDependencies(): TelegramBotDependencies {
       const directory = ensureTelegramStateDir(true)!;
       return new TelegramBotStore(path.join(directory, STORE_FILE));
     },
+    storeExists: () => {
+      const directory = ensureTelegramStateDir(false);
+      return directory !== null && fs.existsSync(path.join(directory, STORE_FILE));
+    },
+    ownerGroupMembership,
+    wakeGroupIntake,
     removeStoreFiles: () => {
       const directory = ensureTelegramStateDir(false);
       if (directory === null) return;
@@ -2018,6 +2261,10 @@ export function productionTelegramBotDependencies(): TelegramBotDependencies {
       signal.addEventListener("abort", done, { once: true });
     }),
     documentEnvironment: () => ({ home: homeDirectory(), stateDir: stateDir() }),
+    ownerChatId: () => {
+      const selected = ownerReviewDestination();
+      return selected.reason ? null : selected.chatId;
+    },
     signInHook: (input) => teamTelegramHook(input),
     reportReplies: productionReportReplyPorts,
     conversationTitle: (conversationId) => {
@@ -2046,4 +2293,15 @@ export function setTelegramBotServiceForTests(service: TelegramBotService | null
     nothing without a stored token. */
 export function ensureTelegramBotPoller(): void {
   telegramBotService().ensurePoller();
+}
+
+/** Started by the release that owns traffic only, beside the update poller;
+    it reads nothing until the operator switches a group on. */
+export function ensureTelegramGroupIntake(): void {
+  ensureGroupIntake(productionGroupIntakePorts(() => telegramBotService().existingStore()));
+}
+
+function groupIntakeView(state: GroupIntakeState | undefined): NonNullable<TelegramBotChatView["intake"]> {
+  const read = Math.max(state?.polledAt ?? 0, state?.sweptAt ?? 0);
+  return { enabled: state?.enabled === true, lastReadAt: read ? new Date(read).toISOString() : null, reason: state?.enabled ? state.reason : null };
 }

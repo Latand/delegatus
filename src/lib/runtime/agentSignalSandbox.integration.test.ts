@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { spawnSignalSandbox, spawnHeadlessSignalSandbox, spawnManagedEngine, signalDomain, signalAgentDomain, signalBoundaryOff, resolveSignalTooling, normalizeAgentSignalDomain,
   SIGNAL_ACK_MS, SIGNAL_READINESS_MS } from "./agentSignalSandbox";
 import { CopilotAcpHost } from "./copilotAcpHost";
@@ -240,7 +241,8 @@ kernelTest("production signal domain refuses foreign syscalls and utilities, sto
 test.skipIf(process.env.LLV_SIGNAL_SANDBOX_KERNEL_TEST !== "1" || !process.env.LLV_SIGNAL_SANDBOX_IMAGE).each(["completion", "interruption"] as const)("the built image enters the host, drops UID and confines its host CLI and bundled gate: %s", async mode => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "signal-container-")));
   const home = path.join(root, "home"); fs.mkdirSync(path.join(home, ".bun/bin"), { recursive: true });
-  fs.symlinkSync(fs.realpathSync(process.execPath), path.join(home, ".bun/bin/bun"));
+  // The image resolves host Bun before nsenter. Only the fixture root is mounted.
+  fs.copyFileSync(process.execPath, path.join(home, ".bun/bin/bun"), fs.constants.COPYFILE_FICLONE);
   const domainFile = path.join(root, "domain.json");
   const proofFile = path.join(root, "proof");
   const foreign = spawn("/bin/sleep", ["60"], { stdio: "ignore" });
@@ -541,7 +543,7 @@ sys.stdin.readline()
     const ended = once(child, "close");
     if (mode === "native-exit") child.stdin!.end("exit\n");
     else if (mode === "launcher-death") child.kill("SIGKILL");
-    else if (mode === "monitor-death") process.kill(domain.monitor.pid, "SIGKILL");
+    else if (mode === "monitor-death") expect(signalFixtureIdentity(domain.monitor, "SIGKILL")).toBe(true);
     else signalAgentDomain(child, "SIGKILL");
     await Promise.race([ended, Bun.sleep(5_000).then(() => { throw new Error("namespace lifetime did not settle"); })]);
     const deadline = Date.now() + 3_000;

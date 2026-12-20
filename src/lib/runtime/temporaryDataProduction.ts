@@ -331,7 +331,11 @@ export async function runTemporaryDataSweep(ports: { scan: (directories: string[
     const discovered = discoverTemporaryData(store, registry, now, discoveryDeadline, undefined, undefined, !!ports.cleaner);
     const report = await sweepTemporaryData(store, {
       mode, now, checkoutReads, cleaner: ports.cleaner, taskReferences: openTaskReferencesEvidence,
-      budgetMs: Math.max(0, Math.min(5000, deadline - Date.now())), authority: async row => temporaryDataAuthority(row, registry, roots, now),
+      // Use the same durable, revalidated checkout listings as the scratch
+      // worker. Its checkpoint timestamps are wall-clock values.
+      checkoutProgress: mode === "on" ? roots : undefined,
+      budgetMs: Math.max(0, Math.min(ports.cleaner ? 5000 : 20_000, deadline - Date.now())),
+      authority: async row => temporaryDataAuthority(row, registry, roots, now),
       references: async (row, target, inventory) => {
         if (!ports.containerReferences && retentionUnderTest())
           throw new RetentionTestSafetyError("retention test refused the default Docker reference observer");

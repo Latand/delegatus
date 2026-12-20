@@ -5,7 +5,9 @@
 export const SWEEP_RECYCLE_RSS_BYTES = 320 * 1024 ** 2;
 export const SWEEP_YIELD_RSS_BYTES = 640 * 1024 ** 2;
 export const SWEEP_RSS_CAP_BYTES = 768 * 1024 ** 2;
-/** A full catalog scan has been seen at 1.5 GiB on a large install. */
+/** Observed peaks on an isolated 39,504-file corpus: 1.38 GiB cold, 0.86 GiB
+ * with a warm index. 3 GiB is that cold peak doubled and rounded up to the
+ * next GiB (docs/design/background-maintenance.md, "File scanner cap"). */
 export const FILE_SCAN_RSS_CAP_BYTES = 3 * 1024 ** 3;
 /** The resident account-migration inventory restarts above this. */
 export const MIGRATION_RSS_CAP_BYTES = 1536 * 1024 ** 2;

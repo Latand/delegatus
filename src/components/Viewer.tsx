@@ -45,7 +45,7 @@ import { AttentionToast } from "./attention/AttentionToast";
 import { SoundCaptions } from "./SoundCaptions";
 import type { CaptionTarget } from "@/lib/audio/captions";
 import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNavigation";
-import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
+import { attentionEntryProject, prepareNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
 import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
 import { orchestratorCardState } from "./legatus/OrchestratorGrid";
@@ -61,6 +61,7 @@ import { useSeatTickSettings } from "./orchestrator/useSeatTickSettings";
 import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
+import { ConversationTaskContext, useConversationTaskIndex } from "./feed/fileGrant";
 import { OnboardingHost } from "./onboarding/OnboardingDialog";
 import { OnboardingWalk } from "./onboarding/OnboardingWalk";
 import { publishBlockerNames, useWantedBlockerNames } from "./selfUpdate/blockerNames";
@@ -285,6 +286,8 @@ function ViewerApp() {
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
+  /* Which task holds each conversation: a feed reads its files for it. */
+  const conversationTasks = useConversationTaskIndex(tasks, pipelines);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -1127,9 +1130,10 @@ function ViewerApp() {
   }, [updateBlockers, updateDecision, wantedNames, allFiles, tasks, projectDisplayNames]);
   /* Everything the board's cards mark as waiting on the operator: the N key
      and the «show only who waits» filter walk it. */
+  const readBoardWaits = useMemo(() => prepareNeedsYouQueue(tasks, pipelines), [tasks, pipelines]);
   const boardWaits = useMemo(
-    () => buildNeedsYouQueue(files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices),
-    [files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices],
+    () => readBoardWaits(files, clock, closingPipelines, updateDecision, seatDecisions, secretRequestNotices),
+    [readBoardWaits, files, clock, closingPipelines, updateDecision, seatDecisions, secretRequestNotices],
   );
   /* «Needs you» (operator, 2026-12-04): only the forms that wait for the
      operator's answer (`needsYouHolds`). A stopped lane or agent wakes its
@@ -1190,6 +1194,7 @@ function ViewerApp() {
   const legatusKey = legatus.read?.project ?? null;
   const legatusAlarmSeat = legatusAlarm && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
   const legatusAlarmIdentity = legatusAlarmSeat ? JSON.stringify(legatusAlarmSeat) : null;
+  const refreshLegatus = legatus.refresh;
   const boardLegatusAlarm = useMemo(() => {
     if (!legatusAlarmIdentity || !legatusKey) return null;
     const alarm = JSON.parse(legatusAlarmIdentity) as SeatRecoveryAlarmView;
@@ -1198,11 +1203,12 @@ function ViewerApp() {
         alarm={alarm}
         project={legatusKey}
         touch={isMobile}
+        onAcknowledged={refreshLegatus}
         onReplace={() => { requestSeatReplace(legatusKey, alarm.conversationId); openLegatus(); }}
         onOpenConversation={() => openLegatus()}
       />
     );
-  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus]);
+  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus, refreshLegatus]);
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
     needs: waitingCount,
@@ -1990,7 +1996,7 @@ function ViewerApp() {
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <SettingsWindowHost project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
-      <LearnedRulesWindowHost />
+      <LearnedRulesWindowHost projectNames={projectDisplayNames} />
       <ExternalRelaySettingsHost />
       {/* #691: the ONE voice conversation panel, portalled into the card's dock
           slot or the floating PiP window. Mounted here rather than in the card
@@ -2059,7 +2065,9 @@ function ViewerApp() {
     <KeepAwakeProvider>
       <WorkLinksProvider value={workLinks}>
         <ServerReachProvider value={reach}>
-          <ViewerSheetContext.Provider value={isMobile ? renderSheet : null}>{shell}</ViewerSheetContext.Provider>
+          <ConversationTaskContext.Provider value={conversationTasks}>
+            <ViewerSheetContext.Provider value={isMobile ? renderSheet : null}>{shell}</ViewerSheetContext.Provider>
+          </ConversationTaskContext.Provider>
         </ServerReachProvider>
       </WorkLinksProvider>
     </KeepAwakeProvider>

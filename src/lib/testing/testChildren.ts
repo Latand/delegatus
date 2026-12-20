@@ -1,3 +1,4 @@
+import { awaitGuardian } from "./guardianReady";
 import { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { procBackend } from "@/lib/proc";
 import { stopFixtureProcess } from "./fixtureProcess";
 import { admitPortableTestRunner } from "./portableTestAdmission";
+import { OWNED_GUARDIAN_FINISH_MS, waitForOwnedScopeDrain } from "./ownedDrain";
 
 /** A zombie can retain its PID and start token until the runner reaps its
  * handle. It has exited and must not keep an owned-child teardown open. */
@@ -16,33 +18,14 @@ export function ownedTestChildIsRunning(
   return status(identity) === "alive" && !exited(identity.pid);
 }
 
-/** Drain short lived kernel-owned descendants before reporting an ownership
- * leak. Under load, process exit and cgroup membership updates can lag by a few
- * seconds; a persistent orphan still fails after the bounded drain window. */
-export async function waitForOwnedScopeDrain<T>(input: {
-  members: () => T[];
-  wait: (milliseconds: number) => Promise<unknown>;
-  now?: () => number;
-  timeoutMs?: number;
-}): Promise<T[]> {
-  const now = input.now ?? Date.now;
-  // Bun's default hook timeout is five seconds. Leave time for the cleanup
-  // hook to report a persistent orphan before that outer timeout fires.
-  const deadline = now() + (input.timeoutMs ?? 3_000);
-  let remaining = input.members();
-  while (remaining.length && now() < deadline) {
-    await input.wait(20);
-    remaining = input.members();
-  }
-  return remaining;
-}
+export { waitForOwnedScopeDrain };
 
 /** The preload owns real subprocess handles before spawn returns. This covers
  * imported aliases, fork/execFile and product helpers exercised by a test, too.
  * A separate guardian retains the identities if the test runner is SIGKILLed.
  * The caller awaits the returned teardown before releasing this root.
  */
-export function beginTestChildOwnership(root: string): () => Promise<void> {
+export async function beginTestChildOwnership(root: string, launch?: { prefix: string[]; env: NodeJS.ProcessEnv }): Promise<() => Promise<void>> {
   if (process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP) admitPortableTestRunner();
   const owner = captureProcessIdentity(process.pid);
   const supervisor = captureProcessIdentity(process.ppid);
@@ -61,8 +44,10 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
   const rawBunSpawnSync = Bun.spawnSync;
   // An admitted cgroup owns the complete tree in the test's private service.
   // Otherwise a portable guardian retains the recorded child identities.
-  const guardian = cgroup ? null : rawBunSpawn([process.execPath, path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)], { env: process.env, stdin: "ignore", stdout: "ignore", stderr: "inherit" });
-  guardian?.unref();
+  const guardian = cgroup ? null : rawBunSpawn([...(launch?.prefix ?? [process.execPath]),
+    path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)],
+    { env: launch?.env ?? process.env, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  if (guardian) await awaitGuardian(guardian);
   const nodeChildren = new Map<ChildProcess, ProcessIdentity>();
   const bunChildren = new Map<ReturnType<typeof Bun.spawn>, ProcessIdentity>();
   const record = (pid: number) => {
@@ -114,7 +99,7 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
       finally { clearTimeout(force); }
     }
     fs.writeFileSync(`${ledger}.done`, "done");
-    if (guardian) await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => {
+    if (guardian) await Promise.race([guardian.exited, Bun.sleep(OWNED_GUARDIAN_FINISH_MS).then(() => {
       guardian.kill("SIGKILL"); throw new Error("owned test child guardian did not finish");
     })]);
     const identities = fs.readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));

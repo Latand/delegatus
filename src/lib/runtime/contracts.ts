@@ -13,6 +13,7 @@ import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
 import type { MessageOrigin } from "./messageOrigin";
 import type { RuntimeImageCapability, StructuredImageRef } from "./structuredContent";
+export { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "./injectionReasons";
 
 export const RUNTIME_SCHEMA_VERSION = 1;
 export const RUNTIME_SCOPE_KINDS = ["session", "flow", "workflow", "task", "operation", "deployment", "edge", "account", "system"] as const;
@@ -95,6 +96,7 @@ export const RUNTIME_RECEIPT_STATUSES = [
 export type RuntimeReceiptStatus = (typeof RUNTIME_RECEIPT_STATUSES)[number];
 /** Absorbing terminal reason written when the operator discards a send. */
 export const RUNTIME_DELIVERY_DISCARDED_REASON = "delivery-discarded";
+export const MODEL_CHANGE_AWAITS_CONTEXT = "model change is waiting for current-turn context delivery";
 /**
  * The longest idempotency key the runtime journal will admit (#1771).
  *
@@ -363,6 +365,9 @@ export interface RuntimeTransitionOptions {
   /** A dead-host failure is safe only while the original admission is still
       untouched. Checked atomically against the journal receipt revision. */
   requirePristineAdmission?: boolean;
+  /** A pristine recipient-expiry fence is refused when its admitted inject
+      writer has been replaced. Checked with the receipt CAS in the journal. */
+  preserveOnWriterReplacement?: boolean;
   /** Marks a terminal transition as owed a durable projection, inside the same
       write transaction that commits it (#1612). The caller is saying: the
       answer to this call is what carries the outcome into the delivery record,
@@ -434,8 +439,8 @@ export interface RuntimeSendCommand extends RuntimeCommandBase {
   contentDigest?: string;
   /** Privacy revision that must still be current when a pipeline first prompt dispatches. */
   roleMemoryRevision?: string;
-  /** context-or-queue chooses native context for a supported active host at dispatch,
-   * otherwise waits for an idle wake. A possibly written insertion is never retried. */
+  /** context-or-queue chooses native context only when the active host can
+   * bind that write to its live turn; otherwise it waits for idle. */
   policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "interrupt-active";
   turnId?: string | null;
   /** Automatic continuation requires this same idle revision and writer at admission and execution. */
@@ -1164,24 +1169,29 @@ export function viewerDeploymentListLimit(limit?: number): number {
 
 /** Stable keyset cursor; creation time is immutable across deployment updates. */
 export function viewerDeploymentListCursor(startedAt: number, id: string, legacySnapshot = false): string {
-  return Buffer.from(JSON.stringify([1, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
+  return Buffer.from(JSON.stringify([2, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
 }
 
-export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean] | null {
+/** A v1 cursor carries a key from the rounded julianday ordering; continuing
+    it under exact milliseconds can skip a row, so paging restarts instead. */
+export const VIEWER_DEPLOYMENT_CURSOR_RESTART = "deployment list cursor predates exact-time ordering; restart pagination";
+
+/** The fourth field marks v1 cursors that predate exact-time SQLite ordering. */
+export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean, boolean] | null {
   if (cursor === undefined) return null;
   try {
     if (typeof cursor !== "string" || cursor.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw new Error();
     const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString());
-    if (!Array.isArray(value) || (value.length !== 3 && !(value.length === 4 && value[3] === "snapshot")) || value[0] !== 1 || !Number.isSafeInteger(value[1])
+    if (!Array.isArray(value) || (value.length !== 3 && !(value.length === 4 && value[3] === "snapshot")) || (value[0] !== 1 && value[0] !== 2) || !Number.isSafeInteger(value[1])
       || typeof value[2] !== "string" || !value[2] || value[2].length > 512) throw new Error();
-    return [value[1], value[2], value[3] === "snapshot"];
+    return [value[1], value[2], value[3] === "snapshot", value[0] === 1];
   } catch { throw new Error("deployment list cursor is invalid"); }
 }
 
 /** One keyset page of an in-memory ledger, newest first: the snapshot of an
     older host and the ledger of a checkout install page the way the host's
     journal does. */
-export function viewerDeploymentPage(rows: ViewerDeploymentStatus[], limit: number, cursor: [number, string, boolean] | null,
+export function viewerDeploymentPage(rows: ViewerDeploymentStatus[], limit: number, cursor: [number, string, boolean, boolean] | null,
   compact = false, legacySnapshot = false): Pick<ViewerDeploymentList, "deployments" | "nextCursor" | "hasMore"> {
   const after = rows.slice()
     .sort((a, b) => viewerDeploymentStartedAt(b) - viewerDeploymentStartedAt(a) || b.deploymentId.localeCompare(a.deploymentId))
@@ -1226,7 +1236,7 @@ export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */
   keepAlive?: boolean;
   id: string;
-  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
+  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-transition-pristine-recipient" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
   params?: Record<string, unknown>;
 }
 
