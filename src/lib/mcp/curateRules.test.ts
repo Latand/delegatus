@@ -220,7 +220,7 @@ test.each(["read", "apply"] as const)("scheduled custody keeps SDK HTTP %s past 
     } finally { chooseSource("unchosen"); }
     f.setNow(CUSTODY_NOW + 60 * 60_000);
     expect(await call(args)).toMatchObject({ ok: false, details: { code: "CURATE_CALLER" } });
-    expect(readPass(pass.id)).toMatchObject({ state: "failed", failure: "timed-out", counts: { calls: 1, changed: 1 } });
+    expect(readPass(pass.id)).toMatchObject({ state: "partial", failure: null, counts: { calls: 1, changed: 1 } });
   } finally {
     await client?.close(); listener?.stop(true);
     setMcpHttpDependenciesForTests(null); clock.mockRestore(); f.registry.close();
@@ -230,7 +230,7 @@ test.each(["read", "apply"] as const)("scheduled custody keeps SDK HTTP %s past 
 
 /** All new cases use the exported HTTP route, SDK schema, production policy
  * and bindings with a registry-minted capability and the real custody guard. */
-async function committedSdkFixture(store = new MemoryMcpReceiptStore()) {
+async function committedSdkFixture(store = new MemoryMcpReceiptStore(), seed?: (scope: string, id: string, project: string) => void) {
   const { scheduledCustodyFixture, CUSTODY_PROJECT, CUSTODY_NOW } = await import("@/lib/memory/curation/custody.fixture");
   const admission = await import("@/lib/monitor/seatTickAdmissionSources");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -247,6 +247,7 @@ async function committedSdkFixture(store = new MemoryMcpReceiptStore()) {
     tx.put({ kind: "rule", id, scope, rule: "Inspect the current scope before committing stored guidance.", why: "A previous change used an obsolete scope revision.", state: "active", hints: [], source: { project: CUSTODY_PROJECT, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" }, createdAt: stamp, changedAt: stamp });
     tx.put({ kind: "scope", scope, revision: 1, active: [id], history: [] });
   });
+  seed?.(scope, id, CUSTODY_PROJECT);
   const clock = spyOn(admission, "defaultSeatTickAdmissionSources").mockImplementation(() => f.sources);
   const { pass, capability } = await f.start();
   const service = createMcpToolService(viewerMcpBindings(), store, viewerMcpToolPolicy());
@@ -270,6 +271,102 @@ async function committedSdkFixture(store = new MemoryMcpReceiptStore()) {
     await client.close(); listener.stop(true); setMcpHttpDependenciesForTests(null); clock.mockRestore(); f.registry.close();
   } };
 }
+
+test("SDK curator reads a live-sized backlog of budget archives at a deliberate pace and commits the scope", async () => {
+  const { CUSTODY_NOW } = await import("@/lib/memory/curation/custody.fixture");
+  const { readAttribution } = await import("@/lib/readAttribution");
+  const viewSource = await import("@/lib/memory/roleViewSource");
+  const at = new Date(CUSTODY_NOW).toISOString();
+  const archiveIds = Array.from({ length: 1_261 }, (_, i) => `r_archive-${String(i).padStart(4, "0")}`);
+  const extraActive = Array.from({ length: 55 }, (_, i) => `r_active-${String(i).padStart(2, "0")}`);
+  const baseRule = {
+    kind: "rule" as const, rule: "Read the current scope before applying the recorded change. ".repeat(5).trim(),
+    why: "The scope revision records the evidence used to authorize the change.", hints: [], createdAt: at, changedAt: at,
+  };
+  const f = await committedSdkFixture(undefined, (scope, id, project) => {
+    roleMemoryCollection()!.boundedPatch(1_400, tx => {
+      const source = { project, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" as const };
+      for (const id of extraActive) tx.put({ ...baseRule, id, scope, source, state: "active" });
+      for (const id of archiveIds) tx.put({ ...baseRule, id, scope, source, state: "archived", reason: "budget" });
+      tx.put({ kind: "scope", scope, revision: 1, active: [id, ...extraActive], history: [] });
+    });
+  });
+  const usageReads = spyOn(viewSource, "ruleUsageCounts");
+  try {
+    const started = performance.now();
+    const inventory = await f.call({ action: "read", clientRequestId: "large-inventory" });
+    const listed = (inventory.scopes as Array<{ scope: string; chars: number; revision: number }>).find(row => row.scope === f.scope)!;
+    expect(listed).toMatchObject({ revision: 1, active: 56, left: archiveIds.length, bound: ROLE_MEMORY_BOUND });
+    expect(listed.chars).toBeGreaterThan(ROLE_MEMORY_BOUND);
+    expect(inventory.budgetSweep).toContainEqual({ scope: f.scope, candidates: 64 });
+
+    const read = (clientRequestId: string, cursor?: string) =>
+      f.call({ action: "read", scope: f.scope, clientRequestId, ...(cursor ? { cursor } : {}) });
+    let page = await read("large-first-page"), pages = 0, reviewPages = 0;
+    const firstCursor = page.cursor as string;
+    const active: string[] = [], archived: string[] = [];
+    const authorityBytes = () => readAttribution.snapshot(30_000).operations.find(row => row.name === "memory.curation-authority")?.decodedJsonBytes ?? 0;
+    const before = authorityBytes();
+    let now = CUSTODY_NOW + 6 * 60_000;
+    for (;;) {
+      expect(page).toMatchObject({ ok: true, pass: f.pass.id, scope: f.scope, revision: listed.revision });
+      expect(page.cursorReset).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(24_000);
+      for (const rule of page.rules as Array<{ id: string; kind: string; reason?: string }>) {
+        if (rule.kind === "active") active.push(rule.id);
+        else {
+          expect(rule).toMatchObject({ kind: "left", reason: "budget" });
+          archived.push(rule.id);
+        }
+      }
+      if (page.reviewComplete && !reviewPages) reviewPages = pages + 1;
+      if (!page.cursor) break;
+      if (++pages > 200) throw Error("scope pagination did not end");
+      f.f.setNow(now);
+      setSystemTime(new Date(now));
+      now += 10_000;
+      page = await read(`large-page-${pages}`, page.cursor as string);
+    }
+    expect(active).toEqual([...extraActive].reverse().concat(f.id));
+    expect(archived).toEqual(archiveIds);
+    const elapsed = performance.now() - started;
+    console.info(`Curator inventory and ${pages + 1} pages in ${Math.round(elapsed)} ms, review complete after ${reviewPages} pages`);
+    expect(elapsed).toBeLessThan(30_000);
+    expect(reviewPages).toBeGreaterThan(0);
+    expect(reviewPages).toBeLessThan(pages);
+    expect(usageReads).toHaveBeenCalledTimes(1);
+    expect(authorityBytes() - before).toBeLessThan(128 * 1024);
+
+    roleMemoryCollection()!.boundedPatch(2, tx => tx.put({
+      kind: "request", pipelineId: "usage-fixture", stageId: "build", attempt: 1, project: f.pass.project, roleId: "builder",
+      conversationId: "conversation_fixture", at, ruleIds: [], none: "No new rule.", applied: [active[0]!],
+    }));
+    const refreshed = await read("refreshed-usage");
+    expect((refreshed.rules as unknown[])[0]).toMatchObject({ id: active[0], applied: 1 });
+    expect(await read("same-order-after-usage", firstCursor)).toMatchObject({ ok: true, revision: 1 });
+
+    // Foreign comparisons can move the offset independently of the local revision.
+    const foreign = roleScope("curator-comparison", "builder");
+    roleMemoryCollection()!.boundedPatch(2, tx => {
+      const source = tx.get(`r:${f.id}`);
+      if (source?.kind !== "rule") throw Error("missing fixture rule");
+      tx.put({ ...source, scope: foreign, id: "r_comparison" });
+    });
+    expect(await read("changed-comparisons", firstCursor)).toMatchObject({ ok: false, details: { code: "CURATE_STALE" } });
+
+    const restored = archived.at(-1)!;
+    expect(await f.call({ action: "apply", clientRequestId: "large-dispositions",
+      scopes: [{ scope: f.scope, revision: listed.revision, order: [...active.slice(0, 40), restored] }],
+      archive: active.slice(40).map(id => ({ id, reason: "stale", note: "The retained guidance covers this scope check." })),
+      restore: [restored],
+    })).toMatchObject({ ok: true, disposition: "committed", revisions: [{ scope: f.scope, input: 1, result: 2 }],
+      counts: { calls: 1, archived: 16, restored: 1 } });
+    const revised = await read("large-revised");
+    expect(revised).toMatchObject({ ok: true, revision: 2 });
+    expect(Number(revised.chars)).toBeLessThanOrEqual(ROLE_MEMORY_BOUND);
+    expect(await read("stale-large-cursor", firstCursor)).toMatchObject({ ok: false, details: { code: "CURATE_STALE" } });
+  } finally { usageReads.mockRestore(); await f.close(); }
+}, 35_000);
 
 test("SDK lost acknowledgement replays the immutable editorial disposition after a later write", async () => {
   const f = await committedSdkFixture();

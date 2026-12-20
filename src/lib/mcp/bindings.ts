@@ -10330,7 +10330,11 @@ export function viewerMcpBindings(
         if (context?.curatorResponse) context.curatorResponse.assertCurrent = authority.assertCurrent;
         context?.assertCaller?.();
         if (args.action !== "read") {
-          const assertCurrent = () => { context?.assertCaller?.(); authority.assertCurrent(); };
+          const assertCurrent = () => {
+            context?.signal?.throwIfAborted();
+            context?.assertCaller?.();
+            authority.assertCurrent();
+          };
           const operation = { ...authority.operation, assertCurrent };
           assertCurrent();
           const saved = readCurationOperation(operation);
@@ -10338,7 +10342,7 @@ export function viewerMcpBindings(
           await withViewerOperation("memory.import.curation", () => waitForStateLock("memory.import.curate", () => {
             assertCurrent();
             return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation });
-          }));
+          }, { signal: context?.signal }));
           assertCurrent();
           // Ancillary maintenance is attempted once, outside the apply retry.
           // Its failure never turns a committed editorial write into a refusal.
@@ -10351,7 +10355,7 @@ export function viewerMcpBindings(
           return curationOperationResult(readCurationOperation(operation)!);
         }
         const assertReadCurrent = () => { context?.assertCaller?.(); authority.assertCurrent(); };
-        const result = await readCuration(pass, typeof args.scope === "string" ? args.scope : undefined, typeof args.cursor === "string" ? args.cursor : undefined, undefined, assertReadCurrent);
+        const result = await readCuration(pass, typeof args.scope === "string" ? args.scope : undefined, typeof args.cursor === "string" ? args.cursor : undefined, undefined, assertReadCurrent, context?.signal);
         assertReadCurrent();
         return result;
       } catch (error) {

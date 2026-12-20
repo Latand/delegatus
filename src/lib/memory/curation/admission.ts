@@ -11,6 +11,7 @@ import { entryOwners, ownerProcessAlive } from "@/lib/lifecycle/owners";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { roleMemoryEnabled } from "../settings";
 import { RoleMemoryRefusal } from "../roleStore";
+import { CURATION_TURN_LIMIT_MS } from "../roleTypes";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
 import { machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
@@ -39,8 +40,6 @@ export function admissionHold(project: string, ports: CurationAdmissionPorts, pa
 export function admissionHeld(project: string, ports: CurationAdmissionPorts, pass?: Pick<CuratorPass, "importBatch"> | null): string | null {
   return admissionHold(project, ports, pass)?.text ?? null;
 }
-/** The same finite turn bound applies to reconciliation, tools and recovery. */
-export const CURATION_TURN_LIMIT_MS = 60 * 60_000;
 export function curationTimedOut(pass: CuratorPass, now: number): boolean {
   return now - Date.parse(pass.launchedAt ?? pass.claimedAt) >= CURATION_TURN_LIMIT_MS;
 }
@@ -183,9 +182,10 @@ export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
   const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
   // Final state releases the machine claim even if archive placement is unavailable.
-  const next = patchPass(pass.id, { state: settledFailure ? "failed" : "succeeded", failure: settledFailure, endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}) })!;
+  const partial = settledFailure === "timed-out";
+  const next = patchPass(pass.id, { state: partial ? "partial" : settledFailure ? "failed" : "succeeded", failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}), endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}) })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
-  const detail = `curation: ${next.state === "failed" ? `failed, ${next.failure}` : `settled ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`}`;
+  const detail = `curation: ${next.state === "failed" ? `failed, ${next.failure}` : `${next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled"} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`}`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }
   catch { return `${detail}; archive placement pending`; }
   return detail;

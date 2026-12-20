@@ -843,7 +843,7 @@ test("scheduled custody survives a process restart and retains the original fini
     expect(recovered).toMatchObject({ refused: null, detail: null, launches: 0, machine: initial.id,
       pass: { id: initial.id, project: initial.project, conversationId: initial.conversationId, launchId: initial.launchId, claimedAt: initial.claimedAt, launchedAt: initial.launchedAt, state: "running" } });
     const expired = await restart(60 * 60_000);
-    expect(expired).toMatchObject({ refused: expect.stringContaining("timed-out"), launches: 0, machine: null, pass: { state: "failed", failure: "timed-out" } });
+    expect(expired).toMatchObject({ refused: expect.stringContaining("timed-out"), launches: 0, machine: null, pass: { state: "partial", failure: null } });
   } finally { f.registry.close(); }
 }, 20_000);
 
@@ -972,7 +972,7 @@ test("scheduled recovery keeps the timeout when launch time is absent", async ()
     f.setNow(CUSTODY_NOW + 60 * 60_000);
     writeSeatTickState(CUSTODY_PROJECT, { ...emptySeatTickState(), seatEpoch: f.seat.seatEpoch, lastWakeAt: new Date(CUSTODY_NOW + 60 * 60_000).toISOString() });
     await expect(curatorRecoveryGuard(initial.conversationId!, f.sources)).rejects.toThrow("timed-out");
-    expect(readPass(initial.id)).toMatchObject({ state: "failed", failure: "timed-out" });
+    expect(readPass(initial.id)).toMatchObject({ state: "partial", failure: null });
     expect(machinePass()).toBeNull();
   } finally { f.registry.close(); }
 });
@@ -2775,4 +2775,81 @@ test("an apply orders itself after an earlier call committed while a cooperative
   const entry = (roleMemoryCollection()!.get(`s:${named}`) as { history: { at: string; pass?: string }[] }).history.at(-1)!;
   expect(entry.pass).toBe(p.id);
   expect(Date.parse(entry.at)).toBeGreaterThan(Date.parse(at(5_000)));
+});
+
+test("the turn deadline releases the claim and resumes only unfinished or revised scopes after restart", async () => {
+  const { settle } = await import("./admission");
+  const { CURATION_TURN_LIMIT_MS } = await import("../roleTypes");
+  const a = roleScope(PROJECT, "builder"), b = projectScope(PROJECT);
+  const first = fixture(a, { id: "r_first" }), second = fixture(b, { id: "r_second" });
+  fixture("machine", { id: "r_pending" });
+  const held = pass();
+  const partition = input({ [a]: [first], [b]: [second] });
+  applyCuration(held, partition, at(1));
+  refusal(held, partition, "CURATE_STALE");
+  const now = NOW + CURATION_TURN_LIMIT_MS;
+  const ports = { sources: { ...defaultSeatTickSources(), now: () => now }, archive: () => {} };
+  expect(settle(held, ports, "timed-out")).toContain("partial, resumable");
+  expect(machinePassAuthority()).toBeNull();
+  expect(readPass(held.id)).toMatchObject({ state: "partial", partialReason: "timed-out", failure: null,
+    checkpoint: { [a]: 2, [b]: 2 }, counts: { calls: 1 } });
+  expect(settle(held, ports, null)).toBeNull();
+  refusal(held, input({ [a]: [first] }), "CURATE_ENDED");
+  fixture(b, { id: "r_later" });
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { claimPass } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
+    import { readCuration } from ${JSON.stringify(path.join(import.meta.dir, "read.ts"))};
+    const next = claimPass({ project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${now + CURATION_INTERVAL_MS + 1} });
+    console.log(JSON.stringify(await readCuration(next)));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  const agenda = JSON.parse(output);
+  expect(agenda.resumedFrom).toBe(held.id);
+  expect(agenda.reviewScopes.sort()).toEqual([b, "machine"].sort());
+  expect(agenda.scopes).toContainEqual(expect.objectContaining({ scope: a, committed: true }));
+  expect(readPass(held.id)?.counts.calls).toBe(1);
+});
+
+test("a review of archived guidance creates no departure, restoration or false active-rule count", async () => {
+  const scope = projectScope(PROJECT);
+  const id = fixture(scope, { id: "r_old", state: "archived", reason: "budget" });
+  const active = fixture(scope, { id: "r_current" });
+  const held = pass();
+  const decision = { id, reason: "stale" as const, note: why };
+  refusal(held, input({ [scope]: [active] }, { archive: [decision] }), "CURATE_INVALID");
+  refusal(held, input({ [scope]: [active] }, { reviewArchive: [{ ...decision, id: active }] }), "CURATE_PARTITION");
+  refusal(held, input({ [scope]: [active] }, { reviewArchive: [decision], restore: [id] }), "CURATE_PARTITION");
+  const reviewed = applyCuration(held, input({ [scope]: [active] }, { reviewArchive: [decision] }), at(1));
+  expect(reviewed.counts).toMatchObject({ archived: 0, restored: 0, changed: 1 });
+  expect(row(id)).toMatchObject({ state: "archived", reason: "stale" });
+  expect(row(id).departures).toBeUndefined();
+  const scopeRow = roleMemoryCollection()!.get(`s:${scope}`);
+  expect(scopeRow?.kind === "scope" && scopeRow.history.at(-1)).toMatchObject({ archived: [], restored: [] });
+  ended(held);
+  expect(readPass(held.id)?.state).toBe("succeeded");
+  const next = pass(NOW + CURATION_INTERVAL_MS + 2000);
+  const prior = row(id);
+  const replay = applyCuration(next, input({ [scope]: [active] }, { archive: [decision], restore: [id] }), at(CURATION_INTERVAL_MS + 3000));
+  expect(replay.counts).toMatchObject({ archived: 0, restored: 0, changed: 0 });
+  expect(row(id)).toEqual(prior);
+});
+
+test("the one-time sweep resumes at the next archive batch and the ordinary agenda stays bounded", async () => {
+  const scope = roleScope(PROJECT, "builder");
+  const ids = Array.from({ length: 65 }, (_, i) => fixture(scope, { id: `r_batch_${String(i).padStart(2, "0")}`, state: "archived", reason: "budget" }));
+  for (const role of ["architect", "builder", "merger", "cleaner", "orchestrator"]) fixture(roleScope(PROJECT, role), { id: `r_active_${role}` });
+  const held = pass();
+  expect((await readCuration(held)).reviewScopes).toHaveLength(4);
+  expect(held.budgetSweepCandidates?.[scope]).toEqual(ids.slice(0, 64));
+  applyCuration(held, input({ [scope]: ["r_active_builder"] }, {
+    reviewArchive: ids.slice(0, 64).map(id => ({ id, reason: "stale", note: why })),
+  }), at(10));
+  ended(held);
+  expect(readPass(held.id)).toMatchObject({ state: "partial", partialReason: "sweep-batch", counts: { archived: 0, restored: 0 } });
+  const next = pass(NOW + CURATION_INTERVAL_MS + 2000);
+  expect(next.budgetSweepCandidates?.[scope]).toEqual([ids[64]]);
+  applyCuration(next, input({ [scope]: ["r_active_builder", ids[64]!] }, { restore: [ids[64]!] }), at(CURATION_INTERVAL_MS + 2100));
+  ended(next, CURATION_INTERVAL_MS + 2200);
+  expect(readPass(next.id)).toMatchObject({ state: "succeeded", counts: { restored: 1 } });
 });

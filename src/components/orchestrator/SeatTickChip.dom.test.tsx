@@ -1501,6 +1501,17 @@ test("curation: a live run has its own row and keeps the previous completed resu
   expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toContain("after the current run");
 });
 
+test("curation shows an interrupted run and its committed work", async () => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_partial", state: "partial", claimedAt: ago(65), endedAt: ago(5),
+    conversationId: null, failure: null,
+    counts: { calls: 2, changed: 1, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
+  const { root } = await mount(); await open(root);
+  const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
+  expect(last.textContent).toContain("partial, resumable");
+  expect(last.textContent).toContain("2 calls");
+  expect(last.querySelector('[role="status"]')).toBeNull();
+});
+
 test("curation: a failed run with zero counts shows its result without a counts row", async () => {
   const failed = { id: "curate_failed", state: "failed" as const, claimedAt: ago(20), endedAt: ago(15), conversationId: "conversation_failed", failure: "fixture failure",
     counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
