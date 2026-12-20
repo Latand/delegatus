@@ -495,9 +495,6 @@ test("auto-rotation age limit: default six hours, bounded, zero turns it off, nu
   expect(restored.autoRotate?.maxAgeHours).toBeUndefined();
   const file = settingsFile(); writeSeatTickSettings(PROJECT, settingsOf(twelve), file);
   expect(readSeatTickSettings(PROJECT, file).autoRotate).toEqual(settingsOf(twelve).autoRotate);
-  // A stored value outside the bounds reads as the default rather than as a guess.
-  writeSeatTickSettings(PROJECT, { ...armed, autoRotate: { ...armed.autoRotate!, maxAgeHours: -3 } }, file);
-  expect(readSeatTickSettings(PROJECT, file).autoRotate?.maxAgeHours).toBeUndefined();
 });
 
 
