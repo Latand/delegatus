@@ -1,4 +1,4 @@
-import { expect, spyOn, test, spawn, spawnSync, fs, os, path, Database, selectProjectAccount, CONTROLLER_ARTIFACT_GIT_PATHS, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, durableStageTurnEvidence, edgeRoundsUsed, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, exhaustVerdictRecovery, provisionRetryClock, STAGE_HEAD, PASS_TEXT, runningStructuredStage, networkDown, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, stageTranscript, limitInterruptedTranscript, codexUsageLimitTranscript, readFixtures, stampPipelinePrompt, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage } from "./engine.fixture";
+import { expect, spyOn, test, spawn, spawnSync, fs, os, path, Database, selectProjectAccount, CONTROLLER_ARTIFACT_GIT_PATHS, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, durableStageTurnEvidence, edgeRoundsUsed, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, exhaustVerdictRecovery, provisionRetryClock, STAGE_HEAD, runningStructuredStage, networkDown, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, stageTranscript, limitInterruptedTranscript, codexUsageLimitTranscript, readFixtures, stampPipelinePrompt, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage } from "./engine.fixture";
 import type { AgentRegistryType, DurableQuotaObservation, PipelinePorts } from "./engine.fixture";
 
 test("an internal terminal pass an older build left waiting on publication closes without the network (#1692)", async () => {
@@ -1246,28 +1246,27 @@ test("a Claude session limit preserves dirty work, stage identity and review rou
     h.ports.resumeSeveredTurn = async input => { continuations.push(input.clientMessageId); return true; };
     h.ports.accountForTranscript = () => ({ accountId: LIMITED_ACCOUNT, label: LIMITED_ACCOUNT_LABEL });
     await tickPipelines([], h.ports);
-    const switching = loadPipelines().find(item => item.id === pipeline.id)!;
-    expect(switching.cursor).toMatchObject({ stageId: "build", state: "pending" });
-    expect(switching.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(3);
-    expect(switching.runs.find(run => run.stageId === "build")!.attempts[1]).toMatchObject({
-      state: "failed", conversationId: limited.conversationId,
+    const waiting = loadPipelines().find(item => item.id === pipeline.id)!;
+    expect(waiting.cursor).toMatchObject({ stageId: "build", state: "running" });
+    expect(waiting.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
+    expect(waiting.runs.find(run => run.stageId === "build")!.attempts[1]).toMatchObject({
+      state: "running", conversationId: limited.conversationId,
       usageLimitedAccounts: [{ accountId: LIMITED_ACCOUNT, engine: "claude", resetsAt: Date.parse("2026-08-27T11:30:00Z") / 1_000 }],
     });
-    expect(switching.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
-    expect(edgeRoundsUsed(switching, { from: "build", to: "review", kind: "pass" })).toBe(roundCount);
+    expect(waiting.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
+    expect(edgeRoundsUsed(waiting, { from: "build", to: "review", kind: "pass" })).toBe(roundCount);
     expect(await git("diff", "--", "work.txt")).toBe(dirtyDiff);
     await tickPipelines([], h.ports);
     await tickPipelines([], h.ports);
     const resumed = loadPipelines().find(item => item.id === pipeline.id)!;
     expect(resumed.id).toBe(pipeline.id);
     expect(resumed.branch).toBe(pipeline.branch);
-    expect(resumed.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(3);
-    expect(resumed.runs.find(run => run.stageId === "build")!.attempts[2]).toMatchObject({
-      state: "running", accountId: SPARE_ACCOUNT,
-      usageLimitedAccounts: switching.runs.find(run => run.stageId === "build")!.attempts[1]!.usageLimitedAccounts,
+    expect(resumed.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
+    expect(resumed.runs.find(run => run.stageId === "build")!.attempts[1]).toMatchObject({
+      state: "running", conversationId: limited.conversationId, providerWait: { accountId: LIMITED_ACCOUNT },
+      usageLimitedAccounts: waiting.runs.find(run => run.stageId === "build")!.attempts[1]!.usageLimitedAccounts,
     });
-    expect(h.spawnInputs).toHaveLength(4);
-    expect(h.spawnInputs[3]!.requestedAccountId).toBe(SPARE_ACCOUNT);
+    expect(h.spawnInputs).toHaveLength(3);
     expect(reseats).toEqual([]);
     expect(continuations).toEqual([]);
     expect(edgeRoundsUsed(resumed, { from: "build", to: "review", kind: "pass" })).toBe(roundCount);
@@ -1279,7 +1278,7 @@ test("a Claude session limit preserves dirty work, stage identity and review rou
   }
 });
 
-test("a Claude stage waits without a free allowed account and launches on the spare when capacity returns", async () => {
+test("a Claude stage keeps waiting when only the spare regains capacity", async () => {
   const h = harness();
   const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
   await tickPipelines([], h.ports);
@@ -1308,11 +1307,11 @@ test("a Claude stage waits without a free allowed account and launches on the sp
 
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  const resumed = loadPipelines().find(item => item.id === pipeline.id)!;
-  expect(resumed.state).toBe("running");
-  expect(resumed.runs[0]!.attempts).toHaveLength(2);
-  expect(resumed.runs[0]!.attempts[1]).toMatchObject({ state: "running", accountId: SPARE_ACCOUNT });
-  expect(resumed.runs[0]!.attempts[1]!.conversationId).not.toBe(attempt.conversationId);
+  const waiting = loadPipelines().find(item => item.id === pipeline.id)!;
+  expect(waiting.state).toBe("running");
+  expect(waiting.runs[0]!.attempts).toHaveLength(1);
+  expect(waiting.runs[0]!.attempts[0]).toMatchObject({ state: "running", providerWait: { accountId: LIMITED_ACCOUNT } });
+  expect(waiting.runs[0]!.attempts[0]!.conversationId).toBe(attempt.conversationId);
   expect(reseats).toEqual([]);
   expect(continuations).toEqual([]);
 });
@@ -1440,9 +1439,8 @@ test("a Claude account without a known new reset stays excluded within the nativ
   savePipelines([lane]);
   readFixtures(h, {
     "/codex/stage-1.jsonl": limitInterruptedTranscript("claude-limited-a"),
-    "/codex/stage-2.jsonl": stageTranscript("claude-limited-b", [{ type: "assistant", timestamp: "2026-08-27T09:50:00.000Z", isApiErrorMessage: true, error: "rate_limit",
-      message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: PROVIDER_LIMIT_NOTICE }] } }]),
   });
+  h.ports.accountForTranscript = () => ({ accountId: LIMITED_ACCOUNT, label: LIMITED_ACCOUNT_LABEL });
   h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
   h.ports.claudeAccountRecovered = () => true;
   h.ports.resolveProjectSpawn = (_engine, input) => {
@@ -1452,17 +1450,11 @@ test("a Claude account without a known new reset stays excluded within the nativ
   };
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  const fresh = loadPipelines()[0]!;
-  fresh.runs[0]!.attempts[1]!.paneId = null;
-  savePipelines([fresh]);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.runs[0]!.attempts[1]!.providerWait?.stageRetry).toBeDefined();
-  expect(h.spawnInputs).toHaveLength(2);
-  expect(h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
+  const waiting = loadPipelines()[0]!;
+  expect(waiting.runs[0]!.attempts).toHaveLength(1);
+  expect(waiting.runs[0]!.attempts[0]!.providerWait?.accountId).toBe(LIMITED_ACCOUNT);
+  expect(h.spawnInputs).toHaveLength(1);
 });
-
 
 test("separate Claude limit turns on one account receive separate registry deliveries", async () => {
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
@@ -1548,17 +1540,13 @@ test("an explicitly pinned Claude stage waits despite another free account and r
   expect(new Set(continuations)).toEqual(new Set([running.runs[0]!.attempts[0]!.conversationId!]));
 });
 
-test("a recorded Claude limit launches a fresh target registry conversation and settles there", async () => {
+test("a recorded Claude limit keeps the registry conversation on its source account", async () => {
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
   const h = harness();
   const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   const sourcePath = limitInterruptedTranscript("claude-real-source");
-  const targetPath = stageTranscript("claude-real-fresh-target", [
-    { type: "user", timestamp: "2026-08-27T09:42:00.000Z", message: { role: "user", content: "run the same stage in its worktree" } },
-    { type: "assistant", timestamp: "2026-08-27T09:43:00.000Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: PASS_TEXT }] } },
-  ]);
   const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "claude-limit-fresh-registry.json"));
   const launchProfile = emptyLaunchProfile({ cwd: pipeline.worktreeDir, project: pipeline.project, model: "fable", effort: "high" });
   registry.reconcileConversations([{ engine: "claude", path: sourcePath, accountId: LIMITED_ACCOUNT, launchProfile,
@@ -1574,31 +1562,19 @@ test("a recorded Claude limit launches a fresh target registry conversation and 
   };
   h.ports.durableTurnEvidence = durableStageTurnEvidence;
   h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  const baseSpawn = h.ports.spawnAgent;
-  h.ports.spawnAgent = async (input, reserved) => {
-    expect(input.requestedAccountId).toBe(SPARE_ACCOUNT);
-    const launched = await baseSpawn(input, async () => {});
-    registry.reconcileConversations([{ engine: "claude", path: targetPath, accountId: input.requestedAccountId!, launchProfile,
-      turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-08-27T09:43:00.000Z" }, observedAt: "2026-08-27T09:43:01.000Z" }]);
-    const target = registry.conversationForPath(targetPath)!;
-    await reserved({ launchId: launched.launchId, conversationId: target.id, accountId: SPARE_ACCOUNT });
-    return { ...launched, conversationId: target.id, transcript: targetPath, accountId: SPARE_ACCOUNT, paneId: null };
-  };
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const settled = loadPipelines()[0]!;
-  expect(settled.runs[0]!.attempts).toHaveLength(2);
-  expect(settled.runs[0]!.attempts[1]).toMatchObject({ agentPath: targetPath, accountId: SPARE_ACCOUNT, verdict: { status: "pass" } });
-  expect(settled.runs[0]!.attempts[1]!.conversationId).not.toBe(source.id);
+  for (let tick = 0; tick < 3; tick++) await tickPipelines([], h.ports);
+  const waiting = loadPipelines()[0]!;
+  expect(waiting.runs[0]!.attempts).toMatchObject([{
+    conversationId: source.id, accountId: LIMITED_ACCOUNT, providerWait: { accountId: LIMITED_ACCOUNT },
+  }]);
   expect(registry.conversation(source.id)!.generations).toHaveLength(1);
   expect(registry.conversation(source.id)!.migration).toBeNull();
   expect(registry.pendingDeliveries(source.id)).toHaveLength(0);
-  expect(h.spawnInputs).toHaveLength(2);
+  expect(h.spawnInputs).toHaveLength(1);
 });
 
 
-test("a failed Claude migration retains its original operation while the stage launches fresh", async () => {
+test("a failed Claude migration retains its original operation while the stage waits on its source account", async () => {
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
   const { advanceConversationMigration } = await import("@/lib/accounts/migration/coordinator");
   const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
@@ -1657,10 +1633,10 @@ test("a failed Claude migration retains its original operation while the stage l
       phase: "failed-recoverable", operationId: first.operationId, targetId: SPARE_ACCOUNT,
     });
     expect(registry.pendingDeliveries(conversation.id)).toHaveLength(0);
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[1]).toMatchObject({ accountId: SPARE_ACCOUNT, state: "running" });
-    expect(h.spawnInputs[1]!.unavailableAccountIds).not.toContain(SPARE_ACCOUNT);
-
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{
+      conversationId: conversation.id, accountId: LIMITED_ACCOUNT, providerWait: { accountId: LIMITED_ACCOUNT },
+    }]);
+    expect(h.spawnInputs).toHaveLength(1);
   } finally {
     setAgentRegistryForTests(null);
   }
