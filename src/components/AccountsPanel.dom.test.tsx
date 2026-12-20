@@ -1476,3 +1476,74 @@ test("the sparkline places the week on the popover's axis and reads an over-pace
   expect(sparklineGeometry({ ...series(50), windowUnreported: true })).toBeNull();
   expect(sparklineGeometry({ ...series(50), samples: [{ t: start, remaining: 100 }] })).toBeNull();
 });
+
+test.each(["en", "uk"] as const)("Hide sits on every open row except the default one and hides that account in %s", async (locale) => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    const hidden: Array<[string, boolean]> = [];
+    const second = { ...managedAcc, id: "acc-b", label: "Account B" };
+    const view = await mount(state(login({ phase: "authenticated" }), {
+      accounts: [managedAcc, second],
+      active: "acc",
+      setInactive: async (id, inactive) => { hidden.push([id, inactive]); return true; },
+    }));
+    mounted.push(view);
+    openRow(view.host, "acc");
+    expect(view.host.querySelector('[data-account-hide="acc"]')).toBeNull();
+    openRow(view.host, "acc-b");
+    const hide = view.host.querySelector<HTMLButtonElement>('[data-account-hide="acc-b"]')!;
+    expect(hide.textContent).toBe(translate(locale, "accounts.inactive.hide"));
+    flushSync(() => { hide.click(); });
+    expect(hidden).toEqual([["acc-b", true]]);
+  } finally { setLocale(previous); }
+});
+
+test.each(["en", "uk"] as const)("hidden accounts wait collapsed at the bottom with their count and open in place in %s", async (locale) => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    const shown: Array<[string, boolean]> = [];
+    const valid = { ...managedAcc, id: "hidden-valid", label: "Account C", authHealth: "authenticated" as const };
+    const expired = { ...managedAcc, id: "hidden-expired", label: "Account D", authPresent: false, authHealth: "signed_out" as const, loginState: "idle" as const };
+    const view = await mount(state(login({ phase: "authenticated" }), {
+      accounts: [managedAcc],
+      inactive: [valid, expired],
+      setInactive: async (id, inactive) => { shown.push([id, inactive]); return true; },
+    }));
+    mounted.push(view);
+    const scroller = view.host.querySelector("[data-accounts-scroller]")!;
+    const group = scroller.querySelector('[data-accounts-inactive="claude"]')!;
+    /* The group is the last thing in the list, below every visible row. */
+    expect(scroller.lastElementChild?.contains(group) || scroller.lastElementChild === group).toBe(true);
+    const toggle = group.querySelector<HTMLButtonElement>("[data-accounts-inactive-toggle]")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe(`${translate(locale, "accounts.inactive.group")}2`);
+    expect(view.host.querySelector("[data-account-inactive]")).toBeNull();
+    /* Hidden rows never appear among the working ones. */
+    expect([...view.host.querySelectorAll("[data-account-toggle]")].map((node) => node.getAttribute("data-account-toggle"))).toEqual(["acc"]);
+
+    flushSync(() => { toggle.click(); });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const validRow = view.host.querySelector('[data-account-inactive="hidden-valid"]')!;
+    const expiredRow = view.host.querySelector('[data-account-inactive="hidden-expired"]')!;
+    expect(validRow.querySelector("[data-account-name]")?.getAttribute("title")).toBe("hidden-valid");
+    /* A sign-in that still holds shows the account again without asking for one. */
+    const show = validRow.querySelector<HTMLButtonElement>('[data-account-show="hidden-valid"]')!;
+    expect(show.textContent).toBe(translate(locale, "accounts.inactive.show"));
+    expect(buttonNamed(validRow as HTMLElement, translate(locale, "accounts.claudeLogin.signIn"))).toBeUndefined();
+    expect(expiredRow.querySelector("[data-account-show]")).toBeNull();
+    expect(buttonNamed(expiredRow as HTMLElement, translate(locale, "accounts.claudeLogin.signIn"))).toBeDefined();
+    flushSync(() => { show.click(); });
+    expect(shown).toEqual([["hidden-valid", false]]);
+
+    flushSync(() => { toggle.click(); });
+    expect(view.host.querySelector("[data-account-inactive]")).toBeNull();
+  } finally { setLocale(previous); }
+});
+
+test("with nothing hidden the list draws no inactive group", async () => {
+  const view = await mount(state(login({ phase: "authenticated" }), { accounts: [managedAcc], inactive: [] }));
+  mounted.push(view);
+  expect(view.host.querySelector("[data-accounts-inactive]")).toBeNull();
+});

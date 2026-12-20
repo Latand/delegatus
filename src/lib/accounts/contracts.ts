@@ -83,7 +83,10 @@ export type ProjectSpawnResolution =
   /** Every account the project permits has a fresh zero-capacity sample. The
       caller reports and parks; an account outside the set is not a fallback. */
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
-  | { kind: "unavailable"; allowedAccountIds: string[] };
+  | { kind: "unavailable"; allowedAccountIds: string[] }
+  /** The launch named an account the operator hid («Сховати»). Never
+      substituted: the work parks until it is reassigned. */
+  | { kind: "inactive"; accountId: string; allowedAccountIds: string[] };
 
 export type ProjectSpawnRequest = {
   /** Project the work belongs to; null resolves exactly as an unbound one. */
