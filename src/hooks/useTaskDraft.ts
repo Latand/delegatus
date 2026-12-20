@@ -158,6 +158,7 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
   const composer = useComposer({
     initialText: () => initial.text,
     persistText: persist,
+    dictationScope: draftKey(project),
     blocked: uploads.length > 0,
     /* `blocked` stops the button and Enter; a form submit and dictation arrive
        here, and are judged by the list as it stands now. */

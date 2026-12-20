@@ -68,6 +68,7 @@ async function render(phase: "idle" | "starting" = "idle", anchored = false): Pr
         elapsed={0}
         maxSeconds={300}
         remaining={300}
+        reconnecting={false}
         capStopped={false}
         srMessage=""
         liveText=""

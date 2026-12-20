@@ -269,6 +269,8 @@ export interface SeatTickWakeReason {
 
 /** One line of the wake's body. Bounded and structural — never transcript text. */
 export interface SeatTickItem {
+  /** An indivisible agenda bullet, including its Viewer-owned link when present. */
+  legatusMessage?: { fullTextPath: string | null };
   reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
   occurredAt?: string | null;
   /** Journal identity of a merge this visible line announces on delivery. */
@@ -372,7 +374,7 @@ export type SeatTickVerdict =
   | { kind: "quiet"; detail: string }
   | {
     kind: "wake";
-    urgentLegatus?: { project: string; conversationId: string };
+    urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
     catchUp?: SeatTickCatchUp;
     reasons: SeatTickWakeReason[];
     items: SeatTickItem[];
@@ -955,7 +957,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
-  urgentLegatus?: { project: string; conversationId: string };
+  urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
   /** Interval at preparation, used to preserve an outage across a delayed landing. */

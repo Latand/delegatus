@@ -28,6 +28,8 @@ import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/l
 import { applyBoardCommand } from "@/lib/board/command";
 import { boardFor, mutateBoard, patchBoard } from "@/lib/board/store";
 import { DeadlineExceededError } from "@/lib/deadline";
+import { THERMAL_POLICY_FILE_NAME } from "@/lib/runtime/thermalPolicy";
+import { intelMachine, thermalFixture } from "@/lib/runtime/thermalPolicy.fixture";
 import { CORPUS_BODY_MARKERS, pipelineCorpus } from "@/lib/pipelines/fixtures/corpus";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -247,13 +249,13 @@ test("spawn_agent rejects an explicit model outside the engine catalog before co
     (error: unknown) => error as Error & { details?: { violations?: Array<{ field: string; message: string; expected: string }> } },
   );
 
-  const message = "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra";
+  const message = "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra";
   expect(refusal?.name).toBe("McpToolRefusal");
   expect(refusal?.message).toBe(message);
   expect(refusal?.details?.violations).toEqual([{
     field: "model",
     message,
-    expected: "one of: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+    expected: "one of: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
   }]);
   expect(requests).toEqual([]);
 });
@@ -1867,6 +1869,36 @@ test("deployment_status uses Viewer HTTP while resources keeps its resource read
   ]);
 });
 
+test("resources quotes this machine's thermal policy from its own critical temperature and override", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-thermal-"));
+  sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = sandbox;
+  const previousRoot = process.env.LLV_THERMAL_ROOT;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    readResources: async () => ({ system: null, sessions: [] }),
+  } as never);
+  const read = async (root: string) => {
+    process.env.LLV_THERMAL_ROOT = root;
+    return (await bindings.resources({ clientRequestId: `thermal-${path.basename(root)}`, fresh: false })).thermal as {
+      policy: { critC: number; sampleStopC: number; rollingStopC: number; source: string; override: { status: string } };
+      reading: { packageC: number | null };
+    };
+  };
+  try {
+    const hot = thermalFixture(intelMachine({ critC: 100, packageC: 61 }), sandbox);
+    const cool = thermalFixture(intelMachine({ critC: 90, packageC: 55, machineId: "fedcba9876543210fedcba9876543210" }), sandbox);
+    expect(await read(hot)).toMatchObject({ policy: { critC: 100, sampleStopC: 99, rollingStopC: 92, source: "derived", override: { status: "absent" } }, reading: { packageC: 61 } });
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 82, source: "derived" }, reading: { packageC: 55 } });
+
+    fs.writeFileSync(path.join(sandbox, THERMAL_POLICY_FILE_NAME), JSON.stringify({ version: 1, machines: { fedcba9876543210fedcba9876543210: { rollingStopC: 80 } } }));
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 80, source: "override", override: { status: "applied" } } });
+    expect(await read(hot)).toMatchObject({ policy: { rollingStopC: 92, source: "derived", override: { status: "none-for-machine" } } });
+  } finally {
+    if (previousRoot === undefined) delete process.env.LLV_THERMAL_ROOT;
+    else process.env.LLV_THERMAL_ROOT = previousRoot;
+  }
+});
+
 test.each(["kill", "interrupt", "resume", "compact"])("conversation_action dispatches %s through Viewer controls with a stable receipt", async (action) => {
   const requests: Record<string, unknown>[] = [];
   const abort = new AbortController();
@@ -3296,7 +3328,7 @@ test("create_pipeline batches every invalid stage model with each engine catalog
     "stages[0].model",
     "stages[1].model",
   ]);
-  expect(refusal?.message).toContain("valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra");
+  expect(refusal?.message).toContain("valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra");
   expect(refusal?.message).toContain("valid claude model ids: opus, fable, claude-fable-5-2, claude-fable-5-1, sonnet, claude-sonnet-5-5, haiku, claude-haiku-5-5, claude-haiku-4-5");
 });
 
@@ -5085,7 +5117,7 @@ test("board reads keep main's exact-key selection only for a domain without a ca
   expect(rowReads).toBe(0);
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`spawn_agent admits ${model} before control-plane dispatch`, async () => {
     const requests: Record<string, unknown>[] = [];
     const spawn = viewerMcpBindings(undefined, { post: async (pathname, body) => {

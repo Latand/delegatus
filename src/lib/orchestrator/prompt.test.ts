@@ -46,7 +46,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(78);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(80);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -143,7 +143,9 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(75)).toBe(true);
   expect(orchestratorMandateStale(76)).toBe(true);
   expect(orchestratorMandateStale(77)).toBe(true);
-  expect(orchestratorMandateStale(78)).toBe(false);
+  expect(orchestratorMandateStale(78)).toBe(true);
+  expect(orchestratorMandateStale(79)).toBe(true);
+  expect(orchestratorMandateStale(80)).toBe(false);
 });
 
 test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
@@ -260,6 +262,8 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   76: "ae16cddf4fda06ba1b120e7087c15bdd6ca1a4887af7c820a2df90cfc36b0d0c",
   77: "499148065d989f19a95c1306e15962e5dfacf1a4aa4563d556eb2c4f0dcf6adb",
   78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
+  79: "2abb471dbb7233967d5711224c76a185102b2aa5fbfd9c29c64cf3fb6bb1ec9e",
+  80: "e2463c80242e05c14424f95ffc6f972341426e37137223cc307a61f1b7dd2a72",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -795,6 +799,13 @@ test("the decision-form mandate upgrades every shipped pointer once and preserve
    text is composed and delivered; no model reads it here. */
 const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/mandate-v64.txt"), "utf8");
 
+test("the stored batch policy migrates to the default exactly once", () => {
+  const prior = v64Mandate();
+  const upgraded = orchestratorMandateUpgraded(prior);
+  expect(orchestratorMandateUpgraded(upgraded)).toBe(upgraded);
+  expect(withoutBoardReport(orchestratorMandateForDelivery(upgraded))).toBe(withoutBoardReport(orchestratorMandateForDelivery(ORCHESTRATOR_SYSTEM_PROMPT)));
+});
+
 test("fresh and upgraded mandates deliver the spent review policy", () => {
   const v75Mandate = ORCHESTRATOR_SYSTEM_PROMPT.replace(
     "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.",
@@ -825,6 +836,15 @@ test("the v64 fixture is the text v64 shipped, and v65 changes only three lines"
      limit and gate, byte for byte v64. The bound is a count of changed lines. */
   expect(removed).toHaveLength(3);
   expect(added).toHaveLength(3);
+});
+
+test("delivery preserves a custom evidence rule and replay keeps the original rule", () => {
+  const saved = v64Mandate();
+  const custom = saved.replace(/^12\. .+$/m, line => `${line} Keep the archive offline.`);
+  expect(custom).not.toBe(saved);
+  const rule = (text: string) => text.split("\n").find(line => line.startsWith("12. "));
+  expect(rule(orchestratorMandateWithRoleTable(saved, null))).toBe(rule(saved));
+  expect(rule(orchestratorMandateForDelivery(custom))).toBe(rule(custom));
 });
 
 test("delivery brings stored v64 and v65 defaults to the current policy once and never twice", () => {
