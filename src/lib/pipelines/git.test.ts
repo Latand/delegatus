@@ -3963,7 +3963,7 @@ test("the shared publisher excludes every previously privacy-refused commit from
     const firstRefused = await box.commit("first.txt", "first refused output\n");
     const secondRefused = await box.commit("second.txt", "second refused output\n");
     const laterAccepted = await box.commit("accepted.txt", "replacement output\n");
-    const record = (sha: string) => [sha, { sha, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true as const }] as const;
+    const record = (sha: string): [string, import("./types").PipelinePublicationRecovery] => [sha, { sha, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true }];
     const subject = { ...box.subject, publicationRecovery: Object.fromEntries([firstRefused, secondRefused].map(record)) };
     savePipelines([subject]);
     let pushes = 0;
