@@ -3153,11 +3153,10 @@ export function defaultPipelinePorts(
       // recovery read. Spawn parent admission keeps its own source policy.
       if (engine === "antigravity") {
         try {
-          const real = fs.realpathSync(pathname);
-          if (!fs.statSync(real).isFile() || !antigravitySessionRoots().some(root => {
-            try { return isAntigravityTranscriptPath(fs.realpathSync(root), real); }
-            catch { return false; }
-          })) return null;
+          const real = await fs.promises.realpath(pathname);
+          const roots = await Promise.all(antigravitySessionRoots().map(root => fs.promises.realpath(root).catch(() => null)));
+          if (!roots.some(root => root && isAntigravityTranscriptPath(root, real))
+            || !(await fs.promises.stat(real)).isFile()) return null;
           pathname = real;
         } catch { return null; }
       }
@@ -4014,6 +4013,9 @@ async function settleOnRecordedReport(
   if (durable?.snapshot && !stageTurnEvidenceCurrent(durable)) return true;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
+  // Early report settlement bypasses holdForBackgroundTasks, which normally
+  // clears this wait after the last task notification.
+  delete attempt.backgroundWait;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
   attempt.completedAt = null;
