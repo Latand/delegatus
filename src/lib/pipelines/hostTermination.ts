@@ -9,7 +9,7 @@ import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
 import type { IdleStopBinding } from "./stageControlCustody";
 
-export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
+export function recordedProcessTerminated(identity: ProcessIdentity, writerExit = false): boolean {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return false;
   try {
     const currentBoot = systemBootEpoch();
@@ -40,7 +40,7 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
       },
       processIdentity: pid => procBackend.processIdentity(pid),
       bootEpoch: () => currentBoot,
-    }) === "dead";
+    }) === "dead" || writerExit && procBackend.processExited(identity.pid);
   } catch { return false; }
 }
 
@@ -48,6 +48,8 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
  * Unreadable kernel evidence and incomplete live identities keep it open. */
 export type HostTerminationProbe = { terminated: boolean; progress?: HostTerminationProgress; checked: number; sourceRevision?: string };
 export type HostTerminationInput = { owner: string; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
+  /** A retry can proceed once every thread has exited, even before reaping. */
+  writerExit?: true;
   identitySourceRevision?: string; progress?: HostTerminationProgress; limit?: number;
   parkedRefusalStop?: { binding: IdleStopBinding; delivered: boolean };
   scopeState?: (unit: string) => Promise<string> };
@@ -199,7 +201,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         at -= identities.length;
       }
       if (!identity) return unknown;
-      if (!recordedProcessTerminated(identity)) break;
+      if (!recordedProcessTerminated(identity, input.writerExit)) break;
       next++;
     }
     if (!inputCurrent() || !sourceCurrent()) return unknown;
