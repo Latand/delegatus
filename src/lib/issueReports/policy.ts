@@ -28,6 +28,8 @@ export interface LegatusReportApproval {
   digest: string;
   repository: string;
   policyRevision: string;
+  /** The active designation and form receipt that authorized this decision. */
+  formReadScope?: string;
 }
 
 export function issueReportPairedOwner(): string | undefined {
@@ -85,5 +87,6 @@ export function legatusReportApproval(round: PrototypeReviewRound, target: strin
 }
 
 export function sameReportApproval(left: LegatusReportApproval | null | undefined, right: LegatusReportApproval | null | undefined): boolean {
-  return !!left && !!right && left.digest === right.digest && left.repository === right.repository && left.policyRevision === right.policyRevision;
+  return !!left && !!right && left.digest === right.digest && left.repository === right.repository && left.policyRevision === right.policyRevision
+    && left.formReadScope === right.formReadScope;
 }

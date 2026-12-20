@@ -180,6 +180,7 @@ export function routePrototypeAnswer(text: string, tasks?: readonly BoardTask[],
   ];
   if (matches.length !== 1) return "unavailable";
   const { task, round } = matches[0]!;
+  if (round.supersededBy) return null;
   const replay = replayReviewId === round.id && !!round.decision;
   const current = !round.decision || round.decision.decidedBy?.kind === "legatus";
   if (task && runsElsewhere(task)) return "unavailable";

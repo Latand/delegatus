@@ -13,7 +13,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { expandPrototypeInput, PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import { copyMedia, mediaFilename } from "./copy";
 export { mediaFilename, sniffPrototype } from "./copy";
-import { findSeatRound, insertSeatRound, loadSeatRounds, mutateSeatRound } from "./seatRounds";
+import { findSeatRound, insertSeatRound, loadSeatRounds, mutateSeatRound, reconcilePendingIssueReportForms, reportPreviewForRound } from "./seatRounds";
 import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT } from "@/lib/tasks/types";
 import type { PrototypeMedia, PrototypeReviewRound, PublishPrototypeInput } from "./types";
 
@@ -120,6 +120,13 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
     const existing = [...loadTasksForList().flatMap(t => t.prototypeReviews ?? []), ...loadSeatRounds()].find(r => r.publicationKey === publicationKey);
     if (existing && seatProject && canonicalProject(existing.project) !== canonicalProject(seatProject)) throw new PrototypeError("publication key already belongs to another project",409);
     if (existing && (existing.inputDigest !== inputDigest || existing.taskId !== taskId)) throw new PrototypeError("publication key already belongs to another payload",409);
+    if (existing?.taskId === null) {
+      const report = reportPreviewForRound(existing);
+      if (report) {
+        reconcilePendingIssueReportForms(existing.project, report);
+        return findSeatRound(existing.id) ?? existing;
+      }
+    }
     return existing ? structuredClone(existing) : undefined;
   };
   const held = await withPrototypeState(replay); if (held) return held;

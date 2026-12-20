@@ -88,6 +88,7 @@ export function mintSession(
   method: SignInMethod,
   device: { surface: SessionSurface; browser: SessionBrowser },
   nowMs = Date.now(),
+  telegramUserId?: string,
 ): { value: string; session: MemberSession } {
   const value = randomToken(32);
   const now = new Date(nowMs).toISOString();
@@ -100,6 +101,7 @@ export function mintSession(
     surface: device.surface,
     browser: device.browser,
     method,
+    ...(method === "telegram" && telegramUserId ? { telegramUserId } : {}),
     revokedAt: null,
   };
   store.insertSession(session);

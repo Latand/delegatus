@@ -105,7 +105,8 @@ function legacyIssueReportApprovalForm(preview: { digest: string; title: string 
 
 /** The language of the approval form this round asks, when it asks exactly
     the form for this preview; null for any other round. */
-export function issueReportFormLanguage(round: Pick<PrototypeReviewRound, "title" | "questions" | "variants">, preview: { digest: string; title: string }): IssueReportLanguage | null {
+export function issueReportFormLanguage(round: Pick<PrototypeReviewRound, "title" | "questions"> & { variants: readonly unknown[] },
+  preview: { digest: string; title: string }): IssueReportLanguage | null {
   if (round.variants.length) return null;
   /* Field by field, so a stored round's key order cannot matter. */
   const shape = (form: { title: string; questions?: PrototypeQuestion[] }) => JSON.stringify([form.title, (form.questions ?? []).map((question) =>

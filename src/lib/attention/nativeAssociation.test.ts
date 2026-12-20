@@ -60,7 +60,7 @@ function owner() {
   updateRelayStore(store => ({ ...store, relays: [destinationRelay()] }));
   const member = { ...signedIn.member, telegram: { userId: "41", username: null, firstName: null, linkedAt: new Date().toISOString() } };
   teamStore().updateMember(member);
-  const session = mintSession(teamStore(), member.id, "telegram", desktop);
+  const session = mintSession(teamStore(), member.id, "telegram", desktop, undefined, member.telegram.userId);
   return { member, cookie: session.value, session: session.session };
 }
 async function decideAsOwner(options: number[], extra: Record<string, unknown> = {}, cookie = owner().cookie) {

@@ -292,7 +292,9 @@ export function telegramState(store: TeamStore, challenge: Challenge, nowMs = Da
   if (result.kind === "telegram") {
     const member = result.memberId ? store.member(result.memberId) : null;
     if (challenge.payload?.purpose === "link") return member ? { state: "linked", name: member.name } : { state: "expired" };
-    if (member && member.status === "active") return { state: "confirmed", name: member.name };
+    if (member?.status === "active") return member.telegram?.userId === result.telegramUserId
+      && member.telegram?.linkedAt === result.linkGeneration
+      ? { state: "confirmed", name: member.name } : { state: "expired" };
     return { state: "needs_approval", firstName: result.firstName ?? result.username, ownerName: store.owner()?.name ?? null };
   }
   return { state: "expired" };
@@ -352,7 +354,9 @@ export function confirmTelegram(store: TeamStore, challenge: Challenge, codeInpu
         store.updateChallenge(fresh);
         return { state: "taken" };
       }
-      store.updateMember({ ...member, telegram: { userId: telegramUserId, username, firstName, linkedAt: new Date(nowMs).toISOString() } });
+      const linkedAt = new Date(nowMs).toISOString();
+      store.invalidateTelegramLinkProof(member.id, linkedAt);
+      store.updateMember({ ...member, telegram: { userId: telegramUserId, username, firstName, linkedAt } });
       fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member.id };
       store.updateChallenge(fresh);
       appendTeamEvent(store, { actor: { kind: "member", memberId: member.id }, action: "telegram.linked", subject: { kind: "member", id: member.id, title: member.name }, detail: { username } }, nowMs);
@@ -360,7 +364,8 @@ export function confirmTelegram(store: TeamStore, challenge: Challenge, codeInpu
     }
 
     const member = known && known.status === "active" ? known : null;
-    fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member?.id ?? null };
+    fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member?.id ?? null,
+      linkGeneration: member?.telegram?.linkedAt ?? null };
     if (!member) {
       /* An unknown person asked to join: the owner has an hour to answer. */
       fresh.expiresAt = new Date(nowMs + TELEGRAM_PENDING_TTL_MS).toISOString();
@@ -385,9 +390,12 @@ export function completeTelegram(store: TeamStore, challenge: Challenge, device:
       throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
     }
     const member = fresh.result.memberId ? store.member(fresh.result.memberId) : null;
-    if (!member || member.status !== "active") throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
+    if (!member || member.status !== "active" || member.telegram?.userId !== fresh.result.telegramUserId
+      || member.telegram?.linkedAt !== fresh.result.linkGeneration) {
+      throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
+    }
     if (!store.consumeChallenge(fresh.id, new Date(nowMs).toISOString())) throw new TeamError("not_confirmed", "already signed in", 409);
-    const { value, session } = mintSession(store, member.id, "telegram", device, nowMs);
+    const { value, session } = mintSession(store, member.id, "telegram", device, nowMs, fresh.result.telegramUserId);
     appendTeamEvent(store, {
       actor: { kind: "member", memberId: member.id },
       action: "session.signed_in",
@@ -457,7 +465,8 @@ export function answerJoinRequest(store: TeamStore, owner: Member, id: string, a
       revokedAt: null,
     };
     store.insertMember(member);
-    challenge.result = { ...result, memberId: member.id };
+    /* The new member's link is the generation this request's proof names. */
+    challenge.result = { ...result, memberId: member.id, linkGeneration: member.telegram!.linkedAt };
     store.updateChallenge(challenge);
     appendTeamEvent(store, { actor: { kind: "member", memberId: owner.id }, action: "join.approved", subject: { kind: "member", id: member.id, title: member.name }, detail: { via: "telegram" } }, nowMs);
     appendTeamEvent(store, { actor: { kind: "member", memberId: member.id }, action: "member.joined", subject: { kind: "member", id: member.id, title: member.name }, detail: { via: "telegram" } }, nowMs);
@@ -466,11 +475,13 @@ export function answerJoinRequest(store: TeamStore, owner: Member, id: string, a
 }
 
 export function unlinkTelegram(store: TeamStore, member: Member, nowMs = Date.now()): Member {
-  if (!member.telegram) return member;
-  const next = { ...member, telegram: null };
-  store.transaction(() => {
+  return store.transaction(() => {
+    const current = store.member(member.id) ?? member;
+    if (!current.telegram) return current;
+    const next = { ...current, telegram: null };
+    store.invalidateTelegramLinkProof(current.id, new Date(nowMs).toISOString());
     store.updateMember(next);
-    appendTeamEvent(store, { actor: { kind: "member", memberId: member.id }, action: "telegram.unlinked", subject: { kind: "member", id: member.id, title: member.name } }, nowMs);
+    appendTeamEvent(store, { actor: { kind: "member", memberId: current.id }, action: "telegram.unlinked", subject: { kind: "member", id: current.id, title: current.name } }, nowMs);
+    return next;
   });
-  return next;
 }
