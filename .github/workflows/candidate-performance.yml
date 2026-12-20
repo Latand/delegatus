@@ -29,6 +29,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: candidate-performance-pr-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   measure:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
@@ -95,9 +99,6 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
-    concurrency:
-      group: candidate-performance-pr-${{ github.ref }}
-      cancel-in-progress: true
     steps:
       - *cpu
       - *source
