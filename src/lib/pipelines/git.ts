@@ -12,7 +12,7 @@ export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
-import { defaultPipCacheDir } from "@/lib/packageCacheEnv";
+import { defaultPipCacheDir, packageCacheDefaults } from "@/lib/packageCacheEnv";
 import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
@@ -1990,6 +1990,8 @@ export function pipelinePublicationHookEnv(source: NodeJS.ProcessEnv = process.e
   env.PIP_CACHE_DIR = source.PIP_CACHE_DIR || defaultPipCacheDir(source, home);
   const goPath = source.GOPATH?.split(path.delimiter).map(value => value.trim()).find(Boolean) || path.join(home, "go");
   env.GOMODCACHE = source.GOMODCACHE?.trim() || path.join(goPath, "pkg", "mod");
+  env.GOCACHE = source.GOCACHE?.trim() || packageCacheDefaults(source).GOCACHE;
+  env.GOTOOLCHAIN = source.GOTOOLCHAIN?.trim() || "auto";
   if (source.LLV_DOCKER_NSENTER_SHIMS === "1") env.LLV_DOCKER_NSENTER_SHIMS = "1";
   return env;
 }

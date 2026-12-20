@@ -27,6 +27,7 @@ import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
 import { planAgentCpu, workloadForMemberships } from "./cpuPlacement";
+import { requestAttemptTempSweep } from "@/lib/tempSweep";
 import { attemptTempConfigParent } from "./attemptTempPaths";
 import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { createHash, randomUUID } from "node:crypto";
@@ -264,6 +265,7 @@ export function materializeStructuredHostAccess(
         const store = new AttemptTempStore();
         try { for (const directory of [scratchDirectory, configDirectory!]) store.release(directory); }
         finally { store.close(); }
+        if (owner.pipelineId) requestAttemptTempSweep();
       } catch { console.error("[attempt temp] release checkpoint deferred to settlement tick"); }
     } : () => fs.rmSync(scratchDirectory, { recursive: true, force: true });
     if (configDirectory) baseEnv.LLV_AGENT_SANDBOX_ROOT = configDirectory;

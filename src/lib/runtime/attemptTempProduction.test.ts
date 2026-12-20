@@ -713,7 +713,10 @@ test.each([
   const payload = path.join(directory, "tmp", "data.png");
   const uv = path.join(directory, "tmp", "relay-round.fixture", "uv");
   const reviewCache = path.join(directory, "tmp", "review-cache");
-  const cachePaths = [uv, reviewCache, path.join(directory, "tmp", "home", ".cache", "pip")];
+  const cachePaths = [uv, reviewCache, ...["go-build", "mod", "venv", "home/.cache/pip"].map(name => path.join(directory, "tmp", name))];
+  const evidence = statePath("evidence", lane.id, "review.log");
+  fs.mkdirSync(path.dirname(evidence), { recursive: true });
+  fs.writeFileSync(evidence, "retained");
   for (const cache of cachePaths) {
     fs.mkdirSync(cache, { recursive: true });
     fs.writeFileSync(path.join(cache, "entry"), "package");
@@ -752,11 +755,12 @@ test.each([
     const scan = (): ProcessScan => ({ ownNamespace: null, processes: scenario === "process"
       ? [{ pid: 123, namespace: null, stamped: false, cwd: path.join(directory, "tmp"), paths: [path.join(directory, "tmp")] }] : [] });
     // For the early release, preparation skips the recent measurement.
-    clock.mockReturnValue(WORK_TICK - 2);
+    clock.mockReturnValue(completed + 1);
     const first = (await runAttemptTempSweep({
       ...workPorts, scan, ...(scenario === "process" ? {} : { references }),
     }, workMode))!;
     expect(first.errors).toBe(0);
+    expect(fs.readFileSync(evidence, "utf8")).toBe("retained");
     if (scenario === "released" || scenario === "early-release" || scenario === "intent" || scenario === "vanished") {
       expect(first.removed).toBe(scenario === "vanished" ? 0 : 1);
       if (scenario !== "vanished") expect(first.removedBytes).toBeGreaterThanOrEqual(allocation);
@@ -767,7 +771,7 @@ test.each([
     }
     expect(first.removed).toBe(0);
     expect(fs.statSync(payload).size).toBe(allocation);
-    expect(cachePaths.map(cache => fs.readFileSync(path.join(cache, "entry"), "utf8"))).toEqual(["package", "package", "package"]);
+    expect(cachePaths.map(cache => fs.readFileSync(path.join(cache, "entry"), "utf8"))).toEqual(cachePaths.map(() => "package"));
     const reasons = { process: "process_reference", custody: "recorded_evidence_lifetime", linked: "linked_evidence_hold",
       keep: "keep_marker", checkout: "checkout_changed" } as const;
     if (scenario in reasons) expect(first.outcomes.find(row => row.directory === directory)?.reasonCode)

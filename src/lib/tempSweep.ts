@@ -1996,9 +1996,16 @@ export async function runTempSweep(env: NodeJS.ProcessEnv = process.env, ports: 
 
 const sweepHost = globalThis as typeof globalThis & {
   __llvTempSweepTimer?: ReturnType<typeof setTimeout>;
+  __llvWakeAttemptTemp?: () => void;
   __llvAttemptTempTimer?: ReturnType<typeof setTimeout>;
   __llvTempPressureStop?: () => void;
 };
+
+/** Only the serving process owns the worker. Other processes leave the
+    durable release checkpoint for its next scheduled pass. */
+export function requestAttemptTempSweep(): void {
+  sweepHost.__llvWakeAttemptTemp?.();
+}
 
 /** Starts the hourly sweep once per process, from the release that owns
     traffic. Each sweep is scheduled when the previous one has finished, so two
@@ -2036,20 +2043,41 @@ export function startTempSweep(ports: {
   });
   arm(ports.firstDelayMs ?? FIRST_SWEEP_DELAY_MS);
   if (!Object.keys(ports).length) {
-    const attemptArm = (delayMs = 60_000) => {
+    let sweeping = false, requested = false;
+    let maintenanceAt = performance.now() + 60_000;
+    const attemptArm = (initial = false) => {
+      const early = requested;
+      const delayMs = early ? 0 : initial ? 60_000 : Math.max(0, Math.ceil(maintenanceAt - performance.now()));
       const timer = setTimeout(() => {
+        sweeping = true;
+        requested = false;
         void import("@/lib/pipelines/worktreeSweepWorker")
           .then(({ runAttemptTempSweepOffThread }) => runAttemptTempSweepOffThread())
           .catch(error => console.error("[attempt temp] tick failed", attemptTempFailureDetail(error)))
-          .then(() => import("@/lib/pipelines/worktreeSweepWorker"))
-          .then(({ runTemporaryDataMaintenanceOffThread }) => sweepHost.__llvAttemptTempTimer === timer ? runTemporaryDataMaintenanceOffThread() : null)
+          .then(async () => {
+            if ((early && performance.now() < maintenanceAt) || sweepHost.__llvAttemptTempTimer !== timer) return;
+            const worker = await import("@/lib/pipelines/worktreeSweepWorker");
+            try {
+              if (sweepHost.__llvAttemptTempTimer === timer) await worker.runTemporaryDataMaintenanceOffThread();
+            } finally { maintenanceAt = performance.now() + 60_000; }
+          })
           .catch(error => console.error("[temporary data] tick failed", attemptTempFailureDetail(error)))
-          .finally(() => { if (sweepHost.__llvAttemptTempTimer === timer) attemptArm(); });
+          .finally(() => {
+            sweeping = false;
+            if (sweepHost.__llvAttemptTempTimer === timer) attemptArm();
+          });
       }, delayMs);
       timer.unref?.();
       sweepHost.__llvAttemptTempTimer = timer;
     };
-    attemptArm();
+    sweepHost.__llvWakeAttemptTemp = () => {
+      if (requested) return;
+      requested = true;
+      if (sweeping) return;
+      clearTimeout(sweepHost.__llvAttemptTempTimer);
+      attemptArm();
+    };
+    attemptArm(true);
   }
 }
 
@@ -2060,4 +2088,5 @@ export function stopTempSweep(): void {
   sweepHost.__llvTempSweepTimer = undefined;
   if (sweepHost.__llvAttemptTempTimer) clearTimeout(sweepHost.__llvAttemptTempTimer);
   sweepHost.__llvAttemptTempTimer = undefined;
+  sweepHost.__llvWakeAttemptTemp = undefined;
 }

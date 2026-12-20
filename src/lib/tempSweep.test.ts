@@ -20,6 +20,7 @@ import {
   runTempSweepInHelper,
   discoverSweepRoots,
   scanProcesses,
+  requestAttemptTempSweep,
   startTempSweep,
   stopTempSweep,
   sweepRoots,
@@ -879,6 +880,38 @@ test("the sweep clock starts once, waits for boot, and re-arms only after a swee
   finish();
   await Bun.sleep(0);
   expect(scheduled.map((entry) => entry.delayMs)).toEqual([300_000, HOUR]);
+});
+
+test("stage releases coalesce and a release during cleanup gets the next pass", async () => {
+  stopTempSweep();
+  const worker = await import("./pipelines/worktreeSweepWorker");
+  const mode = process.env.LLV_TEMP_SWEEP;
+  process.env.LLV_TEMP_SWEEP = "on";
+  const first = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+  const run = spyOn(worker, "runAttemptTempSweepOffThread").mockImplementationOnce(async () => {
+    first.resolve();
+    await finish.promise;
+    return null;
+  }).mockImplementation(async () => { second.resolve(); return null; });
+  try {
+    startTempSweep();
+    requestAttemptTempSweep();
+    requestAttemptTempSweep();
+    await first.promise;
+    requestAttemptTempSweep();
+    requestAttemptTempSweep();
+    expect(run).toHaveBeenCalledTimes(1);
+    finish.resolve();
+    await second.promise;
+    stopTempSweep();
+    requestAttemptTempSweep();
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    finish.resolve();
+    stopTempSweep();
+    run.mockRestore();
+    if (mode === undefined) delete process.env.LLV_TEMP_SWEEP; else process.env.LLV_TEMP_SWEEP = mode;
+  }
 });
 
 test("the real minute scheduler logs the attempt failure message and command cause", async () => {

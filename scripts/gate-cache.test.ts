@@ -40,7 +40,7 @@ test("isolated checks remove the stage Git command shim from PATH", () => {
 test("package cache locations reach checks without changing their reusable inputs", () => {
   const base = { PATH: "/usr/bin", LLV_GATE_CHECK_ENV: "BUN_INSTALL_CACHE_DIR,UV_CACHE_DIR,PIP_CACHE_DIR" };
   const caches = { BUN_INSTALL_CACHE_DIR: "/fixture/cache/bun", UV_CACHE_DIR: "/fixture/cache/uv",
-    PIP_CACHE_DIR: "/fixture/cache/pip", GOMODCACHE: "/fixture/cache/go" };
+    PIP_CACHE_DIR: "/fixture/cache/pip", GOMODCACHE: "/fixture/cache/go", GOCACHE: "/fixture/cache/build" };
   const producer = checkEnvironment({ ...base, ...caches });
   const publisher = checkEnvironment(base);
   expect(producer).toMatchObject(caches);
@@ -48,6 +48,9 @@ test("package cache locations reach checks without changing their reusable input
   expect(checkInputEnvironment(producer)).toEqual({ LLV_GATE_CHECK_ENV: base.LLV_GATE_CHECK_ENV });
   expect(checkInputEnvironment(publisher)).toEqual(checkInputEnvironment(producer));
   expect(checkEnvironment(caches)).toMatchObject(caches);
+  const local = checkEnvironment({ ...caches, GOTOOLCHAIN: "local" });
+  expect(checkInputEnvironment(local)).toEqual({ GOTOOLCHAIN: "local" });
+  expect(environmentFingerprint(local)).not.toBe(environmentFingerprint(checkEnvironment(caches)));
 });
 
 test("pre-push isolation preserves the public CPU headroom setting", () => {

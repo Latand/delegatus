@@ -253,7 +253,8 @@ variable the project's instruction files name". Here that is `LLV_STATE_DIR`:
 besides HOME, XDG_CONFIG_HOME and TMPDIR, isolate `LLV_STATE_DIR` for every
 test run.
 
-Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `GOMODCACHE` when
+Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `GOMODCACHE`,
+`GOCACHE` and `GOTOOLCHAIN` when
 isolating HOME or the XDG directories. Use the shared package caches in place and leave
 uv at its default link mode. Never copy a cache into scratch. A check that
 needs a clean cache can set an empty cache under the check directory, remove it
