@@ -31,7 +31,8 @@ import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
 import { prototypeFormHeader, routePrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
-import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
+import { resolveOwnerBridgeContext, resolveOwnerReplyContext } from "./ownerBridgeContext";
+import { markUncitedSendClaims, readOwnerFreshState, recordRelayAnswerInBotStore, storedSendsForCitation, type OwnerFreshState } from "./answerBotStore";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
@@ -431,6 +432,9 @@ export async function runClaimedRequest(
   let recorded = false;
   let requesterLease: RequesterLease | undefined;
   let requesterTier = false;
+  /** Set for an owner-tier turn: its answer is checked against the bot store's sends. */
+  let ownerFreshState: OwnerFreshState | null = null;
+  let deliveredAsClone = false;
   let capacityReleaseRetry: Promise<void> | null = null;
   let releaseCapacity: (() => Promise<void>) | null = null;
   let initialLeaseNotified = false;
@@ -497,6 +501,21 @@ export async function runClaimedRequest(
       if (body.outcome === "answered" && caps?.rich && request) {
         try { validateAnswerComposition(body.answer, request, stagedAttachments.map(file => ({ attachment_id: file.id, kind: file.kind }))); }
         catch (error) { answerDrops.push({ part: "answer", reason: error instanceof ExternalRelayError ? error.code : "malformed" }); body = failed(body.lease_id, "invalid_answer"); }
+      }
+      if (ownerFreshState && owner && request && !failureReply && !ownerStatusReply && body.outcome === "answered"
+        && body.answer.action === "reply" && !body.answer.service && body.answer.text.trim()) {
+        // A statement about a past send cites a stored row or is marked unknown.
+        let stored: Awaited<ReturnType<typeof storedSendsForCitation>> | null = null;
+        try { stored = await storedSendsForCitation(); } catch { stored = null; }
+        const limit = body.answer.format === "rich_markdown" ? request.answer.max_chars : Math.min(request.answer.max_chars, caps?.plainMax ?? request.answer.max_chars);
+        const language = owner.serviceLanguage ?? (/[а-яіїєґ]/iu.test(owner.text) ? "uk" : "en");
+        const marked = markUncitedSendClaims(body.answer.text, stored ?? [], language, limit, !body.answer.mentions?.length);
+        if (marked.uncited) {
+          answerDrops.push({ part: "text", reason: "uncited_send_claim" });
+          console.info("External relay answer send claim marked unknown", JSON.stringify({ event: "relay_uncited_send_claim", requestId, claims: marked.uncited,
+            storeRead: stored !== null }));
+          body = { ...body, answer: { ...body.answer, text: marked.text } };
+        }
       }
       journal.outcome = outcomeLabel(body);
       journal.delivery = "unconfirmed";
@@ -570,6 +589,7 @@ export async function runClaimedRequest(
       completionInFlight = true;
       let sent: Awaited<ReturnType<typeof completeRelayRequest>>;
       try {
+        deliveredAsClone = initiallyLate && body.outcome === "answered";
         sent = initiallyLate && body.outcome === "answered"
           ? await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!)
           : transport
@@ -600,6 +620,7 @@ export async function runClaimedRequest(
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
           ownerTurn: { ...row.ownerTurn!, completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+        deliveredAsClone = true;
         sent = await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!);
       }
       if (!initiallyLate && allowOwnerReply && recorded && sent.delivery !== "unconfirmed") {
@@ -649,6 +670,11 @@ export async function runClaimedRequest(
       journal.outcome = completion.outcome === "answered" && sent.delivery !== "accepted" ? `failed:delivery_${sent.delivery}` : outcomeLabel(completion);
       journal.delivery = sent.delivery;
       recorder?.recordDelivery({ outcome: journal.outcome, delivery: sent.delivery });
+      // The service posted this answer; the bot store records it like its own
+      // sends. A late answer sent as the clone records its receipts itself.
+      if (sent.delivery === "accepted" && !deliveredAsClone && completion.outcome === "answered" && request && request.delivery !== "guest")
+        await recordRelayAnswerInBotStore({ relayId: relay.id, apiBase: relay.api_base, targetId: request.target_id, requestId,
+          conversationId: localOwnerConversationId, answer: completion.answer, delivery: request.owner_delivery ?? null, request, at: Date.now() });
       if (failureNotice && completion.outcome === "answered") markRelayFailureNotice(completion);
       return completion;
     } finally {
@@ -1032,6 +1058,13 @@ export async function runClaimedRequest(
       catch { owner.localContext = null; }
       try { owner.bridgeReport = resolveOwnerBridgeContext(request, owner, relay.api_base); }
       catch { owner.bridgeReport = null; }
+    }
+    // The owner's own answerer reads the bot store's sends across the owner's
+    // chats and the status of the work the turn names, just before it runs.
+    if (owner && !prototype && !requesterTier && request.delivery !== "guest" && owner.entry?.tier !== "requester") {
+      const replied = resolveOwnerReplyContext(request, owner);
+      ownerFreshState = await readOwnerFreshState([owner.text, owner.requestText, replied?.text, owner.bridgeReport?.reportText]);
+      owner.freshState = ownerFreshState;
     }
     if (!recovery && !prototype) {
       const candidate = guestOwner ?? owner;

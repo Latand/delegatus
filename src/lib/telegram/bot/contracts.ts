@@ -267,7 +267,11 @@ export const DISCONNECTED_BOT_STATUS: TelegramBotStatusPayload = {
   limits: TELEGRAM_BOT_LIMITS,
 };
 
-export type TelegramBotAttribution = { conversationId: string } | { unidentified: true };
+/** The external relay request whose answer the relay service posted into the
+    chat on this installation's behalf (`src/lib/telegram/bot/relayAnswers.ts`). */
+export type TelegramRelayAnswerSender = { kind: "relay_answerer"; relayId: string; targetId: string; requestId: string };
+export type TelegramBotAttribution = { conversationId: string; relayAnswer?: TelegramRelayAnswerSender }
+  | { unidentified: true; relayAnswer?: TelegramRelayAnswerSender };
 
 /** One chat as an agent sees it (`telegram_bot_chats`). */
 export type TelegramBotAgentChat = {
@@ -308,7 +312,9 @@ export type TelegramBotChatsAnswer = {
 };
 
 export type TelegramBotMessageView = {
-  messageId: number;
+  /** Null for a relay answer the service posted without returning its
+      Telegram message id; `sentBy.relayAnswer` names that answer instead. */
+  messageId: number | null;
   date: string;
   editedAt: string | null;
   direction: "in" | "out";
