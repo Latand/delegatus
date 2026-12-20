@@ -1308,7 +1308,10 @@ export type StartupFallbackSweep = {
 };
 
 type MetaRow = { key: string; value: string };
-type CachedRow = { valueJson: string; parsed: unknown };
+/** `written` orders cache writes, so a whole reload knows which entries
+    another reader or a commit added while it ran. */
+type CachedRow = { valueJson: string; parsed: unknown; written: number };
+let rowCacheWrites = 0;
 /* A cached parse is shared by every snapshot and reader that reads the same
    stored JSON, so nothing may change it in place. Tests freeze each one: a
    write through any path that reaches a cached parse throws there, which is
@@ -1574,6 +1577,8 @@ export interface SqliteRegistryStoreOptions {
       no file-mode changes. A preview uses it to see the registry without
       performing any of a writer's startup work. */
   readOnly?: boolean;
+  /** One-shot checkout maintenance on an already initialized registry. */
+  existingWriter?: boolean;
   /** The serving session route opens under async admission and prepares its
       first cold-key projection cooperatively before reading. */
   deferColdKeyInitialization?: boolean;
@@ -2061,12 +2066,19 @@ export class SqliteAgentRegistryStore {
     this.onRowPayloadParse = options.onRowPayloadParse;
     this.onRevisionQuery = options.onRevisionQuery;
     this.mcpGrantPolicy = options.mcpGrantPolicy;
-    if (options.readOnly) {
+    if (options.readOnly || options.existingWriter) {
       /* Bound to the file at its name like the writer below, so a preview
          held across a fallback restore reads the registry that now carries it. */
       this.db = openCurrentDatabase(filename, () => {
-        const db = observeSqlite(new Database(filename, { readonly: true, strict: true }), "registry");
+        const db = observeSqlite(new Database(filename, options.existingWriter
+          ? { readwrite: true, create: false, strict: true }
+          : { readonly: true, strict: true }), "registry");
         db.exec("PRAGMA busy_timeout = 0");
+        if (options.existingWriter) {
+          db.exec("PRAGMA synchronous = FULL");
+          db.exec("PRAGMA foreign_keys = ON");
+          return observeRegistryWriter(db, filename);
+        }
         applySqliteMemoryMap(db);
         return db;
       }, { reopened: (db, previous) => this.onDatabaseReopened(db, previous) });
@@ -3244,6 +3256,8 @@ export class SqliteAgentRegistryStore {
         for (let attempt = 0; attempt < 3; attempt++) {
           const identity = databaseFileIdentity(this.filename);
           beginRegistryTransaction(reader.db);
+          // Cache entries written after this point postdate the read.
+          const cacheWrites = rowCacheWrites;
           const steps = (function* () {
             // Copy immutable projections inside the same bounded, cancellable
             // slices as the loader. Each builder prunes its own map. A peer
@@ -3274,7 +3288,7 @@ export class SqliteAgentRegistryStore {
                 }
               }
             }
-            const hot = yield* reader.loadHotSteps();
+            const hot = yield* reader.loadHotSteps(cacheWrites);
             const stamp = reader.storeStamp();
             const result = yield* reader.rememberReadOnlySteps({ ...hot, stamp }, true, true);
             reader.snapshotChangeId = reader.changeId();
@@ -3549,6 +3563,24 @@ export class SqliteAgentRegistryStore {
     return finishSteps(this.loadHotSteps());
   }
 
+  /** After a whole read of every hot row, drop the parses of rows it did not
+      find. A reader behind the trimmed journal reloads through here, and
+      without this the shared cache kept each generation of rows another store
+      had replaced. It runs in one step once every collection is read, so a
+      read interrupted earlier removes nothing. An entry written after the read
+      began (a commit, another reader's newer view) is kept. Snapshots already
+      handed out hold their own rows and never read the cache. */
+  private pruneRowCache(read: Record<string, unknown>, started: number): void {
+    for (const collection of ROW_COLLECTIONS) {
+      const cache = this.rowCache.get(collection);
+      if (!cache?.size) continue;
+      const live = read[collection] as Record<string, unknown>;
+      for (const [key, entry] of cache) {
+        if (entry.written <= started && !Object.hasOwn(live, key)) cache.delete(key);
+      }
+    }
+  }
+
   /** Normalize every hot row except operation owners, at most 64 rows per
       call. One call over the whole hot registry was a 372 ms slice on retained
       history. Rows normalize independently except two cross-row rules: a
@@ -3623,7 +3655,9 @@ export class SqliteAgentRegistryStore {
     } finally { page.finalize(); }
   }
 
-  private *loadHotSteps(): Generator<void, SqliteRegistrySnapshot> {
+  /** `cacheWrites` is the parse cache's write position when the read
+      transaction began; a caller that yields before this read passes it. */
+  private *loadHotSteps(cacheWrites = rowCacheWrites): Generator<void, SqliteRegistrySnapshot> {
     yield* this.refreshColdKeySteps();
     const input: Record<string, unknown> = { version: 2,entries: {},receipts: {} };
     const hasCold = this.db.query("SELECT 1 FROM registry_cold WHERE collection=? LIMIT 1");
@@ -3659,6 +3693,7 @@ export class SqliteAgentRegistryStore {
       }
       input[collection] = values;
     }
+    this.pruneRowCache(input, cacheWrites);
     for (const field of META_FIELDS) {
       const value = this.meta(field);
       if (value !== null) input[field] = parseSqliteJson(value, this.db);
@@ -3880,9 +3915,10 @@ export class SqliteAgentRegistryStore {
     // Keep that recovery path cooperative too.
     const ownsTransaction = !this.db.inTransaction;
     if (ownsTransaction) beginRegistryTransaction(this.db);
+    const cacheWrites = rowCacheWrites;
     const reload = (function* (store: SqliteAgentRegistryStore) {
       yield* store.refreshColdKeySteps();
-      const hot = yield* store.loadHotSteps();
+      const hot = yield* store.loadHotSteps(cacheWrites);
       const result = yield* store.rememberReadOnlySteps({ ...hot, stamp: store.storeStamp() }, true, true);
       store.snapshotChangeId = store.changeId();
       return result;
@@ -6168,6 +6204,77 @@ export class SqliteAgentRegistryStore {
       .all(selection.after, selection.limit).map(row => row.row_key);
   }
 
+  /** Exact persisted bytes for an approval or a backup comparison. */
+  resumeSetupRow(launchId: string): string | null {
+    return this.db.query<{ value_json: string }, [string]>(
+      `SELECT value_json FROM ${this.recordsSource} WHERE collection='receipts' AND row_key=?`,
+    ).get(launchId)?.value_json ?? null;
+  }
+
+  /** Uses the same admitted writer and update triggers as the serving registry.
+   *  Housekeeping and unrelated projections belong to the serving writer.
+   */
+  settleAttestedResumeSetup<T>(
+    launchId: string,
+    decide: (current: string | null, revision: number) => { result: T; replacement?: string },
+  ): T {
+    if (!this.options.existingWriter || this.options.readOnly || !this.changesReady)
+      throw new Error("initialized maintenance writer required");
+    const written = this.tryWriter(() => {
+      const revision = Number(this.meta("revision"));
+      if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER)
+        throw new Error("registry revision unavailable");
+      const current = this.resumeSetupRow(launchId);
+      const { result, replacement } = decide(current, revision);
+      if (replacement === undefined) return result;
+      const hot = this.db.query<{ value_json: string }, [string]>(
+        "SELECT value_json FROM registry_rows WHERE collection='receipts' AND row_key=?",
+      ).get(launchId);
+      if (!hot || hot.value_json !== current) throw new Error("expected an active registry receipt");
+      this.upsertRow("receipts", launchId, replacement);
+      this.setMeta("revision", String(revision + 1));
+      this.db.exec("COMMIT");
+      this.writerHeld = false;
+      return result;
+    });
+    if (!written.acquired) throw new Error("agent registry writer busy");
+    return written.value;
+  }
+
+  /** Launch-bound and conversation-bound work must already be terminal. A
+   *  resume receipt can be the durable owner of accepted input even when that
+   *  input was admitted under another operation id or a historical alias. */
+  resumeSetupHasActiveDelivery(launchId: string, conversationId: string): boolean {
+    return !!this.db.query(`WITH RECURSIVE conversation_ids(id) AS (
+        SELECT ?1
+        UNION
+        SELECT a.row_key FROM registry_rows AS a JOIN conversation_ids AS c
+          ON json_extract(a.value_json,'$')=c.id WHERE a.collection='conversationAliases'
+        UNION
+        SELECT json_extract(a.value_json,'$') FROM registry_rows AS a JOIN conversation_ids AS c
+          ON a.row_key=c.id WHERE a.collection='conversationAliases'
+      )
+      SELECT 1 FROM registry_liveness_entries AS e CROSS JOIN registry_rows AS r
+        ON r.collection='entries' AND r.row_key=e.row_key
+      WHERE json_extract(r.value_json,'$.structuredHostOperationId')=?2
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?3
+        AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries'
+        AND json_extract(value_json,'$.command.operationId')=?4
+        AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?4
+        AND COALESCE(json_extract(value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS d WHERE d.collection='heldDeliveries'
+        AND (json_extract(d.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(d.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(d.value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS o WHERE o.collection='deliveryOperationOwners'
+        AND (json_extract(o.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(o.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(o.value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      LIMIT 1`).get(conversationId, launchId, `spawn_${launchId}`, `spawn_message_${launchId}`);
+  }
+
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
     return this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
       SELECT row_key AS launchId, json_extract(value_json,'$.conversationId') AS conversationId,
@@ -8020,7 +8127,7 @@ export class SqliteAgentRegistryStore {
     if (cached?.valueJson === valueJson) return cached.parsed;
     const parsed = cachedRowParse(parseSqliteJson(valueJson, this.db));
     this.onRowPayloadParse?.(collection, 1);
-    collectionCache.set(key, { valueJson, parsed });
+    collectionCache.set(key, { valueJson, parsed, written: ++rowCacheWrites });
     return parsed;
   }
 
@@ -8039,7 +8146,7 @@ export class SqliteAgentRegistryStore {
         this.localRows.set(grantDecisionKey(collection,key),{ dataVersion: stamps.after.split(":")[0]!,valueJson });
         while (this.localRows.size > 128) this.localRows.delete(this.localRows.keys().next().value!);
         if (valueJson === null) { cache?.delete(key); continue; }
-        cache?.set(key,{ valueJson,parsed: cachedRowParse(parseSqliteJson(valueJson, this.db)) });
+        cache?.set(key,{ valueJson,parsed: cachedRowParse(parseSqliteJson(valueJson, this.db)),written: ++rowCacheWrites });
       }
     }
   }

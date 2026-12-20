@@ -235,7 +235,7 @@ const norm = (text: string) => text.replace(/\s+/g, " ").trim();
 const words = (element: Element | null | undefined) => norm(element?.textContent ?? "");
 const say = (lang: "en" | "uk", key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => norm(translate(lang, key, params));
 /* What the page says serves a feature: its selected choice. */
-const SERVING_NAMES: Record<string, string> = { api: "OpenAI", openai: "OpenAI", codex: "Codex V3", soniox: "Soniox", elevenlabs: "ElevenLabs", openrouter: "OpenRouter", fishaudio: "Fish Audio", chatgpt: "ChatGPT", local: "Local" };
+const SERVING_NAMES: Record<string, string> = { api: "OpenAI", openai: "OpenAI", codex: "Codex V3", soniox: "Soniox", elevenlabs: "ElevenLabs", openrouter: "OpenRouter", chatgpt: "ChatGPT", local: "Local" };
 const serving = (page: Element) => SERVING_NAMES[page.querySelector("[data-openai-option][data-selected]")?.getAttribute("data-openai-option") ?? ""];
 /** Each feature row as «feature: what serves it now», with «!» for a held choice. */
 const listed = (host: HTMLElement) => [...host.querySelectorAll("[data-openai-service]")].map((row) =>
@@ -350,7 +350,7 @@ test("without a key the OpenAI choice is disabled with its reason and the way to
   fs.rmSync(configFilePath("elevenlabs-api-key"));
   writeTtsBackend("soniox");
   const page = await mount(<OpenAiFeaturePage feature="read" />);
-  expect([...page.querySelectorAll("[data-openai-option]")].map((node) => node.getAttribute("data-openai-option"))).toEqual(["elevenlabs", "soniox", "fishaudio", "openai"]);
+  expect([...page.querySelectorAll("[data-openai-option]")].map((node) => node.getAttribute("data-openai-option"))).toEqual(["elevenlabs", "soniox", "openai"]);
   expect(serving(page)).toBe("Soniox");
   expect(radio(page, "openai").disabled).toBe(true);
   expect(words(option(page, "openai").querySelector("[data-openai-option-reason='unavailable']"))).toBe("No OpenAI key yet");

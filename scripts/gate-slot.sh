@@ -15,6 +15,14 @@ if [[ ${1:-} != --wait && -n ${LLV_GATE_LOCK_DIR:-} ]]; then
     exit 2
   fi
 fi
+# Only the explicitly selected Linux export uses this contract. The first
+# process after the clean caller shell is the policy reader, never Bun.
+if [[ ${1:-} == --record-isolated ]]; then
+  shift
+  [[ ${BASH_SOURCE[0]} == "$PWD/scripts/gate-slot.sh" && $PWD == "$(pwd -P)" ]] ||
+    { echo "isolated record refused" >&2; exit 69; }
+  exec /usr/bin/python3 -I -S "$PWD/scripts/isolated-exec.py" record "$@"
+fi
 gate_bun=${LLV_GATE_BUN:-bun}
 if [[ -z ${LLV_GATE_BUN:-} && -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   gate_bun=/usr/local/bin/bun-container
@@ -22,6 +30,16 @@ fi
 # Recording/waiting is outside admission: a waiter must never take a slot.
 if [[ ${1:-} == --record || ${1:-} == --wait ]]; then
   exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/gate-wait.ts" "$@"
+fi
+admit_bun=("$gate_bun")
+owned_bun=("$gate_bun")
+if [[ ${1:-} == --isolated-wrapper ]]; then
+  shift
+  [[ -n ${LLV_ISOLATED_SOURCE:-} && ${LLV_GATE_RUNNER:-} == off &&
+     ${1:-} == "$PWD/.gate/bin/bun" && ${2:-} == test ]] ||
+    { echo "isolated wrapper refused" >&2; exit 69; }
+  admit_bun=(/usr/bin/python3 -I -S "$PWD/scripts/isolated-exec.py" admission)
+  owned_bun=(/usr/bin/python3 -I -S "$PWD/scripts/isolated-exec.py" runner)
 fi
 slots=${LLV_GATE_SLOTS:-6}
 if [[ ! "$slots" =~ ^[1-9][0-9]*$ ]]; then
@@ -133,19 +151,19 @@ run() {
   unset LLV_GATE_PUBLICATION_ADMIT_BY
   if [[ -n ${LLV_SIGNAL_SANDBOX:-} ]] && ! user_manager; then
     echo "gate-slot: no reachable systemd user manager, so no gate service with MemoryMax=${LLV_GATE_MEM:-14G}; running in a bounded leaf of this agent's own scope instead, under the agent's memory cap" >&2
-    exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --namespace "$@"
+    exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --namespace "$@"
   fi
   if cpu_applies; then
     user_manager || refuse "no reachable systemd user manager"
     systemctl --user set-property --runtime "$slice" CPUWeight=100 "CPUQuota=${aggregate}%" CPUQuotaPeriodSec=20ms >/dev/null 2>&1 \
       || refuse "the user manager refused the quota for $slice"
     export LLV_OWNED_RUN_CPU_SLICE="$slice" LLV_OWNED_RUN_CPU_QUOTA="$scope_quota"
-    exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" /bin/bash "${BASH_SOURCE[0]}" --in-cpu-scope "$@"
+    exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" /bin/bash "${BASH_SOURCE[0]}" --in-cpu-scope "$@"
   fi
   if user_manager; then
-    exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" "$@"
+    exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" "$@"
   fi
-  exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --portable "$@"
+  exec "${owned_bun[@]}" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --portable "$@"
 }
 # Bind the bypass to the wrapper that took this branch. The marker can
 # cross exec and service handoff, but it cannot identify a descendant.
@@ -175,7 +193,7 @@ admission="$(dirname "${BASH_SOURCE[0]}")/cpu-admission.ts"
 # A nested command continues an already admitted job. The helper validates
 # the parent start identity and its kernel-held slot before reusing it.
 reuse_code=0
-"$gate_bun" "$admission" --reuse-slot || reuse_code=$?
+"${admit_bun[@]}" "$admission" --reuse-slot || reuse_code=$?
 if [[ $reuse_code == 0 ]]; then run "$@"; fi
 if [[ $reuse_code != 75 ]]; then exit "$reuse_code"; fi
 # A top-level heavy command may run on the gate runner instead
@@ -226,7 +244,7 @@ end_cpu_wait() {
 }
 if [[ -n ${LLV_CPU_WAIT_ROOTS:-} && ${LLV_CPU_WAIT_ROOTS:-} != '[]' ]]; then
   wait_dir=$(mktemp -d "${TMPDIR:-/tmp}/delegatus-cpu-wait.XXXXXXXX")
-  "$gate_bun" "$admission" --watch-wait "$wait_dir" "$owner_pid" &
+  "${admit_bun[@]}" "$admission" --watch-wait "$wait_dir" "$owner_pid" &
   wait_pid=$!
   trap end_cpu_wait EXIT
   trap 'end_cpu_wait; exit 130' INT TERM
@@ -238,14 +256,14 @@ fi
 # Propagate helper failures; only a lost slot race retries.
 claim() {
   local code=0
-  "$gate_bun" "$admission" --claim "$queue_key" "$owner_pid" "$@" || code=$?
+  "${admit_bun[@]}" "$admission" --claim "$queue_key" "$owner_pid" "$@" || code=$?
   if [[ $code != 0 && $code != 75 ]]; then exit "$code"; fi
   return "$code"
 }
 try_lock() {
   local code=0
   if command -v flock >/dev/null; then flock -n "$1" || code=$?
-  else "$gate_bun" "$admission" --lock-fd "$1" || code=$?; fi
+  else "${admit_bun[@]}" "$admission" --lock-fd "$1" || code=$?; fi
   if [[ $code != 0 && $code != 1 ]]; then exit "$code"; fi
   return "$code"
 }
@@ -273,7 +291,7 @@ run_claimed() {
     kill -0 "$runner" 2>/dev/null || break
   done
   runner=""
-  "$gate_bun" "$admission" --release-slot "$queue_key" "$owner_pid" || {
+  "${admit_bun[@]}" "$admission" --release-slot "$queue_key" "$owner_pid" || {
     echo "gate-slot: could not release the completed command's slot" >&2
     if [[ $result == 0 ]]; then result=1; fi
   }
@@ -287,9 +305,9 @@ slot_search=$slots
 if [[ -n ${LLV_GATE_PUBLICATION_MEMORY_BYTES:-} ]]; then slot_search=1; fi
 while :; do
   if [[ -n $recorded_wait_only ]]; then
-    LLV_GATE_RECORD_WAIT_ONLY="$recorded_wait_only" "$gate_bun" "$admission" --wait "$queue_key" "$owner_pid"
+    LLV_GATE_RECORD_WAIT_ONLY="$recorded_wait_only" "${admit_bun[@]}" "$admission" --wait "$queue_key" "$owner_pid"
   else
-    "$gate_bun" "$admission" --wait "$queue_key" "$owner_pid"
+    "${admit_bun[@]}" "$admission" --wait "$queue_key" "$owner_pid"
   fi
   if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then
     # Native Windows uses the shared queue's atomic claim and the native

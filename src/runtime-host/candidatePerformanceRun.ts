@@ -988,6 +988,7 @@ async function withBrowserServer(
     NEXT_TELEMETRY_DISABLED: "1",
     /* As the board driver's server: no account probes, no reaper of its own. */
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
   };
   delete env.LLV_FILES_RESPONSE_WORKER_LAUNCH;

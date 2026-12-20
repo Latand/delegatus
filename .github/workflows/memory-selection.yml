@@ -39,7 +39,7 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-typecheck-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock') }}
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: node scripts/ci-install.mjs
       # The Viewer build on a pull request skips its own type pass, so this
       # check covers Next's generated route and page validators as well.
       - name: Generate Next route types
@@ -61,7 +61,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.0
-      - run: bun install --frozen-lockfile
+      - run: node scripts/ci-install.mjs
       - name: Test replay and public evidence without credentials or live state
         env:
           LLV_STATE_DIR: ${{ runner.temp }}/memory-replay-state
