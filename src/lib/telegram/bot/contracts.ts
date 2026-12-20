@@ -73,6 +73,8 @@ export const TELEGRAM_BOT_ERROR_TEXT = Object.freeze({
   storage_unsafe: "The Telegram store is unsafe",
   intake_not_owner_group: "The paired owner is not a member of that group",
   intake_unavailable: "Owner group history is unavailable",
+  secret_order_refused: "Only the operator or a current seat may send an operator-ordered secret",
+  secret_order_chat_refused: "An operator-ordered secret goes only to the paired owner's private chat",
 });
 
 export type TelegramBotErrorCode = keyof typeof TELEGRAM_BOT_ERROR_TEXT;
@@ -349,6 +351,9 @@ export type TelegramBotSendAnswer = {
   parts: number;
   /** True when this clientRequestId had already posted: nothing was sent again. */
   alreadySent: boolean;
+  /** Present on an operator-ordered secret delivery: the class the content
+      scan found (null when it found none). The value itself is never echoed. */
+  secretDelivery?: { secretClass: string | null };
 };
 
 export type TelegramBotMediaInput = { path: string; caption: string };
