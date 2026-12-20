@@ -195,3 +195,17 @@ test("removal, legacy bytes, errors and pressure escalation each survive until d
     expect(await lookup()).toEqual([]);
   }
 });
+
+test("pre-upgrade retries drain with the original receipt and leave other projects pending", async () => {
+  const { lookup, seat } = outcomeQueue();
+  const pressureLevels = { scratch: "warning", data: "ok" } as const;
+  const first = cleanerOutcome("original", { pressureLevels });
+  await recordDiskCleanerReport(first);
+  const [signal] = await lookup();
+  const other = { ...first, project: "repo-neighbor", id: "neighbor" };
+  const duplicate = cleanerOutcome("duplicate", { pressureLevels: { data: "ok", scratch: "warning" } });
+  fs.writeFileSync(`${diskCleanerReportsFile()}.pending`, JSON.stringify([first, other, duplicate]));
+  expect(await lookup([seatTickSignalVersion(signal!, seat)])).toEqual([]);
+  expect(await lookup()).toEqual([]);
+  expect(await diskCleanerSignals(other.project)).toHaveLength(1);
+});
