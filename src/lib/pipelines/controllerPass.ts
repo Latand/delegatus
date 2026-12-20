@@ -16,6 +16,9 @@ import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt
 import { pipelineStopReadLanes, runControllerStopReadLane } from "./controllerStopRead";
 import { controllerAttemptWindow, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
 
+/** Re-observation interval of a parked lane that has no explicit deadline. */
+export const PARKED_BACKSTOP_MS = 15 * 60_000;
+
 export const PIPELINE_CONTROLLER_ATTEMPTS_PER_LANE = 16;
 const owner = globalThis as typeof globalThis & { __llvPipelineControllerPass?: Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> };
 
@@ -91,7 +94,11 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
             reportProvisioningPhase(item.row_key, { phase: "first-attempt" }, firstStart);
           }
           // A CPU-held start needs another durable selection when its sample is ready.
-          let due = now + (fresh?.state === "running" && fresh.cursor?.state === "pending"
+          // A paused or needs_decision lane has nothing to observe until a write,
+          // a capacity grant or one of its explicit deadlines below wakes it, so
+          // only a long backstop re-arms it.
+          const parked = fresh?.state === "paused" || fresh?.state === "needs_decision";
+          let due = now + (parked ? PARKED_BACKSTOP_MS : fresh?.state === "running" && fresh.cursor?.state === "pending"
             && isCpuPressureDetail(fresh.stateDetail, "stage start") ? CPU_STAGE_POLL_MS : 30_000);
           const provisionRetry = Date.parse(fresh?.provisioningWait?.retryAfter ?? "");
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
@@ -107,7 +114,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
             }
           }
           await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(
-            item, window.at(-1)?.position ?? -1, due, fresh?.state === "paused" || fresh?.state === "needs_decision"));
+            item, window.at(-1)?.position ?? -1, due, parked));
         } catch (error) {
           const failedGrant = error instanceof PipelineStoreError || error instanceof StateSnapshotChangedError
             || error instanceof FileTransactionBusyError ? preflightGrant : undefined;

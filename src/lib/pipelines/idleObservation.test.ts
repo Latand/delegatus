@@ -1,6 +1,6 @@
 import { BUILD_ONLY, create, Database, expect, harness, path, pipelineIdentity, savePipelines, test } from "./engine.fixture";
 import { forgeSuccessors } from "../state/pipelineControllerSchedule";
-import { tickPipelinesController } from "./controllerPass";
+import { PARKED_BACKSTOP_MS, tickPipelinesController } from "./controllerPass";
 import { selectForgePipelines, selectPipelineControllerWork } from "./store";
 
 test("quiet lanes sleep across a restart and an old writer wakes only its changed lane", async () => {
@@ -8,7 +8,7 @@ test("quiet lanes sleep across a restart and an old writer wakes only its change
   const lane = await create(h.ports, BUILD_ONLY as never);
   const at = Date.parse("2026-10-25T00:00:00Z");
   h.ports.now = () => new Date(at).toISOString();
-  const rows = ["paused", "needs_decision"].map((state, index) => {
+  const rows = ["paused", "needs_decision", "paused"].map((state, index) => {
     const row = structuredClone(lane);
     row.id = "idle-" + index;
     Object.assign(row, pipelineIdentity(row.id, row.task, row.repoDir));
@@ -17,6 +17,8 @@ test("quiet lanes sleep across a restart and an old writer wakes only its change
     row.runs = row.runs.map(run => ({ ...run, attempts: [] }));
     row.delivery = undefined;
     row.publication = "internal";
+    // Only the third lane carries an explicit deadline, 20 s out.
+    if (index === 2) row.provisioningWait = { startedAt: new Date(at).toISOString(), rounds: 1, retryAfter: new Date(at + 20_000).toISOString() };
     return row;
   });
   savePipelines(rows);
@@ -27,10 +29,11 @@ test("quiet lanes sleep across a restart and an old writer wakes only its change
     import { selectPipelineControllerWork } from "./src/lib/pipelines/store";
     const quiet = await selectPipelineControllerWork(${at}, []);
     const due = await selectPipelineControllerWork(${at + 30_000}, []);
-    console.log(JSON.stringify([quiet.length, due.length]));
+    const late = await selectPipelineControllerWork(${at + PARKED_BACKSTOP_MS}, []);
+    console.log(JSON.stringify([quiet.length, due.map(row => row.row_key), late.length]));
   `], { env: { ...process.env, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" }, stdout: "pipe", stderr: "inherit" });
   expect(await child.exited).toBe(0);
-  expect(JSON.parse(await new Response(child.stdout).text())).toEqual([0, 2]);
+  expect(JSON.parse(await new Response(child.stdout).text())).toEqual([0, ["idle-2"], 3]);
   const peer = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
   try {
     const update = peer.query(`UPDATE state_rows SET value_json=json_set(value_json,
