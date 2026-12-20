@@ -4757,7 +4757,7 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram bot switch"
  */
-browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides with the tap", async () => {
+browserTest("telegram bot switch: one tap allows any chat, and the server names a chat that has no alias", async () => {
   fs.mkdirSync(BOT_OUT, { recursive: true });
   fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
   const { base, stop } = await serveFixture();
@@ -4769,22 +4769,21 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
     { name: "desktop-1440", viewport: { width: 1_440, height: 900 }, phone: false },
   ];
   const steps = [
-    { scene: "typed", title: "Реліз", fill: "release", expect: { chatId: "-1000000000505", alias: "release", postAllowed: true } },
-    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "person-a", postAllowed: true } },
-    { scene: "chats", title: "Team Reports", fill: "team-weekly", expect: { chatId: "-1000000000101", alias: "team-weekly", postAllowed: false } },
+    { scene: "typed", title: "Реліз", key: "cyrillic", expect: { chatId: "-1000000000505", alias: "", postAllowed: true } },
+    { scene: "chats", title: "Person A", key: "person", expect: { chatId: "700000303", alias: "", postAllowed: true } },
+    { scene: "chats", title: "Team Reports", key: "team-off", expect: { chatId: "-1000000000101", alias: "team-reports", postAllowed: false } },
   ] as const;
   try {
     for (const surface of surfaces) {
       for (const step of steps) {
-        const key = `${surface.name}-${step.scene}-${step.expect.alias}`;
+        const key = `${surface.name}-${step.scene}-${step.key}`;
         const context = await browser.newContext({ viewport: surface.viewport, colorScheme: "light", deviceScaleFactor: 2, ...(surface.phone ? { hasTouch: true, isMobile: true } : {}) });
         try {
           const page = await context.newPage();
           await page.goto(`${base}/?bot=${step.scene}`);
           await openTelegramPanel(page, surface.phone);
-          const field = page.locator(`input[aria-label="Alias agents use: ${step.title}"]`);
           const toggle = page.locator(`[role="switch"][aria-label="Agents may post: ${step.title}"]`);
-          if (step.fill !== null) await field.fill(step.fill);
+          if (await page.locator(`input[aria-label$=": ${step.title}"]`).count()) failures.push(`${key}: a field asks for the chat's alias`);
           if (surface.phone) await toggle.tap();
           else await toggle.click();
           const wanted = String(step.expect.postAllowed);
@@ -4798,7 +4797,7 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
             failures.push(`${key}: expected exactly one POST ${JSON.stringify(expected)}, saw ${JSON.stringify(posts)}`);
           }
           await page.screenshot({ path: path.join(BOT_OUT, `${key}-after-tap.png`) });
-          results.push({ key, surface: surface.name, scene: step.scene, title: step.title, filled: step.fill, checked, posts });
+          results.push({ key, surface: surface.name, scene: step.scene, title: step.title, checked, posts });
         } finally {
           await context.close();
         }

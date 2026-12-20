@@ -1,5 +1,5 @@
 import { ExternalRelayError } from "@/lib/externalRelay/client";
-import { ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason, readOwnerGroupMessages, readOwnerGroups, type OwnerHistoryQuery } from "@/lib/externalRelay/ownerHistory";
+import { ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason, readOwnerGroupMessages, type OwnerHistoryQuery } from "@/lib/externalRelay/ownerHistory";
 import type { OwnerHistoryPage } from "@/lib/externalRelay/protocol";
 import { redactRequesterCodeText } from "@/lib/externalRelay/requesterEnrolmentContract";
 import type { PairedRelay } from "@/lib/externalRelay/store";
@@ -29,6 +29,11 @@ import type { GroupHistoryMessage, GroupIntakePacing, GroupIntakeState, Telegram
  *
  * Message content goes to `bot.sqlite` only. Nothing here logs a text, a
  * name or a chat id; the owner-history client logs reason codes alone.
+ *
+ * No surface switches a group on any more: the settings switch is gone, and
+ * the store switched every enabled group off once
+ * (`TelegramBotStore`, `GROUP_INTAKE_RETIRED`), so this loop finds nothing
+ * to read.
  */
 
 export const TAIL_EVERY_MS = 60_000;
@@ -194,25 +199,7 @@ export function productionGroupIntakePorts(store: () => TelegramBotStore | null)
   };
 }
 
-/**
- * Whether the pairing's owner is a member of the group, by the owner groups
- * Celestia lists for the pairing: the only groups whose history it serves.
- * Business chats and other people's private chats are never on that list.
- */
-export async function ownerGroupMembership(chatId: string): Promise<"member" | "not_member" | "unavailable"> {
-  if (!/^-[1-9][0-9]{0,18}$/.test(chatId)) return "not_member";
-  if (!ownerHistoryProduction.switches().owner_tools) return "unavailable";
-  const destination = ownerHistoryDestination(ownerHistoryProduction);
-  if (destination.reason) return "unavailable";
-  try {
-    const listed = await readOwnerGroups(destination.relay, destination.targetId);
-    return listed.groups.some((group) => String(group.chat_id) === chatId) ? "member" : "not_member";
-  } catch {
-    return "unavailable";
-  }
-}
-
-type Controller = { abort: AbortController; wake: (() => void) | null; done: Promise<void> };
+type Controller = { abort: AbortController; done: Promise<void> };
 const controllerKey = Symbol.for("delegatus.telegram.groupIntake");
 const shared = globalThis as typeof globalThis & { [controllerKey]?: Controller };
 
@@ -220,7 +207,7 @@ const shared = globalThis as typeof globalThis & { [controllerKey]?: Controller 
 export function ensureGroupIntake(ports: GroupIntakePorts): void {
   if (shared[controllerKey] || isStagingMode()) return;
   const intake = new GroupIntake(ports);
-  const controller: Controller = { abort: new AbortController(), wake: null, done: Promise.resolve() };
+  const controller: Controller = { abort: new AbortController(), done: Promise.resolve() };
   const { signal } = controller.abort;
   controller.done = (async () => {
     while (!signal.aborted) {
@@ -230,18 +217,12 @@ export function ensureGroupIntake(ports: GroupIntakePorts): void {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(done, Math.max(REQUEST_SPACING_MS, Math.min(IDLE_MS, wait)));
         timer.unref?.();
-        function done() { clearTimeout(timer); signal.removeEventListener("abort", done); controller.wake = null; resolve(); }
-        controller.wake = done;
+        function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
         signal.addEventListener("abort", done, { once: true });
       });
     }
   })();
   shared[controllerKey] = controller;
-}
-
-/** After the operator switches a group: read without waiting out the idle minute. */
-export function wakeGroupIntake(): void {
-  shared[controllerKey]?.wake?.();
 }
 
 export async function stopGroupIntake(): Promise<void> {

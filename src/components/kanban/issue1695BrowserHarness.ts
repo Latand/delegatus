@@ -3120,12 +3120,20 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
   { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },
-  /* Storing a group's messages through its paired clone: off, on with its last read, refused, and refused at the switch. */
-  { surface: "telegram", name: "chat-intake-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=false]" },
-  { surface: "telegram", name: "chat-intake-on", scene: "telegram-intake", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=true]", absent: /intake_|rate_limited/ },
-  { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
-  { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
-  { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
+  /* A group whose title yields no alias slug (2026-12-19): the switch is the only control, one tap allows it, and the
+     alias the server assigned from the chat's id reads in Details. No field, no hint, no group-reading switch. */
+  { surface: "telegram", name: "chat-cyrillic-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'),
+    defining: "[data-telegram-chat-switch][aria-checked=false]:not([disabled])", absent: /Set an alias|Задайте псевдонім|Alias agents use|Псевдонім для агентів|Store group messages|Зберігати повідомлення групи/ },
+  { surface: "telegram", name: "chat-cyrillic-on", scene: "telegram-rest", section: "telegram", steps: async (page, phone) => {
+    await pressRow(page, 'data-telegram-chat-row="-1000000000505"');
+    const toggle = page.locator("[data-telegram-chat-switch]");
+    if (phone) await toggle.tap(); else await toggle.click();
+    await page.locator("[data-telegram-chat-switch][aria-checked=true]:not([disabled])").waitFor();
+    const details = page.locator("[data-telegram-chat-page] [data-settings-details-toggle]");
+    await details.scrollIntoViewIfNeeded();
+    await details.click();
+    await page.locator("[data-telegram-chat-page] [data-settings-details]").waitFor();
+  }, defining: "[data-telegram-chat-page] [data-settings-details]", absent: /Set an alias|Задайте псевдонім|Alias agents use|Псевдонім для агентів|Store group messages|Зберігати повідомлення групи/ },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
   { surface: "telegram", name: "add-chat", scene: "telegram-rest", section: "telegram", steps: async (page) => { await pressRow(page, "data-telegram-add-chat-row"); await page.locator("[data-telegram-add-chat-input]").fill("-1000000000808"); await page.locator("[data-telegram-add-chat-submit]").click(); await page.locator("[data-telegram-add-chat-added]").waitFor(); }, defining: "[data-telegram-add-chat-added]" },
@@ -3379,7 +3387,7 @@ const SETTINGS_COMBOS = [
   { lang: "uk", theme: "light" }, { lang: "en", theme: "dark" }, { lang: "en", theme: "light" }, { lang: "uk", theme: "dark" },
 ] as const;
 /* A landscape phone is short: the sheet opens there too (MOBILE_LAYOUT_QUERY), with the sheet's 44 px targets. */
-const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
+const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, laptop: { width: 1280, height: 800 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
 
 /** Measures the open surface: the brief's §5 numbers, the rules of a settings surface, and what a person would see cut. */
 function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean }) {
@@ -3496,7 +3504,7 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   const field = scroller.querySelector<HTMLElement>("[data-settings-field-face]");
   const choice = scroller.querySelector<HTMLElement>("[data-settings-row='choice'] [data-settings-choice-face]")?.parentElement;
   if (field && choice && Math.abs(field.getBoundingClientRect().height - choice.getBoundingClientRect().height) > 2) failures.push(`field ${field.getBoundingClientRect().height} px beside a select ${choice.getBoundingClientRect().height} px`);
-  if (scroller.querySelector("[data-telegram-chat-page] [data-settings-row='field'] + [data-settings-row='text']")) failures.push("a line stands under the alias as its hint");
+  if (scroller.querySelector("[data-telegram-chat-page] input")) failures.push("a chat page asks for a field");
   /* The reset's words stay with its date. */
   for (const reset of scroller.querySelectorAll<HTMLElement>("[data-plan-reset]")) if (new Set([...reset.getClientRects()].map((rect) => Math.round(rect.top))).size > 1) failures.push(`plan reset splits: ${reset.textContent}`);
   if (scroller.querySelector("[data-voice-companion-settings]") && /·\s\d+:\d{2}/.test(scroller.innerText)) failures.push("a duration reads as a clock time");
@@ -3652,12 +3660,18 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   return { failures: [...new Set(failures)], end: under, scrolls };
 }
 
+/** `LLV_SETTINGS_WINDOW_DEVICES=<device,…>` picks the sizes (`laptop` is 1280 × 800); unset, each driver's usual ones. */
+function settingsDevices(phone: boolean): (keyof typeof SETTINGS_DEVICES)[] {
+  const named = (process.env.LLV_SETTINGS_WINDOW_DEVICES ?? "").split(",").map((part) => part.trim()).filter((part): part is keyof typeof SETTINGS_DEVICES => part in SETTINGS_DEVICES);
+  return named.length ? named : phone ? ["phone", "landscape"] : ["desktop", "mid", "short"];
+}
+
 /* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
 const REMOTE_ORIGIN = "https://delegatus.example.net";
 
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
   only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
-  devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
+  devices: (keyof typeof SETTINGS_DEVICES)[] = settingsDevices(phone)) {
   fs.mkdirSync(out, { recursive: true });
   const jobs: { frame: SettingsFrame; device: keyof typeof SETTINGS_DEVICES; lang: "en" | "uk"; theme: "light" | "dark"; key: string }[] = [];
   for (const device of devices) for (const { lang, theme } of SETTINGS_COMBOS) for (const frame of frames) {

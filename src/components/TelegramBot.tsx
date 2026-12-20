@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 
 import type { TelegramBotState } from "@/hooks/useTelegramBot";
 import { type TFunction, useLocale } from "@/lib/i18n";
-import { suggestChatAlias, type TelegramBotChatView, type TelegramBotRefusal, type TelegramBotReceiving, validChatAlias } from "@/lib/telegram/bot/contracts";
+import type { TelegramBotChatView, TelegramBotRefusal, TelegramBotReceiving } from "@/lib/telegram/bot/contracts";
 
 import { ActionButton } from "./TelegramControls";
 
@@ -36,8 +36,6 @@ export const ERROR_KEYS: Record<string, Key> = {
   not_enough_rights: "telegram.bot.err.not_enough_rights",
   rate_limited: "telegram.bot.err.rate_limited",
   document_roots_invalid: "telegram.bot.err.document_roots_invalid",
-  intake_not_owner_group: "telegram.bot.err.intake_not_owner_group",
-  intake_unavailable: "telegram.bot.err.intake_unavailable",
   transport: "telegram.actionUnreachable",
 };
 
@@ -57,42 +55,15 @@ const roomyField = "min-h-9 min-w-0 rounded-control border border-border bg-well
 const roomyButton = "min-h-9 shrink-0 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-45 settings-sheet:min-h-11 settings-sheet:text-body";
 
 /**
- * A chat's posting switch and alias, shared by every surface that draws a chat.
- * Switching on a chat with no alias adopts the one suggested from its title, so
- * allowing a chat is one tap. The field appears once posting is on, to rename,
- * or while off when the title suggests nothing.
+ * A chat's posting switch, shared by every surface that draws a chat. One tap
+ * allows any chat: the alias agents name it by is the server's to assign when
+ * the chat has none (its title's slug, else one built from its id), and the
+ * page's Details lines show it. Switching off keeps the alias.
  */
 export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: string, alias: string, postAllowed: boolean) => void) {
-  const saved = chat.alias ?? "";
-  const [alias, setAlias] = useState(saved);
-  /* A save that came back renames the field (the render-time reset). */
-  const [shownSaved, setShownSaved] = useState(saved);
-  if (shownSaved !== saved) {
-    setShownSaved(saved);
-    setAlias(saved);
-  }
-  /* Set from the switch's pointerdown, which comes before the field's blur:
-     that blur leaves the save to the switch, whose one request carries the
-     field. A blur save first would disable the switch mid-tap. */
-  const switching = useRef(false);
-  const draft = alias.trim().toLowerCase();
-  const suggestion = suggestChatAlias(chat.title);
-  const posting = chat.postAllowed && saved !== "";
-  const adopt = draft || suggestion;
-  const showField = (chat.member || posting) && (posting || suggestion === "");
-  const toggle = () => {
-    if (posting) onSave(chat.chatId, validChatAlias(draft) ? draft : saved, false);
-    else if (adopt !== "") onSave(chat.chatId, adopt, true);
-  };
-  const blur = () => {
-    const toSwitch = switching.current;
-    switching.current = false;
-    /* A rename of a chat agents already post to; a chat that is off takes its alias from the switch. */
-    if (!toSwitch && posting && draft !== saved) onSave(chat.chatId, draft, true);
-  };
-  const pressStart = () => { switching.current = true; };
-  const fieldFocus = () => { switching.current = false; };
-  return { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus };
+  const posting = chat.postAllowed;
+  const toggle = () => onSave(chat.chatId, chat.alias ?? "", !posting);
+  return { posting, toggle };
 }
 
 /** Why a bot could not post: the chat row's words for a stored refusal. */
@@ -109,7 +80,7 @@ export function telegramRefusalLabel(t: TFunction, chat: TelegramBotChatView, re
 /** One chat: title, type chip and the posting switch on one line. */
 export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign?: (chatId: string, bot: string | null) => void; chat: TelegramBotChatView; botSeesAll: boolean; busy: boolean; onSave: (chatId: string, alias: string, postAllowed: boolean) => void }) {
   const { t } = useLocale();
-  const { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, onSave);
+  const { posting, toggle } = useChatPosting(chat, onSave);
   const lastPost = formatTime(chat.lastPostAt);
   const lastPostBy = chat.lastPostBy
     ? "unidentified" in chat.lastPostBy ? t("telegram.bot.unidentified") : chat.lastPostBy.title ?? chat.lastPostBy.conversationId
@@ -135,8 +106,7 @@ export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign
             role="switch"
             aria-checked={posting}
             aria-label={`${t("telegram.bot.mayPost")}: ${chat.title}`}
-            disabled={busy || (!posting && adopt === "")}
-            onPointerDown={pressStart}
+            disabled={busy}
             onClick={toggle}
             className="inline-flex h-11 w-12 shrink-0 items-center justify-center rounded-[7px] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-7 sm:w-11"
           >
@@ -149,29 +119,6 @@ export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign
           </button>
         ) : null}
       </div>
-      {showField ? (
-        <label className="flex min-w-0 items-center gap-1.5 pr-1.5">
-          <span className="shrink-0 text-[10px] font-semibold text-muted">{t("telegram.bot.aliasShort")}</span>
-          <input
-            type="text"
-            value={alias}
-            disabled={busy}
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={32}
-            aria-label={`${t("telegram.bot.aliasLabel")}: ${chat.title}`}
-            placeholder={suggestion || t("telegram.bot.aliasLabel")}
-            onChange={(event) => setAlias(event.target.value)}
-            onFocus={fieldFocus}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-            onBlur={blur}
-            className={`${inputClass} w-full flex-1 font-mono`}
-          />
-        </label>
-      ) : null}
-      {showField && !posting && draft === "" ? <p className="pr-1.5 text-[10px] leading-snug text-muted">{t("telegram.bot.aliasHint")}</p> : null}
       {(chat.bots?.length ?? 0) > 1 ? (
         <div className="flex flex-wrap gap-x-2 gap-y-1 pr-1.5 text-[10px] text-secondary">
           {chat.bots!.map(bot => {

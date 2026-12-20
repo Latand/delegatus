@@ -11,9 +11,9 @@ import { installActEnv } from "@/test-helpers/actEnv";
 import type { SettingsSub } from "./settings/openSettings";
 import { TelegramSectionView } from "./settings/TelegramSection";
 
-/* The chat row's posting switch (docs/design/telegram-bot-account.md,
-   Decision 8): one tap allows a chat, and a field's save on blur never
-   swallows the tap that caused the blur. */
+/* The chat page's posting switch (docs/design/telegram-bot-account.md,
+   Decision 8): one tap allows any chat, and no alias is ever asked for; the
+   server assigns one and the page shows it among its Details lines. */
 
 const dom = new Window();
 installActEnv();
@@ -54,7 +54,7 @@ function chat(overrides: Partial<TelegramBotChatView>): TelegramBotChatView {
 const CHATS = [
   chat({ alias: "team-reports", postAllowed: true, postable: true }),
   chat({ chatId: "700000303", title: "Person A", type: "private", seesAllMessages: true }),
-  /* A title with no latin letters suggests no alias. */
+  /* A title with no latin letters yields no slug: the server names it from its id. */
   chat({ chatId: "-1000000000505", title: "Реліз", type: "group" }),
 ];
 
@@ -115,8 +115,12 @@ const openChat = async (section: HTMLElement, chatId: string) => {
   await act(async () => section.querySelector<HTMLButtonElement>(`[data-telegram-chat-row="${chatId}"] [data-settings-row="link"]`)!.click());
 };
 const switchOf = (section: HTMLElement) => section.querySelector<HTMLButtonElement>("[data-telegram-chat-switch]")!;
-const fieldFor = (section: HTMLElement, title: string) =>
-  section.querySelector<HTMLInputElement>(`input[aria-label="Alias agents use: ${title}"]`);
+const pageInputs = (section: HTMLElement) => section.querySelectorAll("[data-telegram-chat-page] input");
+const detailsText = async (section: HTMLElement) => {
+  const toggle = section.querySelector<HTMLButtonElement>("[data-telegram-chat-page] [data-settings-details-toggle]")!;
+  if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => toggle.click());
+  return section.querySelector("[data-telegram-chat-page] [data-settings-details]")!.textContent ?? "";
+};
 const openFolders = async (section: HTMLElement) => {
   await act(async () => section.querySelector<HTMLButtonElement>('[data-telegram-folders-row] [data-settings-row="link"]')!.click());
 };
@@ -131,7 +135,7 @@ test("paired clone groups stay visible and allowlisted while the bot token is di
   expect(toggle).not.toBeNull();
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   await act(async () => toggle.click());
-  expect(saves).toEqual([["-1000000000101", "team-reports", true]]);
+  expect(saves).toEqual([["-1000000000101", "", true]]);
 });
 
 /* React's own onChange for the controlled field: order-independent across
@@ -142,61 +146,36 @@ async function type(input: HTMLInputElement | HTMLTextAreaElement, value: string
   await act(async () => props.onChange({ target: { value } }));
 }
 
-/* A tap on the switch after typing: pointerdown on the switch, the field's
-   blur toward it, then the click. */
-async function tapAfterTyping(input: HTMLInputElement, button: HTMLButtonElement): Promise<void> {
-  await act(async () => {
-    button.dispatchEvent(new dom.Event("pointerdown", { bubbles: true }) as unknown as Event);
-  });
-  await act(async () => {
-    input.dispatchEvent(new dom.FocusEvent("focusout", { bubbles: true, relatedTarget: button as never }) as unknown as Event);
-  });
-  await act(async () => button.click());
-}
-
-test("switching on a chat with no alias adopts the suggested one in a single save", async () => {
+test("switching on a chat with no alias is one save that leaves the alias to the server", async () => {
   const { saves, section } = await mount();
   await openChat(section, "700000303");
-  /* Off and suggestible: no field to fill. */
-  expect(fieldFor(section, "Person A")).toBeNull();
+  expect(pageInputs(section)).toHaveLength(0);
   const button = switchOf(section);
   expect(button.disabled).toBe(false);
   await act(async () => button.click());
-  expect(saves).toEqual([["700000303", "person-a", true]]);
+  expect(saves).toEqual([["700000303", "", true]]);
 });
 
-test("an alias typed for a chat that suggests none, then the switch, is one save that allows posting", async () => {
+test("a chat with a Cyrillic-only title turns posting on in one tap, with no alias field or hint on the page", async () => {
   const { saves, section } = await mount();
   await openChat(section, "-1000000000505");
-  const input = fieldFor(section, "Реліз")!;
+  const page = section.querySelector("[data-telegram-chat-page]")!;
+  expect(pageInputs(section)).toHaveLength(0);
+  expect(page.textContent).not.toContain("alias");
   const button = switchOf(section);
-  expect(button.disabled).toBe(true);
-  expect(section.textContent).toContain("Set an alias to allow posting");
-  await type(input, "Release");
   expect(button.disabled).toBe(false);
-  await tapAfterTyping(input, button);
-  expect(saves).toEqual([["-1000000000505", "release", true]]);
+  expect(button.getAttribute("aria-checked")).toBe("false");
+  await act(async () => button.click());
+  expect(saves).toEqual([["-1000000000505", "", true]]);
 });
 
-test("renaming an allowed chat and switching it off is one save carrying both", async () => {
+test("switching an allowed chat off is one save that keeps its alias", async () => {
   const { saves, section } = await mount();
   await openChat(section, "-1000000000101");
-  const input = fieldFor(section, "Team Reports")!;
-  expect(input.value).toBe("team-reports");
-  await type(input, "team-weekly");
-  await tapAfterTyping(input, switchOf(section));
-  expect(saves).toEqual([["-1000000000101", "team-weekly", false]]);
-});
-
-test("a rename that leaves the field for anywhere else saves on blur, still allowed", async () => {
-  const { saves, section } = await mount();
-  await openChat(section, "-1000000000101");
-  const input = fieldFor(section, "Team Reports")!;
-  await type(input, "team-weekly");
-  await act(async () => {
-    input.dispatchEvent(new dom.FocusEvent("focusout", { bubbles: true }) as unknown as Event);
-  });
-  expect(saves).toEqual([["-1000000000101", "team-weekly", true]]);
+  expect(pageInputs(section)).toHaveLength(0);
+  expect(await detailsText(section)).toContain("team-reports");
+  await act(async () => switchOf(section).click());
+  expect(saves).toEqual([["-1000000000101", "team-reports", false]]);
 });
 
 test("document folders: the default shows as a row, and adding a folder replaces it with the operator's list", async () => {
@@ -258,30 +237,45 @@ async function mountLive(documents: TelegramBotStatusPayload["documents"] = { ro
   };
 }
 
-test("a chat's posting switch flips at once, only that chat waits, a second tap sends nothing, and a refusal flips it back with the reason", async () => {
+test("a Cyrillic-titled chat's switch flips at once, only that chat waits, a second tap sends nothing, and the server's chat-id alias shows in Details", async () => {
   const live = await mountLive();
   try {
     await openChat(live.section, "-1000000000505");
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("false");
-    const field = fieldFor(live.section, "Реліз")!;
-    await type(field, "release");
-    await tapAfterTyping(field, switchOf(live.section));
+    await act(async () => switchOf(live.section).click());
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("true");
     expect(switchOf(live.section).disabled).toBe(true);
     await act(async () => switchOf(live.section).click());
-    expect(live.posts).toEqual([{ action: "chat", chatId: "-1000000000505", alias: "release", postAllowed: true }]);
+    expect(live.posts).toEqual([{ action: "chat", chatId: "-1000000000505", alias: "", postAllowed: true }]);
     /* Another chat's page does not wait. */
     await goBack(live.section);
     await openChat(live.section, "-1000000000101");
     expect(switchOf(live.section).disabled).toBe(false);
     await goBack(live.section);
     await openChat(live.section, "-1000000000505");
-    await live.answer(Response.json({ code: "alias_taken" }, { status: 409 }));
+    const stored = { ...DISCONNECTED_BOT_STATUS, connected: true, receiving: "polling" as const,
+      bot: { name: "Report Bot", username: "report_test_bot", canReadAllGroupMessages: false, canJoinGroups: true },
+      chats: CHATS.map((entry) => entry.chatId === "-1000000000505" ? { ...entry, alias: "chat-000505", postAllowed: true, postable: true } : entry),
+      documents: { roots: ["/fixture-home/handoff"], custom: false } };
+    await live.answer(Response.json({ bot: stored }));
+    expect(switchOf(live.section).getAttribute("aria-checked")).toBe("true");
+    expect(switchOf(live.section).disabled).toBe(false);
+    expect(await detailsText(live.section)).toContain("chat-000505");
+    expect(live.section.querySelector("[data-telegram-chat-test]")).not.toBeNull();
+    expect(live.posts).toHaveLength(1);
+  } finally { live.restore(); }
+});
+
+test("a refused switch flips back with the reason", async () => {
+  const live = await mountLive();
+  try {
+    await openChat(live.section, "-1000000000505");
+    await act(async () => switchOf(live.section).click());
+    expect(switchOf(live.section).getAttribute("aria-checked")).toBe("true");
+    await live.answer(Response.json({ code: "storage_unsafe" }, { status: 500 }));
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("false");
-    /* The field returns to the stored (empty) alias, so the switch waits for one again. */
-    expect(fieldFor(live.section, "Реліз")!.value).toBe("");
-    expect(fieldFor(live.section, "Реліз")!.disabled).toBe(false);
-    expect(live.section.textContent).toContain("Another chat already uses that alias.");
+    expect(switchOf(live.section).disabled).toBe(false);
+    expect(live.section.textContent).toContain(translate("en", "telegram.bot.err.storage_unsafe"));
   } finally { live.restore(); }
 });
 
@@ -376,17 +370,15 @@ for (const order of ["the other chat answers first", "the refusal answers first"
         return switchOf(section).getAttribute("aria-checked");
       };
       const checks = async () => [await checkedOn(TEAM), await checkedOn(RELEASE)];
-      /* Team Reports is switched off; Реліз gets an alias and is switched on. */
+      /* Team Reports is switched off; Реліз is switched on and the server names it. */
       await openChat(section, TEAM);
       await act(async () => switchOf(section).click());
       await goBack(section);
       await openChat(section, RELEASE);
-      const field = fieldFor(section, "Реліз")!;
-      await type(field, "release");
-      await tapAfterTyping(field, switchOf(section));
+      await act(async () => switchOf(section).click());
       expect(await checks()).toEqual(["false", "true"]);
       expect(posts.map((post) => post.chatId)).toEqual(["-1000000000101", "-1000000000505"]);
-      const releaseStored = { ...status, chats: status.chats.map((entry) => (entry.chatId === "-1000000000505" ? { ...entry, alias: "release", postAllowed: true, postable: true } : entry)) };
+      const releaseStored = { ...status, chats: status.chats.map((entry) => (entry.chatId === "-1000000000505" ? { ...entry, alias: "chat-000505", postAllowed: true, postable: true } : entry)) };
       if (order === "the other chat answers first") {
         await answer("-1000000000505", Response.json({ bot: releaseStored }));
         await answer("-1000000000101", Response.json({ code: "action_failed" }, { status: 500 }));
@@ -397,7 +389,7 @@ for (const order of ["the other chat answers first", "the refusal answers first"
         await answer("-1000000000505", Response.json({ bot: releaseStored }));
       }
       expect(await checks()).toEqual(["true", "true"]);
-      expect(fieldFor(section, "Реліз")!.value).toBe("release");
+      expect(await detailsText(section)).toContain("chat-000505");
       expect(posts).toHaveLength(2);
     } finally { globalThis.fetch = saved; }
   });
@@ -445,13 +437,14 @@ test("the bot page carries one time at rest, and the bot's popover adds the chec
   expect(page.textContent!.match(/\d\d:\d\d/g)?.length).toBe(1);
 });
 
-test("the chat page says what it knows above the alias, so no line under the field reads as its hint", async () => {
+test("the chat page carries no alias field: its known lines stand as before and the alias reads in Details", async () => {
   const { section } = await mount(undefined, { chats: [chat({ alias: "team-reports", postAllowed: true, readdToApply: true, lastPostAt: "2026-11-05T08:00:00.000Z", lastPostBy: { unidentified: true },
     lastDelivery: { at: "2026-11-05T08:00:00.000Z", state: "refused", refusals: [] } })] });
   await openChat(section, "-1000000000101");
-  const alias = section.querySelector("[data-telegram-chat-alias]")!.closest("[data-settings-row='field']")!;
-  expect(alias.nextElementSibling?.getAttribute("data-settings-row")).not.toBe("text");
+  expect(section.querySelector("[data-telegram-chat-page] [data-settings-row='field']")).toBeNull();
+  expect(pageInputs(section)).toHaveLength(0);
   expect(section.querySelector("[data-telegram-chat-page]")!.textContent).toContain(translate("en", "telegram.bot.readd"));
+  expect(await detailsText(section)).toContain(`${translate("en", "telegram.bot.aliasShort")}team-reports`);
 });
 
 for (const posting of [true, false]) test(`reports refused in a chat whose posting is ${posting ? "on" : "off"} advise the real action`, async () => {

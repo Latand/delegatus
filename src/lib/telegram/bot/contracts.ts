@@ -71,8 +71,6 @@ export const TELEGRAM_BOT_ERROR_TEXT = Object.freeze({
   timed_out: "Telegram did not answer in time",
   telegram_failed: "Telegram failed to handle the request",
   storage_unsafe: "The Telegram store is unsafe",
-  intake_not_owner_group: "The paired owner is not a member of that group",
-  intake_unavailable: "Owner group history is unavailable",
   secret_order_refused: "Only the operator or a current seat may send an operator-ordered secret",
   secret_order_chat_refused: "An operator-ordered secret goes only to the paired owner's private chat",
 });
@@ -227,9 +225,6 @@ export type TelegramBotChatView = {
       reports, by their name in report headers; `refused` when agents may not
       post in it now, so those reports reach the log only. Absent when none. */
   reports?: { name: string; refused?: true }[];
-  /** Groups only: whether what a paired clone sees here is stored, when it
-      was last read and the last refusal's reason code. */
-  intake?: { enabled: boolean; lastReadAt: string | null; reason: string | null };
 };
 
 export type TelegramBotIdentity = {

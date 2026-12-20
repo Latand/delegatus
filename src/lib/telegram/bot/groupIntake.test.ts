@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ import type { OwnerHistoryPage } from "@/lib/externalRelay/protocol";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
 
 import { GroupIntake, REQUEST_SPACING_MS, SWEEP_BUDGET, SWEEP_EVERY_MS, TAIL_EVERY_MS, type GroupIntakePorts, type GroupIntakeStep } from "./groupIntake";
-import { TelegramBotStore } from "./store";
+import { GROUP_INTAKE_RETIRED, TelegramBotStore } from "./store";
 
 const CHAT = "-1001234567890";
 const START = Date.parse("2026-12-16T07:00:00Z");
@@ -79,6 +80,38 @@ test("a group whose switch is off, or was never switched on, is never read", asy
   expect(steps.every((step) => step.kind === "idle")).toBe(true);
   expect(reads).toEqual([]);
   expect(rows()).toEqual([]);
+});
+
+test("a store from before the switch was retired opens with every group switched off, once, keeping what was stored", async () => {
+  const OTHER = "-1009876543210";
+  store.recordLookedUpChat({ id: Number(OTHER), type: "supergroup", title: "Second group" }, null, new Date(START));
+  store.setGroupIntakeEnabled(CHAT, true);
+  answer = () => page([wire(40, "2026-12-16T06:00:00Z", "Synthetic text forty")]);
+  await run(new GroupIntake(ports()), 1);
+  expect(store.groupIntake(CHAT)).toMatchObject({ enabled: true, cursor: 40 });
+  store.setGroupIntakeEnabled(OTHER, false);
+  store.setGroupIntakePacing({ notBefore: 0, strikes: 0, sweepRequests: [], lastRequestAt: START });
+  /* What an older release left: no marker, a group still on. */
+  store.close();
+  const raw = new Database(file);
+  raw.query("DELETE FROM settings WHERE key = ?1").run(GROUP_INTAKE_RETIRED);
+  const pacingBefore = raw.query<{ value: string }, [string]>("SELECT value FROM settings WHERE key = ?1").get("group_intake_pacing")!.value;
+  raw.close();
+  store = new TelegramBotStore(file);
+  expect(store.groupIntake(CHAT)).toMatchObject({ enabled: false, cursor: 40, sweep: null });
+  expect(store.groupIntake(OTHER)).toMatchObject({ enabled: false });
+  expect(rows()).toEqual([{ messageId: 40, direction: "in", text: "Synthetic text forty", editedAt: null, replyToMessageId: null }]);
+  const check = new Database(file, { readonly: true });
+  expect(check.query<{ value: string }, [string]>("SELECT value FROM settings WHERE key = ?1").get("group_intake_pacing")!.value).toBe(pacingBefore);
+  check.close();
+  reads = [];
+  const steps = await run(new GroupIntake(ports()), 3);
+  expect(steps.every((step) => step.kind === "idle")).toBe(true);
+  expect(reads).toEqual([]);
+  /* Once: a later open leaves the switch where the store has it. */
+  store.setGroupIntakeEnabled(CHAT, true);
+  reopen();
+  expect(store.groupIntake(CHAT)?.enabled).toBe(true);
 });
 
 test("a page that comes back after the switch went off stores nothing", async () => {
