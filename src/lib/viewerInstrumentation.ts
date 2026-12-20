@@ -115,6 +115,10 @@ interface CurrentReleaseControllerLoaders {
       is switched off. Optional so a test supplies only what it exercises;
       production always passes it. */
   loadHeldDeliveryDrain?: () => Promise<{ startHeldDeliveryDrain: () => Promise<unknown> }>;
+  /** The account quota observer alone, started when automatic account
+      migration is switched off: the switch stops switching, never the
+      per-account usage readings. Optional for the same reason. */
+  loadAccountQuotaObserver?: () => Promise<{ startAccountQuotaObserver: () => void }>;
   /** Optional so a test can supply the two controllers it exercises and get
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
@@ -489,6 +493,7 @@ export async function startCurrentReleaseControllers(
     loadFlowPipelineController: () => import("@/lib/pipelines/controller"),
     loadAccountMigrationController: () => import("@/lib/accounts/migration/controller"),
     loadHeldDeliveryDrain: () => import("@/lib/accounts/migration/heldDeliveryDrain"),
+    loadAccountQuotaObserver: () => import("@/lib/accounts/migration/controller"),
     loadTelegramReportScheduler: () => import("@/lib/telegram/reportRunner"),
     loadTelegramBotPoller: () => import("@/lib/telegram/bot/service"),
     loadExternalRelayPollers: () => import("@/lib/externalRelay/poller"),
@@ -764,6 +769,17 @@ export async function startCurrentReleaseControllers(
        behind it until each was fenced (2026-12-16). */
     const drain = await loaded(loaders.loadHeldDeliveryDrain?.());
     if (drain) scheduleAccountMigrationController(async () => { await drain.startHeldDeliveryDrain(); }, accountControllerDelayMs(env));
+    /* Nor may it take the usage readings. The quota sidecar was the only
+       thing that read every account on a cadence; with the switch on from
+       2026-12-15 only the account the footer read kept a fresh reading, and
+       when that one stopped answering every Claude account went stale.
+       A harness that wants no provider probes at all says so separately. */
+    if (env.LLV_ACCOUNT_QUOTA_DISABLED !== "1") try {
+      const observer = await loaded(loaders.loadAccountQuotaObserver?.());
+      if (observer) scheduleAccountMigrationController(async () => { observer.startAccountQuotaObserver(); }, accountControllerDelayMs(env));
+    } catch (error) {
+      console.error("[account quota] observer start failed", error instanceof Error ? error.name : "unknown");
+    }
     return;
   }
   const { startAccountMigrationController } = await loaded(loaders.loadAccountMigrationController());

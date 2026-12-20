@@ -1339,7 +1339,7 @@ let lastQuestionRun = "owner-request";
 const ownerEntry = { id: "earlier-switch-target", kind: "paired-owner" as const, tier: "owner" as const, project: null, label: "Paired owner" };
 /** A live owner turn in `chat` whose handoff the binding refuses for its missing project. */
 async function refusedForProject(sender: ReturnType<typeof actor>, chat = questionChat,
-  { requestId = "owner-request", work = questionWork, context = questionContext }: { requestId?: string; work?: string; context?: string } = {}) {
+  { requestId = "owner-request", work = questionWork, context = questionContext, project, code = "project_required" }: { requestId?: string; work?: string; context?: string; project?: string; code?: string } = {}) {
   for (const prior of new Set(["owner-request", lastQuestionRun, requestId])) dropRun(prior);
   lastQuestionRun = requestId;
   ownerRun(sender, true, true, requestId);
@@ -1350,8 +1350,8 @@ async function refusedForProject(sender: ReturnType<typeof actor>, chat = questi
       { id: "mention", text: "@relay_bot", reply_to: "work", author: { key: "u1" } },
     ] } } } }));
   const service = toolsFor(sender).service;
-  const refusal = await service.callTool("send_message_to_orchestrator", { clientRequestId: `refused-for-project-${requestId}`, text: context });
-  expect(refusal).toMatchObject({ ok: false, code: "project_required" });
+  const refusal = await service.callTool("send_message_to_orchestrator", { clientRequestId: `refused-for-project-${requestId}`, text: context, ...(project ? { project } : {}) });
+  expect(refusal).toMatchObject({ ok: false, code });
   return refusal as { ok: false; code: string; error: string };
 }
 const caps = { rich: false, plainMax: 1000 };
@@ -1893,6 +1893,43 @@ test("an owner relay names a project in Cyrillic, and a guessable name stays a q
   expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "spoken-twins", project: "Атлас", text: "Please fix the totals." }))
     .toMatchObject({ ok: false, code: "ambiguous_project" });
   expect(delivered).toHaveLength(1);
+});
+
+test("a name shared with an unseated project hands over to the seat; several seats leave a question that lists them", async () => {
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  const { projectQuestionFor, projectQuestionText, visibleQuestionCandidates } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  expect(persistProjectAliases([
+    { source: "project-a", target: "project-a", displayName: "Twin Board" },
+    { source: "project-b", target: "project-b", displayName: "Twin Board" },
+    { source: "project-c", target: "project-c", displayName: "Twin Board" },
+  ])).toBe(true);
+  const plain = actor(); const first = actor("project-a"); ownerRun(plain);
+  // One seat among the namesakes receives the request.
+  expect(await toolsFor(plain).service.callTool("send_message_to_orchestrator", { clientRequestId: "twin-unique", project: "Twin Board", text: "Fix the totals." }))
+    .toMatchObject({ ok: true, conversationId: first.id });
+  expect(delivered).toHaveLength(1);
+  // A second seat makes the name a question that names both, with what tells them apart.
+  const sender = actor(undefined, "builder", "claude", true); actor("project-b");
+  const refusal = await refusedForProject(sender, questionChat, { requestId: "twin-two", project: "Twin Board", code: "ambiguous_project" });
+  expect(refusal.error).toContain("Twin Board (project-a) [seat]");
+  expect(refusal.error).toContain("Twin Board (project-b) [seat]");
+  const relay = readRelayStore().relays[0]!;
+  const asked = (type: "private" | "group", guest: boolean, shown: string) => {
+    const wire = questionWire("twin-two", [{ id: "twin-trigger", text: shown, reply_to: null }], "twin-trigger", { guest, type });
+    const question = projectQuestionFor(relay.id, wire)!;
+    expect(question).not.toBeNull();
+    return { question, wire };
+  };
+  const privateChat = asked("private", false, "hello");
+  expect(projectQuestionText(privateChat.question, "en", visibleQuestionCandidates(privateChat.wire, privateChat.question)))
+    .toContain("Projects: Twin Board [seat], Twin Board [seat].");
+  // A guest chat that never wrote the label hears no project; one that did hears the label without folders.
+  const quiet = asked("group", true, "hello");
+  expect(visibleQuestionCandidates(quiet.wire, quiet.question)).toEqual([]);
+  expect(projectQuestionText(quiet.question, "en", [])).not.toContain("Twin Board");
+  const named = asked("group", true, "Twin Board please");
+  expect(visibleQuestionCandidates(named.wire, named.question)).toEqual(["Twin Board [seat]", "Twin Board [seat]"]);
 });
 
 test("a target's project receives an unnamed handoff and a named project overrides it", async () => {
