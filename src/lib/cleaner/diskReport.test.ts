@@ -127,3 +127,71 @@ test.each([false, true])("late release recovery redelivers the original pass onc
   await reconcileDiskCleanerReport(id);
   expect(await diskCleanerSignals(project)).toEqual([]);
 });
+
+function cleanerOutcome(id: string, changes: Partial<NonNullable<DiskCleanerPass["finished"]>> = {}): DiskCleanerPass {
+  return {
+    id, project: "repo-cleaner-outcomes", mode: "on", episode: null, startedAt: 1, before: [],
+    finished: {
+      at: 2, after: [], pressureLevels: { data: "ok" }, removedCount: 0,
+      removed: { "attempt-temp": 0, release: 0, evidence: 0 }, errors: 0, uncertain: 0,
+      incomplete: true, kept: [{ path: "fixture/scratch", reason: "owner unknown", bytes: 42 }],
+      retained: { fingerprint: "held", stamp: "first", retryAt: 900002 }, ...changes,
+    },
+  };
+}
+
+function outcomeQueue() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cleaner-outcomes-")); roots.push(root);
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const seat = { conversationId: "outcome-seat", seatEpoch: 1 };
+  const lookup = (shown: string[] = []) => diskCleanerSignals("repo-cleaner-outcomes", shown, seat);
+  return { lookup, seat };
+}
+
+test("idle Cleaner retries never wake the seat and old pending idle reports drain", async () => {
+  const { lookup } = outcomeQueue();
+  const idle = cleanerOutcome("idle");
+  await recordDiskCleanerReport(idle);
+  const archive = diskCleanerReportsFile();
+  fs.writeFileSync(`${archive}.pending`, JSON.stringify([idle]));
+  expect(await lookup()).toEqual([]);
+  await recordDiskCleanerReport(cleanerOutcome("retry"));
+  expect(await lookup()).toEqual([]);
+  expect(JSON.parse(fs.readFileSync(`${archive}.pending`, "utf8"))).toEqual([]);
+  expect(JSON.parse(fs.readFileSync(archive, "utf8"))).toHaveLength(2);
+});
+
+test("unchanged retained pressure wakes once across retries before and after delivery", async () => {
+  const { lookup, seat } = outcomeQueue();
+  const pressureLevels = { data: "ok", scratch: "warning" } as const;
+  await recordDiskCleanerReport(cleanerOutcome("warning", { pressureLevels }));
+  const [first] = await lookup();
+  expect(first).toBeDefined();
+  const receipt = seatTickSignalVersion(first!, seat);
+  await recordDiskCleanerReport(cleanerOutcome("retry", { pressureLevels,
+    retained: { fingerprint: "held", stamp: "later", retryAt: 1800002 } }));
+  expect(await lookup()).toEqual([first!]);
+  expect(await lookup([receipt])).toEqual([]);
+  await recordDiskCleanerReport(cleanerOutcome("later", { pressureLevels }));
+  expect(await lookup([receipt])).toEqual([]);
+  await recordDiskCleanerReport(cleanerOutcome("changed", { pressureLevels,
+    retained: { fingerprint: "other", stamp: "changed", retryAt: 2700002 } }));
+  expect(await lookup([receipt])).toHaveLength(1);
+});
+
+test("removal, legacy bytes, errors and pressure escalation each survive until delivery", async () => {
+  const { lookup, seat } = outcomeQueue();
+  for (const pass of [
+    cleanerOutcome("count", { removedCount: 1 }),
+    cleanerOutcome("bytes", { removedCount: undefined, removed: { "attempt-temp": 0, release: 4, evidence: 0 } }),
+    cleanerOutcome("error", { errors: 1 }),
+    cleanerOutcome("warning", { pressureLevels: { data: "warning" } }),
+    cleanerOutcome("critical", { pressureLevels: { data: "critical" } }),
+  ]) {
+    await recordDiskCleanerReport(pass);
+    const signals = await lookup();
+    expect(signals).toHaveLength(1);
+    expect(await lookup([seatTickSignalVersion(signals[0]!, seat)])).toEqual([]);
+    expect(await lookup()).toEqual([]);
+  }
+});
