@@ -260,6 +260,7 @@ import { completedFileScan, lastScannedFiles, lastScannedProjectCatalog, type Fi
 import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
+import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
 import { changedMappingRows, type RoleMappingAuditRow, roleLaunchChoices, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
@@ -6625,6 +6626,7 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
     clientRequestId: requestId(args),
     chat: required(args, "chat"),
     document: args.document,
+    ...(args.operatorOrder !== undefined ? { operatorOrder: args.operatorOrder } : {}),
     ...(args.format === "html" || args.format === "plain" ? { format: args.format } : {}),
     ...(typeof args.replyToMessageId === "number" ? { replyToMessageId: args.replyToMessageId } : {}),
     ...(typeof args.topicId === "number" ? { topicId: args.topicId } : {}),
@@ -7784,7 +7786,10 @@ async function resources(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
     procCount: sessions.reduce((sum, row) => sum + row.procCount, 0),
   };
   const summaryPayload = Object.fromEntries(Object.entries(payload).filter(([key]) => key !== "sessions"));
-  return redactPayload({ ...summaryPayload,
+  /* Read per call, outside the session cache: a few sysfs files, and an
+     operator's override applies on the next read (docs/thermal-policy.md). */
+  const thermal = thermalPolicySection();
+  return redactPayload({ ...summaryPayload, thermal,
     ...(fullAnswer(args) ? { sessions } : { sessionSummary }), freshness: {
     requestedAt, capturedAt, capturedAtScope: "system", ageMs: Number.isFinite(capturedMs) ? Math.max(0, Date.now() - capturedMs) : null,
     sessionsCapturedAt,
