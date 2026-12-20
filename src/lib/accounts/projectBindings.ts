@@ -589,6 +589,11 @@ export function projectAccountRefusalDetail(
   engine: BindingEngine | "antigravity",
   project: string,
 ): string {
+  /* Status first, then its reason: the parked stage's line reads as the state
+     it is in, and what ends it. */
+  if (resolution.kind === "inactive") {
+    return `account hidden: ${engine} account ${resolution.accountId} is hidden by the operator; reassign the stage or show the account again`;
+  }
   const allowed = resolution.allowedAccountIds.length
     ? `allowed ${engine} accounts: ${resolution.allowedAccountIds.join(", ")}`
     : `project ${project} allows no ${engine} account`;
