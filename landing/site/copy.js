@@ -264,6 +264,13 @@
       "faq.q6": "What does it cost?",
       "faq.a6": "Delegatus is free and open source under the MIT license. The agents run on your own Claude, Codex and Copilot accounts, within the plans you already have.",
       "foot.changelog": "Changelog",
+      "app.lead": "Prefer an app? On its first launch it installs Bun and Delegatus for your user and opens the setup guide.",
+      "app.downloads": "Download the app",
+      "app.mac": "Download for macOS\u00a0(.dmg)",
+      "app.macNeeds": "macOS 13 or later, on Apple silicon or\u00a0Intel",
+      "app.deb": "Download for Debian/Ubuntu\u00a0(.deb)",
+      "app.debNeeds": "Ubuntu 24.04 or 26.04, Debian 13, on amd64 or\u00a0arm64",
+      "app.firstOpen": "How to open it the first time",
     },
     uk: {
       "nav.skip": "Перейти до змісту",
@@ -443,6 +450,13 @@
       "faq.q6": "Скільки це коштує?",
       "faq.a6": "Delegatus безкоштовний, з відкритим кодом під ліцензією MIT. Агенти працюють під твоїми власними акаунтами Claude, Codex і Copilot, у межах планів, які в тебе вже є.",
       "foot.changelog": "Журнал змін",
+      "app.lead": "Хочеш застосунок? Під час першого запуску він встановить Bun і Delegatus для твого користувача й відкриє посібник із налаштування.",
+      "app.downloads": "Завантажити застосунок",
+      "app.mac": "Завантажити для macOS\u00a0(.dmg)",
+      "app.macNeeds": "macOS 13 або новіша, на Apple silicon чи\u00a0Intel",
+      "app.deb": "Завантажити для Debian/Ubuntu\u00a0(.deb)",
+      "app.debNeeds": "Ubuntu 24.04 або 26.04, Debian 13, на amd64 чи\u00a0arm64",
+      "app.firstOpen": "Як відкрити вперше",
     },
   };
 

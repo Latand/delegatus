@@ -267,3 +267,33 @@ function compilerShim(root: string, body: string): string {
   writeFileSync(file, `#!/bin/sh\n${body}`); chmodSync(file, 0o755);
   return `${bin}:${process.env.PATH}`;
 }
+
+test("selected main-only carry ends when the next main excludes a member", async () => {
+  const f = landingFixture();
+  f.addPr(12, "first.txt", "first");
+  const head = f.addPr(13, "second.txt", "second");
+  f.evidence();
+  await f.batch.select();
+  await f.batch.build("--selected");
+  const initial = await f.batch.gate();
+  f.seed("other.txt", "other");
+  let carried = false;
+  const gh = async (args: string[]) => {
+    if (args[1] === "create") {
+      carried = f.batch.read().gated?.carried?.length === 1;
+      f.seed("second.txt", "conflict");
+    }
+    return f.batch.gh(args);
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("Missing integration");
+  expect(carried).toBeTrue();
+  expect(f.batch.read().gated).toBeNull();
+  expect(f.batch.read().validationHistory?.at(-1)?.tip).toBe(initial.tip);
+  writeFileSync(join(f.root, "merge-batch-handoffs.json"), JSON.stringify([{ number: 13, head, action: "integration", laneId: "successor" }]));
+  await expect(restartBatch(f).land()).rejects.toThrow("gate --local");
+  await restartBatch(f).gate();
+  const landed = await restartBatch(f).land();
+  expect(f.commands.filter(args => args.includes("tsc"))).toHaveLength(2);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "deferred"]);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+}, 30_000);

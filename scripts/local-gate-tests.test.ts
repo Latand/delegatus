@@ -81,6 +81,13 @@ test("complete JUnit assertions match by registration while retaining failure di
   expect(observedJUnitFailures(report("Error", "before timeout", 9).replace("</testsuites>", ""), "example.test.ts", "/checkout", "full")).toHaveLength(1);
 });
 
+test("hosted Bun JUnit properties are metadata and preserve complete assertion totals", () => {
+  const report = '<testsuites tests="1" failures="0"><testsuite name="hosted" tests="1"><properties><property name="bunVersion" value="1.4.0"/><property name="githubActions" value="true"/></properties><testcase classname="suite" name="hosted case" file="example.test.ts" /></testsuite></testsuites>';
+  const parsed = parseReport(report, "", "example.test.ts", "/checkout");
+  expect(parsed.passed.map(site => site.name)).toEqual(["hosted case"]);
+  expect(parsed.failures).toEqual([]);
+});
+
 test("runner abort identity retains status and diagnostic values while ignoring passing-case timings", () => {
   expect(runnerAbortIdentity("✓ prior passing test [130ms]\nError: inherited invariant", 2))
     .toBe(runnerAbortIdentity("✓ prior passing test [40ms]\nError: inherited invariant", 2));

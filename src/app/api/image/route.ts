@@ -1,5 +1,6 @@
 import { workspaceRoute, requestWorkspaceScope, workspaceDenied } from "@/lib/team/workspaceRoute";
 import { projectForCwd } from "@/lib/scanner/describe";
+import { taskFileProject } from "@/lib/taskAlbum/fileGrant";
 import type { promises as fsp } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -79,7 +80,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ApiError> | 
     const workspace = requestWorkspaceScope(req);
     /* A kept copy belongs to the project its picture lay in. */
     const kept = keptPictureProject(requested, abs);
-    if (workspace && !workspace.canReadFile(kept === undefined ? projectForCwd(path.dirname(real)) : kept)) return workspaceDenied();
+    const folderProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
+    /* A member also reads a picture the named task shows. */
+    if (workspace && !workspace.canReadFile(folderProject)
+      && !await taskFileProject(workspace, req.nextUrl.searchParams.get("taskId"), requested, undefined, req.nextUrl.searchParams.get("from"))) return workspaceDenied();
     handle = await openAdmitted(real);
     if (!(await handle.stat()).isFile()) return NextResponse.json({ error: "not a file" }, { status: 404 });
     data = await handle.readFile();

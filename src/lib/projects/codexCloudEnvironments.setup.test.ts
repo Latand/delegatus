@@ -75,6 +75,71 @@ test("creation sends the derived setup and approves its exact draft", async () =
   expect(f.backend.calls.some(call => call.path.endsWith("approve/complete"))).toBe(true);
 });
 
+test("a completion refusal after promotion publishes readiness without another approval", async () => {
+  const setupFiles = { ".bun-version": "1.4.0", "bun.lock": "" };
+  const f = fixture({ create: true, setupFiles });
+  const configId = "asenvcfg_account-a";
+  const fetch = f.backend.dependencies.fetch;
+  f.backend.dependencies.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (!new URL(url).pathname.endsWith("/approve/complete") || !response.ok) return response;
+    await response.body?.cancel();
+    const config = f.backend.configs.get(configId)!;
+    delete config.draft;
+    delete config.environment_id;
+    return Response.json({}, { status: 400 });
+  };
+
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId: configId });
+  expect(f.backend.configs.get(configId)).toMatchObject({
+    version_revision: 2, install_script: deriveRepositorySetup(setupFiles).installScript,
+  });
+  expect(f.backend.configs.get(configId)!.draft).toBeUndefined();
+  expect(await restart(f)).toMatchObject({ state: "ready", environmentId: configId });
+  expect(f.backend.calls.filter(call => call.path.endsWith("/approve/begin"))).toHaveLength(1);
+  expect(f.backend.calls.filter(call => call.path.endsWith("/approve/complete"))).toHaveLength(1);
+});
+
+for (const missing of ["ready revision", "requested script", "matching repository", "readable configuration"] as const)
+  test(`a completion refusal without a ${missing} retains the approval retry`, async () => {
+    const f = fixture(missing === "requested script" ? { installScript: "" } : { create: true });
+    const fetch = f.backend.dependencies.fetch;
+    let refused = false;
+    f.backend.dependencies.fetch = async (url, init) => {
+      const pathname = new URL(url).pathname;
+      if (pathname.endsWith("/approve/complete")) {
+        refused = true;
+        return Response.json({}, { status: 400 });
+      }
+      if (refused && pathname === "/v1/environment-configs/asenvcfg_account-a") {
+        if (missing === "readable configuration") return Response.json({}, { status: 404 });
+        if (missing === "matching repository") {
+          const response = await fetch(url, init);
+          const config = await response.json();
+          return Response.json({ ...config, latest_ready_version_id: config.version_id,
+            repositories: [{ repository_id: "repo-other", ref: "main" }] });
+        }
+      }
+      return fetch(url, init);
+    };
+
+    const retryAt = f.input.now() + 2000;
+    const result = await f.prepare();
+    expect(result).toMatchObject({ state: "unavailable", reason: expect.stringContaining("setup_uncertain") });
+    expect(readCloudEnvironmentBindings(f.input.project).bindings[0]).toMatchObject({
+      state: "unavailable", code: "setup_uncertain", retries: 1, retryAt,
+    });
+    const callCount = f.backend.calls.length;
+    expect(await f.prepare()).toEqual(result);
+    expect(f.backend.calls).toHaveLength(callCount);
+    f.advance(2000);
+    expect(await restart(f)).toMatchObject({ state: "ready" });
+    expect(f.backend.calls.filter(call => call.path.endsWith("/approve/begin"))).toHaveLength(1);
+    const completions = f.backend.calls.filter(call => call.path.endsWith("/approve/complete"));
+    expect(completions).toHaveLength(1);
+    expect(completions[0]!.body.operation_id).toBe("operation-fixture-0");
+  });
+
 test("an existing ready environment with no setup is repaired through one draft and approval", async () => {
   const f = fixture({ installScript: "" });
   expect(await f.prepare()).toMatchObject({ state: "ready", environmentId: "asenvcfg_account-a" });

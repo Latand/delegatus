@@ -1,5 +1,7 @@
 import type { FileCatalogScan, FileScanOptions } from "@/lib/scanner";
 
+import { fileScanPaused, runFileScanPass, type ScanMetrics, type ScanTrigger } from "./fileScanPass";
+import { FileScanIncompleteError } from "./incompleteScan";
 import { collectFileScanInWorker, fileScanWorkerEnabled, fileScanWorkerLaunch } from "./fileScanWorker";
 
 /**
@@ -20,6 +22,7 @@ import { collectFileScanInWorker, fileScanWorkerEnabled, fileScanWorkerLaunch } 
  */
 
 export interface FileScanIntent {
+  trigger?: ScanTrigger;
   /** Durable lineage/state persistence must run inside the scan. */
   persist?: boolean;
   /** Process and pane observations must refresh before hydration. */
@@ -48,10 +51,11 @@ interface ResolvedScanIntent {
   fresh: boolean;
 }
 
-export type CoordinatedScanRunner = (intent: ResolvedScanIntent, signal: AbortSignal) => Promise<FileCatalogScan>;
+export type CoordinatedScanRunner = (intent: ResolvedScanIntent, signal: AbortSignal, metrics: ScanMetrics) => Promise<FileCatalogScan>;
 
 interface ScanGeneration {
   generation: number;
+  trigger: ScanTrigger;
   intent: ResolvedScanIntent;
   /** An exclusive generation's snapshot carries private scope (a pin overlay);
       joiners must never adopt it as the shared catalog. */
@@ -95,6 +99,7 @@ export function runFileCatalogScan(
   intent: ResolvedScanIntent,
   options: Omit<FileScanOptions, "persist" | "fresh"> = {},
   signal: AbortSignal = new AbortController().signal,
+  metrics?: ScanMetrics,
 ): Promise<FileCatalogScan> {
   const scanOptions: FileScanOptions = {
     ...options,
@@ -121,10 +126,10 @@ export function runFileCatalogScan(
      the whole difference between a read that answers and one that cannot. */
   if (fileScanWorkerLaunch() === null) return inProcess();
   const { onResourceSnapshot, ...serializable } = scanOptions;
-  return collectFileScanInWorker(serializable, onResourceSnapshot, { signal });
+  return collectFileScanInWorker(serializable, onResourceSnapshot, { signal, metrics });
 }
 
-const defaultRunner: CoordinatedScanRunner = (intent, signal) => runFileCatalogScan(intent, {}, signal);
+const defaultRunner: CoordinatedScanRunner = (intent, signal, metrics) => runFileCatalogScan(intent, {}, signal, metrics);
 
 function abortError(reason?: unknown): Error {
   if (reason instanceof Error && reason.name === "AbortError") return reason;
@@ -135,6 +140,7 @@ function generationFor(
   intent: ResolvedScanIntent,
   runner: CoordinatedScanRunner,
   exclusive: boolean,
+  trigger: ScanTrigger,
   onStart?: () => void,
 ): ScanGeneration {
   let resolve!: (snapshot: FileCatalogScan) => void;
@@ -148,6 +154,7 @@ function generationFor(
   void promise.catch(() => undefined);
   return {
     generation: 0,
+    trigger,
     intent,
     runner,
     exclusive,
@@ -171,13 +178,9 @@ function startGeneration(
   pending.started = true;
   state.inflight = pending;
   for (const onStart of pending.startCallbacks) onStart();
-  let scan: Promise<FileCatalogScan>;
-  try {
-    scan = Promise.resolve(pending.runner(pending.intent, pending.controller.signal));
-  } catch (error) {
-    scan = Promise.reject(error);
-  }
-  void scan.then(
+  const signal = pending.controller.signal;
+  void runFileScanPass(pending.generation, pending.trigger, signal,
+    metrics => pending.runner(pending.intent, signal, metrics)).then(
     (snapshot) => {
       pending.settled = true;
       pending.resolve(snapshot);
@@ -187,9 +190,9 @@ function startGeneration(
       pending.reject(error);
     },
   ).finally(() => {
-      if (state.inflight === pending) state.inflight = undefined;
-      scheduleStart(state);
-    });
+    if (state.inflight === pending) state.inflight = undefined;
+    scheduleStart(state);
+  });
   return pending;
 }
 
@@ -204,6 +207,15 @@ function scheduleStart(state: CoordinatorState): void {
     if (state.inflight) return;
     const pending = state.queue.shift();
     if (!pending) return;
+    // A previous generation can fail after a fence or pin was queued.
+    // Refuse the queue before any onStart callback or worker launch.
+    if (fileScanPaused()) {
+      for (const held of [pending, ...state.queue.splice(0)]) {
+        held.settled = true;
+        held.reject(new FileScanIncompleteError());
+      }
+      return;
+    }
     startGeneration(state, pending);
   });
 }
@@ -213,6 +225,7 @@ function enqueue(
   intent: ResolvedScanIntent,
   runner: CoordinatedScanRunner,
   exclusive: boolean,
+  trigger: ScanTrigger,
   onStart?: () => void,
 ): ScanGeneration {
   if (!exclusive) {
@@ -230,7 +243,7 @@ function enqueue(
       return shared;
     }
   }
-  const pending = generationFor(intent, runner, exclusive, onStart);
+  const pending = generationFor(intent, runner, exclusive, trigger, onStart);
   state.queue.push(pending);
   scheduleStart(state);
   return pending;
@@ -300,12 +313,13 @@ export async function coordinatedFileScan(
   const inflight = state.inflight;
   const generation = !exclusive
     && inflight
+    && !inflight.settled
     && !inflight.controller.signal.aborted
     && !inflight.exclusive
     && intent.join !== false
     && covers(inflight.intent, wanted)
     ? inflight
-    : enqueue(state, wanted, runner, exclusive, intent.onStart);
+    : enqueue(state, wanted, runner, exclusive, intent.trigger ?? "controller", intent.onStart);
   return subscribe(state, generation, intent.signal);
 }
 
