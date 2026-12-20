@@ -31406,6 +31406,46 @@ describe("passive task status note", () => {
   }, 120_000);
 });
 
+describe("a stage parked on a hidden account", () => {
+  /* `?scenario=account-hidden`: a lane whose build stage names an account the operator hid. The card leads with the
+     engine's status-first note, whole within its two lines, at 1440 and on the phone at 390, in en and uk, light and dark.
+     Frames go to `$LLV_EVIDENCE_DIR/account-hidden-parked` (or `.artifacts/`). */
+  browserTest("the parked card leads with «Account hidden — reassign the stage» on desktop and phone", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "account-hidden-parked");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const cases: Record<string, unknown>[] = [];
+    try {
+      for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of [1440, 390]) {
+        const phone = width === 390;
+        const key = `${locale}-${scheme}-${width}`;
+        const expected = parkedTaskNote("", locale, false, { kind: "account-inactive" });
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=account-hidden`, { width, height: 844 }, scheme, locale, "reduce", phone);
+        try {
+          if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          const selector = phone ? '[data-phone-card="task:t-account-hidden"]' : card("t-account-hidden");
+          const surface = page.locator(selector);
+          await surface.waitFor();
+          await surface.scrollIntoViewIfNeeded();
+          const note = surface.locator('[data-task-note="compact"] [data-task-note-text]');
+          const text = (await note.textContent())?.trim();
+          if (text !== expected) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
+          const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
+          if (geometry.fullHeight > geometry.height + 1) failures.push(`${key}: the note is cut (${geometry.fullHeight} of ${geometry.height})`);
+          if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) failures.push(`${key}: the page scrolls sideways`);
+          if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
+          await page.screenshot({ path: path.join(out, `${key}.png`) });
+          cases.push({ locale, scheme, width, text, geometry });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "rendered.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", scenario: "account-hidden", cases, failures }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 240_000);
+});
+
 describe("a task card folds the conversations outside this board into one line of its Past attempts (#2459)", () => {
   /* The `elsewhere-wall` scenario: a finished task whose lanes left nine past
      attempts and whose agents linked two dozen more conversations by
