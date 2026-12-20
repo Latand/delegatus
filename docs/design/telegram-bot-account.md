@@ -504,6 +504,36 @@ Reusing the request ID after a successful send returns its receipt. A legacy
 receipt containing the retired confirmation prompt returns an uncertain outcome
 and directs the caller to inspect the destination before starting a new send.
 
+#### A secret the operator ordered
+
+The operator may order a secret delivered to them as a file. The order once
+met `document_secret` on every path, so `telegram_bot_send_document` takes an
+optional `operatorOrder` `{quote, via}`: the quoted order (which may not itself
+carry a secret) and whether it reached the caller directly or through the owner
+relay. Three server-side checks hold the path narrow:
+
+- The agent route binds the order to the caller's verified identity
+  (`src/lib/telegram/bot/secretOrder.ts`): the operator's browser session or
+  operator token, the operator's own spawn capability or root session, or a
+  project's current seat. These are the identities the relay clone tools
+  accept. A worker, a stage or a member-bound conversation answers
+  `secret_order_refused`, and a sender named in the arguments is ignored.
+- The service sends only to the paired owner's private chat, the chat the
+  current relay pairing names for owner reviews. It checks this at admission
+  and again before the file leaves. A group, another person's private chat, or
+  a missing pairing answers `secret_order_chat_refused`. That check stands in
+  for the allowlist, and the file goes as a document.
+- The content scan reports its class instead of refusing. Paths, the shown
+  filename and the caption are screened as before.
+
+Each ordered send writes a `secret_deliveries` row in the bot store before
+the file leaves. The row names who ordered, the quote and its route, who
+sent, the secret class, the chat and, once Telegram confirms, the message id
+and time. A definite refusal marks it refused, and an unconfirmed send leaves
+it pending. The row never holds the value, the path or a digest of either.
+Without `operatorOrder`, every chat and caller keeps the `document_secret`
+refusal unchanged.
+
 ## Decision 7 — Viewer routes
 
 - **`/api/telegram/bot`**, the operator surface for the panel. `GET` returns a
