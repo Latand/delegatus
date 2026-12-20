@@ -662,7 +662,7 @@ test("seat agenda worker preserves asks and ordering from the exact board repres
 });
 
 
-test.each(["deadline", "closed-check", "source-share", "timing"] as const)("seat source queue preserves peer ownership and records wait versus service: %s", async mode => {
+test.each(["deadline", "closed-check", "source-share", "timing", "owed-deferral"] as const)("seat source queue preserves peer ownership and records wait versus service: %s", async mode => {
   const { runSeatSourceInWorker } = await import("./filesResponseWorker");
   const { SeatTickWork } = await import("@/lib/monitor/seatTickWork");
   let work: InstanceType<typeof SeatTickWork> | undefined;
@@ -708,11 +708,39 @@ createInterface({ input: process.stdin }).on("line", async line => {
       now += delta;
       for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.run(); }
     };
-    work = new SeatTickWork("fixture", 400, () => now, {
-      setTimeout: (run, delay) => { const id = ++next; timers.set(id, { at: now + delay, run }); return id; },
-      clearTimeout: id => { timers.delete(id as number); },
-    });
-    if (mode === "timing") {
+    const scheduler = {
+      setTimeout: (run: () => void, delay: number) => { const id = ++next; timers.set(id, { at: now + delay, run }); return id; },
+      clearTimeout: (id: unknown) => { timers.delete(id as number); },
+    };
+    work = new SeatTickWork("fixture", 400, () => now, scheduler);
+    if (mode === "owed-deferral") {
+      /* An answer the worker still owes nobody defers a plain seat read to the
+         next check. The next check owes that read, and an owed read waits its
+         turn in the queue instead of being deferred again. */
+      const live = (globalThis as { __llvFilesResponseWorker?: { abandoned: Map<string, ReturnType<typeof setTimeout>> } }).__llvFilesResponseWorker!;
+      const marker = setTimeout(() => {}, 60_000);
+      live.abandoned.set("fixture-abandoned", marker);
+      try {
+        expect(await work.run(() => work!.source("workerAsks", async () => {
+          await runSeatSourceInWorker({ type: "seat-reports", project: "fixture" }, runtime);
+          return true;
+        }, false))).toBe(false);
+        expect(work.skippedSources.has("workerAsks")).toBe(true);
+        // A check long enough that the five-second cap binds a plain read.
+        const owedCheck = new SeatTickWork("fixture", 40_000, () => now, scheduler);
+        owedCheck.owedSources = new Set(work.skippedSources);
+        try {
+          const owed = owedCheck.run(() => owedCheck.source("workerAsks", async () =>
+            (await runSeatSourceInWorker({ type: "seat-reports", project: "fixture" }, runtime)).body, null));
+          advance(5_001); // Past a plain read's five seconds, inside the owed quarter.
+          expect(owedCheck.signal.aborted).toBe(false);
+          fs.writeFileSync(path.join(state, "release"), "release");
+          expect(await owed).toBe("[]");
+          expect(owedCheck.skippedSources.size).toBe(0);
+          expect(owedCheck.completedSources.has("workerAsks")).toBe(true);
+        } finally { owedCheck.close(); }
+      } finally { clearTimeout(marker); live.abandoned.delete("fixture-abandoned"); }
+    } else if (mode === "timing") {
       const ready = new Promise<void>(resolve => {
         const watcher = fs.watch(state, (_, name) => { if (name === "source-ready") { watcher.close(); resolve(); } });
       });
@@ -751,7 +779,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     fs.writeFileSync(path.join(state, "release"), "release");
     expect((await peer).body).toBe("[]");
     expect((await runSeatSourceInWorker({ type: "seat-reports", project: "fixture" }, runtime)).body).toBe("[]");
-    expect(fs.readFileSync(path.join(state, "dispatches"), "utf8")).toBe(mode === "timing" ? "one\none\n" : "one\n");
+    expect(fs.readFileSync(path.join(state, "dispatches"), "utf8")).toBe(mode === "timing" || mode === "owed-deferral" ? "one\none\n" : "one\n");
     if (mode === "closed-check" || mode === "source-share") {
       expect(work.timings.snapshot().phases.some(row => row.phase === "files.seat-reports.queue")).toBe(true);
       expect(work.timings.snapshot().phases.some(row => row.phase === "files.seat-reports.service")).toBe(false);
