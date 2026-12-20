@@ -120,9 +120,15 @@ export interface BoardMaintenanceSetting {
   setBy: SeatTickSettingsActor;
 }
 export const AUTO_ROTATE_DEFAULT_PERCENT = Math.round(ROTATION_THRESHOLD_FRACTION * 100);
+/** With auto-rotation on, a seat conversation older than this rotates at its next idle moment. */
+export const AUTO_ROTATE_DEFAULT_AGE_HOURS = 6;
+export const AUTO_ROTATE_MAX_AGE_HOURS = 168;
 export interface AutoRotateSetting {
   enabled: boolean;
   thresholdPercent: number;
+  /** Rotate once the seat conversation is older than this many hours; 0 turns
+      the age rule off. Absent means the default. */
+  maxAgeHours?: number;
   updatedAt: string;
   setBy: SeatTickSettingsActor;
   why: string | null;
@@ -223,7 +229,7 @@ export interface SeatTickSettingsChange {
   turbo?: TurboChange;
   autonomyDecision?: AutonomyDecisionInput;
   release?: ReleaseSettingChange;
-  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; why?: string | null };
+  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; maxAgeHours?: number | string | null; why?: string | null };
   maintenance?: { enabled?: boolean; intervalHours?: number | string | null; window?: MaintenanceWindow | null };
   curation?: { enabled?: boolean; intervalHours?: number | string | null };
   enabled?: boolean;
@@ -373,13 +379,21 @@ function normalizeTurbo(value: unknown, project: string): TurboSetting | null {
     switches: Array.isArray(raw.switches) ? upsertTurboSwitches([], raw.switches.filter(row => row && typeof row === "object" && typeof row.conversationId === "string")) : [] };
 }
 
+/** The age limit in hours a stored setting gives; 0 means the age rule is off. */
+export function autoRotateMaxAgeHours(setting: Pick<AutoRotateSetting, "maxAgeHours"> | null | undefined): number {
+  return setting?.maxAgeHours ?? AUTO_ROTATE_DEFAULT_AGE_HOURS;
+}
+
 function normalizeAutoRotate(value: unknown): AutoRotateSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const r = value as Partial<AutoRotateSetting>;
   const actor = normalizeActor(r.setBy);
+  const age = r.maxAgeHours;
   return typeof r.enabled === "boolean" && Number.isInteger(r.thresholdPercent)
     && r.thresholdPercent! >= 50 && r.thresholdPercent! <= 90 && isoOrNull(r.updatedAt) && actor
-    ? { enabled: r.enabled, thresholdPercent: r.thresholdPercent!, updatedAt: r.updatedAt!, setBy: actor,
+    ? { enabled: r.enabled, thresholdPercent: r.thresholdPercent!,
+      ...(Number.isInteger(age) && age! >= 0 && age! <= AUTO_ROTATE_MAX_AGE_HOURS ? { maxAgeHours: age } : {}),
+      updatedAt: r.updatedAt!, setBy: actor,
       why: typeof r.why === "string" ? redactMonitorText(r.why).trim().slice(0, 200) || null : null } : null;
 }
 
@@ -881,7 +895,18 @@ export function applySeatTickSettingsChange(
         if (percent !== given) notes.push(`autoRotate.thresholdPercent normalized to ${percent}`);
       }
     }
-    autoRotate = { enabled: on, thresholdPercent: percent, updatedAt: context.at, setBy: context.actor, why };
+    let maxAgeHours = autoRotate?.maxAgeHours;
+    if (Object.hasOwn(raw, "maxAgeHours")) {
+      const given = raw.maxAgeHours;
+      const number = typeof given === "number" ? given : typeof given === "string" && given.trim() ? Number(given) : NaN;
+      if (given === null) maxAgeHours = undefined;
+      else if (!Number.isFinite(number)) notes.push("autoRotate.maxAgeHours was not a number; kept the stored age limit");
+      else {
+        maxAgeHours = Math.max(0, Math.min(AUTO_ROTATE_MAX_AGE_HOURS, Math.round(number)));
+        if (maxAgeHours !== given) notes.push(`autoRotate.maxAgeHours normalized to ${maxAgeHours}`);
+      }
+    }
+    autoRotate = { enabled: on, thresholdPercent: percent, ...(maxAgeHours !== undefined ? { maxAgeHours } : {}), updatedAt: context.at, setBy: context.actor, why };
   }
   let release = current.release;
   if (Object.hasOwn(change, "release")) {
