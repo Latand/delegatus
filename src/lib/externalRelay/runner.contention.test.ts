@@ -160,7 +160,7 @@ test("a reply below a long bot answer resumes the same owner conversation and re
       // A continuation replays the recent window and reply chain even when the
       // conversation already saw those rows; the trigger's text travels once.
       expect(JSON.parse(prompt.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)![1]!)).toEqual([
-        { ...root, sent_at_local: expect.any(String) }, { ...parent, sent_at_local: expect.any(String) },
+        { ...root, sent_at_local: expect.any(String) }, { ...parent, author: { ...parent.author, name: "self" }, sent_at_local: expect.any(String) },
         { ...next, sent_at_local: expect.any(String), text: undefined, text_reference: "owner_request.text" }]);
       expect(JSON.parse(prompt.match(/<owner_request>\n([\s\S]*?)\n<\/owner_request>/)![1]!))
         .toEqual({ message_id: next.id, text: next.text, request_text: followup.input.request_text });
@@ -227,10 +227,10 @@ test("owner lease loss stops execution while the ledger is locked and survives r
   const deliveryRoutes: string[] = [];
   let lost!: () => void;
   const leaseLost = new Promise<void>(resolve => { lost = resolve; });
-  const service = await startTestRelay(req => {
+  const service = await startTestRelay(async req => {
     if (req.url!.endsWith("/heartbeat")) {
       if (++beats > 1) {
-        releaseLedger ??= holdLedger();
+        releaseLedger ??= await holdLedger();
         return { status: 409, body: { error: { code: "lease_lost" } } };
       }
       return { body: { status: "ok" } };
