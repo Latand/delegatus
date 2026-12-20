@@ -423,6 +423,24 @@ recorded identities.
   `interruptedLaunch.ts:24`). A killed Viewer wrote neither the refused
   identity nor the withheld start, so its permit stays ambiguous.
 
+### A killed setup after the journal horizon
+
+The runtime journal keeps a bounded tail, about four hours at the observed
+rate. A lane parked on a SIGKILL setup cut (`interruptedLaunch.ts`) used to
+need its launch operation in that tail: once compaction removed it,
+`prepublicationStageJournalProof` answered false and retry-stage refused for
+good. The proof now accepts a missing launch operation for the setup cut only
+when the journal reports a non-zero retention floor, so compaction can explain
+the absence. Everything else still applies. The registry proof
+(`unstartedStageLaunchRefusal`) must hold before and after the read: no key,
+artifact path, conversation row or delivery record, every recorded setup
+process dead, no granted exec permit, and an executing phase only with the
+sandbox UID-map failure. The failure text that names the cut comes from the
+receipt or the parked attempt. Any session, turn or `spawn_message_<launch>`
+event in the retained tail still refuses. A missing launch operation in a
+journal that never compacted stays a refusal, because setup custody follows
+runtime admission. The before-admission cut keeps its refusal after compaction.
+
 ## Shared-path inventory
 
 These callers read the same setup evidence. Each one must be checked against the
