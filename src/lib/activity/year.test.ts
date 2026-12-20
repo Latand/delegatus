@@ -99,8 +99,19 @@ test("tiny positive observations stay distinct from zero and a near-full share f
   store.db.exec("UPDATE usage_summaries SET cache_read=cache_read+10000000 WHERE dimension='all' OR key='claude'");
   const story = deck(await read());
   expect(story.cards.find(c => c.kind === "wild")?.hero).toBe("0.0000003");
-  expect(story.cards.find(c => c.kind === "cache")?.hero).toBe(">99.99%");
-  expect(story.cards.find(c => c.kind === "derby")?.line).toBe("Claude >99.99% vs. Codex <0.01%");
+  expect(story.cards.find(c => c.kind === "cache")?.hero).toBe(">99%");
+  expect(story.cards.find(c => c.kind === "derby")?.line).toBe("Claude >99% vs. Codex <1%");
+});
+
+test("a single active month is named and both night shares use the same whole percentage", async () => {
+  const start = first + 65 * DAY;
+  turn("march", start, start + 11 * HOUR);
+  const story = deck(await read());
+  expect(story.portrait.chart).toMatchObject({ kind: "columns", labels: ["March"], values: [11 * HOUR] });
+  expect(story.cards.find(c => c.kind === "night")?.caption).toBe("64% of all agent time");
+  expect(story.portrait.award.at(-1)).toStartWith("64%");
+  expect(story.cards.find(c => c.kind === "marathon")?.chart)
+    .toEqual({ kind: "ruler", minutes: 660, from: "00:00", to: "11:00" });
 });
 
 test("a small independent reference counts distinct conversations in each minute", async () => {
@@ -132,10 +143,10 @@ test("night ends at local seven on both DST changes, award uses unrounded millis
 });
 
 for (const [tz, date, from, to] of [
-  ["Europe/Kyiv", "2026-03-29", "02:45:00 UTC+02:00", "04:15:00 UTC+03:00"],
-  ["Europe/Kyiv", "2026-10-25", "03:45:00 UTC+03:00", "03:15:00 UTC+02:00"],
-  ["Europe/Berlin", "2026-03-29", "01:45:00 UTC+01:00", "03:15:00 UTC+02:00"],
-  ["Europe/Berlin", "2026-10-25", "02:45:00 UTC+02:00", "02:15:00 UTC+01:00"],
+  ["Europe/Kyiv", "2026-03-29", "02:45 UTC+02:00", "04:15 UTC+03:00"],
+  ["Europe/Kyiv", "2026-10-25", "03:45 UTC+03:00", "03:15 UTC+02:00"],
+  ["Europe/Berlin", "2026-03-29", "01:45 UTC+01:00", "03:15 UTC+02:00"],
+  ["Europe/Berlin", "2026-10-25", "02:45 UTC+02:00", "02:15 UTC+01:00"],
 ] as const) {
   test(`marathon retains elapsed time and both offsets in ${tz} on ${date}`, async () => {
     zone(tz);
@@ -146,7 +157,7 @@ for (const [tz, date, from, to] of [
     for (const locale of ["uk", "en"] as const) {
       const card = deck(data, locale).cards.find(c => c.kind === "marathon");
       expect(card?.hero).toBe(locale === "uk" ? "30 хв" : "30 min");
-      expect(card?.caption?.replaceAll("\u00a0", " ")).toBe(from + " – " + to);
+      expect(card?.chart).toEqual({ kind: "ruler", minutes: 30, from: from.replace(" ", "\u00a0"), to: to.replace(" ", "\u00a0") });
     }
   });
 }
@@ -160,8 +171,8 @@ test("the hour before Santiago skips midnight belongs entirely to the previous e
   expect(data.fleet?.total).toBe(HOUR);
   expect(data.fleet?.daily.slice(247)).toEqual([HOUR, 0]);
   expect(data.fleet?.night).toBe(0);
-  expect(deck(data).cards.find(c => c.kind === "marathon")?.caption?.replaceAll("\u00a0", " "))
-    .toBe("Sep 5 23:00:00 UTC-04:00 – Sep 6 01:00:00 UTC-03:00");
+  expect(deck(data).cards.find(c => c.kind === "marathon")?.chart)
+    .toEqual({ kind: "ruler", minutes: 60, from: "Sep 5 23:00\u00a0UTC-04:00", to: "Sep 6 01:00\u00a0UTC-03:00" });
   expect(deck(data).cards.some(c => c.kind === "night")).toBe(false);
   expect(deck(data).portrait.award).toEqual([]);
 });

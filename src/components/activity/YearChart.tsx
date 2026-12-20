@@ -14,7 +14,7 @@ function geometry(chart: Chart) {
   if (chart.kind === "columns") {
     const { values, upper, highlight } = chart;
     const step = width / values.length;
-    const w = Math.min(54, step * (values.length > 40 ? .84 : .7));
+    const w = values.length === 1 ? 144 : Math.min(54, step * (values.length > 40 ? .84 : .7));
     const max = Math.max(...values.map((v, i) => v + (upper?.[i] ?? 0)));
     values.forEach((v, i) => {
       const x = step * (i + .5) - w / 2;
@@ -35,10 +35,16 @@ function geometry(chart: Chart) {
     }
   } else if (chart.kind === "ruler") {
     bar(0, 87, width, 6, teal);
-    for (let i = 0; i <= 40; i++) {
-      const h = i % 40 === 0 ? 116 : i % 5 === 0 ? 62 : 24;
-      bar(i * (width - 4) / 40, (height - h) / 2, 4, h, h === 116 ? violet : teal);
+    // Five-minute marks for short turns, then hours. Bound the tick
+    // count even when the longest turn spans many days.
+    const step = chart.minutes < 60 ? 5 : 60 * Math.ceil(chart.minutes / (24 * 60));
+    for (let minute = step; minute < chart.minutes; minute += step) {
+      const x = minute / chart.minutes * (width - 6);
+      if (x > width - 16) break;
+      const h = minute % (step * 3) === 0 ? 72 : 40;
+      bar(x, (height - h) / 2, 6, h, teal);
     }
+    for (const x of [0, width - 6]) bar(x, 32, 6, 116, violet);
   } else if (chart.kind === "split" || chart.kind === "bar") {
     const split = chart.kind === "split";
     bar(0, 65, width, 50, split ? "--color-codex-mark" : track);
@@ -51,25 +57,34 @@ export function YearChart({ chart }: { chart: Chart }) {
   const { t } = useLocale();
   const arc = chart.kind === "arc";
   if (arc || chart.kind === "ring") return (
-    <svg aria-hidden className="w-full h-[clamp(112px,23dvh,220px)]" viewBox={arc ? "0 0 220 124" : "0 0 220 220"}>
+    <svg aria-hidden className="w-full h-[clamp(112px,min(21dvh,42vw),220px)]" viewBox={arc ? "0 0 220 124" : "0 0 220 220"}>
       {[1, chart.fraction].map((share, i) => <circle key={i} cx="110" cy="110" r="95" pathLength="1" fill="none"
         transform={`rotate(${arc ? 180 : -90} 110 110)`} strokeWidth="26" strokeDasharray={`${share * (arc ? .5 : 1)} 1`}
         stroke={i ? "var(--mark-you)" : "var(--mark-track)"} />)}
     </svg>
   );
   const narrow = chart.kind === "bar" || chart.kind === "split";
-  return <div className="w-full">
+  return <>
     <svg aria-hidden className="w-full" viewBox={narrow ? "0 50 600 80" : "-1 -20 602 202"}>
       {geometry(chart).map(({ color, ...rect }, i) => <rect key={i} {...rect} fill={color === "unread" ? "url(#activity-hatch-unread)" : `var(${color})`} />)}
     </svg>
-    {chart.kind === "columns" && chart.labels && <div aria-hidden className="mt-2 flex text-ui font-mono text-secondary">
+    {chart.kind === "ruler" && <figcaption className="flex justify-between gap-3 text-body font-medium tabular-nums">
+      {[chart.from, chart.to].map((stamp, i) => {
+        // Only the date may wrap away from the time and its UTC offset.
+        const split = stamp.lastIndexOf(" ") + 1;
+        return <span key={i} className={i ? "text-right" : "text-left"}>
+          {stamp.slice(0, split)}<bdi className="whitespace-nowrap">{stamp.slice(split)}</bdi>
+        </span>;
+      })}
+    </figcaption>}
+    {chart.kind === "columns" && chart.labels && <div aria-hidden={chart.labels.length > 1} className="mt-2 flex text-ui font-mono text-secondary">
       {chart.labels.map((label, i) => <span className="flex-1" key={i}>{label}</span>)}
     </div>}
     {chart.kind === "columns" && chart.upper && <div className="mt-3 flex flex-wrap justify-center gap-x-4 text-body">
       {[t("year.input"), t("activity.tokens.kind.output")].map((label, i) =>
         <span key={label}><i className="inline-block w-3 h-3 mr-1" style={{ background: i ? "var(--mark-you)" : "var(--mark-supervised)" }} />{label}</span>)}
     </div>}
-  </div>;
+  </>;
 }
 
 function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
@@ -97,33 +112,53 @@ function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
     }
     ctx.fillText(text, 540, y, 1000);
   };
-  line(portrait.heading, 92, 54);
   const { award, chart, tiles } = portrait;
+  const single = !award.length && tiles.length === 1 ? tiles[0] : undefined;
+  const month = chart?.kind === "columns" && chart.labels?.length === 1 ? chart.labels[0] : undefined;
+  line(portrait.heading, 92, 56);
   if (award.length) {
-    line(award[0]!, 210, 41, secondary);
-    line(award[1]!, 296, 92, "--color-accent", 750);
-    line(award[2]!, 390, 40);
+    line(award[0]!, 200, 46, secondary);
+    line(award[1]!, 286, 92, "--color-accent", 750);
+    line(award[2]!, 380, 46);
+  }
+  if (single) {
+    const [before, after] = single.text.split(single.hero);
+    const label = (before || after || "").replace(/ · $/, "").trim();
+    line(label, 305, 62);
+    line(single.hero, 475, 146, "--color-accent", 750);
   }
   if (chart) {
+    const top = single ? 635 : award.length ? 455 : 220;
+    const plotHeight = single ? 320 : award.length ? (month ? 196 : 260) : 310;
     ctx.save();
-    ctx.translate(90, award.length ? 462 : 225);
-    ctx.scale(1.5, 1.5);
+    ctx.translate(90, top);
+    ctx.scale(900 / width, plotHeight / height);
     for (const rect of geometry(chart)) {
       if (rect.color === "unread") continue;
       ctx.fillStyle = ink(rect.color);
       ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
     }
     ctx.restore();
+    if (month) line(month, top + plotHeight + 48, 48, secondary);
+    if (chart.kind === "ruler") {
+      ctx.font = `600 46px ${style.fontFamily}`;
+      ctx.fillStyle = ink(secondary);
+      ctx.textAlign = "left";
+      ctx.fillText(chart.from, 90, top + plotHeight, 430);
+      ctx.textAlign = "right";
+      ctx.fillText(chart.to, 990, top + plotHeight, 430);
+      ctx.textAlign = "center";
+    }
   }
-  tiles.forEach(({ text }, i) => {
-    const gap = award.length ? 100 : 148;
-    const y = (award.length ? 934 : 816) + (i - (tiles.length - 1) / 2) * gap;
-    line(text, y, text.length <= 32 ? 58 : 44);
+  if (!single) tiles.forEach(({ text }, i) => {
+    const gap = award.length ? 106 : 155;
+    const y = (award.length ? 922 : 845) + (i - (tiles.length - 1) / 2) * gap;
+    line(text, y, text.length <= 32 ? 58 : 46);
   });
-  line(portrait.scope, 1165, 42, secondary);
-  line(portrait.through, 1222, 42, secondary);
+  line(portrait.scope, 1160, 46, secondary);
+  line(portrait.through, 1222, 46, secondary);
   if (portrait.partial) {
-    line(portrait.partial, 1290, 42, secondary);
+    line(portrait.partial, 1290, 46, secondary);
     ctx.beginPath();
     ctx.fillStyle = ink("--color-warning");
     ctx.arc(510 - Math.min(500, ctx.measureText(portrait.partial).width / 2), 1290, 10, 0, 2 * Math.PI);
@@ -131,7 +166,7 @@ function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
   }
 }
 
-export function YearPortrait({ portrait }: { portrait: Portrait }) {
+export function YearPortrait({ portrait, className }: { portrait: Portrait; className: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current!;
@@ -144,9 +179,12 @@ export function YearPortrait({ portrait }: { portrait: Portrait }) {
     media.addEventListener("change", draw);
     return () => { theme.disconnect(); media.removeEventListener("change", draw); };
   }, [portrait]);
+  const chart = portrait.chart;
+  const labels = chart?.kind === "ruler" ? [chart.from, chart.to]
+    : chart?.kind === "columns" && chart.labels?.length === 1 ? chart.labels : [];
   return <canvas ref={ref} width={1080} height={1350} role="img"
-    aria-label={[portrait.heading, ...portrait.award, ...portrait.tiles.map(tile => tile.label), portrait.scope, portrait.through, portrait.partial].join(" ")}
-    className="block mx-auto rounded-surface border border-border w-full max-w-[clamp(280px,calc(80dvh-120px),520px)]" />;
+    aria-label={[portrait.heading, ...portrait.award, ...portrait.tiles.map(tile => tile.label), ...labels, portrait.scope, portrait.through, portrait.partial].join(" ")}
+    className={className} />;
 }
 
 export async function downloadYear(portrait: Portrait) {

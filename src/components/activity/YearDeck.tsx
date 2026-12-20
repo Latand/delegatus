@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, Download, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Download, RotateCw, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Year } from "@/lib/activity/year";
 import { useLocale } from "@/lib/i18n";
@@ -11,6 +11,7 @@ import { type Beat, yearStory } from "./yearStory";
 import { downloadYear, YearChart, YearPortrait } from "./YearChart";
 
 const button = "inline-flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-control px-3 text-body font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
+const card = "m-auto w-full h-full max-h-[clamp(480px,calc(125vw-30px),650px)] rounded-surface border border-border bg-card";
 const primary = button + " bg-brand text-on-brand hover:opacity-90";
 const quiet = button + " text-primary hover:bg-sunken";
 
@@ -115,30 +116,31 @@ export function YearDeck() {
         if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(p.clientY - touch.current.y) * 1.5) step(dx < 0 ? 1 : -1);
         touch.current = null;
       }}>
-      {final && portrait ? <div className="my-auto"><YearPortrait portrait={portrait} /></div> :
-        <article className="m-auto w-full max-w-[760px] rounded-surface border border-border bg-card px-4 sm:px-10 py-[clamp(16px,4dvh,42px)]">
+      {final && portrait ? <YearPortrait portrait={portrait} className={card + " max-w-[520px] object-contain"} /> :
+        <article className={card + " flex flex-col justify-between min-h-min max-w-[760px] px-4 sm:px-10 py-[clamp(16px,3dvh,32px)]" + (beat ? "" : " !h-auto")}>
           {beat ? <>
             <h1 className="text-balance text-[clamp(22px,4vw,36px)] leading-tight font-bold">{beat.title}</h1>
-            <div className="my-[clamp(14px,3dvh,32px)]"><Fact beat={beat} /></div>
-            <figure className="mx-auto max-w-[560px]">
+            <div className="my-auto py-3"><Fact beat={beat} /></div>
+            <figure className="m-auto w-full max-w-[560px]">
               <YearChart chart={beat.chart} />
               {beat.caption && <figcaption className="mt-2 text-body font-medium tabular-nums text-balance">{beat.caption}</figcaption>}
             </figure>
           </> : <h1 className="text-balance text-xl font-semibold">{label}</h1>}
-          {portrait && <div className="mt-[clamp(16px,4dvh,40px)] flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-body text-secondary">
+          {portrait && <div className="mt-[clamp(12px,2.5dvh,26px)] flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-body text-secondary">
             <span>{portrait.scope}</span><span>{portrait.through}</span>
             {partial && <span className="inline-flex items-center gap-1.5"><i className="h-2 w-2 rounded-full bg-warning" />{t("year.partial")}</span>}
           </div>}
         </article>}
     </div>
-    <footer className="mx-auto flex justify-between max-w-[760px] w-full pt-3">
+    <footer className="mx-auto flex flex-wrap justify-between max-w-[760px] w-full pt-3 gap-y-1">
       <span className="sr-only" role="status">{last ? `${index + 1} / ${last + 1} · ${beat?.title ?? portrait?.heading}` : label}</span>
+      {final && pngFailed && <p role="alert" className="w-full text-right text-body">{t("year.pngFailed")}</p>}
       {!!last && <button className={quiet + " disabled:invisible"} disabled={!index} onClick={() => step(-1)}><ArrowLeft size={18} />{t("headerMenu.back")}</button>}
       {failed && <button className={primary + " mx-auto"} onClick={() => { setFailed(false); setRetry(r => r + 1); }}>{t("activity.retry")}</button>}
       {beat && <button className={primary} onClick={() => step(1)}>{t("onboarding.walk.next")}<ArrowRight size={18} /></button>}
       {final && portrait && <button className={primary} onClick={async () => {
         try { await downloadYear(portrait); setPngFailed(false); } catch { setPngFailed(true); }
-      }}><Download size={18} />{t(pngFailed ? "activity.retry" : "year.download")}</button>}
+      }}>{pngFailed ? <RotateCw size={18} /> : <Download size={18} />}{t(pngFailed ? "year.retryDownload" : "year.download")}</button>}
     </footer>
   </main>;
 }

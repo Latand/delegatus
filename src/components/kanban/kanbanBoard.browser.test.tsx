@@ -56781,7 +56781,8 @@ describe("Year in Delegatus", () => {
     const browser = await chromium.launch(LAUNCH);
     const errors: string[] = [];
     try {
-      for (const [width, height] of [[320, 568], [360, 640], [390, 844], [768, 900], [1280, 800]]) {
+      for (const [width, height] of [[320, 568], [360, 640], [390, 844], [580, 720], [768, 900], [884, 800],
+        [1000, 700], [1140, 750], [1280, 800], [1360, 850], [1440, 900]]) {
         for (const scheme of ["dark", "light"] as const) for (const lang of ["uk", "en"] as const) {
           const dir = path.join(out, `${width}-${lang}-${scheme}`);
           fs.mkdirSync(dir, { recursive: true });
@@ -56795,6 +56796,8 @@ describe("Year in Delegatus", () => {
               const draw = CanvasRenderingContext2D.prototype.fillText;
               CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
                 this.canvas.dataset.lines = (this.canvas.dataset.lines ?? "") + text + "\n";
+                const size = Number(this.font.match(/([0-9.]+)px/)?.[1]);
+                this.canvas.dataset.minFont = String(Math.min(Number(this.canvas.dataset.minFont ?? Infinity), size));
                 draw.call(this, text, x, y, maxWidth);
               };
             });
@@ -56815,6 +56818,9 @@ describe("Year in Delegatus", () => {
                 const issues: string[] = [];
                 const middle = main.querySelector<HTMLElement>("[data-year-step]")!;
                 const box = middle.getBoundingClientRect();
+                const canvas = middle.querySelector("canvas");
+                if (canvas && !(Math.min(canvas.clientWidth / canvas.width, canvas.clientHeight / canvas.height) * Number(canvas.dataset.minFont) >= 12))
+                  issues.push("portrait type below 12px");
                 if (middle.scrollHeight > middle.clientHeight + 1 || middle.scrollWidth > middle.clientWidth) issues.push("overflow");
                 for (const button of main.querySelectorAll("button")) {
                   const r = button.getBoundingClientRect();
@@ -56851,8 +56857,22 @@ describe("Year in Delegatus", () => {
             };
             const steps = ["fleet", "streak", "night", "marathon", "derby", "model", "ocean", "cache", "wild", "peak", "portrait"];
             const next = page.getByRole("button", { name: translate(lang, "onboarding.walk.next"), exact: true });
+            let bounds: number[] | undefined;
             for (const [i, step] of steps.entries()) {
               await frame(step, String(i + 1).padStart(2, "0") + "-" + step);
+              const positions = await page.locator("[data-year]").evaluate(main => {
+                const card = main.querySelector("article,canvas")!.getBoundingClientRect();
+                const y = (selector: string) => main.querySelector(selector)!.getBoundingClientRect().top;
+                return [card.top, card.bottom, y("footer button:last-child"),
+                  ...(main.querySelector("article") ? [y("h1"), y("article > div:last-child")] : [])];
+              });
+              bounds ??= positions;
+              if (positions.some((p, i) => Math.abs(p - bounds![i]!) > 1))
+                errors.push([width, lang, step, "moved", bounds, positions].join(" "));
+              if (step === "night") expect(await page.locator("figcaption").innerText()).toContain("74%");
+              if (step === "marathon") expect(await page.locator("figure svg rect").count()).toBe(19);
+              if (step === "derby") expect(await page.locator("article strong").allInnerTexts()).toEqual(["62%", "38%"]);
+              if (step === "model") expect(await page.locator("article").innerText()).toContain("62%");
               if (i === 10) break;
               expect(await page.locator("h1").innerText()).toBe(translate(lang, `year.${step}` as keyof typeof en));
               if (touch && i === 1) {
@@ -56875,9 +56895,9 @@ describe("Year in Delegatus", () => {
             expect(lines?.trim()).toBeTruthy();
             for (const line of lines!.trim().split("\n")) expect(label).toContain(line);
             const download = page.getByRole("button", { name: translate(lang, "year.download") });
-            const checkDownload = async (name: string) => {
+            const checkDownload = async (name: string, button = download) => {
               const waiting = page.waitForEvent("download");
-              await download.click();
+              await button.click();
               const file = await waiting;
               expect(file.suggestedFilename()).toBe("Delegatus.png");
               const bytes = fs.readFileSync(await file.path());
@@ -56895,12 +56915,24 @@ describe("Year in Delegatus", () => {
             mode = "sparse";
             await page.getByRole("button", { name: translate(lang, "activity.retry") }).click();
             await frame("marathon", "15-sparse");
+            expect(await page.locator("figure svg rect").count()).toBe(8);
             await next.click();
             await frame("portrait", "16-single");
-            await page.evaluate(() => { HTMLCanvasElement.prototype.toBlob = callback => callback(null); });
+            await page.evaluate(() => {
+              const original = HTMLCanvasElement.prototype.toBlob;
+              HTMLCanvasElement.prototype.toBlob = callback => {
+                HTMLCanvasElement.prototype.toBlob = original;
+                callback(null);
+              };
+            });
             await download.click();
-            await page.getByRole("button", { name: translate(lang, "activity.retry") }).waitFor();
+            const retryDownload = page.getByRole("button", { name: translate(lang, "year.retryDownload") });
+            await retryDownload.waitFor();
+            expect(await page.getByRole("alert").innerText()).toBe(translate(lang, "year.pngFailed"));
             await frame("portrait", "17-retry");
+            await checkDownload("17-recovered-export.png", retryDownload);
+            await download.waitFor();
+            expect(await page.getByRole("alert").count()).toBe(0);
             const warning = translate(lang, "year.partial");
             for (mode of ["empty", "small", "counted", "excluded"] as const) {
               await page.goto(server.base + "year");
@@ -56915,11 +56947,12 @@ describe("Year in Delegatus", () => {
               await frame("marathon", { spring: "28-spring", fall: "29-fall", midnight: "30-midnight" }[mode]);
               const date = (d: number) => new Date(Date.UTC(2026, 8, d)).toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
               const caption = {
-                spring: "02:45:00 UTC+02:00 – 04:15:00 UTC+03:00",
-                fall: "03:45:00 UTC+03:00 – 03:15:00 UTC+02:00",
-                midnight: date(5) + " 23:45:00 UTC-04:00 – " + date(6) + " 01:15:00 UTC-03:00",
+                spring: "02:45 UTC+02:00 – 04:15 UTC+03:00",
+                fall: "03:45 UTC+03:00 – 03:15 UTC+02:00",
+                midnight: date(5) + " 23:45 UTC-04:00 – " + date(6) + " 01:15 UTC-03:00",
               }[mode];
-              expect((await page.locator("figcaption").innerText()).replaceAll("\u00a0", " ")).toBe(caption);
+              expect(await page.locator("figcaption bdi").evaluateAll(clocks => clocks.map(c => c.getClientRects().length))).toEqual([1, 1]);
+              expect((await page.locator("figcaption span").allTextContents()).join(" – ").replaceAll("\u00a0", " ")).toBe(caption);
               expect(await page.locator("article strong").innerText()).toBe(lang === "uk" ? "30 хв" : "30 min");
             }
             mode = "tokens";
@@ -56931,7 +56964,9 @@ describe("Year in Delegatus", () => {
             const unit = translate(lang, "activity.tokens.figure");
             const compact = tokenCount.toLocaleString(lang, { notation: "compact", maximumSignificantDigits: 3 });
             const drawn = await portrait.getAttribute("data-lines");
-            expect(drawn).toContain(unit + " · " + compact);
+            expect(drawn).toContain(unit);
+            expect(drawn).toContain(compact);
+            expect(drawn).toContain(new Date(start).toLocaleDateString(lang, { month: "long", timeZone: "UTC" }));
             expect(drawn).toContain(warning);
             const alt = await portrait.getAttribute("aria-label");
             expect(alt).toContain(unit + " · " + tokenCount.toLocaleString(lang));
@@ -56958,5 +56993,5 @@ describe("Year in Delegatus", () => {
       }
       expect(errors).toEqual([]);
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
-  }, 240_000);
+  }, 360_000);
 });
