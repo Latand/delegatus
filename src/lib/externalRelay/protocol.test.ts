@@ -75,7 +75,8 @@ test("a service event keeps kind service and its contract fields, one fixture pe
     award: { label: "[Giveaway winners]", raw_type: "giveaway_winners" },
     other: { label: "[Member joined]", raw_type: "new_chat_members" },
   } as const;
-  for (const [kind, { label, raw_type }] of Object.entries(fixtures)) {
+  for (const kind of Object.keys(fixtures) as Array<keyof typeof fixtures>) {
+    const { label, raw_type } = fixtures[kind];
     const row = { ...base, id: `event-${kind}`, text: label, kind: "service", service: { kind, actor, raw_type } };
     const kept = parse(row);
     expect(kept.success).toBe(true);
