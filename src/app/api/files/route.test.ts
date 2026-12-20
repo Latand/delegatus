@@ -23,7 +23,7 @@ import { entryModels } from "@/lib/scanner/model";
 import { deriveOrchestratorPanelState } from "@/components/orchestrator/seatState";
 import { describe as describeTranscript, projectInfoFromCwd, projectRootForCwd } from "@/lib/scanner/describe";
 import { initializeStateCollections, injectStateWriteFaultForTests, SqliteStateCollection, readStateCollectionRevision, readStateCollectionRows } from "@/lib/state/sqliteStateStore";
-import { readSessionTitles, writeSessionTitle } from "@/lib/session/titleStore";
+import { writeSessionTitle } from "@/lib/session/titleStore";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
@@ -92,9 +92,8 @@ beforeEach(() => {
   // touches the real ~/.config/agent-log-viewer state.
   stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-files-route-state-"));
   process.env.LLV_STATE_DIR = stateDir;
-  // Activation imports both collections before the first cache key is read.
+  // Activation imports this collection before serving requests.
   readAttentionDismissals();
-  readSessionTitles();
   setAgentRegistryForTests(withLegacySpawnFixtureTitles(new AgentRegistry(path.join(registryRoot, "registry.json"))));
   resetFilesRouteCacheForTests();
   resetFilesProjectionCacheForTests();
