@@ -11,7 +11,7 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
-import { createMcpToolService, MemoryMcpReceiptStore, type McpToolResult } from "@/lib/mcp/server";
+import { createMcpToolService, MemoryMcpReceiptStore, McpToolRefusal, type McpToolResult } from "@/lib/mcp/server";
 import { procBackend } from "@/lib/proc";
 import { appendTeamEvent } from "@/lib/team/events";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
@@ -55,7 +55,7 @@ function fixture() {
   const browser = (role: string) => ({ cookie: `${MEMBER_COOKIE}=${mintSession(team, role, "telegram", device).value}` });
   const post = async (_path: string, body: Record<string, unknown>, headers?: Record<string, string>) => {
     const result = await proposal(req("/proposal", body, headers));
-    if (!result.ok) throw Object.assign(new Error(`request refused ${result.status}`), { status: result.status });
+    if (!result.ok) throw new McpToolRefusal("proposal refused", { code: (await result.json()).error, retryable: false });
     return result.json();
   };
   const service = createMcpToolService(viewerMcpBindings(undefined, { post }), new MemoryMcpReceiptStore());
@@ -89,7 +89,8 @@ function root(tag: string, kind: "operator" | "external" = "operator", launchedB
 function run(conversationId: string, requestId: string, turn: Partial<NonNullable<RunRecord["ownerTurn"]>> = {}, settledRun = false): RunRecord {
   return { requestId, leaseId: `${requestId}-lease`, relayId: `owner-tools-${serial}`, targetId: "first", childPid: null, childIdentity: null,
     ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid), runDir: "", startedAt: at, conversationId,
-    ...(settledRun ? { capacityReleased: true } : {}), ownerTurn: { clientAttemptId: `relay-${requestId}`, ...turn } } as RunRecord;
+    ...(settledRun ? { capacityReleased: true } : {}), ownerTurn: { clientAttemptId: `relay-${requestId}`,
+      entry: { id: "earlier-switch-first", kind: "paired-owner", tier: "owner", project: "fixture-project", label: "Paired owner" }, ...turn } } as RunRecord;
 }
 const requester: RelayRunEntry = { id: "requester-entry", kind: "requester", tier: "requester", project: "fixture-project", label: "Fixture requester" };
 
@@ -247,13 +248,17 @@ test("a settled requester or guest run still cannot propose once the ledger drop
     expect([name, (await direct(caller.token)).status]).toEqual([name, 403]);
   }
 
-  // A corrupt or foreign ledger cannot reopen them; the record still proves the operator's own root is no relay run.
+  // The live custody check also needs a readable ledger, even for an operator root.
   for (const text of ["{not json", JSON.stringify({ v: 2, runs: [] })]) {
     fs.writeFileSync(externalRelayFile("runs"), text);
     for (const caller of [requesterRoot, guestRoot]) expect((await direct(caller.token)).status).toBe(403);
-    expect((await direct(operator.token)).status).toBe(200);
+    expect((await direct(operator.token)).status).toBe(403);
     forgetOwnerToolsProposalsForTests();
   }
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 1, runs: [] }));
+  expect((await direct(operator.token)).status).toBe(200);
+  forgetOwnerToolsProposalsForTests();
+  fs.writeFileSync(externalRelayFile("runs"), "{not json");
   // With no record yet, a corrupt ledger proves nothing about anyone.
   fs.rmSync(relayPrincipalsFile());
   expect((await direct(operator.token)).status).toBe(403);

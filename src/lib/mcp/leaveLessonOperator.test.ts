@@ -251,13 +251,16 @@ test("D6a: a settled requester or guest run stays refused after the ledger drops
   await refusedRuns("LESSON_RELAY_REQUESTER");
   expect(roleMemoryCollection()?.snapshot() ?? []).toEqual([]);
 
-  // A corrupt or foreign ledger reopens nothing; the record still shows the operator's own root ran no relay turn.
+  // Stored principals still identify refused conversations. Operator writes require a readable custody ledger.
   const machineRule = "Pin a closed control port before running any suite on this machine.";
   fs.writeFileSync(externalRelayFile("runs"), "{not json");
   await refusedRuns("LESSON_RELAY_REQUESTER");
-  expect(await call(lesson("project"), api(operatorRoot, "gateway"))).toMatchObject({ ok: true, left: [{ scope: `project:${project}` }] });
+  expect(await call(lesson("project"), api(operatorRoot, "gateway"))).toMatchObject({ ok: false, details: { code: "LESSON_RELAY_UNVERIFIED" } });
   fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 2, runs: [] }));
   await refusedRuns("LESSON_RELAY_REQUESTER");
+  expect(await call(lesson("machine", machineRule), api(operatorRoot, "agent"))).toMatchObject({ ok: false, details: { code: "LESSON_RELAY_UNVERIFIED" } });
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 1, runs: [] }));
+  expect(await call(lesson("project"), api(operatorRoot, "gateway"))).toMatchObject({ ok: true, left: [{ scope: `project:${project}` }] });
   expect(await call(lesson("machine", machineRule), api(operatorRoot, "agent"))).toMatchObject({ ok: true, left: [{ scope: "machine" }] });
   const left = (roleMemoryCollection()?.snapshot() ?? []).filter(item => item.kind === "rule");
   expect(left.map(item => item.kind === "rule" ? item.source : null)).toEqual([

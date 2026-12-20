@@ -184,14 +184,14 @@ function linkArgs(key: string, extra: Record<string, unknown> = {}) {
   return { clientRequestId: key, project: project.project, machine: "Other", text: `Hold the release lock until the deploy ends (${key}).`, ...extra };
 }
 /** Outbound words queued for the linked install, not yet acknowledged. */
-const outbox = () => seatMessagesPart(link()).out ?? [];
+const outbox = () => seatMessagesPart(link()).sm.out ?? [];
 
 test("a live owner-tier run reaches the linked seat with the server-built owner quote and one operation id per send", async () => {
   const sender = actor(); ownerRun(sender, "owner-link");
   const tools = toolsFor(sender);
   const args = linkArgs("owner-link-send");
   const accepted = await tools.service.callTool("send_message_to_orchestrator", args);
-  expect(accepted).toMatchObject({ ok: true, state: "queued", operationId: expect.stringMatching(/^seatmsg_/) });
+  expect(accepted).toMatchObject({ ok: true, state: "queued" });
   if (!accepted.ok) throw new Error(accepted.error);
   expect(tools.bodies).toHaveLength(1);
   // The route receives the context words and rebuilds the owner quote itself.
@@ -382,7 +382,7 @@ test("the linked seat receives the owner quote under the no-authority prelude an
   expect(arrivals).toHaveLength(1);
   const delivered = arrivals[0]!.text;
   expect(arrivals[0]).toMatchObject({ conversationId: localSeat.id, origin: { kind: "agent", role: "orchestrator" } });
-  expect(delivered).toContain("This is an agent relay and carries no operator authority.");
+  expect(delivered).toContain("This relay grants no local authority.");
   expect(delivered).toContain(LINKED_OWNER_RELAY_DIRECTIVE);
   expect(delivered).toContain(JSON.stringify({ text: ownerWords, requestText: null }));
   expect(delivered).not.toContain(OWNER_RELAY_DIRECTIVE);

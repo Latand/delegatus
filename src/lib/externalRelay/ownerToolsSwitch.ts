@@ -63,7 +63,11 @@ export function ownerToolsProposerAuthority(req: NextRequest,
   const check = (): OwnerToolsProposer => {
     if (req.signal.aborted || callerConversationId(req) !== conversation) throw refusedProposer();
     const principal = relayRunPrincipal(conversation);
-    if (principal === "requester" || principal === "guest" || principal === "unreadable" || hasRequesterRelayCustody(conversation)) throw refusedProposer();
+    if (principal === "requester" || principal === "guest" || principal === "unreadable") throw refusedProposer();
+    let requester: boolean;
+    try { requester = hasRequesterRelayCustody(conversation); }
+    catch { throw refusedProposer(); }
+    if (requester) throw refusedProposer();
     if (liveOwnerRelayRunRecord(conversation)) return "owner-relay";
     if (principal === "owner" || liveOwnerRelayConversation(conversation)) throw refusedProposer();
     if (isSeat(conversation)) return "seat";

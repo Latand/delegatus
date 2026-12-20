@@ -14,7 +14,7 @@ afterAll(() => {
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousStateDir;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
-const { dropRun, externalRelayFile, updateRunLedger, updateRunLedgerAsync } = await import("./store");
+const { dropRun, externalRelayFile, updateRunLedger, reserveRunAsync } = await import("./store");
 const { recordedRelayPrincipal, relayPrincipalsFile } = await import("./relayPrincipals");
 const { relayRunPrincipal } = await import("./ownerAuthority");
 type RunRecord = import("./store").RunRecord;
@@ -37,7 +37,7 @@ test("the first ledger write creates the record from settled chain conversations
   expect(record()).toEqual({ v: 1, conversations: { conversation_chain_owner: "owner", conversation_chain_requester: "requester", conversation_owner: "owner" } });
 
   // A requester turn in the owner's conversation marks it for good; a later owner turn and the drops do not loosen it.
-  await updateRunLedgerAsync(ledger => ({ ...ledger, runs: [...ledger.runs, row("requester-1", "conversation_owner", entry("requester"))] }), Date.now() + 5_000);
+  expect(await reserveRunAsync(row("requester-1", "conversation_owner", entry("requester")), undefined, Date.now() + 5_000)).toBe("added");
   updateRunLedger(ledger => ({ ...ledger, runs: [row("owner-2", "conversation_owner", entry("owner"))] }));
   dropRun("owner-2");
   expect(record().conversations.conversation_owner).toBe("requester");

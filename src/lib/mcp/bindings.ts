@@ -3347,7 +3347,10 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       const principal = relayRunPrincipal(caller.conversationId);
       if (principal === "unreadable")
         throw new RoleMemoryRefusal("LESSON_RELAY_UNVERIFIED", "the relay run records are unreadable, so this conversation cannot be proven the operator's");
-      if (principal === "requester" || principal === "guest" || hasRequesterRelayCustody(caller.conversationId))
+      let requester = principal === "requester" || principal === "guest";
+      try { requester ||= hasRequesterRelayCustody(caller.conversationId); }
+      catch { throw new RoleMemoryRefusal("LESSON_RELAY_UNVERIFIED", "the live relay custody record is unreadable"); }
+      if (requester)
         throw new RoleMemoryRefusal("LESSON_RELAY_REQUESTER", "a trusted requester's or guest's relay run cannot leave lessons");
       return { project: found.project, conversationId: caller.conversationId };
     };
