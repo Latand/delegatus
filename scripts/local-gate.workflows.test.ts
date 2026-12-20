@@ -25,13 +25,21 @@ test("performance evidence is published only by release jobs and PR calibration 
   expect(workflow.jobs["dry-run"]?.permissions).toEqual({ contents: "read" });
   expect(workflow.jobs["dry-run"]?.concurrency["cancel-in-progress"]).toBeTrue();
 });
+test("optional builds require an open labeled PR and keep main and manual runs", () => {
+  for (const name of ["linux-app.yml", "macos-app.yml", "docker-image.yml"]) {
+    const workflow = read(name);
+    expect(workflow.on).toHaveProperty("workflow_dispatch");
+    expect(workflow.on.push?.branches).toEqual(["main"]);
+    expect(workflow.jobs.scope?.if).toContain("github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci')");
+    expect(workflow.concurrency["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
+  }
+});
 test("Docker publishing stays on main and tags; PR scope admits image inputs and rejects unrelated paths", () => {
   const docker = read("docker-image.yml");
   expect(docker.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
   // Admission moved from GitHub's truncated paths filter to the complete diff.
   expect(docker.on).toHaveProperty("pull_request");
   expect(docker.on.pull_request?.paths).toBeUndefined();
-  expect(docker.jobs.scope?.if).toBe("github.event_name == 'pull_request'");
   expect(docker.jobs.scope?.steps?.[1]?.run).toBe('node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"');
   expect(docker.jobs.build?.needs).toBe("scope");
   expect(docker.jobs.build?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
@@ -43,7 +51,6 @@ test("Docker publishing stays on main and tags; PR scope admits image inputs and
   expect(isImageInput("scripts/local-gate-capabilities.json")).toBeTrue();
   expect(isImageInput(".githooks/pre-push")).toBeTrue();
   expect(docker.jobs.build!["timeout-minutes"]).toBe("${{ github.event_name == 'pull_request' && 45 || 360 }}");
-  expect(docker.concurrency["cancel-in-progress"]).toBe("${{ github.ref_type != 'tag' }}");
   const build = docker.jobs.build!.steps!.find(step => step.name === "Publish both architectures")!;
   expect(build.with!.push).toBe(true);
   expect(build.with!.platforms).toBe("linux/amd64,linux/arm64");

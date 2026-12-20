@@ -344,8 +344,8 @@ succession and holds both endpoints. Held verdict tests cover their red paths;
 the dispatch job also runs the induced end-to-end failure controls. A moved
 pin must exercise both processes locally before publication. The image's
 in-container rehearsal under `bun-container` remains in `verify-candidate`
-before promotion. Docker images still build and publish on main and v* tags;
-PRs build only when image install, build or runtime inputs change.
+before promotion. Docker images still build and publish on main and v* tags.
+Open PRs labeled `full-ci` build only when image install, build or runtime inputs change.
 
 The candidate performance workflow measures each release artifact in the
 `candidate-gate` image. The scenario uses 53,299 synthetic registry rows,

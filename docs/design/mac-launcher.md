@@ -486,9 +486,9 @@ the old binary until their next start.
 
 ## 7. CI: build and smoke test
 
-New reusable workflow `.github/workflows/macos-app.yml`, triggered by
-`pull_request`, `workflow_dispatch` and `workflow_call` (inputs `mode`,
-`pr` or `release`, and `tag`).
+Main pushes and manual dispatches build the app. Version tags use
+`workflow_call` from `publish.yml` with `mode`, `tag` and `integrity`.
+Only open PRs labeled `full-ci` run the scope job, which selects app inputs.
 
 | Job | Runner | Does |
 | --- | --- | --- |

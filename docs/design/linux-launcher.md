@@ -361,8 +361,9 @@ user in to Claude Code or Codex. The app never runs those CLIs.
 
 ## 8. CI: `.github/workflows/linux-app.yml`
 
-Triggers `pull_request`, `workflow_dispatch` and `workflow_call` (inputs `mode`,
-`tag`, `integrity`), with the same concurrency as `macos-app.yml`.
+Main pushes and manual dispatches build the app. Version tags use
+`workflow_call` from `publish.yml` with `mode`, `tag` and `integrity`.
+Only open PRs labeled `full-ci` run the scope job, which selects app inputs.
 
 | Job | Runner | Does |
 | --- | --- | --- |
