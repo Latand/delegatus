@@ -13,7 +13,7 @@ import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
-import { CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess } from "./cloudStage";
+import { CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess, type RecordedFileChange } from "./cloudStage";
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
@@ -109,6 +109,19 @@ async function catalogue(url: string, auth: Auth, scope: HostedCloudGuard, depen
   catch (error) { guard(scope); throw hostedNetworkFailure(error); }
   guard(scope);
   return detail;
+}
+
+/** A recorded path as a checkout-relative one. The provider names it absolute
+ * under the checkout root or already relative; anything that could leave the
+ * checkout, name Git metadata or break a patch header is refused. */
+export function recordedChangePath(raw: unknown, cwd: string): string {
+  requireCloud(typeof raw === "string" && raw.length > 0 && raw.length <= 4096, "recorded path invalid");
+  const root = cwd.replace(/\/+$/, "");
+  const relative = raw.startsWith("/") ? raw.startsWith(root + "/") ? raw.slice(root.length + 1) : "" : raw.replace(/^\.\//, "");
+  const parts = relative.split("/");
+  requireCloud(relative.length > 0 && !/[\0\r\n"\\]/.test(relative)
+    && parts.every(part => part.length > 0 && part !== "." && part !== ".." && part.toLowerCase() !== ".git"), "recorded path invalid");
+  return relative;
 }
 
 /** Raw native auth responses and stderr never cross this boundary. No API-key fallback. */
@@ -528,8 +541,17 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     readFinalMessage: input => using(input, async (client, auth) => {
       const { threadId, turn, model, environment } = await status(client, input);
       requireCloud(turn.status === "completed" && turn.error == null, "turn is not completed");
-      const head = await command(client, environment, `git rev-parse HEAD`);
-      requireCloud(head.trim() === input.headSha, "reviewed head changed");
+      // The thread record answers without the hosted container; only this head
+      // check needs it. A container the provider reports offline cannot have
+      // moved the head, so the message is read from the record and says so.
+      let containerUnreachable = false;
+      try {
+        const head = await command(client, environment, `git rev-parse HEAD`);
+        requireCloud(head.trim() === input.headSha, "reviewed head changed");
+      } catch (error) {
+        if (!(error instanceof HostedEnvironmentOffline)) throw error;
+        containerUnreachable = true;
+      }
       let cursor: unknown, message = "", size = 0;
       for (let page = 0; page < 100; page++) {
         const items = await client.rpc("thread/items/list", { threadId, turnId: turn.id, limit: 100, sortDirection: "asc", ...(cursor ? { cursor } : {}) });
@@ -542,7 +564,43 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
             requireCloud(size <= 1024 * 1024, "final message too large"); message = value.replaceAll(auth.token, "[redacted]");
           }
         }
-        if (!items.nextCursor) { requireCloud(message, "final message missing"); return { message, model }; }
+        if (!items.nextCursor) { requireCloud(message, "final message missing"); return { message, model, ...(containerUnreachable ? { containerUnreachable: true as const } : {}) }; }
+        requireCloud(JSON.stringify(cursor) !== JSON.stringify(items.nextCursor), "item cursor repeated"); cursor = items.nextCursor;
+      }
+      throw new Error("Codex Cloud item pagination limit");
+    }),
+    // The turn's recorded file changes come from the thread record, so they
+    // survive the hosted container going away. Only patch-tool edits are
+    // recorded there; shell-made changes never appear.
+    readRecordedChanges: input => using(input, async (client, auth) => {
+      const { threadId, turn } = await status(client, input);
+      requireCloud(turn.status === "completed" && turn.error == null, "turn is not completed");
+      const cwd = input.thread!.hosted!.cwd, changes: RecordedFileChange[] = [];
+      let cursor: unknown, size = 0;
+      for (let page = 0; page < 100; page++) {
+        const items = await client.rpc("thread/items/list", { threadId, turnId: turn.id, limit: 100, sortDirection: "asc", ...(cursor ? { cursor } : {}) });
+        requireCloud(Array.isArray(items.data), "item list changed");
+        for (const entry of items.data.map(row)) {
+          requireCloud(entry.turnId === turn.id, "item belongs to another turn");
+          const item = row(entry.item);
+          if (item.type !== "fileChange") continue;
+          requireCloud(Array.isArray(item.changes), "recorded change list changed");
+          // A declined or failed patch never reached the checkout.
+          if (item.status === "failed" || item.status === "declined") continue;
+          requireCloud(item.status === "completed", "recorded change status unknown");
+          for (const change of item.changes.map(row)) {
+            const kind = row(change.kind), type = kind.type;
+            requireCloud(type === "add" || type === "delete" || type === "update", "recorded change kind unknown");
+            requireCloud(typeof change.diff === "string", "recorded change diff missing");
+            size += Buffer.byteLength(change.diff);
+            requireCloud(size <= MAX_FRAME, "recorded changes too large");
+            requireCloud(!change.diff.includes(auth.token), "diff contains credential");
+            const move = typeof kind.move_path === "string" && kind.move_path ? recordedChangePath(kind.move_path, cwd) : undefined;
+            requireCloud(move === undefined || type === "update", "recorded change kind unknown");
+            changes.push({ path: recordedChangePath(change.path, cwd), kind: type, ...(move ? { movePath: move } : {}), diff: change.diff });
+          }
+        }
+        if (!items.nextCursor) return changes;
         requireCloud(JSON.stringify(cursor) !== JSON.stringify(items.nextCursor), "item cursor repeated"); cursor = items.nextCursor;
       }
       throw new Error("Codex Cloud item pagination limit");

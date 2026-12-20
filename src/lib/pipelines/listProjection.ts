@@ -225,13 +225,19 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
   const execution = stageExecution(stage, attempt);
   if (execution.executionRuntime !== "cloud") return null;
   const cloud = attempt.cloud!;
-  const output = cloud.phase === "completed" && attempt.verdict ? attempt.output?.trim() || null : null;
+  // A settled attempt reads its stage output. One that holds the agent's final
+  // message but was never settled (a collection that could not finish) reads
+  // that stored message, so the read does not hide work that already finished.
+  const held = !attempt.report && !attempt.verdict && cloud.result?.output ? hardenedRedact(cloud.result.output).trim() || null : null;
+  const output = cloud.phase === "completed" && attempt.verdict ? attempt.output?.trim() || null : held;
   const result = attempt.report
     ? (typeof attempt.report.result === "string" ? attempt.report.result : null)
     : clampLine(output, 159);
   return {
     summary: clampChars(attempt.report ? attempt.report.summary : output, summaryLimit),
     result: result !== null && result.length > 160 ? clampChars(result, 159) : result,
+    ...(cloud.patch?.source ? { diffSource: cloud.patch.source } : {}),
+    ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,
       model: cloud.model,

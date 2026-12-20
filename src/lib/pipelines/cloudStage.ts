@@ -96,7 +96,9 @@ export type CloudStageAttempt = {
   /** Only a terminal failed observation releases custody of a known task. */
   failureConfirmed?: boolean;
   fallback?: { at: string; reason: string };
-  patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean };
+  /** `source` is absent for a diff the hosted container exported; `provider-record`
+   * marks one rebuilt from the provider's recorded file changes (#4797). */
+  patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean; source?: "provider-record" };
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
 
@@ -127,7 +129,10 @@ export interface CloudStageClient {
   /** Read the original Claude identity and continue its receipt journal; never creates a session. */
   recoverSubmission?(input: CloudStageSubmitInput): Promise<CloudSubmissionRecovery>;
   poll(input: CloudTaskAccess): Promise<CloudTaskObservation>;
-  readFinalMessage(input: CloudTaskAccess): Promise<{ message: string; model: string }>;
+  /** `containerUnreachable` marks a message read from the provider's thread record
+   * while the task's hosted container was provably offline: the container's own
+   * head check could not run. */
+  readFinalMessage(input: CloudTaskAccess): Promise<{ message: string; model: string; containerUnreachable?: true }>;
   /** Catalog read under this account's subscription, before any work is submitted. */
   hasEnvironment(input: { account: AccountContext; environmentId: string; signal: AbortSignal; assertCurrent: () => void }): Promise<boolean>;
   /** Queue account preparation before execution-capacity selection. Starts no session. */
@@ -135,7 +140,14 @@ export interface CloudStageClient {
   prepareEnvironment?(input: import("@/lib/projects/codexCloudEnvironments").PrepareCloudEnvironmentInput): Promise<import("@/lib/projects/codexCloudEnvironments").CloudEnvironmentPreparation>;
   /** Read-only stages never request/apply a diff. */
   readDiff(input: CloudTaskAccess): Promise<string>;
+  /** The file changes the provider recorded on a finished turn, read through the
+   * account without the task's hosted container. Covers only edits the agent
+   * made through its patch tool; the controller rebuilds a diff from them. */
+  readRecordedChanges?(input: CloudTaskAccess): Promise<RecordedFileChange[]>;
 }
+
+/** One recorded file change, its path relative to the cloud checkout root. */
+export type RecordedFileChange = { path: string; kind: "add" | "delete" | "update"; movePath?: string; diff: string };
 
 export function validCloudThreadReference(value: unknown): value is CloudThreadReference {
   const row = record(value);
@@ -194,7 +206,8 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
     && (row.patch === undefined || /^[a-f0-9]{64}$/.test(String(record(row.patch).digest))
       && /^[a-f0-9]{40}$/.test(String(record(row.patch).tree))
       && (record(row.patch).applied === undefined || typeof record(row.patch).applied === "boolean")
-      && (record(row.patch).applying === undefined || typeof record(row.patch).applying === "boolean"))
+      && (record(row.patch).applying === undefined || typeof record(row.patch).applying === "boolean")
+      && (record(row.patch).source === undefined || record(row.patch).source === "provider-record"))
     && (row.result === undefined || typeof result.output === "string"
       && (typeof result.failureReason === "string" || stageVerdictFrom(result.verdict) !== null))
     && (!["polling", "completed"].includes(String(row.phase)) || typeof row.taskId === "string")

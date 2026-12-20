@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { realExec } from "@/lib/workflows/provision";
-import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
+import { prepareCloudPatch, applyCloudPatch, patchFromRecordedChanges } from "./cloudStagePatch";
 
 const diff = ["diff --git a/file.txt b/file.txt", "--- a/file.txt", "+++ b/file.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
 async function fixture() {
@@ -95,5 +95,77 @@ test.each([1, 2, 3, 4, 5])("authority withdrawal after Git read %i prevents patc
     }, () => { if (!current) throw new Error("authority withdrawn"); }, () => {})).rejects.toThrow("authority withdrawn");
     expect(calls).toBe(seam); expect(effects).toBe(0);
     expect(await f.git("status", "--porcelain")).toBe("");
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
+
+// #4797: a diff rebuilt from the file changes a provider recorded for a turn.
+async function recordedFixture() {
+  const f = await fixture();
+  await fs.mkdir(path.join(f.cwd, "src"));
+  await fs.writeFile(path.join(f.cwd, "src", "old.txt"), "one\ntwo\nthree\n");
+  await fs.writeFile(path.join(f.cwd, "gone.txt"), "bye\n");
+  await f.git("add", "."); await f.git("commit", "-m", "more");
+  return { ...f, head: await f.git("rev-parse", "HEAD") };
+}
+const replay = (f: Awaited<ReturnType<typeof recordedFixture>>, changes: Parameters<typeof patchFromRecordedChanges>[1]) =>
+  patchFromRecordedChanges(f.directory, changes, f.head, f.cwd, realExec, () => {});
+
+test("recorded add, chained updates, move and delete rebuild one patch that applies to the accepted head", async () => {
+  const f = await recordedFixture();
+  try {
+    const patch = await replay(f, [
+      { path: "file.txt", kind: "update", diff: "@@ -1 +1 @@\n-before\n+middle\n" },
+      // The second edit builds on the first one's text, not on the head's.
+      { path: "file.txt", kind: "update", diff: "@@ -1 +1 @@\n-middle\n+after\n" },
+      { path: "src/old.txt", kind: "update", movePath: "src/new.txt", diff: "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n\nMoved to: /workspace/src/new.txt" },
+      { path: "created/deep.txt", kind: "add", diff: "created\n" },
+      { path: "gone.txt", kind: "delete", diff: "bye\n" },
+    ]);
+    const prepared = await prepareCloudPatch(f.directory, patch, f.head, f.cwd, realExec, () => {});
+    await applyCloudPatch(f.directory, prepared, f.head, f.cwd, realExec, () => {}, () => {});
+    expect(await fs.readFile(path.join(f.cwd, "file.txt"), "utf8")).toBe("after\n");
+    expect(await fs.readFile(path.join(f.cwd, "src/new.txt"), "utf8")).toBe("one\n2\nthree\n");
+    expect(await fs.readFile(path.join(f.cwd, "created/deep.txt"), "utf8")).toBe("created\n");
+    await expect(fs.stat(path.join(f.cwd, "src/old.txt"))).rejects.toThrow();
+    await expect(fs.stat(path.join(f.cwd, "gone.txt"))).rejects.toThrow();
+    expect(await f.git("status", "--porcelain")).not.toContain("record-");
+    expect(await fs.readdir(f.directory).catch(() => [])).not.toContainEqual(expect.stringMatching(/^record-/));
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
+
+test("a recorded diff that carries its own file header is accepted", async () => {
+  const f = await recordedFixture();
+  try {
+    const patch = await replay(f, [{ path: "file.txt", kind: "update", diff: "--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-before\n+after\n" }]);
+    expect(patch).toContain("+after");
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
+
+test.each([
+  ["an empty record", [], "recorded no file changes"],
+  ["a hunk that does not apply to the accepted head", [{ path: "file.txt", kind: "update", diff: "@@ -1 +1 @@\n-other\n+after\n" }], "do not apply to the accepted head"],
+  ["an update of a file the checkout lacks", [{ path: "missing.txt", kind: "update", diff: "@@ -1 +1 @@\n-a\n+b\n" }], "names a file the checkout does not have"],
+  ["a delete of a file the checkout lacks", [{ path: "missing.txt", kind: "delete", diff: "a\n" }], "names a file the checkout does not have"],
+  ["an update that is not a unified diff", [{ path: "file.txt", kind: "update", diff: "replace before with after" }], "not a unified diff"],
+  ["changes that cancel out", [{ path: "file.txt", kind: "update", diff: "@@ -1 +1 @@\n-before\n+after\n" }, { path: "file.txt", kind: "update", diff: "@@ -1 +1 @@\n-after\n+before\n" }], "produce no diff"],
+  ["a path that leaves the checkout", [{ path: "../outside.txt", kind: "add", diff: "x" }], "leaves the checkout"],
+] as const)("recorded changes refuse %s and leave the lane untouched", async (_name, changes, message) => {
+  const f = await recordedFixture();
+  try {
+    await expect(replay(f, changes as never)).rejects.toThrow(message);
+    expect(await f.git("status", "--porcelain")).toBe("");
+    expect(await fs.readFile(path.join(f.cwd, "file.txt"), "utf8")).toBe("before\n");
+    await expect(fs.stat(path.join(f.root, "outside.txt"))).rejects.toThrow();
+    expect(await fs.readdir(f.directory).catch(() => [])).not.toContainEqual(expect.stringMatching(/^record-/));
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
+
+test("a recorded replay stops when the lane's authority changes", async () => {
+  const f = await recordedFixture();
+  try {
+    let calls = 0;
+    await expect(patchFromRecordedChanges(f.directory, [{ path: "file.txt", kind: "update", diff: "@@ -1 +1 @@\n-before\n+after\n" }], f.head, f.cwd, realExec,
+      () => { if (++calls > 3) throw new Error("lane moved"); })).rejects.toThrow("lane moved");
+    expect(await fs.readdir(f.directory).catch(() => [])).not.toContainEqual(expect.stringMatching(/^record-/));
   } finally { await fs.rm(f.root, { recursive: true, force: true }); }
 });

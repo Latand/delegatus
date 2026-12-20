@@ -831,3 +831,79 @@ for (const selectedModel of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     await expect(f.client.poll(access)).rejects.toThrow("resolved model mismatch");
   });
 }
+
+// #4797: a finished turn stays readable through the account after its hosted
+// container is gone; only commands sent to the container are refused.
+const recordedItems = (items: unknown[], nextCursor: string | null = null) => ({ data: items.map(item => ({ turnId: turn.id, item })), nextCursor });
+const fileChange = (changes: unknown[], status = "completed") => ({ type: "fileChange", id: "item", status, changes });
+function offlineContainer(f: ReturnType<typeof fixture>, items?: (frame: Frame) => unknown) {
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec") { socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } }); return; }
+    if (frame.method === "thread/items/list" && items) return items(frame);
+    return f.original(frame, socket);
+  });
+}
+
+test("a final message is read from the thread record when the hosted container is offline, and says so", async () => {
+  const f = fixture();
+  offlineContainer(f);
+  expect(await f.client.readFinalMessage(f.access)).toEqual({ message: 'Verdict: pass\n```json\n{"status":"pass","findings":[]}\n```', model, containerUnreachable: true });
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(1);
+});
+
+test.each([
+  { code: -32602, message: "environment registry connect returned 409 Conflict" },
+  { code: -32603, message: offlineMessage },
+])("an unproven container refusal still refuses the final message: $message", async error => {
+  const f = fixture();
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec") { socket.receive({ id: frame.id, error }); return; }
+    return f.original(frame, socket);
+  });
+  await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("Codex Cloud");
+});
+
+test("a moved head still refuses the final message while the container is reachable", async () => {
+  const f = fixture();
+  f.respond((frame, socket) => frame.method === "command/exec" ? { exitCode: 0, stdout: "b".repeat(40) + "\n", stderr: "" } : f.original(frame, socket));
+  await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("reviewed head changed");
+});
+
+test("recorded file changes are listed from the thread record without any container command", async () => {
+  const f = fixture();
+  offlineContainer(f, frame => frame.params?.cursor
+    ? recordedItems([fileChange([{ path: "/workspace/project/b.txt", kind: { type: "add" }, diff: "new\n" }])])
+    : recordedItems([
+      { type: "agentMessage", text: "working" },
+      fileChange([{ path: "/workspace/project/src/a.ts", kind: { type: "update", move_path: "/workspace/project/src/c.ts" }, diff: "@@ -1 +1 @@\n-a\n+b\n" }]),
+      fileChange([{ path: "/workspace/project/skipped.txt", kind: { type: "add" }, diff: "x" }], "failed"),
+      fileChange([{ path: "/workspace/project/declined.txt", kind: { type: "add" }, diff: "x" }], "declined"),
+    ], "next"));
+  expect(await f.client.readRecordedChanges!(f.access)).toEqual([
+    { path: "src/a.ts", kind: "update", movePath: "src/c.ts", diff: "@@ -1 +1 @@\n-a\n+b\n" },
+    { path: "b.txt", kind: "add", diff: "new\n" },
+  ]);
+  expect(f.frames.some(frame => frame.method === "command/exec")).toBe(false);
+  expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
+});
+
+test.each([
+  ["a path outside the checkout", fileChange([{ path: "/etc/passwd", kind: { type: "add" }, diff: "x" }])],
+  ["a parent traversal", fileChange([{ path: "../escape.txt", kind: { type: "add" }, diff: "x" }])],
+  ["Git metadata", fileChange([{ path: "/workspace/project/.git/hooks/pre-commit", kind: { type: "add" }, diff: "x" }])],
+  ["a path that breaks a patch header", fileChange([{ path: "/workspace/project/a\nb", kind: { type: "add" }, diff: "x" }])],
+  ["an unknown kind", fileChange([{ path: "/workspace/project/a", kind: { type: "chmod" }, diff: "x" }])],
+  ["a missing diff", fileChange([{ path: "/workspace/project/a", kind: { type: "add" } }])],
+  ["an unknown status", fileChange([{ path: "/workspace/project/a", kind: { type: "add" }, diff: "x" }], "pending")],
+  ["a credential", fileChange([{ path: "/workspace/project/a", kind: { type: "add" }, diff: "token fixture-auth" }])],
+])("recorded file changes refuse %s", async (_name, item) => {
+  const f = fixture();
+  offlineContainer(f, () => recordedItems([item]));
+  await expect(f.client.readRecordedChanges!(f.access)).rejects.toThrow("Codex Cloud");
+});
+
+test("recorded file changes refuse a turn that is not completed", async () => {
+  const f = fixture();
+  f.respond((frame, socket) => frame.method === "thread/turns/list" ? { data: [{ ...turn, status: "inProgress" }], nextCursor: null } : f.original(frame, socket));
+  await expect(f.client.readRecordedChanges!(f.access)).rejects.toThrow("turn is not completed");
+});

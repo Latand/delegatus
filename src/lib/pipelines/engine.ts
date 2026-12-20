@@ -21,8 +21,8 @@ import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnviron
 import { cloudEngine, cloudLabel, cloudPollDelay, cloudStageDeadlineMs, isCloudRuntime, type CloudRuntime, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
-import { HostedCloudError } from "./cloudHostedErrors";
-import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
+import { HostedCloudError, HostedEnvironmentOffline } from "./cloudHostedErrors";
+import { prepareCloudPatch, applyCloudPatch, patchFromRecordedChanges } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
@@ -10967,26 +10967,54 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (cloud.model && !modelMatches(cloud.model)) throw new Error(`${label} task model differs from the explicit stage model`);
         if (observed.state === "failed") { cloud.phase = "failed"; cloud.fallbackEligible = true; cloud.failureConfirmed = true; cloud.error = hardenedRedact(observed.error).slice(0, 2000); }
         else if (observed.state === "completed") {
-          const final = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.readFinalMessage(access); }, abort.signal));
-          assertCurrent();
-          cloud.model = final.model;
-          if (!modelMatches(final.model)) throw new Error(`${label} final message does not confirm the explicit stage model`);
+          // A retry that already holds the agent's final message keeps it: the
+          // thread record is read once, and the hosted container is not needed
+          // again to collect the work (#4797).
+          const held = cloud.result;
+          let unreachable = false, final: Awaited<ReturnType<CloudStageClient["readFinalMessage"]>> | undefined;
+          if (!held) {
+            final = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.readFinalMessage(access); }, abort.signal));
+            assertCurrent();
+            cloud.model = final.model;
+            if (!modelMatches(final.model)) throw new Error(`${label} final message does not confirm the explicit stage model`);
+            unreachable = final.containerUnreachable === true;
+          }
           const head = await currentPipelineBranchHead(pipeline, execute);
           const remote = await currentPipelineRemoteBranchHead(pipeline, execute);
           if (!head.ok || head.sha !== cloud.headSha || !remote.ok || remote.sha !== cloud.headSha) {
             throw new Error(`${label} reviewed head moved before completion`);
           }
           assertCurrent();
-          if (Buffer.byteLength(final.message, "utf8") > 1024 * 1024) throw new Error(`${label} final message exceeded its byte limit`);
-          const message = hardenedRedact(final.message);
-          const parsed = parsePipelineStageVerdict(message);
+          if (final) {
+            if (Buffer.byteLength(final.message, "utf8") > 1024 * 1024) throw new Error(`${label} final message exceeded its byte limit`);
+            const message = hardenedRedact(final.message);
+            const parsed = parsePipelineStageVerdict(message);
+            cloud.result = parsed ?? { failureReason: pipelineStageVerdictRejectionReason(message), output: "" };
+          }
           cloud.phase = "completed";
-          cloud.result = parsed ?? { failureReason: pipelineStageVerdictRejectionReason(message), output: "" };
-          if (bound.effectiveRole.access === "read-write" && parsed && !("failureReason" in parsed)) {
-            const patch = await boundedCloudCall(() => { assertCurrent(); return client.readDiff(access); }, abort.signal);
+          if (bound.effectiveRole.access === "read-write" && cloud.result && !("failureReason" in cloud.result)) {
+            const directory = cloudPatchDirectory(pipeline, stage, attempt);
+            let source: "provider-record" | undefined;
+            let patch: string;
+            const fromRecord = async () => {
+              const changes = await boundedCloudCall(() => { assertCurrent(); return client.readRecordedChanges!(access); }, abort.signal);
+              assertCurrent();
+              source = "provider-record";
+              return patchFromRecordedChanges(directory, changes, cloud.headSha, pipeline.worktreeDir, execute, assertCurrent, label);
+            };
+            if (unreachable && client.readRecordedChanges) patch = await fromRecord();
+            else {
+              try { patch = await boundedCloudCall(() => { assertCurrent(); return client.readDiff(access); }, abort.signal); }
+              catch (error) {
+                // Only the provider's explicit offline cause proves the container is gone.
+                if (!(error instanceof HostedEnvironmentOffline) || !client.readRecordedChanges) throw error;
+                patch = await fromRecord();
+              }
+            }
             assertCurrent();
-            cloud.patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), patch, cloud.headSha,
+            cloud.patch = await prepareCloudPatch(directory, patch, cloud.headSha,
               pipeline.worktreeDir, execute, assertCurrent, label);
+            if (source) cloud.patch.source = source;
             assertCurrent();
           }
         } else {
@@ -19024,6 +19052,18 @@ async function applyPipelinePatch(
         }
       }
       const terminalCloudRejection = attempt ? terminalCloudResultRejected(attempt) : false;
+      // The operator moved the stage off the runtime this attempt is bound to
+      // (override-stage). A known cloud task keeps custody only for the runtime
+      // that owns it, so an explicit retry on another runtime gives it up: the
+      // remote task is recorded as abandoned, its result is ignored, and the
+      // retry starts a new attempt on the stage's current runtime (#4797).
+      if (stage && attempt?.cloud?.taskId && !attempt.cloud.submissionAbandoned && !attempt.cloud.fallback && !attempt.verdict
+        && pipeline.state === "needs_decision" && !terminalCloudRejection
+        && (stage.runtime ?? "local") !== attemptCloudRuntime(stage, attempt)) {
+        const was = cloudLabel(attemptCloudRuntime(stage, attempt));
+        attempt.cloud.submissionAbandoned = { at: ports.now(),
+          reason: `Explicit retry on the ${stage.runtime ?? "local"} runtime; the ${was} task ${attempt.cloud.taskId} is abandoned and its result is ignored` };
+      }
       // A failed read or expired observation budget never releases Cloud
       // execution custody. Retry the original receipt, without a new attempt,
       // worktree reset, account rotation or paid submission. A completed result

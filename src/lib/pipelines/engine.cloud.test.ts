@@ -424,23 +424,19 @@ test.each([
   if (!confirmed) {
     expect(lane().state).toBe("needs_decision");
     expect(attempt().cloud?.fallback).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: stage.id, runtime: "local" }, h.ports)).error).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
-    await step(h); await step(h);
-    expect(attempt().n).toBe(1);
-    expect(attempt().definition?.runtime).toBe("codex-cloud");
-    expect(attempt().cloud?.taskId).toBe(threadId);
     expect(h.spawnInputs).toHaveLength(0);
-    expect(submits).toHaveLength(1);
-  } else {
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: stage.id, runtime: "local" }, h.ports)).error).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
-    await step(h); await step(h);
-    expect(attempt().n).toBe(2);
-    expect(attempt().definition?.runtime).toBe("local");
-    expect(h.spawnInputs).toHaveLength(1);
-    expect(lane().runs[0]!.attempts[0]!.cloud?.taskId).toBe(threadId);
   }
+  // An explicit move to the local runtime gives the task up (#4797).
+  expect((await patchPipeline(lane().id, { action: "override-stage", stageId: stage.id, runtime: "local" }, h.ports)).error).toBeUndefined();
+  expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+  await step(h); await step(h);
+  expect(attempt().n).toBe(2);
+  expect(attempt().definition?.runtime).toBe("local");
+  expect(h.spawnInputs).toHaveLength(1);
+  const first = lane().runs[0]!.attempts[0]!;
+  expect(first.cloud?.taskId).toBe(threadId);
+  if (!confirmed) expect(first.cloud?.submissionAbandoned?.reason).toContain("abandoned");
+  expect(submits).toHaveLength(1);
 });
 
 test("cloud verifier findings use the same normalization, severity ranking and failure routing", async () => {

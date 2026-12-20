@@ -282,3 +282,45 @@ its actual execution place and failure reason. A receiptless unresolved
 submission reports `unknown`; a legacy failed submission without explicit
 no-work proof also remains `unknown`. The board labels a retained
 fallback as local after a Cloud failure, including the cause in the stage pane.
+
+## Collecting a finished turn after a restart (#4797)
+
+The per-task hosted container does not survive a Viewer or host restart. The
+provider answers any command sent to it with `environment_offline`, while the
+thread and its turns stay readable through the account. A finished builder
+turn therefore has two ways to hand over its work:
+
+1. **The container** (unchanged, always first). `readDiff` exports every
+   changed path, including shell-made ones, from the checkout the agent used.
+2. **The thread record**, only after the provider's explicit `environment_offline`
+   refusal (`HostedEnvironmentOffline`) proves the container is gone.
+   `readRecordedChanges` lists the turn's `fileChange` items through
+   `thread/items/list` (the same persisted history `readFinalMessage` reads).
+   The app-server protocol has no read for the turn diff itself: `turn/diff/updated`
+   is a live notification and is not stored. `patchFromRecordedChanges` replays
+   the recorded add, delete, update and move entries in order over a private
+   copy of only the touched files at the accepted head, then exports one Git
+   patch. `prepareCloudPatch` still verifies it against the real head, so a
+   hunk that does not apply, an empty record or a path outside the checkout
+   refuses and leaves the lane untouched. The attempt's `cloud.patch.source`
+   reads `provider-record`.
+
+What the record cannot hold: edits the agent made through the shell (`sed -i`,
+formatters, generators, build output) are not file-change items, so a diff
+rebuilt from the record can be smaller than the container's. Review and the
+lane's checks judge the collected work as usual; the stage read names the
+source as `diffSource`.
+
+`readFinalMessage` reads the message from the same record. Its one container
+use is the head check; on an offline container it is skipped and the result
+says `containerUnreachable`. A retry that already holds `cloud.result` does not
+read the message again.
+
+### Leaving cloud custody
+
+A task that has an id keeps custody for the runtime that owns it. After
+`override-stage` moves the stage to another runtime, `retry-stage` records the
+old task as abandoned (`cloud.submissionAbandoned`, shown as `custodyReleased`
+in the stage read) and starts attempt N+1 on the stage's current runtime. The
+remote task is never polled again and its result is ignored. Without an
+override, `retry-stage` keeps collecting from the original task.
