@@ -3025,11 +3025,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         if (!recorded?.refusal || recorded.operationId) return { outcome: "unknown" } as const;
       }
       if (!current()) return { outcome: "unknown" } as const;
+      // A receipt can land while the refusal is being persisted.
+      const latest = readOutbox(cardId).find(candidate => candidate.id === key);
+      if (latest?.state === "delivered" || latest?.operationId || latest?.deliveryReceipt
+        || latest?.dispatchedAt !== entry?.dispatchedAt) return { outcome: "unknown" } as const;
       receiptReconciliations.current.get(key)?.abort();
       receiptReconciliations.current.delete(key);
       setReconcilingSend(receiptReconciliations.current.size > 0);
       unconfirmedKeys.current.delete(key);
       updateOutbox(cardId, key, { state: "failed", deliveryReceipt: undefined, deliveryUncertain: undefined,
+        // A proven pre-admission refusal belongs to the local failure UI.
+        dispatchedAt: undefined,
+        ...(row?.envelope ? { originalOperationOnly: undefined } : {}),
         settledAt: nowMs(), error: notExecutedText(t, answer) });
       persistPendingDeliveries(pendingDeliveries.current.map(pending => pending.key === key ? releasePendingReconciliation(pending) : pending));
       setImmediateRuntimeReceipts(receipts => receipts.filter(candidate => candidate.operationId !== unconfirmedReceiptOperationId(key)));
@@ -3090,7 +3097,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const applyAdmissionAnswerRef = useRef(applyAdmissionAnswer);
   useLayoutEffect(() => { applyAdmissionAnswerRef.current = applyAdmissionAnswer; });
   const readAdmissionBack = (key: string, force = false): Promise<RuntimeAdmissionLookup> => {
-    if (!admissionReadActive.current || documentHidden()) return Promise.resolve({ outcome: "unknown" });
+    // A fast refusal must be recorded against the sealed attempt. Hydration
+    // triggers another pass once its saved copy is available.
+    if (!payloadHydrated || !admissionReadActive.current || documentHidden()) return Promise.resolve({ outcome: "unknown" });
     const held = admissionReads.current;
     const existing = held.get(key);
     if (existing) return existing.result;
@@ -3299,8 +3308,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        ownership before late receipts can settle text typed after remount. */
     outboxKeys.current = new Set(readOutbox(cardId).map((entry) => entry.id));
     for (const entry of restoredPending) {
-      if (entry.payloadComplete === false) updateOutbox(cardId, entry.key, { originalOperationOnly: true,
-        ...(readOutbox(cardId).find(item => item.id === entry.key)?.state === "delivering" ? { deliveryUncertain: true as const } : {}) });
+      if (entry.payloadComplete !== false) continue;
+      const row = readOutbox(cardId).find(item => item.id === entry.key);
+      // The session copy omits IndexedDB bytes even for unsent pictures.
+      // Keep the original queue position and one-use claim across remounts.
+      if (row?.state === "queued" && row.dispatchedAt === undefined && !row.deliveryReceipt && !row.operationId
+        && !entry.operationId && !entry.reconciling && entry.payloadConversationId === cardId
+        && composerSubmissionPayloads.hasUnconsumedAttempt({ conversationId: cardId, key: entry.key })) continue;
+      updateOutbox(cardId, entry.key, { originalOperationOnly: true,
+        ...(row?.state === "delivering" && !row.deliveryReceipt && !row.acceptedHeld ? { deliveryUncertain: true as const } : {}) });
     }
     setReplayGenerationAvailable(restoredPending.some((entry) => entry.payloadComplete !== false));
     runtimeSendSnapshots.current = new Map();
@@ -3538,7 +3554,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* Receipt-state progression for the outbox bubble (round-1 P1#4). The durable
      receipt stream is authoritative for a bubble's state: a `delivering` bubble
      advances to `delivered` when its delivery receipt lands (so it never sits
-     "delivering" forever and blocks the serial dispatcher), and a bubble
+     "delivering" forever), and a bubble
      prematurely marked `failed` by a possibly-accepted 5xx recovers to
      `delivering` once a receipt PROVES admission (queued/delivering) — the
      message was admitted after all. A `delivered` bubble is terminal-good and is
@@ -3796,7 +3812,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      * its final conversational position and its final form. A submission that
      * has durable preparation to do — attachment bytes to retain, an envelope
      * to seal, a wire claim to take — reserves its row `preparing`, which the
-     * serial dispatcher skips, so nothing reaches the wire before its envelope
+     * serial dispatcher waits behind, so nothing reaches the wire before its envelope
      * is durable and the one-wire-claim fence is exactly as it was. Before
      * this, such a message had no row at all until every one of those phases
      * had finished, which is precisely the wait the operator called slow.
@@ -3927,11 +3943,21 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         if (!await composerSubmissionPayloads.beginAttempt(ref)) throw new Error("Original attempt is already owned");
         if (bridge?.ackToken) rememberBridgeAcknowledgement(clientMessageId, bridge.ackToken);
         await refreshPayloads();
-        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) return;
         /* Durable: the row stops being held back and the dispatcher may take
            it. Nothing about the row itself changes — it has been in its final
            form, in its final position, since Send. */
         updateOutbox(cardId, clientMessageId, { preparing: undefined });
+        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) {
+          if (!preserveDraft) {
+            // The queue already owns the sealed submission. Draft storage
+            // failure must not withdraw it after the dispatcher can claim it.
+            try {
+              forgetDraftFiles(cardId, requestedFiles.map(file => file.id));
+              settleStoredParallelDraft(cardId, requestedText, requestedImages, chipsAtSubmit, chipProject);
+            } catch { /* The saved draft may remain visible. */ }
+          }
+          return;
+        }
         if (payloadOwner.current !== cardId && options?.idleParallelFallback) {
           // The original composer is gone. Dispatch its sealed normal-message
           // envelope once; its outbox/receipt remains with that conversation.
