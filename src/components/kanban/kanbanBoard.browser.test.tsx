@@ -22920,6 +22920,9 @@ describe("task API prices on paired Claude and Codex cards", () => {
           ] as const;
           try {
             if (touch) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+            if (!touch && !narrow) {
+              await page.locator('[data-spend="t-search"]').evaluate(el => el.scrollIntoView({ block: "center" }));
+            }
             const boxes = [];
             for (const [id, engine, , count] of cases) {
               const badge = page.locator(`[data-spend="${id}"]`);
@@ -22931,8 +22934,8 @@ describe("task API prices on paired Claude and Codex cards", () => {
               expect(box.x >= 0 && box.x + box.width <= width).toBe(true);
               boxes.push(box);
             }
-            if (!touch) expect(boxes[0].x + boxes[0].width).toBeLessThan(boxes[1].x);
             await frame("badges");
+            if (!touch) expect(boxes[0].x + boxes[0].width).toBeLessThan(boxes[1].x);
             for (const [id, engine, model, count, cost] of cases) {
               const badge = page.locator(`[data-spend="${id}"]`);
               if (touch) {

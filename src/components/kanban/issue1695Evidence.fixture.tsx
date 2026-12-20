@@ -6440,9 +6440,9 @@ createRoot(document.getElementById("root")!).render(SCENARIO === "link-authorize
 ) : SPEND === "pair" && params.has("narrowPair") ? (
   /* A narrow pointer preview exercises both interactive badges together.
      Touch devices use the Viewer's passive faces and task screen below. */
-  <div className="kb grid grid-cols-2 gap-2 p-2" style={{ marginBlock: "auto" }}>
+  <div className="kb gap-2 p-2" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", alignContent: "center" }}>
     {tasks.map(item => <article key={item.id} className="card" data-kanban-card={`task:${item.id}`}>
-      <h3 className="title">{item.text}</h3>
+      <h3 className="title">{item.text.split("\n")[0]}</h3>
       <div className="card-state"><TaskSpendMarks taskId={item.id} interactive /></div>
     </article>)}
   </div>
