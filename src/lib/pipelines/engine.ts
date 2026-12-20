@@ -296,6 +296,7 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
   staged?: boolean;
   /** Durable pre-dispatch failure with no host or conversation generation. */
   neverBegan?: boolean;
+  abandonedAdmission?: boolean;
   /** Exact pre-dispatch role-memory refusal, no user-authored transcript, and every recorded
       host owner proven gone by the registry evidence read. */
   roleMemoryRetrySafe?: boolean;
@@ -406,7 +407,7 @@ export interface PipelinePorts {
   /** Confirms both original runtime operations still belong to this launch.
       The eligibility callback is checked after each read, outside the pipeline lease. */
   originalLaunchOperations?(launchId: string, conversationId: string, eligible: () => boolean): Promise<"matched" | "rejected" | "conflict" | "unknown">;
-  failStageLaunch?(launchId: string, conversationId: string, reason: string): boolean;
+  failStageLaunch?(launchId: string, conversationId: string, reason: string, abandonedAdmission?: boolean): boolean;
   /** After identity-confirmed termination, fence the original first delivery. */
   failStoppedStageLaunch?(launchId: string, conversationId: string, reason: string, eligible: () => boolean,
     options?: { manualRetry?: boolean; retryClaimId?: string }): Promise<boolean>;
@@ -1042,7 +1043,7 @@ async function spawnPipelineAgent(
       assertAdmissionCurrent();
       // A writer retry must recheck the drain before creating its receipt.
       if (activeDrain() && !registry.spawnReceiptForClientAttempt(input.clientAttemptId)) throw new PipelineAdmissionHeld();
-    }, { deadline });
+    }, { deadline, failOnWriterRefusal: true });
   if (begun.kind === "conflict") throw new Error("pipeline spawn attempt conflicts with its original request");
   try {
     await onReserved({
@@ -2323,6 +2324,7 @@ export function defaultPipelinePorts(
         accountId: receipt.accountId,
         error: receipt.error,
         staged: receipt.key !== null,
+        abandonedAdmission: registry.abandonedStageAdmission(receipt) && !evidence.generation,
         neverBegan: receipt.state === "failed" && !receipt.rejection
           && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error))
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
@@ -2391,7 +2393,7 @@ export function defaultPipelinePorts(
       if (message.receipt.status === "rejected" || message.receipt.status === "failed") return "rejected";
       return eligible() ? "matched" : "unknown";
     }),
-    failStageLaunch: (launchId, conversationId, reason) => {
+    failStageLaunch: (launchId, conversationId, reason, abandonedAdmission) => {
       // Refresh at the write boundary: a receipt that published meanwhile wins.
       const receipt = registry.readOnlySnapshot().receipts[launchId];
       if (!receipt || receipt.conversationId !== conversationId
@@ -2404,7 +2406,7 @@ export function defaultPipelinePorts(
       /* The engine's tick is synchronous here: a non-waiting write, and a
          lock held elsewhere answers false, which the next tick asks again
          (docs/design/delivery-progress-and-drain.md, C5). */
-      const failed = registry.failNeverStartedStageSpawnNow(launchId, conversationId, reason);
+      const failed = registry.failNeverStartedStageSpawnNow(launchId, conversationId, reason, abandonedAdmission);
       invalidateRegistryProjection();
       return failed;
     },
@@ -12474,11 +12476,24 @@ async function replaceUnansweredStageLaunch(
   return true;
 }
 
+/** The failure write can itself lose admission. Repair only a parked,
+ * unconsumed reservation, before retry checks its entire launch history. */
+function settleAbandonedAdmission(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+  if (pipeline.state !== "needs_decision" || !attempt.launchId || !attempt.conversationId
+    || attempt.activation || attempt.report || attempt.verdict || attempt.completedAt || attempt.agentPath
+    || attempt.sessionId || attempt.paneId || openRuntimeSwitch(attempt) || pipelineSurvivorRefusal(pipeline)) return false;
+  const receipt = ports.spawnReceipt(attempt.launchId);
+  return receipt?.abandonedAdmission === true && receipt.conversationId === attempt.conversationId
+    && ports.failStageLaunch?.(attempt.launchId, attempt.conversationId,
+      attempt.error ?? "stage admission ended before membership was recorded", true) === true;
+}
+
 /** Reconcile old never-started parks through the same bounded replacement. */
 async function settleAbandonedLaunch(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
   if (pipeline.state !== "closed" && attempt.state === "running") return false;
   const stage = currentStage(pipeline);
   if (pipeline.state !== "closed" && stage?.kind === "run" && currentAttempt(pipeline, stage.id) === attempt) {
+    if (settleAbandonedAdmission(pipeline, attempt, ports)) return true;
     const recovery = unansweredLaunchRecovery(attempt, attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null);
     if (recovery && await replaceUnansweredStageLaunch(pipeline, stage, attempt, recovery, ports)) return true;
   }
@@ -19073,11 +19088,13 @@ async function applyPipelinePatch(
         }
         if (attempt.launchId) await persist();
       }
+      if (stage?.kind === "run" && attempt) settleAbandonedAdmission(pipeline, attempt, ports);
       const launchToRetry = stage?.kind === "run" && attempt?.launchId && pipeline.state === "needs_decision"
         ? ports.spawnReceipt(attempt.launchId) : null;
       const boundSpawnRetry = stage?.kind === "run" && attempt?.launchId && !attempt.report && !attempt.verdict
         && pipeline.state === "needs_decision"
         && (attempt.error?.startsWith("stage launch recovery cannot prove no dispatch began:")
+          || attempt.restartContext && launchToRetry?.neverBegan === true && launchToRetry.state === "failed" && !attempt.completedAt
           || launchToRetry?.state === "starting" && launchCut !== null
           || attempt.retiredLaunches?.length && launchToRetry?.state === "failed"
           || isUnverifiedDeliverySpawnFailure(launchToRetry?.error ?? "")

@@ -41,7 +41,7 @@ export function observeRegistryWriter<T extends Database>(
   return db;
 }
 
-export function registryWriterDetail(filename: string): string {
+export function observedRegistryWriter(filename: string): string | null {
   try {
     const writer = JSON.parse(fs.readFileSync(`${filename}.writer.json`, "utf8")) as Writer;
     if (Number.isInteger(writer.pid) && typeof writer.callSite === "string"
@@ -49,5 +49,10 @@ export function registryWriterDetail(filename: string): string {
       return `holder=${writer.callSite} pid=${writer.pid} age=${Math.max(0, Date.now() - writer.acquiredAt)}ms`;
     }
   } catch { /* external SQLite writers may not publish evidence */ }
-  return "holder=unattributed SQLite writer; inspect other state database writers and retry";
+  return null;
+}
+
+export function registryWriterDetail(filename: string, observed?: string): string {
+  return observedRegistryWriter(filename) ?? (observed ? `${observed} (observed during contention)`
+    : "holder=unattributed SQLite writer; inspect other state database writers and retry");
 }

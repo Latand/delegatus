@@ -8,7 +8,7 @@ import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptA
 import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
 import { recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
-import { registryWriterDetail } from "./registryWriter";
+import { observedRegistryWriter, registryWriterDetail } from "./registryWriter";
 import { STRUCTURED_CLAIM_PREFIX, structuredClaimIdentity } from "./structuredClaimIdentity";
 import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } from "./cleanerLaunchPolicy";
 import { assertMemberLaunchAllowed, memberLaunchRevocationId } from "@/lib/team/memberLaunchAuthority";
@@ -9548,13 +9548,24 @@ export class AgentRegistry {
   async beginSpawnRequestAsync(input: SpawnRequest, guard?: () => void, options: {
     /** Absolute monotonic cutoff supplied by a caller with a persisted budget. */
     deadline?: number;
+    /** Pipeline stages replace a refused launch under a fresh attempt key. */
+    failOnWriterRefusal?: boolean;
   } = {}): Promise<SpawnBeginResult> {
     const caller = input.purpose === "resume-successor" ? "resume" : "spawn";
     // One bounded admission slice; the pipeline persists its longer lane deadline.
     // Membership can need a separate state writer, so two seconds is not enough
     // to admit and then record it under load.
     const deadline = Math.min(options.deadline ?? Infinity, performance.now() + (this.writerDeadlineMs ?? 30_000));
-    const busy = (label: string) => new RegistryWriterBusyError(label, this.writerHolderDetail());
+    // A writer can release its sidecar during the last backoff or before
+    // the caller observes refusal. Keep evidence scoped to this probe loop.
+    let observed: string | null | undefined;
+    const observe = () => {
+      if (this.sqliteStore) observed = observedRegistryWriter(this.sqliteStore.filename) ?? observed ?? null;
+    };
+    const busy = (label: string) => new RegistryWriterBusyError(label,
+      this.sqliteStore && observed === undefined
+        ? observedRegistryWriter(this.sqliteStore.filename) ?? "admission deadline elapsed without a refused SQLite probe"
+        : this.writerHolderDetail(observed ?? undefined));
     const remaining = () => Math.max(0, deadline - performance.now());
     const check = (label: string) => {
       if (performance.now() >= deadline) throw busy(label);
@@ -9562,8 +9573,9 @@ export class AgentRegistry {
     };
     check(`${caller} admission`);
     const written = await this.accountMutationWrite(`${caller} admission`, () => this.reserveSpawnRequest(input),
-      () => check(`${caller} admission`), { waitMs: remaining() });
+      () => check(`${caller} admission`), { waitMs: remaining(), onWriterBusy: observe });
     if (!written.acquired) throw busy(`${caller} admission`);
+    observed = undefined;
     const result = written.value;
     // Only this invocation's fresh reservation is its own admission in flight.
     const inFlight = result.kind === "created" ? result.receipt.launchId : null;
@@ -9588,8 +9600,9 @@ export class AgentRegistry {
           await new Promise<void>(resolve => setImmediate(resolve));
           const recorded = await this.accountMutationWrite(`${caller} membership record`, () => {
             this.recordSpawnMembership(result.receipt, admission.taskIds);
-          }, () => check(`${caller} membership record`), { waitMs: remaining() });
+          }, () => check(`${caller} membership record`), { waitMs: remaining(), onWriterBusy: observe });
           if (!recorded.acquired) throw busy(`${caller} membership record`);
+          observed = undefined;
         }
       }
       check(`${caller} admission`);
@@ -9599,8 +9612,27 @@ export class AgentRegistry {
       // so a later claimant or a settled host keeps its custody.
       try {
         if (result.kind === "created" && result.receipt.admissionOwner) {
-          await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
-            this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+          const { launchId, admissionOwner } = result.receipt;
+          if (options.failOnWriterRefusal && error instanceof RegistryWriterBusyError) {
+            // No dispatch is possible before this method returns. A replay,
+            // host setup or new owner that progressed meanwhile wins the CAS.
+            await this.failStructuredSpawnOffLoop(launchId, error.message, {
+              announce: false,
+              recoveryFence: (file, row) => {
+                if (row.transport !== "structured" || row.purpose !== "launch" || row.state !== "starting"
+                  || row.key || row.pane || row.verifiedHost || row.artifactPath || row.hostSetup || row.hostSetupStartedAt
+                  || file.conversations[resolveConversationAlias(file, row.conversationId)]?.generations.length
+                  || row.membershipAdmitted !== result.receipt.membershipAdmitted
+                  || row.queuedPinnedSpawn || !row.admissionOwner
+                  || !sameRecordedProcessIdentity(row.admissionOwner, admissionOwner)) return false;
+                row.admissionOwner = null;
+                return true;
+              },
+            });
+          } else {
+            await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: launchId }, () =>
+              this.releaseSpawnActuation(launchId, admissionOwner));
+          }
         }
       } finally {
         if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
@@ -9611,8 +9643,8 @@ export class AgentRegistry {
     return result;
   }
 
-  private writerHolderDetail(): string {
-    if (this.sqliteStore) return registryWriterDetail(this.sqliteStore.filename);
+  private writerHolderDetail(observed?: string): string {
+    if (this.sqliteStore) return registryWriterDetail(this.sqliteStore.filename, observed);
     try {
       const lock = `${this.filename}.write-lock`;
       const writer = JSON.parse(fs.readFileSync(this.lockOwnerFile(lock), "utf8")) as ProcessIdentity & { callSite?: string; acquiredAt?: number };
@@ -9626,6 +9658,7 @@ export class AgentRegistry {
     operationId?: string | null;
     correlate?: (value: T) => BlockingWaitCorrelation | null;
     waitMs?: number;
+    onWriterBusy?: () => void;
     /** Mixed account/state writers share state.sqlite with this registry.
      * Probe first, then release SQLite before their callback; account custody
      * remains held and every registry mutation still makes a zero-wait probe.
@@ -9663,6 +9696,7 @@ export class AgentRegistry {
                 return probe.acquired ? withWaitCorrelation(correlation, invoke) : probe;
               }
               const probe = this.deliveryWriteNow(correlation, invoke, { recordRefusal: false });
+              if (!probe.acquired) options.onWriterBusy?.();
               return probe.acquired ? probe.value : probe;
             }, {
               holder: label, caller: label,
@@ -11086,16 +11120,26 @@ export class AgentRegistry {
     return written.value.result;
   }
 
+  /** A membership writer can outlast even the failure write. Reuse the
+      admission liveness bound before recovering such a parked reservation. */
+  abandonedStageAdmission(receipt: SpawnReceipt): boolean {
+    return receipt.state === "starting" && receipt.membershipAdmitted === false
+      && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
+      && !receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.queuedPinnedSpawn
+      && !this.spawnReceiptAdmissionLive(receipt);
+  }
+
   /** Fails an unpublished stage only while no recorded agent can still run.
       The evidence is checked inside the failure transaction, so a new writer,
       generation or transcript arriving before the write retains the launch. */
-  failNeverStartedStageSpawnNow(launchId: string, conversationId: string, error: string): boolean {
+  failNeverStartedStageSpawnNow(launchId: string, conversationId: string, error: string, abandonedAdmission = false): boolean {
     const written = this.deliveryWriteNow({ label: "spawn.fail", operationId: `spawn_message_${launchId}` },
       () => this.failStructuredSpawnInFile(launchId, error, {
         recoveryFence: (file, receipt) => {
           if (receipt.conversationId !== conversationId || receipt.transport !== "structured" || receipt.purpose !== "launch"
             || !["starting", "path-pending"].includes(receipt.state) || receipt.pane || receipt.verifiedHost
-            || (receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) return false;
+            || (abandonedAdmission ? !this.abandonedStageAdmission(receipt)
+              : receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) return false;
           const recovery = stagedLaunchRecovery(receipt);
           if (recovery && recovery.phase !== "unpublished") return false;
           // The unpublished envelope predates an independent first-message
@@ -11118,6 +11162,7 @@ export class AgentRegistry {
               || !isFirstMessage(owner) || owner.terminalState !== null || owner.terminalDisposition !== null) return false;
           }
           const conversation = file.conversations[resolveConversationAlias(file, receipt.conversationId)];
+          if (abandonedAdmission && conversation?.generations.length) return false;
           const absent = (pathname: string | null) => {
             if (!pathname) return true;
             try { fs.statSync(pathname); return false; }
@@ -11154,6 +11199,7 @@ export class AgentRegistry {
             if (!entry.structuredHost?.process && !entry.claimOwner
               && entry.status !== "dead" && entry.status !== "unhosted") return false;
           }
+          if (abandonedAdmission) receipt.admissionOwner = null;
           return true;
         },
       }));
