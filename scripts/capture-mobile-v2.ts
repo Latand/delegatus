@@ -564,6 +564,7 @@ export function buildEnvironment(home: Home, port: number): NodeJS.ProcessEnv {
     LLV_CLAUDE_HOME: path.join(home.home, ".claude"),
     LLV_CODEX_HOME: path.join(home.home, ".codex"),
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     NEXT_TELEMETRY_DISABLED: "1",
     DELEGATUS_TELEMETRY: "0",

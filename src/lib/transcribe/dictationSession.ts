@@ -61,19 +61,30 @@ interface OpenAiStream {
 const SEGMENT_SEARCH_SECONDS = 10;
 const SEGMENT_WINDOW_SECONDS = 0.1;
 
-/** Why dictation stopped early. "reconnect" recovered the retained audio after the
- * retry budget ran out; "reconnect-lost" ran out of budget and could not recover it. */
-export type DictationIssue = "tail" | "recovery" | "buffer" | "reconnect" | "reconnect-lost";
+/** Why dictation ended without every word. "buffer" recovered the retained audio after the
+ * memory buffer filled with no durable store to continue into; "stored" ended a recording that
+ * continued into the durable store after the buffer filled, whose audio waits there for a
+ * transcription; "tail" and "recovery" lost the transcription of the retained audio. */
+export type DictationIssue = "tail" | "recovery" | "buffer" | "stored";
 
 export interface DictationSessionCallbacks {
   partial(text: string): void;
   commit(text: string, language?: TranscriptionLanguage): void;
-  done(text: string | null, issue?: DictationIssue): void;
+  /** `unrecognized` is the audio, in seconds, that no transcription accounted for when `text` is null. */
+  done(text: string | null, issue?: DictationIssue, unrecognized?: number): void;
   busy(): void;
   /** True while a dropped connection or a failed segment upload is being retried. */
   reconnecting?(active: boolean): void;
   /** A fresh single-use live token for this provider for a reconnect; null when none could be minted. */
   token?(provider: DictationLiveProvider): Promise<string | null>;
+  /** Every captured chunk, with the absolute sample it begins at, for a durable copy. */
+  audio?(chunk: Int16Array, start: number): void;
+  /** Audio before this absolute sample is transcribed and need not be kept any longer. */
+  confirmed?(through: number): void;
+  /** Whether the durable copy holds every chunk so far, so a full buffer can continue into it. */
+  durable?(): boolean;
+  /** True once the buffer filled during an outage and recording continues into the durable copy only. */
+  offline?(active: boolean): void;
   language: TranscriptionLanguage;
 }
 
@@ -88,9 +99,11 @@ export interface DictationSessionCallbacks {
  * connection that drops, errors or stalls is replaced with backoff for up to
  * DICTATION_RECONNECT_MS; each new connection receives the retained audio from
  * that seam once, in order, so no sample is lost and no confirmed one is sent
- * twice. Batch recordings upload in segments, retried on the same budget. Once
- * the budget is spent the recording stops and the retained audio is recovered
- * through one batch upload.
+ * twice. Batch recordings upload in segments, retried on the same budget. A
+ * spent budget never ends the recording: only Stop does. Retries continue at the
+ * longest delay, and once the buffer fills the recording continues into the
+ * durable copy (`callbacks.audio`) alone, whose audio is transcribed after Stop.
+ * Without a durable copy a full buffer stops and recovers through one batch upload.
  */
 export class DictationSession {
   readonly ctx: AudioContext;
@@ -111,12 +124,17 @@ export class DictationSession {
   private connectTimer: number | null = null;
   private drainTimer: number | null = null;
   private drainDeadlineAt: number | null = null;
+  private drainExpired = false;
   private batchAbort: AbortController | null = null;
   private inputStopped = false;
   private ending = false;
   private ended = false;
   private limit = false;
   private exhausted = false;
+  /** The buffer filled and recording continues into the durable copy alone. */
+  private overflow = false;
+  /** One past the last captured absolute sample. */
+  private endSample = 0;
   private mode: "pending" | "live" | "batch" = "pending";
   private stopPromise: Promise<void> | null = null;
   /** When the current failure began; null while a connection is answering. */
@@ -148,6 +166,9 @@ export class DictationSession {
     this.trace.sampleRate = ctx.sampleRate;
     this.input = new DictationInput(ctx, stream, worklet, chunk => {
       if (this.inputStopped || this.ended) return;
+      this.callbacks.audio?.(chunk, this.endSample);
+      this.endSample += chunk.length;
+      if (this.overflow) { this.trace.capturedSamples += chunk.length; return; }
       const count = Math.min(chunk.length, this.capacity - this.trace.bufferedSamples);
       if (count) {
         this.chunks.push(count === chunk.length ? chunk : chunk.slice(0, count));
@@ -164,8 +185,23 @@ export class DictationSession {
   }
 
   private bufferFull() {
+    if (this.overflow || this.ending || this.ended) return;
+    if (!this.inputStopped && this.callbacks.durable?.()) { this.goOffline(); return; }
     this.limit = true;
     void this.recover();
+  }
+
+  /** The buffer is full: stop streaming and keep recording into the durable copy alone. */
+  private goOffline(): void {
+    this.overflow = true;
+    this.clearConnect(); this.clearRetry();
+    this.segment?.abort.abort(); this.segment = null;
+    const ws = this.ws; this.ws = null;
+    try { ws?.close(); } catch { /* Retired. */ }
+    if (this.trace.connectOutcome === "pending") this.trace.connectOutcome = "error";
+    this.setReconnecting(false);
+    publishDictationTrace(this.trace);
+    this.callbacks.offline?.(true);
   }
 
   get active(): boolean { return !this.stopRequested && !this.ending && !this.ended; }
@@ -336,6 +372,7 @@ export class DictationSession {
       this.baseSample += count;
       this.trace.bufferedSamples -= count;
     }
+    this.callbacks.confirmed?.(this.baseSample);
   }
   private clearConnect(): void { if (this.connectTimer !== null) window.clearTimeout(this.connectTimer); this.connectTimer = null; }
   private clearRetry(): void {
@@ -350,7 +387,7 @@ export class DictationSession {
   }
   /** The provider confirmed audio (a commit, a segment or finalised silence): the next failure starts a whole new budget. */
   private confirmed(): void {
-    this.outageAt = null; this.spentMs = 0; this.attempt = 0;
+    this.outageAt = null; this.spentMs = 0; this.attempt = 0; this.exhausted = false;
     this.setReconnecting(false);
   }
   private setReconnecting(active: boolean): void {
@@ -374,6 +411,8 @@ export class DictationSession {
   private finishInput(): void {
     if (this.inputStopped || this.ended) return;
     this.stopInput();
+    // A recording that continued into the durable copy is transcribed from there.
+    if (this.overflow) { this.finish(null, "stored"); return; }
     this.flush();
     // Audio still held back by a full socket is recovered through the batch route.
     if (this.mode !== "live" || this.ws?.readyState !== WebSocket.OPEN || this.sentChunks < this.chunks.length) { void this.recover(); return; }
@@ -382,9 +421,9 @@ export class DictationSession {
     this.drainTimer = window.setTimeout(() => {
       this.drainTimer = null;
       this.trace.drainOutcome = "deadline";
-      // OpenAI still holds every unreleased turn from the confirmed seam: one batch upload recovers it.
-      if (this.openAi) { void this.recover(); return; }
-      this.finish(null, "tail");
+      // Every unconfirmed sample since the seam is still retained: one batch upload recovers it.
+      this.drainExpired = true;
+      void this.recover();
     }, DICTATION_DRAIN_MS);
     publishDictationTrace(this.trace);
     const openAi = this.openAi;
@@ -474,7 +513,7 @@ export class DictationSession {
 
   /** The live connection is gone or unusable: retire it and retry on the budget, keeping every retained sample. */
   private lost(reason: DictationRetireReason, failedAt = Date.now()): void {
-    if (this.ending || this.ended) return;
+    if (this.ending || this.ended || this.overflow) return;
     if (this.trace.retireReasons.length < DICTATION_RETIRE_LIMIT) this.trace.retireReasons.push(reason);
     // A Stop already draining recovers what it has under the provider's tail allowance.
     if (this.inputStopped) { void this.recover(); return; }
@@ -496,11 +535,12 @@ export class DictationSession {
     const now = Date.now();
     this.outageAt ??= Math.min(now, began);
     const remaining = DICTATION_RECONNECT_MS - this.spentMs - (now - this.outageAt);
-    if (remaining <= 0) { this.exhausted = true; void this.recover(); return; }
+    // A spent budget no longer ends the recording; retries continue at the longest delay until Stop.
+    if (remaining <= 0) this.exhausted = true;
     this.setReconnecting(true);
     this.trace.reconnects++;
     publishDictationTrace(this.trace);
-    const delay = reconnectDelay(this.attempt++, remaining);
+    const delay = reconnectDelay(this.attempt++, remaining > 0 ? remaining : Number.POSITIVE_INFINITY);
     const generation = this.retryGeneration;
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
@@ -534,7 +574,7 @@ export class DictationSession {
 
   /** In batch mode a long recording transcribes in segments, so the buffer never fills while the route answers. */
   private maybeSegment(): void {
-    if (this.mode !== "batch" || this.segment || this.retryTimer !== null || !this.active || this.inputStopped) return;
+    if (this.mode !== "batch" || this.overflow || this.segment || this.retryTimer !== null || !this.active || this.inputStopped) return;
     const rate = this.ctx.sampleRate;
     const length = DICTATION_UNCONFIRMED_SECONDS * rate;
     if (this.trace.bufferedSamples < length) return;
@@ -599,7 +639,7 @@ export class DictationSession {
     // A Soniox close during live Stop shares the original drain deadline. An OpenAI Stop that
     // did not drain, by close or by deadline, gets one bounded upload for its unreleased turns.
     const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS
-      : this.openAi ? DICTATION_TAIL_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
+      : this.openAi || this.drainExpired ? DICTATION_TAIL_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
     const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery"); }, allowance);
     try {
       const form = new FormData(); form.append("file", this.wav(), "dictation.wav"); form.append("language", this.callbacks.language);
@@ -629,19 +669,11 @@ export class DictationSession {
       parts.push(count === chunk.length ? chunk : chunk.subarray(0, count));
       at += count;
     }
-    const factor = Math.max(1, Math.floor(this.ctx.sampleRate / DICTATION_UPLOAD_SAMPLE_RATE));
-    const rate = Math.round(this.ctx.sampleRate / factor);
-    const body = factor === 1 ? parts.map(part => part.slice()) : [averageDown(parts, factor)];
-    const bytes = body.reduce((sum, part) => sum + part.length, 0) * DICTATION_BYTES_PER_SAMPLE;
-    const header = new ArrayBuffer(44); const view = new DataView(header);
-    const tag = (offset: number, text: string) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
-    tag(0, "RIFF"); view.setUint32(4, 36 + bytes, true); tag(8, "WAVE"); tag(12, "fmt "); view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
-    view.setUint16(32, 2, true); view.setUint16(34, 16, true); tag(36, "data"); view.setUint32(40, bytes, true);
-    return new Blob([header, ...body.map(part => part.buffer as ArrayBuffer)], { type: "audio/wav" });
+    return dictationWav(parts, this.ctx.sampleRate);
   }
   private finish(text: string | null, issue?: DictationIssue): void {
     if (this.ended) return;
+    const unrecognized = (this.endSample - this.baseSample) / this.ctx.sampleRate;
     this.ended = true; this.stopInput(); this.clearConnect(); this.clearRetry();
     this.segment?.abort.abort(); this.segment = null;
     this.setReconnecting(false);
@@ -650,13 +682,14 @@ export class DictationSession {
     if (ws) { try { ws.close(1000); } catch { /* Closed. */ } }
     this.trace.endedAt = Date.now();
     this.trace.outcome = this.discarded ? "discarded" : text === null ? "incomplete"
-      : this.exhausted ? "reconnect-limit" : this.limit ? "buffer-limit" : "complete";
+      : this.limit ? "buffer-limit" : this.exhausted ? "reconnect-limit" : "complete";
     publishDictationTrace(this.trace);
     this.chunks = [];
-    // Words already confirmed are in the draft; the stop says why it happened.
-    // A recovery that failed after the budget ran out says so; it never claims recovered text.
-    this.callbacks.done(text, this.discarded ? issue : this.exhausted ? (text === null ? "reconnect-lost" : "reconnect")
-      : this.limit && text !== null ? "buffer" : issue);
+    // Words already confirmed are in the draft; a stop without the rest says why.
+    // A recovered text never claims a loss, and a lost one never claims recovery.
+    if (this.discarded) { this.callbacks.done(text, issue); return; }
+    if (text !== null) { this.callbacks.done(text, this.limit ? "buffer" : undefined); return; }
+    this.callbacks.done(null, issue ?? "recovery", unrecognized);
   }
   /** Retire the early capture when handing ownership to ElevenLabs, whose socket captures on its own. */
   release(): boolean {
@@ -671,6 +704,20 @@ export class DictationSession {
     this.batchAbort?.abort();
     this.finish(null);
   }
+}
+
+/** 16-bit mono PCM as a WAV at no more than the upload rate, so the whole retry span stays inside the route's size limit. */
+export function dictationWav(parts: readonly Int16Array[], sampleRate: number): Blob {
+  const factor = Math.max(1, Math.floor(sampleRate / DICTATION_UPLOAD_SAMPLE_RATE));
+  const rate = Math.round(sampleRate / factor);
+  const body = factor === 1 ? parts.map(part => part.slice()) : [averageDown(parts, factor)];
+  const bytes = body.reduce((sum, part) => sum + part.length, 0) * DICTATION_BYTES_PER_SAMPLE;
+  const header = new ArrayBuffer(44); const view = new DataView(header);
+  const tag = (offset: number, text: string) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  tag(0, "RIFF"); view.setUint32(4, 36 + bytes, true); tag(8, "WAVE"); tag(12, "fmt "); view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true); tag(36, "data"); view.setUint32(40, bytes, true);
+  return new Blob([header, ...body.map(part => part.buffer as ArrayBuffer)], { type: "audio/wav" });
 }
 
 /** Averages each run of `factor` samples into one: a box low-pass ahead of the decimation. */

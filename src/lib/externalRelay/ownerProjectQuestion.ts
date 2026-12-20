@@ -5,7 +5,7 @@ import { bridgeDirectiveBody, bridgeDirectiveId } from "@/lib/bridge/directive";
 import { statePath } from "@/lib/configDir";
 import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
-import { namedProjectDirectory, ProjectNameRefusal, resolveNamedProject, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
+import { namedProjectDirectory, projectHint, ProjectNameRefusal, resolveNamedProject, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { AnswerCapabilities } from "./answerV2";
 import { submitDirective } from "./dmTask";
@@ -46,6 +46,8 @@ const questionSchema = z.strictObject({
   quoted: z.array(z.string().max(4_000)).max(12),
   context: z.string().max(40_000),
   language: z.enum(["uk", "ru", "en"]),
+  /** The projects an ambiguous name fit, with what tells them apart. */
+  candidates: z.array(z.strictObject({ name: bounded(256), seat: z.boolean(), folder: bounded(256).nullable() })).max(MAX_NAMES).optional(),
   createdAt: z.iso.datetime(), expiresAt: z.iso.datetime(),
   /** The follow-up that was asked again; a second ambiguity closes the question. */
   askedAgain: z.strictObject({ requestId: bounded(128), text: z.string().max(4_000) }).optional(),
@@ -126,6 +128,15 @@ export function requestExcerpt(question: Pick<OwnerProjectQuestion, "request" | 
   return points.length > EXCERPT_POINTS ? `${points.slice(0, EXCERPT_POINTS - 1).join("").trimEnd()}…` : said;
 }
 
+/** The candidates a refusal named, bounded to what the record keeps. */
+function questionCandidates(value: unknown): Pick<OwnerProjectQuestion, "candidates"> {
+  if (!Array.isArray(value)) return {};
+  const candidates = value.slice(0, MAX_NAMES).flatMap((row: { name?: unknown; seat?: unknown; folder?: unknown }) =>
+    row && typeof row.name === "string" && row.name.trim() && typeof row.seat === "boolean"
+      ? [{ name: row.name.slice(0, 256), seat: row.seat, folder: typeof row.folder === "string" && row.folder ? row.folder.slice(0, 256) : null }] : []);
+  return candidates.length > 1 ? { candidates } : {};
+}
+
 export type RememberedProjectQuestion = { recorded: boolean; replaced: string | null };
 
 /**
@@ -134,7 +145,7 @@ export type RememberedProjectQuestion = { recorded: boolean; replaced: string | 
  * open question in the same chat is replaced, and the result names it so the
  * owner hears that it is no longer waiting.
  */
-export async function rememberProjectQuestion(conversationId: string, context: string, code: unknown, now = Date.now()): Promise<RememberedProjectQuestion> {
+export async function rememberProjectQuestion(conversationId: string, context: string, code: unknown, now = Date.now(), candidateNames?: unknown): Promise<RememberedProjectQuestion> {
   const none = { recorded: false, replaced: null };
   if (typeof code !== "string" || !PROJECT_QUESTION_CODES.has(code) || !context.trim()) return none;
   const run = liveOwnerRelayRunRecord(conversationId);
@@ -152,6 +163,7 @@ export async function rememberProjectQuestion(conversationId: string, context: s
     request: { text: turn.request.text.slice(0, 20_000), requestText: turn.request.requestText?.slice(0, 20_000) ?? null },
     quoted: ownerChain(raw).slice(0, 12).map(text => text.slice(0, 4_000)),
     context: context.slice(0, 40_000), language: relayLanguage(ownerTexts(raw, turn.request)),
+    ...(code === "ambiguous_project" ? questionCandidates(candidateNames) : {}),
     createdAt: new Date(now).toISOString(), expiresAt: new Date(now + LIFETIME_MS).toISOString(),
   };
   if (!questionSchema.safeParse(question).success) return none;
@@ -289,6 +301,17 @@ function visibleNames(request: ExternalRelayRequest, directory: Pick<NamedProjec
   return labels.filter(label => labelInWords(words, label));
 }
 
+/** The visible labels, each repeated label followed by what tells its projects apart. */
+function distinguishedNames(request: ExternalRelayRequest, directory: Pick<NamedProjectDirectory, "labels" | "detail">, projects: readonly string[]): string[] {
+  const shown = visibleNames(request, directory, projects);
+  const repeated = new Set(shown.filter((label, index) => shown.indexOf(label) !== index));
+  if (!repeated.size) return shown;
+  const folders = privateOwnerChat(request);
+  return projects.map(project => ({ project, label: directory.labels.get(project) ?? project })).filter(row => repeated.has(row.label))
+    .map(row => `${row.label} [${projectHint(directory.detail(row.project), folders)}]`)
+    .concat(shown.filter(label => !repeated.has(label)));
+}
+
 function withNames(text: string, language: RelayLanguage, names: readonly string[]): string {
   if (!names.length) return text;
   const shown = names.slice(0, MAX_NAMES).join(", ") + (names.length > MAX_NAMES ? ", …" : "");
@@ -302,12 +325,25 @@ function relayReply(request: ExternalRelayRequest, caps: Pick<AnswerCapabilities
     ...(caps.rich ? { format: "plain" as const, buttons: [] } : {}) };
 }
 
+/** The candidates this chat may be told about: all of them, with their folders,
+ * in the owner's private chat; elsewhere only those whose whole label the chat's
+ * own messages already contain, without folders. */
+export function visibleQuestionCandidates(request: ExternalRelayRequest, question: Pick<OwnerProjectQuestion, "candidates">): string[] {
+  const candidates = question.candidates ?? [];
+  const privateChat = privateOwnerChat(request);
+  const words = privateChat ? null : messageWords(request.input.conversation.map(message => message.text).join("\n"));
+  return candidates.filter(candidate => !words || labelInWords(words, candidate.name))
+    .map(candidate => `${candidate.name} [${projectHint(candidate, privateChat)}]`);
+}
+
 /** The first question, for a guest handoff whose own reply is fixed text.
- * A guest chat names no project the chat has not shown. */
-export function projectQuestionText(question: OwnerProjectQuestion, language: RelayLanguage): string {
+ * It names only the candidates `shown` allows, so a guest chat hears no project
+ * the chat has not shown. */
+export function projectQuestionText(question: OwnerProjectQuestion, language: RelayLanguage, shown: readonly string[] = []): string {
   const copy = COPY[language];
   const ask = copy.ask[question.code] ?? copy.ask.project_required!;
-  return question.replaced ? `${ask} ${copy.replaced(question.replaced.excerpt)}` : ask;
+  const named = question.code === "ambiguous_project" ? withNames(ask, language, shown) : ask;
+  return question.replaced ? `${named} ${copy.replaced(question.replaced.excerpt)}` : named;
 }
 
 /** A project selection can be addressed to the bot and punctuated. The text
@@ -382,7 +418,7 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
           return null;
         }
         writeRecord(file, { ...record, open: { ...question, askedAgain: { requestId: request.request_id, text: trigger.text.slice(0, 4_000) } } });
-        return reply(withNames(copy.several, language, visibleNames(request, directory, matches)));
+        return reply(withNames(copy.several, language, distinguishedNames(request, directory, matches)));
       }
       const project = matches[0]!;
       const label = directory.labels.get(project) ?? project;
