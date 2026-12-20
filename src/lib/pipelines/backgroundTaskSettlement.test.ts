@@ -162,7 +162,7 @@ function append(...lines: Array<Record<string, unknown> | Array<Record<string, u
   fs.appendFileSync(transcript, lines.flat().map((line) => `${JSON.stringify(line)}\n`).join(""));
 }
 
-function harness(forge = false) {
+function harness(forge = true) {
   let wall = Date.parse("2026-09-19T12:15:00.000Z");
   const requests: string[] = [];
   const stops: string[] = [];
@@ -863,10 +863,11 @@ const recorderScript = fileURLToPath(new URL("../../../scripts/gate-wait.ts", im
 for (const engine of ["claude", "codex"] as const) {
   test.skipIf(process.platform !== "linux")(`a queued ${engine} recorder holds the lane beyond an hour and its receipt resumes it once`, async () => {
     const h = harness();
+    if (engine === "codex") h.ports.roleLookup = () => ({
+      engine, model: "test", effort: "high", access: "read-write", promptScaffold: "Builder guidance",
+    });
     const lane = await runningStage(h, true);
     if (engine === "codex") {
-      lane.runs[0]!.attempts[0]!.effectiveRole.engine = engine;
-      savePipelines([lane]);
       const terminalAt = h.now() + 1_000;
       h.ports.durableTurnEvidence = async () => ({ turn: "terminal", message: { ts: terminalAt, text: fenced("pass") }, lastRecordAt: terminalAt });
       h.ports.conversationGeneration = () => ({ engine, model: "test", effort: "high", serviceTier: null,
@@ -1339,6 +1340,8 @@ test("an explicit retry retires an idle check wait and ignores the interim fence
   endForCheck(h);
   await tickPipelines([], h.ports);
   h.ports.conversationTurnInterrupted = async () => "idle";
+  h.ports.spawnReceipt = launchId => ({ launchId, state: "completed", conversationId: STAGE_CONVERSATION,
+    sessionId: "session-1", transcript, paneId: null, accountId: "default" });
   const terminated: string[] = [];
   h.ports.stopSettledStageWriter = async target => {
     terminated.push(target.launchId!);

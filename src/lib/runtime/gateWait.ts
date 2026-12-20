@@ -32,7 +32,7 @@ function readGateMarker(file: string, limit: number): { text: string; identity: 
   }
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit || process.getuid && stat.uid !== process.getuid())
+    if (!stat.isFile() || stat.nlink !== BigInt(1) || stat.size > limit || process.getuid && stat.uid !== BigInt(process.getuid()))
       throw new Error("invalid gate marker");
     const buffer = Buffer.alloc(limit + 1);
     const size = fs.readSync(fd, buffer);

@@ -4698,19 +4698,19 @@ test("an automatic continuation excludes its reservation and still fences unrela
     enabled: () => true, client: () => client, registry: () => registry, kick: () => {},
     idleContinuationAllowed: reservedId => {
       guardReads++;
-      return outstandingDeliverySince(registry.readOnlySnapshot().file, conversation.id, reservedId) === null;
+      return outstandingDeliverySince(registry.readOnlySnapshot(), conversation.id, reservedId) === null;
     },
   });
   expect(continuation).toMatchObject({ ok: true });
   expect(commands).toBe(1);
   expect(guardReads).toBe(3);
-  expect(outstandingDeliverySince(registry.readOnlySnapshot().file, conversation.id)).not.toBeNull();
+  expect(outstandingDeliverySince(registry.readOnlySnapshot(), conversation.id)).not.toBeNull();
 
   registry.holdDelivery(conversation.id, "unrelated pending send", "unrelated-pending-send");
   const unrelated = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
     clientMessageId: "another-continuation", text: "continue", origin: { kind: "agent", role: "pipeline" } }, {
     enabled: () => true, client: () => client, registry: () => registry, kick: () => {},
-    idleContinuationAllowed: reservedId => outstandingDeliverySince(registry.readOnlySnapshot().file, conversation.id, reservedId) === null,
+    idleContinuationAllowed: reservedId => outstandingDeliverySince(registry.readOnlySnapshot(), conversation.id, reservedId) === null,
   });
   expect(unrelated).toMatchObject({ ok: false, status: 409 });
   expect(commands).toBe(1);

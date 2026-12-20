@@ -81,7 +81,7 @@ function observeRun(root: string, runId: string): StageCheckRun {
   if (exit) {
     let completedAt: number | undefined;
     try {
-      const exitFile = path.join(record.directory, "exit");
+      const exitFile = path.join(`${record.log}.gate`, "exit");
       const stat = fs.lstatSync(exitFile);
       if (stat.isFile() && !stat.isSymbolicLink()) completedAt = stat.mtimeMs;
     } catch { /* The receipt remains authoritative. */ }

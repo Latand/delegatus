@@ -8782,10 +8782,11 @@ async function requestStageVerdictOnce(
 
 const STAGE_CHECK_DELIVERY_WAIT_MS = 3 * 60_000;
 
-function harnessOwesCheckTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null, now: number): boolean {
+function harnessOwesCheckTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null, now: number, run: StageCheckRun): boolean {
   return attempt.effectiveRole.engine === "claude" && Boolean(durable
     && (liveBackgroundTasks(durable.backgroundTasks ?? [], now).length
-      || durable.backgroundReportedAt && durable.backgroundReportedAt >= (durable.lastAgentEventAt ?? 0)));
+      || durable.backgroundReportedAt && durable.backgroundReportedAt >= (durable.lastAgentEventAt ?? 0)
+        && (run.kind !== "finished" || run.completedAt === undefined || durable.backgroundReportedAt >= run.completedAt)));
 }
 
 function stageCheckTurnReady(durable: StageTurnEvidence | null, row: StageCheckWait): boolean {
@@ -8826,11 +8827,12 @@ async function deliverStageCheck(
   const current = () => {
     const live = findPipelineRecord(pipeline.id);
     const owner = live && currentAttempt(live, stage.id);
-    return pipeline.state === "running" && !pipeline.closedAt && !pipeline.hiddenAt && !attempt.report && !attempt.verdict
+    return pipeline.state === "running" && !pipeline.closedAt && !pipeline.hiddenAt
+      && (!attempt.report || attempt.report.seq === row.interimReportSeq) && !attempt.verdict
       && !openRuntimeSwitch(attempt) && !row.settledAt
       && live?.state === "running" && !live.closedAt && !live.hiddenAt && live.remoteAction?.state !== "pending"
       && live.controlGeneration === control && live.cursor?.stageId === stage.id && owner?.n === attempt.n
-      && !owner.report && !owner.verdict && !openRuntimeSwitch(owner)
+      && (!owner.report || owner.report.seq === row.interimReportSeq) && !owner.verdict && !openRuntimeSwitch(owner)
       && stageCompletionRuntimeFence(owner) === runtimeFence
       && (!ports.conversationGeneration || stageReportGenerationCurrent(owner, ports))
       && owner.stageCheckWaits?.some(item => item.runId === row.runId && !item.settledAt && item.delivery?.key === delivery.key);
@@ -8876,8 +8878,7 @@ async function deliverStageCheck(
     if (!current() || unixMs(ports.now()) >= unixMs(row.until) || !latest || !stageCheckTurnReady(latest, row)
       || active === true || stopped || restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(deployCut, ports)
       || ports.conversationDeliveryOutstanding?.(conversationId, reservedDeliveryId)
-      || !row.restartAt && harnessOwesCheckTurn(attempt, latest, unixMs(ports.now()))
-        && (run.kind !== "finished" || run.completedAt === undefined || (latest.backgroundReportedAt ?? 0) >= run.completedAt)
+      || !row.restartAt && harnessOwesCheckTurn(attempt, latest, unixMs(ports.now()), run)
       || latest.hasUndatedExternalPrompt || stageCheckTurnAt(latest) > delivery.turnAt
       || (latest.lastExternalPromptIndex ?? -1) >= (delivery.promptBoundary ?? Infinity)
       || (latest.newestExternalPromptAt ?? 0) > (delivery.externalPromptAt ?? 0)
@@ -9017,9 +9018,7 @@ async function holdForRecordedChecks(
       // The next pass either sees the harness turn or keeps the other rows held.
       return !attempt.report || remaining > 0;
     }
-    if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now))
-      && (run.kind !== "finished" || run.completedAt === undefined
-        || (durable?.backgroundReportedAt ?? 0) >= run.completedAt)) continue;
+    if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now), run)) continue;
     if (stageCheckTurnReady(durable, row)) await deliverStageCheck(pipeline, stage, attempt, row, run, exit, durable, ports, persist);
     break;
   }
