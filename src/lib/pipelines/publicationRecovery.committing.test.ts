@@ -8,7 +8,8 @@ isolatePublicationGit();
 
 test.each(["before restart", "after restart", "previously parked", "missing receipt", "lost content", "remote race"] as const)
 ("a replacement settles a published stage rebased on main (%s)", async shape => {
-  const f = await fixture(undefined, [{ ...stages[0]!, next: "fix" }, { ...stages[0]!, id: "fix" }, stages[1]!]);
+  const build = { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: "fix" };
+  const f = await fixture(undefined, [build, { ...build, id: "fix", next: "review" }, stages[1]!]);
   try {
     const lane = f.lane();
     await f.commit("published implementation");
