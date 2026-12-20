@@ -10331,7 +10331,7 @@ export function viewerMcpBindings(
         context?.assertCaller?.();
         if (args.action !== "read") {
           const assertCurrent = () => {
-            context?.signal?.throwIfAborted();
+            if (context) throwIfCallEnded(context);
             context?.assertCaller?.();
             authority.assertCurrent();
           };
@@ -10354,7 +10354,11 @@ export function viewerMcpBindings(
           assertCurrent();
           return curationOperationResult(readCurationOperation(operation)!);
         }
-        const assertReadCurrent = () => { context?.assertCaller?.(); authority.assertCurrent(); };
+        const assertReadCurrent = () => {
+          if (context) throwIfCallEnded(context);
+          context?.assertCaller?.();
+          authority.assertCurrent();
+        };
         const result = await readCuration(pass, typeof args.scope === "string" ? args.scope : undefined, typeof args.cursor === "string" ? args.cursor : undefined, undefined, assertReadCurrent, context?.signal);
         assertReadCurrent();
         return result;

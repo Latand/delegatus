@@ -2820,6 +2820,7 @@ test("a review of archived guidance creates no departure, restoration or false a
   refusal(held, input({ [scope]: [active] }, { archive: [decision] }), "CURATE_INVALID");
   refusal(held, input({ [scope]: [active] }, { reviewArchive: [{ ...decision, id: active }] }), "CURATE_PARTITION");
   refusal(held, input({ [scope]: [active] }, { reviewArchive: [decision], restore: [id] }), "CURATE_PARTITION");
+  refusal(held, input({ [scope]: [active] }, { reviewArchive: [decision], rewrite: [{ id, rule: text, note: why }] }), "CURATE_PARTITION");
   const reviewed = applyCuration(held, input({ [scope]: [active] }, { reviewArchive: [decision] }), at(1));
   expect(reviewed.counts).toMatchObject({ archived: 0, restored: 0, changed: 1 });
   expect(row(id)).toMatchObject({ state: "archived", reason: "stale" });
@@ -2833,6 +2834,34 @@ test("a review of archived guidance creates no departure, restoration or false a
   const replay = applyCuration(next, input({ [scope]: [active] }, { archive: [decision], restore: [id] }), at(CURATION_INTERVAL_MS + 3000));
   expect(replay.counts).toMatchObject({ archived: 0, restored: 0, changed: 0 });
   expect(row(id)).toEqual(prior);
+});
+
+test("ordinary review rotates the archive window after a committed scope and never skips the active partition", async () => {
+  const scope = roleScope(PROJECT, "builder");
+  curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null,
+    budgetSweepCompletedAt: at(-1), decisionArchiveSweepCompletedAt: at(-1) }));
+  const active = fixture(scope, { id: "r_window_active" });
+  const archived = Array.from({ length: 40 }, (_, i) => fixture(scope, {
+    id: `r_window_${i}`, state: "archived", reason: "budget", changedAt: at(-i - 1),
+  }));
+  const first = pass();
+  const window = async (p: CuratorPass) => {
+    const ids: unknown[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await readCuration(p, scope, cursor, NOW);
+      if (!("rules" in page)) throw Error("expected a scope page");
+      ids.push(...page.rules.map(rule => rule.id));
+      if (page.reviewComplete) return ids;
+      cursor = page.cursor ?? undefined;
+    } while (cursor);
+    throw Error("missing end of review");
+  };
+  expect(await window(first)).toEqual([active, ...archived.slice(0, 32)]);
+  applyCuration(first, input({ [scope]: [active] }), at(10));
+  ended(first);
+  const next = pass(NOW + CURATION_INTERVAL_MS + 2000);
+  expect(await window(next)).toEqual([active, ...archived.slice(32)]);
 });
 
 test("the one-time sweep resumes at the next archive batch and the ordinary agenda stays bounded", async () => {

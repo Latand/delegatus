@@ -55,6 +55,9 @@ test("real MCP binding checks the live pass before dispatch and receipt replay",
   expect(resolutions).toBe(1);
   expect(read.ok).toBe(true); expect(read).toHaveProperty("revision", 1);
   const args = { clientRequestId: "apply-fixture", action: "apply", scopes: [{ scope, revision: 1, order: [id] }] };
+  const expired = await service.callTool("curate_rules", { ...args, clientRequestId: "expired-apply" }, { deadlineAt: 0 });
+  expect(expired.ok).toBe(false);
+  expect(readPass(pass.id)!.counts.calls).toBe(0);
   expect((await call(args)).ok).toBe(true);
   expect((await call(args)).ok).toBe(true);
   expect(readPass(pass.id)!.counts.calls).toBe(1);
@@ -278,7 +281,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
   const viewSource = await import("@/lib/memory/roleViewSource");
   const at = new Date(CUSTODY_NOW).toISOString();
   const archiveIds = Array.from({ length: 1_261 }, (_, i) => `r_archive-${String(i).padStart(4, "0")}`);
-  const extraActive = Array.from({ length: 55 }, (_, i) => `r_active-${String(i).padStart(2, "0")}`);
+  const extraActive = Array.from({ length: 57 }, (_, i) => `r_active-${String(i).padStart(2, "0")}`);
   const baseRule = {
     kind: "rule" as const, rule: "Read the current scope before applying the recorded change. ".repeat(5).trim(),
     why: "The scope revision records the evidence used to authorize the change.", hints: [], createdAt: at, changedAt: at,
@@ -296,7 +299,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
     const started = performance.now();
     const inventory = await f.call({ action: "read", clientRequestId: "large-inventory" });
     const listed = (inventory.scopes as Array<{ scope: string; chars: number; revision: number }>).find(row => row.scope === f.scope)!;
-    expect(listed).toMatchObject({ revision: 1, active: 56, left: archiveIds.length, bound: ROLE_MEMORY_BOUND });
+    expect(listed).toMatchObject({ revision: 1, active: 58, left: archiveIds.length, bound: ROLE_MEMORY_BOUND });
     expect(listed.chars).toBeGreaterThan(ROLE_MEMORY_BOUND);
     expect(inventory.budgetSweep).toContainEqual({ scope: f.scope, candidates: 64 });
 
@@ -304,7 +307,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
       f.call({ action: "read", scope: f.scope, clientRequestId, ...(cursor ? { cursor } : {}) });
     let page = await read("large-first-page"), pages = 0, reviewPages = 0;
     const firstCursor = page.cursor as string;
-    const active: string[] = [], archived: string[] = [];
+    const active: string[] = [], archived: string[] = [], candidates: string[] = [];
     const authorityBytes = () => readAttribution.snapshot(30_000).operations.find(row => row.name === "memory.curation-authority")?.decodedJsonBytes ?? 0;
     const before = authorityBytes();
     let now = CUSTODY_NOW + 6 * 60_000;
@@ -312,14 +315,18 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
       expect(page).toMatchObject({ ok: true, pass: f.pass.id, scope: f.scope, revision: listed.revision });
       expect(page.cursorReset).toBeUndefined();
       expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(24_000);
-      for (const rule of page.rules as Array<{ id: string; kind: string; reason?: string }>) {
+      for (const rule of page.rules as Array<{ id: string; kind: string; reason?: string; sweepCandidate?: boolean }>) {
+        if (rule.sweepCandidate) candidates.push(rule.id);
         if (rule.kind === "active") active.push(rule.id);
         else {
           expect(rule).toMatchObject({ kind: "left", reason: "budget" });
           archived.push(rule.id);
         }
       }
-      if (page.reviewComplete && !reviewPages) reviewPages = pages + 1;
+      if (page.reviewComplete && !reviewPages) {
+        expect(candidates).toEqual(archiveIds.slice(0, 64));
+        reviewPages = pages + 1;
+      }
       if (!page.cursor) break;
       if (++pages > 200) throw Error("scope pagination did not end");
       f.f.setNow(now);
@@ -329,6 +336,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
     }
     expect(active).toEqual([...extraActive].reverse().concat(f.id));
     expect(archived).toEqual(archiveIds);
+    expect(candidates).toEqual(archiveIds.slice(0, 64));
     const elapsed = performance.now() - started;
     console.info(`Curator inventory and ${pages + 1} pages in ${Math.round(elapsed)} ms, review complete after ${reviewPages} pages`);
     expect(elapsed).toBeLessThan(30_000);
@@ -354,13 +362,18 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
     });
     expect(await read("changed-comparisons", firstCursor)).toMatchObject({ ok: false, details: { code: "CURATE_STALE" } });
 
-    const restored = archived.at(-1)!;
+    const restored = candidates[0]!;
+    expect(await f.call({ action: "apply", clientRequestId: "invalid-archive",
+      scopes: [{ scope: f.scope, revision: listed.revision, order: active }],
+      archive: [{ id: restored, reason: "stale", note: "The rule is already archived." }],
+    })).toMatchObject({ ok: false, details: { code: "CURATE_INVALID" } });
     expect(await f.call({ action: "apply", clientRequestId: "large-dispositions",
       scopes: [{ scope: f.scope, revision: listed.revision, order: [...active.slice(0, 40), restored] }],
       archive: active.slice(40).map(id => ({ id, reason: "stale", note: "The retained guidance covers this scope check." })),
       restore: [restored],
+      reviewArchive: candidates.slice(1).map(id => ({ id, reason: "stale", note: "The earlier procedure has been retired." })),
     })).toMatchObject({ ok: true, disposition: "committed", revisions: [{ scope: f.scope, input: 1, result: 2 }],
-      counts: { calls: 1, archived: 16, restored: 1 } });
+      counts: { calls: 1, archived: 18, restored: 1 } });
     const revised = await read("large-revised");
     expect(revised).toMatchObject({ ok: true, revision: 2 });
     expect(Number(revised.chars)).toBeLessThanOrEqual(ROLE_MEMORY_BOUND);

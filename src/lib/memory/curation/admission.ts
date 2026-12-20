@@ -183,9 +183,15 @@ export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure
   const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
   // Final state releases the machine claim even if archive placement is unavailable.
   const partial = settledFailure === "timed-out";
-  const next = patchPass(pass.id, { state: partial ? "partial" : settledFailure ? "failed" : "succeeded", failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}), endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}) })!;
+  const next = patchPass(pass.id, {
+    state: partial ? "partial" : settledFailure ? "failed" : "succeeded",
+    failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}),
+    endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}),
+  })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
-  const detail = `curation: ${next.state === "failed" ? `failed, ${next.failure}` : `${next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled"} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`}`;
+  const status = next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled";
+  const detail = next.state === "failed" ? `curation: failed, ${next.failure}`
+    : `curation: ${status} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }
   catch { return `${detail}; archive placement pending`; }
   return detail;

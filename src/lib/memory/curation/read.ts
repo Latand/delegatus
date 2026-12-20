@@ -105,7 +105,8 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     ...(swarmRulesEnabled() ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
   const page: Record<string, unknown>[] = [];
   let bytes = Buffer.byteLength(JSON.stringify(meta)) + 512;
-  while (offset + page.length < entries.length) {
+  const end = offset < reviewEnd ? reviewEnd : entries.length;
+  while (offset + page.length < end) {
     const raw = entries[offset + page.length]!;
     const hint = readabilityHint(raw.rule);
     const entry = { ...raw, ...(usage[raw.id] ?? { applied: 0, misled: 0 }), ...(hint ? { readabilityHint: hint } : {}) };
@@ -194,7 +195,7 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   const local = [
     ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.at(-1) })),
     ...[...required, ...optional.slice(start), ...optional.slice(0, start)]
-      .map(({ versions, ...rule }) => ({ kind: "left", ...rule, newSincePass: rule.changedAt > departuresSince, versionCount: versions?.length ?? 0 })),
+      .map(({ versions, ...rule }) => ({ kind: "left", ...rule, ...(candidates.has(rule.id) ? { sweepCandidate: true } : {}), newSincePass: rule.changedAt > departuresSince, versionCount: versions?.length ?? 0 })),
   ].sort((a, b) => Number(isPendingCorrection(b)) - Number(isPendingCorrection(a)));
   for (const entry of local) {
     if (entry.mergedFrom && entry.mergedFrom.length > 16) {

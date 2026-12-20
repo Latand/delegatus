@@ -203,7 +203,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const reviews = [...(input.reviewArchive ?? []), ...(input.archive ?? []).filter(item => restores.has(item.id))];
     const archives = (input.archive ?? []).filter(item => !restores.has(item.id));
     const reviewIds = new Set(reviews.map(item => item.id));
-    if (reviewIds.size !== reviews.length || input.reviewArchive?.some(item => restores.has(item.id))) {
+    if (reviewIds.size !== reviews.length || input.reviewArchive?.some(item => restores.has(item.id))
+      || input.rewrite?.some(item => reviewIds.has(item.id))) {
       refuse("CURATE_PARTITION", "an archive review needs one disposition");
     }
     const restoredIds = [...restores].filter(id => !reviewIds.has(id));
@@ -295,14 +296,14 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if ((item.reason === "contradicted" || item.reason === "duplicate") && !item.against) refuse("CURATE_INVALID", "contradiction or duplicate needs an active counterpart");
       if (rule.state === "archived") {
         const sweep = fresh.budgetSweepCandidates?.[rule.scope]?.includes(item.id);
-        if (!sweep && item.reason === rule.reason && item.against === rule.against && item.where === rule.where) {
+        if ((!sweep || rule.sweepReviewedAt === rule.changedAt) && item.reason === rule.reason && item.against === rule.against && item.where === rule.where) {
           touched.delete(item.id);
           continue;
         }
         work.set(item.id, { ...rule, reason: item.reason, note: item.note, where: item.where, against: item.against,
           ...(sweep ? { sweepReviewedAt: now } : {}) });
       } else {
-        work.set(item.id, { ...archivedRule(rule, now, item.reason, true), note: item.note, where: item.where, against: item.against });
+        work.set(item.id, { ...archivedRule(rule, now, item.reason, true), sweepReviewedAt: undefined, note: item.note, where: item.where, against: item.against });
       }
     }
     const problems = (input.problem ?? []).filter(item => !fresh.importBatch?.candidates.includes(item.id));
