@@ -149,7 +149,7 @@ test.each(["running", "spawning", "completed", "earlier-transport"] as const)("a
     const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect({ exit, output: exit === 0 ? "passed" : stdout + stderr }).toEqual({ exit: 0, output: "passed" });
   }
-});
+}, 120_000); // Includes admission and teardown of the 60 s restart probe.
 
 test.each([false, true])("a Claude limit-only first turn with no spare holds without delivery or relaunch until its reset, pinned=%s", async pinned => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your weekly limit", 3600_000, pinned);

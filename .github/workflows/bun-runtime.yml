@@ -627,7 +627,9 @@ jobs:
       - name: Run the pull request test selection
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          LLV_GATE_TEST_RUNNERS: "4"
+          # A nested file reserves three slots. Leave its child free to start
+          # without competing with another file on the same hosted runner.
+          LLV_GATE_TEST_RUNNERS: "3"
           LLV_GATE_RUNNER: "off"
           DELEGATUS_AGENT_CPU: "off"
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}

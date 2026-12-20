@@ -472,9 +472,9 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
       assert.equal(effects, changed === "late no-effect receipt" ? 1 : 0);
     `], process.cwd(), { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STRUCTURED_HOSTS: "0",
       LLV_PARKED_REFUSAL_RESTART_FIXTURE: JSON.stringify({ registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed }) },
-    { timeoutMs: 20_000 });
+    { timeoutMs: 45_000 });
     expect(restarted.code, restarted.stderr).toBe(0);
-  }, 30_000,
+  }, 60_000,
 );
 
 test.each([

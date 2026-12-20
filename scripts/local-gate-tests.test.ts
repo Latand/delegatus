@@ -806,6 +806,11 @@ test("gate harness selections limit nested workers while ordinary head and basel
     "src/lib/pipelines/git.test.ts", "src/lib/pipelines/parkedPublication.test.ts", "src/lib/git/agentHistoryGuard.test.ts",
     "src/lib/pipelines/stageCommitRepair.git.test.ts", "src/lib/pipelines/stagePublicationRepair.custody.test.ts",
   ];
+  const restarts = ["claudeLimit", "fencedMessage", "launchLease", "mechanicalRecovery.authority",
+    "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(restarts, 4)).toBe(1);
+  expect(comparisonFileWorkers([...restarts, regular[0]!], 4)).toBe(2);
   expect(comparisonFileWorkers(regular, 8)).toBe(8);
   expect(comparisonFileWorkers(regular, 3)).toBe(3);
   expect(comparisonFileWorkers(nested, 8)).toBe(2);
