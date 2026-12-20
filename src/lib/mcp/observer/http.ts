@@ -7,6 +7,7 @@ import { PRODUCT_NAME } from "@/lib/brand";
 import { ACT_SCOPE, MANAGE_CALLS_PER_MINUTE, MANAGE_SCOPE, OBSERVER_CALLS_PER_MINUTE, oauthNotFound, oauthOrigin, observerResource, scopeIncludes, withOAuthCors } from "@/lib/oauth/config";
 import { insufficientScope, oauthNow, verifyObserverBearer } from "@/lib/oauth/server";
 import type { OAuthGrant, OAuthRecords } from "@/lib/team/oauthStore";
+import { sha256Hex } from "@/lib/team/sessions";
 import type { TeamStore } from "@/lib/team/store";
 import { hardenedRedact } from "@/lib/view/compactText";
 
@@ -259,7 +260,7 @@ function actionAudit({ grant, records }: ManagedCall, name: ActionName, args: Re
   const safe = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9._:-]{1,200}$/.test(value)
     && !/[a-zA-Z0-9_-]{43}/.test(value) ? value : null;
   records.audit("mutation", oauthNow(), { grantId: grant.id, clientId: grant.clientId, memberId: grant.memberId,
-    detail: { tool: name, target: safe(target), outcome, ...(code ? { code: safe(code) } : {}),
+    detail: { tool: name, target: safe(target) ?? (typeof target === "string" ? `sha256:${sha256Hex(target)}` : null), outcome, ...(code ? { code: safe(code) } : {}),
       ...(name === "pipeline_action" && { action: safe(args.action) }) } });
 }
 

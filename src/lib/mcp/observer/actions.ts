@@ -108,7 +108,12 @@ export async function callAction(name: ActionName, args: Record<string, unknown>
       const { withPrototypeState } = await import("@/lib/prototypeReview/store");
       const { deliverPrototypeDecision } = await import("@/lib/prototypeReview/deliveryWorker");
       const { taskId = null, ...input } = decision.parse(args);
-      const changed = await withPrototypeState(() => decidePrototype({ kind: "oauth-member", memberId: member.memberId, authorize }, taskId, input));
+      const { PrototypeError } = await import("@/lib/prototypeReview/input");
+      const changed = await withPrototypeState(() => decidePrototype({ kind: "oauth-member", memberId: member.memberId, authorize }, taskId, input))
+        .catch(error => {
+          if (!(error instanceof PrototypeError)) throw error;
+          throw new ActionRefusal(error.status === 403 ? "decision_forbidden" : error.status === 409 ? "decision_conflict" : "invalid_decision");
+        });
       if (changed) void deliverPrototypeDecision(taskId, input.reviewId);
       result = { ok: true, reviewId: input.reviewId, changed };
       break;

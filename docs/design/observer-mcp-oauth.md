@@ -39,7 +39,7 @@ workspace fence are the agents'.
 | Path | What |
 |---|---|
 | `/.well-known/oauth-protected-resource/api/observer/mcp` | RFC 9728. `resource` is the exact endpoint URL; `authorization_servers` is the public origin. |
-| `/.well-known/oauth-authorization-server` | RFC 8414. `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, `client_id_metadata_document_supported: true`, scopes `delegatus.read`, `delegatus.act`, `delegatus.manage` and `offline_access`. |
+| `/.well-known/oauth-authorization-server` | RFC 8414. `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, `client_id_metadata_document_supported: true`, scopes `delegatus.read`, `delegatus.act` and `offline_access`. |
 | `/oauth/register` | Dynamic client registration (RFC 7591), JSON. |
 | `/oauth/authorize` | The consent page over the member's session cookie. |
 | `/oauth/token` | Form-encoded. `authorization_code` with PKCE (S256) and `resource`; `refresh_token` with rotation. |
@@ -69,7 +69,9 @@ repeat it.
 Tokens are opaque random values; the team store keeps only their sha256. An
 access token lives one hour. A refresh token lives 30 days from its issue and
 is replaced on every use, so a grant ends after 30 days without use, and at
-most 180 days after consent. A replayed authorization code or a spent refresh
+most 180 days after consent. A refresh that explicitly requests a smaller
+scope narrows the whole grant, including outstanding access tokens. Restoring
+actions requires new consent. A replayed authorization code or a spent refresh
 token revokes the whole grant (RFC 9700 §4.5); the replay answers
 `invalid_grant`. An authorization code lives ten minutes and is spent by its
 first exchange, including a failed one.

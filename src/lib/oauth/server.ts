@@ -88,7 +88,9 @@ export function authorizationServerMetadata(request: Request): Response {
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     revocation_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: [...SUPPORTED_SCOPES],
+    // Clients may request the whole advertised set. The older registry
+    // grant remains available only by explicit request.
+    scopes_supported: SUPPORTED_SCOPES.filter(scope => scope !== MANAGE_SCOPE),
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
   }, { headers: { "cache-control": "public, max-age=300" } }));
@@ -370,13 +372,11 @@ export async function tokenEndpoint(request: Request): Promise<Response> {
       if (token.expiresAt <= now || grant.expiresAt <= now) return { refused: "expired" };
       if (grant.clientId !== client.clientId) return { refused: "client_mismatch" };
       if (!memberActive(store, grant.memberId)) return { refused: "member_inactive" };
-      if (requestedScope !== null) {
-        const narrowed = grantedScope(requestedScope);
-        if (!narrowed || narrowed.split(" ").some((name) => !grant.scope.split(" ").includes(name))) return { refused: "scope" };
-      }
+      const scope = requestedScope === null ? grant.scope : grantedScope(requestedScope);
+      if (!scope || scope.split(" ").some(name => !scopeIncludes(grant.scope, name))) return { refused: "scope" };
       issued.pair = issuePair(grant.id, now, grant.expiresAt);
-      issued.scope = grant.scope;
-      return issued.pair.tokens;
+      issued.scope = scope;
+      return { tokens: issued.pair.tokens, scope };
     });
     if (result.outcome === "rotated" && issued.pair) {
       records.audit("token_refreshed", now, { grantId: result.grant.id, clientId: client.clientId, memberId: result.grant.memberId });

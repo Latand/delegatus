@@ -466,6 +466,34 @@ describe("the project action grant", () => {
     }
   });
 
+  test("a task review records the consenting member, while native association still needs an owner session", async () => {
+    const { access } = await connect(member, ACT);
+    const { mutateTasks, loadPrototypeTask } = await import("@/lib/tasks/store");
+    expect(await createTask(access, ALPHA, "Review task")).toMatchObject({ ok: true });
+    const taskId = loadTasks().find(task => task.text === "Review task")!.id;
+    const reviewId = "pr_" + "c".repeat(32);
+    const round = { id: reviewId, taskId, project: ALPHA, title: "Choose layout", createdAt: AT,
+      source: { conversationId: null }, publicationKey: reviewId, inputDigest: "c".repeat(64),
+      variants: [{ number: 1, name: "Wide", description: "Wide layout", frames: [], videos: [] }] };
+    mutateTasks(tasks => ({ tasks: tasks.map(task => task.id === taskId ? { ...task, prototypeReviews: [round] } : task), result: null }));
+    const answer = { project: ALPHA, reviewId, taskId, chosen: [1], comment: "" };
+    expect(await call(access, "answer_decision", answer)).toMatchObject({ ok: true, changed: true });
+    expect(loadPrototypeTask(taskId)?.prototypeReviews?.[0]?.decision?.decidedBy).toEqual({ kind: "member", memberId: member.id });
+
+    const id = "pr_" + "d".repeat(32);
+    const transcript = path.join(sandbox, "native.jsonl");
+    insertSeatRound({ ...round, id, taskId: null, publicationKey: id, nativeAssociation: {
+      home: sandbox, cwd: sandbox, pid: 42, processIdentity: "fixture", domain: "test", sessionId: "native",
+      transcript, generationProof: "fixture", conversationId: "conversation_native", startedAt: START,
+      recordIdentity: { pid: 42, sessionId: "native", procStart: "fixture", pidDomain: "test", startedAt: START, kind: "fixture" },
+    } });
+    for (const token of [access, (await connect(owner, ACT)).access]) {
+      expect(await call(token, "answer_decision", { ...answer, reviewId: id, taskId: null }))
+        .toMatchObject({ ok: false, code: "decision_forbidden" });
+    }
+    expect(findSeatRound(id)?.decision).toBeUndefined();
+  });
+
   test("no project permission, no action, even for a manager with read access to unassigned work", async () => {
     const { access } = await connect(member, ACT);
     const other = await connect(owner, ACT);
