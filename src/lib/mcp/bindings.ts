@@ -3151,11 +3151,12 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   const before = readPipelineById(dependencies, pipelineId);
   const beforeFields = fieldValues(before);
   if (action === "retry-stage") retryStageLaunch(request, before);
-  /* Decisions, pause/resume and graph edits carry the server-attributed actor. */
+  /* Decisions, pause/resume, graph edits and retry-stage carry the server-attributed
+     actor: releasing a delivered stage launch is the creator's, seat's or operator's. */
   const member = actionMember();
   const result = member
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertWorkspaceMcpCall, member)
-    : action === "skip-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
+    : action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
       pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
