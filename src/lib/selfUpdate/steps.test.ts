@@ -325,7 +325,10 @@ describe("a build another procedure left at the target's path", () => {
     h.git(["worktree", "lock", "--reason", "kept by hand", h.release]);
     const refused = h.start();
     expect(refused.state).toBe("failed");
-    expect(refused.steps.find(step => step.name === "checkout")!.failure?.text).toContain("git refused to move it");
+    const checkout = refused.steps.find(step => step.name === "checkout")!;
+    expect(checkout).toMatchObject({ state: "failed", exitCode: null, failure: { kind: "error" } });
+    expect(checkout.failure?.text).toContain("cannot be proven generated");
+    expect(checkout.failure?.text).toContain("git refused to move it");
     expect(existsSync(join(h.release, "dist", "runtime.mjs"))).toBe(true);
     expect(h.quarantined()).toEqual([]);
   }, 30_000);
@@ -1298,14 +1301,30 @@ describe("UpdateRunner", () => {
     expect(work.filter(([, label]) => label)).toHaveLength(2);
   });
 
-  test("fetch fails when the fetched tip is not the target the check saw", async () => {
-    const { runner, calls } = harness({}, { revParse: async () => "f".repeat(40) });
+  test("fetch fails when the fetched tip no longer contains the target the check saw", async () => {
+    const { runner, published } = harness({}, { revParse: async () => "f".repeat(40),
+      run: async (command) => command.includes("merge-base") ? 1 : 0 });
     await runner.start(TARGET);
     const fetch = runner.state.steps.find((step) => step.name === "fetch")!;
     expect(fetch.state).toBe("failed");
     expect(fetch.failure).toEqual({ kind: "remote-moved", expected: TARGET.slice(0, 7), fetched: "fffffff" });
-    expect(fetch.tail).toEqual(["fetch ok"]);
-    expect(calls).toHaveLength(1);
+    expect(runner.state.steps.find((step) => step.name === "checkout")?.state).toBe("pending");
+    expect(published).toEqual([]);
+  });
+
+  // A manual Update installs the newest green revision, which a red or
+  // unfinished tip can follow, so every trigger builds a checked ancestor.
+  test.each(["operator", "auto", "seat"] as const)("a %s update builds a green ancestor of the fetched tip", async (trigger) => {
+    const fetched = "f".repeat(40);
+    const ancestry: string[][] = [];
+    const { runner, published } = harness({}, {
+      revParse: async (ref) => ref === "HEAD" ? TARGET : fetched,
+      run: async (command) => { if (command.includes("merge-base")) ancestry.push(command); return 0; },
+    });
+    await runner.start(TARGET, { trigger });
+    expect(ancestry).toEqual([["git", "merge-base", "--is-ancestor", TARGET, fetched]]);
+    expect(runner.state.state).toBe("done");
+    expect(published).toEqual([{ sha: TARGET, dir: RELEASE }]);
   });
 
   test.each([0, 1, 128])("an automatic frozen target requires a successful ancestry check (exit %s)", async (ancestryExit) => {

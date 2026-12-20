@@ -1387,7 +1387,7 @@ const botChat = (over: Record<string, unknown>) => ({
   alias: null, postAllowed: false, postable: false, seesAllMessages: false, readdToApply: false,
   lastMessageAt: iso(600), lastPostAt: null, lastPostBy: null, storedMessages: 12, ...over,
 });
-/* `typed`: one group whose title suggests no alias, so the field shows. */
+/* `typed`: one group whose title suggests no alias; the switch still works on its own. */
 const telegramBot = BOT_SCENE === "pairing"
   ? {
     connected: false,
@@ -2088,8 +2088,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.botPosts.push({ ...body, ...(body.token ? { token: "[redacted]" } : {}) });
     const row = (telegramBot.chats as Array<Record<string, unknown>>).find((entry) => entry.chatId === body.chatId);
     if (body.action === "chat" && row) {
-      const alias = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
-      Object.assign(row, { alias, postAllowed: alias !== null && body.postAllowed === true, postable: alias !== null && body.postAllowed === true });
+      /* Like the server: posting on with no alias gets an automatic one. */
+      const typed = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
+      const alias = typed ?? (body.postAllowed === true ? `chat-${String(row.chatId).replace(/^-/, "").slice(-6)}` : null);
+      Object.assign(row, { alias, postAllowed: body.postAllowed === true, postable: body.postAllowed === true });
     }
     if (["add_bot", "remove_bot", "chat_bot"].includes(String(body.action))) {
       const state = telegramBot as unknown as { bots: typeof multiBots; chats: Array<Record<string, unknown>> };

@@ -525,13 +525,12 @@ export class UpdateRunner {
         const code = await command(["git", "fetch", "--no-tags", remote, `+refs/heads/${branch}:${TIP_REF}`], checkout);
         const fetched = (await this.ports.revParse(TIP_REF, checkout)).trim();
         if (fetched !== target) {
-          // Automatic admission freezes a green revision while its original
-          // cohort finishes. Later merges may advance main without invalidating
-          // that revision. Verify it is still on main before building it;
-          // manual updates retain the exact-tip check and rewrites fail closed.
+          // Every update installs a checked green revision, which can precede
+          // a red or unfinished tip, and automatic admission freezes its
+          // target while the cohort finishes. Later merges do not invalidate
+          // it: verify it is still on the branch; rewrites fail closed.
           const ancestry = ["git", "merge-base", "--is-ancestor", target, fetched];
-          const ancestor = (this.state.trigger === "auto" || this.state.trigger === "seat")
-            && await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
+          const ancestor = await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
           if (!ancestor) {
             throw new StepError({ kind: "remote-moved", expected: shortSha(target), fetched: shortSha(fetched) }, `The remote moved since the last check (${shortSha(target)} → ${shortSha(fetched)}). Check again.`);
           }

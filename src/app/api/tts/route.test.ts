@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { configFilePath } from "@/lib/configDir";
 import { writeTtsVoice } from "@/lib/ttsBackend";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
@@ -253,123 +254,52 @@ test("Soniox rolling admission rejects the 101st start and reopens after one min
 });
 
 
-describe("Fish Audio route", () => {
-  const fixtureKey = "provider-fixture";
-  const names = ["FISH_AUDIO_API_KEY", "LLV_TTS_FISHAUDIO_MODEL", "LLV_TTS_FISHAUDIO_VOICE"];
-  const original = names.map((name) => process.env[name]);
-  let clock: ReturnType<typeof spyOn>;
+describe("a retired Fish Audio choice", () => {
+  const keyVariable = ["FISH", "AUDIO", "API", "KEY"].join("_");
+  const original = process.env[keyVariable];
+  let root: string;
   beforeEach(() => {
-    clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-14T00:00:00Z"));
-    process.env.LLV_TTS_BACKEND = "fishaudio";
-    process.env.XDG_CONFIG_HOME = "/nonexistent/fish-route-test";
-    setEnv(names[0]!, "provider-fixture");
-    setEnv(names[1]!, "s2.1-pro-free");
-    setEnv(names[2]!, undefined);
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "tts-retired-"));
+    process.env.XDG_CONFIG_HOME = root;
+    setEnv(keyVariable, "provider-fixture");
+    setEnv("OPENAI_API_KEY", undefined);
   });
-  afterEach(() => { names.forEach((name, index) => setEnv(name, original[index])); mock.restore(); clock.mockRestore(); });
-  const pcmRequest = (text = "Привіт. Привет. Hello.", signal?: AbortSignal) => request(JSON.stringify({ text, mode: "pcm" }), signal);
-  const safe = (response: Response, body: string) => {
-    expect(body).not.toContain("provider-fixture");
-    expect(JSON.stringify([...response.headers])).not.toContain("provider-fixture");
-  };
+  afterEach(() => { setEnv(keyVariable, original); fs.rmSync(root, { recursive: true, force: true }); });
 
-  test.each(["s2.1-pro-free", "s2.1-pro"])("sends the exact native request for %s without a language", async (model) => {
-    setEnv(names[1]!, model);
-    const upstream = mock(async () => new Response(new Uint8Array([1, 0]), { headers: { "content-type": "audio/pcm" } }));
-    globalThis.fetch = upstream as unknown as typeof fetch;
-    const response = await POST(pcmRequest());
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-tts-backend")).toBe("fishaudio");
-    expect(response.headers.get("x-tts-model")).toBe(model);
-    expect(await response.arrayBuffer()).toEqual(new Uint8Array([1, 0]).buffer);
-    const call = upstream.mock.calls[0] as unknown as [string, RequestInit];
-    expect(call[0]).toBe("https://api.fish.audio/v1/tts");
-    expect(call[1].headers).toEqual({ authorization: `Bearer ${fixtureKey}`, "content-type": "application/json", model });
-    expect(JSON.parse(String(call[1].body))).toEqual({ text: "Привіт. Привет. Hello.", format: "pcm", sample_rate: 24000, latency: "balanced" });
-    safe(response, "");
-  });
-
-  test("streams octet-stream PCM before EOF, sets an explicit voice and propagates stop", async () => {
-    setEnv(names[2]!, "configured-voice");
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    let cancelled = false;
-    let upstreamSignal: AbortSignal | undefined;
-    globalThis.fetch = mock(async (_url: unknown, init?: RequestInit) => {
-      upstreamSignal = init?.signal as AbortSignal;
-      expect(JSON.parse(String(init?.body)).reference_id).toBe("configured-voice");
-      return new Response(new ReadableStream({ start(c) { controller = c; c.enqueue(new Uint8Array([1, 0])); }, cancel() { cancelled = true; } }), { headers: { "content-type": "application/octet-stream" } });
-    }) as unknown as typeof fetch;
-    const abort = new AbortController();
-    const response = await POST(pcmRequest("Hello", abort.signal));
-    expect(response.headers.get("content-type")).toBe("audio/pcm");
-    const reader = response.body!.getReader();
-    expect((await reader.read()).value).toEqual(new Uint8Array([1, 0]));
-    controller.enqueue(new Uint8Array([2, 0]));
-    expect((await reader.read()).value).toEqual(new Uint8Array([2, 0]));
-    abort.abort();
-    expect(upstreamSignal?.aborted).toBe(true);
-    await reader.cancel();
-    expect(cancelled).toBe(true);
-  });
-
-  test("free expiry refuses before fetch and keeps the free model", async () => {
-    const now = spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-01T00:00:00Z"));
+  test.each(["environment", "saved file"])("named by the %s, falls to the default provider and never calls Fish Audio", async (source) => {
+    if (source === "environment") process.env.LLV_TTS_BACKEND = "fishaudio";
+    else {
+      delete process.env.LLV_TTS_BACKEND;
+      const file = configFilePath("tts-backend");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "fishaudio\n");
+    }
     const upstream = mock(async () => { throw new Error("must not call"); });
     globalThis.fetch = upstream as unknown as typeof fetch;
-    try {
-      const response = await POST(pcmRequest());
-      expect(response.status).toBe(410);
-      const body = await response.text(); safe(response, body);
-      expect(JSON.parse(body).code).toBe("fishaudio-free-ended");
-      expect(upstream).not.toHaveBeenCalled();
-      expect(process.env.LLV_TTS_FISHAUDIO_MODEL).toBe("s2.1-pro-free");
-    } finally { now.mockRestore(); }
-  });
-
-  test.each([400, 401, 402, 403, 404, 429, 500])("maps HTTP %i without echoing upstream secrets", async (status) => {
-    globalThis.fetch = mock(async () => new Response("provider-fixture", { status })) as unknown as typeof fetch;
-    const response = await POST(pcmRequest());
-    const body = await response.text(); safe(response, body);
-    expect(response.status).toBe(status === 500 ? 502 : status);
-    expect(JSON.parse(body).code).toBe([402, 403, 404].includes(status) ? "fishaudio-free-refused" : undefined);
-    if (status === 429) expect(response.headers.get("retry-after")).toBe("1");
-  });
-  test("paid credit refusals have no free-model code", async () => {
-    setEnv(names[1]!, "s2.1-pro");
-    globalThis.fetch = mock(async () => new Response("provider-fixture", { status: 402 })) as unknown as typeof fetch;
-    const response = await POST(pcmRequest());
-    const body = await response.text(); safe(response, body);
-    expect(response.status).toBe(402); expect(JSON.parse(body).code).toBeUndefined();
-  });
-  test("missing key, stale modes and non-audio are clean refusals", async () => {
-    const upstream = mock(async () => new Response("provider-fixture", { headers: { "content-type": "application/json" } }));
-    globalThis.fetch = upstream as unknown as typeof fetch;
-    for (const mode of [undefined, "soniox-pcm"]) expect((await POST(request(JSON.stringify({ text: "Hello", mode })))).status).toBe(409);
+    expect(await (await availability()).json()).toEqual({ available: false });
+    const response = await POST(request(JSON.stringify({ text: "Hello", mode: "pcm" })));
+    const body = await response.text();
+    expect(response.status).toBe(503);
+    expect(JSON.parse(body).keyPath).toMatch(/openai-api-key$/);
+    expect(body).not.toContain("provider-fixture");
     expect(upstream).not.toHaveBeenCalled();
-    const invalid = await POST(pcmRequest());
-    expect(invalid.status).toBe(502); safe(invalid, await invalid.text());
-    setEnv(names[0]!, undefined);
-    const missing = await POST(pcmRequest());
-    expect(missing.status).toBe(503);
-    expect((await missing.json()).keyPath).toMatch(/fishaudio-api-key$/);
   });
 });
 
 
 describe("persisted voices and ElevenLabs PCM", () => {
-  const names = ["ELEVENLABS_API_KEY", "FISH_AUDIO_API_KEY", "LLV_TTS_ELEVENLABS_VOICE", "LLV_TTS_FISHAUDIO_VOICE", "LLV_TTS_SONIOX_VOICE", "LLV_TTS_FISHAUDIO_MODEL"];
+  const names = ["ELEVENLABS_API_KEY", "LLV_TTS_ELEVENLABS_VOICE", "LLV_TTS_SONIOX_VOICE"];
   const saved = names.map((name) => process.env[name]);
   let root: string;
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "tts-persisted-"));
     process.env.XDG_CONFIG_HOME = root;
     names.forEach((name) => setEnv(name, undefined));
-    ["ELEVENLABS_API_KEY", "FISH_AUDIO_API_KEY", "SONIOX_API_KEY"].forEach((name) => setEnv(name, "provider-fixture"));
-    process.env.LLV_TTS_FISHAUDIO_MODEL = "s2.1-pro";
+    ["ELEVENLABS_API_KEY", "SONIOX_API_KEY"].forEach((name) => setEnv(name, "provider-fixture"));
   });
   afterEach(() => { names.forEach((name, i) => setEnv(name, saved[i])); fs.rmSync(root, { recursive: true, force: true }); });
 
-  test.each(["elevenlabs", "fishaudio", "soniox"] as const)("%s sends the persisted provider voice", async (backend) => {
+  test.each(["elevenlabs", "soniox"] as const)("%s sends the persisted provider voice", async (backend) => {
     process.env.LLV_TTS_BACKEND = backend;
     writeTtsVoice(backend, "saved voice/id");
     let end!: () => void;
@@ -391,7 +321,7 @@ describe("persisted voices and ElevenLabs PCM", () => {
       expect(url).toBe("https://api.elevenlabs.io/v1/text-to-speech/saved%20voice%2Fid/stream?output_format=pcm_24000");
       expect(new Headers(init?.headers).get("xi-api-key")).toBe("provider-fixture");
       expect(body).toEqual({ model_id: "eleven_v4_turbo", text: "Hi" });
-    } else expect(body[backend === "fishaudio" ? "reference_id" : "voice"]).toBe("saved voice/id");
+    } else expect(body.voice).toBe("saved voice/id");
     expect(upstream).toHaveBeenCalledTimes(1);
   });
 
@@ -403,7 +333,6 @@ describe("persisted voices and ElevenLabs PCM", () => {
   });
   test.each([
     ["elevenlabs", 404, { detail: { type: "not_found", code: "voice_not_found", status: "voice_not_found", message: "A voice was not found." } }],
-    ["fishaudio", 400, { message: "Reference not found", status: 400 }],
     ["soniox", 400, { error_code: 400, error_message: "Invalid voice missing for model tts-rt-v2.", error_type: "invalid_request" }],
   ] as const)("%s unknown voice is 422 with no fallback", async (backend, status, body) => {
     process.env.LLV_TTS_BACKEND = backend; writeTtsVoice(backend, "missing");
