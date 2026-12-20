@@ -809,6 +809,10 @@ test("gate harness selections limit nested workers while ordinary head and basel
   expect(comparisonFileWorkers(regular, 8)).toBe(8);
   expect(comparisonFileWorkers(regular, 3)).toBe(3);
   expect(comparisonFileWorkers(nested, 8)).toBe(2);
+  const launches = ["claudeLimit", "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(launches, 4)).toBe(1);
+  expect(comparisonFileWorkers([...launches, "src/lib/pipelines/engine.ports.part2.test.ts"], 4)).toBe(2);
   expect(comparisonFileWorkers(publication, 8)).toBe(2);
   expect(comparisonFileWorkers([...publication, regular[0]!], 8)).toBe(3);
   expect(comparisonFileWorkers([...nested, regular[0]!], 8)).toBe(3);
