@@ -2438,6 +2438,7 @@ test.each(["due", "upcoming"] as const)("the persisted %s forecast clears after 
 
 test("quiet minute ticks refresh CPU metrics without repeating journal lines", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-idle-tick-")); roots.push(root);
+  isolateState(root);
   const { runAttemptTempSweep } = await import("./attemptTempProduction");
   const { AttemptTempStore } = await import("./attemptTempRetention");
   const report = statePath("attempt-temp-report.json");
