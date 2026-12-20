@@ -46886,6 +46886,47 @@ describe("seat ticker menu: list with sub-pages", () => {
         text: (root as HTMLElement).innerText,
       };
     }, phone);
+    /* A section page's edges as inked: where «← Back» and the page's first text
+       start (glyph origin minus the glyph's left bearing, so the arrow's own side
+       space counts), and on the maintenance page the space above the «Agent»
+       heading (from the control before it) against the space below it (to the
+       «Engine» label). Ink comes from canvas text metrics in each node's font. */
+    const pageEdges = (panel: Locator) => panel.evaluate((root) => {
+      const ink = (node: Text) => {
+        const host = node.parentElement!;
+        const style = getComputedStyle(host);
+        const context = document.createElement("canvas").getContext("2d")!;
+        context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const text = node.textContent!.trim();
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = [...range.getClientRects()].find((entry) => entry.width > 0)!;
+        const whole = context.measureText(text);
+        const baseline = rect.top + whole.fontBoundingBoxAscent;
+        return { left: rect.left - context.measureText(text.slice(0, 1)).actualBoundingBoxLeft, top: baseline - whole.actualBoundingBoxAscent, bottom: baseline + whole.actualBoundingBoxDescent };
+      };
+      const firstText = (scope: Element | null, skip?: string) => {
+        if (!scope) return null;
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const host = node.parentElement;
+          if (!node.textContent?.trim() || !host || host.closest(".sr-only") || (skip && host.closest(skip))) continue;
+          if (host.getClientRects().length) return node as Text;
+        }
+        return null;
+      };
+      const back = firstText(root.querySelector("[data-seat-tick-back]"));
+      const first = firstText(root.querySelector("[data-seat-tick-body]"), "[data-seat-tick-back-row]");
+      const backLeft = back ? ink(back).left : null, firstLeft = first ? ink(first).left : null;
+      const agent = root.querySelector("[data-seat-tick-agent]");
+      let agentGap: { above: number; below: number } | null = null;
+      if (agent) {
+        const heading = ink(firstText(agent.firstElementChild)!);
+        const engine = ink(firstText(agent.children[1]?.firstElementChild ?? null)!);
+        agentGap = { above: Math.round(heading.top - agent.previousElementSibling!.getBoundingClientRect().bottom), below: Math.round(engine.top - heading.bottom) };
+      }
+      return { backInk: backLeft === null ? null : Math.round(backLeft), firstInk: firstLeft === null ? null : Math.round(firstLeft), backOffset: backLeft === null || firstLeft === null ? null : Math.round((backLeft - firstLeft) * 10) / 10, agentGap };
+    });
     try {
       for (const [surface, width, height] of [["desktop", 1440, 900], ["desktop", 1000, 700], ["phone", 390, 844]] as const) {
         for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
@@ -46967,14 +47008,19 @@ describe("seat ticker menu: list with sub-pages", () => {
             if (!phone) {
               await open("maintenance");
               await checkPicker("claude");
-              await frame("maintenance");
+              const maintenanceEdges = await pageEdges(panel);
+              await frame("maintenance", maintenanceEdges);
+              expect(Math.abs(maintenanceEdges.backOffset!)).toBeLessThanOrEqual(2);
+              expect(maintenanceEdges.agentGap!.above).toBeGreaterThan(maintenanceEdges.agentGap!.below);
               await back();
               await open("autoRotate");
               expect(await panel.locator("[data-seat-tick-auto-rotate-threshold]").inputValue()).toBe("77");
               expect(await panel.locator("[data-seat-tick-auto-rotate-age]").inputValue()).toBe("24");
               expect(await panel.locator("[data-seat-tick-auto-rotate-age-hint]").isVisible()).toBe(true);
               expect(await panel.locator("[data-seat-tick-auto-rotate-compaction]").isVisible()).toBe(true);
-              await frame("auto-rotate");
+              const rotateEdges = await pageEdges(panel);
+              await frame("auto-rotate", rotateEdges);
+              expect(Math.abs(rotateEdges.backOffset!)).toBeLessThanOrEqual(2);
               await back();
             } else {
               await open("maintenance");
@@ -46984,8 +47030,11 @@ describe("seat ticker menu: list with sub-pages", () => {
               /* The back row is pinned outside the scrolling body, the Save in the footer. */
               expect(await panel.locator("[data-mobile2-sheet-body] [data-seat-tick-back-row]").count()).toBe(0);
               expect(await panel.locator("[data-mobile2-sheet-body] [data-seat-tick-save]").count()).toBe(0);
-              const sub = await frame("subpage");
+              const subEdges = await pageEdges(panel);
+              const sub = await frame("subpage", subEdges);
               expect(sub.filled).toBe(1);
+              expect(Math.abs(subEdges.backOffset!)).toBeLessThanOrEqual(2);
+              expect(subEdges.agentGap!.above).toBeGreaterThan(subEdges.agentGap!.below);
               await back();
             }
 

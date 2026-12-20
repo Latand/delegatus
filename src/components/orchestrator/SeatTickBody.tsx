@@ -654,7 +654,10 @@ const PAGE_TITLE: Record<SeatTickPageKey, MessageKey> = {
 };
 
 /** The way back from a section's page: the desktop's sticky top band, and the
-    phone's pinned row under the sheet title. The arrow is in the string. */
+    phone's pinned row under the sheet title. The arrow is in the string. The
+    button's negative left margin cancels its own padding and the arrow's side
+    bearing, so the arrow's ink lines up with the page's content edge while the
+    hit area stays whole. */
 export function SeatTickBack({ project, page, phone, onBack }: { project: string; page: SeatTickPageKey; phone: boolean; onBack: () => void }) {
   const { t } = useSeatLocale(project);
   return (
@@ -669,7 +672,7 @@ export function SeatTickBack({ project, page, phone, onBack }: { project: string
         data-seat-tick-back
         aria-label={t("seatTick.nav.backAria")}
         onClick={onBack}
-        className={`inline-flex ${phone ? "min-h-11 text-body" : "min-h-7 text-ui"} shrink-0 items-center rounded-control px-1 font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
+        className={`-ml-1.5 inline-flex ${phone ? "min-h-11 text-body" : "min-h-7 text-ui"} shrink-0 items-center rounded-control px-1 font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
       >
         {t("seatTick.nav.back")}
       </button>
@@ -1467,7 +1470,9 @@ function radioKeys<T extends string>(event: KeyboardEvent<HTMLElement>, values: 
     The engine and the model are radio groups in the page's own flow, each
     choice with its mark: a native option cannot draw an icon, and a menu
     portalled out of the popover would close it on its first press. Effort is
-    neither a model nor a provider and stays a select. */
+    neither a model nor a provider and stays a select. The group's extra top
+    margin puts more space above its «Agent» heading than below it, so the
+    heading opens its group instead of floating between two. */
 function AgentPicker({ runtime, maintainer, state, phone }: {
   runtime: MaintainerRuntime;
   maintainer: MaintainerRoleRead;
@@ -1483,7 +1488,7 @@ function AgentPicker({ runtime, maintainer, state, phone }: {
   const chooseModel = (model: string) => { if (model !== runtime.model) state.setRuntime(runtimeForModel(maintainer.choices, runtime, model)); };
   const label = `${phone ? "text-body" : "text-ui"} text-primary`;
   return (
-    <div data-seat-tick-agent className="flex min-w-0 flex-col gap-2">
+    <div data-seat-tick-agent className="mt-2 flex min-w-0 flex-col gap-2">
       <span className="text-label font-semibold text-secondary">{t("seatTick.maintenance.agentLabel")}</span>
       <div className="flex min-w-0 flex-col gap-1">
         <span id={`seat-tick-engine-${phone ? "mobile" : "desktop"}`} className="text-caption text-muted">{t("seatTick.maintenance.engineAria")}</span>
