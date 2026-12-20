@@ -634,6 +634,7 @@ async function postViewerControl(
   /* Every control mutation carries its endpoint's idempotency identity
      (clientAttemptId, clientMessageId or clientRequestId). Repeating the same
      request after a lost transport answer therefore asks for its receipt. */
+  const prototypePublication = pathname === "/api/prototype-reviews" || pathname === "/api/live-prototypes";
   const deployment = pathname === "/api/runtime/deployments" || pathname === "/api/runtime/deployments/reconcile";
   if (deployment && body.reconcileOnly === true) {
     context = { ...context, deadlineAt: Math.min(context.deadlineAt ?? Infinity, Date.now() + 5000) };
@@ -646,7 +647,7 @@ async function postViewerControl(
       body: JSON.stringify(body),
     }, context, pinConfiguredEndpoint);
   } catch (error) {
-    if (pathname === "/api/prototype-reviews") {
+    if (prototypePublication) {
       throw new McpPrototypePublicationPendingError(error instanceof Error ? error.message : "Viewer publication wait ended");
     }
     throw error;
@@ -657,7 +658,7 @@ async function postViewerControl(
      which is how a 405 from a revision that does not serve the route arrived as
      an uncatchable crash instead of a refusal (#790). */
   if (unreadable && response.ok) {
-    if (pathname === "/api/prototype-reviews") throw new McpPrototypePublicationPendingError("Viewer publication response was unreadable");
+    if (prototypePublication) throw new McpPrototypePublicationPendingError("Viewer publication response was unreadable");
     throw new ViewerControlResponseError(
       `Viewer control returned an unreadable response with status ${response.status}`,
     );
@@ -689,7 +690,7 @@ async function postViewerControl(
   if (deployment && uncertainPriorPost && !response.ok) {
     throw new McpDeploymentPendingError(`${controlFailureMessage(response.status, result.error)} after an earlier deploy request may have reached admission`);
   }
-  if (pathname === "/api/prototype-reviews" && response.ok
+  if (prototypePublication && response.ok
     && (typeof result.reviewId !== "string" || !/^pr_[a-f0-9]{32}$/.test(result.reviewId))) {
     throw new McpPrototypePublicationPendingError("Viewer publication response did not name its reviewId");
   }
@@ -10029,7 +10030,7 @@ async function recoverSpawn(
 /** The caller and task a prototype call's receipt belongs to, decided by the
     Viewer with the same fences as the call itself. A caller the Viewer refuses
     is refused here, before any receipt is read. */
-async function prototypeReceiptScope(mode: "publish" | "read" | "resend",args: McpToolArgs,control: ViewerControlDependencies,context?: McpToolCallContext): Promise<string> {
+async function prototypeReceiptScope(mode: "publish" | "publish-live" | "read" | "resend",args: McpToolArgs,control: ViewerControlDependencies,context?: McpToolCallContext): Promise<string> {
   const capability = callerCapability();
   if (!capability) throw new Error("prototype reviews require an identified caller");
   const scope = await viewerControlForCall(control,context).post("/api/prototype-reviews/scope",
@@ -10421,6 +10422,12 @@ export function viewerMcpBindings(
     }, { receiptScope: (args: McpToolArgs) => conversationReadReceiptScope(args, domainDependencies) }),
     lifecycle_events: (args, context) => lifecycleEvents(args, viewerControlForCall(controlDependencies, context), domainDependencies),
     request_attention: (args, context) => requestAttention(args, domainDependencies, context),
+    publish_live_prototype: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new Error("prototype publication requires an identified caller");
+      return viewerControlForCall(controlDependencies, context).post("/api/live-prototypes", args, { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
+        ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
+    }, { receiptScope: (args: McpToolArgs, context?: McpToolCallContext) => prototypeReceiptScope("publish-live", args, controlDependencies, context) }),
     publish_prototype_review: Object.assign((args: McpToolArgs,context?: McpToolCallContext) => {
       const capability = callerCapability();
       if (!capability) throw new Error("prototype publication requires an identified caller");

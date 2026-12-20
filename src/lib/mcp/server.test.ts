@@ -2083,6 +2083,7 @@ describe("MCP tool service", () => {
         "lifecycle_events",
         "request_attention",
         "publish_prototype_review",
+        "publish_live_prototype",
         "resend_prototype_review_telegram",
         "read_prototype_review",
         "legatus_decide",

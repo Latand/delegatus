@@ -70,6 +70,8 @@ export type PrototypeDeliveryState = "pending" | "sent" | "acknowledged" | "fail
     the operator's attention. Never crosses to another installation. */
 export type PrototypeDeliveryPhase = "retired" | "saved" | "delivering" | "delivered" | "waiting-seat" | "attention";
 export interface PrototypeDecision {
+  /** The draft revision this decision closes. Installation-local. */
+  liveRevision?: number;
   /** Telegram owner's words after NFC and Markdown escape normalization. */
   originalReply?: string;
   recommendedWithReservation?: true;
@@ -117,6 +119,8 @@ export interface PrototypeDecision {
   };
 }
 export interface PrototypeReviewRound {
+  /** Installation-local pointer to immutable draft code. */
+  live?: { prototypeId: string; revision: number };
   id: string;
   title: string;
   /** Local operator association evidence; never supplied by publication input. */

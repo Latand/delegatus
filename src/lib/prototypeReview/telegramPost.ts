@@ -36,7 +36,7 @@ const escapeText = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "
 const attribute = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 export interface PrototypeSlide { id: string; variantNumber: number; caption: string; blob: Blob }
 
-export function prototypeTelegramLink(round: PrototypeReviewRound): string {
+export function prototypeTelegramLink(round: Pick<PrototypeReviewRound, "id" | "taskId" | "project">): string {
   // Telegram opens it on the owner's phone: the public origin when one is
   // configured or saved; a local install keeps its own entry.
   const url = new URL(backgroundPublicOrigin() ?? `http://localhost:${publicEntry().port}`);
@@ -292,7 +292,7 @@ function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[]
 }
 
 function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, compact: boolean, sample = false, includeLink = true): TelegramRichMessage {
-  const title = `${sample ? "Зразок · " : ""}${round.variants.length ? "Прототип" : "Форма рішення"} · ${round.title}`;
+  const title = `${sample ? "Зразок · " : ""}${round.live ? "Чернетка прототипу · без візуальної перевірки" : round.variants.length ? "Прототип" : "Форма рішення"} · ${round.title}`;
   const reference = prototypeReference(round);
   const lines = [`# 🧪 ${inline(title)}`, reference, `<p>Проєкт: <b>${escapeText(projectName)}</b></p>`, "",
     ...(taskTitle ? [`${inline(taskTitle)}`, ""] : [])];
@@ -320,7 +320,7 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
     if (variant.description) lines.push(inline(variant.description), "");
     const frames = slides.filter(slide => slide.variantNumber === variant.number);
     if (frames.length) lines.push("<tg-slideshow>", ...frames.map(s => `![](tg://photo?id=${s.id} ${JSON.stringify(s.caption.replace(/[\r\n]/g, " "))})`), "</tg-slideshow>", "");
-    else lines.push("Кадри — у Delegatus.", "");
+    else if (!round.live) lines.push("Кадри — у Delegatus.", "");
     plain.push(`${variant.number} · ${variant.name}`);
     if (variant.description) plain.push(variant.description);
     plain.push(...frames.map(s => s.caption), "");

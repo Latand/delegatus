@@ -177,3 +177,25 @@ Every call takes a `clientRequestId`. Repeat a call with the same id and
 arguments and you get the first result back, with no second action. Calls to
 the `viewer` server show in transcripts as cards, and the ids in them link to
 the conversation, task or pipeline they name.
+
+### Clickable prototype drafts
+
+Use `publish_live_prototype` with a title and either an admitted project,
+evidence or stage-scratch directory (`dir`), or inline text files
+(`files: [{ path, text }]`). A pipeline inherits its task. Other agents
+supply `taskId` for a task in their project. The tool returns a review link
+you can share in chat. The paired Telegram owner receives the first version.
+
+Publish updates with the returned `prototypeId` and a fresh `clientRequestId`.
+Reuse a request id to recover the same call. An unchanged declaration and file
+set keep the current revision. Comments close the round and the next change
+opens another one. The review labels the prototype as a draft without a
+visual critic.
+
+Use a self-contained static export. By default the entry is `index.html`.
+Keep URLs relative, bundle fonts and other assets, and keep state in memory
+or in the URL. The sandbox blocks external resources and browser storage.
+A publication can include up to 400 files, 8 MiB per file and 32 MiB total.
+Inline text has a 1 MiB limit. Optional variants and states can point to
+relative HTML entries, queries or hashes. Read `lang` and `theme` from the
+query. For polished reviews, use `publish_prototype_review`.

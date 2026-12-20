@@ -101,7 +101,7 @@ export function keptPictureProject(requested: string, place: string): string | n
    that handed them out would let any caller around that fence, so no path
    under one is admitted, as written or after its links resolve. */
 export function fencedStores(): string[] {
-  return [statePath("prototype-reviews"), statePath("done-media")];
+  return [statePath("prototype-reviews"), statePath("done-media"), statePath("live-prototypes")];
 }
 
 /** Whether a path, as written or resolved, lies in a fenced store. */
@@ -203,13 +203,13 @@ function privateAreas(): PrivateArea[] {
  * its class; a project root candidate passes only a passage that serves every
  * file, because a project root inside evidence would serve its other files.
  */
-function privatePathAllowed(candidate: string, areas: readonly PrivateArea[], purpose?: "project-root" | "evidence-html" | "evidence-type"): boolean {
+function privatePathAllowed(candidate: string, areas: readonly PrivateArea[], purpose?: "project-root" | "evidence-html" | "evidence-type" | "live-prototype"): boolean {
   const passes = (passage: Passage) => underRoot(candidate, passage.root)
     && (!passage.restrictedEvidence || (purpose !== "project-root" && isEvidenceImage(candidate))
       || (purpose === "evidence-html" && isHtmlReport(candidate))
       /* Only the diagnosis of a refusal asks this: it opens the evidence
          passage for naming a file type, never for serving it. */
-      || purpose === "evidence-type");
+      || purpose === "evidence-type" || purpose === "live-prototype");
   return areas.every(({ root, passages }) => !underRoot(candidate, root) || passages.some(passes));
 }
 
@@ -235,7 +235,7 @@ export type Admission = "project" | "evidence" | "evidence-html";
  * The picture writer supplies temp roots only for paths outside served roots.
  * With no surviving root, still refuse a hidden name before kept-copy lookup.
  */
-export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: readonly string[] = [], purpose?: "evidence-html" | "evidence-type"): boolean {
+export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: readonly string[] = [], purpose?: "evidence-html" | "evidence-type" | "live-prototype"): boolean {
   if (!privatePathAllowed(candidate, roots.privateAreas ?? [], purpose)) return false;
   const containing = (group: readonly string[]) => group.filter(root => underRoot(candidate, root));
   const projects = containing(roots.projects);
@@ -260,6 +260,21 @@ export function admittedAs(candidate: string, roots: AllowedRoots): Admission | 
   if (inFencedStore(candidate, roots.fenced) || !hiddenPathAllowed(candidate, roots) || !reportMediaCopyAllowed(candidate)) return null;
   if (roots.projects.some(root => underRoot(candidate, root))) return "project";
   return isEvidenceImage(candidate) && roots.evidence.some(root => underRoot(candidate, root)) ? "evidence" : null;
+}
+
+/** Static prototype inputs may use the managed evidence passage as well as a project root. */
+export function prototypeSources(roots: AllowedRoots): (candidate: string) => boolean {
+  const sources = [...roots.projects, ...roots.evidenceReports];
+  const outputs = privateRootNames(stateDir()).flatMap(root => STATE_OUTPUTS.map(({ name }) => path.join(root, name)));
+  const configs = [path.join(roots.home, ".config"), path.join(os.homedir(), ".config"), process.env.XDG_CONFIG_HOME]
+    .flatMap(root => root ? privateRootNames(root) : []);
+  return candidate => {
+    const containing = sources.filter(root => underRoot(candidate, root));
+    return containing.length > 0 && !inFencedStore(candidate, roots.fenced) && reportMediaCopyAllowed(candidate)
+      && (!configs.some(root => underRoot(candidate, root)) || outputs.some(root => underRoot(candidate, root)))
+      && privatePathAllowed(candidate, roots.privateAreas ?? [], "live-prototype")
+      && containing.some(root => !path.relative(root, candidate).split(path.sep).some(part => part.startsWith(".")));
+  };
 }
 
 /**

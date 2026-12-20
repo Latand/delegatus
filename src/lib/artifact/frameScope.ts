@@ -39,7 +39,7 @@ function sign(payload: string): string {
 
 interface FrameGrant {
   directory: string;
-  kind: "project" | "evidence";
+  kind: "project" | "evidence" | "prototype";
   sessionId: string | null;
   workspaceProject: string | null;
   evidenceRoot: string | null;
@@ -60,7 +60,7 @@ export function verifyFrameScope(scope: string, now: number = Date.now()): Frame
   const parts = scope.split(".");
   if (parts.length !== 8) return null;
   const [dir, expiry, sessionId, kind, encodedProject, encodedRoot, encodedRootPath, signature] = parts as [string, string, string, string, string, string, string, string];
-  if (kind !== "project" && kind !== "evidence") return null;
+  if (kind !== "project" && kind !== "evidence" && kind !== "prototype") return null;
   const expected = Buffer.from(sign(`${dir}.${expiry}.${sessionId}.${kind}.${encodedProject}.${encodedRoot}.${encodedRootPath}`));
   const given = Buffer.from(signature);
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
@@ -79,7 +79,7 @@ export function verifyFrameScope(scope: string, now: number = Date.now()): Frame
   const workspaceProject = encodedProject === "-" ? null : Buffer.from(encodedProject, "base64url").toString("utf8");
   const evidenceRoot = encodedRoot === "-" ? null : Buffer.from(encodedRoot, "base64url").toString("utf8");
   const evidenceRootPath = encodedRootPath === "-" ? null : Buffer.from(encodedRootPath, "base64url").toString("utf8");
-  return path.isAbsolute(directory) || path.win32.isAbsolute(directory)
+  return (kind === "prototype" ? /^lp_[a-f0-9]{32}$/.test(directory) : path.isAbsolute(directory) || path.win32.isAbsolute(directory))
     ? { directory, kind, sessionId: sessionId === "-" ? null : sessionId, workspaceProject, evidenceRoot, evidenceRootPath }
     : null;
 }

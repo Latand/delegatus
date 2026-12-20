@@ -21,6 +21,7 @@ import { browserDecisionActor, decidePrototype, refreshPrototypeDelivery, protot
 import { prototypeWorld, taskForPrototype, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER, type PrototypeCaller, type PrototypeWorld } from "./world";
 import { deliverPrototypeDecision } from "./deliveryWorker";
 import { operatorFormDeadline, type FormDeadlineOperatorAction } from "./formDeadlines";
+import { assertWorkspaceProject, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
 import { runsElsewhere } from "@/lib/links/linked";
 import type { DecidePrototypeInput } from "./types";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -48,6 +49,7 @@ function assertPrototypeReceiptScope(request: NextRequest, caller: PrototypeCall
 }
 
 export function prototypeFailure(error: unknown, route = "prototype review"): NextResponse {
+  if (error instanceof WorkspaceRefusal) return NextResponse.json({ error: "workspace access denied", code: "workspace_forbidden" }, { status: 403 });
   if (error instanceof PrototypeReceiptScopeError) return NextResponse.json({
     error: error.message, code: "workspace_forbidden", check: "prototype-receipt-scope",
   }, { status: error.status });
@@ -119,9 +121,11 @@ function readTarget(request: NextRequest,named: unknown,world: PrototypeWorld): 
 }
 /** The task a publication lands on, with every fence a publication passes.
     The project's orchestrator naming no task asks in its own conversation. */
-function publicationTarget(request: NextRequest,named: string | undefined,world: PrototypeWorld): { caller: PrototypeCaller; stage: ReturnType<PrototypeWorld["stage"]>; taskId: string | null; seat?: string } {
+export function publicationTarget(request: NextRequest,named: string | undefined,world: PrototypeWorld,taskRequired = false): { caller: PrototypeCaller; stage: ReturnType<PrototypeWorld["stage"]>; taskId: string | null; seat?: string } {
   const caller = world.caller(request);
+  if (taskRequired && !caller.conversationId) throw new PrototypeError("publication requires an identified agent conversation", 403);
   const stage = caller.conversationId ? world.stage(caller.conversationId) : null;
+  if (taskRequired && !stage && !named) throw new PrototypeError("taskId is required outside a pipeline");
   const seat = !stage && !named ? seatProject(caller,world) : null;
   if (seat) { assertPrototypeReceiptScope(request, caller, null); return { caller, stage, taskId: null, seat }; }
   const taskId = stage ? stage.taskIds[0] : named;
@@ -129,6 +133,7 @@ function publicationTarget(request: NextRequest,named: string | undefined,world:
   if (stage && named && named !== taskId) throw new PrototypeError("pipeline publication is bound to its own task",403);
   const task = taskForPrototype(taskId,caller,true);
   if (stage && canonicalProject(stage.project) !== canonicalProject(task.project)) throw new PrototypeError("pipeline and task projects differ",403);
+  if (taskRequired) assertWorkspaceProject(request, task.project);
   assertPrototypeReceiptScope(request, caller, taskId);
   return { caller, stage, taskId };
 }
@@ -141,14 +146,14 @@ export async function reviewScopePOST(request: NextRequest,world: PrototypeWorld
   const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
   try {
     const body = await request.json();
-    if (!body || typeof body !== "object" || !["publish", "read", "resend"].includes(body.mode)) throw new PrototypeError("invalid scope request");
+    if (!body || typeof body !== "object" || !["publish", "publish-live", "read", "resend"].includes(body.mode)) throw new PrototypeError("invalid scope request");
     if (body.taskId !== undefined && (typeof body.taskId !== "string" || !body.taskId)) throw new PrototypeError("invalid taskId");
     if (body.mode === "resend") {
       const { caller, round } = await withPrototypeState(() => resendTarget(request, body.reviewId, world));
       if (!caller.conversationId) throw new PrototypeError("caller could not be identified", 403);
       return NextResponse.json({ conversationId: caller.conversationId, taskId: round.taskId, reviewId: round.id });
     }
-    const target = await withPrototypeState(() => body.mode === "publish" ? publicationTarget(request,body.taskId,world) : readTarget(request,body.taskId,world));
+    const target = await withPrototypeState(() => body.mode === "publish" || body.mode === "publish-live" ? publicationTarget(request,body.taskId,world,body.mode === "publish-live") : readTarget(request,body.taskId,world));
     if (!target.caller.conversationId) throw new PrototypeError("caller could not be identified",403);
     return NextResponse.json({ conversationId: target.caller.conversationId, taskId: target.taskId,
       project: target.caller.project ? canonicalProject(target.caller.project) : null },{ headers: { "cache-control": "private, no-store" } });
