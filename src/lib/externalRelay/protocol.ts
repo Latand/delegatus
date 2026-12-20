@@ -464,6 +464,10 @@ export const toolCallResultSchema = z.object({
   confirmation_id: id.optional(),
   summary: boundedString(240).optional(),
   expires_at: time.optional(),
+  // Why an action failed, when the service knows (for example target_is_admin or bot_lacks_rights),
+  // with the platform's own wording. An unknown or malformed value drops only that field.
+  reason_code: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/).optional().catch(undefined),
+  reason_text: boundedString(1000).optional().catch(undefined),
 });
 export const lookupResultSchema = toolCallResultSchema.extend({
   tools: z.array(toolSchema).max(128).optional(),
