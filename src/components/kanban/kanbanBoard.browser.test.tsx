@@ -23513,6 +23513,10 @@ describe("task limit spend: token totals on the card and API prices in the popov
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const edge = await covered(page, id);
+              // A placement scroll may move another task under the stationary pointer.
+              await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+              const opened = await page.locator("[data-spend-pop]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-spend-pop")));
+              if (opened.length !== 1 || opened[0] !== id) failures.push(`${label} ${id}: popovers after placement: ${opened.join(", ")}`);
               readings.push({ label, id, middle, under, edge });
               noControls("bottom edge", edge);
               const where = `${label} ${id} (marks end at ${Math.round(edge.anchorBottom)} of ${height}, bubble ${Math.round(edge.box.top)}–${Math.round(edge.box.bottom)}, seat ends ${Math.round(edge.seat?.bottom ?? 0)})`;

@@ -8869,7 +8869,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "taskSpend.aria": "Витрати задачі: {parts}",
   "taskSpend.aria.tokens": "{engine} {tokens} токенів",
   "taskSpend.tokens": "{tokens} токенів",
-  "taskSpend.partialApi": "{value} за токени з відомою ціною",
+  "taskSpend.partialApi": "{value} за оцінені токени",
   "taskSpend.noApi": "Ціни API немає",
   "taskSpend.other": "{tokens} токенів без розбивки за моделями",
   "taskSpend.comparison": "Ціни API в USD на {date} для порівняння. Фактичну оплату тут не показано.",

@@ -19,6 +19,13 @@ function setCompact(bubble: HTMLElement, compact: boolean) {
   else delete bubble.dataset.spendCompact;
 }
 
+type MousePosition = { x: number; y: number };
+const atPosition = (point: MousePosition | null, event: { clientX: number; clientY: number }) =>
+  !!point && Math.hypot(event.clientX - point.x, event.clientY - point.y) < 3;
+// When placement scrolls one badge away, another badge can land under the
+// stationary mouse. Only the badge that caused the scroll owns that hover.
+let displacedHover: MousePosition | null = null;
+
 const ENGINE_NAME = { claude: "Claude", codex: "Codex" } as const;
 
 /** How long one of the tasks that work out where the bubble opens may hold the page, in milliseconds: the ranking stops at it and goes on in the next task, and the scroller search takes no step that would end past it. A task past 50 ms is one a person feels. */
@@ -130,7 +137,8 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   const ownText = useRef<{ card: Box; boxes: Box[] } | null>(null);
   /** Set when the placement scrolled the card to make room: the marks have moved from under a stationary mouse, which the browser reports as a leave. */
   const scrolled = useRef(false);
-  const pointerAt = useRef<{ x: number; y: number } | null>(null);
+  const pointerAt = useRef<MousePosition | null>(null);
+  const deferredHover = useRef(false);
   /** Set while the bubble stands open because the mouse came over the marks: the first click then keeps it, as a person clicking what they already see expects, and the next one closes it. */
   const hoverOpened = useRef(false);
   /** The task that chooses the bubble's place from the window as an opening found it; cleared when it runs, is replaced or the bubble closes. */
@@ -142,9 +150,18 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   const bubbleId = useId();
   const [open, setOpen] = useState(false);
   /** A pointer event at the spot where the mouse came in: the browser's report of content moving under it, not a movement of the mouse. */
-  const standing = (event: { clientX: number; clientY: number }) => !!pointerAt.current && Math.hypot(event.clientX - pointerAt.current.x, event.clientY - pointerAt.current.y) < 3;
+  const standing = (event: { clientX: number; clientY: number }) => atPosition(pointerAt.current, event);
+  const hover = (event: React.PointerEvent) => {
+    if (event.pointerType !== "mouse" || open) return;
+    deferredHover.current = atPosition(displacedHover, event);
+    if (deferredHover.current) return;
+    pointerAt.current = { x: event.clientX, y: event.clientY };
+    hoverOpened.current = true;
+    setOpen(true);
+  };
   useEffect(() => {
     if (!open) {
+      pointerAt.current = null;
       kind.current = null; ownText.current = null; scrolled.current = false; hoverOpened.current = false;
       return;
     }
@@ -158,6 +175,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
     document.addEventListener("pointerdown", away, true);
     document.addEventListener("pointermove", moved, true);
     return () => {
+      if (displacedHover === pointerAt.current) displacedHover = null;
       document.removeEventListener("pointerdown", away, true); document.removeEventListener("pointermove", moved, true);
       /* Closed or gone: a choice still to come has no bubble to place. */
       if (choosing.current) clearTimeout(choosing.current);
@@ -285,6 +303,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
             const top = document.elementFromPoint(marks.left + marks.width / 2, marks.top + marks.height / 2);
             if (moved.ranked && moved.view.seats === moved.view.input.avoid.length && top && ref.current?.contains(top) && coversNothingForbidden(moved.ranked.score)) {
               scrolled.current = true;
+              if (pointerAt.current) displacedHover = pointerAt.current;
               return done(moved);
             }
             scroller.scrollTop = back;
@@ -350,9 +369,10 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
       aria-expanded={open}
       aria-describedby={open ? bubbleId : undefined}
       /* A mouse opens it by hovering, and its first click keeps what the hover opened; a tap focuses and clicks it, so only the click toggles it. */
-      onPointerEnter={(event) => { if (event.pointerType === "mouse") { pointerAt.current = { x: event.clientX, y: event.clientY }; if (!open) hoverOpened.current = true; setOpen(true); } }}
+      onPointerEnter={hover}
+      onPointerMove={(event) => { if (deferredHover.current) hover(event); }}
       onPointerLeave={(event) => { if (event.pointerType === "mouse" && !(scrolled.current && standing(event))) setOpen(false); }}
-      onPointerDown={() => { pressed.current = true; }}
+      onPointerDown={() => { deferredHover.current = false; pressed.current = true; }}
       onFocus={() => { if (!pressed.current) setOpen(true); }}
       onBlur={() => { pressed.current = false; setOpen(false); }}
       onClick={(event) => {
