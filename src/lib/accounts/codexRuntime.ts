@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { listCodexAccounts, UnknownAccountError, type CodexAccount } from "./codex";
 import { accountProbeIdentity, accountProbeSnapshot, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "./accountMutation";
+import { showAccountAfterSignIn, signedInAccountIsHidden } from "./inactiveAccounts";
 import { statePath } from "../configDir";
 import { accountsCollectionRevision, CODEX_ACCOUNTS_SOURCE, CODEX_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
 import {
@@ -260,8 +261,7 @@ export class ManagedCodexRuntime {
 
   private async completeSignedIn(attempt: ActiveAttempt): Promise<void> {
     /* A hidden account signed in from the «Неактивні» group returns to work at once. */
-    const { showAccountAfterSignIn } = await import("./inactiveAccounts");
-    await showAccountAfterSignIn("codex", attempt.accountId);
+    if (signedInAccountIsHidden("codex", attempt.accountId)) await showAccountAfterSignIn("codex", attempt.accountId);
     try { await this.observeSignedIn(attempt.accountId); }
     catch { console.warn("Codex login completed, but its account observation failed"); }
     if (this.owns(attempt)) this.settle(attempt, "completed", null, true);

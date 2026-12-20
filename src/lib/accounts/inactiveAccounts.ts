@@ -59,6 +59,12 @@ export async function setAccountInactive(
   }, { caller: "account visibility", holder: "account visibility change" });
 }
 
+/** True when a just-verified sign-in belongs to a hidden account. Synchronous,
+ * so a sign-in of a visible account settles without an extra await. */
+export function signedInAccountIsHidden(engine: InactiveEngine, accountId: string): boolean {
+  try { return inactiveAccountIds(engine).has(accountId); } catch { return false; }
+}
+
 /**
  * Called by both sign-in supervisors once a sign-in is verified. A hidden
  * account the operator signed in from the «Неактивні» group returns to work at
