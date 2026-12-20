@@ -1424,8 +1424,7 @@ describe("seat authentication recovery through production seams", () => {
       const beforeFailure = new Date(AUTH_TS - MINUTE);
       fs.utimesSync(credentials, beforeFailure, beforeFailure);
     }
-    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT,
-      ...(account.id === b.id ? { fallback: true } : {}) })) };
+    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT })) };
     seedAccountSource(BINDINGS_SOURCE, binding);
     // The current account migration tombstones the legacy JSON path. Both
     // that directory and the durable binding rows must remain untouched.
@@ -2288,7 +2287,7 @@ describe("seat authentication recovery through production seams", () => {
     });
   });
 
-  test("authentication recovery activates an allowed fallback at 97% usage", async () => {
+  test("authentication recovery activates an eligible alternate at 97% usage", async () => {
     await authFixture(true, async f => {
       f.capacity(f.b.id, 97);
       await f.check();

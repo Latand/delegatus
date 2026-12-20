@@ -212,7 +212,7 @@ test("production Claude health selection keeps fallback behind every healthy pri
   }
 });
 
-test("capacity-ranked Claude context selection keeps verified fallback headroom over stale primary health", async () => {
+test("Claude health cannot substitute a fallback-only account for an automatic seat", async () => {
   const { createManagedClaudeAccount } = await import("./claude");
   const { accountProjectBindings, bindAccountToProject } = await import("./projectBindings");
   const { agentRegistry } = await import("@/lib/agent/registry");
@@ -254,7 +254,9 @@ test("capacity-ranked Claude context selection keeps verified fallback headroom 
         : Response.json({ five_hour: { utilization: 0.45, resets_at: new Date(reset * 1000).toISOString() },
           seven_day: { utilization: 0.45, resets_at: new Date((reset + 3600) * 1000).toISOString() } });
     }) as typeof globalThis.fetch;
-    const selection = await resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery");
+    await expect(resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery"))
+      .rejects.toMatchObject({ name: "ProjectAccountRefusedError", resolution: { kind: "unavailable" } });
+    const selection = await resolveHealthySpawnAccount("claude", undefined, project);
     expect(selection.accountId).toBe(fallback.id);
   } finally {
     nowSpy.mockRestore();

@@ -1501,7 +1501,11 @@ async function settleSendReceipt(
         || !pristineReservation(row)) return false;
       // A matching live-turn observation can defer ordinary expiry, but a kill
       // or proven death fences the selected reservation immediately.
-      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+      const migration = current.conversations[resolveConversationAlias(current, row.conversationId)]?.migration;
+      const switchHeld = row.state === "held" && migration && row.fencedBy === migration.operationId;
+      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost", null, switchHeld ? {
+        status: "failed", reason: `Not delivered. An account switch blocked the send (${heldWaitReason(current, row)}).`,
+      } : undefined);
       return true;
     });
     ports.assertActive?.();

@@ -102,7 +102,8 @@ export function recordSendFailureNotice(registry: AgentRegistry, operationId: st
     // sender warning would start another child turn and another notice.
     || owner.clientMessageId?.startsWith(seatMessageKeys.spawn)) return;
   const resend = state === "failed" && owner.terminalDisposition === "lost" ? "safe" : "verify-first";
-  const detail = (reason ?? "delivery could not be confirmed").slice(0, 500);
+  const switchFailure = delivery?.fencedBy && delivery.attempts === 0 && resend === "safe" ? owner.primaryFailure?.reason : null;
+  const detail = (switchFailure ?? reason ?? "delivery could not be confirmed").slice(0, 500);
   const text = [`Message delivery ${state === "uncertain" ? "unconfirmed" : "failed"}: ${operationId} → ${owner.conversationId}.`, detail,
     resend === "safe" ? "The original operation is fenced and will not be resent automatically. A new send is safe."
       : "Arrival is unconfirmed. Verify the recipient before sending again; a second send could duplicate it."].join("\n");
