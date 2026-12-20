@@ -5,21 +5,40 @@
  * the SQLite macOS ships cannot compile. Runs on Bun's own SQLite, in a child
  * of minimumSqlite.test.ts, whose process has the minimum SQLite instead.
  *
- * argv: <database> <legacy | foreign | journal | journal-foreign> <pipeline JSON>
+ * argv: <database> <legacy | foreign | journal | journal-foreign | journal-julianday> <pipeline JSON>
  *   legacy  — pipeline_refs_insert with jsonb and aggregate ORDER BY, and
  *             history_inputs as a BLOB column holding jsonb;
  *   foreign — also a view no store rebuilds, using aggregate ORDER BY.
  *   journal — a runtime journal with an index written using subsec;
  *   journal-foreign — also an unsupported runtime view.
+ *   journal-julianday — the deployment list schema from before the millisecond fix.
  */
 import { Database } from "bun:sqlite";
 import { initializeStateCollections } from "./sqliteStateStore";
 
 const [filename, mode, pipelineJson] = process.argv.slice(2);
-if (!filename || !mode || !["legacy", "foreign", "journal", "journal-foreign"].includes(mode) || !pipelineJson) throw new Error("usage: <database> <legacy|foreign|journal|journal-foreign> <pipeline JSON>");
+if (!filename || !mode || !["legacy", "foreign", "journal", "journal-foreign", "journal-julianday"].includes(mode) || !pipelineJson) {
+  throw new Error("usage: <database> <legacy|foreign|journal|journal-foreign|journal-julianday> <pipeline JSON>");
+}
 const pipeline = JSON.parse(pipelineJson) as { id: string };
 
-if (mode === "journal" || mode === "journal-foreign") {
+if (mode === "journal-julianday") {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  new RuntimeJournal(filename).close();
+  const db = new Database(filename);
+  try {
+    // Preserve the exact expression and index name the preceding host used.
+    db.exec("DROP INDEX deployment_list_started");
+    db.exec(`CREATE INDEX deployment_list_started ON entities(COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER), CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) DESC, id DESC) WHERE kind = 'deployment'`);
+    const insert = db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment',?,1,?,1,1)");
+    for (const [deploymentId, createdAt] of [
+      ["deployment-z", "2026-10-11T04:58:01.000Z"],
+      ["deployment-a", "2026-10-11T04:58:01.001Z"],
+    ]) {
+      insert.run(deploymentId!, JSON.stringify({ deploymentId, createdAt, updatedAt: createdAt, phase: "succeeded", terminal: true }));
+    }
+  } finally { db.close(); }
+} else if (mode === "journal" || mode === "journal-foreign") {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   new RuntimeJournal(filename).close();
   const db = new Database(filename);

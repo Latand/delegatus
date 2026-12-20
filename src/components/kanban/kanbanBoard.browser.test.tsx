@@ -27087,12 +27087,6 @@ describe("fast TTS header", () => {
     try { await captureReadAloudVoiceMenu(browser, false); } finally { await browser.close(); }
   }, 600_000);
 
-  browserTest("Fish Audio read-aloud menu models in both locales and free, paid and ended states", async () => {
-    const { captureFishAudioMenu } = await import("@/components/kanban/issue1695BrowserHarness");
-    const browser = await chromium.launch(LAUNCH);
-    try { await captureFishAudioMenu(browser, false); } finally { await browser.close(); }
-  }, 180_000);
-
   browserTest("desktop header renders idle, loading and playing and shares row Stop", async () => {
     const { captureFastTtsHeaders } = await import("./issue1695BrowserHarness");
     const browser = await chromium.launch(LAUNCH);

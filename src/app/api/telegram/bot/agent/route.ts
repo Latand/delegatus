@@ -4,6 +4,7 @@ import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { telegramBotFailure } from "@/lib/telegram/bot/http";
 import { telegramBotService } from "@/lib/telegram/bot/service";
+import { readSecretOrder } from "@/lib/telegram/bot/secretOrder";
 import { parseTelegramChatReference } from "@/lib/telegram/chatReference";
 import { BridgeReportTelegramAdmissionRefusal, sendBridgeReportTelegram } from "@/lib/bridge/reportTelegram";
 import { stateLockDeferral } from "@/lib/state/lockWait";
@@ -23,6 +24,12 @@ export const dynamic = "force-dynamic";
  * carries is the caller's own. A stored bridge report recovers its original
  * receipt after checking the current seat and destination. No answer carries
  * the token or the bot id.
+ *
+ * `send_document` with `operatorOrder` is the one path for a secret the
+ * operator ordered: the sender must be the operator or a current seat
+ * (`secretOrder.ts`), the service sends it only to the paired owner's private
+ * chat and records an audit row without the value. Without that field the
+ * secret scan refuses exactly as before.
  */
 
 export async function GET(req: NextRequest) {
@@ -79,6 +86,8 @@ export async function POST(req: NextRequest) {
     if (body.op === "set_reaction") {
       return NextResponse.json(await service.setReaction({ chat: body.chat, messageId: body.messageId, reaction: body.reaction }));
     }
+    const operatorOrder = body.op === "send_document" && Object.hasOwn(body, "operatorOrder")
+      ? readSecretOrder(req, body.operatorOrder) : undefined;
     const parsed = parseTelegramChatReference(body.chat);
     const known = parsed && service.listChats().chats.find((chat) => chat.postAllowed && (
       chat.chatId === parsed.chat || chat.chat === parsed.chat || chat.alias === parsed.chat
@@ -98,6 +107,7 @@ export async function POST(req: NextRequest) {
       replyToMessageId: body.replyToMessageId,
       topicId: body.topicId ?? (known?.isForum ? parsed?.topicId : undefined),
       silent: body.silent,
+      ...(operatorOrder ? { operatorOrder } : {}),
     }));
   } catch (error) {
     return telegramBotFailure(error);
