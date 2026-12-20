@@ -284,10 +284,17 @@ function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[]
   const reference = prototypeReference(round);
   const link = prototypeTelegramLink(round);
   const reply = "Дайте текстову відповідь на це повідомлення або надішліть відповідь із форми.";
-  const frames = slides.map(slide => `![](tg://photo?id=${slide.id} ${JSON.stringify(shorten(slide.caption.replace(/[\r\n]/g, " "), 300))})`);
-  return { markdown: [`# ${inline(title)}`, reference, "", "<tg-slideshow>", ...frames, "</tg-slideshow>", "", reply,
-    ...(part === parts ? [`[Повне рев’ю у Delegatus](<${link}>)`] : [])].join("\n"),
-    plainText: [title, reference, reply, ...slides.map(slide => slide.caption), ...(part === parts ? [link] : [])].join("\n"),
+  const markdown = [`# ${inline(title)}\n${reference}`];
+  const plain = [`${title}\n${reference}`];
+  for (const number of new Set(slides.map(slide => slide.variantNumber))) {
+    const group = slides.filter(slide => slide.variantNumber === number);
+    const frames = group.map(slide => `![](tg://photo?id=${slide.id} ${JSON.stringify(shorten(slide.caption.replace(/[\r\n]/g, " "), 300))})`);
+    markdown.push(["<tg-slideshow>", ...frames, "</tg-slideshow>"].join("\n"));
+    plain.push(group.map(slide => slide.caption).join("\n"));
+  }
+  markdown.push([reply, ...(part === parts ? [`[Повне рев’ю у Delegatus](<${link}>)`] : [])].join("\n"));
+  plain.push([reply, ...(part === parts ? [link] : [])].join("\n"));
+  return { markdown: markdown.join("\n\n---\n\n"), plainText: plain.join("\n\n────────\n\n"),
     images: slides.map(({ id, blob }) => ({ id, blob })) };
 }
 
@@ -296,14 +303,19 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
   const reference = prototypeReference(round);
   const lines = [`# 🧪 ${inline(title)}`, reference, `<p>Проєкт: <b>${escapeText(projectName)}</b></p>`, "",
     ...(taskTitle ? [`${inline(taskTitle)}`, ""] : [])];
-  const plain = [`🧪 ${title}`, reference, `Проєкт: ${projectName}`, "", ...(taskTitle ? [taskTitle, ""] : []), ""];
+  const plain = [`🧪 ${title}`, reference, `Проєкт: ${projectName}`, "", ...(taskTitle ? [taskTitle, ""] : [])];
   if (sample) {
     const notice = "Це зразок нового повідомлення для перегляду на телефоні.";
     lines.push(notice, "");
     plain.push(notice, "");
   }
+  const divide = () => {
+    lines.push("---", "");
+    plain.push("────────", "");
+  };
   const questions = round.questions ?? [];
   for (const [i, question] of questions.entries()) {
+    divide();
     const heading = `Питання ${i + 1}/${questions.length} · ${question.text.replace(/\s+/g, " ")}${question.multiple ? " (можна кілька)" : ""}`;
     const options = question.options.map((option, j) => `${String.fromCharCode(97 + j)}) ${shortenHashesInText(option.label).replace(/\s+/g, " ")}${option.recommended ? " ✅" : ""}`);
     if (question.other) options.push("+ Інше — у коментарі");
@@ -316,6 +328,7 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
   }
   const variants = [...round.variants].sort((a, b) => a.number - b.number);
   for (const variant of variants) {
+    divide();
     lines.push(`**${variant.number} · ${inline(variant.name)}**`, "");
     if (variant.description) lines.push(inline(variant.description), "");
     const frames = slides.filter(slide => slide.variantNumber === variant.number);
@@ -325,6 +338,7 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
     if (variant.description) plain.push(variant.description);
     plain.push(...frames.map(s => s.caption), "");
   }
+  divide();
   const link = prototypeTelegramLink(round);
   const count = variants.reduce((n, v) => n + v.frames.length, 0);
   const frames = count ? `${compact ? "Скорочене рев’ю · " : ""}Кадри: ${slides.length}/${count}. ` : "";
