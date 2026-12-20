@@ -3006,7 +3006,7 @@ describe("waits routed to the seat", () => {
     /* A pause with no resume condition is reminded once it is a day old. */
     const since = new Date(NOW - 25 * 60 * MINUTE).toISOString();
     const pipeline = lane({ state: "inert", updatedAt: since, pausedBy: "other", pausedAt: since,
-      pause: { reason: "awaiting operator", resumeCondition: null } });
+      pause: { reason: "awaiting operator" } });
     const own = ownLane({ settled: "needs_decision", decisionAttempt: { stageId: "build", attempt: 2 }, updatedAt: since });
     const decision = seatTickDecision(input({ pipelines: [pipeline], ownLanes: [own],
       state: stateWith({ announcedLanes: ["pipeline_a1:needs_decision"], lastWakeAt: since }) }));
