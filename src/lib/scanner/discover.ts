@@ -53,9 +53,8 @@ export type RawEntry = (RawPath & { st: fs.Stats }) | OpenCodeRawEntry;
 
 type Roots = Record<RootKey, string>;
 type RootEntries = [RootKey, string][];
-type Limit = <T>(work: () => Promise<T>) => Promise<T>;
+const DISCOVERY_BATCH_SIZE = 48;
 type Discovery = { raw: RawEntry[]; complete: boolean; openCodeMembership?: string | null };
-type PathDiscovery = { paths: RawPath[]; complete: boolean };
 type ResourceScopeSnapshot = {
   files: FileEntry[];
   projectCatalog: ProjectCatalogEntry[];
@@ -80,59 +79,49 @@ function discoveryFailure(operation: string, target: string, error: unknown): bo
   return false;
 }
 
-function createLimiter(max: number): Limit {
-  let active = 0;
-  const queue: (() => void)[] = [];
-  return async function limit<T>(work: () => Promise<T>): Promise<T> {
-    if (active >= max) await new Promise<void>((resolve) => queue.push(resolve));
-    active += 1;
-    try {
-      return await work();
-    } finally {
-      active -= 1;
-      queue.shift()?.();
-    }
-  };
-}
-
-async function walkPaths(rootName: RootKey, root: string, dir: string, limit: Limit): Promise<PathDiscovery> {
+/** Preserve directory and root order (including rollout precedence) without
+ * allocating a pending promise and a result array for every directory entry. */
+async function walkPaths(
+  rootName: RootKey, root: string, dir: string,
+  visit: (entry: RawPath) => Promise<void> | void,
+): Promise<boolean> {
   let entries: fs.Dirent[];
   try {
-    entries = await limit(() => readdir(dir, { withFileTypes: true }));
+    entries = await readdir(dir, { withFileTypes: true });
   } catch (error) {
-    return { paths: [], complete: discoveryFailure("read directory", dir, error) };
+    return discoveryFailure("read directory", dir, error);
   }
-  const chunks = await Promise.all(entries.map(async (entry): Promise<PathDiscovery> => {
+  let complete = true;
+  for (const entry of entries) {
     if (entry.isDirectory()) {
-      if (entry.name.startsWith(".git")) return { paths: [], complete: true };
-      if (rootName === "claude-projects" && (entry.name === "tool-results" || isRelayConversationDir(entry.name))) return { paths: [], complete: true };
-      return walkPaths(rootName, root, path.join(dir, entry.name), limit);
+      if (entry.name.startsWith(".git")) continue;
+      if (rootName === "claude-projects" && (entry.name === "tool-results" || isRelayConversationDir(entry.name))) continue;
+      if (!await walkPaths(rootName, root, path.join(dir, entry.name), visit)) complete = false;
+      continue;
     }
-    if (!entry.isFile() || !EXTS.some((ext) => entry.name.endsWith(ext))) return { paths: [], complete: true };
-    if (process.env.OPENCODE_DB && isOpenCodeSourcePath(path.join(dir, entry.name))) return { paths: [], complete: true };
+    if (!entry.isFile() || !EXTS.some((ext) => entry.name.endsWith(ext))) continue;
+    if (process.env.OPENCODE_DB && isOpenCodeSourcePath(path.join(dir, entry.name))) continue;
     /* An OpenClaw sessions directory holds far more sidecars than transcripts
        (trajectories, ACP streams, checkpoint forks, prompt caches, dated
        backups). Filtering here rather than at hydration keeps them out of the
        resource-scope inventory too, which only checks the `.jsonl` suffix. */
-    if (rootName === "openclaw-sessions" && !isOpenclawTranscript(entry.name)) return { paths: [], complete: true };
+    if (rootName === "openclaw-sessions" && !isOpenclawTranscript(entry.name)) continue;
     /* A Copilot session directory holds checkpoints, file snapshots and
        research notes beside its one transcript, `events.jsonl`. */
-    if (rootName === "copilot-sessions" && !isCopilotTranscriptPath(root, path.join(dir, entry.name))) return { paths: [], complete: true };
+    if (rootName === "copilot-sessions" && !isCopilotTranscriptPath(root, path.join(dir, entry.name))) continue;
     /* An Antigravity session directory holds sidecar indexes beside `events.jsonl`. */
-    if (rootName === "antigravity-sessions" && !isAntigravityTranscriptPath(root, path.join(dir, entry.name))) return { paths: [], complete: true };
-    return { paths: [{ rootName, root, path: path.join(dir, entry.name) }], complete: true };
-  }));
-  return {
-    paths: chunks.flatMap((chunk) => chunk.paths),
-    complete: chunks.every((chunk) => chunk.complete),
-  };
+    if (rootName === "antigravity-sessions" && !isAntigravityTranscriptPath(root, path.join(dir, entry.name))) continue;
+    const pending = visit({ rootName, root, path: path.join(dir, entry.name) });
+    if (pending) await pending;
+  }
+  return complete;
 }
 
-async function hydrateRawPath(entry: RawPath, roots: Roots, limit: Limit): Promise<Discovery> {
+async function hydrateRawPath(entry: RawPath, roots: Roots): Promise<Discovery> {
   const pathname = entry.path;
   let st: fs.Stats;
   try {
-    st = await limit(() => stat(pathname));
+    st = await stat(pathname);
   } catch (error) {
     return { raw: [], complete: discoveryFailure("stat file", pathname, error) };
   }
@@ -149,7 +138,7 @@ async function hydrateRawPath(entry: RawPath, roots: Roots, limit: Limit): Promi
     const [slug, sid, tid] = isTask;
     const twin = path.join(roots["claude-projects"], slug, sid, "subagents", "agent-" + tid + ".jsonl");
     try {
-      await limit(() => fs.promises.access(twin));
+      await fs.promises.access(twin);
       return { raw: [], complete: true };
     } catch (error) {
       if (!isMissing(error)) {
@@ -175,15 +164,6 @@ function deduplicateCodexRollouts<T extends Pick<RawEntry, "rootName" | "root" |
       || !filename.endsWith(".jsonl")
       || codexRollouts.get(filename) === entry;
   });
-}
-
-async function rootExists(root: string, limit: Limit): Promise<{ exists: boolean; complete: boolean }> {
-  try {
-    await limit(() => fs.promises.access(root));
-    return { exists: true, complete: true };
-  } catch (error) {
-    return { exists: false, complete: discoveryFailure("access root", root, error) };
-  }
 }
 
 function rootEntries(roots: Roots | RootEntries): RootEntries {
@@ -239,42 +219,43 @@ export function publishTranscriptIndexFeed(
 
 async function discoverRaw(
   roots: Roots | RootEntries,
-  limit: Limit,
   includeOpenCode: boolean,
   onResourcePaths?: (paths: RawPath[]) => void,
 ): Promise<Discovery> {
-  const inventory = await discoverPathInventory(roots, limit);
   const staticRoots = Array.isArray(roots) ? ROOTS : roots;
-  if (onResourcePaths && inventory.complete) {
-    onResourcePaths(deduplicateCodexRollouts(inventory.paths));
+  const raw: RawEntry[] = [];
+  let complete = true;
+  const hydrate = async (batch: RawPath[]) => {
+    const results = await Promise.all(batch.map(entry => hydrateRawPath(entry, staticRoots)));
+    for (const result of results) {
+      if (!result.complete) complete = false;
+      raw.push(...result.raw);
+    }
+  };
+
+  // Only an early resource subscriber needs the complete path inventory
+  // before the first stat. Otherwise consume paths as the walk emits them.
+  const paths: RawPath[] = [];
+  const visit = (entry: RawPath) => {
+    paths.push(entry);
+    if (!onResourcePaths && paths.length === DISCOVERY_BATCH_SIZE) return hydrate(paths.splice(0));
+  };
+  for (const [rootName, root] of rootEntries(roots)) {
+    if (!await walkPaths(rootName, root, root, visit)) complete = false;
+  }
+  if (onResourcePaths && complete) {
+    onResourcePaths(deduplicateCodexRollouts(paths));
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  const hydrated = await Promise.all(inventory.paths.map((entry) => hydrateRawPath(entry, staticRoots, limit)));
-  const raw = hydrated.flatMap((result) => result.raw);
+  for (let i = 0; i < paths.length; i += DISCOVERY_BATCH_SIZE) {
+    await hydrate(paths.slice(i, i + DISCOVERY_BATCH_SIZE));
+  }
+  paths.length = 0;
   const native = includeOpenCode ? await discoverOpenCodeSessions() : undefined;
   if (native) raw.push(...native.entries);
   /* Codex account roots follow the legacy root in registry order. A copied
      rollout therefore resolves to its managed-account copy before ranking. */
-  return {
-    raw: deduplicateCodexRollouts(raw),
-    complete: inventory.complete && hydrated.every((result) => result.complete),
-    openCodeMembership: native?.membership,
-  };
-}
-
-async function discoverPathInventory(
-  roots: Roots | RootEntries,
-  limit: Limit,
-): Promise<PathDiscovery> {
-  const walked = await Promise.all(rootEntries(roots).map(async ([rootName, root]) => {
-    const status = await rootExists(root, limit);
-    if (!status.exists) return { paths: [], complete: status.complete };
-    return walkPaths(rootName, root, root, limit);
-  }));
-  return {
-    paths: walked.flatMap((result) => result.paths),
-    complete: walked.every((result) => result.complete),
-  };
+  return { raw: deduplicateCodexRollouts(raw), complete, openCodeMembership: native?.membership };
 }
 
 /* How recently a transcript must have been appended for the window to read its
@@ -606,11 +587,9 @@ export async function discoverFilesWithProjectCatalog(
   complete: boolean;
 }> {
   const scanToken = beginProjectCatalogScan(options.persist !== false || options.persistIndex === true);
-  const limit = createLimiter(48);
   const scanRoots = roots ?? scanRootEntries();
   const discovery = await discoverRaw(
     scanRoots,
-    limit,
     roots === undefined,
     options.onResourceSnapshot
       ? (paths) => options.onResourceSnapshot!(resourceScopeFromPaths(paths, options.resourceBaseline))
@@ -653,10 +632,10 @@ export async function discoverFilesWithProjectCatalog(
     projectCatalog,
     ...(options.transportConversationCatalog
       ? {
-          conversationCatalog: snapshot.conversationCatalog.map((entry) => ({
-            ...entry,
-            project: projectByPath.get(entry.path) ?? entry.project,
-          })),
+          conversationCatalog: snapshot.conversationCatalog.map((entry) => {
+            const project = projectByPath.get(entry.path) ?? entry.project;
+            return project === entry.project ? entry : { ...entry, project };
+          }),
         }
       : {}),
     complete: snapshot.complete,
@@ -671,9 +650,8 @@ export async function discoverFiles(
   hosted?: ReadonlySet<string>,
 ): Promise<FileEntry[]> {
   const scanToken = beginProjectCatalogScan(false);
-  const limit = createLimiter(48);
   const scanRoots = roots ?? scanRootEntries();
-  const discovery = await discoverRaw(scanRoots, limit, roots === undefined);
+  const discovery = await discoverRaw(scanRoots, roots === undefined);
   const canonicalizePath = canonicalizerFor(scanRoots);
   const snapshot = await projectCatalogSnapshotFromRaw(discovery.raw, { persist: false, scanToken, complete: discovery.complete });
   const { projectByPath } = await canonicalProjectCatalog(
@@ -700,7 +678,7 @@ export async function discoverFiles(
  * catalog metadata and leaves the scheme processing pipeline untouched. */
 export async function refreshConversationCatalog(roots?: Roots | RootEntries): Promise<void> {
   const scanToken = beginProjectCatalogScan(false);
-  const discovery = await discoverRaw(roots ?? scanRootEntries(), createLimiter(48), roots === undefined);
+  const discovery = await discoverRaw(roots ?? scanRootEntries(), roots === undefined);
   const snapshot = await projectCatalogSnapshotFromRaw(discovery.raw, { persist: false, scanToken, complete: discovery.complete });
   publishTranscriptIndexFeed(snapshot.conversationCatalog, snapshot.complete, scanToken, snapshot.projectByPath);
 }

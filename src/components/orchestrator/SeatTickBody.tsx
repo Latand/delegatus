@@ -206,13 +206,14 @@ function maintenanceChangeOf(draft: MaintenanceDraft, maintenance: Pick<BoardMai
   return change;
 }
 
-export interface AutoRotateDraft { enabled: boolean; percent: string }
+export interface AutoRotateDraft { enabled: boolean; percent: string; hours: string }
 function autoRotateDraftOf(record: SeatTickSettingsAnswer | null): AutoRotateDraft {
-  return { enabled: record?.autoRotate?.enabled ?? false, percent: String(record?.autoRotate?.thresholdPercent ?? 50) };
+  return { enabled: record?.autoRotate?.enabled ?? false, percent: String(record?.autoRotate?.thresholdPercent ?? 50),
+    hours: String(record?.autoRotate?.maxAgeHours ?? record?.autoRotate?.defaultAgeHours ?? 6) };
 }
 function autoRotateSignatureOf(record: SeatTickSettingsAnswer | null): string {
   const a = record?.autoRotate;
-  return a ? [record?.project, a.enabled, a.thresholdPercent, a.updatedAt].join("") : "";
+  return a ? [record?.project, a.enabled, a.thresholdPercent, a.maxAgeHours, a.updatedAt].join("") : "";
 }
 function autoRotateChangeOf(draft: AutoRotateDraft, record: SeatTickSettingsAnswer | null): NonNullable<SeatTickChange["autoRotate"]> {
   const current = autoRotateDraftOf(record);
@@ -222,6 +223,11 @@ function autoRotateChangeOf(draft: AutoRotateDraft, record: SeatTickSettingsAnsw
     const raw = draft.percent.trim();
     const parsed = Number(raw);
     change.thresholdPercent = raw === "" ? null : Number.isFinite(parsed) ? parsed : raw;
+  }
+  if (draft.hours.trim() !== current.hours) {
+    const raw = draft.hours.trim();
+    const parsed = Number(raw);
+    change.maxAgeHours = raw === "" ? null : Number.isFinite(parsed) ? parsed : raw;
   }
   return change;
 }
@@ -437,6 +443,7 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
 
 const DOT: Record<SeatTickReading["tone"], string> = {
   ok: "bg-success",
+  pending: "bg-accent",
   warn: "bg-warning",
   muted: "bg-muted",
   unknown: "border border-strong bg-transparent",
@@ -1039,6 +1046,16 @@ function SeatTickAutoRotate({ project, value, state, control, row, phone, now, l
         onChange={event => setDraft(previous => ({ ...previous, percent: event.target.value }))}
         className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
     </label> : null}
+    {draft.enabled ? <label className={`flex min-w-0 items-center gap-2 ${row}`}>
+      <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.autoRotate.ageLabel")}</span>
+      <input type="number" min={0} max={value.maxAgeLimit ?? 168} step={1} inputMode="numeric" data-seat-tick-auto-rotate-age
+        value={draft.hours} disabled={state.saving} placeholder={String(value.defaultAgeHours ?? 6)}
+        onChange={event => setDraft(previous => ({ ...previous, hours: event.target.value }))}
+        className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
+    </label> : null}
+    {draft.enabled && value.compaction ? <p data-seat-tick-auto-rotate-compaction role="status" className="min-w-0 break-words text-caption leading-4 text-secondary">
+      {t("seatTick.autoRotate.compaction", { compact: Math.round(value.compaction.compactAtTokens / 1000), rotate: Math.round(value.compaction.rotateAtTokens / 1000) })}
+    </p> : null}
     {value.lastAttempt ? <p data-seat-tick-auto-rotate-failed role="status" className="min-w-0 break-words text-caption leading-4 text-warning">
       {/* The engine's error is English and technical; the reply keeps it for agents. */}
       {t("seatTick.autoRotate.lastFailed", { time: seatTickLocalTime(value.lastAttempt.startedAt, now, locale) ?? t("seatTick.unknown"),

@@ -978,10 +978,14 @@ function isMergeRefresh(value: unknown): boolean {
 }
 
 /** The merge runner's record (#2187 §4.4). */
-function isPipelineMerge(value: unknown): boolean {
+export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
+    && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository
+      && Number.isSafeInteger(retry.prNumber) && Number(retry.prNumber) > 0
+      && typeof retry.head === "string" && Number.isSafeInteger(retry.attempt)))
     && (merge.effectUncertain === undefined || typeof merge.effectUncertain === "boolean")
     && (merge.gitOnly === undefined || merge.gitOnly === true)
     && (merge.refresh === undefined || isMergeRefresh(merge.refresh))

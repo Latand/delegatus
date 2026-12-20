@@ -84,7 +84,8 @@ import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { AccountContext, ProjectSpawnResolution } from "@/lib/accounts/contracts";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
+import { selectionInactiveIds } from "@/lib/accounts/projectSelection";
 import {
   ENGINE_NOT_CONNECTED,
   engineNotConnectedDetails,
@@ -99,7 +100,7 @@ import { requestAccountMigrationTick } from "@/lib/accounts/migration/controller
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
-import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
+import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
 import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
@@ -3156,7 +3157,7 @@ export function defaultPipelinePorts(
     sourcePathAllowed: transcriptAllowed,
     conversationIdForPath: (pathname) => {
       if (!identityFence().allowsPath(pathname)) return null;
-      for (const conversation of Object.values(snapshot().conversations)) {
+      for (const conversation of registryConversationsForPath(snapshot(), pathname)) {
         if (conversation.generations.some((generation) => generation.path === pathname)) return conversation.id;
       }
       return null;
@@ -9755,6 +9756,16 @@ async function spawnCorrelatedRunStage(
       const previous = spawnAdmissionFailure(attempt);
       const reason = previous && !detail.includes(previous) ? new SpawnAdmissionBudgetExhausted(previous).message : detail;
       await park(pipeline, controllerWaitParkDetail(attempt, ports.now(), reason, admissionStartedAt), attempt);
+      return;
+    }
+    /* The stage names an account the operator hid. Nothing was reserved, so it
+       parks with that reason and stays parked: no capacity hold, provider retry
+       or quota reset re-admits it. Reassigning the stage's account, or showing
+       the account again, and retrying the stage does. */
+    if (error instanceof ProjectAccountRefusedError && error.resolution.kind === "inactive"
+      && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId) {
+      attempt.completedAt = ports.now();
+      await park(pipeline, detail, attempt, { kind: "account-inactive" });
       return;
     }
     if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
@@ -19864,6 +19875,10 @@ async function applyPipelinePatch(
                 : `project ${pipeline.project} allows no ${engine} account`,
               status: 409,
             };
+          }
+          /* Reassigning onto an account the operator hid would park the stage again. */
+          if ((engine === "claude" || engine === "codex") && selectionInactiveIds(engine).has(requested)) {
+            return { error: projectAccountRefusalDetail({ kind: "inactive", accountId: requested, allowedAccountIds: allowed ?? [] }, engine, pipeline.project), status: 409 };
           }
           target.account = requested;
         }

@@ -572,7 +572,7 @@ test.each(["keep", "outside-git", "cwd", "checkout-link"])("retention preserves 
   if (kind === "outside-git") fs.writeFileSync(path.join(directory, ".git"), `gitdir: ${path.join(checkout, ".git")}\n`);
   if (kind === "checkout-link") fs.symlinkSync(directory, path.join(checkout, "scratch"));
   const scan = () => ({ ownNamespace: null, processes: kind === "cwd" || kind === "checkout-link"
-    ? [{ pid: 123, namespace: null, stamped: false, paths: [kind === "cwd" ? directory : checkout] }] : [] });
+    ? [{ pid: 123, namespace: null, stamped: false, cwd: kind === "cwd" ? directory : checkout, paths: [kind === "cwd" ? directory : checkout] }] : [] });
   try {
     expect((await f.sweep("expired", { scan })).removed).toBe(0);
     expect(fs.existsSync(directory)).toBeTrue();
@@ -1096,7 +1096,7 @@ test.each(["absent", "unreadable", "restored-with-link"] as const)(
       }
       return entries;
     });
-    const scan = () => ({ ownNamespace: null, processes: [{ pid: 81, namespace: null, stamped: false, paths: [cwd] }] });
+    const scan = () => ({ ownNamespace: null, processes: [{ pid: 81, namespace: null, stamped: false, cwd, paths: [cwd] }] });
     const sweep = () => sweepAttemptTemps(f.store, { now: () => now, maxRoots: 1, capBytes: 0,
       scan,
       state: async (owner, inventory) => {
@@ -1343,7 +1343,7 @@ test.each([false, true])("final dispatch rechecks checkout discovery and externa
       }
       return entries;
     });
-    const processes = [{ pid: 42, namespace: null, stamped: false, paths: [cwd] }];
+    const processes = [{ pid: 42, namespace: null, stamped: false, cwd, paths: [cwd] }];
     const sweep = () => sweepAttemptTemps(store, { now: () => now, maxRoots: 1, capBytes: 0,
       state: (owner, current) => {
         inventory = current;
@@ -1384,7 +1384,7 @@ test("consumer checkouts that take longer than one tick are each read once, and 
   const processes = Array.from({ length: 5 }, (_, n) => {
     const checkout = path.join(f.root, `checkout-${n}`), cwd = path.join(checkout, "work");
     fs.mkdirSync(path.join(checkout, ".git"), { recursive: true }); fs.mkdirSync(cwd);
-    return { pid: 500 + n, namespace: null, stamped: false, paths: [cwd] };
+    return { pid: 500 + n, namespace: null, stamped: false, cwd, paths: [cwd] };
   });
   let now = NOW;
   let shared: InstanceType<typeof filesystem.RepositoryLinkInventory> | undefined;
@@ -1427,7 +1427,7 @@ test("with reads kept across ticks, a checkout link made during the final author
   let shared: InstanceType<typeof filesystem.RepositoryLinkInventory> | undefined;
   const checkoutReads = new Map();
   const sweep = () => sweepAttemptTemps(f.store, { now: () => now, maxRoots: 1, capBytes: 0, checkoutReads,
-    scan: () => ({ ownNamespace: null, processes: [{ pid: 91, namespace: null, stamped: false, paths: [cwd] }] }),
+    scan: () => ({ ownNamespace: null, processes: [{ pid: 91, namespace: null, stamped: false, cwd, paths: [cwd] }] }),
     state: async (_owner, inventory) => {
       shared = inventory;
       // The third read is the authority read that follows the first complete
@@ -1506,7 +1506,7 @@ test("an incomplete real checkout inventory defers roots with their bytes instea
   for (let n = 0; n < 18; n++) f.make(`inventory-${n}`);
   const processes = ["first", "second"].map((name, n) => {
     const repository = path.join(f.root, name); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
-    return { pid: 1000 + n, namespace: null, stamped: false, paths: [repository] };
+    return { pid: 1000 + n, namespace: null, stamped: false, cwd: repository, paths: [repository] };
   });
   let now = NOW, advanced = false;
   const targets = filesystem.RepositoryLinkInventory.prototype.targets;
@@ -1684,7 +1684,7 @@ test("declared evidence survives settlement until lane close", async () => {
 test("a process holder retains a settled directory", async () => {
   const f = fixture(); const directory = f.make("held");
   try {
-    const report = await f.sweep("settled", { scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, paths: [path.join(directory, "future")] }] }) });
+    const report = await f.sweep("settled", { scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, cwd: path.join(directory, "future"), paths: [path.join(directory, "future")] }] }) });
     expect(report.removed).toBe(0); expect(fs.existsSync(directory)).toBeTrue();
     expect(report.liveHeldBytes).toBeGreaterThanOrEqual(4096);
   } finally { f.store.close(); }
@@ -1806,7 +1806,7 @@ test("a live checkout link retains another attempt root while the consumer is id
   const checkout = path.join(f.root, "consumer"); fs.mkdirSync(checkout); fs.mkdirSync(path.join(checkout, ".git"));
   fs.symlinkSync(directory, path.join(checkout, "node_modules"), "dir");
   try {
-    expect((await f.sweep("settled", { scan: () => ({ ownNamespace: null, processes: [{ pid: 321, namespace: null, stamped: true, paths: [checkout] }] }) })).removed).toBe(0);
+    expect((await f.sweep("settled", { scan: () => ({ ownNamespace: null, processes: [{ pid: 321, namespace: null, stamped: true, cwd: checkout, paths: [checkout] }] }) })).removed).toBe(0);
     expect(fs.existsSync(path.join(checkout, "node_modules/data"))).toBeTrue();
   } finally { f.store.close(); }
 });
@@ -1994,7 +1994,7 @@ test("legacy scratch adoption survives reopening and preserves foreign and live 
   const store = new AttemptTempStore(f.filename);
   try {
     const report = await sweepAttemptTemps(store, { now: () => NOW + 2 * 86400000, state: async () => "orphan",
-      scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, paths: [live] }] }),
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 123, namespace: null, stamped: false, cwd: live, paths: [live] }] }),
       references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true) });
     expect(report.removed).toBe(1); expect(fs.existsSync(old)).toBeFalse(); expect(fs.existsSync(live)).toBeTrue();
     expect(store.has(path.join(scratch, "my-proof"))).toBeFalse();
@@ -2649,7 +2649,20 @@ test("checkout progress above the old per-checkout cap reloads after a store res
     expect(Buffer.byteLength(JSON.stringify([...reads]))).toBeGreaterThan(32 * 1024 ** 2);
     store.saveCheckoutLinks(repository, NOW, reads);
     store.close(); store = new AttemptTempStore(filename);
-    expect(store.loadCheckoutLinks(repository, NOW).size).toBe(reads.size);
+    const replayed = store.loadCheckoutLinks(repository, NOW);
+    expect(replayed.size).toBe(reads.size);
+    const db = new Database(filename);
+    try {
+      const bytes = db.query<{ total: number }, []>("SELECT sum(bytes) AS total FROM checkout_link_progress_chunks").get()!.total;
+      expect(bytes).toBeLessThan(32 * 1024 ** 2);
+      db.exec("UPDATE checkout_link_progress_chunks SET reads='z1:broken' WHERE chunk=1");
+      // Returning the valid prefix would be an incomplete protection inventory.
+      expect(store.loadCheckoutLinks(repository, NOW).size).toBe(0);
+    } finally { db.close(); }
+    for (const index of [0, 9000, 17999]) {
+      const key = path.join(repository, String(index).padStart(5, "0") + "-" + "p".repeat(1_800));
+      expect(replayed.get(key)).toEqual(reads.get(key));
+    }
   } finally { store.close(); }
 });
 

@@ -104,6 +104,9 @@ export interface ForgeRepositoryView {
   completeSince: string | null;
   pr(number: number): CachedPullRequest | undefined;
   byHead(head: string): readonly CachedPullRequest[];
+  /** Every cached PR of the repository, for a list read (the observer's
+      `list_pull_requests`). Absent on a view that holds no cache rows. */
+  pulls?(): readonly CachedPullRequest[];
   isIssue(number: number): boolean;
   /** Last successful bounded proposal read, with its original observation time. */
   proposalIssues?: readonly ProposalIssue[];

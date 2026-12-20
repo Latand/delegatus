@@ -385,7 +385,7 @@ test("tag pushes and manual recovery checkout the requested immutable release ta
 
 test("publication verifies the immutable tag identity before installing dependencies", () => {
   const verification = workflow.indexOf("name: Verify immutable release tag");
-  const install = workflow.indexOf("bun install --frozen-lockfile");
+  const install = workflow.indexOf("node workflow-source/scripts/ci-install.mjs");
 
   expect(verification).toBeGreaterThan(-1);
   expect(verification).toBeLessThan(install);

@@ -79,6 +79,9 @@ export interface LoopVoiceHandle {
   resume(): boolean;
   /** Fade out over `seconds`, then stop. Never an abrupt cut. */
   stop(seconds: number): void;
+  /** Where in the track this voice is right now. A voice that cannot say is
+      never handed to another transport. */
+  position?(): number;
 }
 
 export interface LoopStartRequest {
@@ -138,6 +141,16 @@ export interface AmbientLoop {
       what lets the caller retry. */
   wanted(): boolean;
   state(): AmbientLoopState;
+  /**
+   * Carry the bed on `next` from here on. A sounding voice moves with it, at
+   * the position it has reached: the new voice opens silent there and rises
+   * over `crossfadeSeconds` while the old one falls over the same window, so the
+   * track neither restarts nor doubles. Answers `false`, changing nothing, when
+   * the sounding voice cannot report its position or `next` will not play now.
+   */
+  useTransport(next: LoopTransport, crossfadeSeconds: number): boolean;
+  /** The transport new voices start on. */
+  transport(): LoopTransport;
 }
 
 /** Loop gain for a device volume setting, under the ceiling. */
@@ -149,6 +162,7 @@ export function createAmbientLoop(options: AmbientLoopOptions): AmbientLoop {
   const schedule = options.schedule ?? ((run, ms) => setTimeout(run, ms) as unknown as number);
   const cancel = options.cancel ?? ((handle: number) => clearTimeout(handle));
 
+  let transport = options.transport;
   let voice: LoopVoiceHandle | null = null;
   /** The voice fading out under a park. Still alive, and still the right one to
       come back to if the boundary reverses before its fade has run. */
@@ -218,7 +232,7 @@ export function createAmbientLoop(options: AmbientLoopOptions): AmbientLoop {
       /* Starts silent: the fade-in is the whole point of the first ramp. A
          `null` here is the autoplay policy still holding — nothing throws, and
          the next `refresh()` after the unlocking gesture starts the bed. */
-      voice = options.transport.start({ src: options.asset as string, gain: 0, offsetSeconds: resumeAt });
+      voice = transport.start({ src: options.asset as string, gain: 0, offsetSeconds: resumeAt });
       voice?.rampTo(targetGain(), FADE_IN_SECONDS);
       return;
     }
@@ -271,6 +285,24 @@ export function createAmbientLoop(options: AmbientLoopOptions): AmbientLoop {
     },
 
     wanted: audible,
+
+    useTransport(next: LoopTransport, crossfadeSeconds: number): boolean {
+      if (next === transport) return true;
+      if (voice) {
+        if (typeof voice.position !== "function") return false;
+        const moved = next.start({ src: options.asset as string, gain: 0, offsetSeconds: voice.position() });
+        if (!moved) return false;
+        voice.stop(crossfadeSeconds);
+        voice = moved;
+        voice.rampTo(targetGain(), crossfadeSeconds);
+      }
+      /* A parked voice stays where it is: it is fading on its own transport and
+         is only ever taken back, never moved. */
+      transport = next;
+      return true;
+    },
+
+    transport: () => transport,
 
     state(): AmbientLoopState {
       return {

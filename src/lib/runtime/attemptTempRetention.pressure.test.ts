@@ -68,7 +68,7 @@ test.each(["running", "process", "operator", "recorded", "linked", "starts-durin
       references: async () => {
         if (kind === "starts-during-pass" && ++reads === 1) running = true;
         return attemptReferencesClear(directory, directory,
-          { ownNamespace: null, processes: kind === "process" ? [{ pid: process.pid, paths: [directory], namespace: null, stamped: false }] : [] }, async () => true);
+          { ownNamespace: null, processes: kind === "process" ? [{ pid: process.pid, cwd: directory, paths: [directory], namespace: null, stamped: false }] : [] }, async () => true);
       } });
     expect(report.removed).toBe(0); expect(report.errors).toBe(0);
     expect(fs.readFileSync(path.join(directory, "data")).length).toBe(4096);
