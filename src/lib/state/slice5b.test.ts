@@ -317,7 +317,7 @@ test("startup retries a contended role retirement before launching controllers",
       return { state: "unchanged" };
     } }),
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { events.push("controller"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
   });
   expect(events).toEqual(["retire:1", "retire:2", "controller"]);
 });

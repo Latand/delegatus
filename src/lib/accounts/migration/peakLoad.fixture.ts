@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { buildRegistryPerformanceDataset, REGISTRY_PERFORMANCE_SHAPE } from "@/lib/agent/registryPerformanceDataset";
-import { reconcileMigrations } from "./coordinator";
+import { recoverConversationDeliveries } from "./manualSwitch";
 import type { SuccessorProviderPort } from "./contracts";
 
 /** Recorded census, synthetic payloads. The diagnostic pending cap is separate
@@ -71,7 +71,7 @@ if (import.meta.main) {
       let passes = 0;
       do {
         const passAt = performance.now();
-        await reconcileMigrations(noSuccessor, delivery, registry);
+        await recoverConversationDeliveries(noSuccessor, delivery, registry);
         passSamples.push(performance.now() - passAt);
         passes++;
       } while (observe && observations - before < expected && passes < 10);

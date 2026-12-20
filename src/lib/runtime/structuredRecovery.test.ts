@@ -1430,9 +1430,7 @@ test("issue 611: a live host parked behind a provider limit is held, not publish
   const now = Date.now();
   const resetAt = Math.floor(now / 1_000) + 3_600;
   const observedAt = new Date(now).toISOString();
-  registry.recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  registry.recordQuotaObservations([{
       engine: "codex",
       accountId: "parked-account",
       authenticated: true,
@@ -1446,12 +1444,7 @@ test("issue 611: a live host parked behind a provider limit is held, not publish
       provenance: { source: "live", reason: null, staleSince: null },
       observedAt,
       bootId: "boot-parked",
-    }],
-    signature: null,
-    bootId: "boot-parked",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
   let spawnCalls = 0;
 
   const result = await recoverDeadStructuredConversation({
@@ -1522,9 +1515,7 @@ test("issue 611: a live host whose account is spent with no reset is held on a b
   /* The exact reading the deadlock was about: the window is spent and the
      provider named no reset, so nothing can say when it comes back. */
   const observedAt = new Date().toISOString();
-  const recordObservation = (usedPercent: number, resetsAt: number | null, at: string) => registry.recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  const recordObservation = (usedPercent: number, resetsAt: number | null, at: string) => registry.recordQuotaObservations([{
       engine: "codex",
       accountId: "spent-account",
       authenticated: true,
@@ -1538,12 +1529,7 @@ test("issue 611: a live host whose account is spent with no reset is held on a b
       provenance: { source: "live", reason: null, staleSince: null },
       observedAt: at,
       bootId: "boot-spent",
-    }],
-    signature: null,
-    bootId: "boot-spent",
-    now: at,
-    minimumGapMs: 0,
-  });
+    }]);
   recordObservation(100, null, observedAt);
   let spawnCalls = 0;
   const recover = () => recoverDeadStructuredConversation({

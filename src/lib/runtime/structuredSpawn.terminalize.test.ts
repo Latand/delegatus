@@ -22,6 +22,7 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { drainFile, releaseDrain, writeDrain } from "@/lib/selfUpdate/drain";
 import { claimCleanerRun } from "@/lib/cleaner/store";
 
+import { DEPLOY_ADMISSION_BUDGET_MS } from "./admissionBudget";
 import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import {
   ADMISSION_RETRY_DEADLINE_MS,
@@ -1287,7 +1288,10 @@ async function cleanerAttemptFixture(ageMs = 0) {
   } };
 }
 
-function queuedOwnerFixture(transport: "tmux" | "structured", curator?: { id: string; project: string; receiptProject?: string }, attemptId?: string, mode: AgentRegistrySqliteMode = "off", cleaner = false, scheduledCleanerRunId?: string) {
+/* Every queue a current launch writes is a direct launch admission with a
+   deployment deadline. `quotaQueue` writes the shape older releases saved for
+   an exhausted account instead: no admission deadline, only a retry time. */
+function queuedOwnerFixture(transport: "tmux" | "structured", curator?: { id: string; project: string; receiptProject?: string }, attemptId?: string, mode: AgentRegistrySqliteMode = "off", cleaner = false, scheduledCleanerRunId?: string, quotaQueue = false) {
   const store = registry(mode);
   const cwd = path.dirname(store.filename);
   const profile = emptyLaunchProfile({ cwd, title: cleaner ? "Cleaner queue fixture" : curator ? "Role memory curation" : "Owner queue fixture",
@@ -1302,6 +1306,7 @@ function queuedOwnerFixture(transport: "tmux" | "structured", curator?: { id: st
   if (begun.kind !== "created" || !begun.receipt.admissionOwner) throw Error("queued owner fixture unavailable");
   const prompt = "Owner queue fixture instruction";
   store.queuePinnedSpawn(begun.receipt.launchId, { version: 1, retryAt: new Date(0).toISOString(), accountId: "account-a", locale: "en",
+    ...(transport === "structured" && !quotaQueue ? { admissionDeadlineAt: new Date(Date.now() + DEPLOY_ADMISSION_BUDGET_MS).toISOString() } : {}),
     spec: { engine, command: engine, cwd, windowName: "owner-fixture", launchProfile: profile },
     prompt, imageRefs: [], parentArtifactPath: null, pipelineSourceConversationId: null }, "Owner queue fixture");
   store.releaseSpawnActuation(begun.receipt.launchId, begun.receipt.admissionOwner);
@@ -1315,7 +1320,6 @@ test.serial("queued cleaner recovery holds its saved attempt throughout an updat
   let actuations = 0;
   const options = {
     resolveSpawnAccount: () => ({ engine: "codex" as const, accountId: "account-a", kind: "managed" as const, home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" as const } }),
-    resolvePinnedSpawnAdmission: async () => ({ kind: "admissible" as const, basis: "current" as const, stale: false, retryAt: null }),
     spawnStructuredConversation: async (input: Parameters<typeof spawnStructuredConversation>[0]) => {
       actuations++;
       expect(input.receipt.clientAttemptId).toBe(receipt.clientAttemptId);
@@ -1346,7 +1350,6 @@ test.serial("queued manual guarded disk Cleaner resumes without scheduled-run st
   try {
     await terminalizeStaleStructuredSpawns(store, DEAD_RUNTIME_CLIENT, {
       resolveSpawnAccount: () => ({ engine: "codex", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async input => { actuations++; return { state: "running", launchId: input.receipt.launchId } as never; },
     });
     expect(actuations).toBe(1);
@@ -1362,7 +1365,6 @@ test.serial("queued cleaner recovery fences a reservation after its durable run 
     await terminalizeStaleStructuredSpawns(store, DEAD_RUNTIME_CLIENT, {
       now: () => Date.now(),
       resolveSpawnAccount: () => ({ engine: "codex", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async () => { actuations++; throw Error("expired Cleaner must not start"); },
     });
     expect(actuations).toBe(0);
@@ -1381,7 +1383,6 @@ test.serial("queued scheduled cleaner with a missing run record refuses actuatio
   try {
     await terminalizeStaleStructuredSpawns(store, DEAD_RUNTIME_CLIENT, {
       resolveSpawnAccount: () => ({ engine: "codex", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async () => { actuations++; throw Error("missing scheduled run must not start"); },
     });
     expect(actuations).toBe(0);
@@ -1396,7 +1397,6 @@ test("a launch queued by a release with the terminal transport ends failed and s
   try {
     await terminalizeStaleStructuredSpawns(store, DEAD_RUNTIME_CLIENT, {
       resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async () => { launches++; throw Error("unexpected launch"); },
     });
     expect(launches).toBe(0);
@@ -1404,89 +1404,72 @@ test("a launch queued by a release with the terminal transport ends failed and s
   } finally { store.close(); fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test("startup defers due queued host setup and the controller retains the original launch", async () => {
-  const { store, cwd, receipt } = queuedOwnerFixture("structured", undefined, "queued-startup-fixture");
+test("a launch queued for an exhausted account is never started: startup leaves it and the controller ends it with a notice", async () => {
+  const { store, cwd, receipt } = queuedOwnerFixture("structured", undefined, "queued-quota-fixture", "off", false, undefined, true);
+  const raw = JSON.parse(fs.readFileSync(store.filename, "utf8"));
+  raw.receipts[receipt.launchId].launcher = { conversationId: "conversation_quota_launcher", notify: true };
+  fs.writeFileSync(store.filename, JSON.stringify(raw));
+  const reopened = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
   const { RuntimeJournal } = await import("../../runtime-host/journal");
   const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
   const client = { ...DEAD_RUNTIME_CLIENT, snapshot: async () => journal.snapshot() };
-  const before = store.readOnlySnapshot().receipts[receipt.launchId];
+  const before = reopened.readOnlySnapshot().receipts[receipt.launchId];
+  expect(before?.queuedPinnedSpawn).toMatchObject({ retryAt: new Date(0).toISOString() });
+  expect(before?.queuedPinnedSpawn?.admissionDeadlineAt).toBeUndefined();
+  let resolutions = 0;
   let launches = 0;
-  let publications = 0;
-  let release!: () => void;
-  const heldSetup = new Promise<void>(resolve => { release = resolve; });
-  const cancellation = new AbortController();
-  let entered!: () => void;
-  const setupEntered = new Promise<void>(resolve => { entered = resolve; });
   const options = {
-    signal: cancellation.signal,
-    resolveSpawnAccount: () => ({ engine: "claude" as const, accountId: "account-a", kind: "managed" as const, home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" as const } }),
-    resolvePinnedSpawnAdmission: async () => ({ kind: "admissible" as const, basis: "current" as const, stale: false, retryAt: null }),
-    spawnStructuredConversation: async (input: Parameters<typeof spawnStructuredConversation>[0]) => {
-      launches++;
-      expect(input.receipt.launchId).toBe(receipt.launchId);
-      await input.authorize?.();
-      entered();
-      await heldSetup;
-      await input.authorize?.();
-      publications++;
-      return { state: "running" } as never;
+    resolveSpawnAccount: () => {
+      resolutions++;
+      return { engine: "claude" as const, accountId: "account-a", kind: "managed" as const, home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" as const } };
     },
+    spawnStructuredConversation: async () => { launches++; return { state: "running" } as never; },
   };
-  let controllerPass: Promise<unknown> | undefined;
-  let startup: Promise<void> | undefined;
-  let startupBound: ReturnType<typeof setTimeout> | undefined;
   try {
-    startup = recoverPendingStructuredSpawns(store, client, options);
-    await Promise.race([
-      startup,
-      setupEntered.then(() => { throw Error("startup retained full queued host setup"); }),
-      new Promise<never>((_, reject) => {
-        startupBound = setTimeout(() => reject(Error("startup made no progress")), 4_000);
-      }),
-    ]);
-    clearTimeout(startupBound);
+    await recoverPendingStructuredSpawns(reopened, client, options);
     expect(launches).toBe(0);
-    expect(store.readOnlySnapshot().receipts[receipt.launchId]).toEqual(before);
-    controllerPass = terminalizeStaleStructuredSpawns(store, client, options);
-    await setupEntered;
-    cancellation.abort(Error("retiring Viewer"));
-    release();
-    await controllerPass;
-    expect(launches).toBe(1);
-    expect(publications).toBe(0);
-    expect(store.readOnlySnapshot().receipts[receipt.launchId]).toMatchObject({
-      state: "starting", admissionOwner: null, clientAttemptId: receipt.clientAttemptId,
-      queuedPinnedSpawn: before.queuedPinnedSpawn,
+    expect(reopened.readOnlySnapshot().receipts[receipt.launchId]).toEqual(before);
+
+    // The retry time has passed, yet an elapsed provider window admits nothing.
+    await terminalizeStaleStructuredSpawns(reopened, client, options);
+    expect(resolutions).toBe(0);
+    expect(launches).toBe(0);
+    expect(reopened.readOnlySnapshot().receipts[receipt.launchId]).toMatchObject({
+      state: "failed", queuedPinnedSpawn: null,
+      error: "Usage limit reached. Start again explicitly when ready.",
     });
+    expect(queryLifecycleEvents({ conversationId: receipt.conversationId, type: "spawn_failed" }).events).toHaveLength(1);
+    expect(readSpawnNoticeTurn(receipt.conversationId, `launch:${receipt.launchId}`)).not.toBeNull();
+
+    await terminalizeStaleStructuredSpawns(reopened, client, options);
+    expect(launches).toBe(0);
+    expect(queryLifecycleEvents({ conversationId: receipt.conversationId, type: "spawn_failed" }).events).toHaveLength(1);
   } finally {
-    clearTimeout(startupBound);
-    release();
-    await startup?.catch(() => {});
-    await controllerPass;
-    journal.close(); store.close(); fs.rmSync(cwd, { recursive: true, force: true });
+    journal.close(); reopened.close(); store.close(); fs.rmSync(cwd, { recursive: true, force: true });
   }
-}, 10_000);
+});
 
 for (const cutoff of ["abort", "fence", "new-epoch"] as const)
 test.each(["structured"] as const)(`cancelled queued %s admission cannot start a new launch (${cutoff})`, async transport => {
   const { store, cwd, receipt } = queuedOwnerFixture(transport, undefined, `queued-cancellation-${transport}`);
   const original = store.readOnlySnapshot().receipts[receipt.launchId];
   const cancellation = new AbortController();
+  const { publishHotStateAuthority } = await import("@/lib/state/hotStateAuthority");
+  let resolutions = 0;
   let launches = 0;
   try {
     await terminalizeStaleStructuredSpawns(store, DEAD_RUNTIME_CLIENT, {
       signal: cancellation.signal,
-      resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => {
+      // The cutoff lands after the queue is claimed and before any process starts.
+      resolveSpawnAccount: () => {
+        resolutions++;
         if (cutoff === "abort") cancellation.abort(Error("retiring Viewer"));
-        else {
-          const { publishHotStateAuthority } = await import("@/lib/state/hotStateAuthority");
-          publishHotStateAuthority(cwd, cutoff === "fence" ? "fencing" : "sqlite", "a".repeat(40));
-        }
-        return { kind: "admissible", basis: "current", stale: false, retryAt: null };
+        else publishHotStateAuthority(cwd, cutoff === "fence" ? "fencing" : "sqlite", "a".repeat(40));
+        return { engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } };
       },
       spawnStructuredConversation: async () => { launches++; throw Error("unexpected launch"); },
     });
+    expect(resolutions).toBe(1);
     expect(launches).toBe(0);
     expect(store.readOnlySnapshot().receipts[receipt.launchId]).toMatchObject({
       state: "starting", admissionOwner: null, queuedPinnedSpawn: original.queuedPinnedSpawn,
@@ -1505,15 +1488,14 @@ test("cancelled queued admission releases its claim asynchronously under a peer 
   try {
     await terminalizeStaleStructuredSpawns(store, DEAD_RUNTIME_CLIENT, {
       signal: cancellation.signal,
-      resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => {
+      resolveSpawnAccount: () => {
         peer.exec("BEGIN IMMEDIATE"); locked = true;
         releaseTimer = setTimeout(() => {
           timerAdvanced = true;
           peer.exec("ROLLBACK"); locked = false;
         }, 100);
         cancellation.abort(Error("retiring Viewer"));
-        return { kind: "admissible", basis: "current", stale: false, retryAt: null };
+        return { engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } };
       },
       spawnStructuredConversation: async () => { throw Error("unexpected launch"); },
     });
@@ -1616,7 +1598,6 @@ for (const ineligible of ["missing", "dead", "stale"] as const) test(`queued ${t
     await terminalizeStaleStructuredSpawns(store, transport === "structured" ? DEAD_RUNTIME_CLIENT : null, {
       curationSources: sources as never,
       resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async () => { launches++; return { state: "running" } as never; },
     });
     expect(launches).toBe(0);
@@ -1635,10 +1616,9 @@ for (const transport of ["structured"] as const) test(`queued ${transport} curat
   try {
     await terminalizeStaleStructuredSpawns(store, transport === "structured" ? DEAD_RUNTIME_CLIENT : null, {
       curationSources: sources as never,
-      resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => {
+      resolveSpawnAccount: () => {
         eligibility.seat = "missing";
-        return { kind: "admissible", basis: "current", stale: false, retryAt: null };
+        return { engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } };
       },
       spawnStructuredConversation: async () => { launches++; return { state: "running" } as never; },
     });
@@ -1658,7 +1638,6 @@ for (const transport of ["structured"] as const) test(`queued ${transport} curat
     await terminalizeStaleStructuredSpawns(store, transport === "structured" ? DEAD_RUNTIME_CLIENT : null, {
       curationSources: sources as never,
       resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async () => { launches++; return { state: "running" } as never; },
     });
     expect(launches).toBe(1);
@@ -1677,7 +1656,6 @@ for (const transport of ["structured"] as const) test(`queued ${transport} curat
     await terminalizeStaleStructuredSpawns(store, transport === "structured" ? DEAD_RUNTIME_CLIENT : null, {
       curationSources: sources as never,
       resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       spawnStructuredConversation: async () => { launches++; return { state: "running" } as never; },
     });
     expect(launches).toBe(0);
@@ -1700,16 +1678,15 @@ for (const transport of ["structured"] as const) test(`queued ${transport} owner
   reserveRun({ requestId: `queued-${transport}`, leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
     ownerTurn: { clientAttemptId: receipt.clientAttemptId! }, conversationId: receipt.conversationId, ownerPid: process.pid,
     ownerIdentity: procBackend.processIdentity(process.pid), childPid: null, childIdentity: null, runDir: "", startedAt: new Date().toISOString() }, 1);
-  let admissions = 0, launches = 0;
+  let resolutions = 0, launches = 0;
   try {
     await terminalizeStaleStructuredSpawns(store, transport === "structured" ? DEAD_RUNTIME_CLIENT : null, {
-      resolveSpawnAccount: () => ({ engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
-      resolvePinnedSpawnAdmission: async () => { admissions++; await Promise.resolve();
+      resolveSpawnAccount: () => { resolutions++;
         updateRelayStore(s => ({ ...s, relays: s.relays.map(r => ({ ...r, paused: true })) }));
-        return { kind: "admissible", basis: "current", stale: false, retryAt: null }; },
+        return { engine: "claude", accountId: "account-a", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }; },
       spawnStructuredConversation: async () => { launches++; throw Error("revoked owner launch"); },
     });
-    expect(admissions).toBe(1); expect(launches).toBe(0);
+    expect(resolutions).toBe(1); expect(launches).toBe(0);
     expect(store.readOnlySnapshot().receipts[receipt.launchId]).toMatchObject({ state: "failed", queuedPinnedSpawn: null });
   } finally { store.close(); fs.rmSync(cwd, { recursive: true, force: true });
     if (saved === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = saved; }

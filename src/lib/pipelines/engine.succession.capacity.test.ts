@@ -1,8 +1,7 @@
 import { expect, test, fs, tickPipelines, loadPipelines, savePipelines, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, providerRecoveryHarness } from "./engine.fixture";
 
-
 for (const pool of [false, true]) {
-  test.each(["10pm", "11pm"] as const)(`parked harness quota notice persists its named %s reset (pool=${pool})`, async resetClock => {
+  test.each(["10pm", "11pm"] as const)(`a later notice naming %s cannot reopen a stopped stage (pool=${pool})`, async resetClock => {
     const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", null, !pool);
     f.advance(Date.parse("2026-10-05T16:54:09Z") - f.now());
     const originalReset = Date.parse("2026-10-05T19:00:00Z") / 1_000;
@@ -26,7 +25,7 @@ for (const pool of [false, true]) {
     const file = stageTranscript("named-harness-reset", records);
     readFixtures(f.h, { "/codex/stage-1.jsonl": file });
     await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
     f.advance(116_000);
     records.push({ type: "user", timestamp: f.h.ports.now(), origin: { kind: "task-notification" }, turnOrigin: "task_notification", promptSource: "system",
       message: { role: "user", content: "<task-notification><task-id>background</task-id><status>completed</status></task-notification>" } });
@@ -34,23 +33,13 @@ for (const pool of [false, true]) {
     records.push(notice(resetClock));
     fs.writeFileSync(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
     await tickPipelines([], f.h.ports);
-    const wait = loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait!;
-    expect(wait.turnTs).toBe(f.now());
-    // The pool can retry the source's earlier window while the spare still waits.
-    const due = pool ? originalReset : expectedReset;
-    expect(wait.resumeAt).toBe(new Date(due * 1_000 + 60_000).toISOString());
-    expect(wait.stageRetry?.detail).toBe(loadPipelines()[0]!.stateDetail!);
-    // Source selection sees its own reset even if the spare named a later one.
-    f.h.ports.resolveProjectSpawn = () => f.now() >= due * 1_000 + 60_000
-      ? { kind: "available", account: { engine: "claude", accountId: LIMITED_ACCOUNT, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
-      : { kind: "exhausted", resetsAt: due, allowedAccountIds: pool ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT] };
-    const resumeAt = due * 1_000 + 60_000;
-    for (const at of [f.now() + 30_000, resumeAt - 60_000, resumeAt - 1, resumeAt, resumeAt + 30_000, resumeAt + 60_000]) {
-      if (at <= f.now()) continue;
-      f.advance(at - f.now());
-      await tickPipelines([], f.h.ports);
-      if (at < resumeAt) expect(f.h.spawnInputs).toHaveLength(1);
-    }
-    expect(f.h.spawnInputs).toHaveLength(2);
-  }, 60_000);
+    f.advance(expectedReset * 1000 + 120_000 - f.now());
+    await tickPipelines([], { ...f.h.ports });
+    const stopped = loadPipelines()[0]!;
+    expect(stopped.state).toBe("needs_decision");
+    expect(stopped.runs[0]!.attempts).toHaveLength(1);
+    expect(stopped.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(f.sends).toEqual([]);
+  });
 }

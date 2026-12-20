@@ -49,7 +49,7 @@ if (mode === "--seed-previous-release") {
   // out and that one never started.
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadTempSweep: async () => ({ startTempSweep: () => {} }),
   });
   answer = {};

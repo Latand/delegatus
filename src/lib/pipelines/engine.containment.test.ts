@@ -1,19 +1,17 @@
-import { expect, spyOn, test, crypto, spawn, fs, os, path, ProjectAccountRefusedError, worktreeDiskWait, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, durableStageTurnEvidence, pipelineCompletedUnreviewed, loadTasks, saveTasks, interruptionObligationDirectory, interruptionObligationStore, RUN_STAGES, entry, harness, create, withRuntimeSnapshot, boardTask, provisionRetryClock, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, BUDGET_STAGES, REVIEW_HEADS, movingHeadHarness, driveWithController, driveLegacyTerminalRecheck, restartCutStage, cutByRestart, providerRecoveryHarness, parkedAccountCases, parkedAccountHarness, publicationInterruptedReview } from "./engine.fixture";
+import { expect, test, crypto, spawn, fs, os, path, worktreeDiskWait, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, durableStageTurnEvidence, pipelineCompletedUnreviewed, loadTasks, saveTasks, interruptionObligationDirectory, interruptionObligationStore, RUN_STAGES, entry, harness, create, withRuntimeSnapshot, boardTask, provisionRetryClock, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, BUDGET_STAGES, REVIEW_HEADS, movingHeadHarness, driveWithController, driveLegacyTerminalRecheck, restartCutStage, cutByRestart, providerRecoveryHarness, parkedAccountCases, parkedAccountHarness, publicationInterruptedReview } from "./engine.fixture";
 import type { PipelinePorts } from "./engine.fixture";
 
-
-test("Codex quota pressure relaunches the stage on the next permitted account", async () => {
+test("Codex quota pressure leaves a permitted spare unused", async () => {
   const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
   f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
   const switches: string[] = [];
   f.h.ports.requestConversationReseat = async (_id, account) => { switches.push(account); };
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
-  // A reseat request acknowledges intent only; a fresh host binds the account.
   expect(switches).toEqual([]);
   expect(f.sends).toHaveLength(0);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
 
 test("a persisted Codex migration retry stays fenced after its target account is revoked", async () => {
@@ -26,8 +24,8 @@ test("a persisted Codex migration retry stays fenced after its target account is
   // An account switch recorded a migration to a target that policy has since revoked.
   f.h.ports.conversationMigration = () => ({ phase: "failed-recoverable", targetId: SPARE_ACCOUNT, retry: true, sourceFailure: false, error: "retry pending" }) as never;
   await tickPipelines([], f.h.ports);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
   expect(switches).toEqual([]);
-  expect(loadPipelines()[0]!.stateDetail).toContain("target is no longer allowed");
   expect(f.h.spawnInputs).toHaveLength(1);
 });
 
@@ -35,6 +33,14 @@ test("critical disk pressure defers new provisioning without parking and automat
   const h = harness();
   savePipelines([]);
   const { scheduled, advance } = provisionRetryClock(h);
+  const now = () => Date.parse(h.ports.now());
+  h.ports.provisionClock = {
+    wallMs: now, monotonicMs: now,
+    arm(delay) {
+      scheduled.push(delay);
+      return () => {};
+    },
+  };
   let low = true;
   h.ports.worktreeDiskWait = () => low ? "waiting for disk space: worktrees has 0.50 GiB free; retries automatically" : null;
   await createPipelineFromRequest({ task: "Disk admission", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
@@ -78,7 +84,6 @@ test.each(["codex", "claude"].flatMap(engine => ["full", "restricted"].map(sandb
     expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", stateDetail: expect.stringContaining("1.00 GiB free") });
   }
 });
-
 
 // These cases drive several complete controller rounds through durable state.
 // Let their awaited ticks settle under contention before the next case resets
@@ -238,8 +243,6 @@ test("a restart-cut stage continues the same conversation after a second native 
     expect(f.h.spawnInputs).toHaveLength(1);
   } finally { journal.close(); registry.close(); }
 });
-
-
 
 test.each(["operator", "agent"].flatMap(origin => ["queued", "failed"].map(status => ({ origin, status }))))
 ("provider continuation honors a kill during its final transcript read ($origin, $status)", async ({ origin, status }) => {
@@ -454,7 +457,8 @@ test("the production pre-publication retry gate requires original launch and mes
   const reads: string[] = [];
   const client = {
     snapshot: async () => journal.snapshot(),
-    events: async (after: number) => journal.replay(after),
+    launchDispatchEvidence: async (conversation: string, operation: string, message: string) =>
+      journal.launchDispatchEvidence(conversation, operation, message),
     operationStatus: async (id: string) => {
       reads.push(id);
       if (unavailable) throw new Error("runtime host request timed out");
@@ -472,11 +476,11 @@ test("the production pre-publication retry gate requires original launch and mes
     const readCount = reads.length;
     expect(await ports.unpublishedLaunchRetrySafe!(launchId, cancelled.signal)).toBe(false);
     expect(reads.length).toBe(readCount);
-    const replay = client.events;
-    client.events = async () => ({ reset: true, floorSeq: 1, events: [] });
+    const evidence = client.launchDispatchEvidence!;
+    client.launchDispatchEvidence = async (...args) => ({ ...await evidence(...args), complete: false });
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(false);
-    client.events = replay;
-    expect(reads).toEqual(Array.from({ length: 3 }, () => [launchId, `spawn_message_${launchId}`]).flat());
+    client.launchDispatchEvidence = evidence;
+    expect(reads).toEqual(Array.from({ length: 4 }, () => [launchId, `spawn_message_${launchId}`]).flat());
     unavailable = true;
     await expect(ports.unpublishedLaunchRetrySafe!(launchId)).rejects.toThrow("timed out");
     unavailable = false;
@@ -532,102 +536,25 @@ test.each([false, true])("pre-publication replacement persists one new activatio
   expect(box.order).toEqual(publication);
 });
 
-
-test.each(parkedAccountCases)("recovery admission: target quota changes after selection for $engine $kind", async ({ engine, kind }) => {
+test.each(parkedAccountCases)("recovery keeps the original $engine attempt after $kind when spare capacity changes", async ({ engine, kind }) => {
   const f = await parkedAccountHarness(engine, kind);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  let usedPercent = 100;
-  const spawn = f.h.ports.spawnAgent;
-  f.h.ports.spawnAgent = async (input, reserved) => {
-    // A concurrent lane consumes the target's last subscription capacity
-    // after controller selection and before the actual spawn admission.
-    f.observations.push({ ...f.observations[0]!, accountId: SPARE_ACCOUNT, authenticated: true,
-      observedAt: f.h.ports.now(), authCheckedAt: f.h.ports.now(),
-      limits: { session: { usedPercent, resetsAt: f.resetsAt }, weekly: null, plan: "pro", capturedAt: f.now() } });
-    const selected = f.h.ports.resolveProjectSpawn!(engine, { project: loadPipelines()[0]!.project, model: input.role.model,
-      requestedId: input.requestedAccountId, unavailableIds: input.unavailableAccountIds,
-      ...{ requireCapacity: input.requireAccountCapacity } });
-    // This is the same requested-id admission used by spawnPipelineAgent.
-    if (selected.kind !== "available") throw new ProjectAccountRefusedError(selected, engine, loadPipelines()[0]!.project);
-    return spawn({ ...input, requestedAccountId: selected.account.accountId }, reserved);
-  };
+  const original = loadPipelines()[0]!.runs[0]!.attempts[0]!;
   f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
-  await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.launchId).toBeNull();
-  usedPercent = 25;
-  f.advance(1000);
-  f.observations[1]!.limits!.session!.usedPercent = usedPercent;
-  f.h.ports.accountRecovered = (_engine, id) => id === SPARE_ACCOUNT;
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.accountId).toBe(SPARE_ACCOUNT);
-});
-
-
-test.each((["claude", "codex"] as const).flatMap(engine => (["headroom", "reset"] as const).map(event => ({ engine, event }))))
-("recovery admission: $engine exhausted target stays fenced across later signout until $event", async ({ engine, event }) => {
-  const f = await parkedAccountHarness(engine, "usage_limit");
-  await tickPipelines([], f.h.ports);
-  const targetReset = f.resetsAt! - 3600;
-  const spawn = f.h.ports.spawnAgent;
-  let refused = false;
-  f.h.ports.spawnAgent = async (input, reserved) => {
-    if (input.requestedAccountId === SPARE_ACCOUNT && !refused) {
-      refused = true;
-      f.observations.push({ ...f.observations[0]!, accountId: SPARE_ACCOUNT, authenticated: true });
-      throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: targetReset,
-        allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] }, engine, loadPipelines()[0]!.project);
-    }
-    return spawn(input, reserved);
-  };
-  f.advance(1000);
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  f.accounts.push({ id: "account-c", authPresent: true });
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT, "account-c"]);
-  f.h.ports.engineReadiness = () => {
-    if (loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerWait?.switchedAccountId === "account-c") {
-      f.accounts[2]!.authPresent = false;
-      return "signed-out";
-    }
-    return "connected";
-  };
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerWait!.condition.kind).toBe("auth_required");
-  f.advance(1000);
-  f.observations[1]!.limits = null;
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `review-real-recovery-${crypto.randomUUID()}.json`));
-  setAgentRegistryForTests(registry);
-  const clock = spyOn(Date, "now").mockImplementation(f.now);
-  try {
-    registry.recordQuotaObservation({ ...f.observations[1]!, authenticated: true,
+  let reservations = 0;
+  f.h.ports.spawnAgent = async () => { reservations++; throw new Error("unexpected reservation"); };
+  for (const usedPercent of [100, 25]) {
+    f.advance(1000);
+    f.observations[1] = { ...f.observations[0]!, accountId: SPARE_ACCOUNT, authenticated: true,
       observedAt: f.h.ports.now(), authCheckedAt: f.h.ports.now(),
-      provenance: { source: "unavailable", reason: null, staleSince: null } });
-    f.h.ports.accountRecovered = defaultPipelinePorts().accountRecovered;
-    for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-    expect(f.h.spawnInputs).toHaveLength(1);
-    const limited = loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.usageLimitedAccounts!
-      .find(item => item.accountId === SPARE_ACCOUNT)!;
-    expect(limited.engine).toBe(engine);
-    expect(limited.limitedAt).toBeGreaterThan(0);
-    expect(limited.resetsAt).toBe(targetReset);
-    if (event === "headroom") {
-      f.advance(1000);
-      f.observations[1]!.limits = { session: { usedPercent: 25, resetsAt: targetReset },
-        weekly: null, plan: "pro", capturedAt: f.now() };
-      registry.recordQuotaObservation({ ...f.observations[1]!, authenticated: true,
-        observedAt: f.h.ports.now(), authCheckedAt: f.h.ports.now(),
-        provenance: { source: "live", reason: null, staleSince: null } });
-    } else f.advance(targetReset * 1000 + 60_000 - f.now());
-    for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-    expect(f.h.spawnInputs).toHaveLength(2);
-    expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.accountId).toBe(SPARE_ACCOUNT);
-  } finally { clock.mockRestore(); setAgentRegistryForTests(null); }
+      limits: { session: { usedPercent, resetsAt: f.resetsAt }, weekly: null, plan: "pro", capturedAt: f.now() } };
+    await tickPipelines([], { ...f.h.ports });
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.runs[0]!.attempts.map(row => row.launchId)).toEqual([original.launchId]);
+    expect(reservations).toBe(0);
+    expect(f.sends).toEqual([]);
+  }
 });
 
 test.each(["completed", "open"] as const)("a held restart proposal waits for ledger repair (%s turn)", async (ending) => {
@@ -789,7 +716,6 @@ test("a restart evidence hold arriving during termination prevents replacement r
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
 });
-
 
 test.each(["absent", "queued", "delivering", "uncertain", "fenced", "owner-change"] as const)
 ("unverified first-input replacement requires a positive original journal fence: %s", async status => {

@@ -23,7 +23,7 @@ const EVENT_TYPE_MARKER = Buffer.from('"session.quota_exhausted"');
 export type AntigravityTranscriptLimitRead = LimitRead & {
   /** Unix-second timestamp of the newest `session.quota_exhausted` event observed
    * in the scanned transcripts, carried even when its reset window has elapsed
-   * so `QuotaController` never loses the event clock on first read. */
+   * so `QuotaSampler` never loses the event clock on first read. */
   lastQuotaEventAt?: number;
 };
 
@@ -363,7 +363,7 @@ export function readAntigravityTranscriptQuotaExhaustion(sessionsDir: string): A
 }
 
 /**
- * Reads Antigravity transcript-backed quota limits for `/api/limits` and `QuotaController`.
+ * Reads Antigravity transcript-backed quota limits for `/api/limits` and `QuotaSampler`.
  * Active exhaustion (before `resetsAt`) returns `source: "transcript"` with a 5-hour 100%-used
  * session window; expired exhaustion transitions cleanly back to `source: "unavailable"`.
  * Per-file I/O errors are isolated and never throw.

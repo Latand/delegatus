@@ -1161,6 +1161,9 @@ function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptN
     const prior = reviewRun.attempts.at(-1)!;
     const attempt = structuredClone(prior);
     attempt.n = options.attemptNumber ?? prior.n + 1;
+    // Legacy rechecks predate per-attempt accounting. The prior admission
+    // and repeat reason belong exclusively to the original attempt.
+    delete attempt.accounting;
     attempt.state = "running";
     attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
     attempt.verdict = null;
@@ -1606,7 +1609,6 @@ async function stagedRecoveryHarness(
   await create(h.ports, [
     { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}}", next: null },
   ] as never);
-  await tickPipelines([], h.ports);
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { spawnStructuredConversation, recoverStagedStructuredLaunch } = await import("@/lib/runtime/structuredSpawn");
   const { RuntimeHostUnavailableError, isRuntimeHostTransportFailure } = await import("@/lib/runtime/client");

@@ -1282,7 +1282,7 @@ function interruptionObligationDischarge(
   /* An admitted continuation is replayed under its own key until it reports
      arrival; a later message cannot un-send it. */
   if (obligation.state !== "owed") return null;
-  if (obligation.reason === "account-guard") return null; // The live credit guard owns its migration and continuation.
+  if (obligation.reason === "account-guard") return null; // The account guard owns the stop and notice.
   /* A stage's cut is its controller's to answer with one fresh attempt,
      whoever recorded it: a continuation would resume the attempt it replaces. */
   if (interruptionStageOf(snapshot.memberships, conversationId)) return STAGE_CUT_RESOLUTION;

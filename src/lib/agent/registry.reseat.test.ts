@@ -290,7 +290,7 @@ test("a conversation reseat never reuses or retargets the single engine drain in
   expect(store.upsertMigrationIntent("codex", "engine-target", "manual", "engine-drain-repeat").id).toBe(engineIntent.id);
 });
 
-test("a new spawn during a conversation reseat is never adopted into the drain", () => {
+test("a launch settled during a conversation reseat or an engine drain is never adopted into it", () => {
   const { store, id } = seededRegistry("off", registryFile());
   store.requestConversationReseat(id, "healthy");
 
@@ -310,9 +310,10 @@ test("a new spawn during a conversation reseat is never adopted into the drain",
   expect(settled.kind).toBe("settled");
   expect(store.conversationForPath("/sessions/unrelated-spawn.jsonl")!.migration).toBeNull();
 
-  /* The engine-wide contract is untouched: once a real engine drain is
-     active, a spawn born on the departed account is still adopted. */
-  store.commitMigrationIntent({
+  /* An engine-wide drain does not adopt it either: settling a launch never
+     moves its conversation to another account, because nothing moves a
+     conversation unless someone names it. */
+  const drainIntent = store.commitMigrationIntent({
     engine: "codex",
     targetId: "engine-target",
     origin: "manual",
@@ -320,8 +321,13 @@ test("a new spawn during a conversation reseat is never adopted into the drain",
     expectedRevision: store.engineRouting("codex").revision,
   });
   const second = beginLegacySpawnReceiptFixture(store, "codex", "/repo/checkout");
-  expect(store.settleSpawn(second.launchId, spawnEntry("019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327", "/sessions/adopted-spawn.jsonl")).kind).toBe("settled");
-  expect(store.conversationForPath("/sessions/adopted-spawn.jsonl")!.migration).toMatchObject({ targetId: "engine-target" });
+  const duringDrain = store.settleSpawn(second.launchId, spawnEntry("019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327", "/sessions/settled-during-drain.jsonl"));
+  /* The launch keeps the account its own receipt recorded, never the drain's target. */
+  const birthAccount = store.snapshot().receipts[second.launchId]?.accountId ?? null;
+  expect(birthAccount).not.toBe("engine-target");
+  expect(duringDrain).toMatchObject({ kind: "settled", entry: { accountId: birthAccount }, conversation: { migration: null } });
+  expect(store.conversationForPath("/sessions/settled-during-drain.jsonl")!.migration).toBeNull();
+  expect(store.snapshot().migrationIntents[drainIntent.id]).toMatchObject({ targetId: "engine-target" });
 });
 
 test("a stale engine intent cannot adopt a future spawn", () => {
@@ -394,7 +400,7 @@ test("stopped and non-active-target intents cannot adopt unrelated spawns", () =
   }
 });
 
-test("an explicit account pin stays outside an active engine drain while an unpinned launch follows the selected account", () => {
+test("routing changes leave both pinned and unpinned launches in place", () => {
   const { store } = seededRegistry("off", registryFile());
   store.setEngineRouting("codex", "selected");
   store.commitMigrationIntent({
@@ -430,7 +436,7 @@ test("an explicit account pin stays outside an active engine drain while an unpi
   expect(staged.conversation).toMatchObject({ pinnedAccountId: "pinned", migration: null });
 
   store.setEngineRouting("codex", "reselected");
-  expect(store.requestConversationMigrationToActiveAccount(staged.conversation.id)).toMatchObject({
+  expect(store.conversation(staged.conversation.id)).toMatchObject({
     pinnedAccountId: "pinned",
     migration: null,
   });
@@ -457,13 +463,11 @@ test("an explicit account pin stays outside an active engine drain while an unpi
   if (settled.kind !== "settled") throw new Error("expected fallback launch settlement");
 
   store.setEngineRouting("codex", "next-selected");
-  expect(store.requestConversationMigrationToActiveAccount(settled.conversation.id).migration).toMatchObject({
-    targetId: "next-selected",
-  });
+  expect(store.conversation(settled.conversation.id)?.migration).toBeNull();
 });
 
 for (const mode of ["off", "sqlite"] as const) {
-  test(`${mode === "off" ? "JSON" : "SQLite"}: a settling launch keeps the account the pool chose for its own first message, and nothing else does (#2051)`, () => {
+  test(`${mode === "off" ? "JSON" : "SQLite"}: a settling launch keeps its original account throughout settlement (#2051)`, () => {
     const store = new AgentRegistry(registryFile(), undefined, undefined, { sqliteMode: mode });
     store.setEngineRouting("codex", "routed");
     const launch = (name: string) => {
@@ -498,28 +502,26 @@ for (const mode of ["off", "sqlite"] as const) {
 
     /* The launch's own first message leaves the pool's choice standing. */
     const own = staged("own");
-    expect(store.requestConversationMigrationToActiveAccount(own.conversationId, { launchId: own.launchId })).toMatchObject({
+    expect(store.conversation(own.conversationId)).toMatchObject({
       migration: null,
       generations: [{ accountId: "pooled" }],
     });
 
     /* Another launch's id speaks for nobody else's conversation. */
     const other = staged("other");
-    expect(store.requestConversationMigrationToActiveAccount(other.conversationId, { launchId: own.launchId }).migration)
-      .toMatchObject({ targetId: "routed", phase: "requested" });
+    expect(store.conversation(other.conversationId)?.migration).toBeNull();
 
     /* Once the launch has settled, its conversation is ordinary work again. */
     const done = launch("done");
     const settled = store.settleSpawn(done.launchId, done.entry);
     if (settled.kind !== "settled") throw new Error("expected launch settlement");
     expect(settled.receipt.state).toBe("completed");
-    expect(store.requestConversationMigrationToActiveAccount(settled.conversation.id, { launchId: done.launchId }).migration)
-      .toMatchObject({ targetId: "routed", phase: "requested" });
+    expect(store.conversation(settled.conversation.id)?.migration).toBeNull();
   });
 }
 
 for (const mode of ["off", "sqlite"] as const) {
-  test(`${mode === "off" ? "JSON" : "SQLite"}: an engine-wide drain committed while a launch awaits its first message takes it only once it settles (#2051)`, () => {
+  test(`${mode === "off" ? "JSON" : "SQLite"}: a launch retains its original account when a drain predates settlement (#2051)`, () => {
     const store = new AgentRegistry(registryFile(), undefined, undefined, { sqliteMode: mode });
     store.reconcileConversations([observation("/sessions/ordinary.jsonl", "pooled")]);
     const ordinary = store.conversationForPath("/sessions/ordinary.jsonl")!.id;
@@ -559,7 +561,7 @@ for (const mode of ["off", "sqlite"] as const) {
     const settled = store.settleSpawn(begun.receipt.launchId, entry);
     if (settled.kind !== "settled") throw new Error("expected launch settlement");
     expect(settled.receipt.state).toBe("completed");
-    expect(settled.conversation.migration).toMatchObject({ intentId: intent.id, targetId: "routed" });
+    expect(settled.conversation.migration).toBeNull();
   });
 }
 
@@ -734,28 +736,6 @@ test("repeat reseat clicks never mint a second successor operation", () => {
     phase: "successor-starting",
     operationId: inFlight.migration!.operationId,
   });
-});
-
-test("a terminal turn observation re-arms a stopped credit-guard reseat without timestamp noise", () => {
-  const { store, id } = seededRegistry("off", registryFile());
-  const initial = store.conversation(id)!;
-  const source = initial.generations.at(-1)!;
-  store.upsert({ key: { engine: "codex", sessionId: source.id }, artifactPath: source.path,
-    cwd: source.launchProfile.cwd, accountId: source.accountId!, launchProfile: source.launchProfile,
-    status: "dead", host: null, structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null });
-  const first = store.requestConversationReseat(id, "healthy", undefined, undefined, true, "cut-id");
-  const intent = store.snapshot().migrationIntents[first.migration!.intentId]!;
-  store.setMigrationIntentState(intent.id, "stopped", intent.revision);
-  store.clearRolledBackConversationMigration(id, intent.id);
-  const repeated = store.requestConversationReseat(id, "healthy", undefined, undefined, true, "cut-id");
-  expect(repeated.migration).toBeNull();
-
-  store.reconcileConversations([{ ...observation(source.path, source.accountId!),
-    turn: { state: "idle", source: "lifecycle", terminalAt: "2026-11-18T00:00:00.000Z" },
-    observedAt: "2026-11-18T00:00:01.000Z" }]);
-  const rearmed = store.requestConversationReseat(id, "healthy", undefined, undefined, true, "cut-id");
-  expect(rearmed.migration).toMatchObject({ targetId: "healthy", phase: "requested" });
-  expect(rearmed.migration!.intentId).not.toBe(intent.id);
 });
 
 test("a stale successor cannot commit through a same-revision retarget", () => {

@@ -1510,8 +1510,6 @@ export async function runClaimedRequest(
             admissionDeadlineAt: requesterTier ? Math.min(executionDeadline, deadline.declineAt) : executionDeadline, accountId: conversation?.conversationId ? null : selectedAccount().accountId,
             hardCapMs: Math.min(cloud || requesterTier ? Math.max(0, executionDeadline - Date.now()) : target.hardCapMinutes * 60_000,
               runtime?.timeoutMs ?? Infinity), ports: runtime?.ownerPorts,
-            canRetryQuota: () => !ownerTools?.actionSent && !ownerTools?.sawUnknown && !ownerParts?.parts().text
-              && !ownerParts?.parts().attachments.length && !ownerParts?.parts().buttons.length,
             onQuotaResult: () => { quotaResultStaysLocal = !privateOwnerQuotaRequest(request!); },
             onConversation: async (conversationId, initialPrompt) => {
               localOwnerConversationId = conversationId;

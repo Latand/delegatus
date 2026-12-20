@@ -1,5 +1,6 @@
 import { expect, test, harness, loadPipelines, savePipelines, tickPipelines, patchPipeline, path, realProvisioningRepo, fs } from "./engine.fixture";
 
+import { deliverUsageLimits } from "@/lib/monitor/usageLimit";
 import { normalizeStages } from "./engine";
 import { pipelineControllerJobLanes, settlePipelineControllerJobs } from "./controllerJobs";
 
@@ -334,7 +335,7 @@ for (const replacement of [false, true]) test(`fresh preselected accounts requir
   }
 });
 
-test("local account recovery catalog-admits its replacement before a new Cloud submission", async () => {
+test("a limited local fallback stays stopped when Cloud becomes available", async () => {
   const { h, submits } = await fixture({ enabled: false });
   for (let i = 0; i < 4 && !lane().runs[0]?.attempts.at(-1)?.cloud; i++) await step(h);
   const legacy = lane(), legacyAttempt = legacy.runs[0]!.attempts.at(-1)!;
@@ -352,17 +353,36 @@ test("local account recovery catalog-admits its replacement before a new Cloud s
   expect(attempt().executionRuntime).toBe("cloud-then-local");
   h.setConversationActive(false);
   h.advanceWallClock(1000);
+  const source = attempt();
   const text = "You've hit your usage limit", ts = Date.parse(h.ports.now());
-  h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: { text, ts },
-    terminalProviderMessage: { text, ts, errorClass: "usage_limit_exceeded", usageLimit: { resetsAt: null } } });
+  const resetsAt = ts / 1000 + 3600;
+  h.ports.accountLabel = () => "Local subscription";
+  h.durableTurns.set(source.agentPath!, { turn: "terminal", message: { text, ts },
+    terminalProviderMessage: { text, ts, errorClass: "usage_limit_exceeded", usageLimit: { resetsAt } } });
   setCodexCloudEnvironmentId(lane().project, "env-fixture");
-  const catalogs: string[] = [];
-  h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: "replacement-account", kind: "managed",
-    home: path.resolve("replacement"), transcriptRoot: path.resolve("replacement"), env: { NODE_ENV: "test" } } });
-  h.ports.cloudClient!.hasEnvironment = async input => { catalogs.push(input.account.accountId); return false; };
-  for (let i = 0; i < 8 && !catalogs.length; i++) await step(h);
-  expect(lane().runs[0]!.attempts.length).toBeGreaterThan(1);
-  expect(catalogs).toEqual(["replacement-account"]);
+  let selections = 0, catalogs = 0;
+  h.ports.resolveProjectSpawn = () => {
+    selections++;
+    return { kind: "available", account: { engine: "codex", accountId: "replacement-account", kind: "managed",
+      home: path.resolve("replacement"), transcriptRoot: path.resolve("replacement"), env: { NODE_ENV: "test" } } };
+  };
+  h.ports.cloudClient!.hasEnvironment = async () => { catalogs++; return true; };
+  const notices: string[] = [];
+  for (const delay of [0, 1000, 3600_000]) {
+    h.advanceWallClock(delay);
+    await step(h);
+    expect(lane().state).toBe("needs_decision");
+    expect(lane().runs[0]!.attempts).toHaveLength(1);
+    expect(attempt()).toMatchObject({ accountId: source.accountId, agentPath: source.agentPath, state: "needs_decision" });
+    expect(attempt().suspension?.stoppedAt).toBeDefined();
+    await deliverUsageLimits(lane().project!, async (_key, message) => { notices.push(message); return true; });
+    expect(notices).toEqual([lane().stateDetail!]);
+  }
+  expect(notices[0]).toContain("Local subscription");
+  expect(notices[0]).toContain(new Date(resetsAt * 1000).toISOString());
+  expect(selections).toBe(0);
+  expect(catalogs).toBe(0);
+  expect(h.spawnInputs).toHaveLength(1);
   expect(submits).toHaveLength(0);
 });
 

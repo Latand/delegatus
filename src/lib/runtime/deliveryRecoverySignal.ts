@@ -1,8 +1,7 @@
-type MigrationTick = () => Promise<void>;
+type RecoveryTick = () => Promise<void>;
 
-/** How often the account-migration controller runs a pass with nobody asking:
-    the latest a reservation it holds is looked at again. */
-export const ACCOUNT_MIGRATION_PASS_INTERVAL_MS = 60_000;
+/** Fallback interval for reconciling outstanding sends and explicit account changes. */
+export const DELIVERY_RECOVERY_INTERVAL_MS = 60_000;
 
 /** How long one coordinator pass waits for its conversations' lanes before it
     ends; a lane still running keeps its conversation and asks for the next
@@ -14,7 +13,7 @@ export const HELD_DRAIN_PASS_BUDGET_MS = 5_000;
 export const ADVANCEMENT_LEASE_MS = HELD_DRAIN_PASS_BUDGET_MS;
 
 interface ControllerSignalState {
-  tick: MigrationTick | null;
+  tick: RecoveryTick | null;
   scheduled: boolean;
 }
 
@@ -22,27 +21,27 @@ interface ControllerSignalState {
    separate bundle realms. Their shared process object carries the controller
    registration and coalescing state across those evaluations. */
 const signalHost = process as typeof process & {
-  __llvAccountMigrationSignal?: ControllerSignalState;
+  __llvDeliveryRecoverySignal?: ControllerSignalState;
 };
 
-const signal = signalHost.__llvAccountMigrationSignal ??= { tick: null, scheduled: false };
+const signal = signalHost.__llvDeliveryRecoverySignal ??= { tick: null, scheduled: false };
 
-export function registerAccountMigrationTick(tick: MigrationTick): () => void {
+export function registerDeliveryRecoveryTick(tick: RecoveryTick): () => void {
   signal.tick = tick;
   return () => {
     if (signal.tick === tick) signal.tick = null;
   };
 }
 
-/** The wait a lost wake records when nothing in its process claims sends left
-    assigned: the send cannot arrive by waiting, and its settlement deadline
-    fences it so it may be sent again. */
-export const HELD_DELIVERY_DRAIN_ABSENT =
-  "no delivery pass reached it when due, and no held-delivery drain runs in this process; it is fenced at its settlement deadline and may then be sent again";
+/** The wait a lost wake records when nothing in its process recovers sends
+    left assigned: the send cannot arrive by waiting, and its settlement
+    deadline fences it so it may be sent again. */
+export const DELIVERY_RECOVERY_ABSENT =
+  "no delivery pass reached it when due, and no delivery recovery runs in this process; it is fenced at its settlement deadline and may then be sent again";
 
-/** Asks for a held-delivery pass. Answers whether this process has one to
+/** Asks for a delivery recovery pass. Answers whether this process has one to
     ask: a lost wake with nothing registered is never delivered by waiting. */
-export function requestAccountMigrationTick(): boolean {
+export function requestDeliveryRecoveryTick(): boolean {
   if (signal.tick === null) return false;
   if (signal.scheduled) return true;
   signal.scheduled = true;
@@ -51,7 +50,7 @@ export function requestAccountMigrationTick(): boolean {
     const tick = signal.tick;
     if (tick === null) return;
     void tick().catch((error) => {
-      console.error("[account migration controller] requested reconciliation failed", error);
+      console.error("[delivery recovery] requested reconciliation failed", error);
     });
   });
   return true;

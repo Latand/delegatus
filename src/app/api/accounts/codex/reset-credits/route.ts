@@ -7,7 +7,7 @@ import { listCodexAccounts, type CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import { managedCodexRuntime, type CodexResetCreditRedemption } from "@/lib/accounts/codexRuntime";
 import { recordLiveObservationOffLoop, refreshAccountLimits } from "@/lib/accounts/liveLimits";
-import { codexObservationFromProbe } from "@/lib/accounts/migration/quotaController";
+import { codexObservationFromProbe } from "@/lib/accounts/quotaSampler";
 import { appendResetCreditJournal, governingWindowSummary, readResetCreditJournal, type ResetCreditActor, type ResetCreditJournalEntry } from "@/lib/accounts/resetCreditJournal";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { agentRegistry } from "@/lib/agent/registry";

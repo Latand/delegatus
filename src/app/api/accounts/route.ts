@@ -17,8 +17,7 @@ import {
 import { agentRegistry } from "@/lib/agent/registry";
 import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
-import { accountProjection, currentObservation, liveFreshObservation } from "@/lib/accounts/accountProjection";
-import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
+import { accountProjection, currentObservation } from "@/lib/accounts/accountProjection";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 
@@ -88,19 +87,6 @@ function migrationProjection(
       total: phases.length,
     },
     startedAt: intent.createdAt,
-  };
-}
-
-function autoBalanceProjection(engine: MigrationEngine, snapshot: ReturnType<ReturnType<typeof agentRegistry>["snapshot"]>, now: number) {
-  const policy = snapshot.autoBalance[engine];
-  const draining = Object.values(snapshot.migrationIntents).some((intent) => intent.engine === engine && intent.state === "draining" && intent.scope !== "conversation");
-  const fresh = Object.values(snapshot.quotaObservations[engine]).some((observation) =>
-    liveFreshObservation(observation, now));
-  const cooling = Boolean(policy.cooldownUntil && Date.parse(policy.cooldownUntil) > now);
-  return {
-    ...policy,
-    thresholdPercent: AUTO_BALANCE_THRESHOLD,
-    state: !policy.enabled ? "disabled" : draining ? "draining" : cooling ? "cooldown" : fresh ? "idle" : "waiting-fresh",
   };
 }
 
@@ -232,8 +218,8 @@ export async function GET() {
   const phasesByIntent = migrationPhasesByIntent(snapshot);
   const codexMigration = migrationProjection("codex", snapshot, phasesByIntent);
   const claudeMigration = migrationProjection("claude", snapshot, phasesByIntent);
-  const codexAuto = autoBalanceProjection("codex", snapshot, now);
-  const claudeAuto = autoBalanceProjection("claude", snapshot, now);
+  const codexAuto = null;
+  const claudeAuto = null;
   const cli = await cliProbe;
   const claudeCli = cli.claude.presence;
   const codexCli = cli.codex.presence;

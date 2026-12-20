@@ -9,15 +9,13 @@ import { Database } from "bun:sqlite";
 import { AgentRegistry, normalizeRegistry } from "../src/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "../src/lib/agent/sqliteRegistryStore";
 import { buildRegistryPerformanceDataset, REGISTRY_PERFORMANCE_SHAPE } from "../src/lib/agent/registryPerformanceDataset";
-import { AccountMigrationController, syncCompatibilityRouting } from "../src/lib/accounts/migration/controller";
+import { syncCompatibilityRouting } from "../src/lib/maintenance/viewer";
 import { conversationCwdStatus } from "../src/lib/pipelines/worktreeSweep";
 import { RuntimeJournal } from "../src/runtime-host/journal";
-import type { FileEntry } from "../src/lib/types";
 
 const at = Date.parse("2026-10-28T00:00:00Z");
 assert(process.env.LLV_STATE_DIR && process.env.LLV_VIEWER_CONTROL_URL === "http://127.0.0.1:1");
 const [mode, corpus] = process.argv.slice(2);
-const singleChange = process.argv.includes("--single-change");
 assert(corpus);
 if (mode === "seed") {
   fs.mkdirSync(corpus, { recursive: true });
@@ -95,36 +93,6 @@ if (mode === "seed") {
   writer.mutate(file => { file.engineRouting.codex.revision++; }, false);
   await measure("registry-sqlite", "metadata-change", () => registry.readOnlySnapshot().engineRouting);
   await measure("migration-routing", "unchanged", () => syncCompatibilityRouting(registry));
-  const files: FileEntry[] = (JSON.parse(fs.readFileSync(path.join(copy, "scan.json"), "utf8")) as string[]).map(pathname => ({ path: pathname,
-    engine: "codex", parent: null, size: 1, mtime: 1 } as FileEntry));
-  let contextReads = 0;
-  const activity = registry.activityConversationSnapshot.bind(registry);
-  registry.activityConversationSnapshot = (...args) => { contextReads++; return activity(...args); };
-  const inventoryCalls: Array<Array<{ path: string; size: number; mtime: number }>> = [];
-  const controller = new AccountMigrationController(registry, { tick: async () => {} }, null, {
-    scan: async () => ({ files, projectCatalog: [], complete: true }),
-    reconcileInventory: async (_registry, changed) => {
-      inventoryCalls.push(changed.map(file => ({ path: file.path, size: file.size, mtime: file.mtime })));
-      return { conversations: {}, entries: {}, receipts: {} } as ReturnType<AgentRegistry["readOnlySnapshot"]>;
-    },
-    reconcileHandoffOwnership: async () => {},
-    reconcileFiles: async () => {}, reconcileRuntime: async () => {}, reconcileTaskStore: async () => {}, syncRouting: async () => {},
-    reconcileMigrationCycle: async () => {},
-  });
-  await controller.poll();
-  inventoryCalls.length = 0;
-  contextReads = 0;
-  await measure("migration-controller", "unchanged", async () => { await controller.poll(); return inventoryCalls; });
-  console.log(JSON.stringify({ site: "migration-controller", kind: "unchanged", contextReads }));
-  const cursorPaths = [...files].sort((left, right) => left.path.localeCompare(right.path)).slice(64, singleChange ? 65 : 96);
-  const selected = new Set(cursorPaths.map(file => file.path));
-  const changedFiles = files.map(file => selected.has(file.path) ? { ...file, size: file.size + 1 } : file);
-  files.splice(0, files.length, ...changedFiles);
-  inventoryCalls.length = 0;
-  contextReads = 0;
-  const changeKind = singleChange ? "one-path-change" : "changed-catalog";
-  await measure("migration-controller", changeKind, async () => { await controller.poll(); return inventoryCalls; });
-  console.log(JSON.stringify({ site: "migration-controller", kind: changeKind, mutationPaths: selected.size, contextReads }));
   await measure("worktree-cwd-deferred", "unchanged", () => conversationCwdStatus(registry.readOnlySnapshot(), at, () => true));
   const journal = new RuntimeJournal(path.join(copy, "journal.sqlite"), { now: () => at });
   runtimeReader.journal = journal;

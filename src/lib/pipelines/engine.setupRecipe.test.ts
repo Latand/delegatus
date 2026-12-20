@@ -11,7 +11,11 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 async function ready(defaultBuilder = false) {
   const h = harness();
   const created = await create(h.ports, (defaultBuilder ? stages.map(stage => ({ ...stage, role: undefined })) : stages) as never, { repoDir: path.join(root, "repo") });
-  await tickPipelines([], h.ports);
+  // The provisioning tick can launch the builder. Hold admission until the
+  // fixture has reviewed the recipe in its newly provisioned checkout.
+  await tickPipelines([], { ...h.ports,
+    cpuPressureHold: () => ({ since: 0, avg10: 90, deferred: false, policy: DEFAULT_CPU_PRESSURE_POLICY }) });
+  expect(h.spawnInputs).toHaveLength(0);
   const lane = loadPipelines().find(item => item.id === created.id)!;
   fs.mkdirSync(lane.worktreeDir, { recursive: true });
   fs.writeFileSync(path.join(lane.worktreeDir, "setup.sh"), "echo ready\n");

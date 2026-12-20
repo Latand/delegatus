@@ -32,8 +32,8 @@ export function parkedTaskNote(detail: string, locale: "en" | "uk", failed = fal
     ? "Акаунт схований — перепризначте етап."
     : "Account hidden — reassign the stage.";
   if (reason?.kind === "quota-reset") return uk
-    ? "Вичерпано ліміт використання. Очікуємо на його оновлення для повторної спроби."
-    : "The usage limit was reached. Waiting for it to reset before retrying.";
+    ? "Вичерпано ліміт використання. Роботу зупинено до вашої вказівки."
+    : "The usage limit was reached. Work is stopped until you ask to continue.";
   if (reason?.kind === "review-budget") return uk
     ? "Повторне рев’ю після останнього виправлення зупинило лейн. Натисніть «Прийняти як є», щоб завершити його на поточному коміті."
     : "The legacy review stopped after the final fix. Choose “Accept as is” to complete the lane on its current commit.";

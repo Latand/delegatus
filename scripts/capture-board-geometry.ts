@@ -2903,20 +2903,12 @@ async function seedAccounts(project: string): Promise<void> {
     engine: "claude" as const, accountId, authenticated: true, authCheckedAt: at, observedAt: at, bootId: "capture", provenance: live,
     limits: { session: window(session, 3, 300), weekly: window(weekly, 90, 10_080), plan, capturedAt: nowS },
   });
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [claude("default", 34, 61, "max"), claude(claudeB.id, 12, 28, "max"), claude(claudeC.id, 71, 88, "pro")],
-    signature: null, bootId: "capture", now: at, minimumGapMs: 60_000,
-  });
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([claude("default", 34, 61, "max"), claude(claudeB.id, 12, 28, "max"), claude(claudeC.id, 71, 88, "pro")]);
+  agentRegistry().recordQuotaObservations([{
       engine: "codex", accountId: "default", authenticated: true, authCheckedAt: at, observedAt: at, bootId: "capture", provenance: live,
       limits: { session: window(22, 2, 300), weekly: window(47, 70, 10_080), plan: "pro", capturedAt: nowS },
       resetCredits: { availableCount: 0, expiresAt: null },
-    }],
-    signature: null, bootId: "capture", now: at, minimumGapMs: 60_000,
-  });
+    }]);
   for (const [engine, accountId] of [["claude", "default"], ["claude", claudeB.id], ["codex", "default"]] as const) {
     const result = bindAccountToProject(engine, accountId, project);
     if (!result.ok) throw new Error(`binding ${engine} ${accountId} to the project failed: ${result.code}`);
@@ -5834,7 +5826,7 @@ function writeResourcesFixture(stale: boolean): number {
   const processes = [
     { pid: 892_225, role: "server", name: "bun-container", rssBytes: 1.3 * GIB, swapBytes: 0, procCount: 1 },
     { pid: 921_801, role: "runtime-host", name: "main", rssBytes: 690 * MIB, swapBytes: 0, procCount: 1 },
-    { pid: 894_438, role: "worker", name: "accountMigrationController.worker", rssBytes: 1.3 * GIB, swapBytes: 210 * MIB, procCount: 1 },
+    { pid: 894_438, role: "worker", name: "viewerMaintenance.worker", rssBytes: 1.3 * GIB, swapBytes: 210 * MIB, procCount: 1 },
     { pid: 2_787_025, role: "worker", name: "filesResponse.worker", rssBytes: 960 * MIB, swapBytes: 0, procCount: 1 },
     { pid: 894_409, role: "worker", name: "telegram-mcp-server", rssBytes: 52 * MIB, swapBytes: 0, procCount: 1 },
   ];

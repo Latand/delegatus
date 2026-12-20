@@ -426,8 +426,7 @@ export function accountLimitRows(input: AccountLimitsInput) {
           ...(engine === "codex" ? { spendCredits: account.spendCredits === true, credits: limits?.credits ?? null } : {}),
           active: (input.active[engine] ?? null) === account.accountId,
           ...(nextChosenId ? { nextChosen: nextChosenId === account.accountId } : {}),
-          /* Whether the observation is recent enough for the automatic switch to
-             act on — the same test the accounts panel draws "stale" from. */
+          /* Same freshness rule as the accounts panel. */
           fresh: liveFreshObservation(observation, input.now),
           plan: limits?.plan ?? null,
           session: windowRow(limits?.session),

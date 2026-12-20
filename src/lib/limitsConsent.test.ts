@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fetchClaudeLimits, adoptClaudeLimitsSnapshot } from "./limits";
 import * as headlessCli from "./agent/claudeHeadless";
-import { claudeQuotaObservation, durableQuotaObservation } from "./accounts/migration/quotaController";
+import { claudeQuotaObservation, durableQuotaObservation } from "./accounts/quotaSampler";
 import { accountProjection } from "./accounts/accountProjection";
 import { AgentRegistry } from "./agent/registry";
 import { accountLimitRows } from "./mcp/compactAnswers";

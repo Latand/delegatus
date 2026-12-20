@@ -141,9 +141,9 @@ weekly limit, and **Windows + priority** in its header lists every window
 with its reset time and the service priority readings. A project can be limited to some of your accounts on the
 **Accounts** page of the board's ⋯ menu.
 
-When a pipeline stage hits a usage limit, Delegatus moves it to another
-allowed account of the same engine. When none has room, the stage waits and
-carries on once one does.
+When a pipeline stage hits a usage limit, Delegatus stops the stage and
+alerts the orchestrator once. The stage keeps its account and saved work
+until you request a move or a retry.
 
 ## The worker limit
 

@@ -673,7 +673,7 @@ test.each(["path-pending", "starting", "closed", "closed-pending"] as const)("ne
    successor's turn, and the stage settles on the successor's verdict. No host, socket or account is touched. */
 test("a stage conversation switched to another account continues on the message held for the switch and settles on the successor's verdict without the fail edge (#1695 K6c)", async () => {
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const { advanceConversationMigration, reconcileMigrations } = await import("@/lib/accounts/migration/coordinator");
+  const { advanceConversationMigration, recoverConversationDeliveries } = await import("@/lib/accounts/migration/manualSwitch");
   const { preflightCodexSource } = await import("@/lib/accounts/migration/provider");
   const { applyStructuredReconfigure } = await import("@/lib/runtime/structuredReconfigure");
   const { procBackend } = await import("@/lib/proc");
@@ -789,7 +789,7 @@ test("a stage conversation switched to another account continues on the message 
       return "delivered" as const;
     },
   };
-  const tick = () => reconcileMigrations(provider, port, registry, { remapBoardPaths: (project) => boardFor(project), transferBoardPathPlacements: () => {} });
+  const tick = () => recoverConversationDeliveries(provider, port, registry, { remapBoardPaths: (project) => boardFor(project), transferBoardPathPlacements: () => {} });
   await tick();
   await tick();
   expect(delivered).toEqual([{ path: successorPath, operationId: held.command.operationId }]);
@@ -2111,6 +2111,8 @@ test("retry-stage leaves an idle host whose transcript is still growing, and sto
   const idle: PipelinePorts = { ...h.ports,
     restartRecoveryBootId: () => "same-boot",
     restartRecoveryBootStartedAt: () => Date.parse(attempt.startedAt!) - 60_000,
+    spawnReceipt: () => ({ state: "completed", conversationId: attempt.conversationId,
+      paneId: null, transcript: attempt.agentPath }) as ReturnType<PipelinePorts["spawnReceipt"]>,
     conversationTurnInterrupted: async () => "idle" };
   const stops = () => h.calls.filter((call) => call.startsWith("stop-host:"));
   // The continuation wrote a record two seconds ago.
@@ -2126,9 +2128,12 @@ test("retry-stage leaves an idle host whose transcript is still growing, and sto
   expect(await patchPipeline(pipeline.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, idle)).toMatchObject({ status: 409 });
   expect(stops()).toEqual([]);
   h.advanceWallClock(60_000);
-  await patchPipeline(pipeline.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, idle);
+  const retry = await patchPipeline(pipeline.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, idle);
+  expect(retry.error).toBeUndefined();
   expect(stops()).toEqual([`stop-host:build:1:${attempt.conversationId}`]);
-  expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: "confirmed stalled attempt was stopped for retry" });
+  const retried = loadPipelines()[0]!;
+  expect(retried.runs[0]!.attempts[0]).toMatchObject({ state: "needs_decision", error: "confirmed stalled attempt was stopped for retry" });
+  expect(retried.cursor).toMatchObject({ stageId: "build", state: "pending" });
 });
 
 test("retry-stage accepts a gone host without waiting for its busy transcript to become silent", async () => {
@@ -2157,7 +2162,7 @@ test("retry-stage accepts a gone host without waiting for its busy transcript to
     error: "confirmed stalled attempt was stopped for retry" });
 });
 
-test("a usage-guard hold survives a controller process restart, then one replacement passes (#3158)", () => {
+test("a usage-guard stop and its single notice survive controller restarts and reset (#3158)", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-guard-restart-"));
   // Each phase is a fresh controller process reading the same SQLite store.
   // The quota observation ages while the four-hour reset remains in the future.
@@ -2165,6 +2170,7 @@ test("a usage-guard hold survives a controller process restart, then one replace
     import { test } from "bun:test";
     const { harness, create, tickPipelines, loadPipelines, savePipelines, expect } = await import(${JSON.stringify(path.resolve("src/lib/pipelines/engine.fixture.ts"))});
     const { accountQuotaVerdict } = await import(${JSON.stringify(path.resolve("src/lib/accounts/headlessSelection.ts"))});
+    const { deliverUsageLimits } = await import(${JSON.stringify(path.resolve("src/lib/monitor/usageLimit.ts"))});
     const fixtureState = process.env.LLV_STATE_DIR;
     test("restarted controller guard phase", async () => {
     process.env.LLV_STATE_DIR = process.env.GUARD_STATE;
@@ -2196,39 +2202,24 @@ test("a usage-guard hold survives a controller process restart, then one replace
       home: process.env.GUARD_STATE, transcriptRoot: process.env.GUARD_STATE, env: {} } });
     const first = loadPipelines()[0].runs[0].attempts[0];
     h.durableTurns.set(first.agentPath, { turn: "busy", message: null, lastRecordAt: start });
-    if (phase < 2) {
-      for (let tick = 0; tick < (phase === 0 ? 1 : 80); tick++) {
-        await tickPipelines([], h.ports);
-        const lane = loadPipelines()[0];
-        expect(lane.runs[0].attempts).toHaveLength(1);
-        now += 120_000;
-      }
-      expect(h.spawnInputs).toHaveLength(phase === 0 ? 1 : 0);
-    } else {
-      // Restarting the fixture also resets its fake launch counter. Reserve
-      // distinct identities for this process, as a real launcher does.
-      h.ports.spawnAgent = async (input, reserved) => {
-        const identity = { launchId: "launch-after-reset", conversationId: "conversation_after_reset", accountId: "account-a" };
-        h.spawnInputs.push(input);
-        await reserved(identity);
-        return { ...identity, sessionId: "session-after-reset", transcript: "/codex/after-reset.jsonl", paneId: null };
-      };
-      for (let tick = 0; tick < 3; tick++) await tickPipelines([], h.ports);
+    h.ports.accountLabel = () => "Main subscription";
+    const notices = [];
+    for (let tick = 0; tick < 3; tick++) {
+      await tickPipelines([], h.ports);
       const lane = loadPipelines()[0];
-      expect(lane.runs[0].attempts).toHaveLength(2);
-      const replacement = lane.runs[0].attempts[1];
-      expect(replacement).toMatchObject({ launchId: "launch-after-reset", restartContext: { previousAttempt: 1, transcriptPath: first.agentPath } });
-      expect(h.spawnInputs).toHaveLength(1);
-      // Real Git receipt settlement of historical launchless parents is
-      // exercised by stageAttemptPush.test.ts alongside this controller case.
-      lane.delivery = { ...lane.delivery, active: false, publish: "disabled" };
-      savePipelines([lane]);
-      const finished = h.finish(replacement.agentPath, "pass");
-      h.messages.get(replacement.agentPath).ts = now + 1;
-      h.durableTurns.set(replacement.agentPath, { turn: "terminal", message: h.messages.get(replacement.agentPath) });
-      await tickPipelines([finished], h.ports);
-      expect(loadPipelines()[0].runs[0].attempts[1]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
+      expect(lane.state).toBe("needs_decision");
+      expect(lane.runs[0].attempts).toHaveLength(1);
+      expect(lane.runs[0].attempts[0]).toMatchObject({ state: "needs_decision", accountId: "account-a",
+        definition: { account: "account-a" }, agentPath: first.agentPath });
+      expect(lane.runs[0].attempts[0].suspension?.stoppedAt).toBeDefined();
+      expect(lane.stateDetail).toContain("Main subscription");
+      expect(lane.stateDetail).toContain(new Date(reset).toISOString());
+      await deliverUsageLimits(lane.project, async (_key, text) => { notices.push(text); return true; });
+      expect(notices).toEqual(phase === 0 ? [lane.stateDetail] : []);
+      now += 120_000;
     }
+    expect(h.calls.filter(call => call.startsWith("stop-host:"))).toHaveLength(phase === 0 ? 1 : 0);
+    expect(h.spawnInputs).toHaveLength(phase === 0 ? 1 : 0);
     // The fixture's afterAll owns only its original root; the next process
     // must read this phase's durable state before the parent removes it.
     process.env.LLV_STATE_DIR = fixtureState;

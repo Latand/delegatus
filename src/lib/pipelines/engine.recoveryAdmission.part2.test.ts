@@ -1,86 +1,4 @@
-import { expect, spyOn, test, crypto, spawn, path, ProjectAccountRefusedError, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, loadPipelines, savePipelines, patchPipeline, LIMITED_ACCOUNT, SPARE_ACCOUNT, recoveryReport, parkedAccountCases, parkedAccountHarness } from "./engine.fixture";
-
-test.each(parkedAccountCases.flatMap(item => (["binding", "login"] as const).map(event => ({ ...item, event }))))
-("a fresh allowed $engine account replaces a $kind target signed out before launch after $event", async ({ engine, kind, event }) => {
-  const f = await parkedAccountHarness(engine, kind);
-  await tickPipelines([], f.h.ports);
-  let replacement = false;
-  f.h.ports.engineReadiness = () => {
-    if (!replacement && loadPipelines()[0]!.runs[0]!.attempts.length > 1) {
-      f.accounts[1]!.authPresent = false;
-      return "signed-out";
-    }
-    return "connected";
-  };
-  f.advance(1000);
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
-  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  f.advance(1000);
-  replacement = true;
-  const target = event === "binding" ? "account-c" : SPARE_ACCOUNT;
-  if (event === "binding") {
-    f.accounts.push({ id: target, authPresent: true });
-    f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT, target]);
-  } else {
-    f.accounts[1]!.authPresent = true;
-    f.h.ports.accountRecovered = (_engine, id, _cutAt, _model, condition) => id === SPARE_ACCOUNT && condition === "auth_required";
-  }
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(target);
-  if (event === "binding") expect(f.h.spawnInputs[1]!.unavailableAccountIds).toContain(SPARE_ACCOUNT);
-  else expect(f.h.spawnInputs[1]!.unavailableAccountIds).not.toContain(SPARE_ACCOUNT);
-  expect(f.sends).toHaveLength(0);
-});
-
-
-test.each((["claude", "codex"] as const).flatMap(engine => (["binding", "capacity", "reset"] as const).map(event => ({ engine, event }))))
-("a $engine authentication target's exhausted preflight keeps its quota fence until $event", async ({ engine, event }) => {
-  const f = await parkedAccountHarness(engine, "auth_required");
-  await tickPipelines([], f.h.ports);
-  const spawn = f.h.ports.spawnAgent;
-  let refused = false;
-  f.h.ports.spawnAgent = async (input, reserved) => {
-    if (input.requestedAccountId === SPARE_ACCOUNT && !refused) {
-      refused = true;
-      f.observations.push({ ...f.observations[0]!, accountId: SPARE_ACCOUNT, authenticated: true });
-      throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: f.resetsAt, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] },
-        engine, loadPipelines()[0]!.project);
-    }
-    return spawn(input, reserved);
-  };
-  f.advance(1000);
-  f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
-  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  f.advance(1000);
-  const quota = f.observations[1]!.limits!;
-  f.observations[1]!.limits = null;
-  let capacity = false;
-  f.h.ports.accountRecovered = (_engine, id, _cutAt, _model, condition) => id === SPARE_ACCOUNT && (condition === "auth_required" || capacity);
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  const target = event === "binding" ? "account-c" : SPARE_ACCOUNT;
-  if (event === "binding") {
-    f.accounts.push({ id: target, authPresent: true });
-    f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT, target]);
-  } else if (event === "capacity") {
-    capacity = true;
-    f.observations[1]!.limits = { ...quota, session: { usedPercent: 25, resetsAt: f.resetsAt } };
-  } else f.advance(f.resetsAt! * 1000 + 60_000 - f.now());
-  for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(event === "reset" ? null : target);
-  expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.accountId).toBe(target);
-  if (event === "reset") {
-    expect(f.h.spawnInputs[1]!.unavailableAccountIds).toContain(LIMITED_ACCOUNT);
-    expect(f.h.spawnInputs[1]!.unavailableAccountIds).not.toContain(SPARE_ACCOUNT);
-  }
-  expect(f.sends).toHaveLength(0);
-});
-
+import { expect, spyOn, test, crypto, path, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, loadPipelines, savePipelines, patchPipeline, LIMITED_ACCOUNT, SPARE_ACCOUNT, recoveryReport, parkedAccountCases, parkedAccountHarness } from "./engine.fixture";
 
 test.each(["claude", "codex"] as const)("fresh %s authentication cannot clear a recorded usage limit", async engine => {
   const f = await parkedAccountHarness(engine, "auth_required", true);
@@ -100,9 +18,8 @@ test.each(["claude", "codex"] as const)("fresh %s authentication cannot clear a 
   expect(f.sends).toHaveLength(0);
 });
 
-
 test.each(parkedAccountCases.flatMap(item => [false, true].map(pinned => ({ ...item, pinned }))))
-("a fresh allowed $engine source resumes its parked $kind stage with pinned=$pinned", async ({ engine, kind, pinned }) => {
+("fresh $engine readings leave a parked $kind stage stopped with pinned=$pinned", async ({ engine, kind, pinned }) => {
   const f = await parkedAccountHarness(engine, kind, pinned);
   const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `source-recovery-${crypto.randomUUID()}.json`));
   setAgentRegistryForTests(registry);
@@ -122,9 +39,9 @@ test.each(parkedAccountCases.flatMap(item => [false, true].map(pinned => ({ ...i
     registry.recordQuotaObservation(observation);
     for (let tick = 0; tick < 4; tick++) await tickPipelines([], { ...f.h.ports });
     const resumed = loadPipelines()[0]!;
-    expect(f.h.spawnInputs).toHaveLength(2);
-    expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(LIMITED_ACCOUNT);
-    expect(f.h.spawnInputs[1]!.unavailableAccountIds).not.toContain(LIMITED_ACCOUNT);
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(resumed.runs[0]!.attempts).toHaveLength(1);
+    expect(resumed.state).toBe("needs_decision");
     expect(resumed.runs[0]!.attempts[0]!.launchId).toBe(receipt);
     expect(resumed.worktreeDir).toBe(parked.worktreeDir);
     expect(f.sends).toHaveLength(0);
@@ -134,22 +51,19 @@ test.each(parkedAccountCases.flatMap(item => [false, true].map(pinned => ({ ...i
   }
 });
 
-
 test.each((["claude", "codex"] as const).flatMap(engine => [null, -60_000].map(resetDelay => ({ engine, resetDelay }))))
-("a fresh allowed $engine account resumes after its bounded fallback is exhausted (reset=$resetDelay)", async ({ engine, resetDelay }) => {
+("a fresh allowed $engine account leaves a spent fallback stopped (reset=$resetDelay)", async ({ engine, resetDelay }) => {
   const f = await parkedAccountHarness(engine, "usage_limit", false, resetDelay);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerFallbackRetries = 1;
   savePipelines([lane]);
   await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.stateDetail).toContain("retry exhausted");
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
   f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
   for (let tick = 0; tick < 4; tick++) await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
+  expect(f.h.spawnInputs).toHaveLength(1);
   expect(f.sends).toHaveLength(0);
 });
-
 
 test.each(parkedAccountCases.flatMap(item => (["fresh", "prior", "stale", "future", "exhausted", "credits", "signed-out", "transcript", "other-engine", "fresh-auth-only", "prior-auth", "stale-auth"] as const)
   .map(sample => ({ ...item, sample }))))
@@ -172,7 +86,6 @@ test.each(parkedAccountCases.flatMap(item => (["fresh", "prior", "stale", "futur
       .toBe(sample === "fresh" || kind === "auth_required" && sample === "fresh-auth-only");
   } finally { setAgentRegistryForTests(null); }
 });
-
 
 test.each(parkedAccountCases.flatMap(item => (["pause", "pause-resume", "reply", "stop", "report", "delivery", "closed", "hidden", "deferred-stop", "revoked-during-stop"] as const)
   .map(control => ({ ...item, control }))))

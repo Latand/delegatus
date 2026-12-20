@@ -150,7 +150,7 @@ test("runtime cycle enters active mode only for the exact opt-in flag", async ()
   }
 });
 
-test("the periodic reaper releases a completed conversation's dead structured-host claim", async () => {
+test.each([true, false])("the periodic reaper releases a dead host only after its writer exits, writer alive=%s", async alive => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-dead-structured-owner-"));
   process.env.LLV_STATE_DIR = directory;
   delete process.env.LLV_REAPER_ENABLED;
@@ -187,7 +187,8 @@ test("the periodic reaper releases a completed conversation's dead structured-ho
       activeFlags: [],
     },
     claimEpoch: 5,
-    claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: null })}`,
+    claimOwner: `structured-host:${JSON.stringify(alive ? captureProcessIdentity(process.pid)
+      : { pid: 2_000_000_000, startIdentity: "dead-stage-host" })}`,
     pendingAction: null,
   });
 
@@ -199,7 +200,11 @@ test("the periodic reaper releases a completed conversation's dead structured-ho
     });
 
     expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");
-    expect(registry.readOnlySnapshot().entries[`codex:${sessionId}`]).toMatchObject({
+    expect(registry.readOnlySnapshot().entries[`codex:${sessionId}`]).toMatchObject(alive ? {
+      status: "idle",
+      structuredHost: { writerClaimEpoch: 5 },
+      claimOwner: expect.any(String),
+    } : {
       status: "dead",
       structuredHost: null,
       claimOwner: null,

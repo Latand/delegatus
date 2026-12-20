@@ -18,7 +18,7 @@ import type { RuntimeOperationResult } from "@/lib/runtime/contracts";
 import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { dispatchStructuredControl } from "@/lib/runtime/structuredControls";
 
-import { advanceConversationMigration, drainHeldDeliveries, type HeldDeliveryPort } from "./coordinator";
+import { advanceConversationMigration, drainHeldDeliveries, type HeldDeliveryPort } from "./manualSwitch";
 import { createMigrationDeliveryPort } from "./deliveryPort";
 import { authorizeCodexForkRetry, RegisteredSuccessorProvider } from "./provider";
 import type { SuccessorProviderPort, ViewerConversationId } from "./contracts";

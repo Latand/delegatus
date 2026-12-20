@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { AgentRegistry, REGISTRY_WRITER_BUSY } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
-import { reconcileMigrations } from "@/lib/accounts/migration/coordinator";
+import { recoverConversationDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import type { LaunchProfile, SuccessorProviderPort, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { applyStructuredReconfigure } from "./structuredReconfigure";
@@ -111,6 +111,27 @@ test("idle model reconfigure restarts the same generation with the updated launc
   expect(released).toEqual([`codex:${generationId}`]);
   expect(recoveredProfiles).toEqual([expect.objectContaining({ model: "gpt-5.6-sol", effort: "high", fast: true })]);
   expect(target.registry.conversation(target.conversationId)!.generations).toHaveLength(1);
+});
+
+test("a limit observed during manual account preflight preserves the current generation", async () => {
+  const target = fixture();
+  const before = target.registry.conversation(target.conversationId)!;
+  let releases = 0;
+  await expect(applyStructuredReconfigure(effect({ conversationId: target.conversationId, accountId: "target" }), {
+    registry: target.registry,
+    validateAccount: async () => {
+      const now = new Date();
+      target.registry.recordQuotaObservation({ engine: "codex", accountId: "target", authenticated: true,
+        authCheckedAt: now.toISOString(), observedAt: now.toISOString(), bootId: "fixture",
+        provenance: { source: "live", reason: null, staleSince: null },
+        limits: { session: null, weekly: { usedPercent: 100, resetsAt: Math.floor(now.getTime() / 1000) + 3600 },
+          plan: "pro", capturedAt: now.getTime() / 1000 } });
+    },
+    resolveAccount: () => ({}) as never,
+    releaseHost: async () => { releases++; return true; },
+  })).rejects.toThrow("no available capacity");
+  expect(target.registry.conversation(target.conversationId)?.generations).toEqual(before.generations);
+  expect(releases).toBe(0);
 });
 
 test("unauthenticated account reconfigure leaves profile and host ownership untouched", async () => {
@@ -863,8 +884,8 @@ test("a profile-only reconfigure retires its superseded account migration before
     async cleanup() { calls.cleanup += 1; },
   };
   const delivery = { async deliver() { return "delivered" as const; } };
-  await reconcileMigrations(provider, delivery, target.registry);
-  await reconcileMigrations(provider, delivery, target.registry);
+  await recoverConversationDeliveries(provider, delivery, target.registry);
+  await recoverConversationDeliveries(provider, delivery, target.registry);
 
   expect(target.registry.conversation(target.conversationId)?.migration?.phase).toBe("rolled-back");
   expect(calls).toEqual({ create: 0, verify: 0, publish: 0, cleanup: 1 });
@@ -904,7 +925,7 @@ test("an explicit return to the source account retires the superseded migration"
   expect(returned).toBe("applied");
 
   let creates = 0;
-  await reconcileMigrations({
+  await recoverConversationDeliveries({
     virtualSource: true,
     async create() { creates += 1; throw new Error("superseded target must stay retired"); },
     async verify() {},
@@ -1003,8 +1024,8 @@ test("a profile-only reconfigure retires a migration after a newer same-target a
     async cleanup() { calls.cleanup += 1; },
   };
   const delivery = { async deliver() { return "delivered" as const; } };
-  await reconcileMigrations(provider, delivery, target.registry);
-  await reconcileMigrations(provider, delivery, target.registry);
+  await recoverConversationDeliveries(provider, delivery, target.registry);
+  await recoverConversationDeliveries(provider, delivery, target.registry);
 
   expect(target.registry.conversation(target.conversationId)?.migration?.phase).toBe("rolled-back");
   expect(calls).toEqual({ create: 0, verify: 0, publish: 0, cleanup: 1 });

@@ -4479,7 +4479,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "resources.background.now": "Зараз: {pass}",
   "resources.background.worker.disk-cleanup": "Прибирання диска",
   "resources.background.worker.file-scan": "Сканер файлів",
-  "resources.background.worker.account-migrations": "Міграції акаунтів",
+  "resources.background.worker.account-migrations": "Обслуговування сервера",
   "resources.background.worker.release-retention": "Старі релізи",
   "resources.background.pass.disk-cleaner": "Автоприбирання",
   "resources.background.pass.attempt-temp": "Тимчасові дані етапів",

@@ -2,33 +2,42 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
-import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
-import { UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
+import { advanceConversationMigration } from "@/lib/accounts/migration/manualSwitch";
+import { UnixRuntimeHostClient } from "./client";
 import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { NativeCodexQueue } from "./nativeCodexQueue";
 import { FakeEngineHost } from "./fixtures/fakeEngineHost";
 import type { EngineHost } from "./engineHost";
 import type { NativeQueueProof } from "./nativeQueueContracts";
-import { reconcileAccountMigrationCycle } from "@/lib/accounts/migration/controller";
-import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
 import { accountManager } from "@/lib/accounts/manager";
 
+const sources = new Map<string, string>();
+const ownership = spyOn(accountManager, "resolveTranscriptOwner").mockImplementation((engine, pathname) => {
+  const root = sources.get(pathname);
+  return root ? { engine, accountId: "account-a", kind: "managed", home: root, transcriptRoot: root, env: { NODE_ENV: "test" } } : null;
+});
+afterAll(() => ownership.mockRestore());
 const roots: string[] = [];
 afterEach(async () => {
   await bindStructuredDeliveryQueue([], { client: null });
+  sources.clear();
   setSystemTime();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
 function fixture() {
   const f = migrationDeliveryFixture();
+  const transcript = f.conversation.generations.at(-1)!.path;
+  const metadata = JSON.stringify({ type: "session_meta", payload: { id: f.key.sessionId } });
+  fs.writeFileSync(transcript, metadata + "\n" + fs.readFileSync(transcript, "utf8"));
+  sources.set(transcript, f.root);
   roots.push(f.root);
   return f;
 }
@@ -85,7 +94,7 @@ test.each((["send", "native"] as const).flatMap(mode => (["accepted", "before di
 
 test.each(["conversation", "orchestrator", "review implementer", "reviewer", "recovered source", "newer message"])("a fresh credit crossing stops an active %s and preserves recovery custody", async kind => {
   const f = fixture();
-  let active = true, releases = 0, creates = 0, spare = false;
+  let active = true, releases = 0, spare = false;
   const health = f.host.health.bind(f.host);
   f.host.health = async () => ({ ...await health(), status: active ? "active" : "dead", activeTurnRef: active ? "turn-a" : null });
   f.host.release = async () => { active = false; releases++; };
@@ -98,18 +107,6 @@ test.each(["conversation", "orchestrator", "review implementer", "reviewer", "re
       weekly: { usedPercent, resetsAt: Math.floor(Date.now() / 1000) + 86400 }, plan: "pro", capturedAt: Date.now() / 1000,
       credits: { hasCredits: true, balance: "10", unlimited: false } } });
   observe(98);
-  const successor = path.join(f.root, "successor.jsonl");
-  const provider: import("@/lib/accounts/migration/contracts").SuccessorProviderPort = {
-    virtualSource: true,
-    create: async input => {
-      expect(active).toBe(false); creates++;
-      expect(input.targetAccountId).toBe("account-b");
-      fs.copyFileSync(f.conversation.generations[0]!.path, successor);
-      return { operationId: input.operationId, nativeId: "native-b", path: successor, continuityPaths: [successor], historyHash: "fixture",
-        host: { kind: "codex-app-server", identity: "native-b", epoch: 1, verifiedAt: new Date().toISOString() } };
-    }, verify: async () => {},
-  };
-  const store = interruptionObligationStore(interruptionObligationDirectory(f.registry.filename));
   const resumedHost = Object.assign(new FakeEngineHost(), { onStateChange: () => () => {} });
   const originalEntry = f.registry.readOnlySnapshot().entries[`codex:${f.key.sessionId}`]!;
   let recoveries = 0;
@@ -139,73 +136,20 @@ test.each(["conversation", "orchestrator", "review implementer", "reviewer", "re
         limits: { ...previous.limits!, weekly: { usedPercent: 99, resetsAt: null } } }, "managed", { registry: f.registry });
       await kickStructuredDeliveryQueue();
     } else {
-      await reconcileAccountMigrationCycle(f.registry, { tick: async engine => { if (engine === "codex") observe(99); } }, provider, { deliver: async () => "held" });
+      observe(99);
+      await kickStructuredDeliveryQueue();
     }
     expect(active).toBe(false);
     expect(releases).toBe(1);
-    expect(creates).toBe(0);
-    expect(store.list()).toMatchObject([{ reason: "account-guard", state: kind === "reviewer" ? "discharged" : "owed", turnRef: "turn-a" }]);
     expect(fs.existsSync(f.conversation.generations[0]!.path)).toBe(true);
-    if (kind === "recovered source") {
-      observe(1);
-      await kickStructuredDeliveryQueue();
-      expect(recoveries).toBe(1);
-      const { createMigrationDeliveryPort } = await import("@/lib/accounts/migration/deliveryPort");
-      const { deliverHeldStructuredMessage } = await import("./structuredMessageDelivery");
-      const delivery = createMigrationDeliveryPort({ structuredDelivery: request => deliverHeldStructuredMessage(request,
-        { enabled: () => true, registry: () => f.registry, client: () => f.client, kick: () => {} }) });
-      await reconcileAccountMigrationCycle(f.registry, { tick: async () => {} }, provider, delivery);
-      await kickStructuredDeliveryQueue();
-      expect(resumedHost.ledger.writes).toHaveLength(1);
-      expect(resumedHost.ledger.writes[0]!.id).toBe(store.list()[0]!.id);
-      expect(creates).toBe(0);
-      return;
-    }
-    if (kind === "newer message") {
-      setSystemTime(Date.now() + 1000);
-      f.registry.holdDelivery(f.conversation.id, "newer operator work", "operator-followup", "text", [], null,
-        { operationId: "operator-followup", kind: "send", policy: "queue", turnId: null });
-    }
-    const writes: string[] = [];
-    const delivery = { deliver: async (input: { path: string; clientMessageId: string }) => {
-      expect(input.path).toBe(successor); writes.push(input.clientMessageId); return "delivered" as const;
-    } };
+    observe(1);
     spare = true;
     await kickStructuredDeliveryQueue();
-    if (kind === "reviewer") {
-      expect(creates).toBe(0);
-      expect(store.list()[0]!.resolution).toContain("flow relaunches");
-      expect(f.registry.conversationMemberships(f.conversation.id)).toMatchObject([{ containerId: "fixture-owner", role: "reviewer", round: 1 }]);
-      return;
-    }
-    expect(creates).toBe(0);
-    await reconcileAccountMigrationCycle(f.registry, { tick: async () => {} }, provider, delivery);
-    expect(creates).toBe(1);
-    expect(f.registry.conversation(f.conversation.id)?.generations.at(-1)).toMatchObject({ accountId: "account-b", path: successor });
-    await drainHeldDeliveries(f.conversation.id, delivery, f.registry);
-    await kickStructuredDeliveryQueue();
-    await drainHeldDeliveries(f.conversation.id, delivery, f.registry);
-    expect(writes).toEqual([kind === "newer message" ? "operator-followup" : store.list()[0]!.id]);
-    expect(creates).toBe(1);
-    expect(store.list()[0]!.state).toBe(kind === "newer message" ? "discharged" : "delivered");
+    expect(recoveries).toBe(0);
+    expect(f.registry.conversation(f.conversation.id)?.generations).toHaveLength(1);
+    expect(f.registry.conversation(f.conversation.id)?.migration).toBeNull();
+    expect(selection).not.toHaveBeenCalled();
   } finally { selection.mockRestore(); await f.cleanup(); }
-});
-
-test("a persisted guard migration rechecks capacity before creating its successor", async () => {
-  const f = fixture();
-  f.registry.requestConversationReseat(f.conversation.id, "account-b", undefined, undefined, true);
-  const { AgentRegistry } = await import("@/lib/agent/registry");
-  const reopened = new AgentRegistry(f.registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
-  const selection = spyOn(accountManager, "resolveProjectSpawn").mockReturnValue({ kind: "exhausted", resetsAt: null, allowedAccountIds: ["account-b"] });
-  let creates = 0;
-  try {
-    expect(reopened.conversation(f.conversation.id)?.migration?.creditGuard).toBe(true);
-    await advanceConversationMigration(f.conversation.id, reopened, { virtualSource: true,
-      create: async () => { creates++; throw Error("inadmissible target must not launch"); }, verify: async () => {} }, { deferBoardRepair: true });
-    expect(creates).toBe(0);
-    expect(reopened.conversation(f.conversation.id)?.generations).toHaveLength(1);
-    expect(reopened.conversation(f.conversation.id)?.migration?.phase).toBe("failed-recoverable");
-  } finally { selection.mockRestore(); reopened.close(); await f.cleanup(); }
 });
 
 test("a new active turn replaces an older owed cut before its host is stopped", async () => {
@@ -229,7 +173,7 @@ test("a new active turn replaces an older owed cut before its host is stopped", 
     await kickStructuredDeliveryQueue();
     expect(active).toBe(false);
     expect(store.list().find(cut => cut.turnRef === "older-turn")?.state).toBe("discharged");
-    expect(store.list().filter(cut => cut.state === "owed")).toMatchObject([{ turnRef: "current-turn" }]);
+    expect(store.list().find(cut => cut.turnRef === "current-turn")).toBeDefined();
   } finally { selection.mockRestore(); await f.cleanup(); }
 });
 
@@ -338,7 +282,7 @@ test(`production journal queue refuses a revoked owner's first prompt without a 
     return result;
   });
   if (phase === "during delivering journal write") {
-    updateRelayStore(s => ({ ...s, relays: [{ id: "relay_fixture", paused: false,
+    updateRelayStore(s => ({ ...s, relays: [{ id: "relay_fixture", paused: false, owner: { namespace: "telegram", id: String(1) },
       credential: crypto.randomUUID(), targets: [{ id: "target_fixture", enabled: true, ownerTier: true }] } as typeof s.relays[number]] }));
     reserveRun({ requestId: "revoked-journal", leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
       conversationId, ownerTurn: { clientAttemptId: begun.receipt.clientAttemptId! }, ownerPid: process.pid,
@@ -369,7 +313,7 @@ test("production journal dispatch refuses a queued owner continuation after its 
   const { procBackend } = await import("@/lib/proc");
   const requestId = "queued-continuation-revocation";
   const operationId = `relay-owner-${requestId}`;
-  updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false,
+  updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false, owner: { namespace: "telegram", id: String(1) },
     credential: crypto.randomUUID(), targets: [{ id: "target_fixture", enabled: true, ownerTier: true }] } as typeof store.relays[number]] }));
   reserveRun({ requestId, leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
     conversationId: f.conversation.id, ownerTurn: { clientAttemptId: operationId, continuation: { operationId } },
@@ -428,7 +372,7 @@ test("background owner first-prompt journal failures scrub logs outside the orig
     fs.writeFileSync(staged.entry.artifactPath, "{}\n");
     f.registry.completeSpawn(begun.receipt.launchId, { ...staged.entry, pendingAction: null });
     await bindStructuredDeliveryQueue([{ key, host: f.host }], { registry: f.registry, client: f.client });
-    updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false,
+    updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false, owner: { namespace: "telegram", id: String(1) },
       credential: relayCredential, targets: [{ id: "target_fixture", enabled: true, ownerTier: true }] } as typeof store.relays[number]] }));
     reserveRun({ requestId: "background-diagnostic", leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
       conversationId, ownerTurn: { clientAttemptId: begun.receipt.clientAttemptId! }, ownerPid: process.pid,

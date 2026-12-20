@@ -1,5 +1,10 @@
 # Provider-cut recovery: the cut a stage still owes
 
+The usage-limit recovery rules below are historical. Since the December 15,
+2026 decision, a usage limit stops work until the operator asks to continue.
+See [accounts and roles](../guide/accounts-and-roles.md). Other provider
+interruptions retain their recovery rules.
+
 Status: design for PR #2537 (lane d2d49fe8, branch of lane 499d73d9), revision
 3 of 2026-10-08. The controller approved the chain rule. Revision 2 added the
 parked retry and the zero-time successor after the critique of revision 1;

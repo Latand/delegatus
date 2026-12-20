@@ -5,7 +5,7 @@ import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:tes
 
 import type { ProviderReceipt } from "@/lib/accounts/migration/contracts";
 
-import { AgentRegistry, MIGRATION_STOP_SLICE_ROWS, type RegistryFile } from "./registry";
+import { AgentRegistry, MIGRATION_STOP_SLICE_ROWS } from "./registry";
 import {
   buildMigrationStopFixture,
   MIGRATION_STOP_SOURCE,
@@ -14,14 +14,11 @@ import {
 } from "./registry.migrationStop.fixture";
 
 /*
- * The table of orderings for the decision a send takes
- * (docs/design/viewer-stalls-root-cause.md, section 12.10). A send to a
- * conversation that is not on the account its engine is routed to follows
- * routing, unless the opt-out that stands for the conversation names that
- * account. One opt-out stands: the newest decision, written on the row already
- * or still on its way from the sweep of a stop.
+ * Stops can leave a sweep in progress on upgrade. A delivery always belongs
+ * to its conversation's current generation, even when engine routing differs.
+ * Only an explicit move can change that generation.
  *
- * A row is a sequence of decisions: stops, manual and automatic migrations,
+ * A row is a sequence of decisions: stops, manual moves and refused automatic requests,
  * routing changes, conversations that start or move to another account, sends
  * and reseats. Each row names what a send then answers for a fixed cast of
  * conversations. The row is run once with every sweep finished inside its
@@ -121,15 +118,13 @@ const ORDERING_CAST = {
 type CastName = keyof typeof ORDERING_CAST;
 
 type OrderingStep =
-  /** Stops the intent a `migrate` or `send` step named; `"fixture"` is the fixture's own. */
+  /** Stops the intent a `migrate` or `reseat` step named; `"fixture"` is the fixture's own. */
   | { stop: string }
   | { migrate: string; target: string; origin?: "manual" | "auto"; scope?: "active" | "all" }
   | { route: string }
   /** A conversation that starts on the source account. */
   | { start: string }
-  /** A send before the end of the row; `names` the intent of the migration it starts. */
-  | { send: CastName; names: string }
-  | { reseat: CastName; target: string }
+  | { reseat: CastName; target: string; names?: string }
   | { rollBack: CastName }
   /** A reseat carried through: the conversation runs on `target` from here on. */
   | { move: CastName; target: string };
@@ -137,8 +132,6 @@ type OrderingStep =
 interface OrderingRow {
   name: string;
   steps: OrderingStep[];
-  /** The account each conversation is asked to move to by the send that ends the row; absent means none. */
-  sent: Record<string, string>;
 }
 
 const STOPPED = MIGRATION_STOP_TARGET;
@@ -149,104 +142,84 @@ const orderingRows: OrderingRow[] = [
   {
     name: "a stop, with routing left on the stopped target",
     steps: [stopFixture, { start: "after" }],
-    sent: { after: STOPPED },
   },
   {
     name: "a stop, then routing moved to another account",
     steps: [stopFixture, { route: LATER_TARGET }],
-    sent: { plain: LATER_TARGET, early: LATER_TARGET, onStopped: LATER_TARGET },
   },
   {
     name: "a stop, routing moved away and back",
     steps: [stopFixture, { route: LATER_TARGET }, { route: STOPPED }],
-    sent: {},
   },
   {
     name: "a stop of each of two targets, with routing left on the second",
     steps: [stopFixture, migrateActiveToLater, { start: "between" }, { stop: "later" }],
-    sent: {},
   },
   {
     name: "a stop of each of two targets, then routing set back to the first",
     steps: [stopFixture, migrateActiveToLater, { start: "between" }, { stop: "later" }, { route: STOPPED }],
-    sent: { plain: STOPPED, early: STOPPED, between: STOPPED },
   },
   {
     name: "a stop of each of two targets, the second migration having enrolled every conversation, then routing set back to the first",
     steps: [stopFixture, { migrate: "later", target: LATER_TARGET, scope: "all" }, { stop: "later" }, { route: STOPPED }],
-    sent: { plain: STOPPED, early: STOPPED },
   },
   {
     name: "a stop of each of two targets, then a conversation moved onto the first, with routing left on the second",
     steps: [stopFixture, migrateActiveToLater, { stop: "later" }, { move: "plain", target: STOPPED }],
-    sent: {},
   },
   {
     name: "a stop of each of two targets, then a conversation moved onto the second and routing set back to the first",
     steps: [stopFixture, migrateActiveToLater, { stop: "later" }, { move: "plain", target: LATER_TARGET }, { route: STOPPED }],
-    sent: { plain: STOPPED, early: STOPPED },
   },
   {
     name: "a stop of each of two targets, routing set back to the first and then on to the second again",
     steps: [stopFixture, migrateActiveToLater, { stop: "later" }, { route: STOPPED }, { route: LATER_TARGET }],
-    sent: {},
   },
   {
     name: "a manual migration back to the stopped target, stopped in its turn",
     steps: [stopFixture, { migrate: "again", target: STOPPED, scope: "active" }, { start: "between" }, { stop: "again" }],
-    sent: {},
   },
   {
     name: "the first target stopped again after the second, then routing set to the second",
     steps: [stopFixture, migrateActiveToLater, { stop: "later" },
       { migrate: "again", target: STOPPED, scope: "active" }, { start: "between" }, { stop: "again" }, { route: LATER_TARGET }],
-    sent: { plain: LATER_TARGET, early: LATER_TARGET, between: LATER_TARGET },
   },
   {
     name: "a manual migration back to the stopped target that enrols no inactive conversation",
     steps: [stopFixture, { migrate: "again", target: STOPPED, scope: "active" }],
-    sent: { plain: STOPPED, early: STOPPED, onLater: STOPPED },
   },
   {
-    name: "an automatic migration back to the stopped target",
+    name: "a refused automatic migration back to the stopped target",
     steps: [stopFixture, { migrate: "auto", target: STOPPED, origin: "auto", scope: "all" }],
-    sent: {},
   },
   {
-    name: "an automatic migration to the first target after a stop of the second",
+    name: "a refused automatic migration to the first target after a stop of the second",
     steps: [stopFixture, migrateActiveToLater, { start: "between" }, { stop: "later" },
       { migrate: "auto", target: STOPPED, origin: "auto", scope: "all" }],
-    sent: { plain: STOPPED, early: STOPPED, between: STOPPED },
   },
   {
     name: "the same intent stopped again after routing moved on, and routing set back",
     steps: [stopFixture, { route: LATER_TARGET }, stopFixture, { route: STOPPED }],
-    sent: {},
   },
   {
     name: "the same intent stopped again while routing stays on its target",
     steps: [stopFixture, { start: "between" }, stopFixture],
-    sent: {},
   },
   {
-    name: "a send that follows routing to a second account, a stop of the migration it started, and routing set back",
-    steps: [stopFixture, { route: LATER_TARGET }, { send: "plain", names: "lazy" }, { start: "between" }, { stop: "lazy" }, { route: STOPPED }],
-    sent: { plain: STOPPED, early: STOPPED, between: STOPPED },
+    name: "a stopped manual reseat to a second account followed by a routing reset",
+    steps: [stopFixture, { route: LATER_TARGET }, { reseat: "plain", target: LATER_TARGET, names: "manual" }, { start: "between" }, { stop: "manual" }, { route: STOPPED }],
   },
   {
     name: "a reseat onto the stopped target rolled back at once",
     steps: [stopFixture, { reseat: "plain", target: STOPPED }, { rollBack: "plain" }],
-    sent: {},
   },
   {
     name: "a reseat onto the stopped target rolled back after routing moved on, and routing set back",
     steps: [stopFixture, { reseat: "plain", target: STOPPED }, { route: LATER_TARGET }, { rollBack: "plain" }, { route: STOPPED }],
-    sent: { plain: STOPPED },
   },
   {
     name: "a reseat onto the stopped target rolled back at once, a stop of a second target, and routing set back",
     steps: [stopFixture, { reseat: "plain", target: STOPPED }, { rollBack: "plain" }, migrateActiveToLater, { stop: "later" }, { route: STOPPED }],
-    sent: { plain: STOPPED, early: STOPPED },
   },
 ];
 
@@ -301,12 +274,8 @@ const successorReceipt = (operationId: string, name: string): ProviderReceipt =>
   host: { kind: "codex-app-server", identity: `${name}-host`, epoch: 1, verifiedAt: "2030-01-01T00:00:00.000Z" },
 });
 
-const activeMigrationTarget = (conversation: { migration: RegistryFile["conversations"][string]["migration"] }) =>
-  conversation.migration && conversation.migration.phase !== "committed" && conversation.migration.phase !== "rolled-back"
-    ? conversation.migration.targetId : null;
-
 /** One run of a row: the answers of the send that ends it, and what every conversation is left with once every sweep has finished. */
-async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: SweepPlan): Promise<{ sent: Record<string, string>; rows: string }> {
+async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: SweepPlan): Promise<string> {
   const fixture = fixtureCopy(orderingsTemplate);
   let registry = open(fixture);
   const intents = new Map([["fixture", fixture.intentId]]);
@@ -338,20 +307,24 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
         else expect((await registry.stopMigrationIntent(id)).acquired).toBe(true);
         stopped.push(id);
       } else if ("migrate" in decision) {
-        intents.set(decision.migrate, registry.commitMigrationIntent({
+        const commit = () => registry.commitMigrationIntent({
           engine: "codex", targetId: decision.target, origin: decision.origin ?? "manual", requestId: `ordering-${decision.migrate}`,
           expectedRevision: registry.engineRouting("codex").revision, scope: decision.scope ?? "all",
-        }).id);
+        });
+        if (decision.origin === "auto") {
+          const route = registry.engineRouting("codex");
+          expect(commit).toThrow("Automatic account migration has retired");
+          expect(registry.engineRouting("codex")).toEqual(route);
+        } else intents.set(decision.migrate, commit().id);
       } else if ("route" in decision) {
         registry.setEngineRouting("codex", decision.route);
       } else if ("start" in decision) {
         const pathname = `/sessions/started-${decision.start}.jsonl`;
         registry.ensureConversation("codex", pathname, MIGRATION_STOP_SOURCE);
         started.set(decision.start, pathname);
-      } else if ("send" in decision) {
-        intents.set(decision.names, registry.requestConversationMigrationToActiveAccount(cast(decision.send)).migration!.intentId);
       } else if ("reseat" in decision) {
-        registry.requestConversationReseat(cast(decision.reseat), decision.target);
+        const requested = registry.requestConversationReseat(cast(decision.reseat), decision.target);
+        if (decision.names) intents.set(decision.names, requested.migration!.intentId);
       } else if ("rollBack" in decision) {
         registry.rollbackConversationMigration(cast(decision.rollBack));
       } else {
@@ -370,10 +343,15 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
     }
 
     step();
-    const sent: Record<string, string> = {};
     for (const name of [...Object.keys(ORDERING_CAST), ...started.keys()]) {
-      const target = activeMigrationTarget(registry.requestConversationMigrationToActiveAccount(cast(name)));
-      if (target) sent[name] = target;
+      const id = cast(name);
+      const current = registry.conversation(id)!.generations.at(-1)!;
+      const moved = row.steps.find(decision => "move" in decision && decision.move === name);
+      const initial = name === "onLater" ? LATER_TARGET : name === "onStopped" ? STOPPED : MIGRATION_STOP_SOURCE;
+      expect(current.accountId).toBe(moved && "move" in moved ? moved.target : initial);
+      const delivery = registry.holdDelivery(id, "continue", "ordering-" + name);
+      expect(delivery).toMatchObject({ state: "assigned", generationId: current.id, fencedBy: null });
+      expect(registry.conversation(id)!.generations.at(-1)).toEqual(current);
     }
 
     const left = [...new Set(stopped)].filter(id => registry.readOnlySnapshot().migrationIntents[id]!.stopSweep);
@@ -390,7 +368,7 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
       return [conversation.generations[0]!.path, optOut?.targetId ?? null, optOut?.updatedAt ?? null,
         conversation.migration?.targetId ?? null, conversation.migration?.phase ?? null];
     }).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
-    return { sent, rows: JSON.stringify(rows, null, 1) };
+    return JSON.stringify(rows);
   } finally {
     registry.close();
   }
@@ -431,14 +409,9 @@ export function declareOrderingTests(clocks: readonly OrderingClock[], partition
       const plans = clockName === "running forward" ? every.slice(1) : every.filter(unstartedReopened);
       test(`after ${row.name}, a send answers as it does with every sweep finished (${plans.length + 1} runs, clock ${clockName})`, async () => {
         const whole = await runOrdering(row, clockName, every[0]!);
-        expect(whole.sent).toEqual(row.sent);
-        const differing: Array<{ plan: SweepPlan; sent?: Record<string, string>; rows?: string }> = [];
+        const differing: SweepPlan[] = [];
         for (const plan of plans) {
-          const run = await runOrdering(row, clockName, plan);
-          const sentDiffers = JSON.stringify(run.sent) !== JSON.stringify(whole.sent);
-          if (sentDiffers || run.rows !== whole.rows) {
-            differing.push({ plan, ...(sentDiffers ? { sent: run.sent } : {}), ...(run.rows !== whole.rows ? { rows: "differ from the rows of the run with every sweep finished" } : {}) });
-          }
+          if (await runOrdering(row, clockName, plan) !== whole) differing.push(plan);
         }
         expect(differing).toEqual([]);
       }, ORDERING_ROW_TIMEOUT_MS);

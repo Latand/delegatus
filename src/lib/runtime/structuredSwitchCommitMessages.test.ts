@@ -5,8 +5,8 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
-import { registerAccountMigrationTick, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
-import { advanceConversationMigration, drainHeldDeliveries, reconcileMigrations, type HeldDeliveryPort } from "@/lib/accounts/migration/coordinator";
+import { registerDeliveryRecoveryTick, requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
+import { advanceConversationMigration, recoverConversationDeliveries, type HeldDeliveryPort } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type HeldDelivery, type HeldDeliveryCommandInput, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry, compareDeliveryAdmission, type RegistryConversation, type RegistryFile } from "@/lib/agent/registry";
 import type { SessionKey } from "@/lib/agent/sessionKey";
@@ -184,9 +184,9 @@ const snapshotOf = (fixture: Switch, id: string) => structuredClone(fixture.regi
 type MutableRegistry = { mutate<T>(fn: (file: RegistryFile) => T): T };
 const mutate = <T>(registry: AgentRegistry, fn: (file: RegistryFile) => T): T => (registry as unknown as MutableRegistry).mutate(fn);
 
-/** The migration tick: one ordinary `reconcileMigrations` pass. */
+/** The migration tick: one ordinary `recoverConversationDeliveries` pass. */
 async function migrationTick(fixture: Switch, port: HeldDeliveryPort): Promise<void> {
-  await reconcileMigrations(successorProvider(path.join(sandbox, "tick-never.jsonl")), port, fixture.registry, {
+  await recoverConversationDeliveries(successorProvider(path.join(sandbox, "tick-never.jsonl")), port, fixture.registry, {
     remapBoardPaths: (project) => boardFor(project),
     transferBoardPathPlacements: () => {},
   });
@@ -524,7 +524,7 @@ test("a tick requested from inside a send's actuation section does not let the m
   const base = journalClient(fixture, journal);
   let later: HeldDelivery | null = null;
   let ticks = 0;
-  const unregister = registerAccountMigrationTick(() => {
+  const unregister = registerDeliveryRecoveryTick(() => {
     ticks += 1;
     return migrationTick(fixture, journalPort(journal));
   });
@@ -535,7 +535,7 @@ test("a tick requested from inside a send's actuation section does not let the m
       ...base,
       command: async (command: Parameters<RuntimeJournal["executeOperation"]>[0]) => {
         later = send(fixture.registry, fixture.id, "admitted while the first is handed over", "inside-later");
-        requestAccountMigrationTick();
+        requestDeliveryRecoveryTick();
         await new Promise((resolve) => setTimeout(resolve, 60));
         return journal.executeOperation(command);
       },

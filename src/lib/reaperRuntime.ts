@@ -495,6 +495,11 @@ export async function terminalizeStaleUndeliverableHeldDeliveries(
   const index = migrationHygieneIndex(snapshot);
   for (const intent of Object.values(snapshot.migrationIntents)) {
     const owned = index.ownedBy(intent.id);
+    if (intent.state === "draining" && (intent.origin === "auto" || owned.some(owner => owner.migration?.creditGuard))) {
+      await registry.stopMigrationIntent(intent.id, { expectedRevision: intent.revision,
+        reason: "Automatic switching has retired. Select an account explicitly to continue." });
+      continue;
+    }
     const ids = index.unsettledDeliveryIds(new Set(owned.map((conversation) => conversation.id)));
     /* A rolled-back migration owns only deliveries whose latest admission was
        inside its drain window (#972). A resend can reuse an older reservation,
@@ -602,9 +607,16 @@ async function reconcilePagedDeliveryHygiene(registry: AgentRegistry, now: numbe
     const intent = registry.reaperIntent(id);
     if (!intent) continue;
     if (intent.state === "stopped" && intent.stopSweep) await registry.reaperContinueMigrationStop(id);
+    let retired = intent.origin === "auto";
     let progress = migrationIntentLastProgressAt({ conversations: {} }, intent);
     for (const conversation of registry.reaperMigrationConversations(id)) {
+      retired ||= conversation.migration?.creditGuard === true;
       progress = Math.max(progress, migrationIntentLastProgressAt({ conversations: { [conversation.id]: conversation } }, intent));
+    }
+    if (intent.state === "draining" && retired) {
+      await registry.reaperStopMigrationIntent(id, intent.revision,
+        "Automatic switching has retired. Select an account explicitly to continue.", () => true);
+      continue;
     }
     const stale = progress > now || now - progress >= MIGRATION_INTENT_PROGRESS_TIMEOUT_MS;
     if (intent.state === "draining" && stale) {

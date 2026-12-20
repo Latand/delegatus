@@ -20,6 +20,8 @@ for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR",
   fs.mkdirSync(process.env[key]!, { recursive: true });
 }
 
+const { handleMcpHttpRequest, setMcpHttpDependenciesForTests } = await import("./http");
+const { preflightCodexSource } = await import("@/lib/accounts/migration/provider");
 const { viewerMcpBindings, productionViewerControlDependencies } = await import("./bindings");
 const { createMcpToolService, SqliteMcpReceiptStore } = await import("./server");
 const { runtimeHostClient } = await import("@/lib/runtime/client");
@@ -50,6 +52,7 @@ function migrationFixture(name: string, options: { engine?: "claude" | "codex"; 
   const id = begun.receipt.conversationId;
   const nativeId = crypto.randomUUID();
   const transcript = path.join(root, `${nativeId}.jsonl`);
+  fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { id: nativeId } }) + "\n", { mode: 0o600 });
   registry.settleSpawn(begun.receipt.launchId, {
     key: { engine, sessionId: nativeId }, artifactPath: transcript, cwd: root,
     accountId: "account-a", status: "live", host: null,
@@ -82,6 +85,11 @@ function migrationFixture(name: string, options: { engine?: "claude" | "codex"; 
     dispatchControl: request => {
       actors.push(request.actor);
       return dispatchStructuredControl(request, { registry, client: options.missingHost ? null : runtime,
+        preflightSource: (generation, _accounts, assertCurrent) => preflightCodexSource(generation, {
+          resolveTranscriptOwner: (_, pathname) => pathname === transcript ? {
+            engine, accountId: "account-a", home: root, transcriptRoot: root, kind: "managed", env: { NODE_ENV: "test" },
+          } : null,
+        }, assertCurrent),
         enabled: () => true, kick: () => {}, accountExists: (candidate, account) => candidate === engine && ["account-a", "account-b", "default"].includes(account),
       });
     },
@@ -89,6 +97,7 @@ function migrationFixture(name: string, options: { engine?: "claude" | "codex"; 
   let requests = 0;
   const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
     expect(request.headers.get("authorization")).toBe("Bearer fixture-viewer-control");
+    if (new URL(request.url).pathname === "/api/mcp") return handleMcpHttpRequest(new NextRequest(request));
     requests++;
     return handler(new NextRequest(request), { params: Promise.resolve({ conversationId: decodeURIComponent(new URL(request.url).pathname.split("/")[3]!) }) });
   } });
@@ -115,9 +124,9 @@ test.each(["reseat", "select-account"])("Claude %s crosses MCP stdio and Viewer 
   const f = migrationFixture(`claude-${action}`, { engine: "claude" });
   const target = action === "reseat" ? "default" : "account-b";
   const now = new Date().toISOString();
-  f.registry.recordQuotaEvaluation({ engine: "claude", observations: [{ engine: "claude", accountId: "default",
+  f.registry.recordQuotaObservations([{ engine: "claude", accountId: "default",
     authenticated: true, authCheckedAt: now, limits: { session: { usedPercent: 5, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.now() },
-    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }], signature: null, bootId: "fixture", now, minimumGapMs: 0 });
+    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }]);
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
     typeof entry[1] === "string" && !/^(LLV_|DELEGATUS_|NEXT_PUBLIC_)/.test(entry[0])));
   Object.assign(env, {
@@ -132,6 +141,10 @@ test.each(["reseat", "select-account"])("Claude %s crosses MCP stdio and Viewer 
   const client = new Client({ name: "claude-migration-fixture", version: "1.0.0" });
   // Resolve the capability at the Viewer boundary as the real control API does.
   setCallerConversationResolverForTests(digest => f.registry.conversationIdForSpawnCapabilityDigest(digest));
+  setMcpHttpDependenciesForTests({
+    service: async () => f.service,
+    conversationForCapability: value => f.registry.conversationIdForSpawnCapabilityDigest(crypto.createHash("sha256").update(value).digest("hex")),
+  });
   let selected = "account-a";
   const order: string[] = [];
   const host = new FakeEngineHost();
@@ -176,6 +189,7 @@ test.each(["reseat", "select-account"])("Claude %s crosses MCP stdio and Viewer 
     await client.close();
     await transport.close();
     await reapFixtureChildren();
+    setMcpHttpDependenciesForTests(null);
     setCallerConversationResolverForTests(null);
     f.close();
   }
@@ -251,9 +265,9 @@ test("MCP select-account defaults an unspecified Codex speed to false", async ()
 test("account-less reseat retains quota selection through HTTP and passes its receipt identity to the journal", async () => {
   const f = migrationFixture("automatic");
   const now = new Date().toISOString();
-  f.registry.recordQuotaEvaluation({ engine: "codex", observations: [{ engine: "codex", accountId: "default",
+  f.registry.recordQuotaObservations([{ engine: "codex", accountId: "default",
     authenticated: true, authCheckedAt: now, limits: { session: { usedPercent: 5, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.now() },
-    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }], signature: null, bootId: "fixture", now, minimumGapMs: 0 });
+    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }]);
   try {
     const result = await f.service.callTool("conversation_migration", { clientRequestId: "automatic", conversationId: f.id, action: "reseat" });
     expect(result).toMatchObject({ ok: true, reseat: "intended", targetId: "default", receipt: { status: "queued" } });
@@ -321,7 +335,7 @@ test("bounded read exposes late receipts and actual host activity without queue 
   const f = migrationFixture("read");
   const host = new FakeEngineHost();
   const health = await host.health();
-  host.health = async () => ({ ...health, status: "active", activeTurnRef: "running-turn", diagnostics: { executable: "withheld-provider-detail" } } as never);
+  host.health = async () => ({ ...health, sessionKey: f.registry.conversation(f.id)!.generations.at(-1)!.id, status: "active", activeTurnRef: "running-turn", diagnostics: { executable: "withheld-provider-detail" } } as never);
   const reads: string[] = [];
   const get = createConversationMigrationGET({ registry: () => f.registry, host: () => host, client: () => ({ ...f.runtime,
     operationStatus: async (id: string) => { reads.push(id); return f.journal.operationResult(id); },

@@ -1,3 +1,4 @@
+import { deliverUsageLimits } from "./usageLimit";
 import { LEGATUS_ACCESS_CHANGED, refuseTickLegatusAgenda, resumeAfterLegatusTick } from "./legatusRelay";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -51,7 +52,7 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
 import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -74,7 +75,7 @@ import type { ProposalIssue } from "./githubEvidence";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { recordedProjectRemote, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
-import { appendSeatTickRecord, readSeatTickAlarmRecords, readSeatTickRecords, SEAT_TICK_RUN_HISTORY } from "./journalStore";
+import { appendSeatTickRecord, readSeatTickAlarmRecords, SEAT_TICK_RUN_HISTORY } from "./journalStore";
 import { SeatTickPendingJournal } from "./seatTickPendingJournal";
 import { redactBounded, redactMonitorText } from "./redact";
 import { seatMcpHealth, type SeatMcpHealth } from "./seatMcpHealth";
@@ -1521,15 +1522,8 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
   return guardedSeatTickPort(new SeatTickAccounting(filename, project), "accounting");
 }
 
-/** The quota path's rotation port. This controller already loads the seat
- * command module lazily; the quota module, which the runtime delivery
- * controller imports, must not reference it at all. */
-const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
-  (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
-const reconcileQuotaPendingRotation = async (project: string, admission?: Pick<import("@/lib/orchestrator/seatCommand").SeatLaunchAdmission, "replacementHold">) =>
-  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project, undefined, admission);
 const SEAT_QUOTA_CARD = "seat-quota-recovery";
-const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
+const SEAT_QUOTA_WAIT = "Orchestrator stopped at its usage limit.";
 
 /** Each check owns its deadline. A late source can finish, but its old
  * continuation cannot mutate accounting or enter delivery after this scope. */
@@ -2653,8 +2647,8 @@ async function check(
   let quotaDiagnostic: string | null = null;
   let quotaReason: SeatQuotaWaitReason = "capacity";
   const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
-  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
-    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation); }
+  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical,
+    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }); }
   catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
@@ -2830,22 +2824,22 @@ async function check(
 
   await sources.acknowledgeAgenda?.(canonical, settled.itemsShown ?? []);
 
-  const quotaCard = (open: boolean, detail: string, at: string) => {
+  const quotaCard = (open: boolean, detail: string, at: string, incident?: string) => {
     if (legatus) return;
     const state = readState(canonical);
     if (!open && state.quotaAlarmPending === false) return;
-    // Record the obligation before the board write so an interruption or a
-    // refused close can be reconciled on the next tick.
+    if (open && state.quotaAlarmPending && state.quotaAlarmIncident === incident) return;
+    // The card has a stable reference. A refused write stays retryable.
     const card = { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail } as const;
     if (!open && state.quotaAlarmPending === undefined
       && !standingSeatTickCard(loadTasksForList(statePath("tasks.json")), canonical, card)) {
       writeState(canonical, { ...state, quotaAlarmPending: false });
       return true;
     }
-    if (!state.quotaAlarmPending) writeState(canonical, { ...state, quotaAlarmPending: true });
     const updated = ensureCard(canonical, card, at);
-    if (open || !updated) return false;
-    writeState(canonical, { ...readState(canonical), quotaAlarmPending: false });
+    if (!updated) return false;
+    writeState(canonical, { ...readState(canonical), lastCheckAt: at, quotaAlarmPending: open,
+      quotaAlarmIncident: open ? incident : undefined });
     return true;
   };
   if (quotaHeld) {
@@ -2857,7 +2851,7 @@ async function check(
       : [SEAT_QUOTA_WAIT, quotaDiagnostic ?? (owed ? quota.reason : "Capacity or control evidence pending."),
         owed ? `The unanswered request is retained. Provider reset ${quota.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}.` : null].filter(Boolean).join(" ");
     const at = new Date(sources.now()).toISOString();
-    await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at));
+    await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at, quota?.id));
     if (legatus) await seatTickMutation("quota alarm", () => {
       const state = readState(canonical);
       const current = sources.seatFor(canonical).active;
@@ -2874,11 +2868,29 @@ async function check(
   }
   if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
     await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
-    settled = { ...settled, quotaAlarmPending: readState(canonical).quotaAlarmPending };
+    settled = { ...settled, quotaAlarmPending: readState(canonical).quotaAlarmPending, quotaAlarmIncident: readState(canonical).quotaAlarmIncident };
   }
   if (sources.recoverQuota && legatus && readState(canonical).quotaAlarm) {
     await seatTickMutation("quota alarm", () => writeState(canonical, { ...readState(canonical), quotaAlarm: undefined }));
     settled = { ...settled, quotaAlarm: undefined };
+  }
+
+  const recipient = sources.seatFor(canonical).active;
+  if (recipient?.conversationId && recipient.path && !activeDrain()) {
+    await deliverUsageLimits(canonical, async (clientMessageId, text) => {
+      const guard = () => {
+        const active = sources.seatFor(canonical).active;
+        if (active?.seatEpoch !== recipient.seatEpoch || active?.conversationId !== recipient.conversationId || activeDrain())
+          throw new DeliveryAdmissionRefusedError("seat-rotated");
+      };
+      guard();
+      const result = await deliverWake({ conversationId: recipient.conversationId!, path: recipient.path!, pid: null, images: [],
+        clientMessageId, text, policy: "queue", origin: delegatusMessageOrigin("seat-tick", canonical),
+        admissionGuard: guard, recoveryAuthorityGuard: guard });
+      // A durable structured operation owns further delivery and any seat handoff.
+      // Re-submitting it on each tick could reach both sides of a rotation.
+      return wakeReached(result) || (result.ok && result.structured === true && !!result.operationId);
+    });
   }
 
   // A queued delivery can land after the opening response check. Observe its

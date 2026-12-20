@@ -6,7 +6,7 @@ import path from "node:path";
 import type { CodexAccount } from "./codex";
 import type { HeadlessAccountSelection } from "./headlessSelection";
 import type { CodexQuotaProbe } from "./codexRuntime";
-import type { QuotaProbePort } from "./migration/quotaController";
+import type { QuotaProbePort } from "./quotaSampler";
 import type { QuotaObservation } from "./migration/quotaPolicy";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-quota-fallback-"));
@@ -20,7 +20,7 @@ const { selectHeadlessAccount, accountQuotaVerdict } = await import("./headlessS
 const { accountProjection } = await import("./accountProjection");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("./codexRuntime");
 const { exhaustionNeedsLiveRead, refreshAccountLimits } = await import("./liveLimits");
-const { QuotaController, liveQuotaProbe } = await import("./migration/quotaController");
+const { QuotaSampler, liveQuotaProbe } = await import("./quotaSampler");
 const { proactiveAccountReserveError } = await import("./proactiveReserve");
 
 afterAll(() => {
@@ -55,7 +55,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
   setManagedCodexRuntimeForTests(runtime);
   setAgentRegistryForTests(registry);
   const probe = { ...liveQuotaProbe, list: () => [account], active: () => account.id };
-  const controller = new QuotaController(registry, probe, "fixture-boot", () => now);
+  const controller = new QuotaSampler(registry, probe, "fixture-boot", () => now);
   const refreshWith = (via: "periodic" | "manual") => via === "periodic" ? controller.tick("codex")
     : refreshAccountLimits("codex", account.id, { registry, probe, now });
   const refreshQuota = () => refreshWith(refresh);
@@ -355,7 +355,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     };
     probeQuota.mockResolvedValueOnce(liveAnswer(true));
     const earlier = refresh === "periodic"
-      ? new QuotaController(registry, delayedProbe, "fixture-sweep", () => now).tick("codex")
+      ? new QuotaSampler(registry, delayedProbe, "fixture-sweep", () => now).tick("codex")
       : refreshAccountLimits("codex", account.id, { registry, probe: delayedProbe, now });
     try {
       const completed = await Promise.race([authRead.promise, earlier.then(() => {

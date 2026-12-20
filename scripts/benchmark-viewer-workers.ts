@@ -2,11 +2,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { AgentRegistry, agentRegistry } from "../src/lib/agent/registry";
+import { AgentRegistry } from "../src/lib/agent/registry";
 import { emptyLaunchProfile } from "../src/lib/accounts/migration/contracts";
-import { reconcileMigrationInventory } from "../src/lib/accounts/migration/coordinator";
-import { reconcileFileControllers } from "../src/lib/scanner";
-import { AccountMigrationController, reconcileAccountMigrationCycle, startAccountMigrationController } from "../src/lib/accounts/migration/controller";
 import { buildFilesResponseInWorker, drainFilesResponseWorker, filesResponseWorkerPoolDiagnostics } from "../src/lib/scanner/filesResponseWorker";
 import type { FileEntry } from "../src/lib/types";
 
@@ -64,68 +61,7 @@ if (mode === "prepare") {
   fs.mkdirSync(path.dirname(registryFile), { recursive: true });
   fs.copyFileSync(path.join(fixture, "registry.json"), registryFile, fs.constants.COPYFILE_EXCL);
   const files = JSON.parse(fs.readFileSync(path.join(fixture, "files.json"), "utf8")) as FileEntry[];
-  if (mode === "migration") {
-    process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = "1";
-    // The worker and its scanner consumers share one production registry.
-    const registry = agentRegistry();
-    if (registry.storageDiagnostics().backendMode !== "sqlite") throw new Error("Measurement requires the SQLite registry backend");
-    let phaseReadBytes: Record<string, number> = {};
-    const phase = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
-      const before = io();
-      try { return await work(); } finally { phaseReadBytes[name] = (phaseReadBytes[name] ?? 0) + io() - before; }
-    };
-    let inventoryPaths = 0;
-    let linksRefreshed = false;
-    const controller = new AccountMigrationController(registry, { tick: async () => {} }, null, {
-      scan: async () => ({ files, projectCatalog: [], complete: true }),
-      reconcileInventory: (current, changed) => {
-        inventoryPaths = changed.length;
-        return phase("inventory", () => reconcileMigrationInventory(current, changed, { readOnlySnapshot: true, incrementalInventory: true }));
-      },
-      reconcileFiles: (entries, options) => {
-        linksRefreshed = options?.inventoryChanged !== false;
-        return phase("files", () => reconcileFileControllers(entries, options));
-      },
-      reconcileMigrationCycle: (current, quota) => phase("migrations", () => reconcileAccountMigrationCycle(current, quota)),
-      // Account/provider processes, task writes and OS reaping are outside
-      // this inventory measurement. Migration reconciliation itself is real.
-      reconcileRuntime: async () => {}, reconcileTaskStore: async () => {}, syncRouting: async () => {},
-    });
-    // Drive the real startup in both revisions, including the baseline's
-    // missing preparation. Cancel only the polling timer this start created.
-    const runtime = globalThis as typeof globalThis & {
-      __llvAccountMigrationController?: AccountMigrationController;
-      __llvAccountMigrationStopPolling?: () => void;
-    };
-    runtime.__llvAccountMigrationController = controller;
-    const bootstrapStart = { cpu: process.cpuUsage(), read: io(), ms: performance.now() };
-    await startAccountMigrationController();
-    runtime.__llvAccountMigrationStopPolling?.();
-    const bootstrapCpu = process.cpuUsage(bootstrapStart.cpu);
-    const bootstrap = { cpuMs: (bootstrapCpu.user + bootstrapCpu.system) / 1000, readBytes: io() - bootstrapStart.read,
-      wallMs: performance.now() - bootstrapStart.ms };
-    const pass = async () => {
-      phaseReadBytes = {};
-      inventoryPaths = 0;
-      linksRefreshed = false;
-      const before = { cpu: process.cpuUsage(), read: io(), ms: performance.now() };
-      await controller.poll();
-      const cpu = process.cpuUsage(before.cpu);
-      return { cpuMs: (cpu.user + cpu.system) / 1000, readBytes: io() - before.read, wallMs: performance.now() - before.ms, inventoryPaths, linksRefreshed, phaseReadBytes };
-    };
-    const cold = await pass();
-    const settling = await pass();
-    const idle = [];
-    for (let cycle = 0; cycle < 6; cycle++) idle.push(await pass());
-    files[0] = { ...files[0]!, title: "Changed fixture title" };
-    const delta = await pass();
-    registry.close();
-    emit({ mode, rows, scanned, bootstrap, cold, settling, idle, delta, cadenceSeconds: 60,
-      cpuMsPerScheduledMinute: idle.reduce((sum, row) => sum + row.cpuMs, 0) / idle.length,
-      cpuMsPerMinute: idle.reduce((sum, row) => sum + row.cpuMs, 0) * 60000
-        / idle.reduce((sum, row) => sum + 60000 + row.wallMs, 0),
-      bytesReadPerIdleCycle: idle.reduce((sum, row) => sum + row.readBytes, 0) / idle.length });
-  } else if (mode === "files") {
+  if (mode === "files") {
     const gapMs = Number(gapArg ?? 65000);
     if (!Number.isFinite(gapMs) || gapMs < 61000) throw new Error("Use the real idle threshold: gap must exceed 60 seconds");
     const request = { type: "project" as const, url: "http://127.0.0.1/api/files?view=summary", headers: [] as Array<[string, string]>,
@@ -149,5 +85,5 @@ if (mode === "prepare") {
     await drainFilesResponseWorker("benchmark complete");
     emit({ mode, rows, scanned, gapMs, elapsedMs, builds: 2, spawns, respawns: spawns - 1,
       respawnsPerHour: (spawns - 1) * 3600000 / elapsedMs, workerSamples });
-  } else throw new Error("Mode must be prepare, migration or files");
+  } else throw new Error("Mode must be prepare or files");
 }

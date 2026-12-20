@@ -16,7 +16,7 @@ import {
   initializeOperatorSpawnCapabilityAtStartup,
   runIdentityWaveMigrationWithoutBlockingStartup,
   runStructuredHostStartup,
-  scheduleAccountMigrationController,
+  scheduleViewerMaintenance,
   startCurrentReleaseControllers,
   viewerReleaseOwnsTraffic,
 } from "@/lib/viewerInstrumentation";
@@ -463,8 +463,9 @@ test("a restarted current release activates before register returns", async () =
   expect(scheduled).toHaveLength(1);
 });
 
-test("current release starts flow and pipeline recovery and watchdog while account migration is disabled", async () => {
+test("the legacy disable flag leaves Viewer maintenance and pipeline recovery scheduled", async () => {
   const starts: string[] = [];
+  const maintenance = Promise.withResolvers<void>();
   const watchdogs: Array<{ callback: () => void; delayMs: number }> = [];
   const controller = {
     tick: async () => undefined,
@@ -487,21 +488,23 @@ test("current release starts flow and pipeline recovery and watchdog while accou
       loadFlowPipelineController: async () => ({
         startFlowPipelineController,
       }),
-      loadAccountMigrationController: async () => {
+      loadViewerMaintenance: async () => {
         starts.push("account-loaded");
-        return { startAccountMigrationController: async () => { starts.push("account"); } };
+        return { startViewerMaintenance: async () => { starts.push("account"); maintenance.resolve(); } };
       },
     },
   );
   await Promise.resolve();
 
-  expect(starts).toEqual(["startup"]);
+  expect(starts).toEqual(["startup", "account-loaded"]);
   expect(watchdogs).toHaveLength(1);
   expect(watchdogs[0]!.delayMs).toBe(FLOW_PIPELINE_WATCHDOG_MS);
 
   watchdogs[0]!.callback();
   await Promise.resolve();
-  expect(starts).toEqual(["startup", "watchdog"]);
+  expect(starts).toEqual(["startup", "account-loaded", "watchdog"]);
+  await maintenance.promise;
+  expect(starts).toEqual(["startup", "account-loaded", "watchdog", "account"]);
 });
 
 test("the Telegram report scheduler starts with the release that owns traffic", async () => {
@@ -513,7 +516,7 @@ test("the Telegram report scheduler starts with the release that owns traffic", 
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => ({ ensureTelegramReportScheduler: () => { started.push("telegram-report"); } }),
     },
   );
@@ -532,70 +535,27 @@ test("automatic host retirement starts with the release that owns traffic, not w
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadStructuredHostRetirement: async () => ({ startStructuredHostRetirement: () => { started.push("host-retirement"); } }),
     },
   );
   expect(started).toEqual(["pipelines", "host-retirement"]);
 });
 
-test("switching account migration off keeps the held-delivery drain and loads no account controller", async () => {
-  /* 2026-12-16: the switch took the account controller's held-delivery pass
-     with it, and that pass was the only thing claiming a send its own request
-     left assigned. Every later send to one idle, deliverable seat then waited
-     behind it and was fenced at its settlement deadline. */
-  const started: string[] = [];
-  const loaders = {
-    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-    loadAccountMigrationController: async () => {
-      started.push("account-loaded");
-      return { startAccountMigrationController: async () => { started.push("account"); } };
-    },
-    loadHeldDeliveryDrain: async () => ({ startHeldDeliveryDrain: async () => { started.push("held-delivery-drain"); } }),
-    loadAccountQuotaObserver: async () => ({ startAccountQuotaObserver: () => { started.push("quota-observer"); } }),
-  };
-  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  expect(started).toEqual(["pipelines", "held-delivery-drain", "quota-observer"]);
-
-  // With the controller on, its own pass drains and starts the quota sidecar itself.
-  started.length = 0;
-  await startCurrentReleaseControllers({}, loaders);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  expect(started).toEqual(["pipelines", "account-loaded", "account"]);
-});
-
-test("switching account migration off keeps every account's usage readings on their cadence", async () => {
-  /* 2026-12-15 to 12-19: the switch was set to stop automatic account
-     switching and it also stopped the quota sidecar, the only loop that read
-     every account. Each Claude account's limits history then ended; only the
-     account the footer read was sampled, until it too stopped answering. */
-  const started: string[] = [];
-  const loaders = {
-    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
-    loadAccountQuotaObserver: async () => ({ startAccountQuotaObserver: () => { started.push("quota-observer"); } }),
-  };
-  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  expect(started).toEqual(["quota-observer"]);
-
-  // A capture or performance harness that asks for no provider probes gets none.
-  started.length = 0;
-  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1", LLV_ACCOUNT_QUOTA_DISABLED: "1" }, loaders);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  expect(started).toEqual([]);
-
-  // A failed observer load leaves the rest of startup running.
-  const failing = { ...loaders, loadAccountQuotaObserver: async () => { throw new Error("observer module unavailable"); } };
-  const logged = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    started.length = 0;
-    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, failing);
+test("the retired account-controller switch still starts the maintenance that recovers accepted sends", async () => {
+  /* 2026-12-16: the switch took the only pass claiming a send its own request
+     left assigned, and every later send to one idle, deliverable seat waited
+     behind it until its settlement deadline. Delivery recovery now lives in
+     Viewer maintenance, which the switch no longer gates. */
+  for (const env of [{ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {}]) {
+    const started: string[] = [];
+    await startCurrentReleaseControllers(env, {
+      loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("maintenance"); } }),
+    });
     await new Promise(resolve => setTimeout(resolve, 20));
-    expect(started).toEqual([]);
-    expect(logged.mock.calls.some(call => String(call[0]).includes("[account quota] observer start failed"))).toBeTrue();
-  } finally { logged.mockRestore(); }
+    expect(started).toEqual(["pipelines", "maintenance"]);
+  }
 });
 
 test("the seat tick starts with the release that owns traffic — one clock, one process", async () => {
@@ -609,7 +569,7 @@ test("the seat tick starts with the release that owns traffic — one clock, one
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadSeatTick: async () => ({ startSeatTick: () => { started.push("seat-tick"); return true; } }),
     },
   );
@@ -622,7 +582,7 @@ test("a seat tick that cannot start does not take the other controllers down", a
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadStructuredHostRetirement: async () => ({ startStructuredHostRetirement: () => { started.push("host-retirement"); } }),
       loadSeatTick: async () => { throw new Error("seat state unavailable"); },
     },
@@ -636,9 +596,9 @@ test("a host retirement sweep that cannot start does not take the other controll
     {},
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => {
+      loadViewerMaintenance: async () => {
         started.push("account-loaded");
-        return { startAccountMigrationController: async () => { started.push("account"); } };
+        return { startViewerMaintenance: async () => { started.push("account"); } };
       },
       loadStructuredHostRetirement: async () => { throw new Error("runtime state unavailable"); },
     },
@@ -660,7 +620,7 @@ test("the release that owns traffic re-provisions the Telegram connector without
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => ({ ensureTelegramReportScheduler: () => { started.push("telegram-report"); } }),
       loadTelegramConnectorBoot: async () => ({
         provisionTelegramConnectorAtStartup: async () => {
@@ -684,7 +644,7 @@ test("a Telegram connector that cannot be provisioned does not take the other co
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => ({ ensureTelegramReportScheduler: () => { started.push("telegram-report"); } }),
       loadTelegramConnectorBoot: async () => { throw new Error("telegram state unavailable"); },
     },
@@ -700,7 +660,7 @@ test("a Telegram scheduler that cannot start does not take the other controllers
     {},
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => { throw new Error("telegram state unavailable"); },
     },
   );
@@ -711,7 +671,7 @@ test("a Telegram scheduler that cannot start does not take the other controllers
 
 test("cold boot enables the controller while readiness receives the first runtime turn", async () => {
   let controllerStarts = 0;
-  scheduleAccountMigrationController(async () => {
+  scheduleViewerMaintenance(async () => {
     controllerStarts += 1;
     const busyUntil = performance.now() + 150;
     while (performance.now() < busyUntil) {
@@ -1187,7 +1147,7 @@ test("the role mapping retirement pass runs with the serving release, first, and
   const started: string[] = [];
   const loaders = (retire: () => unknown) => ({
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
     loadRoleMappingRetirements: async () => ({ applyRoleMappingRetirements: retire }),
   });
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders(() => { started.push("retire"); return { state: "unchanged" }; }));

@@ -1557,7 +1557,7 @@ for (const caller of ["control", "migration"] as const) {
   for (const refuse of [false, true]) test(`waiting-pick withdrawal through ${caller} waits off-loop and preserves a refused pick (${refuse})`, async () => {
     const { sqliteRegistryFixture, registryLockHolder, whileRegistryWriterHeld } = await import("@/lib/agent/registryLockHolderFixture");
     const { blockingWaitDiagnostics, resetBlockingWaitsForTests } = await import("@/lib/blockingWaits");
-    const { drainHeldDeliveries } = await import("@/lib/accounts/migration/coordinator");
+    const { drainHeldDeliveries } = await import("@/lib/accounts/migration/manualSwitch");
     const made = sqliteRegistryFixture("llv-waiting-pick", refuse ? { sqliteWriterDeadlineMs: 80 } : {});
     const holder = registryLockHolder(made.sqliteFilename);
     const fixture = structuredConversation({ registry: made.registry });
@@ -2083,7 +2083,7 @@ test.each(["acknowledged", "lost", "fence-refused"] as const)("kill acknowledgem
       conversationId: conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "idle", provenance: "structured",
       artifactPath: generation.path, capabilities: { steer: true, structuredAttention: true },
     } });
-    const { drainHeldDeliveries } = await import("@/lib/accounts/migration/coordinator");
+    const { drainHeldDeliveries } = await import("@/lib/accounts/migration/manualSwitch");
     await drainHeldDeliveries(conversation.id, { deliver: async ({ delivery }) => {
       const result = journal.executeOperation({ kind: "send", operationId: delivery.command.operationId, idempotencyKey: delivery.command.operationId,
         conversationId: conversation.id, text: delivery.text, policy: "queue" });

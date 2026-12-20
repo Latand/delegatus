@@ -4,7 +4,6 @@ import { CodexLoginBusyError, codexAccountLoginBusy, withManagedCodexLogin, Corr
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { forgetAccountProjectBindings } from "@/lib/accounts/projectBindings";
 import { AccountArchiveUnavailableError, AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountRemovalBlockers, accountRemovalLiveWork, legacyRemovalResponse, removalErrno, removalResponse } from "@/lib/accounts/removal";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { AccountMutationBusyError, ACCOUNT_STORE_BUSY_MESSAGE, afterAccountMutationAdmission, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -22,7 +21,6 @@ export async function POST(req: NextRequest) {
     if (body.action === "restore") {
       if (body.id !== "default") return NextResponse.json({ error: "only Main can be restored", code: "invalid_request" }, { status: 400 });
       await withAccountMutationLockAsync(() => restoreLegacyCodexAccount(), { caller: "Codex Main restore", holder: "Codex catalog restore" });
-      requestAccountMigrationTick();
       return NextResponse.json({ restored: { id: "default" } });
     }
     if (body.action === "retry" || body.action === "cancel") {
@@ -111,14 +109,12 @@ export async function DELETE(req: NextRequest) {
         if (account.kind === "legacy") {
           const retirement = hideLegacyCodexAccount();
           const bindingsCleared = forgetBindings(account.id);
-          requestAccountMigrationTick();
           return NextResponse.json({ ...legacyRemovalResponse(account.id, account.home, retirement), ...bindingsCleared });
         }
         if (login.attemptState === "pending") await managedCodexRuntime().cancelLogin(account.id);
         if (account.loginPane !== null) setCodexAccountLoginPane(account.id, null);
         const removal = await removeManagedCodexAccountAsync(account.id);
         const bindingsCleared = forgetBindings(account.id);
-        requestAccountMigrationTick();
         return NextResponse.json({ ...removalResponse(account.id, removal), ...bindingsCleared });
       } catch (error) {
         if (error instanceof AccountMutationBusyError) return NextResponse.json({ error: ACCOUNT_STORE_BUSY_MESSAGE, code: "account_store_busy" }, { status: 503 });

@@ -1931,7 +1931,7 @@ test("a cached snapshot an older parser wrote never holds back a tier the live p
 /* ---- One usage snapshot per account, shared by the footer and the accounts path ---- */
 
 const { AgentRegistry } = await import("@/lib/agent/registry");
-const { QuotaController } = await import("@/lib/accounts/migration/quotaController");
+const { QuotaSampler } = await import("@/lib/accounts/quotaSampler");
 
 function claudeAccountFixture() {
   return { id: "default", label: "Main", kind: "legacy" as const, home: process.env.LLV_CLAUDE_HOME!, projectsDir: path.join(process.env.LLV_CLAUDE_HOME!, "projects"), authPresent: true, createdAt: 0 };
@@ -1940,7 +1940,7 @@ function claudeAccountFixture() {
 /** The accounts path as production wires it: the quota controller over the
     production Claude probe, with only the CLI's auth-status read stubbed. */
 async function accountsPath(registry: InstanceType<typeof AgentRegistry>) {
-  const { claudeQuotaObservation } = await import("@/lib/accounts/migration/quotaController");
+  const { claudeQuotaObservation } = await import("@/lib/accounts/quotaSampler");
   const account = claudeAccountFixture();
   const port = {
     list: () => [account],
@@ -1948,7 +1948,7 @@ async function accountsPath(registry: InstanceType<typeof AgentRegistry>) {
     probe: (_engine: "claude" | "codex", _candidate: unknown, now: number, options?: { force?: boolean }) =>
       claudeQuotaObservation(account, now, { ...options, authStatus: async () => ({ loggedIn: true }) }),
   };
-  return { port, controller: new QuotaController(registry, port as never) };
+  return { port, controller: new QuotaSampler(registry, port as never) };
 }
 
 /** What production held: a snapshot the older parser wrote with no tiers,
@@ -1986,7 +1986,7 @@ test("the footer answers with the tier the accounts path recorded while its own 
     const account = claudeAccountFixture();
     /* The accounts path already holds a live snapshot with the Fable tier. */
     const live = await readUsage(usagePayloadWithCodenamedTier(providerLimits(16)));
-    await new QuotaController(registry, {
+    await new QuotaSampler(registry, {
       list: () => [account],
       active: () => account.id,
       probe: async (engine, candidate, observedAt) => ({ engine, accountId: candidate.id, authenticated: true, authCheckedAt: observedAt, limits: live.data, provenance: { source: "live", reason: null, staleSince: null }, observedAt }),
@@ -2033,7 +2033,7 @@ test("both paths refreshing one account inside the window call the provider once
     expect(request).toHaveBeenCalledTimes(2);
     expect(throttled.provenance.claude.reason).toBe("oauth-rate-limited");
     expect(throttled.claude?.tiers?.map((tier) => tier.tier)).toEqual(["fable"]);
-    await new QuotaController(registry, (await accountsPath(registry)).port as never, "boot", () => now + 125_000).tick("claude");
+    await new QuotaSampler(registry, (await accountsPath(registry)).port as never, "boot", () => now + 125_000).tick("claude");
     expect(request).toHaveBeenCalledTimes(2);
     expect(registry.readOnlySnapshot().quotaObservations.claude.default?.limits?.tiers?.map((tier) => tier.tier)).toEqual(["fable"]);
   } finally { request.mockRestore(); resetLimitsCache(); fs.rmSync(root, { recursive: true, force: true }); }
@@ -2113,7 +2113,7 @@ test("a transcript reading whose custody is later quarantined never stays in for
   const { setSystemTime } = await import("bun:test");
   const { agentRegistry, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const { QuotaController, codexObservationFromProbe } = await import("@/lib/accounts/migration/quotaController");
+  const { QuotaSampler, codexObservationFromProbe } = await import("@/lib/accounts/quotaSampler");
   const { historySamples, readHistory } = await import("./limitsHistoryStore");
   resetLimitsCache();
   const account = createManagedCodexAccount("custody account A");
@@ -2130,7 +2130,7 @@ test("a transcript reading whose custody is later quarantined never stays in for
   let rateLimits: { primary: ReturnType<typeof session>; secondary: ReturnType<typeof weekly> | null; planType: string } =
     { primary: session(10), secondary: null, planType: "pro" };
   let now = at("13:01");
-  const tick = () => new QuotaController(agentRegistry(), {
+  const tick = () => new QuotaSampler(agentRegistry(), {
     list: () => [account], active: () => account.id, credentialIdentity: () => "stable-fixture",
     probe: async (_engine, _candidate, probedAt) => codexObservationFromProbe(account, {
       account: { account: null, requiresOpenaiAuth: true }, rateLimits, resetCredits: null, authenticated: true, envelope: null,

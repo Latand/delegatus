@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { AgentRegistry } from "@/lib/agent/registry";
-import { AccountMigrationController } from "@/lib/accounts/migration/controller";
+import { maintenancePoll } from "@/lib/maintenance/viewer";
 
 import {
   FLOW_PIPELINE_WATCHDOG_MS,
@@ -138,25 +138,9 @@ function accountControllerWedgedInRuntime(): Promise<void> {
   let markRuntimeStarted = () => {};
   const runtimeStarted = new Promise<void>((resolve) => { markRuntimeStarted = resolve; });
   const wedged = new Promise<void>(() => {});
-  const controller = new AccountMigrationController(
-    registry,
-    { tick: async () => undefined },
-    null,
-    {
-      scan: async () => ({ files: [], projectCatalog: [], complete: true }),
-      reconcileInventory: async () => registry.snapshot(),
-      reconcileHandoffOwnership: async () => undefined,
-      reconcileFiles: async () => undefined,
-      reconcileRuntime: async () => {
-        markRuntimeStarted();
-        await wedged;
-      },
-      reconcileTaskStore: async () => undefined,
-      syncRouting: async () => undefined,
-      reconcileMigrationCycle: async () => undefined,
-    },
-  );
-  void controller.tick();
+  void maintenancePoll(registry, "reaper", {
+    reconcileHeadlessReviewers: async () => { markRuntimeStarted(); await wedged; },
+  })();
   return runtimeStarted;
 }
 

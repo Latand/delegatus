@@ -25,7 +25,7 @@ const { createManagedClaudeAccount, listClaudeAccounts } = await import("@/lib/a
 const { CodexAppServerClient } = await import("@/lib/accounts/codexAppServer");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("@/lib/accounts/codexRuntime");
 const { agentRegistry } = await import("@/lib/agent/registry");
-type QuotaProbePort = import("@/lib/accounts/migration/quotaController").QuotaProbePort;
+type QuotaProbePort = import("@/lib/accounts/quotaSampler").QuotaProbePort;
 
 const NOW_S = Math.floor(Date.now() / 1000);
 
@@ -85,15 +85,11 @@ test("a Codex re-read replaces a stale observation with the live one: the timest
   const created = createManagedCodexAccount("Account A");
   fs.writeFileSync(path.join(created.home, "auth.json"), "{}", { mode: 0o600 });
   const staleAt = new Date(Date.now() - 10 * 60_000).toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "codex", accountId: created.id, authenticated: true, authCheckedAt: staleAt,
       limits: { session: null, weekly: { usedPercent: 100, resetsAt: NOW_S + 86_400, windowMinutes: 10_080 }, plan: "pro", capturedAt: NOW_S - 600 },
       provenance: { source: "live", reason: null, staleSince: null }, observedAt: staleAt, bootId: "route-test",
-    }],
-    signature: null, bootId: "route-test", now: staleAt, minimumGapMs: 60_000,
-  });
+    }]);
   const children = installRuntime();
   const startedAt = Date.now();
   const response = await POST(request("codex", { id: created.id }));

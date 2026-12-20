@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 
-import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import type { AccountContext } from "@/lib/accounts/contracts";
@@ -7259,12 +7259,12 @@ test.each(["missing seat", "eligible seat"] as const)("a recreated controller re
  * before its first turn.
  */
 describe.each(["http", "stdio"] as const)("a Claude spawn born on a non-routed account (%s viewer transport)", (transport) => {
-  /* `drain`: an engine-wide migration toward the routed account, as every
-     automatic account switch leaves one for a while. It is either already
-     running when the launch stages, which staging used to enroll the launch
-     into, or committed after staging and before the first message, which the
-     drain itself used to enroll. Both fenced the first message behind the
-     same unfinishable migration. */
+  /* `drain`: an engine-wide migration toward the routed account, as an
+     operator's manual account switch leaves one for a while. It is either
+     already running when the launch stages, which staging used to enroll the
+     launch into, or committed after staging and before the first message,
+     which the drain itself used to enroll. Both fenced the first message
+     behind the same unfinishable migration. */
   test.each([
     ["no drain", "none"],
     ["a drain running before staging", "before-staging"],
@@ -7391,12 +7391,16 @@ describe.each(["http", "stdio"] as const)("a Claude spawn born on a non-routed a
       expect(fs.readFileSync(transcript, "utf8")).toContain("start on the account the pool chose");
       expect(receipt).toMatchObject({ state: "completed", accountId: "account-b" });
       /* The routed account did not overturn the pool's choice before the
-         conversation's first turn. A running drain takes the conversation
-         only once the launch settled with its first message delivered. */
+         conversation's first turn, and settling the launch does not enroll it
+         into a running drain afterwards either: nothing moves a conversation
+         between accounts unless someone names it. The drain still holds the
+         conversation it scoped when it was committed. */
       const conversation = registry.conversation(begun.receipt.conversationId)!;
-      if (drain) expect(conversation.migration).toMatchObject({ targetId: "account-a" });
-      else expect(conversation.migration).toBeNull();
+      expect(conversation.migration).toBeNull();
       expect(conversation.generations.at(-1)?.accountId).toBe("account-b");
+      const drained = registry.conversationForPath(path.join(root, "draining.jsonl"));
+      if (drain) expect(drained?.migration).toMatchObject({ targetId: "account-a" });
+      else expect(drained).toBeNull();
       expect(Object.values(registry.snapshot().heldDeliveries)
         .filter((delivery) => delivery.clientMessageId === `spawn_${begun.receipt.launchId}`))
         .toMatchObject([{ state: "delivered" }]);

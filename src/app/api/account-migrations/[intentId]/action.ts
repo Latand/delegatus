@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import { authorizeCodexForkRetry } from "@/lib/accounts/migration/provider";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -14,7 +14,7 @@ export async function updateMigrationAction(
   req: NextRequest,
   { params }: { params: Promise<{ intentId: string }> },
   registry: AgentRegistry = agentRegistry(),
-  requestTick: () => void = requestAccountMigrationTick,
+  requestTick: () => void = requestDeliveryRecoveryTick,
   authorizeForkRetry: typeof authorizeCodexForkRetry = authorizeCodexForkRetry,
 ) {
   const rejected = rejectCrossOrigin(req); if (rejected) return rejected;

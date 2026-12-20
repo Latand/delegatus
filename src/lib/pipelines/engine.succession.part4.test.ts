@@ -1,4 +1,4 @@
-import { expect, test, tickPipelines, loadPipelines, savePipelines, patchPipeline, entry, harness, create, forbiddenSleep, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, HOST_UNAVAILABLE, failedReceipt, expectProviderParkAt, providerRecoveryHarness } from "./engine.fixture";
+import { expect, test, tickPipelines, loadPipelines, savePipelines, patchPipeline, entry, harness, create, forbiddenSleep, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, HOST_UNAVAILABLE, failedReceipt, providerRecoveryHarness } from "./engine.fixture";
 import type { PipelinePorts } from "./engine.fixture";
 
 for (const pinned of [false, true]) {
@@ -12,8 +12,7 @@ for (const pinned of [false, true]) {
   });
 }
 
-
-test("authentication required switches an unpinned Claude stage to an allowed account", async () => {
+test("authentication refusal leaves an unpinned Claude stage on its original account", async () => {
   const f = await providerRecoveryHarness("claude", "authentication_failed", "expired");
   f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
     engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
@@ -23,85 +22,21 @@ test("authentication required switches an unpinned Claude stage to an allowed ac
   await tickPipelines([], f.h.ports);
   expect(switches).toEqual([]);
   expect(f.sends).toHaveLength(0);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
-  expect(loadPipelines()[0]!.state).toBe("running");
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
 
-
-test("Codex auth failover launches the selected allowed account and excludes failed credentials", async () => {
+test("Codex authentication refusal leaves a spare account unused", async () => {
   const f = await providerRecoveryHarness("codex", "unauthorized", "expired");
   f.h.ports.resolveProjectSpawn = (_engine, input) => input.unavailableIds?.includes(SPARE_ACCOUNT)
     ? { kind: "unavailable", allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] }
     : { kind: "available", account: { engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } };
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
-  const lane = loadPipelines()[0]!;
-  const attempt = lane.runs[0]!.attempts[1]!;
-  attempt.accountId = SPARE_ACCOUNT;
-  attempt.paneId = null;
-  savePipelines([lane]);
-  f.h.durableTurns.set("/codex/stage-2.jsonl", { turn: "terminal", message: null,
-    terminalProviderMessage: { errorClass: "unauthorized", text: "expired", ts: f.now() + 1_000 } });
-  await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.stateDetail).toContain("authentication required");
-  expect(f.h.spawnInputs).toHaveLength(2);
-});
-
-
-test("a legacy parked hostless failover returns to pending capacity recovery", async () => {
-  const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
-    engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  await tickPipelines([], f.h.ports);
-  const lane = loadPipelines()[0]!;
-  const retry = lane.runs[0]!.attempts[1]!;
-  lane.state = "needs_decision";
-  lane.stateDetail = `rate limited until ${new Date(f.resetsAt! * 1_000).toISOString()}, account B`;
-  retry.state = "needs_decision";
-  retry.error = lane.stateDetail;
-  delete retry.providerWait;
-  savePipelines([lane]);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "exhausted", resetsAt: f.resetsAt, allowedAccountIds: [LIMITED_ACCOUNT] });
-  await tickPipelines([], f.h.ports);
-  const waiting = loadPipelines()[0]!;
-  expect(waiting.state).toBe("running");
-  expect(waiting.cursor?.state).toBe("pending");
-  expect(waiting.stateDetail).toContain("waiting for codex usage limit");
-  f.advance(180_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
-    engine: "codex", accountId: LIMITED_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(LIMITED_ACCOUNT);
-  expect(loadPipelines()[0]!.cursor?.state).toBe("running");
-});
-
-
-test("a failover account lookup failure retains its named park and original timestamp", async () => {
-  const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
-    engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  await tickPipelines([], f.h.ports);
-  let lookups = 0;
-  f.h.ports.resolveProjectSpawn = () => { lookups += 1; throw new Error("project account bindings are unreadable"); };
-  await tickPipelines([], f.h.ports);
-  const parked = loadPipelines()[0]!;
-  expect(parked.state).toBe("needs_decision");
-  const at = parked.runs[0]!.attempts[1]!.completedAt!;
-  for (let tick = 0; tick < 32; tick += 1) {
-    f.advance(30 * 60_000);
-    await tickPipelines([], f.h.ports);
-  }
-  expect(lookups).toBe(1);
-  expect(parked.stateDetail).toContain("usage limit: account capacity lookup unavailable");
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.runs[0]!.attempts[1]!.completedAt).toBe(at);
-  expectProviderParkAt(loadPipelines()[0]!, at);
   expect(f.h.spawnInputs).toHaveLength(1);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+  expect(f.sends).toEqual([]);
 });
-
 
 test("a failed staged read-write receipt that settled before retry is never stopped", async () => {
   const h = harness();
@@ -120,7 +55,6 @@ test("a failed staged read-write receipt that settled before retry is never stop
   expect(stopped).toBe(0);
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.retiredLaunches).toBeUndefined();
 });
-
 
 test.each(["codex", "claude"] as const)("an open scan keeps a provider continuation fenced by pending delivery (%s)", async (engine) => {
   const f = await providerRecoveryHarness(engine, "stream_disconnected", "stream disconnected");
@@ -147,8 +81,6 @@ test.each(["codex", "claude"] as const)("an open scan keeps a provider continuat
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.actionAt).toBeDefined();
 });
 
-
-
 test.each(["running", "parked"] as const)("%s quota wait retains a human prompt removed by shutdown normalization", async mode => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, true);
   if (mode === "parked") {
@@ -170,10 +102,8 @@ test.each(["running", "parked"] as const)("%s quota wait retains a human prompt 
   await tickPipelines([], f.h.ports);
   expect(f.h.spawnInputs).toHaveLength(1);
   expect(f.sends).toHaveLength(0);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.retryCancelled).toBe(true);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
-
-
 
 for (const engine of ["claude", "codex"] as const) {
   test.each(["after-cut", "before-cut"] as const)(`${engine} first recovery tick respects pause and resume %s`, async timing => {
@@ -195,7 +125,7 @@ for (const engine of ["claude", "codex"] as const) {
     await tickPipelines([], f.h.ports);
     f.advance(31 * 60_000);
     await tickPipelines([], f.h.ports);
-    expect(f.sends).toHaveLength(timing === "after-cut" ? 0 : 1);
+    expect(f.sends).toHaveLength(0);
     if (timing === "after-cut") {
       expect(loadPipelines()[0]!.state).toBe("needs_decision");
       expect(loadPipelines()[0]!.stateDetail).toContain("operator control");

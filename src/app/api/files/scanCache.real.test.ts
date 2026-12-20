@@ -13,11 +13,15 @@ function storedCatalogText(catalogPath: string): string {
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-files-real-scan-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 const previousCodexHome = process.env.LLV_CODEX_HOME;
+const previousAliases = { DELEGATUS_CODEX_HOME: process.env.DELEGATUS_CODEX_HOME, DELEGATUS_CLAUDE_HOME: process.env.DELEGATUS_CLAUDE_HOME };
 const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
 const previousTmpdir = process.env.TMPDIR;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
 process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
+// Imports can fold the public environment aliases over the internal names.
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME;
+process.env.DELEGATUS_CLAUDE_HOME = process.env.LLV_CLAUDE_HOME;
 process.env.TMPDIR = path.join(sandbox, "tmp");
 /* The claude-tasks root falls back to the legacy /tmp/claude-<uid> directory
    whenever the $TMPDIR candidate does not exist. On a workstation running live
@@ -41,10 +45,7 @@ const { planFor, goalFor } = await import("@/lib/scanner/plan");
 const { ctxFor } = await import("@/lib/scanner/context");
 const { lastTurnFor } = await import("@/lib/scanner/turnDuration");
 const { pendingQuestionFor } = await import("@/lib/scanner/questions");
-const { AgentRegistry, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
-const { structuredHostFixture } = await import("@/lib/agent/registryTestFixtures");
-const { reconcileMigrationInventory } = await import("@/lib/accounts/migration/coordinator");
-const { oauthFailureWithRecoveryTail } = await import("@/lib/accounts/migration/fixtures/claudeRecoveryTail");
+const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 
 afterEach(() => setFileCatalogMembershipProbeForTests(null));
 
@@ -67,6 +68,10 @@ afterAll(() => {
   resetFilesRouteCacheForTests();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
+  for (const [key, value] of Object.entries(previousAliases)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
   else process.env.LLV_CODEX_HOME = previousCodexHome;
   if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME;
@@ -659,79 +664,6 @@ test("a warm restart primes settled Claude turns without tail reads and invalida
   }
 }, 30_000);
 
-test("a warm restart rebuilds Claude recovery evidence and migration keeps the registered host busy", async () => {
-  const previousTestStateDir = process.env.LLV_STATE_DIR;
-  const testStateDir = path.join(sandbox, "durable-claude-recovery-state");
-  const projectDir = path.join(process.env.LLV_CLAUDE_HOME!, "projects", "-repo-recovery-hydration");
-  const transcript = path.join(projectDir, "warm-recovery.jsonl");
-  const cacheStore = globalThis as typeof globalThis & { __llvCaches?: Record<string, Map<string, unknown>> };
-  const originalOpen = fs.openSync;
-  const originalRead = fs.readSync;
-  const originalClose = fs.closeSync;
-  const tracked = new Set<number>();
-  let transcriptReads = 0;
-  let registry: InstanceType<typeof AgentRegistry> | undefined;
-  try {
-    process.env.LLV_STATE_DIR = testStateDir;
-    fs.mkdirSync(projectDir, { recursive: true });
-    fs.writeFileSync(transcript, oauthFailureWithRecoveryTail()
-      .map((record) => JSON.stringify({ cwd: "/repo", ...record })).join("\n") + "\n");
-    resetFilesRouteCacheForTests();
-    const initial = await currentFileScan({ fresh: true });
-    expect(initial.snapshot.files.find((entry) => entry.path === transcript)).toMatchObject({
-      authoritativeTurn: { state: "terminal" }, recoveryReleased: true, derivationComplete: true,
-    });
-
-    for (const cache of Object.values(cacheStore.__llvCaches ?? {})) cache.clear();
-    resetFilesRouteCacheForTests();
-    fs.openSync = ((filename: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
-      const fd = originalOpen(filename, flags, mode);
-      if (String(filename) === transcript) tracked.add(fd);
-      return fd;
-    }) as typeof fs.openSync;
-    fs.readSync = ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition) => {
-      if (tracked.has(fd)) transcriptReads += 1;
-      return originalRead(fd, buffer, offset, length, position);
-    }) as typeof fs.readSync;
-    fs.closeSync = ((fd: number) => { tracked.delete(fd); return originalClose(fd); }) as typeof fs.closeSync;
-
-    const restarted = await cachedFileScan(undefined, undefined, 0);
-    const entry = restarted.snapshot.files.find((entry) => entry.path === transcript)!;
-    registry = new AgentRegistry(path.join(testStateDir, "migration-registry.json"));
-    const hostEntry = {
-      key: { engine: "claude" as const, sessionId: "warm-recovery" },
-      artifactPath: transcript, cwd: "/repo", accountId: "main",
-      claimEpoch: 1, claimOwner: "test-owner", pendingAction: null,
-    };
-    registry.upsert({
-      ...hostEntry, status: "live",
-      host: null, structuredHost: structuredHostFixture({ pid: 4102, startIdentity: "4102:fixture" }),
-    });
-    await reconcileMigrationInventory(registry, [entry]);
-    expect(registry.conversationForPath(transcript)?.turn.state).toBe("busy");
-    expect(transcriptReads).toBeGreaterThan(0);
-    expect(transcriptTurnResult(transcript, entry.size, entry.mtime * 1000, "claude")).toMatchObject({
-      complete: true, recoveryReleased: true, turn: { state: "terminal" },
-    });
-    const rebuiltReads = transcriptReads;
-    registry.upsert({ ...hostEntry, status: "unhosted", host: null, structuredHost: null });
-    await reconcileMigrationInventory(registry, [entry]);
-    expect(registry.conversationForPath(transcript)?.turn.state).toBe("terminal");
-    expect(transcriptReads).toBe(rebuiltReads);
-  } finally {
-    fs.openSync = originalOpen;
-    fs.readSync = originalRead;
-    fs.closeSync = originalClose;
-    registry?.close();
-    fs.rmSync(projectDir, { recursive: true, force: true });
-    process.env.LLV_STATE_DIR = previousTestStateDir;
-    resetFilesRouteCacheForTests();
-    closeAgentRegistryForTests();
-    fs.rmSync(testStateDir, { recursive: true, force: true });
-    for (const cache of Object.values(cacheStore.__llvCaches ?? {})) cache.clear();
-  }
-}, 30_000);
-
 test("a cold restart after upgrade rejects pre-#406 persisted lastTurn boundaries and recomputes them", async () => {
   const previousTestStateDir = process.env.LLV_STATE_DIR;
   const testStateDir = path.join(sandbox, "cold-upgrade-last-turn-state");
@@ -1015,7 +947,7 @@ test("a head-model EIO preserves the last complete snapshot until same-identity 
   }
 }, 20_000);
 
-test("65- and 505-file scans share bounded prefixes with migration reconciliation", async () => {
+test("65- and 505-file scans read each bounded prefix once", async () => {
   const previousTestStateDir = process.env.LLV_STATE_DIR;
   const originalOpen = fs.openSync;
   const originalClose = fs.closeSync;
@@ -1083,27 +1015,16 @@ test("65- and 505-file scans share bounded prefixes with migration reconciliatio
       maxReadLength = 0;
 
       const scan = await currentFileScan({ fresh: true });
-      const migrationFiles = scan.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
-      const migrationRegistry = new AgentRegistry(path.join(testStateDir, "migration-registry.json"));
-      const scannedPrefixes = prefixReads;
-      await reconcileMigrationInventory(migrationRegistry, migrationFiles);
-      const reconciledPrefixes = prefixReads;
-      await reconcileMigrationInventory(migrationRegistry, migrationFiles);
-
-      expect(migrationFiles).toHaveLength(count);
-      expect({ scannedPrefixes, reconciledPrefixes, warmPrefixes: prefixReads }).toEqual({
-        scannedPrefixes: count,
-        reconciledPrefixes: count,
-        warmPrefixes: count,
-      });
+      const scannedFiles = scan.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
+      expect(scannedFiles).toHaveLength(count);
+      expect(prefixReads).toBe(count);
       expect(tailReads).toBe(count);
 
       for (const cache of Object.values(cacheStore.__llvCaches ?? {})) cache.clear();
       resetFilesRouteCacheForTests();
       const restarted = await cachedFileScan(undefined, undefined, 0);
       const restartedFiles = restarted.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
-      const restartedRegistry = new AgentRegistry(path.join(testStateDir, "restarted-migration-registry.json"));
-      await reconcileMigrationInventory(restartedRegistry, restartedFiles);
+      expect(restartedFiles).toHaveLength(count);
       expect({ prefixReads, tailReads }).toEqual({ prefixReads: count, tailReads: count });
 
       const changedPath = paths[0]!;
@@ -1111,8 +1032,7 @@ test("65- and 505-file scans share bounded prefixes with migration reconciliatio
       fs.writeFileSync(changedPath, sessionBody(0, "2026-07-16T13:00:00.000Z"));
       fs.utimesSync(changedPath, changedMtime / 1000, changedMtime / 1000);
       const changed = await currentFileScan({ fresh: true });
-      const changedFiles = changed.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
-      await reconcileMigrationInventory(restartedRegistry, changedFiles);
+      expect(changed.snapshot.files.some(entry => entry.path === changedPath)).toBe(true);
       expect(prefixReads).toBe(count + 1);
 
       const retryPath = paths[1]!;
@@ -1136,7 +1056,6 @@ test("65- and 505-file scans share bounded prefixes with migration reconciliatio
       }
       failPath = null;
       const recoveredFiles = recovered.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
-      await reconcileMigrationInventory(restartedRegistry, recoveredFiles);
       expect(recoveredFiles.find((entry) => entry.path === retryPath)?.mtime).toBe(expectedRetryMtime);
       expect(prefixReads).toBe(count + 3);
       expect(maxReadLength).toBeLessThanOrEqual(128 * 1024);
@@ -1150,8 +1069,8 @@ test("65- and 505-file scans share bounded prefixes with migration reconciliatio
       expect(rawHeadBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
 
       fs.rmSync(fixtureDir, { recursive: true, force: true });
-    closeAgentRegistryForTests();
-    fs.rmSync(testStateDir, { recursive: true, force: true });
+      closeAgentRegistryForTests();
+      fs.rmSync(testStateDir, { recursive: true, force: true });
       for (const cache of Object.values(cacheStore.__llvCaches ?? {})) cache.clear();
       resetFilesRouteCacheForTests();
     }
@@ -1393,11 +1312,6 @@ test("a restart served from the persisted scan cache adopts a Codex fork without
   const forkThread = "019f9c11-0000-\x37000-8000-00000000ab20";
   const sourcePath = path.join(fixtureDir, `rollout-${sourceThread}.jsonl`);
   const forkPath = path.join(fixtureDir, `rollout-${forkThread}.jsonl`);
-  const originalOpen = fs.openSync;
-  const originalClose = fs.closeSync;
-  const originalRead = fs.readSync;
-  const tracked = new Map<number, string>();
-  let headerReads = 0;
   const cacheStore = globalThis as typeof globalThis & { __llvCaches?: Record<string, Map<string, unknown>> };
   try {
     process.env.LLV_STATE_DIR = testStateDir;
@@ -1434,34 +1348,7 @@ test("a restart served from the persisted scan cache adopts a Codex fork without
     const restarted = await cachedFileScan(undefined, undefined, 0);
     const restartedFiles = restarted.snapshot.files.filter((entry) => entry.path.startsWith(fixtureDir + path.sep));
     expect(restartedFiles.find((entry) => entry.path === forkPath)?.nativeForkSourceThreadId).toBe(sourceThread);
-
-    fs.openSync = ((filename: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
-      const fd = originalOpen(filename, flags, mode);
-      if (typeof filename === "string" && filename.startsWith(fixtureDir + path.sep)) tracked.set(fd, filename);
-      return fd;
-    }) as typeof fs.openSync;
-    fs.readSync = ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition) => {
-      if (tracked.has(fd) && position === 0) headerReads += 1;
-      return originalRead(fd, buffer, offset, length, position);
-    }) as typeof fs.readSync;
-    fs.closeSync = ((fd: number) => {
-      tracked.delete(fd);
-      return originalClose(fd);
-    }) as typeof fs.closeSync;
-
-    const registry = new AgentRegistry(path.join(testStateDir, "fork-edge-registry.json"));
-    registry.ensureConversation("codex", sourcePath, "a");
-    await reconcileMigrationInventory(registry, restartedFiles);
-
-    expect(headerReads).toBe(0);
-    const conversations = Object.values(registry.snapshot().conversations);
-    expect(conversations).toHaveLength(1);
-    expect(conversations[0]!.providerForkPaths).toEqual([forkPath]);
-    expect(registry.conversationForPath(forkPath)?.id).toBe(registry.conversationForPath(sourcePath)?.id);
   } finally {
-    fs.openSync = originalOpen;
-    fs.closeSync = originalClose;
-    fs.readSync = originalRead;
     fs.rmSync(fixtureDir, { recursive: true, force: true });
     process.env.LLV_STATE_DIR = previousTestStateDir;
     resetFilesRouteCacheForTests();

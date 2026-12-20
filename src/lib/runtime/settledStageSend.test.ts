@@ -12,7 +12,7 @@ import path from "node:path";
 import { afterAll, expect, setSystemTime, test } from "bun:test";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries, recoverConversationDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { buildPipeline, loadPipelines, pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import type { PipelineAttemptState, PipelineStageAttempt } from "@/lib/pipelines/types";
@@ -207,7 +207,7 @@ test("the migration sweep calls only a reservation older than the serving proces
     const orphan = f.registry.holdDelivery(f.conversation.id, "never assigned to a host", "orphan-after-start");
     setSystemTime(new Date("2026-11-16T23:49:22.000Z"));
     const servingStartedAt = Date.parse("2026-11-16T22:10:00.000Z");
-    await reconcileMigrations({} as never, { async deliver() { throw new Error("an orphan is never delivered"); } },
+    await recoverConversationDeliveries({} as never, { async deliver() { throw new Error("an orphan is never delivered"); } },
       f.registry, { servingStartedAt });
     const error = f.registry.snapshot().heldDeliveries[orphan.id]!.error!;
     expect(f.registry.snapshot().heldDeliveries[orphan.id]).toMatchObject({ state: "failed" });
@@ -215,7 +215,7 @@ test("the migration sweep calls only a reservation older than the serving proces
     expect(error).toContain("no host owns its conversation and no launch is starting for it");
 
     const residue = f.registry.holdDelivery(f.conversation.id, "admitted by the previous release", "orphan-before-start");
-    await reconcileMigrations({} as never, { async deliver() { throw new Error("an orphan is never delivered"); } },
+    await recoverConversationDeliveries({} as never, { async deliver() { throw new Error("an orphan is never delivered"); } },
       f.registry, { servingStartedAt: Date.parse("2026-11-17T00:30:00.000Z") });
     expect(f.registry.snapshot().heldDeliveries[residue.id]).toMatchObject({
       state: "failed", error: expect.stringContaining("upgrade-era reservation has no durable owner evidence") });

@@ -1,5 +1,18 @@
 # Authoritative seat quota recovery
 
+## Recovery after a usage limit
+
+As of 2026-12-15, leave the affected work stopped. Check the task, account
+label and reset time in the notice. Wait for the operator to request a move
+and confirm the named destination is allowed. Use the conversation command
+`select-account` for the named conversation, then continue from its saved
+history. For a parked pipeline, set the account with `override-stage` and
+request `retry-stage`. Verify the original checkout and progress before
+continuing. A reset alone has no effect on a stopped run.
+
+## Historical design before #5064
+
+
 The pipeline provider-reset recovery selects stage attempts with a retained
 provider wait. A standalone orchestrator seat has no such attempt. Its input
 can already have a delivered receipt when Claude closes the turn with a quota

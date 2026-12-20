@@ -53,7 +53,14 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     account the operator removed names nothing, so every launch, resume and
     automatic pick falls back to an account that exists. */
 export function routedAccountId(engine: "claude" | "codex"): string | null {
-  return listedAccountId(engine, agentRegistry().engineRouting(engine).activeAccountId);
+  const routed = listedAccountId(engine, agentRegistry().engineRouting(engine).activeAccountId);
+  if (routed) return routed;
+  // A removed route leaves only the engine default. If that login is also
+  // absent, use the first installed login without consulting usage.
+  const active = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
+  const accounts = engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
+  return accounts.find(account => account.id === active && account.authPresent)?.id
+    ?? accounts.find(account => account.authPresent)?.id ?? active;
 }
 
 /** A preferred account id while it is still listed, else null. */
@@ -181,7 +188,6 @@ export async function resolveHealthySpawnAccount(
     preferredId: routing ?? null,
     model,
     ranking,
-    /* Both historical launch hints now share reset-aware capacity ranking. */
     unbound: "engine-default" as const,
   };
   /* The pick nobody named: the pool, then capacity, in that order. Computed
@@ -200,7 +206,8 @@ export async function resolveHealthySpawnAccount(
     }
     appliedTier = null;
   }
-  const tierSelection = appliedTier && offers ? { ...selectionInput, unavailableIds: offers.lacking } : selectionInput;
+  const tierSelection = appliedTier && offers ? { ...selectionInput, unavailableIds: offers.lacking,
+    preferredId: routing && offers.offering.includes(routing) ? routing : offers.offering[0] } : selectionInput;
   const firstPick = selectProjectAccount(tierSelection);
   /* A pool refused on a Codex exhaustion that may be history is read live
      once before the launch is turned away (task 8feee404). */
@@ -208,7 +215,7 @@ export async function resolveHealthySpawnAccount(
     && await refreshStaleExhaustion(engine, appliedTier && offers ? firstPick.allowedAccountIds.filter(id => offers.offering.includes(id)) : firstPick.allowedAccountIds, { model })
     ? selectProjectAccount({ ...tierSelection, observations: registry.quotaObservations(engine) })
     : firstPick;
-  if (named === null && automatic.kind !== "available" && appliedTier && !serviceTier!.required) {
+  if (named === null && automatic.kind === "unavailable" && appliedTier && !serviceTier!.required) {
     appliedTier = null;
     automatic = selectProjectAccount({ ...selectionInput, observations: registry.quotaObservations(engine) });
   }
@@ -267,29 +274,7 @@ export async function resolveHealthySpawnAccount(
         ...(serviceTier ? { serviceTier: appliedTier } : {}) };
     }
   }
-  /* The named account is a candidate whether or not the pool contains it — the
-     explicit choice above already decided that. Filtering it out here would
-     make the health pass answer `requestedExists: false` and quietly launch on
-     the automatic account instead, which is the substitution this seam refuses
-     to make in every other branch.
-
-     ON AN UNREADABLE RECORD THE NAMED ACCOUNT IS THE ONLY CANDIDATE. `allowed`
-     is null there because no pool could be READ, not because none was drawn —
-     and handing that null to the filter would put every Claude account in front
-     of the health pass, so a named-but-inadmissible account degrades onto one
-     the machine picked with the fence unread. That is the same thing the Codex
-     branch's `hasAutomatic` guard above refuses, one branch over. The choice
-     still stands; there is simply nothing behind it to fall back to. */
-  const selectionTime = Date.now();
-  const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
-    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
-  const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
-  const accounts = named === null ? claudeAccounts.filter(account => {
-    const capacity = claudeCapacity.get(account.id);
-    return ranking
-      ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
-      : capacity !== "exhausted";
-  }) : claudeAccounts;
+  const accounts = claudeAccounts.filter(account => account.id === routed);
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -303,7 +288,7 @@ export async function resolveHealthySpawnAccount(
   try {
     const selected = await selectHealthyClaudeAccount(
       accounts,
-      requestedExists ? routed : active,
+      routed,
       undefined,
       named !== null && requestedExists,
       active,
@@ -355,7 +340,7 @@ export class ProjectAccountRefusedError extends Error {
     detail?: string,
     /** The caller may not see which accounts exist: the message names none of
         them and carries no limit window. The resolution still drives retries. */
-    concealed = false,
+    readonly concealed = false,
   ) {
     const refusal = concealed ? hiddenAccountsSelectionRefusal(engine, project ?? "") : projectAccountRefusalDetail(resolution, engine, project ?? "");
     super(detail && !concealed ? `${refusal}: ${detail}` : refusal);
@@ -480,8 +465,8 @@ export function resolveContinuityAccount(
  *   project's pool first, capacity second, an exhausted pool reported and an
  *   unreadable record refused before any spec is built.
  *
- * A project with no binding uses the same capacity ranking across all listed
- * accounts. A recorded account above keeps continuity without reranking.
+ * A project with no binding uses the routed account. A recorded account
+ * keeps continuity across routing changes.
  */
 export function resolveResumeAccountId(
   engine: "claude" | "codex",
@@ -503,8 +488,7 @@ export function resolveResumeAccountId(
     accounts,
     observations: registry.quotaObservations(engine),
     bindings,
-    /* Keep the historical routing tie-break only for a bound resume. */
-    preferredId: allowed === null ? null : routedAccountId(engine),
+    preferredId: routedAccountId(engine),
     unbound: "engine-default",
   });
   if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, project);

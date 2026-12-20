@@ -64,9 +64,7 @@ function bindBoth(): void {
 
 /** A live, fresh sample per account; `usedPercent` 100 is a confirmed exhaustion. */
 function quotas(registry: InstanceType<typeof AgentRegistry>, usage: Record<string, number>): void {
-  registry.recordQuotaEvaluation({
-    engine: "codex",
-    observations: Object.entries(usage).map(([accountId, usedPercent]) => ({
+  registry.recordQuotaObservations(Object.entries(usage).map(([accountId, usedPercent]) => ({
       engine: "codex" as const,
       accountId,
       authenticated: true,
@@ -80,12 +78,7 @@ function quotas(registry: InstanceType<typeof AgentRegistry>, usage: Record<stri
       provenance: { source: "live" as const, reason: null, staleSince: null },
       observedAt: new Date(NOW - 1_000).toISOString(),
       bootId: "boot-structured-placement",
-    })),
-    signature: null,
-    bootId: "boot-structured-placement",
-    now: new Date(NOW).toISOString(),
-    minimumGapMs: 60_000,
-  });
+    })));
 }
 
 function placedConversation() {
@@ -172,7 +165,7 @@ test("a send keeps the healthy pool account the conversation was placed on", asy
   expect(after.generations.at(-1)?.accountId).toBe(PLACED);
 });
 
-test("a send still follows routing once the placed account has no room left", async () => {
+test("a send stays on its placed account when that account has no room left", async () => {
   bindBoth();
   const { registry, conversation } = placedConversation();
   quotas(registry, { [PLACED]: 100, [ROUTED]: 10 });
@@ -180,19 +173,24 @@ test("a send still follows routing once the placed account has no room left", as
 
   const result = await send(registry, conversation.id, commands);
 
-  expect(result).toMatchObject({ ok: true, structured: true, outcome: "held" });
-  expect(commands).toEqual([]);
-  expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED, phase: "requested" });
+  /* A usage limit stops work and notifies the seat; it never moves a send. */
+  expect(result).toMatchObject({ ok: true, structured: true, outcome: "queued" });
+  expect(commands).toEqual(["keep going"]);
+  const after = registry.conversation(conversation.id)!;
+  expect(after.migration).toBeNull();
+  expect(after.generations.at(-1)?.accountId).toBe(PLACED);
 });
 
-test("a send on an unbound project follows routing exactly as it always did", async () => {
+test("a send on an unbound project stays on its own account instead of following routing", async () => {
   const { registry, conversation } = placedConversation();
   quotas(registry, { [PLACED]: 40, [ROUTED]: 10 });
   const commands: string[] = [];
 
   const result = await send(registry, conversation.id, commands);
 
-  expect(result).toMatchObject({ ok: true, structured: true, outcome: "held" });
-  expect(commands).toEqual([]);
-  expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED });
+  expect(result).toMatchObject({ ok: true, structured: true, outcome: "queued" });
+  expect(commands).toEqual(["keep going"]);
+  const after = registry.conversation(conversation.id)!;
+  expect(after.migration).toBeNull();
+  expect(after.generations.at(-1)?.accountId).toBe(PLACED);
 });

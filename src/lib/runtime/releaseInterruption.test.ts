@@ -8,7 +8,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { AgentRegistry, RegistryWriterBusyError, setAgentRegistryForTests, type ProcessIdentity } from "@/lib/agent/registry";
 import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";

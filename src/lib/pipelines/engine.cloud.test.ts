@@ -161,6 +161,7 @@ afterAll(() => fs.rmSync(setupRoot, { recursive: true, force: true }));
 let setupProject: string | undefined;
 
 afterEach(async () => {
+  await settlePipelineControllerJobs();
   if (setupProject) await setProjectSetupRecipe(setupProject, null);
   setupProject = undefined;
 });

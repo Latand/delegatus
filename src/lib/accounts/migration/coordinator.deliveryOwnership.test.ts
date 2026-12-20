@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
-import { reconcileMigrations } from "./coordinator";
+import { recoverConversationDeliveries } from "./manualSwitch";
 import { noSuccessor } from "./peakLoad.fixture";
 
 function seed(directory: string) {
@@ -46,7 +46,7 @@ for (const mode of ["off", "sqlite"] as const) test(`${mode}: the advancing actu
   const dispatched: string[] = [];
   const before = registry.snapshot().heldDeliveries;
   try {
-    for (let pass = 0; pass < 4; pass++) await reconcileMigrations(noSuccessor, {
+    for (let pass = 0; pass < 4; pass++) await recoverConversationDeliveries(noSuccessor, {
       async deliver({ delivery }) { dispatched.push(delivery.command.operationId); return "delivered"; },
       async reconcileUncertain() { return "delivery-uncertain"; },
     }, registry, { passBudgetMs: 20_000, servingStartedAt: 0 });
@@ -125,7 +125,7 @@ for (const work of ["uncertain", "generation", "receipt", "ownerless"] as const)
   try {
     for (let pass = 0; pass < 2; pass++) {
       reads = 0;
-      await reconcileMigrations(noSuccessor, {
+      await recoverConversationDeliveries(noSuccessor, {
         async deliver() { dispatched++; return "held"; },
         async reconcileUncertain() { return "delivery-uncertain"; },
         actuates: () => false,

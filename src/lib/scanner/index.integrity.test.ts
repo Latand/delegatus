@@ -17,9 +17,7 @@ const { cachedFileScan, currentFileScan, resetFilesRouteCacheForTests, setFileSc
 const { runFileCatalogScan } = await import("./scanCoordinator");
 const { listFilesWithProjectCatalog } = await import("./index");
 const { tailRecordsResult, transcriptTurnResult } = await import("./activity");
-const { AgentRegistry, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
-const { reconcileMigrationInventory } = await import("@/lib/accounts/migration/coordinator");
-const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 
 const header = JSON.stringify({ type: "session_meta", payload: { cwd: "/repo/scan-integrity" } });
 const started = JSON.stringify({ type: "event_msg", payload: { type: "task_started" } });
@@ -60,19 +58,6 @@ test("a damaged historical tail retains its row and cannot block a healthy curre
   expect(transcriptTurnResult(damaged, unknown.size, unknown.mtime * 1000, "codex")).toMatchObject({
     complete: false, turn: { state: "unknown" },
   });
-
-  const registry = new AgentRegistry(path.join(sandbox, "inventory.json"), undefined, undefined, { sqliteMode: "off" });
-  try {
-    const conversation = registry.ensureConversation("codex", damaged, "default");
-    registry.reconcileConversations([{
-      engine: "codex", path: damaged, accountId: null, launchProfile: emptyLaunchProfile({ cwd: "/repo/scan-integrity" }),
-      turn: { state: "busy", source: "lifecycle", terminalAt: null }, observedAt: new Date().toISOString(),
-    }]);
-    await reconcileMigrationInventory(registry, scan.snapshot.files);
-    expect(registry.conversation(conversation.id)?.turn.state).toBe("busy");
-  } finally {
-    registry.close();
-  }
 });
 
 test("an append during hydration is retried at its current identity", async () => {

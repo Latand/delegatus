@@ -6,7 +6,7 @@ import { holdBeforeEachWrite, whileRegistryWriterHeld, registryLockHolder, sqlit
 import { setBoardFileForTests } from "@/lib/board/store";
 import { blockingWaitDiagnostics, resetBlockingWaitsForTests } from "@/lib/blockingWaits";
 
-import { advanceConversationMigration, drainHeldDeliveries, reconcileMigrations, type HeldDeliveryPort } from "./coordinator";
+import { advanceConversationMigration, drainHeldDeliveries, recoverConversationDeliveries, type HeldDeliveryPort } from "./manualSwitch";
 import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 
 /*
@@ -95,10 +95,10 @@ function waits(label: string) {
   return blockingWaitDiagnostics().longest.filter((sample) => sample.site === "registry-lock-async" && sample.label === label);
 }
 
-function startSwitch(store: AgentRegistry, names: string[], requestId: string) {
+function startSwitch(store: AgentRegistry, names: string[]) {
   store.reconcileConversations(names.map((name) => observation(`/${name}.jsonl`, "a")));
   const conversations = names.map((name) => store.conversationForPath(`/${name}.jsonl`)!);
-  store.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId, expectedRevision: store.engineRouting("codex").revision });
+  for (const conversation of conversations) store.requestConversationReseat(conversation.id, "b");
   return conversations;
 }
 
@@ -146,7 +146,7 @@ for (const publication of ["owner", "claim"] as const) test(`orphan cleanup pres
     const delivery: HeldDeliveryPort = { ...port(delivered), async reconcileUncertain({ clientMessageId }) {
       delivered.push(clientMessageId); return "delivered";
     } };
-    await reconcileMigrations(provider(), delivery, store, { passBudgetMs: 2_000 });
+    await recoverConversationDeliveries(provider(), delivery, store, { passBudgetMs: 2_000 });
     expect(store.snapshot().heldDeliveries[held.id]?.state).not.toBe("failed");
     await drainHeldDeliveries(conversation.id, delivery, store);
     await drainHeldDeliveries(conversation.id, delivery, store);
@@ -162,7 +162,7 @@ for (const publication of ["owner", "claim"] as const) test(`orphan cleanup pres
 describe("the account-migration coordinator's registry writes wait off the event loop", () => {
   test("the drain's claim and settle wait for a lock held elsewhere, correlated with the send's operation", async () => {
     const { store, holder } = fixture("drain");
-    const [conversation] = startSwitch(store, ["drain-wait"], "drain-wait");
+    const [conversation] = startSwitch(store, ["drain-wait"]);
     await advanceConversationMigration(conversation!.id, store, provider());
     const held = store.holdDelivery(conversation!.id, "drain fixture", "drain-wait-1");
     const delivered: string[] = [];
@@ -184,7 +184,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("every write that advances a switch waits off the loop, the failure transition and the cleanup records included", async () => {
     const { store, holder } = fixture("advance");
-    const [moving, failing] = startSwitch(store, ["advance-moving", "advance-failing"], "advance-wait");
+    const [moving, failing] = startSwitch(store, ["advance-moving", "advance-failing"]);
     store.holdDelivery(moving!.id, "moving fixture", "advance-moving-1");
     const delivered: string[] = [];
     let cleaned = 0;
@@ -192,7 +192,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
     resetBlockingWaitsForTests(() => {});
     const hook = holdBeforeEachWrite(store, holder, 120, /coordinator\.ts/);
-    await whileRegistryWriterHeld(holder, () => reconcileMigrations(switching, port(delivered), store, { passBudgetMs: 25_000 }), { alreadyHeld: false });
+    await whileRegistryWriterHeld(holder, () => recoverConversationDeliveries(switching, port(delivered), store, { passBudgetMs: 25_000 }), { alreadyHeld: false });
     hook.restore();
     expect(hook.unwrapped).toEqual([]);
 
@@ -213,14 +213,14 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("a commit refused for the lock leaves the switch verifying and the next pass commits it once, carrying the held send once", async () => {
     const { store, holder } = fixture("commit", 150);
-    const [conversation] = startSwitch(store, ["commit-refused"], "commit-refused");
+    const [conversation] = startSwitch(store, ["commit-refused"]);
     const held = store.holdDelivery(conversation!.id, "commit fixture", "commit-refused-1");
     const counts = { create: 0, verify: 0, publish: 0, successors: new Set<string>() };
     let refuse = true;
     const switching = provider({ counts, beforeCommit: async () => { if (refuse) { refuse = false; await holder.hold(); } } });
     const delivered: string[] = [];
 
-    await whileRegistryWriterHeld(holder, () => reconcileMigrations(switching, port(delivered), store), { release: false, alreadyHeld: false });
+    await whileRegistryWriterHeld(holder, () => recoverConversationDeliveries(switching, port(delivered), store), { release: false, alreadyHeld: false });
 
     expect(store.conversation(conversation!.id)!.migration).toMatchObject({ phase: "verifying" });
     expect(store.snapshot().heldDeliveries[held.id]).toMatchObject({ state: "held" });
@@ -228,7 +228,7 @@ describe("the account-migration coordinator's registry writes wait off the event
     expect(waits("migration.commit")[0]).toMatchObject({ operationId: store.conversation(conversation!.id)!.migration!.operationId });
 
     await holder.release();
-    await reconcileMigrations(switching, port(delivered), store);
+    await recoverConversationDeliveries(switching, port(delivered), store);
     expect(store.conversation(conversation!.id)!.migration).toMatchObject({ phase: "committed" });
     expect(delivered).toEqual(["commit-refused-1"]);
     expect(counts.successors.size).toBe(1);
@@ -237,20 +237,20 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("an advancement whose provider receipt the lock refused resumes on the next pass with the same successor", async () => {
     const { store, holder } = fixture("receipt", 150);
-    const [conversation] = startSwitch(store, ["receipt-refused"], "receipt-refused");
+    const [conversation] = startSwitch(store, ["receipt-refused"]);
     store.holdDelivery(conversation!.id, "receipt fixture", "receipt-refused-1");
     const counts = { create: 0, verify: 0, publish: 0, successors: new Set<string>() };
     let refuse = true;
     const switching = provider({ counts, beforeReceipt: async () => { if (refuse) { refuse = false; await holder.hold(); } } });
     const delivered: string[] = [];
 
-    await whileRegistryWriterHeld(holder, () => reconcileMigrations(switching, port(delivered), store), { release: false, alreadyHeld: false });
+    await whileRegistryWriterHeld(holder, () => recoverConversationDeliveries(switching, port(delivered), store), { release: false, alreadyHeld: false });
 
     expect(store.conversation(conversation!.id)!.migration).toMatchObject({ phase: "successor-starting", providerReceipt: null });
     expect(waits("migration.receipt").length).toBe(1);
 
     await holder.release();
-    await reconcileMigrations(switching, port(delivered), store);
+    await recoverConversationDeliveries(switching, port(delivered), store);
     expect(store.conversation(conversation!.id)!.migration).toMatchObject({ phase: "committed" });
     expect(counts).toMatchObject({ create: 2, verify: 1, publish: 1 });
     expect(counts.successors.size).toBe(1);
@@ -259,7 +259,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("a refused continuity path and a refused phase transition resume the same way", async () => {
     const { store, holder } = fixture("transition", 150);
-    const [conversation] = startSwitch(store, ["transition-refused"], "transition-refused");
+    const [conversation] = startSwitch(store, ["transition-refused"]);
     store.holdDelivery(conversation!.id, "transition fixture", "transition-refused-1");
     const counts = { create: 0, verify: 0, publish: 0, successors: new Set<string>() };
     const switching = provider({ counts, continuity: true });
@@ -267,7 +267,7 @@ describe("the account-migration coordinator's registry writes wait off the event
     const phase = store.conversation(conversation!.id)!.migration!.phase;
 
     await holder.hold();
-    await whileRegistryWriterHeld(holder, () => reconcileMigrations(switching, port(delivered), store), { release: false });
+    await whileRegistryWriterHeld(holder, () => recoverConversationDeliveries(switching, port(delivered), store), { release: false });
 
     expect(store.conversation(conversation!.id)!.migration!.phase).toBe(phase);
     expect(counts.create).toBe(0);
@@ -284,13 +284,13 @@ describe("the account-migration coordinator's registry writes wait off the event
         return continuing.create(input);
       },
     };
-    await reconcileMigrations(refusing, port(delivered), store);
+    await recoverConversationDeliveries(refusing, port(delivered), store);
     expect(store.conversation(conversation!.id)!.migration).toMatchObject({ phase: "successor-starting", providerReceipt: null });
     expect(store.conversation(conversation!.id)!.continuityPaths).toEqual([]);
     expect(waits("migration.continuity").length).toBe(1);
 
     await holder.release();
-    await reconcileMigrations(refusing, port(delivered), store);
+    await recoverConversationDeliveries(refusing, port(delivered), store);
     expect(store.conversation(conversation!.id)!.migration).toMatchObject({ phase: "committed" });
     expect(counts.successors.size).toBe(1);
     expect(delivered).toEqual(["transition-refused-1"]);
@@ -310,14 +310,14 @@ describe("the account-migration coordinator's registry writes wait off the event
     };
 
     await holder.hold();
-    await whileRegistryWriterHeld(holder, () => reconcileMigrations(provider(), reconciling, store), { release: false });
+    await whileRegistryWriterHeld(holder, () => recoverConversationDeliveries(provider(), reconciling, store), { release: false });
 
     expect(reconciled).toEqual([]);
     expect(store.snapshot().heldDeliveries[orphan.id]).toMatchObject({ state: "assigned" });
     expect(waits("delivery.cancel")[0]).toMatchObject({ operationId: orphan.command.operationId });
 
     await holder.release();
-    await reconcileMigrations(provider(), reconciling, store);
+    await recoverConversationDeliveries(provider(), reconciling, store);
     expect(store.snapshot().heldDeliveries[orphan.id]?.state ?? "failed").toBe("failed");
     expect(reconciled).toEqual(["orphan-claimed"]);
   });

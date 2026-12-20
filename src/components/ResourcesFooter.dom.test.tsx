@@ -317,7 +317,7 @@ const VIEWER: ResourcesViewer = {
   processes: [
     { pid: 10, role: "server", name: "bun-container", rssBytes: 1_300 * 1024 ** 2, swapBytes: 0, procCount: 1 },
     { pid: 20, role: "runtime-host", name: "main", rssBytes: 700 * 1024 ** 2, swapBytes: 0, procCount: 1 },
-    { pid: 11, role: "worker", name: "accountMigrationController.worker", rssBytes: 1_000 * 1024 ** 2, swapBytes: 512 * 1024 ** 2, procCount: 1 },
+    { pid: 11, role: "worker", name: "viewerMaintenance.worker", rssBytes: 1_000 * 1024 ** 2, swapBytes: 512 * 1024 ** 2, procCount: 1 },
   ],
 };
 
@@ -375,7 +375,7 @@ test("Delegatus's own processes are listed with their memory and no kill control
   expect(rows).toEqual([
     "web server1.3 GiB",
     "runtime host700 MiB",
-    "worker · accountMigrationController.worker1000 MiB + 512 MiB swap",
+    "worker · viewerMaintenance.worker1000 MiB + 512 MiB swap",
   ]);
   expect(section.querySelectorAll("button")).toHaveLength(0);
   /* The bulk kills count agent rows only. */

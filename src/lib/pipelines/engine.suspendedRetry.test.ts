@@ -62,7 +62,8 @@ test.each([false, true])("a suspended stage retries on its configured runtime be
   const f = await suspendedFixture();
   expect((await patchPipeline(f.lane.id, { action: "override-stage", stageId: "build", engine: "claude", model: "opus", effort: "high",
     account: null, serviceTier: null, applyNow: true, expectedAttempt: 1 }, f.h.ports)).status).toBe(409);
-  expect(await f.override()).toMatchObject({ graphEdit: { effect: "pending-next-attempt", appliesFromAttempt: 2 } });
+  expect(await f.override()).toMatchObject({ graphEdit: { effect: "applied", appliesFromAttempt: 2 } });
+  expect(f.current().state).toBe("needs_decision");
   if (pause) {
     expect((await patchPipeline(f.lane.id, { action: "pause" }, f.h.ports)).error).toBeUndefined();
     expect((await patchPipeline(f.lane.id, { action: "resume" }, f.h.ports)).error).toBeUndefined();
@@ -83,10 +84,15 @@ test.each([false, true])("a suspended stage retries on its configured runtime be
   expect(f.h.calls.some(call => /reset --hard|clean -/.test(call))).toBe(false);
 });
 
-test("a spare recovery can exhaust again and an explicit retry still leaves its old engine and pin", async () => {
+test("a second limit stops an explicitly selected spare until the next manual move", async () => {
   const f = await suspendedFixture();
   f.pools.codex.push("account-b");
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect((await patchPipeline(f.lane.id, { action: "override-stage", stageId: "build", account: "account-b" }, f.h.ports)).error).toBeUndefined();
+  expect((await f.retry()).error).toBeUndefined();
+  await tickPipelines([], f.h.ports);
   expect(f.attempts()[1]).toMatchObject({ effectiveRole: { engine: "codex", serviceTier: "ultrafast" }, accountId: "account-b" });
   f.exhaust("codex", "account-b");
   await tickPipelines([], f.h.ports);
@@ -179,6 +185,13 @@ test.each([null, "account-b"])("same-engine explicit retry honors the configured
   for (const row of f.observations.filter(row => row.engine === "codex"))
     row.authCheckedAt = row.observedAt = new Date(Date.parse(f.h.ports.now()) - 6 * 60_000).toISOString();
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+  if (!account) {
+    expect(f.current().state).toBe("needs_decision");
+    expect(f.attempts()).toHaveLength(1);
+    expect(f.attempts()[0]!.accountId).toBe("account-a");
+    expect(f.h.spawnInputs).toHaveLength(1);
+    return;
+  }
   const next = f.attempts()[1]!;
   expect(next).toMatchObject({ effectiveRole: { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, definition: { account }, accountId: "account-b" });
   expect(next.effectiveRole.serviceTier).toBeUndefined();
@@ -186,21 +199,26 @@ test.each([null, "account-b"])("same-engine explicit retry honors the configured
   expect(f.h.spawnInputs[1]).toMatchObject({ requestedAccountId: account, unavailableAccountIds: ["account-a"] });
 });
 
-test("a retry with no target capacity reports its wait and uses the configured target once capacity returns", async () => {
+test("a refused retry needs a new request after the chosen account resets", async () => {
   const f = await suspendedFixture();
   await f.override("claude", "account-c");
   f.exhaust("claude", "account-c");
   expect((await f.retry()).error).toBeUndefined();
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
-  expect(f.current().stateDetail).toContain("configured claude");
+  expect(f.current().state).toBe("needs_decision");
+  expect(f.attempts()[0]!.suspension?.retryRequestedAt).toBeUndefined();
   f.observations.find(row => row.engine === "claude" && row.accountId === "account-c")!.limits!.weekly!.usedPercent = 20;
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect((await f.retry()).error).toBeUndefined();
+  await tickPipelines([], f.h.ports);
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-c", definition: { account: "account-c" } });
   expect(f.h.spawnInputs[1]!.requestedAccountId).toBe("account-c");
 });
 
-test("target binding revoked during the last stop holds the retry until it is restored", async () => {
+test("target binding revoked during the last stop invalidates the retry even after it is restored", async () => {
   const f = await suspendedFixture();
   await f.override();
   const stop = f.h.ports.stopStageAgent;
@@ -223,6 +241,9 @@ test("target binding revoked during the last stop holds the retry until it is re
   expect(f.h.spawnInputs).toHaveLength(1);
   f.pools.claude.push("account-c");
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  expect((await f.retry()).error).toBeUndefined();
+  await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(2);
   expect(f.attempts()[1]!.accountId).toBe("account-c");
 });
@@ -269,11 +290,18 @@ test.each([false, true])("a fresh controller consumes a pending explicit retry f
   `], { env: { ...process.env, LLV_TEST_RETRY_ACCOUNTS: snapshot }, stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(30_000) });
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-  expect(JSON.parse(stdout.trim())).toEqual([{ n: 1, engine: "codex", account: changed ? "account-a" : null }, { n: 2, engine: changed ? "claude" : "codex", account: null }]);
+  expect(JSON.parse(stdout.trim())).toEqual([{ n: 1, engine: "codex", account: changed ? "account-a" : null },
+    ...changed ? [{ n: 2, engine: "claude", account: null }] : []]);
   f.h.ports.conversationDeliveryOutstanding = () => false;
   await tickPipelines([], f.h.ports);
+  if (!changed) {
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(f.attempts()[0]!.suspension?.retryRequestedAt).toBeUndefined();
+    expect(f.current().state).toBe("needs_decision");
+    return;
+  }
   expect(f.h.spawnInputs).toHaveLength(2);
-  expect(f.h.spawnInputs[1]!.role.engine).toBe(changed ? "claude" : "codex");
+  expect(f.h.spawnInputs[1]!.role.engine).toBe("claude");
   expect(f.h.spawnInputs[1]!.requestedAccountId).toBeNull();
 });
 
@@ -283,10 +311,14 @@ test("explicit retry retains an unchanged exhausted pin until the operator clear
   expect((await f.retry()).error).toBeUndefined();
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
-  expect(f.current().stateDetail).toContain("configured codex");
+  expect(f.current().state).toBe("needs_decision");
+  expect(f.attempts()[0]!.suspension?.retryRequestedAt).toBeUndefined();
   expect(f.current().stages[0]!.account).toBe("account-a");
   expect((await f.override()).error).toBeUndefined();
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  expect((await f.retry()).error).toBeUndefined();
+  await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(2);
   expect(f.h.spawnInputs[1]!.role.engine).toBe("claude");
 });
@@ -330,7 +362,8 @@ test("unreadable old quota cannot select the runtime of an explicit retry", asyn
 test("an unlaunched guarded replacement rebinds itself to the current runtime without adding a launchless edge", async () => {
   const f = await suspendedFixture();
   f.pools.codex.push("account-b");
-  await tickPipelines([], f.h.ports);
+  expect((await f.override("codex", "account-b")).error).toBeUndefined();
+  expect((await f.retry()).error).toBeUndefined();
   expect(f.attempts()).toHaveLength(2);
   f.exhaust("codex", "account-b");
   await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);

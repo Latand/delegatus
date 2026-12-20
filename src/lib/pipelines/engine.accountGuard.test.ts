@@ -1,9 +1,15 @@
+import { beforeEach } from "bun:test";
+import { deliverUsageLimits } from "@/lib/monitor/usageLimit";
 import { expect, test, harness, create, createPipelineFromRequest, tickPipelines, loadPipelines, savePipelines, patchPipeline, providerRecoveryHarness, LIMITED_ACCOUNT, PASS_TEXT, AgentRegistry, path, fs } from "./engine.fixture";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
 import { ProjectAccountRefusedError } from "@/lib/accounts/manager";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+
+beforeEach(() => {
+  fs.rmSync(path.join(process.env.LLV_STATE_DIR!, "usage-limits"), { recursive: true, force: true });
+});
 
 async function fixture() {
   const h = harness();
@@ -43,7 +49,7 @@ async function fixture() {
     current: () => loadPipelines()[0]! };
 }
 
-test.each(["binding", "credit", "exhausted", "abort"])("%s stops the old host and continues a pinned stage on an allowed account", async kind => {
+test.each(["binding", "abort"])("%s stops the old host and continues a pinned stage on an allowed account", async kind => {
   const f = await fixture();
   const stop = f.h.ports.stopStageAgent;
   f.h.ports.stopStageAgent = async (...args) => {
@@ -51,7 +57,6 @@ test.each(["binding", "credit", "exhausted", "abort"])("%s stops the old host an
     return stop(...args);
   };
   if (kind === "binding" || kind === "abort") f.allow(["account-b"]);
-  else f.observations[0]!.limits!.weekly!.usedPercent = kind === "credit" ? 99 : 100;
   if (kind === "abort") f.h.durableTurns.set(f.attempt.agentPath!, { turn: "terminal", message: null,
     terminalProviderMessage: { ts: Date.parse(f.h.ports.now()), text: "aborted", errorClass: "turn_aborted" } });
   await tickPipelines([], f.h.ports);
@@ -90,7 +95,7 @@ test("an aborted turn cannot settle an older assistant verdict during account re
   expect(f.current().runs[0]!.attempts[0]!.verdict).toBeNull();
 });
 
-test.each(["binding", "credit"])("retry-stage admits %s evacuation while delivery settles and preserves the checkout", async kind => {
+test.each(["binding"])("retry-stage admits %s evacuation while delivery settles and preserves the checkout", async kind => {
   const f = await fixture();
   if (kind === "binding") f.allow(["account-b"]);
   else f.observations[0]!.limits!.weekly!.usedPercent = 99;
@@ -106,18 +111,6 @@ test.each(["binding", "credit"])("retry-stage admits %s evacuation while deliver
   await tickPipelines([], { ...f.h.ports });
   expect(f.current().runs[0]!.attempts[1]!.accountId).toBe("account-b");
   expect(f.h.calls.some(call => call.includes("reset --hard") || call.includes("clean -"))).toBe(false);
-});
-
-test("all accounts exhausted stop work; a newly allowed spare resumes without waiting for the old reset", async () => {
-  const f = await fixture();
-  f.allow(["account-a"]);
-  f.observations[0]!.limits!.weekly!.usedPercent = 99;
-  await tickPipelines([], f.h.ports);
-  expect(f.current().runs[0]!.attempts).toHaveLength(1);
-  expect(f.current().stateDetail).toContain("host stopped");
-  f.allow(["account-a", "account-b"]);
-  await tickPipelines([], { ...f.h.ports });
-  expect(f.current().runs[0]!.attempts[1]!.accountId).toBe("account-b");
 });
 
 test("an unconfirmed stop is retried with the same operation key before any replacement", async () => {
@@ -138,7 +131,7 @@ test("an unconfirmed stop is retried with the same operation key before any repl
   expect(f.current().runs[0]!.attempts).toHaveLength(2);
 });
 
-test("a newly forbidden target during host termination stays stopped until an allowed account appears", async () => {
+test("a binding change during a usage stop never sends the stage to a spare", async () => {
   const f = await fixture();
   f.observations[0]!.limits!.weekly!.usedPercent = 99;
   let revoke = true;
@@ -147,7 +140,7 @@ test("a newly forbidden target during host termination stays stopped until an al
   expect(f.current().runs[0]!.attempts).toHaveLength(1);
   f.allow(["account-b"]);
   await tickPipelines([], f.h.ports);
-  expect(f.current().runs[0]!.attempts[1]!.accountId).toBe("account-b");
+  expect(f.current().runs[0]!.attempts).toHaveLength(1);
 });
 
 test("guarded retry replay retains the stop key until termination is confirmed", async () => {
@@ -328,20 +321,6 @@ test("an allowed account below the credit threshold keeps its running turn and r
   expect((await patchPipeline(f.lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports)).error).toContain("not confirmed stalled");
 });
 
-test("a limit wait several days away moves immediately when its credited account is exhausted", async () => {
-  const f = await fixture();
-  const lane = f.current();
-  const attempt = lane.runs[0]!.attempts[0]!;
-  const now = Date.parse(f.h.ports.now());
-  attempt.providerWait = { condition: { kind: "usage_limit", label: "usage limit", resetLabel: null, scope: "usage" },
-    text: "limit reached", accountId: "account-a", turnTs: now, tries: 0, startedAt: new Date(now).toISOString(),
-    resumeAt: new Date(now + 3 * 86400_000).toISOString(), resetsAt: now / 1000 + 3 * 86400 };
-  savePipelines([lane]);
-  f.observations[0]!.limits!.weekly!.usedPercent = 100;
-  await tickPipelines([], f.h.ports);
-  expect(f.current().runs[0]!.attempts[1]!.accountId).toBe("account-b");
-});
-
 test.each(["binding", "credit"])("aborted continuation rechecks %s immediately before sending", async kind => {
   const f = await providerRecoveryHarness("codex", "turn_aborted", "turn aborted", null, true);
   let blocked = false;
@@ -401,223 +380,53 @@ async function guardedAccountClock(accountIds: string[] = ["account-a"]) {
   return { ...f, read, advance, attempts, resetsAt, now: () => now };
 }
 
-test("80 guarded ticks hold one stopped attempt until the reset, then one replacement settles", async () => {
-  const f = await guardedAccountClock();
-  const launches = f.h.spawnInputs.length;
-  let most = 0;
-  for (let tick = 0; tick < 80; tick++) {
-    await tickPipelines([], f.h.ports);
-    most = Math.max(most, f.attempts().length);
-    if (tick % 4 === 3) f.read("account-a", 100);
-    f.advance(120_000);
-  }
-  expect(most).toBe(1);
-  expect(f.h.spawnInputs).toHaveLength(launches);
-  expect(f.attempts()[0]).toMatchObject({ state: "running",
-    suspension: { reason: "account", hold: { accountId: "account-a", resetsAt: f.resetsAt } } });
-  expect(f.current().stateDetail).toContain(`waiting for account account-a to reset at ${new Date(f.resetsAt * 1_000).toISOString()}`);
 
-  f.advance(f.resetsAt * 1_000 - f.now() + 60_000);
-  for (let tick = 0; tick < 3; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
-  const [first, replacement] = f.attempts();
-  expect(f.attempts()).toHaveLength(2);
-  expect(first).toMatchObject({ state: "failed", launchId: f.attempt.launchId, error: "the stage account reached its usage or paid-credit guard" });
-  expect(replacement).toMatchObject({ accountId: "account-a", launchId: expect.any(String),
-    restartContext: { previousAttempt: 1, transcriptPath: first!.agentPath } });
-  expect(f.h.spawnInputs).toHaveLength(launches + 1);
-
-  // Push settlement of this chain is proved against real receipts in
-  // stageAttemptPush.test.ts; these harness launches write none.
-  const lane = f.current();
-  lane.delivery = { ...lane.delivery!, active: false, publish: "disabled" };
-  savePipelines([lane]);
-  const finished = f.h.finish(replacement!.agentPath!, "pass");
-  f.h.durableTurns.set(replacement!.agentPath!, { turn: "terminal", message: f.h.messages.get(replacement!.agentPath!)! });
-  await tickPipelines([finished], f.h.ports);
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
-});
-
-test("a newer reading with headroom ends the hold before the reset, once", async () => {
-  const f = await guardedAccountClock();
-  for (let tick = 0; tick < 6; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
+for (const spare of [true, false]) test("exhausted account stops once and remains selected across reset, spare " + spare, async () => {
+  const f = await guardedAccountClock(spare ? ["account-a", "account-b"] : ["account-a"]);
+  f.h.ports.accountLabel = () => "Main subscription";
+  const alerts: string[] = [];
+  const tick = async () => {
+    await tickPipelines([], { ...f.h.ports });
+    await deliverUsageLimits(f.lane.project!, async (_key, text) => { alerts.push(text); return true; });
+  };
+  const starts = f.h.spawnInputs.length;
+  await tick();
+  expect(f.current().state).toBe("needs_decision");
+  expect(f.attempts()[0]?.suspension?.stoppedAt).toBeDefined();
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]).toContain("Main subscription");
+  expect(alerts[0]).toContain("build");
+  expect(alerts[0]).toContain(new Date(f.resetsAt * 1000).toISOString());
+  await tick();
+  await patchPipeline(f.lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports);
+  expect(f.attempts()[0]?.suspension?.retryRequestedAt).toBeUndefined();
+  f.advance(5 * 3600_000);
+  f.read("account-a", 1);
+  await tick();
+  await tick();
+  expect(f.h.calls.filter(call => call === "stop-host:build:1:conversation_stage_1")).toHaveLength(1);
   expect(f.attempts()).toHaveLength(1);
-  f.read("account-a", 40);
-  await tickPipelines([], f.h.ports);
-  for (let tick = 0; tick < 10; tick++) { f.advance(120_000); await tickPipelines([], f.h.ports); }
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", state: "running", launchId: expect.any(String) });
+  expect(f.attempts()[0]?.accountId).toBe("account-a");
+  expect(alerts).toHaveLength(1);
+  expect(f.current().worktreeDir).toBe(f.lane.worktreeDir);
+  expect(f.h.spawnInputs).toHaveLength(starts);
+  expect(f.sends).toEqual([]);
 });
 
-test("another allowed account with capacity takes the held stage once while the held reading ages", async () => {
+test("explicit account override and retry continue the stopped stage in the same checkout", async () => {
   const f = await guardedAccountClock(["account-a", "account-b"]);
-  for (let tick = 0; tick < 80; tick++) {
-    await tickPipelines([], f.h.ports);
-    if (tick % 4 === 3) { f.read("account-a", 100); f.read("account-b", 20); }
-    f.advance(120_000);
-  }
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", state: "running", restartContext: { previousAttempt: 1 } });
-});
-
-test("a replacement refused at launch by a fresh exhausted reading launches again itself after the next reset", async () => {
-  const f = await guardedAccountClock();
   await tickPipelines([], f.h.ports);
-  f.advance(f.resetsAt * 1_000 - f.now() + 60_000);
+  expect(f.current().state).toBe("needs_decision");
+  expect((await patchPipeline(f.lane.id, { action: "override-stage", stageId: "build", account: "account-b" }, f.h.ports)).error).toBeUndefined();
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(1);
+  expect((await patchPipeline(f.lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports)).error).toBeUndefined();
+  await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(2);
-  const nextReset = f.resetsAt + 6 * 3_600;
-  f.read("account-a", 100, nextReset);
-  for (let tick = 0; tick < 40; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ launchId: null, suspension: { hold: { accountId: "account-a", resetsAt: nextReset } } });
-  expect(f.current().stateDetail).toContain(`to reset at ${new Date(nextReset * 1_000).toISOString()}`);
-
-  f.advance(nextReset * 1_000 - f.now() + 60_000);
-  for (let tick = 0; tick < 3; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ state: "running", launchId: expect.any(String), error: null,
+  expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", input: f.attempt.input,
     restartContext: { previousAttempt: 1, transcriptPath: f.attempt.agentPath } });
-  expect(f.attempts()[1]!.suspension).toBeUndefined();
-});
-
-test("a replacement never returns to an account its predecessor left held, over 80 ticks of refreshed and aged readings", async () => {
-  const f = await guardedAccountClock(["account-a", "account-b"]);
-  f.read("account-b", 100);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(1);
-  // Both readings age into "unknown": B is no held account, so it takes the stage.
-  f.advance(6 * 60_000);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", launchId: expect.any(String) });
-  f.read("account-b", 100);
-  await tickPipelines([], f.h.ports);
-  let most = f.attempts().length;
-  for (let tick = 0; tick < 80; tick++) {
-    if (tick % 4 === 0) { f.read("account-a", 100); f.read("account-b", 100); }
-    f.advance(120_000);
-    await tickPipelines([], f.h.ports);
-    most = Math.max(most, f.attempts().length);
-  }
-  expect(most).toBe(2);
-  expect(f.attempts().slice(1).map(attempt => attempt.accountId)).toEqual(["account-b"]);
-  expect(f.attempts()[0]!.suspension?.hold).toMatchObject({ accountId: "account-a", resetsAt: f.resetsAt });
-  expect(f.attempts()[1]).toMatchObject({ suspension: { hold: { accountId: "account-b", resetsAt: f.resetsAt } } });
-  expect(f.current().stateDetail).toContain(`waiting for account account-b to reset at ${new Date(f.resetsAt * 1_000).toISOString()}`);
-});
-
-test("a predecessor hold that newer headroom ended stays ended after that reading ages", async () => {
-  const f = await guardedAccountClock(["account-a", "account-b", "account-c"]);
-  f.read("account-c", 100);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts().map(attempt => attempt.accountId)).toEqual(["account-a", "account-b"]);
-
-  f.advance(60_000);
-  f.read("account-a", 40); f.read("account-b", 100); f.read("account-c", 20);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts().map(attempt => attempt.accountId)).toEqual(["account-a", "account-b", "account-c"]);
-  // The reading that ended A's hold retired it from every attempt that carried it.
-  expect([...new Set(f.attempts().flatMap(attempt => [...attempt.accountHolds ?? [], ...attempt.suspension?.hold ? [attempt.suspension.hold] : []])
-    .map(hold => hold.accountId))]).toEqual(["account-b"]);
-
-  // A's positive reading ages into "unknown"; no new exhaustion of A arrives.
-  f.advance(6 * 60_000);
-  f.read("account-c", 100);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts().map(attempt => attempt.accountId)).toEqual(["account-a", "account-b", "account-c", "account-a"]);
-  expect(f.attempts()[3]).toMatchObject({ state: "running", launchId: expect.any(String), restartContext: { previousAttempt: 3 } });
-
-  // Only new exhaustion of A establishes another hold.
-  f.read("account-a", 100);
-  for (let tick = 0; tick < 20; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
-  expect(f.attempts()).toHaveLength(4);
-  expect(f.attempts()[3]).toMatchObject({ suspension: { hold: { accountId: "account-a", resetsAt: f.resetsAt } } });
-});
-
-test("headroom observed while a healthy replacement runs ends its predecessor hold during that tick", async () => {
-  const f = await guardedAccountClock(["account-a", "account-b"]);
-  const standing = () => loadPipelines()[0]!.runs[0]!.attempts.flatMap(attempt =>
-    [...attempt.accountHolds ?? [], ...attempt.suspension?.hold ? [attempt.suspension.hold] : []]).map(hold => hold.accountId)
-    .filter((accountId, index, all) => all.indexOf(accountId) === index);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts().map(attempt => attempt.accountId)).toEqual(["account-a", "account-b"]);
-  expect(standing()).toEqual(["account-a"]);
-  // B carries a copy, so its healthy ticks read no retained history.
-  expect(f.attempts()[1]).toMatchObject({ accountHolds: [{ accountId: "account-a", resetsAt: f.resetsAt }] });
-
-  // B runs with no guard and no suspension while A's fresh reading shows headroom.
-  f.advance(60_000);
-  f.read("account-a", 40); f.read("account-b", 20);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()[1]!.suspension).toBeUndefined();
-  expect(standing()).toEqual([]);
-
-  // A's reading ages into "unknown", then B runs out: A takes the stage once.
-  f.advance(6 * 60_000);
-  f.read("account-b", 100);
-  for (let tick = 0; tick < 20; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
-  expect(f.attempts().map(attempt => attempt.accountId)).toEqual(["account-a", "account-b", "account-a"]);
-  expect(f.attempts()[2]).toMatchObject({ state: "running", launchId: expect.any(String), restartContext: { previousAttempt: 2 } });
-});
-
-test("a never-launched attempt that launches again on another account keeps its own hold", async () => {
-  const f = await guardedAccountClock(["account-a", "account-b"]);
-  const laterReset = f.resetsAt + 2 * 3_600;
-  f.read("account-b", 100, laterReset);
-  await tickPipelines([], f.h.ports);
-  f.advance(6 * 60_000);
-  f.read("account-b", 100, laterReset); // B is fresh again when its replacement launches
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(1);
-  f.advance(6 * 60_000);
-  await tickPipelines([], f.h.ports);
-  f.read("account-b", 100, laterReset);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", launchId: null,
-    suspension: { hold: { accountId: "account-b", resetsAt: laterReset } } });
-
-  // A resets first: the never-launched attempt launches there and keeps B held.
-  f.advance(f.resetsAt * 1_000 - f.now() + 60_000);
-  for (let tick = 0; tick < 3; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", launchId: expect.any(String),
-    accountHolds: [{ accountId: "account-b", resetsAt: laterReset }] });
-  // A runs out again before B resets: the stage waits, B stays held.
-  const againReset = laterReset + 3_600;
-  for (let tick = 0; tick < 20; tick++) {
-    if (tick % 4 === 0) f.read("account-a", 100, againReset);
-    await tickPipelines([], f.h.ports);
-    f.advance(120_000);
-  }
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", suspension: { hold: { accountId: "account-a", resetsAt: againReset } } });
-});
-
-test("the same exhausted reading, still fresh when its reset passes, keeps the reset and the hold ends there", async () => {
-  const f = await guardedAccountClock();
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()[0]!.suspension?.hold).toMatchObject({ resetsAt: f.resetsAt });
-  f.advance(f.resetsAt * 1_000 - f.now() - 60_000);
-  f.read("account-a", 100);
-  await tickPipelines([], f.h.ports);
-  f.advance(120_000);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(1);
-  expect(f.attempts()[0]!.suspension?.hold).toBeUndefined();
-  // No new reading: once the old one ages, one replacement launches.
-  f.advance(10 * 60_000);
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(2);
-  expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", state: "running", launchId: expect.any(String),
-    restartContext: { previousAttempt: 1, transcriptPath: f.attempt.agentPath } });
+  expect(f.h.spawnInputs.at(-1)).toMatchObject({ requestedAccountId: "account-b", cwd: f.lane.worktreeDir });
 });
 
 test("a stage moved to Claude before it starts launches on Claude with no Codex tier", async () => {
@@ -639,4 +448,30 @@ test("a stage moved to Claude before it starts launches on Claude with no Codex 
     expect(role).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
     for (const key of ["serviceTier", "serviceTierSource", "preferredServiceTier"] as const) expect(role[key as keyof typeof role]).toBeUndefined();
   }
+});
+
+for (const engine of ["codex", "claude"] as const) test(engine + " terminal usage cut never selects a spare or restarts after reset", async () => {
+  const f = await providerRecoveryHarness(engine, engine === "codex" ? "usage_limit_exceeded" : "rate_limit", "Usage limit reached", 60_000);
+  const lane = loadPipelines()[0]!;
+  const starts = f.h.spawnInputs.length;
+  const alerts: string[] = [];
+  let selections = 0;
+  f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, "spare"];
+  f.h.ports.resolveProjectSpawn = () => {
+    selections++;
+    throw new Error("unexpected replacement");
+  };
+  for (const delay of [0, 1000, 120_000, 3600_000]) {
+    f.advance(delay);
+    await tickPipelines([], { ...f.h.ports });
+    await deliverUsageLimits(lane.project!, async (_key, text) => { alerts.push(text); return true; });
+  }
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(starts);
+  expect(selections).toBe(0);
+  expect(f.sends).toEqual([]);
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]).toContain("account A");
+  expect(alerts[0]).toContain(new Date(f.resetsAt! * 1000).toISOString());
 });

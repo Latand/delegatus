@@ -15,10 +15,10 @@ const { createManagedClaudeAccount } = await import("./claude");
 const { agentRegistry } = await import("@/lib/agent/registry");
 const { refreshAccountLimits, recordLiveObservation, exhaustionNeedsLiveRead } = await import("./liveLimits");
 const { readClaudeAccountLimits, cachedLimitsProvenance } = await import("@/lib/limits");
-const { QuotaController, claudeQuotaObservation, durableQuotaObservation } = await import("./migration/quotaController");
+const { QuotaSampler, claudeQuotaObservation, durableQuotaObservation } = await import("./quotaSampler");
 const { realClaudeLoginPorts } = await import("./claudeLogin");
 const { accountProjection } = await import("./accountProjection");
-type QuotaProbePort = import("./migration/quotaController").QuotaProbePort;
+type QuotaProbePort = import("./quotaSampler").QuotaProbePort;
 
 test.each(["session", "weekly"] as const)("operator refresh retains each blocked %s window until it is positively cleared", async blocked => {
   const { selectHeadlessAccount } = await import("./headlessSelection");
@@ -109,7 +109,7 @@ test("login-complete bypasses a cached pre-login failure and the next controller
       auth: { state: "authenticated", plan: "max" }, limits: { state: "fresh", weekly: { usedPercent: 31 } },
     });
     now += 1_000;
-    await new QuotaController(registry, probe, "fixture-after", () => now).tick("claude");
+    await new QuotaSampler(registry, probe, "fixture-after", () => now).tick("claude");
     expect(reads).toBe(1);
     expect(accountProjection(registry.quotaObservations("claude")[0], true, now).auth.state).toBe("authenticated");
   } finally { fetch.mockRestore(); status.mockRestore(); }

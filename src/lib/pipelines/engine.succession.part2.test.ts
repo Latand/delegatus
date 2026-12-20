@@ -12,7 +12,6 @@ test("a report wins over a terminal limit without sending a continuation", async
   expect(f.sends).toHaveLength(0);
 });
 
-
 test("native model capacity cuts retry with bounded backoff before parking", async () => {
   const text = "Selected model is at capacity. Please try a different model.";
   const f = await providerRecoveryHarness("codex", "other", text);
@@ -49,30 +48,20 @@ test("native model capacity cuts retry with bounded backoff before parking", asy
   expect(scheduled).toContain(240_000);
 });
 
-
-test.each([false, true])("an active unknown limit adopts a newly known future reset before expiry, pinned=%s", async (pinned) => {
+test.each([false, true])("learning a future reset cannot resume an unknown limit, pinned=%s", async (pinned) => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your weekly limit", null, pinned);
   await tickPipelines([], f.h.ports);
   const futureReset = Math.floor((f.now() + 7 * 24 * 60 * 60_000) / 1_000);
   if (pinned) f.h.ports.claudeAccountReset = () => futureReset;
   else f.h.ports.resolveProjectSpawn = () => ({ kind: "exhausted", resetsAt: futureReset, allowedAccountIds: [LIMITED_ACCOUNT] });
   f.advance(6 * 60 * 60_000);
-  for (let n = 0; n < 20; n += 1) {
-    await tickPipelines([], f.h.ports);
-    const waiting = loadPipelines()[0]!;
-    expect(waiting.state).toBe("running");
-    expect(waiting.runs[0]!.attempts[0]!.providerWait!.resetsAt).toBe(futureReset);
-    expect(waiting.stateDetail).toContain(new Date(futureReset * 1_000).toISOString());
-    expect(f.sends).toHaveLength(0);
-    f.advance(30 * 60_000);
-  }
+  await tickPipelines([], f.h.ports);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
   f.advance(futureReset * 1_000 + 60_000 - f.now());
   await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.sends).toHaveLength(1);
+  expect(f.sends).toHaveLength(0);
   expect(f.h.spawnInputs).toHaveLength(1);
 });
-
 
 test.each([false, true])("a resumed provider-cut host that dies before new output relaunches with WIP, timestamp=%s", async (timestamp) => {
   const f = await providerRecoveryHarness("claude", "server_error", "Failed to refresh OAuth token: retry in a minute");
@@ -90,7 +79,6 @@ test.each([false, true])("a resumed provider-cut host that dies before new outpu
   expect(f.h.spawnInputs[1]!.prompt).toContain("keeping uncommitted work");
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.verdictRequest).toBeUndefined();
 });
-
 
 test.each([false, true])("accepted provider continuations fence relaunch until delivery, delivered=%s", async (delivered) => {
   const f = await providerRecoveryHarness("claude", "server_error", "Failed to refresh OAuth token: retry in a minute");
@@ -129,35 +117,6 @@ test.each([false, true])("accepted provider continuations fence relaunch until d
   expect(f.sends).toEqual([key]);
 });
 
-
-test("a relaunched stage observes its next provider cut before checking continuation delivery", async () => {
-  const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
-    engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  const lane = loadPipelines()[0]!;
-  const retry = lane.runs[0]!.attempts[1]!;
-  retry.paneId = null;
-  savePipelines([lane]);
-  f.advance(1_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "exhausted", resetsAt: f.resetsAt, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] });
-  const queriedKeys: string[] = [];
-  // The fresh host has no provider continuation delivery at all yet.
-  f.h.ports.conversationDeliveryCompleted = (_id, key) => { queriedKeys.push(key); return false; };
-  f.h.durableTurns.set(retry.agentPath!, { turn: "terminal", message: null,
-    terminalProviderMessage: { text: "You've hit your usage limit", ts: f.now(), errorClass: "usage_limit_exceeded", usageLimit: { resetsAt: f.resetsAt } } });
-  await tickPipelines([], f.h.ports);
-  const waiting = loadPipelines()[0]!.runs[0]!.attempts[1]!;
-  expect(waiting.providerWait!.turnTs).toBe(f.now());
-  expect(waiting.providerWait!.actionAt).toBeUndefined();
-  expect(waiting.providerWait!.tries).toBe(1);
-  expect(queriedKeys).toEqual([]);
-  expect(loadPipelines()[0]!.stateDetail).toContain("usage limit");
-  expect(f.h.spawnInputs).toHaveLength(2);
-});
-
-
 test("a newer completed verdict wins over host loss after a provider continuation", async () => {
   const f = await providerRecoveryHarness("claude", "server_error", "Failed to refresh OAuth token: retry in a minute");
   await tickPipelines([], f.h.ports);
@@ -177,8 +136,7 @@ test("a newer completed verdict wins over host loss after a provider continuatio
   expect(f.h.spawnInputs).toHaveLength(1);
 });
 
-
-test("a pending provider capacity wait does not spin the pipelines controller", async () => {
+test("a stopped stage does not spin the pipelines controller", async () => {
   const f = await providerRecoveryHarness("codex", "usage_limit_exceeded", "You've hit your usage limit", 120_000);
   f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
     engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
@@ -187,8 +145,8 @@ test("a pending provider capacity wait does not spin the pipelines controller", 
   let ticks = 0;
   const unregister = registerPipelineTick(async () => { ticks += 1; });
   try {
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
     await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.cursor?.state).toBe("pending");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(ticks).toBe(0);
     f.advance(300_000);
@@ -199,7 +157,6 @@ test("a pending provider capacity wait does not spin the pipelines controller", 
     unregister();
   }
 });
-
 
 test("mixed provider cuts retain recovery expenditure until stage progress", async () => {
   const f = await providerRecoveryHarness("codex", "stream_disconnected", "stream disconnected");
@@ -227,7 +184,6 @@ test("mixed provider cuts retain recovery expenditure until stage progress", asy
   expect(f.h.calls.some((call) => /reset|clean/.test(call))).toBe(false);
 });
 
-
 test("a failed host teardown has a bounded recovery wait without spending a fix round", async () => {
   const h = harness();
   await runningStructuredStage(h);
@@ -249,7 +205,6 @@ test("a failed host teardown has a bounded recovery wait without spending a fix 
   expect(h.spawnInputs).toHaveLength(1);
   expect(loadPipelines()[0]!.cursor?.stageId).toBe("plan");
 });
-
 
 for (const startup of [false, true]) {
   test.each(["stopped", "not-running", "unknown", "failed"] as const)(`recovery confirms a recorded pane after registry absence, startup=${startup}, pane=%s`, async (outcome) => {
@@ -315,7 +270,6 @@ for (const startup of [false, true]) {
   });
 }
 
-
 test.each([false, true])("refused provider continuations keep their delivery key and exhaust a bounded transport wait, throws=%s", async (throws) => {
   const f = await providerRecoveryHarness("claude", "server_error", "Failed to refresh OAuth token: retry in a minute");
   const keys: string[] = [];
@@ -341,8 +295,6 @@ test.each([false, true])("refused provider continuations keep their delivery key
   expectProviderParkAt(loadPipelines()[0]!, f.h.ports.now());
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait!.tries).toBe(0);
 });
-
-
 
 test.each(["codex", "claude"] as const)("memory kill owns one fresh %s attempt when restart and provider recovery overlap", async (engine) => {
   for (const providerFirst of [false, true]) {
@@ -391,7 +343,6 @@ test.each(["codex", "claude"] as const)("memory kill owns one fresh %s attempt w
   }
 });
 
-
 // Both recovery controllers can observe the same open turn after a restart.
 test.each(["codex", "claude"] as const)("restart and provider recovery reserve one fresh %s attempt for the same host loss", async (engine) => {
   for (const providerFirst of [false, true]) {
@@ -438,7 +389,6 @@ test.each(["codex", "claude"] as const)("restart and provider recovery reserve o
   }
 });
 
-
 test("a blocked historical terminal reviewer retries its unspent activation", async () => {
   const h = movingHeadHarness(() => ORIGIN_MAIN_SHA);
   movingHead.ports = h.ports;
@@ -468,18 +418,13 @@ test("a blocked historical terminal reviewer retries its unspent activation", as
   expect(completed.runs.find(run => run.stageId === "critique")!.attempts.at(-1)!.activatedBy).toEqual(review.activatedBy);
 });
 
-
-
-test.each(["before-stop", "after-stop"] as const)("quota retry requires readable unchanged cut evidence %s", async boundary => {
+test("unreadable evidence after a limit cannot trigger a new attempt", async () => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, true);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
   savePipelines([lane]);
   await tickPipelines([], f.h.ports);
-  let stopped = false;
-  const original = f.h.ports.durableTurnEvidence;
-  f.h.ports.durableTurnEvidence = (...args) => boundary === "before-stop" || stopped ? Promise.resolve(null) : original(...args);
-  f.h.ports.stopStageAgent = async () => { stopped = true; return { outcome: "not-running" }; };
+  f.h.ports.durableTurnEvidence = async () => null;
   f.advance(180_000);
   for (let round = 0; round < 22; round++) {
     await tickPipelines([], f.h.ports);
@@ -488,12 +433,10 @@ test.each(["before-stop", "after-stop"] as const)("quota retry requires readable
   const parked = loadPipelines()[0]!;
   expect(f.h.spawnInputs).toHaveLength(1);
   expect(parked.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
-  expect(parked.stateDetail).toContain("evidence");
+  expect(parked.state).toBe("needs_decision");
 });
 
-
-
-test("a reply withdraws the quota retry card promise before a far-future reset", async () => {
+test("a quota stop makes no retry promise on the task card", async () => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 2 * 60 * 60_000, true);
   const lane = loadPipelines()[0]!;
   lane.taskIds = ["answered-retry-task"];
@@ -509,146 +452,4 @@ test("a reply withdraws the quota retry card promise before a far-future reset",
   expect(parked.runs[0]!.attempts[0]!.error).not.toMatch(/Automatic retry|Автоповтор/);
   expect(loadTasks()[0]!.note?.text).not.toMatch(/Automatic retry|Автоповтор/);
   expect(f.h.spawnInputs).toHaveLength(1);
-});
-
-
-test("a reply during fresh target termination cancels failover before replacement", async () => {
-  const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
-  const options: unknown[] = [];
-  f.h.ports.stopStageAgent = async (_target, option) => {
-    options.push(option);
-    f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "busy", message: null, lastRecordAt: f.now() + 1 });
-    return { outcome: "stopped" };
-  };
-  await tickPipelines([], f.h.ports);
-  await tickPipelines([], f.h.ports);
-  expect(f.h.spawnInputs).toHaveLength(1);
-  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-  expect(options).toEqual([{ onlyIfIdle: true, providerRecovery: { pipelineId: loadPipelines()[0]!.id, stageId: loadPipelines()[0]!.cursor!.stageId, attempt: 1, turnTs: f.now(), controlGeneration: loadPipelines()[0]!.controlGeneration ?? null } }]);
-  expect(loadPipelines()[0]!.stateDetail).toContain("newer stage activity");
-});
-
-
-
-for (const engine of ["claude", "codex"] as const) {
-  for (const paneAlive of [false, null]) {
-    test(`${engine} idle-only provider failover observes pane liveness=${paneAlive} without killing it`, async () => {
-      const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
-        "You've hit your session limit", 120_000);
-      const lane = loadPipelines()[0]!;
-      lane.runs[0]!.attempts[0]!.paneId = "%recorded-stage";
-      savePipelines([lane]);
-      f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine, accountId: SPARE_ACCOUNT,
-        kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
-      const providerCutAt = f.now();
-      let idleStopProbe = false;
-      f.h.ports.stopStageAgent = async (_target, options) => {
-        expect(options).toEqual({ onlyIfIdle: true, providerRecovery: { pipelineId: lane.id, stageId: lane.cursor!.stageId, attempt: 1, turnTs: providerCutAt, controlGeneration: lane.controlGeneration ?? null } });
-        idleStopProbe = true;
-        return { outcome: "not-running" };
-      };
-      f.h.ports.paneAgentAlive = async () => {
-        if (!idleStopProbe) return true;
-        idleStopProbe = false;
-        if (paneAlive === null) throw new Error("pane snapshot unavailable");
-        return paneAlive;
-      };
-      let paneStops = 0;
-      f.h.ports.stopStagePane = async () => { paneStops++; return { outcome: "stopped" }; };
-      await tickPipelines([], f.h.ports);
-      if (paneAlive === false) {
-        await tickPipelines([], f.h.ports);
-        expect(f.h.spawnInputs).toHaveLength(2);
-      } else {
-        expect(f.h.spawnInputs).toHaveLength(1);
-        expect(loadPipelines()[0]!.stateDetail).toContain("pane liveness could not be verified");
-        f.advance(11 * 60_000);
-        await tickPipelines([], f.h.ports);
-        expect(loadPipelines()[0]!.state).toBe("needs_decision");
-        expect(f.h.spawnInputs).toHaveLength(1);
-      }
-      expect(paneStops).toBe(0);
-    });
-  }
-  test(`${engine} provider failover preserves an answered pane after registry absence`, async () => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
-      "You've hit your session limit", 120_000);
-    const lane = loadPipelines()[0]!;
-    lane.runs[0]!.attempts[0]!.paneId = "%recorded-stage";
-    savePipelines([lane]);
-    f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine, accountId: SPARE_ACCOUNT,
-      kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } });
-    const providerCutAt = f.now();
-    f.h.ports.stopStageAgent = async (_target, options) => {
-      expect(options).toEqual({ onlyIfIdle: true, providerRecovery: { pipelineId: lane.id, stageId: lane.cursor!.stageId, attempt: 1, turnTs: providerCutAt, controlGeneration: lane.controlGeneration ?? null } });
-      // A reply starts while the host lookup finds no registry resident.
-      f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "busy", message: null, lastRecordAt: f.now() + 1 });
-      return { outcome: "not-running" };
-    };
-    let paneStops = 0;
-    f.h.ports.stopStagePane = async () => { paneStops++; return { outcome: "stopped" }; };
-    await tickPipelines([], f.h.ports);
-    expect(paneStops).toBe(0);
-    expect(f.h.spawnInputs).toHaveLength(1);
-    f.advance(1_000);
-    await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-    expect(f.sends).toHaveLength(0);
-    expect(paneStops).toBe(0);
-    expect(f.h.spawnInputs).toHaveLength(1);
-  });
-}
-
-
-for (const engine of ["claude", "codex"] as const) {
-  test.each(["tier", "prompt", "host"] as const)(`${engine} unreserved target %s failure preserves the source reset`, async cause => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000);
-    f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
-    f.h.ports.resolveProjectSpawn = (_engine, request) => {
-      const target = [LIMITED_ACCOUNT, SPARE_ACCOUNT].find(id => !request.unavailableIds?.includes(id));
-      return target ? { kind: "available", account: { engine, accountId: target, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
-        : { kind: "exhausted", resetsAt: f.resetsAt, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] };
-    };
-    const baseSpawn = f.h.ports.spawnAgent;
-    f.h.ports.spawnAgent = async (input, reserved) => {
-      if (input.requestedAccountId !== SPARE_ACCOUNT) return baseSpawn(input, reserved);
-      if (cause === "tier") throw new (await import("@/lib/accounts/codexServiceTiers")).CodexServiceTierUnavailableError("required tier unavailable");
-      throw new Error(cause === "prompt" ? "stage prompt could not be prepared" : "host startup failed");
-    };
-    await tickPipelines([], f.h.ports);
-    await tickPipelines([], f.h.ports);
-    const lane = loadPipelines()[0]!;
-    const wait = lane.runs[0]!.attempts.at(-1)!.providerWait!;
-    expect(lane.stateDetail).toContain("target preflight failed:");
-    expect(wait.failedAccounts?.includes(SPARE_ACCOUNT) ?? false).toBe(cause === "tier");
-    expect(wait.stageRetry).toBeDefined();
-    expect(wait.resumeAt).toBe(new Date(f.resetsAt! * 1_000 + 60_000).toISOString());
-    for (let tick = 0; tick < 8; tick++) { f.advance(30_000); await tickPipelines([], f.h.ports); }
-    expect(f.h.spawnInputs).toHaveLength(2);
-    expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.accountId).toBe(LIMITED_ACCOUNT);
-  });
-}
-
-
-test.each([false, true])("fresh quota target preflight failure retains reset retry only before reservation=%s", async reserved => {
-  const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000);
-  f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
-  const baseSpawn = f.h.ports.spawnAgent;
-  f.h.ports.spawnAgent = async (input, onReserved) => {
-    if (reserved) await baseSpawn(input, onReserved);
-    throw new (await import("@/lib/accounts/manager")).AccountAuthenticationRequiredError("claude", SPARE_ACCOUNT);
-  };
-  for (let n = 0; n < 3; n++) await tickPipelines([], f.h.ports);
-  const lane = loadPipelines()[0]!;
-  const attempt = lane.runs[0]!.attempts.at(-1)!;
-  expect(lane.state).toBe("needs_decision");
-  if (reserved) {
-    expect(attempt.providerWait?.stageRetry).toBeUndefined();
-  } else {
-    expect(attempt.providerWait?.stageRetry).toBeDefined();
-    expect(attempt.providerWait?.failedAccounts).toContain(SPARE_ACCOUNT);
-    expect(attempt.providerWait?.resumeAt).toBe(new Date(f.resetsAt! * 1_000 + 60_000).toISOString());
-  }
-  expect(f.sends).toHaveLength(0);
 });

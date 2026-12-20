@@ -6,7 +6,7 @@ import type { AccountContext } from "@/lib/accounts/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { resolveContinuityAccount } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import type { ResumeSpec } from "@/lib/agent/cli";
 import { conversationIdsResolvingTo, agentRegistry, storedPaneAgentRuns, type AgentRegistry, type ProcessIdentity, type RegistryFile, type SpawnBeginResult } from "@/lib/agent/registry";
 import { livenessProbe, receiptProcessEvidence } from "@/lib/agent/accountLiveness";
@@ -1076,7 +1076,7 @@ async function recoverCandidate(
       }
       throw error;
     }
-    (dependencies.requestDeliveryDrain ?? requestAccountMigrationTick)();
+    (dependencies.requestDeliveryDrain ?? requestDeliveryRecoveryTick)();
     return {
       target: null,
       path: publishedPath,

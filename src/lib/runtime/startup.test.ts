@@ -16,7 +16,7 @@ setDefaultTimeout(60_000);
 afterEach(() => setSystemTime());
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { AgentRegistry, normalizeRegistry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import {

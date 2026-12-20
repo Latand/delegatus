@@ -2,9 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import { withHostStopOrigin } from "./hostExit";
 import type { EngineHost } from "./engineHost";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
+import { selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { accountManager } from "@/lib/accounts/manager";
-import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration } from "@/lib/accounts/migration/manualSwitch";
 import { captureCodexSourceAuthority, preflightCodexSource, RegisteredSuccessorProvider, SourceOwnershipChangedError } from "@/lib/accounts/migration/provider";
 import { HistorySecurityError, MissingSourceAncestorError, sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -16,7 +19,6 @@ import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { PipelineSwitchFence } from "@/lib/pipelines/runtimeSwitchFence";
 import type { StructuredReconfigureEffect } from "./structuredDeliveryQueue";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
-import { ownerQuotaSwitchFence } from "@/lib/externalRelay/ownerAuthority";
 import { OWNER_QUOTA_SWITCH_PREFIX } from "@/lib/externalRelay/ownerQuota";
 
 /** `writer-busy`: the delivery record's write lock stayed held past its bound
@@ -270,21 +272,16 @@ export async function applyStructuredReconfigure(
 
   if (!await ownsOperation()) throw new StructuredReconfigureSupersededError();
   assertSource();
-  const quotaSwitch = effect.operationId.startsWith(OWNER_QUOTA_SWITCH_PREFIX);
-  const fence: PipelineSwitchFence | null = quotaSwitch
-    ? { ...ownerQuotaSwitchFence(effect.operationId, conversationId), serviceTier: generation.launchProfile.serviceTier }
-    : await (dependencies.pipelineSwitch ?? readPipelineSwitch)(effect.operationId);
-  assertSource();
-  if (quotaSwitch) {
-    if (effect.model !== generation.launchProfile.model || effect.effort !== generation.launchProfile.effort
-      || effect.fast !== (generation.launchProfile.fast ?? false)) throw new Error("Owner quota switch would change the launch profile");
-    fence?.authorize(targetAccountId);
+  if (effect.operationId.startsWith(OWNER_QUOTA_SWITCH_PREFIX)) {
+    throw new Error("Automatic account switching has retired");
   }
+  const fence: PipelineSwitchFence | null = await (dependencies.pipelineSwitch ?? readPipelineSwitch)(effect.operationId);
+  assertSource();
   /* Off the loop (docs/design/delivery-progress-and-drain.md, C3): it binds
      the conversation's kept deliveries. Refused, nothing changed, and the
      queue keeps the switch listed for its next pass. */
   const claimed = await registry.deliveryWrite({ label: "delivery.reconfigure", operationId: effect.operationId },
-    () => { assertSource(); if (quotaSwitch) fence?.authorize(targetAccountId); return registry.claimConversationReconfigure(conversationId, {
+    () => { assertSource(); return registry.claimConversationReconfigure(conversationId, {
       operationId: effect.operationId,
       revision: effect.eventSeq,
       profile: profilePatch(effect, fence),
@@ -305,7 +302,17 @@ export async function applyStructuredReconfigure(
     }
     fence?.authorize();
   };
-  const assertBeforeSuccessor = () => { assertSource(); assertOperation(); };
+  const assertBeforeSuccessor = () => {
+    assertSource();
+    assertOperation();
+    if (switchingAccount && targetAccountId && (engine === "claude" || engine === "codex")) {
+      const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
+      const selected = selectHeadlessAccount([{ id: targetAccountId, authPresent: true }],
+        registry.quotaObservations(engine), targetAccountId, [], Date.now(), effect.model,
+        id => engine === "codex" && turboCreditExemptFor(project, id));
+      if (selected.kind !== "available") throw new Error("The requested account has no available capacity");
+    }
+  };
 
   const settle = async (status: "applied" | "failed", error: unknown = null): Promise<void> => {
     if (!await ownsOperation()) throw new StructuredReconfigureSupersededError();
@@ -553,7 +560,7 @@ export async function applyStructuredReconfigure(
     } finally {
       // Admission may have ticked while this executor still owned the switch.
       // Wake again after commit so its assigned messages dispatch immediately.
-      if (committedSuccessorId) requestAccountMigrationTick();
+      if (committedSuccessorId) requestDeliveryRecoveryTick();
     }
   }
 

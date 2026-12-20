@@ -17,7 +17,7 @@ import { RoleMemoryChanged } from "@/lib/memory/privacy";
 import { roleMemoryCollection, roleMemoryRevisionToken } from "@/lib/memory/roleStore";
 import { blockingWaitDiagnostics, resetBlockingWaitsForTests } from "@/lib/blockingWaits";
 import type { RuntimeHostClient } from "./client";
-import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { whileRegistryWriterHeld, registryLockHolder, sqliteRegistryFixture } from "@/lib/agent/registryLockHolderFixture";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { runtimeImageCapability } from "./runtimeImageStore";
@@ -117,7 +117,7 @@ for (const syncing of [false, true]) {
 for (const syncing of [false, true]) {
   for (const admitted of [false, true]) {
     for (const refusal of ["project_not_linked", "link_revoked"] as const) {
-      test(`linked reseat ${admitted ? "recovers an admitted operation" : "leaves no migration when reservation admission refuses"} (${syncing ? "synchronizing" : "live"}, ${refusal})`, async () => {
+      test(`linked send ${admitted ? "keeps an admitted operation on its source account" : "leaves no migration when reservation admission refuses"} (${syncing ? "synchronizing" : "live"}, ${refusal})`, async () => {
         const fixture = sqliteRegistryFixture("llv-link-reservation-wait");
         const { registry, sqliteFilename, root } = fixture;
         const previousState = process.env.LLV_STATE_DIR;
@@ -171,7 +171,13 @@ for (const syncing of [false, true]) {
         const client = { readSession: async () => ({ conversationId: conversation.id, artifactPath,
           sessionKey: { engine: "codex", sessionId: generation.id }, hostKind: "codex-app-server", host: "hosted", turn: "busy",
           capabilities: { steer: true, structuredAttention: true } }),
-          command: async () => { commands++; throw new Error("refused message reached the host"); } } as unknown as RuntimeHostClient;
+          command: async (command: { operationId: string; idempotencyKey: string; conversationId: string }) => {
+            commands++;
+            if (!admitted) throw new Error("refused message reached the host");
+            return { operationId: command.operationId, replayed: false, receipt: { operationId: command.operationId,
+              idempotencyKey: command.idempotencyKey, conversationId: command.conversationId, kind: "send" as const,
+              status: "delivered" as const, at: "2026-10-09T00:00:00.000Z", revision: 1 } };
+          } } as unknown as RuntimeHostClient;
         try {
           const sending = enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, policy: "queue",
             text: "Words waiting for a durable reservation.", clientMessageId: "linked-reservation-wait",
@@ -185,20 +191,25 @@ for (const syncing of [false, true]) {
           await holder.release();
           const result = await sending;
           if (original) {
-            expect(result).toMatchObject({ ok: true, outcome: "held", operationId: original.command.operationId });
-            await advanceConversationMigration(conversation.id, registry, provider);
+            /* Routing elsewhere starts no switch: the operation admitted before
+               the revocation finishes on the account it was admitted on. */
+            expect(result).toMatchObject({ ok: true, outcome: syncing ? "held" : "delivered", operationId: original.command.operationId });
+            expect(registry.conversation(conversation.id)!.migration).toBeNull();
             const delivered: string[] = [];
             const delivery = { async deliver(input: { delivery: { command: { operationId: string } }; path: string }) {
-              expect(input.path).toBe("/sessions/link-successor.jsonl");
+              expect(input.path).toBe(artifactPath);
               delivered.push(input.delivery.command.operationId);
               return "delivered" as const;
             } };
             await drainHeldDeliveries(conversation.id, delivery, registry);
             await drainHeldDeliveries(conversation.id, delivery, registry);
-            expect(delivered).toEqual([original.command.operationId]);
-            expect(successorCreates).toBe(1);
-            expect(registry.conversation(conversation.id)!.migration?.phase).toBe("committed");
-            expect(commands).toBe(0);
+            expect({ commands, delivered }).toEqual(syncing
+              ? { commands: 0, delivered: [original.command.operationId] }
+              : { commands: 1, delivered: [] });
+            expect(successorCreates).toBe(0);
+            expect(registry.conversation(conversation.id)!.migration).toBeNull();
+            expect(registry.conversation(conversation.id)!.generations).toEqual(conversation.generations);
+            expect(registry.snapshot().engineRouting.codex.activeAccountId).toBe(before.engineRouting.codex.activeAccountId);
             return;
           }
           expect(result).toMatchObject({ ok: false, status: 409, error: refusal, admission: "refused" });
@@ -227,7 +238,7 @@ for (const syncing of [false, true]) {
 
 
 for (const syncing of [false, true]) {
-  test(`a full reservation queue rolls back its account reseat (${syncing ? "synchronizing" : "live"})`, async () => {
+  test(`a full reservation queue refuses a routed-elsewhere send without starting a switch (${syncing ? "synchronizing" : "live"})`, async () => {
     const fixture = sqliteRegistryFixture("llv-link-full-reservation");
     const { registry } = fixture;
     const artifactPath = "/sessions/full-reservation.jsonl";
@@ -235,6 +246,13 @@ for (const syncing of [false, true]) {
       const conversation = registry.ensureConversation("codex", artifactPath, "default");
       const generation = conversation.generations.at(-1)!;
       for (let n = 0; n < 100; n++) registry.holdDelivery(conversation.id, "Admitted words.", `admitted-${n}`);
+      /* A published owner admits a synchronizing send as far as the reservation limit. */
+      if (syncing) registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath,
+        cwd: generation.launchProfile.cwd, accountId: generation.accountId, status: "idle", host: null,
+        structuredHost: { kind: "codex-app-server", endpoint: "stdio:full-reservation",
+          process: { pid: 101, startIdentity: "full-reservation" }, eventCursor: 1, protocolVersion: "v2",
+          writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 1, claimOwner: "structured-host:full-reservation", pendingAction: null });
       registry.setEngineRouting("codex", "seat-active");
       const before = registry.snapshot();
       const client = { readSession: async () => ({ conversationId: conversation.id, artifactPath,
@@ -250,7 +268,9 @@ for (const syncing of [false, true]) {
     } finally {
       registry.close(); fixture.cleanup();
     }
-  });
+    /* The send answers in well under a second; filling the queue with 100
+       SQLite reservations takes several seconds on a loaded two-CPU runner. */
+  }, 30_000);
 }
 
 
@@ -264,6 +284,14 @@ for (const syncing of [false, true]) {
       const generation = conversation.generations.at(-1)!;
       const original = registry.holdDelivery(conversation.id, "Already admitted words.", "link-recovery");
       registry.recordDeliveryOutcome(original.id, "delivered", null, "delivered");
+      /* A published owner admits a synchronizing send to its terminal replay;
+         routing elsewhere neither starts a switch nor bypasses that owner. */
+      if (syncing) registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath,
+        cwd: generation.launchProfile.cwd, accountId: generation.accountId, status: "idle", host: null,
+        structuredHost: { kind: "codex-app-server", endpoint: "stdio:link-recovery",
+          process: { pid: 101, startIdentity: "link-recovery" }, eventCursor: 1, protocolVersion: "v2",
+          writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 1, claimOwner: "structured-host:link-recovery", pendingAction: null });
       registry.setEngineRouting("codex", "seat-active");
       const before = registry.snapshot();
       let guardReads = 0;

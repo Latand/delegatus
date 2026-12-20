@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { expect, setSystemTime, test } from "bun:test";
 import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
-import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration } from "@/lib/accounts/migration/manualSwitch";
 import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost, releaseStructuredDeliveryHost } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { NativeCodexQueue } from "./nativeCodexQueue";

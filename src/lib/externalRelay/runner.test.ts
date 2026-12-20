@@ -3468,8 +3468,11 @@ for (const phase of ["running", "pending"] as const) test(`owner cutoff through 
     expect(readRunLedger().runs).toEqual([]);
   } finally {
     release();
-    try { await done; await dropRunAsync(requestId, Date.now() + 2000); }
-    finally { await service.close(); }
+    try { await done; }
+    finally {
+      try { await dropRunAsync(requestId, Date.now() + 2000); }
+      finally { await service.close(); }
+    }
   }
 });
 
@@ -3747,15 +3750,24 @@ for (const worker of [false, true]) test(`owner runner exception with a refused 
     expect(readAnswerRecord(paired.id, "target_1", requestId)).toMatchObject({ diagnostic: { source: "exception" } });
     // Later recovery confirms the stop and sends nothing more.
     recover = true;
-    while (!readRunLedger().runs.find(r => r.requestId === requestId)?.ownerTurn?.confirmed) await Bun.sleep(5);
+    const until = performance.now() + 5000;
+    while (!readRunLedger().runs.find(r => r.requestId === requestId)?.ownerTurn?.confirmed) {
+      if (performance.now() >= until) throw Error("owner stop was not confirmed");
+      await Bun.sleep(5);
+    }
     await waitForRunWriter();
     await sweepExternalRelayOrphans(ports);
     expect(readRunLedger().runs.find(r => r.requestId === requestId)).toBeUndefined();
     expect(completions).toHaveLength(1);
   } finally {
-    recover = true; await done; writer.mockRestore(); logging.mockRestore();
-    try { await dropRunAsync(requestId, Date.now() + 2000); }
-    finally { await service.close(); }
+    recover = true;
+    try { await done; }
+    finally {
+      writer.mockRestore();
+      logging.mockRestore();
+      try { await dropRunAsync(requestId, Date.now() + 2000); }
+      finally { await service.close(); }
+    }
   }
 }, 15000);
 
@@ -3837,7 +3849,9 @@ test(`a fresh process recovers an abandoned diagnosed owner failure: ${recovery}
     expect(completions.length).toBe(recovery === "completed" ? 0 : 1);
     expect(JSON.stringify(completions)).not.toContain(paired.credential);
   } finally {
-    logging.mockRestore(); dropRun(requestId); await service.close();
+    logging.mockRestore();
+    try { await dropRunAsync(requestId, Date.now() + 2000); }
+    finally { await service.close(); }
   }
 }, 30000);
 

@@ -1482,7 +1482,7 @@ test("cold recovery renews an expired drain before autonomous controllers start"
       loadSelfUpdateAuto: async () => ({ startSelfUpdateAuto: () => service.startAuto() }),
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { heldAtAdmission.push(!!activeDrain(file, h.deps.now())); } }),
       loadSeatTick: async () => ({ startSeatTick: () => { heldAtAdmission.push(!!activeDrain(file, h.deps.now())); return true; } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     });
     expect(heldAtAdmission).toEqual([true, true]);
   } finally { service.stop(); }

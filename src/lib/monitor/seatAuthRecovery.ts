@@ -270,8 +270,15 @@ export async function recoverSeatAuthentication(
       incident!.rotation = { ...incident!.rotation, state: "refused", error: error instanceof Error ? error.message : "rotation failed" };
     };
     try {
-      choice = incident.accountId ? accountManager.resolveProjectSpawn(incident.engine, {
-        project: input.project, model: current.model ?? undefined, unavailableIds: [incident.accountId], ranking: "seat-recovery",
+      // An authentication failure disqualifies that credential. Choose the
+      // next authorized login before reading usage, then validate only it.
+      const failedId = incident.accountId;
+      const allowed = allowedAccountIdsForProject(input.project, incident.engine);
+      const target = failedId && seatAuthAccounts(incident.engine).find(account =>
+        account.id !== failedId && account.authPresent && (!allowed || allowed.includes(account.id)));
+      choice = target ? accountManager.resolveProjectSpawn(incident.engine, {
+        project: input.project, model: current.model ?? undefined, requestedId: target.id,
+        requireCapacity: true, ranking: "seat-recovery",
       }) : null;
     } catch (error) { refused(error); choiceFailed = true; }
     if (choice?.kind === "available" && choice.account.accountId !== incident.accountId) {

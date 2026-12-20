@@ -724,14 +724,13 @@ not list. For each one it now reads the reservation:
 
 The tick is the only thing that claims a send its own request left `assigned`
 (a host recovery in progress, a claim refused behind an earlier admission), so
-a Viewer always registers one. With `LLV_ACCOUNT_CONTROLLER_DISABLED=1` it is
-the held-delivery drain (`src/lib/accounts/migration/heldDeliveryDrain.ts`), a
-`reconcileMigrations` pass with `deliveryOnly`, which claims, delivers,
-reconciles and cancels orphans but never advances, rolls back or cleans up a
-switch. A process with no tick registered records the lost wake as such, so its
-receipt says the send can only be fenced and sent again. On 2026-12-16 the
-switch had removed the tick with the rest of the controller, and every send to
-one idle seat waited behind an unclaimed one until its settlement deadline.
+a Viewer always registers one: the delivery recovery that Viewer maintenance
+starts (`src/lib/runtime/deliveryRecovery.ts`). Automatic account migration is
+gone, so `LLV_ACCOUNT_CONTROLLER_DISABLED` no longer gates it. A process with
+no tick registered records the lost wake as such, so its receipt says the send
+can only be fenced and sent again. On 2026-12-16 the switch had removed the
+tick with the rest of the account controller, and every send to one idle seat
+waited behind an unclaimed one until its settlement deadline.
 
 ### A5. The drain records what it decides, and leaves the acting record alone
 
@@ -1028,11 +1027,11 @@ lane, started and not awaited:
      stay outside the permit: each advances one conversation inside its own
      request, as today.
 4. After the loop the pass waits for its lanes until
-   `HELD_DRAIN_PASS_BUDGET_MS` (5 s, beside `ACCOUNT_MIGRATION_PASS_INTERVAL_MS`
-   in `controllerSignal.ts`; `options.passBudgetMs` for tests), then runs the
+   `HELD_DRAIN_PASS_BUDGET_MS` (5 s, beside `DELIVERY_RECOVERY_INTERVAL_MS`
+   in `src/lib/runtime/deliveryRecoverySignal.ts`; `options.passBudgetMs` for tests), then runs the
    board repair and intent completion on what has finished.
 5. A lane that outlived its pass, or was marked for a rerun, calls
-   `requestAccountMigrationTick()` when it ends. The sidecar has no tick
+   `requestDeliveryRecoveryTick()` when it ends. The sidecar has no tick
    registered and keeps its 60 s poll.
 6. Lanes and the permit live on `process` (the same reason as the actuation
    sections: Next evaluates instrumentation and routes in separate bundle
@@ -1605,7 +1604,7 @@ at-most-once fence; the rendered stall line and its strings.
 | `src/lib/runtime/structuredMessageDelivery.ts` | `recordWait` at every reservation write and the P1/P4/P7 steps (A1); acting operation declared; deputy exemption for the Codex continuation id; `payloadRefusal` shared with the drain and the `rejected` outcome (Note 2); reconcile-unreadable note and observer rule in `heldDrainProgress` (A5); reconcile waits on a record no queue leads, rechecked at each write (A5, round 9); replay notes through `recordAdmissionWait` (A1, round 9); C2 writes |
 | `src/lib/accounts/migration/coordinator.ts` | lanes, pass budget, leased advancement permit, cleanups per lane, cancellation-refused-no-drain, `rejected` outcome, `HeldDeliveryPort.wait`, `heldDrainBusy` (B1, A5); C1 writes, commit, rollback and every advancement write included; `RegistryWriterBusyError` handled beside `SuccessorPendingError` |
 | `src/lib/accounts/migration/contracts.ts`, `src/lib/accounts/migration/provider.ts` | `recordContinuityPath` returns a promise and the provider awaits it at its five call sites (C1) |
-| `src/lib/accounts/migration/controllerSignal.ts` | `HELD_DRAIN_PASS_BUDGET_MS`, `ADVANCEMENT_LEASE_MS` |
+| `src/lib/runtime/deliveryRecoverySignal.ts` | `HELD_DRAIN_PASS_BUDGET_MS`, `ADVANCEMENT_LEASE_MS` |
 | `src/lib/accounts/migration/controller.ts` | delta inventory off-loop; reservation compaction stays with writes/startup |
 | `src/lib/accounts/migration/deliveryPort.ts` | `wait` through `recordWait`; `actuates`, false in the inventory sidecar, which then claims no held send (A5, round 9) |
 | `src/lib/accounts/migration/conversationCommand.ts`, `src/app/api/account-migrations/[intentId]/action.ts`, `src/lib/pipelines/engine.ts` (`requestConversationReseat` only) | C2 writes and their refusals |

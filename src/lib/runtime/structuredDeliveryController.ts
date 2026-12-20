@@ -23,7 +23,8 @@ import { spawnDiagnosticErrorForRegistry } from "@/lib/agent/spawnDiagnostics";
 import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { assertPipelineTurnAllowed, enforceAccountCreditGuard, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
+import { modelTierWindows } from "@/lib/types";
+import { type GuardSamples, assertPipelineTurnAllowed, enforceAccountCreditGuard, observeUsageLimit, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
 import { assertProactiveTaskExecution, proactiveConversationContext, proactiveConversationTaskIds, proactiveTasksRequireDispatchGuard, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
@@ -55,7 +56,7 @@ import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activi
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 
-import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { DELIVERY_RECOVERY_ABSENT, DELIVERY_RECOVERY_INTERVAL_MS, requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
 import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
@@ -750,7 +751,7 @@ async function publishHostState(
      transition; this wakes the coordinator for the switches nobody owns — an
      engine drain, an active-account reseat — which otherwise wait on a 60s
      poll. */
-  if (turn === "idle" && pendingAccountSwitch(registry, conversationId)) requestAccountMigrationTick();
+  if (turn === "idle" && pendingAccountSwitch(registry, conversationId)) requestDeliveryRecoveryTick();
   const producerKind = runtimeHostKindForEngine(adopted.key.engine);
   const producerKey = [
     "structured-host",
@@ -1143,9 +1144,9 @@ export async function bindStructuredDeliveryQueue(
   const queue: StructuredDeliveryQueue = new StructuredDeliveryQueue(
     {
       progress,
-      /* A send held before the journal is the account-migration drain's: a
-         wake of its that passed with nothing looking is lost, and that drain
-         is asked for a pass now. */
+      /* A send held before the journal is the delivery recovery's: a wake of
+         its that passed with nothing looking is lost, and that recovery is
+         asked for a pass now. */
       /* A4: the reservation is asked before a wake is called lost. The
          operation a lane or section is acting on keeps its own phase and
          stall; another assigned send of a conversation something works on
@@ -1156,7 +1157,7 @@ export async function bindStructuredDeliveryQueue(
         /* Asked at the first lost wake, so its record can name the cause when
            nothing in this process claims a send left assigned. The pass runs
            on a later microtask, after every note below is written. */
-        let drainAvailable: boolean | null = null;
+        let recoveryAvailable: boolean | null = null;
         for (const record of records) {
           let reservation: HeldDelivery | null = null;
           try {
@@ -1173,16 +1174,16 @@ export async function bindStructuredDeliveryQueue(
             recordWait(progressStore, registry, reservation, { reason: "switching-accounts" });
             continue;
           }
-          drainAvailable ??= requestAccountMigrationTick();
+          recoveryAvailable ??= requestDeliveryRecoveryTick();
           progressStore.note(record.operationId, record.conversationId, {
             waitReason: "wake-lost",
-            detail: drainAvailable ? "no delivery pass reached it when due" : HELD_DELIVERY_DRAIN_ABSENT,
-            nextWakeMs: ACCOUNT_MIGRATION_PASS_INTERVAL_MS,
+            detail: recoveryAvailable ? "no delivery pass reached it when due" : DELIVERY_RECOVERY_ABSENT,
+            nextWakeMs: DELIVERY_RECOVERY_INTERVAL_MS,
           });
           lost = true;
         }
-        if (lost && drainAvailable === false) {
-          controllerDiagnosticError("[structured delivery] accepted sends wait for a held-delivery drain this process does not run", {
+        if (lost && recoveryAvailable === false) {
+          controllerDiagnosticError("[structured delivery] accepted sends wait for a delivery recovery this process does not run", {
             operations: records.length,
           });
         }
@@ -1901,8 +1902,11 @@ export async function bindStructuredDeliveryQueue(
   let diagnosedGuard: Promise<void> | null = null;
   let nextGuardLogAt = 0;
   let suppressedGuardFailures = 0;
-  const guardHosts = () => {
-    if (!registry.quotaObservations("codex").some(row => accountCreditGuardBlock("codex", row.accountId, row.limits))) {
+  const guardHosts = (samples: GuardSamples) => {
+    const atLimit = (engine: "claude" | "codex") => samples[engine].some(row =>
+      row.limitReached || accountCreditGuardBlock(engine, row.accountId, row.limits)
+      || [row.limits?.session, row.limits?.weekly, ...modelTierWindows(row.limits)].some(window => window && window.usedPercent >= 100));
+    if (!atLimit("codex") && !atLimit("claude")) {
       guardHostPage.reset();
       return [];
     }
@@ -1915,16 +1919,7 @@ export async function bindStructuredDeliveryQueue(
     guardHosts,
     async (key, host) => hosts.get(sessionKeyId(key)) === host
       && (await state.terminateActiveHost?.(key) ?? false),
-    (id, since) => hasRuntimeSwitchKill(client, id, since, [], true), async request => {
-      const { enqueueStructuredMessage } = await import("./structuredMessageDelivery");
-      const authorize = () => {
-        if (stopped || state.activeQueue !== queue) throw new StructuredSendRefusedError("delivery controller changed during credit-guard recovery");
-      };
-      const authorizeRecovery = () => { authorize(); request.recoveryAuthorityGuard?.(); };
-      return enqueueStructuredMessage({ ...request, admissionGuard: authorize, recoveryAuthorityGuard: authorizeRecovery }, { enabled: () => true,
-        registry: () => registry, client: () => client, recover: dependencies.recover, kick: requestDrain,
-        authorizeDispatch: authorizeRecovery, interruptionContinuation: true });
-    }, { onlyIfChanged: onlyIfChanged && !guardHostPage.pending }).finally(() => {
+    (id, since) => hasRuntimeSwitchKill(client, id, since, [], true), { onlyIfChanged: onlyIfChanged && !guardHostPage.pending }).finally(() => {
       guarding = null;
       if (guardHostPage.pending && !stopped && state.activeQueue === queue) scheduleDrain();
     });
@@ -2432,6 +2427,9 @@ export async function bindStructuredDeliveryQueue(
             // losing its alert must never advance the producer cursor.
             if (!policyObserved && entry?.key.engine === "codex" && entry.artifactPath) {
               observeCodexSubagentEvent(registry, entry.artifactPath, next.value);
+            }
+            if (!policyObserved && conversationId && next.value.kind === "turn-ended" && next.value.status === "error") {
+              await observeUsageLimit(registry, conversationId, item.key, next.value.turnId);
             }
             policyObserved = true;
             for (const [index, tail] of pendingTails.entries()) {

@@ -17,7 +17,7 @@ function fixture(name: string) {
   const registry = new AgentRegistry(path.join(root, name, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const directory = interruptionObligationDirectory(registry.filename);
   const store = interruptionObligationStore(directory);
-  const poll = (now = 0) => enforceAccountCreditGuard(registry, [], async () => true, async () => false, async () => null,
+  const poll = (now = 0) => enforceAccountCreditGuard(registry, [], async () => true, async () => false,
     { onlyIfChanged: true, now });
   return { registry, directory, store, poll };
 }
@@ -77,13 +77,13 @@ test("a failed store pass remains dirty and is retried on the next tick", async 
   try {
     await expect(f.poll()).rejects.toThrow("quota unavailable");
     await f.poll(1);
-    expect(failed).toHaveBeenCalledTimes(2);
+    expect(failed).toHaveBeenCalledTimes(3);
     await f.poll(2);
-    expect(failed).toHaveBeenCalledTimes(2);
+    expect(failed).toHaveBeenCalledTimes(3);
   } finally { failed.mockRestore(); f.registry.close(); }
 });
 
-for (const failureAt of ["operator stop", "continuation"] as const) {
+for (const failureAt of ["operator stop"] as const) {
   test(`a failed ${failureAt} reconciliation retries its pending page on the next tick`, async () => {
     const f = migrationDeliveryFixture();
     const store = interruptionObligationStore(interruptionObligationDirectory(f.registry.filename));
@@ -92,7 +92,6 @@ for (const failureAt of ["operator stop", "continuation"] as const) {
     let failedId: string | null = null;
     let fail = true;
     const visits = new Map<string, number>();
-    const resumed: string[] = [];
     f.registry.upsert({ ...f.registry.readOnlySnapshot().entries[`codex:${f.key.sessionId}`]!, status: "dead", structuredHost: null });
     const { accountManager } = await import("@/lib/accounts/manager");
     const selection = spyOn(accountManager, "resolveProjectSpawn").mockReturnValue({ kind: "available",
@@ -102,12 +101,6 @@ for (const failureAt of ["operator stop", "continuation"] as const) {
       visits.set(id, (visits.get(id) ?? 0) + 1);
       if (failureAt === "operator stop" && fail && visits.size === 3) { fail = false; failedId = id; throw new Error("reconciliation unavailable"); }
       return failureAt === "operator stop";
-    }, async request => {
-      if (fail && resumed.length === 2) { fail = false; failedId = request.clientMessageId!; throw new Error("reconciliation unavailable"); }
-      resumed.push(request.clientMessageId!);
-      return { ok: true, structured: true, outcome: "delivered", operationId: request.operationId!, target: f.conversation.id,
-        receipt: { operationId: request.operationId!, idempotencyKey: request.clientMessageId!, conversationId: f.conversation.id,
-          kind: "send", status: "delivered", revision: 1, at: "2026-01-01T00:00:00.000Z" } };
     }, { onlyIfChanged: true, now });
     try {
       for (let n = 0; n < 130; n++) ids.push(store.record({ ...cut(n), conversationId: f.conversation.id,
@@ -121,10 +114,7 @@ for (const failureAt of ["operator stop", "continuation"] as const) {
       for (let n = 2; n <= 5; n++) await poll(n);
       expect(store.list()).toHaveLength(130);
       expect(store.list().every(row => row.state === (failureAt === "operator stop" ? "discharged" : "delivered"))).toBe(true);
-      if (failureAt === "continuation") {
-        expect(resumed).toHaveLength(130);
-        expect(new Set(resumed).size).toBe(130);
-      } else expect(resumed).toEqual([]);
+      expect(selection).not.toHaveBeenCalled();
       const calls = [...visits.values()].reduce((a, b) => a + b, 0);
       await poll(6);
       expect([...visits.values()].reduce((a, b) => a + b, 0)).toBe(calls);
@@ -153,7 +143,7 @@ import { AgentRegistry } from ${JSON.stringify(path.resolve(import.meta.dir, "..
       import { enforceAccountCreditGuard } from ${JSON.stringify(path.join(import.meta.dir, "accountCreditGuard.ts"))};
       const registry = new AgentRegistry(process.argv[1], undefined, undefined, {sqliteMode:"sqlite"});
       let reads=0; const read=fs.readFileSync; fs.readFileSync=(...args)=>{if(String(args[0]).startsWith(process.argv[2]))reads++;return Reflect.apply(read,fs,args)};
-      try { await enforceAccountCreditGuard(registry,[],async()=>true,async()=>false,async()=>null,{onlyIfChanged:true,now:0}); }
+      try { await enforceAccountCreditGuard(registry,[],async()=>true,async()=>false,{onlyIfChanged:true,now:0}); }
       finally { fs.readFileSync=read; registry.close(); }
       console.log(reads);`;
     const restart = Bun.spawn([process.execPath, "-e", restartSource, f.registry.filename, f.directory], {
@@ -221,14 +211,13 @@ test("the delivery watchdog bounds guard logs while pending work retries during 
     await Promise.resolve();
     if (quota.mock.calls.length > calls) {
       // Join the real in-flight pass, including any asynchronous store work.
-      await enforceAccountCreditGuard(f.registry, [], async () => true, async () => false, async () => null)
+      await enforceAccountCreditGuard(f.registry, [], async () => true, async () => false)
         .catch(error => { expect(error).toBe(fault); });
     }
     await new Promise<void>(resolve => setImmediate(resolve));
   };
   const failAt = async (ms: number) => {
-    // The host selector reads quota first. Fault the guard's own pass so it
-    // leaves its existing pending work eligible for the next tick.
+    // Fail the second engine read before the host page advances.
     quota.mockReturnValueOnce([]).mockImplementationOnce(() => { throw fault; });
     await tickAt(ms);
   };

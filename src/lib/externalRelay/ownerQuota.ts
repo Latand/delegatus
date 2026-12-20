@@ -1,19 +1,11 @@
 import fs from "node:fs";
-import { setTimeout as delay } from "node:timers/promises";
-import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { listCodexAccounts } from "@/lib/accounts/codex";
-import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
-import { accountManager } from "@/lib/accounts/manager";
-import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import type { AgentRegistry } from "@/lib/agent/registry";
-import { canonicalProject } from "@/lib/projects/aliases";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import { deliveryDedupToken, nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { readStableTailRecords } from "@/lib/scanner/activity";
 import { recordValue, recordsValue, stringValue } from "@/lib/scanner/json";
 import type { ExternalRelayRequest } from "./protocol";
-import type { RelayTargetSettings } from "./store";
 
 type ConversationId = `conversation_${string}`;
 export type OwnerQuotaCut = {
@@ -154,66 +146,4 @@ export function ownerQuotaSourceCurrent(registry: AgentRegistry, id: Conversatio
     && !owner.batchId && delivery?.state === "delivered" && delivery.conversationId === id
     && !registry.pendingDeliveries(id).some(item => item.state === "held" || item.state === "assigned" || item.state === "delivery-uncertain")
     && transcriptVersion(source.path) === cut.transcriptVersion;
-}
-
-function quotaAccountAvailable(registry: AgentRegistry, project: string, accountId: string, model: string | null): boolean {
-  return allowedAccountIdsForProject(project, "codex")?.includes(accountId) === true
-    && listCodexAccounts().some(account => account.id === accountId && account.authPresent)
-    && accountQuotaVerdict(registry.quotaObservations("codex"), accountId, Date.now(), model).capacity === "available";
-}
-
-export function selectOwnerQuotaAccount(registry: AgentRegistry, id: ConversationId, target: RelayTargetSettings, cut: OwnerQuotaCut): string | null {
-  const conversation = registry.conversation(id);
-  const source = conversation?.generations.at(-1);
-  if (!source || !target.project || !ownerQuotaSourceCurrent(registry, id, cut)
-    || conversationProjectKey(conversation?.projectOwnership, source.launchProfile) !== canonicalProject(target.project)) return null;
-  const project = canonicalProject(target.project);
-  if (!allowedAccountIdsForProject(project, "codex")?.some(accountId => accountId !== cut.accountId)) return null;
-  const selection = accountManager.resolveHeadlessSpawn("codex", null, [cut.accountId], project, source.launchProfile.model);
-  return selection.kind === "available" && selection.account.accountId && selection.account.accountId !== cut.accountId
-    && quotaAccountAvailable(registry, project, selection.account.accountId, source.launchProfile.model) ? selection.account.accountId : null;
-}
-
-export function ownerQuotaTargetCurrent(registry: AgentRegistry, id: ConversationId, retry: OwnerQuotaRetry, requireApplied: boolean): boolean {
-  const conversation = registry.conversation(id);
-  const current = conversation?.generations.at(-1);
-  if (conversation?.engine !== "codex" || !current
-    || conversationProjectKey(conversation.projectOwnership, current.launchProfile) !== canonicalProject(retry.project)
-    || retry.targetAccountId === retry.accountId
-    || !quotaAccountAvailable(registry, retry.project, retry.targetAccountId, current.launchProfile.model)) return false;
-  if (current.id === retry.generationId) return !requireApplied && ownerQuotaSourceCurrent(registry, id, retry);
-  const owner = conversation.reconfigure;
-  return owner?.operationId === retry.switchId && (!requireApplied || owner.status === "applied")
-    && conversation.migration?.phase === "committed" && conversation.migration.sourceGenerationId === retry.generationId
-    && current.accountId === retry.targetAccountId;
-}
-
-export async function switchOwnerQuotaAccount(registry: AgentRegistry, id: ConversationId, retry: OwnerQuotaRetry, authorize: () => void): Promise<boolean> {
-  const { dispatchStructuredControl } = await import("@/lib/runtime/structuredControls");
-  const client = runtimeHostClient();
-  const source = registry.conversation(id)?.generations.at(-1);
-  if (!client || !source?.launchProfile.model || !source.launchProfile.effort) return false;
-  const guard = () => {
-    authorize();
-    if (!ownerQuotaTargetCurrent(registry, id, retry, false)) throw new Error("Owner quota continuation changed before account switch");
-  };
-  guard();
-  const switched = await dispatchStructuredControl({
-    path: source.path, conversationId: id, operationId: retry.switchId, action: "reconfigure",
-    actor: { kind: "agent", conversationId: id },
-    reconfiguration: { model: source.launchProfile.model, effort: source.launchProfile.effort,
-      fast: source.launchProfile.fast ?? false, accountId: retry.targetAccountId },
-  }, { registry, client, authorizeReconfigure: guard });
-  guard();
-  if (!switched || !("receipt" in switched.body) || switched.body.receipt.operationId !== retry.switchId) return false;
-  for (;;) {
-    const result = await client.operationStatus(retry.switchId);
-    guard();
-    const receipt = result?.receipt;
-    if (!receipt || receipt.conversationId !== id || receipt.operationId !== retry.switchId || receipt.kind !== "reconfigure") return false;
-    if (receipt.status === "applied") return ownerQuotaTargetCurrent(registry, id, retry, true);
-    if (receipt.status !== "queued" && receipt.status !== "pending" && receipt.status !== "applying") return false;
-    await delay(100);
-    guard();
-  }
 }

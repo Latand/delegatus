@@ -29,10 +29,10 @@ process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 
 const { createManagedCodexAccount, listCodexAccounts } = await import("./codex");
 const { setCodexAccountSpendCredits } = await import("./codex");
-const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
+const { createManagedClaudeAccount } = await import("./claude");
 const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
 const { resetAdmissionReadsForTests } = await import("./liveLimits");
-const { codexObservationFromProbe } = await import("./migration/quotaController");
+const { codexObservationFromProbe } = await import("./quotaSampler");
 const { AccountProjectBindingsUnreadableError } = await import("./projectBindings");
 const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { resetProjectAliasesForTests } = await import("@/lib/projects/aliases");
@@ -50,7 +50,8 @@ test("paid guard fences pins, continuity and resume specs while another allowed 
   expect(() => resolveContinuityAccount("codex", reserved, null)).toThrow("paid-credit guard");
   expect(() => resolveResumeAccountId("codex", reserved, null)).toThrow("paid-credit guard");
   await expect(resolveHealthySpawnAccount("codex", reserved, null)).rejects.toThrow();
-  expect(accountManager.resolveProjectSpawn("codex", { project: null })).toMatchObject({ kind: "available", account: { accountId: spare } });
+  expect(accountManager.resolveProjectSpawn("codex", { project: null }).kind).toBe("exhausted");
+  expect(accountManager.resolveProjectSpawn("codex", { project: null, requestedId: spare })).toMatchObject({ kind: "available", account: { accountId: spare } });
 });
 
 test("Turbo paid approval needs the account opt-in, which applies across project seams", async () => {
@@ -143,14 +144,7 @@ function registryWith(
   registry.setEngineRouting("codex", routedTo);
   if (claudeRoutedTo) registry.setEngineRouting("claude", claudeRoutedTo);
   if (observations.length) {
-    registry.recordQuotaEvaluation({
-      engine: "codex",
-      observations,
-      signature: null,
-      bootId: "boot-manager-project-binding",
-      now: new Date(NOW).toISOString(),
-      minimumGapMs: 60_000,
-    });
+    registry.recordQuotaObservations(observations);
   }
   setAgentRegistryForTests(registry);
 }
@@ -216,20 +210,20 @@ test("every allowed account out of capacity is reported, never widened to the id
   expect(accountManager.resolveHeadlessSpawn("codex", null, [], ATLAS).kind).toBe("exhausted");
 });
 
-test("headless admission skips a preferred 100% account for another account in the same project pool", () => {
+test("headless admission stops on the selected account even with a spare in the same pool", () => {
   registryWith(reserved, [observation(reserved, 100), observation(spare, 25)]);
   bind([reserved, spare]);
 
   const selected = accountManager.resolveHeadlessSpawn("codex", reserved, [], ATLAS);
-  expect(selected.kind === "available" && selected.account.accountId).toBe(spare);
+  expect(selected.kind).toBe("exhausted");
 });
 
-test("the owner quota switch reads the current grant and quota and its send requires a committed successor", async () => {
+test("a legacy owner quota continuation stays refused after authorization changes", async () => {
   const { emptyLaunchProfile } = await import("./migration/contracts");
   const { deliveryDedupToken } = await import("@/lib/runtime/deliveryDedup");
   const { procBackend } = await import("@/lib/proc");
-  const { OWNER_QUOTA_SWITCH_PREFIX, readOwnerQuotaFailure, selectOwnerQuotaAccount } = await import("@/lib/externalRelay/ownerQuota");
-  const { ownerQuotaSwitchFence, ownerRelayOperationAuthorized } = await import("@/lib/externalRelay/ownerAuthority");
+  const { OWNER_QUOTA_SWITCH_PREFIX, readOwnerQuotaFailure } = await import("@/lib/externalRelay/ownerQuota");
+  const { ownerRelayOperationAuthorized } = await import("@/lib/externalRelay/ownerAuthority");
   const { reserveRun, updateRelayStore, newTargetSettings, dropRun } = await import("@/lib/externalRelay/store");
   const { legacyRequesterId } = await import("@/lib/externalRelay/trustedRequesters");
   setSystemTime(NOW);
@@ -260,9 +254,7 @@ test("the owner quota switch reads the current grant and quota and its send requ
     expect(cut).toBeDefined();
     const target = { ...newTargetSettings({ target_id: "target_1", name: "Fixture", answered_by: "install", fallback: "none" }),
       project: ATLAS, engine: "codex" as const, ownerTier: true };
-    expect(selectOwnerQuotaAccount(registry, conversation.id, target, cut!)).toBeNull();
     bind([reserved, spare]);
-    expect(selectOwnerQuotaAccount(registry, conversation.id, target, cut!)).toBe(spare);
     const relay = { id: "relay_quota_fence", origin: "http://127.0.0.1:1", api_base: "http://127.0.0.1:1/v1", credential: "fixture",
       name: "Fixture", description: "", paused: false, pairedAt: at, targets: [target],
       owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
@@ -276,16 +268,7 @@ test("the owner quota switch reads the current grant and quota and its send requ
           quota: { ...cut!, switchId, project: ATLAS, targetAccountId: spare } } },
       ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid), childPid: null, childIdentity: null, runDir: STATE, startedAt: at }, 1);
     try {
-      const fence = ownerQuotaSwitchFence(switchId, conversation.id);
-      expect(() => fence.authorize(spare)).not.toThrow();
-      expect(() => fence.authorize(reserved)).toThrow("authority changed");
-      expect(() => ownerQuotaSwitchFence(switchId, "conversation_wrong").authorize(spare)).toThrow("authority changed");
       expect(ownerRelayOperationAuthorized(retryId, conversation.id)).toBe(false);
-      bind(reserved);
-      expect(() => fence.authorize(spare)).toThrow("authority changed");
-      bind([reserved, spare]);
-      setSystemTime(NOW + 60_000);
-      expect(() => fence.authorize(spare)).toThrow("authority changed");
     } finally { dropRun(requestId); }
   } finally { setSystemTime(); }
 });
@@ -425,12 +408,7 @@ test("the direct launch's health pass considers the pool's accounts and no other
   clearAccountFixture(BINDINGS_SOURCE);
   const unbound = await resolveHealthySpawnAccount("claude", undefined, ATLAS)
     .then(() => null, (error: unknown) => error);
-  /* Unbound, every Claude account in the catalogue is a candidate, and the
-     failure is the seam's own — unwrapped and unqualified by any pool, which
-     is both the historical behaviour and the width the pool removed above. */
-  expect((unbound as { accountIds?: string[] }).accountIds)
-    .toEqual(listClaudeAccounts().map((account) => account.id).sort());
-  expect((unbound as { accountIds?: string[] }).accountIds).toContain(claudeSpare);
+  expect((unbound as { accountIds?: string[] }).accountIds).toEqual([claudeSpare]);
 });
 
 /**
@@ -451,13 +429,11 @@ test("the direct launch's health pass considers the pool's accounts and no other
  * The other half stands and is asserted beside it in every test below: nothing
  * the Viewer picks by itself may leave the pool.
  */
-test("an explicitly named account outside the pool LAUNCHES at the direct seam, and capacity never speaks for it", async () => {
+test("direct launches check the named account for exhaustion", async () => {
   registryWith(spare, [observation(reserved, 100), observation(spare, 5)]);
   bind(reserved);
 
-  /* In the pool and exhausted: naming it still resolves — nobody may quietly
-     substitute an account somebody asked for, which is unchanged. */
-  expect((await resolveHealthySpawnAccount("codex", reserved, ATLAS)).accountId).toBe(reserved);
+  await expect(resolveHealthySpawnAccount("codex", reserved, ATLAS)).rejects.toThrow();
   /* Outside the pool: the choice is carried out, on the account named. */
   expect((await resolveHealthySpawnAccount("codex", spare, ATLAS)).accountId).toBe(spare);
 });
@@ -815,22 +791,19 @@ function tierCatalogs() {
   for (const account of accounts) { fs.mkdirSync(account.home, { recursive: true }); fs.writeFileSync(path.join(account.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6-astra", service_tiers: [{ id: "priority" }, ...(account.id === spare ? [{ id: "ultrafast" }] : [])] }] })); }
 }
 
-test("a tier every account offers keeps the unbound pick capacity-aware", async () => {
+test("a tier every account offers keeps the selected account", async () => {
   tierCatalogs();
   registryWith(reserved, [observation(reserved, 80), observation(spare, 0)]);
   const tier = { id: "priority", model: "gpt-6-astra", required: true };
   expect(await resolveHealthySpawnAccount("codex", undefined, ATLAS, tier.model, tier))
-    .toMatchObject({ accountId: spare, serviceTier: "priority" });
+    .toMatchObject({ accountId: reserved, serviceTier: "priority" });
 });
 
-test("headless tier eligibility removes lacking accounts even after every offering account was attempted", () => {
+test("headless tier retries never redirect a blocked launch", () => {
   tierCatalogs();
   registryWith(reserved, [observation(reserved, 0), observation(spare, 20)]);
   expect(accountManager.resolveHeadlessSpawn("codex", null, [spare], ATLAS, "gpt-6-astra", [reserved]))
-    .toMatchObject({ kind: "available", account: { accountId: spare } });
-  registryWith(reserved, [observation(reserved, 0), observation(spare, 100)]);
-  expect(accountManager.resolveHeadlessSpawn("codex", null, [spare], ATLAS, "gpt-6-astra", [reserved]))
-    .toMatchObject({ kind: "exhausted" });
+    .toMatchObject({ kind: "unavailable" });
 });
 
 test("required tier narrows an unbound pick and refuses a named account without it", async () => {
@@ -842,12 +815,12 @@ test("required tier narrows an unbound pick and refuses a named account without 
   expect(await resolveHealthySpawnAccount("codex", reserved, ATLAS, tier.model, { ...tier, required: false })).toMatchObject({ accountId: reserved, serviceTier: null });
 });
 
-test("required exhausted tier refuses while a role preference falls back visibly", async () => {
+test("a limit on the selected tier also refuses a role preference", async () => {
   tierCatalogs();
   registryWith(reserved, [observation(reserved, 0), observation(spare, 100)]);
   const tier = { id: "ultrafast", model: "gpt-6-astra", required: true };
   await expect(resolveHealthySpawnAccount("codex", undefined, ATLAS, tier.model, tier)).rejects.toThrow("serviceTier ultrafast is offered by");
-  expect(await resolveHealthySpawnAccount("codex", undefined, ATLAS, tier.model, { ...tier, required: false })).toMatchObject({ accountId: reserved, serviceTier: null });
+  await expect(resolveHealthySpawnAccount("codex", undefined, ATLAS, tier.model, { ...tier, required: false })).rejects.toThrow();
 });
 
 test("a missing named account clears a preferred tier on its automatic fallback", async () => {
@@ -881,7 +854,7 @@ test.each(["claude", "codex"] as const)("automatic %s recovery admission checks 
   expect(refused.resetsAt).toBe(Math.floor(NOW / 1000) + 3600);
   expect(refused.allowedAccountIds).toEqual([target]);
   expect(provider.reads).toBe(0);
-  expect(accountManager.resolveProjectSpawn(engine, { ...request, requireCapacity: false }).kind).toBe("available");
+  expect(accountManager.resolveProjectSpawn(engine, { ...request, requireCapacity: false }).kind).toBe("exhausted");
   registry.recordQuotaObservation({ ...observation(target, 25), engine, observedAt: new Date(NOW).toISOString() });
   const recovered = await resolveProjectSpawnAfterLiveRead(engine, request, { probe: provider.port });
   expect(recovered.kind === "available" && recovered.account.accountId).toBe(target);

@@ -39,7 +39,6 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leasedOperationPorts, OperationLease, OperationLeaseExpiredError, operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
-import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { controllerSnapshotPorts } from "./controllerSnapshot";
@@ -96,7 +95,7 @@ import {
 } from "@/lib/accounts/engineConnection";
 import { claudeProjectRoots, listClaudeAccounts, mirroredClaudeTranscriptPath } from "@/lib/accounts/claude";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { queueUsageLimit, usageLimitDetail } from "@/lib/monitor/usageLimit";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
@@ -1628,7 +1627,7 @@ export async function stopPipelineStageAgent(
         ...(probes.admissionGuard ? { admissionGuard: probes.admissionGuard } : {}),
       }));
     const body = result.body as { ok?: boolean; error?: string; code?: string; operationId?: string; receipt?: { status?: string } };
-    if (binding && strictLaunch && body.code === "provider_recovery_admission_refused") {
+    if (binding && (strictLaunch || probes.admissionGuard) && body.code === "provider_recovery_admission_refused") {
       if (!await markIdleStopDispatchSkipped(ownerKey!, binding)) {
         return { outcome: "unconfirmed", operationId: binding.operationId,
           detail: "the refused provider recovery stop could not preserve its retryable custody binding" };
@@ -2232,7 +2231,7 @@ export function defaultPipelinePorts(
       return { accountId: owner.accountId, label: account?.label ?? owner.accountId };
     },
     accountLabel: (engine, accountId) => (engine === "claude" ? listClaudeAccounts() : engine === "antigravity" ? listAntigravityAccounts() : listCodexAccounts())
-      .find((candidate) => candidate.id === accountId)?.label ?? accountId,
+      .find((candidate) => candidate.id === accountId)?.label ?? engine + " account",
     spawnAgent: async (input, onReserved, preparePrompt, admissionPhase) => {
       /* Invalidated on BOTH paths (#1750): a spawn that throws is exactly when
          the receipt it just failed has to be readable, and a projection
@@ -3079,27 +3078,6 @@ export function defaultPipelinePorts(
         effort: generation.launchProfile.effort ?? null, serviceTier: launchServiceTier(generation.launchProfile) ?? null,
         accountId: generation.accountId ?? null, sessionId: generation.id, agentPath: generation.path } : null;
     },
-    requestConversationReseat: async (conversationId, targetAccountId) => {
-      const id = conversationId as ViewerConversationId;
-      const migration = registry.conversation(id)?.migration;
-      if (migration?.phase === "failed-recoverable" && migration.targetId === targetAccountId) {
-        /* Off the loop; refused, the engine waits and asks again (C2). */
-        const retried = await registry.deliveryWrite({ label: "migration.retry", operationId: migration.operationId },
-          () => registry.retryConversationMigration(id, migration.revision));
-        if (!retried.acquired) throw new Error(REGISTRY_WRITER_BUSY);
-      } else {
-        await registry.deliveryWriteOrBusy({ label: "pipeline.reseat" }, () => registry.requestConversationReseat(id, targetAccountId));
-      }
-      requestAccountMigrationTick();
-      invalidateRegistryProjection();
-    },
-    conversationMigration: (conversationId) => {
-      const id = conversationId as ViewerConversationId;
-      const migration = registry.conversation(id)?.migration;
-      if (migration?.phase === "failed-recoverable") return { targetId: migration.targetId, retry: true, sourceFailure: /source Codex account|thread[./]fork|fork.*refused|fork.*failed/i.test(migration.error ?? "") };
-      const targetId = registry.conversationMigrationTargetWithPendingDelivery(id);
-      return targetId ? { targetId, retry: false } : null;
-    },
     conversationDeliveryCompleted: (conversationId, clientMessageId) => {
       const evidence = registry.deliveryAdmissionForKey(conversationId, clientMessageId);
       return evidence.outcome === "admitted" && evidence.state === "delivered";
@@ -3775,38 +3753,18 @@ function parkPipelineState(pipeline: Pipeline, detail: string, attempt?: Pipelin
   pipeline.stateDetail = detail;
 }
 
-/** Every exhausted preflight retains its own quota evidence across later target failures. */
-function recordProviderTargetExhaustion(attempt: PipelineStageAttempt, accountId: string,
-  exhausted: Extract<ProjectSpawnResolution, { kind: "exhausted" }>, ports: PipelinePorts): void {
-  const engine = attempt.effectiveRole.engine;
-  const limitedAt = unixMs(ports.now());
-  attempt.usageLimitedAccounts = [...(attempt.usageLimitedAccounts ?? []).filter(item =>
-    item.accountId !== accountId || (item.engine ?? engine) !== engine),
-    { engine, accountId, limitedAt, resetsAt: exhausted.resetsAt, turnId: String(limitedAt) }];
-  const wait = attempt.providerWait!;
-  const budget = attempt.providerRecoveryBudget ??= { tries: wait.tries, startedAt: wait.startedAt, engine };
-  budget.triedAccounts = [...new Set([...providerTriedAccountsOn(attempt, engine), accountId])];
-}
-
-/** Admission before reservation owns the next cut. Quota refusals keep a
-    usage fence that successful authentication alone cannot clear. */
+/** A refused authentication target stays parked. */
 async function parkProviderTarget(pipeline: Pipeline, attempt: PipelineStageAttempt, detail: string,
-  ports: PipelinePorts, refusal?: ProjectAccountRefusedError, reason?: ParkedTaskReason): Promise<void> {
+  ports: PipelinePorts, reason?: ParkedTaskReason): Promise<void> {
   const wait = attempt.providerWait!;
   const at = ports.now();
   const engine = attempt.effectiveRole.engine;
-  const exhausted = refusal?.resolution.kind === "exhausted" ? refusal.resolution : null;
   wait.accountId = wait.switchedAccountId!;
   delete wait.switchedAccountId;
   wait.turnTs = unixMs(at);
-  wait.resetsAt = exhausted?.resetsAt ?? null;
-  if (exhausted) {
-    wait.condition = { kind: "usage_limit", scope: "usage", resetLabel: null, label: `${engine} usage limit` };
-    recordProviderTargetExhaustion(attempt, wait.accountId, exhausted, ports);
-  } else {
-    wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), wait.accountId])];
-    wait.condition = classifyProviderCondition(engine, "unauthorized", "Authentication required");
-  }
+  wait.resetsAt = null;
+  wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), wait.accountId])];
+  wait.condition = classifyProviderCondition(engine, "unauthorized", "Authentication required");
   const detailWithCut = `stage cut by ${wait.condition.label}; target preflight failed: ${detail}`;
   recordProviderRecovery(attempt, "park", wait.condition, detailWithCut, at);
   attempt.completedAt = at;
@@ -3817,37 +3775,6 @@ function knownReset(...candidates: Array<number | null | undefined>): number | n
   const resets = candidates.filter((candidate): candidate is number =>
     typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0);
   return resets.length ? Math.min(...resets) : null;
-}
-
-/** Future authorized quota windows, including a source behind a failed spare. */
-function providerRetryReset(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): number | null {
-  const wait = attempt.providerWait!;
-  const now = unixMs(ports.now());
-  const stage = pipeline.stages.find(item => item.id === pipeline.cursor?.stageId);
-  const pinned = stage && attemptStage(stage, attempt).account?.trim();
-  let allowed: string[] | null | undefined;
-  try { allowed = ports.allowedAccountIds?.(pipeline.project, attempt.effectiveRole.engine); }
-  catch { /* Keep the current cut's reset when authorization cannot be read. */ }
-  const quotaCut = wait.condition.kind === "usage_limit";
-  const resetCandidates = [quotaCut ? wait.resetsAt : null, ...usageLimitsOn(attempt, attempt.effectiveRole.engine)
-    .filter(item => (!pinned || item.accountId === pinned) && (!allowed || allowed.includes(item.accountId))
-      && !providerFailedAccountsOn(attempt, attempt.effectiveRole.engine).includes(item.accountId)
-      && (quotaCut || item.accountId !== wait.accountId && !wait.failedAccounts?.includes(item.accountId)))
-    .map(item => item.resetsAt)];
-  // The selector's exhausted result carries only one reset, and unavailable
-  // carries none. Include each permitted account's live quota verdict so an
-  // earlier observed reset survives either selector outcome and a restart.
-  if (allowed && ports.accountQuota) {
-    const failed = new Set(providerFailedAccountsOn(attempt, attempt.effectiveRole.engine));
-    for (const accountId of allowed) {
-      if ((pinned && accountId !== pinned) || failed.has(accountId)) continue;
-      try {
-        const quota = ports.accountQuota(attempt.effectiveRole.engine, accountId, attempt.effectiveRole.model);
-        if (quota.capacity === "exhausted") resetCandidates.push(quota.resetsAt);
-      } catch { /* A missing observation must not erase the reset evidence above. */ }
-    }
-  }
-  return knownReset(...resetCandidates.filter(reset => reset !== null && reset * 1_000 + 60_000 > now));
 }
 
 const providerWakeups = new WeakMap<object, number>();
@@ -3866,27 +3793,12 @@ function scheduleProviderWake(ports: PipelinePorts, resumeAt: string): void {
   schedule(delay);
 }
 
-/** A quota budget limits continuations of this attempt. Its next reset still
-    owes a fresh stage retry, durably fenced against operator control changes. */
-async function parkProviderUsageLimit(pipeline: Pipeline, attempt: PipelineStageAttempt, detail: string, ports: PipelinePorts, retryAt?: string, fallback?: boolean): Promise<void> {
+/** Retry only transient service failures. A usage limit always needs operator input. */
+async function parkTransientRetry(pipeline: Pipeline, attempt: PipelineStageAttempt, detail: string, ports: PipelinePorts): Promise<void> {
   const wait = attempt.providerWait!;
-  const now = unixMs(ports.now());
-  if (wait.failedAccounts?.length) {
-    const budget = attempt.providerRecoveryBudget ??= { tries: wait.tries, startedAt: wait.startedAt, engine: attempt.effectiveRole.engine };
-    budget.failedAccounts = [...new Set([...providerFailedAccountsOn(attempt, attempt.effectiveRole.engine), ...wait.failedAccounts])];
-  }
-  const resetsAt = providerRetryReset(pipeline, attempt, ports);
-  const reset = resetsAt !== null ? resetsAt * 1_000 + 60_000 : 0;
-  fallback ??= reset <= now;
-  if (fallback && (attempt.providerFallbackRetries ?? 0) >= 1) {
-    wait.retryCancelled = true;
-    await park(pipeline, `${detail}; automatic ${wait.resetsAt === null ? "unknown-reset" : "elapsed-reset"} retry exhausted; waiting for operator decision`, attempt);
-    return;
-  }
-  wait.resumeAt = retryAt ?? new Date(reset > now ? reset : now + 30 * 60_000).toISOString();
   const reason: ParkedTaskReason = { kind: "provider-retry", resumeAt: wait.resumeAt };
-  const message = `${parkedTaskNote(detail, operatorLocale() ?? "uk", false, reason)}\n${detail}`;
-  wait.stageRetry = { controlGeneration: pipeline.controlGeneration ?? null, detail: message, fallback };
+  const message = parkedTaskNote(detail, operatorLocale() ?? "uk", false, reason) + "\n" + detail;
+  wait.stageRetry = { controlGeneration: pipeline.controlGeneration ?? null, detail: message, fallback: false };
   attempt.completedAt = ports.now();
   await park(pipeline, message, attempt, reason);
   scheduleProviderWake(ports, wait.resumeAt);
@@ -3946,8 +3858,11 @@ function providerPendingSpentAccountsOn(pipeline: Pipeline, attempt: PipelineSta
 }
 
 function providerTargetAccountOn(attempt: PipelineStageAttempt, engine: FlowEngine): string | undefined {
-  return (attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === engine
-    ? attempt.providerWait?.switchedAccountId : undefined;
+  // Only a model-capacity retry reuses its own account. Older records can
+  // still contain a quota-selected destination, which has no launch authority.
+  const wait = attempt.providerWait;
+  return wait && modelCapacity(wait.condition) && (attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === engine
+    ? wait.accountId ?? undefined : undefined;
 }
 
 function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAttempt, accountId: string, limitedAt: number | null, resetsAt: number | null, ports: PipelinePorts): boolean {
@@ -4113,7 +4028,7 @@ async function adoptClaudeLimitTurn(pipeline: Pipeline, stage: PipelineStage, at
   const cut = providerCutNotice("claude", notice, true);
   if (deferRecovery) {
     // Activation checkpoints persist only this attempt. The controller's next
-    // tick owns creating and persisting a successor in the complete lane.
+    // tick owns parking the complete lane and notifying its seat.
     openProviderWait(stage, attempt, cut, ports);
     await persist();
     return true;
@@ -4220,7 +4135,7 @@ async function recoverCodexCybersecurityRefusal(pipeline: Pipeline, stage: Pipel
     // re-enters through the engine mismatch below and relaunches on Claude.
     await persist();
   }
-  return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, null);
+  return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist);
 }
 
 function shouldOpenProviderWait(wait: PipelineStageAttempt["providerWait"], notice: { ts: number; condition: ProviderCondition }): boolean {
@@ -4259,8 +4174,7 @@ function openProviderWait(stage: PipelineStage, attempt: PipelineStageAttempt,
   // can still describe an earlier session window while a weekly limit holds.
   const resetsAt = knownReset(notice.resetsAt)
     ?? knownReset(engine === "claude" && accountId ? ports.claudeAccountReset?.(accountId, attempt.effectiveRole.model) : null);
-  const delay = notice.condition.kind === "usage_limit" ? (resetsAt ? Math.max(0, resetsAt * 1_000 + 60_000 - time) : 30 * 60_000)
-    : notice.condition.kind === "transient" ? providerBackoffMs(tries, notice.condition, ports)
+  const delay = notice.condition.kind === "transient" ? providerBackoffMs(tries, notice.condition, ports)
     : ["host_death", "turn_cut"].includes(notice.condition.kind) ? 30_000 : 0;
   const opened = attempt.providerWait = { condition: notice.condition, text: redactBounded(notice.text, 300), accountId,
     turnTs: notice.ts, tries, startedAt: budget.startedAt,
@@ -4283,16 +4197,29 @@ function providerWaitDetail(attempt: PipelineStageAttempt, ports: PipelinePorts)
   return `waiting for ${condition.label}${wait.accountId ? ` on account ${ports.accountLabel?.(attempt.effectiveRole.engine, wait.accountId) ?? wait.accountId}` : ""}${wait.resetsAt ? ` to reset at ${new Date(wait.resetsAt * 1_000).toISOString()}` : condition.resetLabel ? ` (${condition.resetLabel})` : ""}; next try at ${wait.resumeAt}; keeping the current worktree`;
 }
 
-async function parkProviderCut(pipeline: Pipeline, attempt: PipelineStageAttempt, reason: string, ports: PipelinePorts, retryAt?: string): Promise<void> {
+async function parkProviderCut(pipeline: Pipeline, attempt: PipelineStageAttempt, reason: string, ports: PipelinePorts): Promise<void> {
   const wait = attempt.providerWait!, condition = wait.condition;
   recordProviderRecovery(attempt, "park", condition, reason, ports.now());
   attempt.completedAt = ports.now();
-  const sourceReset = (condition.kind === "auth_required"
-    || condition.kind === "transient" && !modelCapacity(condition) && !workspaceRequirementsFailure(condition))
-    && providerRetryReset(pipeline, attempt, ports) !== null;
-  if (sourceReset && wait.accountId) wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), wait.accountId])];
-  if (condition.kind === "usage_limit" || sourceReset) await parkProviderUsageLimit(pipeline, attempt, reason, ports, retryAt);
-  else await park(pipeline, reason, attempt);
+  await park(pipeline, reason, attempt);
+}
+
+async function parkAccountLimit(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  accountId: string | null, reset: number | null, ports: PipelinePorts, concealed = false) {
+  const engine = attempt.effectiveRole.engine;
+  let label = engine + " account";
+  if (accountId && !concealed) {
+    if (reset === null) {
+      try { reset = ports.accountQuota?.(engine, accountId, attempt.effectiveRole.model).resetsAt ?? null; }
+      catch { /* The notice can be sent without a reset. */ }
+    }
+    try { label = ports.accountLabel?.(engine, accountId) || label; } catch { /* retain the engine label */ }
+  }
+  const task = redactBounded(pipeline.task.split("\n")[0] || "Pipeline", 140);
+  const detail = usageLimitDetail(task + " (" + stage.id + ")", label, concealed ? null : reset);
+  const key = JSON.stringify([pipeline.id, stage.id, attempt.n, accountId, attempt.providerWait?.turnTs ?? attempt.suspension?.requestedAt]);
+  if (pipeline.project) await queueUsageLimit(pipeline.project, key, detail);
+  await park(pipeline, detail, attempt);
 }
 
 /** Persist before transport. Delivery retries retain a key for this exact cut. */
@@ -4320,168 +4247,50 @@ async function recoverProviderCut(
     await persist();
   }
   if (!wait) return false;
-  if (wait.limitOnly && attempt.effectiveRole.engine === "claude" && wait.condition.kind === "usage_limit" && wait.accountId) {
-    if (unixMs(attempt.controllerWait?.retryAfter ?? "") > time) return true;
-    try { await recordClaudeLimitObservation(wait.accountId, { text: wait.text, ts: wait.turnTs, resetsAt: wait.resetsAt }); }
-    catch (error) {
-      await waitForProviderTransport(pipeline, attempt, wait.condition, `account limit observation unavailable: ${String(error)}`, ports, persist);
-      return true;
+  if (wait.condition.kind === "usage_limit") {
+    if (attempt.effectiveRole.engine === "claude" && wait.accountId && wait.turnTs > 0) {
+      await recordClaudeLimitObservation(wait.accountId, { text: wait.text, ts: wait.turnTs, resetsAt: wait.resetsAt }).catch(() => {
+        console.warn("[pipeline] Could not update the Claude quota reading");
+      });
     }
-    if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
+    attempt.accountId ??= wait.accountId;
+    attempt.suspension ??= { reason: "account", detail: USAGE_GUARD_DETAIL, requestedAt: now };
+    if (await stopSuspendedStage(pipeline, stage, attempt, ports, persist, true)) {
+      await parkAccountLimit(pipeline, stage, attempt, wait.accountId, wait.resetsAt, ports);
+      await persist();
+    }
+    return true;
   }
   const condition = wait.condition;
   const sameConversationOnly = workspaceRequirementsFailure(condition);
   if (stage.effectiveRole.engine !== attempt.effectiveRole.engine) {
-    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, null);
+    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist);
   }
   if (codexCybersecurityRefusal(condition) && attempt.effectiveRole.engine === "codex" && !wait.actionAt) {
     return await recoverCodexCybersecurityRefusal(pipeline, stage, attempt, condition, ports, persist);
   }
   const engine = attempt.effectiveRole.engine;
-  const pinned = attemptAccountPin(stage, attempt)?.trim();
-  const refreshReset = async (candidate: number | null | undefined) => {
-    const reset = knownReset(candidate);
-    if (reset === null || reset * 1_000 + 60_000 <= time) return;
-    // A reset from this cut remains authoritative while it is still future.
-    if (wait!.resetsAt !== null && wait!.resetsAt * 1_000 + 60_000 > time) return;
-    wait!.resetsAt = reset;
-    wait!.resumeAt = new Date(reset * 1_000 + 60_000).toISOString();
-    const limited = usageLimitsOn(attempt, engine).find(item => item.accountId === wait!.accountId);
-    if (limited) limited.resetsAt = reset;
-    await persist();
-  };
-  if (!wait.actionAt && condition.kind === "usage_limit" && engine === "claude" && wait.accountId) {
-    await refreshReset(ports.claudeAccountReset?.(wait.accountId, attempt.effectiveRole.model));
-  }
-  const triedAccounts = providerSpentAccountsOn(pipeline, attempt, engine, ports);
-  // A failed migration is evidence against this target for the current cut chain.
-  const migration = !sameConversationOnly && attempt.conversationId ? ports.conversationMigration?.(attempt.conversationId) : null;
-  let target: string | null = null;
-  let exhaustedReset: number | null = null;
-  if (!modelCapacity(condition) && migration?.retry && !wait.actionAt) {
-    wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), migration.targetId])];
-    // Retry by launching a fresh stage there once, without copying conflicting history.
-    if (!pinned && !triedAccounts.includes(migration.targetId)) {
-      try {
-        const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-          project: pipeline.project, model: attempt.effectiveRole.model, requestedId: migration.targetId,
-          unavailableIds: triedAccounts,
-        });
-        if (resolution.kind === "available" && resolution.account.accountId === migration.targetId) {
-          target = migration.targetId;
-        }
-      } catch { /* Selection below remains authoritative when admission is unavailable. */ }
-    }
-  }
-  if (!wait.actionAt && !target && !pinned && (condition.kind === "usage_limit" || condition.kind === "auth_required")) {
-    // Resolve history before selection: the selector may report `unavailable`
-    // after every authorized account was excluded, without returning a reset.
-    if (condition.kind === "usage_limit") exhaustedReset = providerRetryReset(pipeline, attempt, ports);
-    try {
-      const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-        project: pipeline.project, model: attempt.effectiveRole.model,
-        unavailableIds: usageLimitsOn(attempt, engine)
-          .filter((item) => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
-          .map((item) => item.accountId).concat(wait.failedAccounts ?? [], triedAccounts),
-      });
-      if (condition.kind === "usage_limit" && resolution.kind === "exhausted") {
-        exhaustedReset = knownReset(exhaustedReset, resolution.resetsAt);
-        await refreshReset(resolution.resetsAt);
-      }
-      const pool = ports.allowedAccountIds?.(pipeline.project, engine);
-      if (resolution.kind === "available" && resolution.account.accountId !== wait.accountId
-        && (!pool || pool.includes(resolution.account.accountId)) && !wait.failedAccounts?.includes(resolution.account.accountId)
-        && !triedAccounts.includes(resolution.account.accountId)) target = resolution.account.accountId;
-    } catch { /* No selection evidence: retain the bounded wait. */ }
-  }
-  const bounded = !wait.actionAt && (condition.kind === "transient" || condition.kind === "auth_required" || condition.kind === "usage_limit") && wait.tries >= 3
-    || condition.kind === "usage_limit" && !wait.resetsAt && time - unixMs(wait.startedAt) >= 6 * 60 * 60_000;
   const parkCut = (reason: string) => parkProviderCut(pipeline, attempt, reason, ports);
-  if (engine === "claude" && condition.kind === "usage_limit" && wait.limitOnly) {
-    const accountLimitRetrySpent = usageLimitsOn(attempt, engine).some(limited => limited.accountId !== wait.accountId
-      && !providerAccountHasNewWindow(pipeline, attempt, engine, limited.accountId, ports));
-    if (accountLimitRetrySpent) {
-      const reset = knownReset(wait.resetsAt, exhaustedReset);
-      const retryAt = reset !== null && reset * 1000 > time ? new Date(reset * 1000 + 60_000).toISOString() : undefined;
-      await parkProviderCut(pipeline, attempt,
-        `stage cut by ${condition.label}; one account-limit retry was spent${reset !== null ? `; earliest reset ${new Date(reset * 1000).toISOString()}` : ""}; last: ${wait.text}`,
-        ports, retryAt);
-      return true;
-    }
-    if (!target && exhaustedReset !== null) {
-      wait.resumeAt = new Date(exhaustedReset * 1000 + 60_000).toISOString();
-      await persist();
-    }
-  }
-  const waitForAccountPolicy = async (accountId: string, operation: string): Promise<boolean> => {
-    let allowed: string[] | null | undefined;
-    try { allowed = ports.allowedAccountIds?.(pipeline.project, engine); }
-    catch (error) {
-      pipeline.stateDetail = `waiting for account authorization before ${operation}: ${redactBounded(String(error), 300)}`;
-      await persist(); ports.scheduleTick?.(30_000); return true;
-    }
-    if (allowed && !allowed.includes(accountId)) {
-      pipeline.stateDetail = `waiting for an allowed account; ${operation} target is no longer allowed`;
-      await persist(); ports.scheduleTick?.(30_000); return true;
-    }
-    return false;
-  };
-  if (condition.kind === "usage_limit" && !pinned && !target && !wait.actionAt && triedAccounts.length > 1) {
-    try {
-      const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
-      if (allowed?.length && allowed.every(id => triedAccounts.includes(id) || wait.failedAccounts?.includes(id))) {
-        await parkCut(`stage cut by ${condition.label}; every allowed account was tried; last: ${wait.text}`);
-        return true;
-      }
-    } catch { /* The ordinary bounded recovery below still applies. */ }
-  }
-  // Every untried permitted account gets one launch, retaining the chain's
-  // spent attempts. A crossed reset opens one newly fenced account window.
-  const finalSpare = target && (["usage_limit", "auth_required"].includes(condition.kind)
-    && !triedAccounts.includes(target) && !wait.failedAccounts?.includes(target)
-    || condition.kind === "usage_limit" && providerAccountHasNewWindow(pipeline, attempt, engine, target, ports));
-  if (bounded && !finalSpare
-    || condition.kind === "turn_cut" && !wait.actionAt && wait.tries >= 2 || condition.kind === "other") {
+  if (wait.actionAt) return true;
+  if (condition.kind === "auth_required" || condition.kind === "other"
+    || condition.kind === "turn_cut" && wait.tries >= 2 || condition.kind === "transient" && wait.tries >= 3) {
     await parkCut(`stage cut by ${condition.label} after ${wait.tries} tries; last: ${wait.text}`);
     return true;
   }
   if (unixMs(attempt.controllerWait?.retryAfter ?? "") > time) return true;
-  // These account ids survive the tick that selected them. Policy can change
-  // between that selection and a migration retry or continuation, so fence
-  // both the durable migration and a recorded reseat on every tick.
-  if (modelCapacity(condition)) {
-    if (wait.accountId && await waitForAccountPolicy(wait.accountId, "capacity source")) return true;
-  } else {
-    if (wait.switchedAccountId && await waitForAccountPolicy(wait.switchedAccountId, "conversation reseat")) return true;
-    if (migration?.retry && await waitForAccountPolicy(migration.targetId, "persisted migration")) return true;
-  }
-  if (wait.actionAt) return true; // This closing record belongs to an already resumed turn.
-  if (condition.kind === "auth_required" && !target) {
-    await parkCut(`stage cut by authentication required; no other allowed account; last: ${wait.text}`);
-    return true;
-  }
   pipeline.stateDetail = providerWaitDetail(attempt, ports);
-  if (wait.limitOnly && exhaustedReset !== null) {
-    pipeline.stateDetail += `; earliest reset ${new Date(exhaustedReset * 1000).toISOString()}`;
-  }
-  const sourceRecovered = condition.kind === "usage_limit" && wait.accountId
-    && providerAccountRecovered(pipeline, attempt, wait.accountId, wait.turnTs, wait.resetsAt, ports);
-  if (!target && !sourceRecovered && time < unixMs(wait.resumeAt)) {
+  if (time < unixMs(wait.resumeAt)) {
     scheduleProviderWake(ports, wait.resumeAt);
     return true;
-  }
-  if (target) {
-    // A reseat request acknowledges intent; only a fresh host binds the target here.
-    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, target);
   }
   if (condition.kind === "host_death" || !attempt.conversationId || !attempt.agentPath || !ports.resumeSeveredTurn || attempt.paneId) {
     if (sameConversationOnly) {
       await waitForProviderTransport(pipeline, attempt, condition, "same-conversation continuation is unavailable", ports, persist);
       return true;
     }
-    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, target);
+    return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist);
   }
-  if (!target && wait.accountId) {
+  if (wait.accountId) {
     try {
       const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
       if (allowed && !allowed.includes(wait.accountId)) {
@@ -4679,7 +4488,7 @@ export async function invalidateProviderContinuation(conversationId: string, cli
   if (issued.value && !await settled(issued.value)) throw pending();
 }
 
-async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, condition: ProviderCondition, ports: PipelinePorts, persist: () => void | Promise<void>, target: string | null): Promise<boolean> {
+async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, condition: ProviderCondition, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   if (unixMs(attempt.controllerWait?.retryAfter ?? "") > unixMs(ports.now())) return true;
   const attempts = runFor(pipeline, stage.id)?.attempts ?? [];
   let losses = 0;
@@ -4760,7 +4569,7 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
     // A refusal is counted from the stage history; the fresh turn owes no
     // spent provider budget, on Codex or on the Claude move.
     if (!codexCybersecurityRefusal(condition)) retry.providerRecoveryBudget = { ...attempt.providerRecoveryBudget, engine: attempt.effectiveRole.engine,
-      ...(target ? { triedAccounts: [...new Set([...(attempt.providerRecoveryBudget?.triedAccounts ?? []), target])] } : {}), tries: (attempt.providerRecoveryBudget?.tries ?? attempt.providerWait?.tries ?? 0) + 1,
+      tries: (attempt.providerRecoveryBudget?.tries ?? attempt.providerWait?.tries ?? 0) + 1,
       startedAt: providerBackoffStartedAt(attempt, now) };
     // A refusal relaunches as a fresh turn; a carried wait would read as its own cut.
     if (!configuredRetry && attempt.providerWait && condition.kind !== "host_death" && !codexCybersecurityRefusal(condition)
@@ -4768,9 +4577,9 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
       retry.providerWait = { ...attempt.providerWait, turnTs: 0, tries: attempt.providerWait.tries + 1, actionAt: now,
         resumeAt: now,
         ...(modelCapacity(condition) && attempt.providerWait.accountId
-          ? { switchedAccountId: attempt.providerWait.accountId } : target ? { switchedAccountId: target } : {}) };
+          ? { switchedAccountId: attempt.providerWait.accountId } : {}) };
     }
-    if (!configuredRetry) retry.accountId = target ?? attempt.accountId;
+    if (!configuredRetry) retry.accountId = attempt.accountId;
   }
   pipeline.state = "running";
   pipeline.stateDetail = `relaunching after ${condition.label}; keeping uncommitted work`;
@@ -9785,60 +9594,28 @@ async function spawnCorrelatedRunStage(
       return;
     }
     const wait = attempt.providerWait;
-    if ((error instanceof ProjectAccountRefusedError
+    if ((error instanceof ProjectAccountRefusedError && error.resolution.kind !== "exhausted"
       || error instanceof AccountAuthenticationRequiredError
       || error instanceof CodexServiceTierUnavailableError)
       && await holdCapacityAdmission(pipeline, stage, attempt, `waiting for capacity source admission; ${redactBounded(detail, 300)}`, ports, persist)) return;
-    // Admission failed before a launch was reserved. The old quota reset still
-    // owes a retry; any reserved identity keeps the ordinary receipt/host gate.
-    if (wait?.condition.kind === "usage_limit" && wait.turnTs === 0 && wait.switchedAccountId
-      && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId) {
-      const accountFailure = error instanceof ProjectAccountRefusedError
-        || error instanceof AccountAuthenticationRequiredError && error.accountId === wait.switchedAccountId
-        || classifyProviderCondition(attempt.effectiveRole.engine, null, detail).kind === "auth_required";
-      if (!accountFailure && !(error instanceof CodexServiceTierUnavailableError)) {
-        await parkProviderUsageLimit(pipeline, attempt, `stage cut by ${wait.condition.label}; target preflight failed: ${detail}`, ports);
-        return;
+    if (error instanceof ProjectAccountRefusedError && error.resolution.kind === "exhausted") {
+      const account = attempt.accountId ?? attemptStage(stage, attempt).account ?? error.resolution.allowedAccountIds[0] ?? null;
+      attempt.accountId = account;
+      attempt.completedAt = ports.now();
+      // Admission refused before reservation. There is no host to stop. Keep
+      // this incident on the attempt so the next guard pass cannot report it
+      // again with a newer quota reading or disclose a concealed account.
+      if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId) {
+        attempt.suspension = { reason: "account", detail: USAGE_GUARD_DETAIL,
+          requestedAt: attempt.startedAt ?? attempt.completedAt, stoppedAt: attempt.completedAt };
       }
-      const engine = attempt.effectiveRole.engine;
-      if (error instanceof ProjectAccountRefusedError && error.resolution.kind === "exhausted")
-        recordProviderTargetExhaustion(attempt, wait.switchedAccountId, error.resolution, ports);
-      else wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), wait.switchedAccountId])];
-      attempt.providerRecoveryBudget = { ...attempt.providerRecoveryBudget, tries: wait.tries,
-        startedAt: providerBackoffStartedAt(attempt, ports.now()), engine,
-        failedAccounts: [...new Set([...providerFailedAccountsOn(attempt, engine), ...(wait.failedAccounts ?? [])])] };
-      if (!attemptStage(stage, attempt).account) {
-        const unavailableIds = usageLimitsOn(attempt, engine)
-          .filter(item => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
-          .map(item => item.accountId).concat(providerSpentAccountsOn(pipeline, attempt, engine, ports), wait.failedAccounts ?? []);
-        try {
-          const request = { project: pipeline.project, model: attempt.effectiveRole.model, unavailableIds };
-          const resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
-          if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)) {
-            const target = resolution.account.accountId;
-            wait.switchedAccountId = target;
-            wait.tries += 1;
-            wait.resumeAt = ports.now();
-            attempt.providerRecoveryBudget.tries = wait.tries;
-            attempt.providerRecoveryBudget.triedAccounts = [...new Set([...providerTriedAccountsOn(attempt, engine), target])];
-            attempt.accountId = target;
-            attempt.state = "pending";
-            setCursorState(pipeline, stage.id, "pending");
-            pipeline.stateDetail = `retrying ${engine} provider preflight on another allowed account`;
-            await persist();
-            ports.scheduleTick?.(0);
-            return;
-          }
-        } catch { /* Unavailable selection evidence keeps the durable reset obligation. */ }
-      }
-      await parkProviderUsageLimit(pipeline, attempt, `stage cut by ${wait.condition.label}; target preflight failed: ${detail}`, ports);
+      await parkAccountLimit(pipeline, stage, attempt, account, error.resolution.resetsAt, ports, error.concealed);
     } else if (wait?.condition.kind === "auth_required" && wait.turnTs === 0 && wait.switchedAccountId
       && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
       && (error instanceof ProjectAccountRefusedError || error instanceof AccountAuthenticationRequiredError)) {
       // A refusal before reservation leaves no host to reconcile. Record the
       // target's cut so later authentication or quota proof can re-admit it.
-      await parkProviderTarget(pipeline, attempt, detail, ports,
-        error instanceof ProjectAccountRefusedError ? error : undefined);
+      await parkProviderTarget(pipeline, attempt, detail, ports);
     } else {
       if (attempt.launchId) {
         const launch = ports.spawnReceipt(attempt.launchId);
@@ -10418,6 +10195,8 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   // durable receipt check that releases it into a fresh attempt.
   if ((!attempt.launchId || attempt.error?.startsWith("stage launch recovery cannot prove no dispatch began:"))
     && isStructuredSpawnPark(pipeline, attempt)) return false;
+  if (attempt.suspension?.detail === USAGE_GUARD_DETAIL && !attempt.suspension.retryRequestedAt
+    && attempt.suspension.stoppedAt && pipeline.state === "needs_decision" && attempt.error?.startsWith("Usage limit reached")) return true;
   let blocked: string | null;
   try { blocked = stageAccountBlocked(pipeline, attempt, ports); }
   catch {
@@ -10468,6 +10247,12 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   };
   if (await settleStoppedReport()) return true;
   const explicitRetry = !!attempt.suspension.retryRequestedAt;
+  if (!explicitRetry && attempt.suspension.detail === USAGE_GUARD_DETAIL) {
+    await parkAccountLimit(pipeline, stage, attempt, stageAccountId(attempt, ports),
+      attempt.providerWait?.resetsAt ?? attempt.suspension.hold?.resetsAt ?? null, ports);
+    await persist();
+    return true;
+  }
   const configuredRetry = explicitRetry || pendingStageOverride(pipeline, stage, attempt);
   const replacement = configuredRetry ? stage : attemptStage(stage, attempt);
   const engine = replacement.effectiveRole.engine;
@@ -10483,9 +10268,14 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   const preserveAccountPin = requestedAccountId !== null;
   const targetAttempt = (accountId: string): PipelineStageAttempt => ({ ...attempt, effectiveRole: replacement.effectiveRole, accountId });
   let resolution: ProjectSpawnResolution;
-  // Every standing hold in this stage's attempts leaves selection, so another
-  // allowed account with capacity takes the stage once and the stage never
-  // returns to a held account before its reset.
+  // A refused manual retry confers no authority to retry after a reset.
+  const refuseLimitRetry = async () => {
+    if (attempt.suspension?.detail !== USAGE_GUARD_DETAIL) return false;
+    delete attempt.suspension.retryRequestedAt;
+    pipeline.stateDetail = attempt.error ?? USAGE_GUARD_DETAIL;
+    await persist();
+    return true;
+  };
   const holds = standingAccountHolds(pipeline, stage, ports, engine);
   try {
     resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine,
@@ -10495,6 +10285,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
           : { ...(configuredRetry ? { requestedId: null } : { preferredId: attempt.accountId }) }),
         unavailableIds: [...new Set([...blocked && engine === attempt.effectiveRole.engine && attempt.accountId ? [attempt.accountId] : [], ...holds.map(hold => hold.accountId)])] });
   } catch (error) {
+    if (await refuseLimitRetry()) return true;
     pipeline.stateDetail = `${attempt.suspension.detail}; waiting for account selection: ${redactBounded(String(error), 300)}`;
     await persist(); ports.scheduleTick?.(30_000); return true;
   }
@@ -10505,6 +10296,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   // Aged readings of a confirmed exhaustion are no evidence of capacity.
   const targetHold = holds.find(hold => hold.accountId === target);
   if (!target || targetBlocked || targetHold) {
+    if (await refuseLimitRetry()) return true;
     const hold = targetHold ?? (engine === attempt.effectiveRole.engine ? attempt.suspension.hold : undefined) ?? holds[0];
     pipeline.stateDetail = (explicitRetry ? `retry-stage accepted on configured ${engine}; ` : "") + (hold ? accountHoldDetail(attempt, hold, ports)
       : `${attempt.suspension.detail}; host stopped; waiting for an allowed account with capacity`);
@@ -10521,6 +10313,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   try { finalBlock = stageAccountBlocked(pipeline, targetAttempt(target), ports); }
   catch (error) { finalBlock = `target account policy is unreadable: ${redactBounded(String(error), 300)}`; }
   if (finalBlock) {
+    if (await refuseLimitRetry()) return true;
     pipeline.stateDetail = `${explicitRetry ? `retry-stage accepted on configured ${engine}; ` : ""}host stopped; ${finalBlock}; waiting for target account capacity and binding`;
     await persist(); ports.scheduleTick?.(30_000); return true;
   }
@@ -11372,6 +11165,11 @@ async function tickRunStage(
       ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
       return;
     }
+    if (attempt.providerWait?.condition.kind === "usage_limit") {
+      await parkAccountLimit(pipeline, stage, attempt, attempt.providerWait.accountId, attempt.providerWait.resetsAt, ports);
+      await persist();
+      return;
+    }
     const activationNow = ports.now();
     /* A wait booked by an earlier tick is not due yet. */
     if (unixMs(attempt.controllerWait?.retryAfter ?? "") > unixMs(activationNow)
@@ -11388,73 +11186,6 @@ async function tickRunStage(
        since it was created is checked against that engine, and only limits
        hit on that engine exclude its accounts. */
     const engine = attempt.definition ? attempt.effectiveRole.engine : stage.effectiveRole.engine;
-    const usageLimitedAccounts = usageLimitsOn(attempt, engine);
-    if (usageLimitedAccounts.length > 0) {
-      // Quota history survives a later capacity cut. Its pending relaunch must
-      // retain that cut's source, even after another account's quota resets.
-      const capacitySource = attempt.providerWait && modelCapacity(attempt.providerWait.condition)
-        ? attempt.providerWait.accountId : null;
-      const requestedId = attemptStage(stage, attempt).account ?? capacitySource;
-      const unavailableIds = usageLimitedAccounts
-        .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
-        .map((limited) => limited.accountId).concat(providerPendingSpentAccountsOn(pipeline, attempt, engine, ports));
-      const latestLimited = usageLimitedAccounts.at(-1)!;
-      const accountLabel = ports.accountLabel?.(engine, latestLimited.accountId) ?? latestLimited.accountId;
-      let resolution: ReturnType<typeof accountManager.resolveProjectSpawn>;
-      try {
-        const model = attempt.definition ? attempt.effectiveRole.model : stage.effectiveRole.model;
-        resolution = ports.resolveProjectSpawn?.(engine, {
-          project: pipeline.project,
-          model,
-          requestedId,
-          unavailableIds,
-        }) ?? accountManager.resolveProjectSpawn(engine, {
-          project: pipeline.project,
-          model,
-          requestedId,
-          unavailableIds,
-        });
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        if (await holdCapacityAdmission(pipeline, stage, attempt, `account capacity lookup unavailable; last: ${redactBounded(reason, 300)}`, ports, persist)) return;
-        attempt.completedAt = activationNow;
-        await park(pipeline, `stage cut by ${engine} usage limit: account capacity lookup unavailable; last: ${redactBounded(reason, 300)}`, attempt);
-        return;
-      }
-      if (resolution.kind !== "available" || unavailableIds.includes(resolution.account.accountId)
-        || capacitySource && resolution.account.accountId !== requestedId) {
-        if (await holdCapacityAdmission(pipeline, stage, attempt, "waiting for capacity source admission", ports, persist)) return;
-        const resetCandidates = [
-          ...usageLimitedAccounts.map((limited) => limited.resetsAt),
-          resolution.kind === "exhausted" ? resolution.resetsAt : null,
-        ];
-        const resetsAt = knownReset(...resetCandidates.filter(reset => reset !== null && reset * 1_000 + 60_000 > unixMs(activationNow)))
-          ?? knownReset(...resetCandidates);
-        const condition: ProviderCondition = { kind: "usage_limit", scope: "usage", resetLabel: null, label: `${engine} usage limit` };
-        attempt.providerWait ??= { condition, text: "no allowed account has capacity", accountId: latestLimited.accountId,
-          turnTs: unixMs(activationNow), tries: 0, startedAt: activationNow,
-          resumeAt: new Date(resetsAt ? resetsAt * 1_000 + 60_000 : unixMs(activationNow) + 30 * 60_000).toISOString(), resetsAt };
-        const wait = attempt.providerWait;
-        wait.resetsAt = resetsAt;
-        const untilReset = resetsAt ? resetsAt * 1_000 + 60_000 - unixMs(activationNow) : 0;
-        // Waiting for a future provider reset spends no capacity probes.
-        if (untilReset <= 0) wait.capacityProbes = (wait.capacityProbes ?? 0) + 1;
-        if ((wait.capacityProbes ?? 0) >= 3
-          || !resetsAt && unixMs(activationNow) - unixMs(wait.startedAt) >= 6 * 60 * 60_000) {
-          attempt.completedAt = activationNow;
-          recordProviderRecovery(attempt, "park", condition, "account capacity recovery exhausted", activationNow);
-          await parkProviderUsageLimit(pipeline, attempt, `stage cut by ${condition.label}: no account capacity returned; capacity recovery exhausted after ${wait.capacityProbes ?? 0} due probes`, ports);
-          return;
-        }
-        const delay = untilReset > 0 ? Math.min(15 * 60_000, untilReset) : 15 * 60_000;
-        attempt.providerWait.resumeAt = new Date(unixMs(activationNow) + delay).toISOString();
-        pipeline.stateDetail = `waiting for ${condition.label} on account ${accountLabel}${untilReset > 0 ? ` to reset at ${new Date(resetsAt! * 1_000).toISOString()}` : ""}; next try at ${attempt.providerWait.resumeAt}`;
-        ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
-        ports.scheduleTick?.(delay);
-        return;
-      }
-      if (attempt.providerWait) attempt.providerWait.switchedAccountId = resolution.account.accountId;
-    }
     /* #1876: an engine signed out since the lane started parks the stage before
        anything spawns. No launch is spent, and resuming once the engine is
        connected activates the same stage again. */
@@ -11465,7 +11196,7 @@ async function tickRunStage(
       const wait = attempt.providerWait;
       if (readiness === "signed-out" && wait?.turnTs === 0 && wait.switchedAccountId
         && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId)
-        await parkProviderTarget(pipeline, attempt, detail, ports, undefined, { kind: "signed-out", engine });
+        await parkProviderTarget(pipeline, attempt, detail, ports, { kind: "signed-out", engine });
       else await park(pipeline, detail, attempt, readiness === "signed-out" ? { kind: "signed-out", engine } : undefined);
       return;
     }
@@ -11884,6 +11615,12 @@ async function tickRunStage(
   const restartCut = !oomDeath && !heldForDeployCut && !attempt.report
     && !attempt.providerWait?.retryCancelled && !newerExternalProviderPrompt(attempt, durable)
     && await restartCutOf(attempt, durable, ports);
+  // The provider wait is durable before stop confirmation. A service restart
+  // in that gap must finish the stop even if the CLI has appended an abort.
+  if (restartCut && attempt.providerWait?.condition.kind === "usage_limit" && !attempt.providerWait.actionAt) {
+    await recoverProviderCut(pipeline, stage, attempt, null, ports, persist);
+    return;
+  }
   // OOM recovery owns the slot immediately after recorded reports.
   const terminalProviderMessage = durable?.turn === "terminal" ? durable.terminalProviderMessage : null;
   const notice = terminalProviderMessage && terminalProviderMessage.ts > unixMs(attemptEvidenceFloor(attempt))
@@ -12770,30 +12507,14 @@ function newerAutomaticProviderPrompt(attempt: PipelineStageAttempt, durable: St
       ?? !!durable?.prompts?.some(prompt => prompt.ts > wait.turnTs && prompt.origin !== "external"));
 }
 
-/** A harness wake or controller continuation can meet the same cut chain
-    without an operator answering. Advance the open chain's witness and retain
-    the stage retry; a quota record in a quota chain also names its reset. */
-async function refreshHarnessProviderCut(pipeline: Pipeline, attempt: PipelineStageAttempt, durable: StageTurnEvidence | null, ports: PipelinePorts): Promise<boolean> {
+function refreshHarnessProviderCut(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null, ports: PipelinePorts): boolean {
   const wait = attempt.providerWait;
   const notice = durable?.turn === "terminal" ? durable.terminalProviderMessage : null;
-  const quota = wait?.condition.kind === "usage_limit" && !!notice
-    && classifyProviderCondition(attempt.effectiveRole.engine, notice.errorClass ?? null, notice.text).kind === "usage_limit";
-  if (!wait || !notice || notice.ts <= wait.turnTs || !quota && !wait.stageRetry
-    || durable?.requestedCutOpen !== true || newerExternalProviderPrompt(attempt, durable)) return false;
+  if (!wait?.stageRetry || !notice || notice.ts <= wait.turnTs || durable?.requestedCutOpen !== true
+    || newerExternalProviderPrompt(attempt, durable)) return false;
   wait.turnTs = notice.ts;
   wait.text = redactBounded(notice.text, 300);
-  if (!quota) { scheduleProviderWake(ports, wait.resumeAt); return true; }
-  const reset = knownReset(notice.usageLimit?.resetsAt);
-  const limited = usageLimitsOn(attempt, attempt.effectiveRole.engine).find(item => item.accountId === wait.accountId);
-  if (limited) { limited.limitedAt = notice.ts; limited.turnId = String(notice.ts); if (reset !== null) limited.resetsAt = reset; }
-  if (reset !== null) {
-    wait.resetsAt = reset;
-    if (wait.stageRetry && wait.resumeAt !== new Date(reset * 1_000 + 60_000).toISOString()) {
-      const reason = pipeline.stateDetail?.split("\n").slice(1).join("\n") || "stage cut by provider usage limit";
-      await parkProviderUsageLimit(pipeline, attempt, reason, ports);
-    }
-  }
-  if (wait.stageRetry) scheduleProviderWake(ports, wait.resumeAt);
+  scheduleProviderWake(ports, wait.resumeAt);
   return true;
 }
 
@@ -12816,8 +12537,8 @@ async function moveParkedProviderRetry(pipeline: Pipeline, stage: PipelineStage,
   }
   const detail = `stage cut by ${notice.condition.label}; last: ${wait.text}`;
   recordProviderRecovery(attempt, "park", notice.condition, detail, ports.now());
-  if (notice.condition.kind === "transient") await parkProviderUsageLimit(pipeline, attempt, detail, ports, wait.resumeAt, false);
-  else await parkProviderUsageLimit(pipeline, attempt, detail, ports);
+  if (notice.condition.kind === "transient") await parkTransientRetry(pipeline, attempt, detail, ports);
+  else await parkAccountLimit(pipeline, stage, attempt, wait.accountId, wait.resetsAt, ports);
   return true;
 }
 
@@ -12859,7 +12580,7 @@ async function providerCutActivity(pipeline: Pipeline, attempt: PipelineStageAtt
     if (newerExternalProviderPrompt(attempt, durable)) return "newer";
     const stage = currentStage(pipeline);
     if (stage && await moveParkedProviderRetry(pipeline, stage, attempt, durable, ports)) await persist();
-    else if (await refreshHarnessProviderCut(pipeline, attempt, durable, ports)) await persist();
+    else if (refreshHarnessProviderCut(attempt, durable, ports)) await persist();
     const saved = attempt.providerWait ?? wait;
     if (!attempt.report && !attempt.verdict && durable?.turn === "busy" && newerAutomaticProviderPrompt(attempt, durable)) return "unknown";
     if (attempt.report || attempt.verdict || durable?.message && durable.message.ts > saved.turnTs
@@ -12973,166 +12694,26 @@ async function reconcileParkedRestartCut(pipeline: Pipeline, stage: PipelineStag
   return true;
 }
 
-/** Re-read account admission on every parked tick. Old cuts and failed targets
-    stay excluded until fresh provider evidence proves that account recovered. */
-function availableProviderRetryAccount(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): string | null {
-  const wait = attempt.providerWait;
-  const condition = wait?.condition.kind;
-  if (!wait || condition !== "usage_limit" && condition !== "auth_required") return null;
-  const engine = attempt.effectiveRole.engine;
-  if (engine === "claude" && condition === "usage_limit" && wait.limitOnly === true && usageLimitsOn(attempt, engine).some(limited =>
-    limited.accountId !== wait.accountId && !providerAccountHasNewWindow(pipeline, attempt, engine, limited.accountId, ports))) return null;
-  try {
-    const recovered = (id: string) => {
-      const limit = usageLimitsOn(attempt, engine).find(item => item.accountId === id);
-      // A reset opens one window after this account's latest cut, and cannot
-      // clear a later authentication failure or replay an already spent reset.
-      if (limit && providerAccountHasNewWindow(pipeline, attempt, engine, id, ports)) return true;
-      return ports.accountRecovered?.(engine, id, Math.max(wait.turnTs, limit?.limitedAt ?? 0),
-        attempt.effectiveRole.model, limit ? "usage_limit" : condition) === true;
-    };
-    const unavailableIds = [...new Set([
-      ...usageLimitsOn(attempt, engine).filter(item => !providerAccountRecovered(pipeline, attempt,
-        item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
-      ...providerSpentAccountsOn(pipeline, attempt, engine, ports), ...(wait.failedAccounts ?? []),
-      // A source reset follows the existing scheduled retry. Only fresh proof
-      // can select that source early and carry a switched-account obligation.
-      ...(wait.accountId ? [wait.accountId] : []),
-    ])].filter(id => !recovered(id));
-    const pinned = attemptAccountPin(stage, attempt)?.trim();
-    if (pinned && unavailableIds.includes(pinned)) return null;
-    const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-      project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
-    });
-    const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
-    return resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
-      && (!allowed || allowed.includes(resolution.account.accountId))
-      && (!pinned || pinned === resolution.account.accountId)
-      && !(condition === "usage_limit" && resolution.account.accountId === wait.accountId
-        && wait.resetsAt !== null && wait.resetsAt * 1_000 + 60_000 <= unixMs(ports.now())) ? resolution.account.accountId : null;
-  } catch { return null; }
-}
-
-/** A provider park re-admits on a reset or newly usable allowed account. */
+/** A recorded report can settle a cut even when the provider cannot retry. */
 async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   if (pipeline.state !== "needs_decision" || pipeline.closedAt || pipeline.hiddenAt || pipeline.remoteAction?.state === "pending") return false;
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   const wait = attempt?.providerWait;
-  const lastRecovery = attempt?.providerRecoveries?.at(-1);
-  // Older admission refusals reserved no launch and saved no provider wait.
-  // Re-admit that same attempt; a receipt or operator control keeps it parked.
-  if (stage?.kind === "run" && attempt && !wait && attempt.state === "needs_decision"
-    && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
-    && !attempt.report && !attempt.verdict && !attempt.historical && !attempt.activation
-    && attempt.error && pipeline.stateDetail === attempt.error) {
-    const engine = attempt.effectiveRole.engine;
-    const role = attempt.effectiveRole.roleId;
-    const authRefusal = attempt.error === `${engine} account requires authentication`;
-    const capacityRefusal = attempt.error.startsWith(`no allowed ${engine} account has capacity for project ${pipeline.project} (`);
-    const priorPool = capacityRefusal ? attempt.error.split(`(allowed ${engine} accounts: `)[1]?.split(")")[0]?.split(", ") ?? [] : [];
-    const accountRefusal = authRefusal
-      || capacityRefusal
-      || attempt.error.startsWith(`no allowed ${engine} account is available for project ${pipeline.project} (`)
-      || attempt.error === engineNotConnectedMessage({ stageId: stage.id, role, engine, reason: "signed-out" });
-    const controlledAt = Math.max(unixMs(pipeline.pausedAt ?? ""), unixMs(pipeline.resumedAt ?? ""));
-    if (accountRefusal && controlledAt < unixMs(attempt.startedAt ?? pipeline.createdAt)
-      && (!pipeline.controlGeneration || controlledAt > 0)) {
-      const cutAt = unixMs(attempt.completedAt ?? attempt.startedAt ?? pipeline.createdAt);
-      let target: string | null = null;
-      let failedAccounts: string[] = [];
-      try {
-        if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) return false;
-        const pinned = attemptAccountPin(stage, attempt)?.trim();
-        failedAccounts = authRefusal && attempt.accountId
-          && ports.accountRecovered?.(engine, attempt.accountId, cutAt, attempt.effectiveRole.model, "auth_required") !== true
-          ? [attempt.accountId] : [];
-        const unavailableIds = priorPool.filter(id => ports.accountRecovered?.(engine, id, cutAt,
-          attempt.effectiveRole.model, "usage_limit") !== true).concat(failedAccounts);
-        const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
-          project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
-        });
-        const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
-        if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
-          && (!allowed || allowed.includes(resolution.account.accountId))
-          && (!pinned || pinned === resolution.account.accountId) && (ports.engineReadiness?.(engine, pipeline.project) ?? "connected") === "connected"
-          && (!authRefusal || attempt.accountId || ports.accountRecovered?.(engine, resolution.account.accountId,
-            cutAt, attempt.effectiveRole.model, "auth_required") === true)) target = resolution.account.accountId;
-      } catch { /* Unavailable admission evidence keeps the recorded refusal. */ }
-      if (target) {
-        const at = ports.now();
-        // Carry the admitted target and the old refusal through live spawn
-        // admission. A stale preferred source must not win that second read.
-        const condition: ProviderCondition = capacityRefusal
-          ? { kind: "usage_limit", scope: "usage", resetLabel: null, label: `${engine} usage limit` }
-          : classifyProviderCondition(engine, "unauthorized", "Authentication required");
-        attempt.providerWait = { condition, text: attempt.error, accountId: attempt.accountId ?? priorPool[0] ?? null,
-          turnTs: 0, tries: 0, startedAt: at, resumeAt: at, resetsAt: null, switchedAccountId: target, failedAccounts };
-        attempt.providerRecoveryBudget = { ...attempt.providerRecoveryBudget, tries: 0, startedAt: at, engine,
-          failedAccounts: [...new Set([...providerFailedAccountsOn(attempt, engine), ...failedAccounts])].filter(id => id !== target) };
-        if (priorPool.length) attempt.usageLimitedAccounts = [...(attempt.usageLimitedAccounts ?? []).filter(item =>
-          (item.engine ?? engine) !== engine || !priorPool.includes(item.accountId)),
-          ...priorPool.map(accountId => ({ engine, accountId, limitedAt: cutAt, resetsAt: null, turnId: String(cutAt) }))];
-        attempt.accountId = target;
-        attempt.state = "pending";
-        attempt.error = null;
-        attempt.completedAt = null;
-        delete attempt.controllerWait;
-        resetStageForRetry(pipeline, stage);
-        await clearEngineTaskNote(pipeline);
-        await persist();
-        ports.scheduleTick?.(0);
-        return true;
-      }
-    }
-  }
   if (stage?.kind === "run" && attempt?.report && wait && await restartCutOf(attempt, null, ports)) {
     await settleOnRecordedReport(pipeline, stage, attempt, ports, persist);
     return true;
   }
+  if (wait?.condition.kind === "usage_limit" || wait?.condition.kind === "auth_required") return false;
   if (stage && attempt && await reconcileMisclassifiedProviderCancellation(pipeline, stage, attempt, ports, persist)) return true;
   if (attempt && wait && !wait.retryCancelled
     && await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
   if (stage && attempt && await reconcileParkedRestartCut(pipeline, stage, attempt, ports, persist)) return true;
-  // Upgrade only the engine's unchanged account park. Pauses, answers and other
-  // park causes have no authority to create an automatic retry obligation.
-  const exhaustedFallback = !!wait?.retryCancelled && lastRecovery?.action === "park"
-    && attempt?.error === `${lastRecovery.summary}; automatic ${wait.resetsAt === null ? "unknown-reset" : "elapsed-reset"} retry exhausted; waiting for operator decision`;
-  if (stage?.kind === "run" && attempt && wait && ["usage_limit", "auth_required"].includes(wait.condition.kind)
-    && !wait.stageRetry && (!wait.retryCancelled || exhaustedFallback)
-    && attempt.state === "needs_decision" && !attempt.report && !attempt.verdict && attempt.completedAt
-    && !attempt.historical && !attempt.activation
-    && lastRecovery?.action === "park" && (lastRecovery.summary === attempt.error
-      || exhaustedFallback
-      || lastRecovery.summary === "account capacity recovery exhausted"
-        && attempt.error === `stage cut by ${wait.condition.label}: no account capacity returned; capacity recovery exhausted after ${wait.capacityProbes ?? 0} due probes`)
-    && pipeline.stateDetail === attempt.error && attempt.error?.startsWith(`stage cut by ${wait.condition.label}`)) {
-    const controlledAt = Math.max(unixMs(pipeline.pausedAt ?? ""), unixMs(pipeline.resumedAt ?? ""));
-    // Read the first native cut before granting a legacy obligation. A later
-    // cut and the final park cannot erase an earlier human reply or pause.
-    const durable = attempt.agentPath ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath,
-      undefined, attempt.startedAt) : null;
-    if (durable?.promptHistoryComplete === false || durable?.externalPromptAfterCut) return false;
-    let boundary = wait.turnTs > 0 ? wait.turnTs : unixMs(attempt.startedAt);
-    if (controlledAt >= unixMs(attempt.startedAt) && attempt.agentPath) {
-      if (durable?.promptHistoryComplete !== true) return false;
-      boundary = durable.firstProviderCutAt ?? unixMs(attempt.startedAt);
-    }
-    if (controlledAt > 0 && controlledAt >= boundary) return false;
-    const target = availableProviderRetryAccount(pipeline, stage, attempt, ports);
-    if (!target && (wait.condition.kind === "auth_required" || exhaustedFallback)) return false;
-    const retryAt = new Date(wait.resetsAt !== null ? wait.resetsAt * 1_000 + 60_000
-      : unixMs(attempt.completedAt) + 30 * 60_000).toISOString();
-    if (target) delete wait.retryCancelled;
-    await parkProviderUsageLimit(pipeline, attempt, attempt.error, ports, retryAt, target ? false : undefined);
-    await persist();
-  }
   const retry = wait?.stageRetry;
   if (!attempt || !wait || !retry) return false;
   if (!stage || stage.kind !== "run"
     || attempt.state !== "needs_decision" || attempt.historical || attempt.verdict || attempt.report || attempt.activation
-    || wait.condition.kind !== "usage_limit"
-      && (retry.fallback !== false || !["auth_required", "transient"].includes(wait.condition.kind))
+    || retry.fallback !== false || wait.condition.kind !== "transient"
     || retry.controlGeneration !== (pipeline.controlGeneration ?? null)
     || pipeline.stateDetail !== retry.detail || attempt.error !== retry.detail) {
     await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled; waiting for operator decision");
@@ -13175,84 +12756,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
     await persist();
     return true;
   }
-  let target = availableProviderRetryAccount(pipeline, stage, attempt, ports);
-  if (wait.condition.kind === "auth_required" && !target) return false;
-  const remaining = unixMs(wait.resumeAt) - unixMs(ports.now());
-  if (remaining > 0 && !target) { scheduleProviderWake(ports, wait.resumeAt); return false; }
-  const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
-  if (elsewhere) {
-    await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled because the task runs elsewhere; waiting for operator decision");
-    return true;
-  }
-  if (!await confirmUnchangedCut()) return true;
-  if (unixMs(attempt.controllerWait?.retryAfter ?? "") > unixMs(ports.now())) return false;
-  await persist();
-  const stopped = await ports.stopStageAgent({ stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
-    conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId }, {
-      onlyIfIdle: true, providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: attempt.n,
-        turnTs: wait.turnTs, controlGeneration: pipeline.controlGeneration ?? null },
-    });
-  if (!["stopped", "not-running"].includes(stopped.outcome)
-    || attempt.paneId && await ports.paneAgentAlive(attempt.paneId)) {
-    const now = ports.now();
-    if (stopped.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, now);
-    if (stopped.outcome === "unresolved" || bookControllerWaitRound(attempt, now, now, ports,
-      { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }) === "exhausted") {
-      await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry could not terminate its recorded host; waiting for operator decision");
-      return true;
-    }
-    return true;
-  }
-  // Termination yields to the native host; a reply can become durable there.
-  if (!await confirmUnchangedCut()) return true;
-  // A harness turn delivered during termination may name a later reset.
-  if (target) {
-    target = availableProviderRetryAccount(pipeline, stage, attempt, ports);
-    if (!target) { scheduleProviderWake(ports, wait.resumeAt); return true; }
-  } else if (unixMs(wait.resumeAt) > unixMs(ports.now())) return true;
-  delete wait.stageRetry;
-  delete attempt.controllerWait;
-  resetStageForRetry(pipeline, stage);
-  const next = await newAttempt(pipeline, stage, ports.now(), wait.condition.kind === "usage_limit" ? "account-limit" : "unknown");
-  if (next) {
-    const fallback = !target && (retry.fallback ?? (wait.resetsAt === null));
-    next.providerFallbackRetries = (attempt.providerFallbackRetries ?? 0) + (fallback ? 1 : 0);
-    if (!fallback) {
-      // A new reset replenishes the stage retry budget. Keep account-window
-      // evidence so another account's future reset and an already spent
-      // window remain fenced when this fresh attempt is admitted.
-      next.usageLimitedAccounts = attempt.usageLimitedAccounts;
-      next.providerRecoveryBudget = { tries: 0, startedAt: ports.now(), engine: attempt.effectiveRole.engine,
-        triedAccounts: [...providerTriedAccountsOn(attempt, attempt.effectiveRole.engine)],
-        failedAccounts: [...providerFailedAccountsOn(attempt, attempt.effectiveRole.engine)].filter(id => id !== target) };
-      if (target) {
-        next.accountId = target;
-        next.providerWait = { ...wait, switchedAccountId: target, failedAccounts: wait.failedAccounts?.filter(id => id !== target),
-          turnTs: 0, tries: 0, startedAt: ports.now(), resumeAt: ports.now(), actionAt: ports.now() };
-      }
-    }
-  }
-  await clearEngineTaskNote(pipeline);
-  await persist();
-  ports.scheduleTick?.(0);
-  return true;
-}
-
-/** Reopen a legacy capacity park on either engine. An unlaunched failover
-    remains pending so account admission can run once capacity returns. */
-function reconcileParkedUsageLimit(pipeline: Pipeline): boolean {
-  if (pipeline.state !== "needs_decision") return false;
-  const stage = currentStage(pipeline);
-  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
-  if (!stage || stage.kind !== "run" || !attempt || !attempt.error?.startsWith("rate limited until ")) return false;
-  const state = attempt.launchId || attempt.conversationId || attempt.agentPath || attempt.paneId ? "running" : "pending";
-  attempt.state = state;
-  attempt.completedAt = null;
-  attempt.error = null;
-  pipeline.state = "running";
-  pipeline.stateDetail = null;
-  setCursorState(pipeline, stage.id, state);
-  return true;
+  return false;
 }
 
 async function reconcileParkedStructuredSpawn(pipeline: Pipeline, ports: PipelinePorts): Promise<boolean> {
@@ -15600,7 +15104,6 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
             pipelineChanged = await settleOnRecordedReport(pipeline, reportedStage, reportedAttempt, lanePorts, persistPipeline) || pipelineChanged;
           }
           pipelineChanged = await reconcileExhaustedVerdictRecovery(pipeline, lanePorts, persistPipeline) || pipelineChanged;
-          pipelineChanged = reconcileParkedUsageLimit(pipeline) || pipelineChanged;
           pipelineChanged = await reconcileParkedProviderRetry(pipeline, lanePorts, persistPipeline) || pipelineChanged;
           pipelineChanged = reconcileParkedVerdictMiss(pipeline, lanePorts) || pipelineChanged;
           pipelineChanged = resumeLegacyCapacityPark(pipeline) || pipelineChanged;
@@ -17704,7 +17207,7 @@ async function releaseParkedProviderHost(
     providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: n,
       turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null,
       ...(parkedRefusal ? { launchId: launchId! } : {}) },
-    ...(parkedRefusal ? { admissionGuard: parkedProviderAdmissionGuard(pipeline, attempt, target, ports) } : {}),
+    admissionGuard: parkedProviderAdmissionGuard(pipeline, attempt, target, ports),
   });
   if (stopped.outcome === "unresolved") {
     rememberUnresolvedTermination(attempt, stopped, ports.now());
@@ -19752,7 +19255,7 @@ async function applyPipelinePatch(
         if (req.runtime !== undefined || req.role !== undefined || req.prompt !== undefined || req.access !== undefined || req.agentMemoryMaxBytes !== undefined) return { error: "role, prompt, access and memory cap apply from the next attempt; send a separate override-stage", status: 400 };
         if (req.applyNowCut !== undefined && req.applyNowCut !== "boundary" && req.applyNowCut !== "none") return { error: "applyNowCut must be boundary or none", status: 400 };
         const parkedSource = pipeline.state === "needs_decision" && live?.state === "needs_decision" && !live.report
-          && (pendingRuntimeSwitchRetry(live) || live.providerWait?.condition.kind === "usage_limit" || !!live.conversationId && (ports.runtimeSwitchSourceUnavailable?.(live.conversationId)
+          && (pendingRuntimeSwitchRetry(live) || live.suspension?.detail === USAGE_GUARD_DETAIL || live.providerWait?.condition.kind === "usage_limit" || !!live.conversationId && (ports.runtimeSwitchSourceUnavailable?.(live.conversationId)
             || await ports.conversationTurnInterrupted?.(live.conversationId) === "dead"));
         if ((!parkedSource && (pipeline.state !== "running" || live?.state !== "running")) || target.kind !== "run" || !live || live.paneId || live.historical || !live.conversationId || !live.agentPath || !live.sessionId) return { error: "apply now requires a running structured run stage", status: 409, code: live?.state === "spawning" ? "ATTEMPT_STARTING" : "RUNTIME_SWITCH_UNAVAILABLE" };
         if (live.report) return { error: "stage already reported", status: 409, code: "STAGE_ALREADY_REPORTED" };

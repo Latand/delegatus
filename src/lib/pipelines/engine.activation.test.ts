@@ -1,5 +1,5 @@
-import { expect, spyOn, test, spawn, spawnSync, fs, os, path, Database, selectProjectAccount, CONTROLLER_ARTIFACT_GIT_PATHS, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, durableStageTurnEvidence, edgeRoundsUsed, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, exhaustVerdictRecovery, provisionRetryClock, STAGE_HEAD, PASS_TEXT, runningStructuredStage, networkDown, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, stageTranscript, limitInterruptedTranscript, codexUsageLimitTranscript, readFixtures, stampPipelinePrompt, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage } from "./engine.fixture";
-import type { AgentRegistryType, DurableQuotaObservation, PipelinePorts } from "./engine.fixture";
+import { expect, spyOn, test, spawn, spawnSync, fs, os, path, Database, CONTROLLER_ARTIFACT_GIT_PATHS, engineModule, tickPipelines, AgentRegistry, createPipelineFromRequest, loadPipelines, savePipelines, edgeRoundsUsed, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, exhaustVerdictRecovery, provisionRetryClock, STAGE_HEAD, runningStructuredStage, networkDown, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, limitInterruptedTranscript, codexUsageLimitTranscript, readFixtures, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage } from "./engine.fixture";
+import type { AgentRegistryType, PipelinePorts } from "./engine.fixture";
 
 test("an internal terminal pass an older build left waiting on publication closes without the network (#1692)", async () => {
   const h = harness();
@@ -32,7 +32,8 @@ test("an internal pipeline pinned to a baseRef is created and provisioned with t
   const h = harness();
   const { remoteCalls } = networkDown(h);
   const exec = spyOn(h.ports, "exec");
-  const { scheduled, advance } = provisionRetryClock(h);
+  const { advance } = provisionRetryClock(h);
+  const retries: number[] = [];
   savePipelines([]);
 
   const created = await createPipelineFromRequest({ task: "Pinned offline", repoDir: "/repo", baseRef: ORIGIN_MAIN_SHA, stages: RUN_STAGES as never }, h.ports);
@@ -52,18 +53,21 @@ test("an internal pipeline pinned to a baseRef is created and provisioned with t
 
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", baseRef: "" });
-  expect(loadPipelines()[0]!.stateDetail).toStartWith("provisioning deferred: the network connection failed (fetching origin/main: ssh: connect to host example.invalid port 22: Connection timed out");
+  expect(loadPipelines()[0]!.stateDetail).toBe("provisioning deferred: the network connection failed");
   for (let pass = 0; pass < 20 && loadPipelines()[0]!.state === "provisioning"; pass += 1) {
-    advance(scheduled.at(-1)!);
+    const delay = loadPipelines()[0]!.provisioningJob!.retryAt! - Date.parse(h.ports.now());
+    expect(delay).toBeGreaterThan(0);
+    retries.push(delay);
+    advance(delay);
     await tickPipelines([], h.ports);
   }
 
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
-  expect(parked.stateDetail).toContain("fetching origin/main: ssh: connect to host example.invalid port 22: Connection timed out");
+  expect(parked.stateDetail).toBe("the network connection failed; inspect the last provisioning step and retry-stage");
   expect(parked.baseRef).toBe("");
   expect(new Set(remoteCalls)).toEqual(new Set(["git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main"]));
-  expect(remoteCalls).toHaveLength(scheduled.length + 1);
+  expect(remoteCalls).toHaveLength(retries.length + 1);
   expect(exec.mock.calls.filter(([command, args]) => command === "git" && args[0] === "fetch")).toEqual(
     remoteCalls.map(() => ["git", ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], "/repo", undefined, { timeoutMs: 60_000, signal: expect.any(AbortSignal), inheritFd: undefined, additionalInheritedFds: undefined }]),
   );
@@ -1141,7 +1145,7 @@ test("a truncated mid-turn window cannot settle a structured stage on its traili
   expect(h.calls.filter((call) => call.startsWith("spawn:"))).toHaveLength(1);
 });
 
-test("a usage-limit terminal transcript waits for its source reset while checking other accounts (#1371)", async () => {
+test("a usage-limit terminal transcript names its own reset with no account search (#1371)", async () => {
   const h = harness();
   const currentReset = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
   const earlierReset = Math.floor(Date.parse("2026-09-02T10:05:00.000Z") / 1_000);
@@ -1159,11 +1163,11 @@ test("a usage-limit terminal transcript waits for its source reset while checkin
 
   const parked = loadPipelines().find((candidate) => candidate.id === pipeline.id)!;
   const detail = expect.stringContaining(new Date(currentReset * 1_000).toISOString());
-  expect(parked).toMatchObject({ state: "running", stateDetail: detail });
-  expect(parked.runs[0]!.attempts[0]).toMatchObject({ state: "running", error: null, providerWait: { resetsAt: currentReset } });
+  expect(parked).toMatchObject({ state: "needs_decision", stateDetail: detail });
+  expect(parked.runs[0]!.attempts[0]).toMatchObject({ providerWait: { resetsAt: currentReset } });
 });
 
-test("an unpinned usage-limited stage respawns on another allowed account (#1371)", async () => {
+test("an unpinned usage-limited stage stays on its original account (#1371)", async () => {
   const h = harness();
   h.setStageHost("conversation_stage_1", { outcome: "stopped" });
   const resetsAt = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
@@ -1185,16 +1189,10 @@ test("an unpinned usage-limited stage respawns on another allowed account (#1371
 
   await tickPipelines([], h.ports);
   const retrying = loadPipelines().find((candidate) => candidate.id === pipeline.id)!;
-  expect(retrying.stateDetail).toContain("relaunching after codex usage limit");
-  expect(retrying.runs[0]!.attempts).toHaveLength(2);
-  expect(retrying.runs[0]!.attempts[0]).toMatchObject({ state: "failed" });
-  expect(retrying.runs[0]!.attempts[1]).toMatchObject({ state: "pending" });
-
+  expect(retrying.state).toBe("needs_decision");
   await tickPipelines([], h.ports);
-
-  const failedOver = loadPipelines().find((candidate) => candidate.id === pipeline.id)!;
-  expect(h.spawnInputs[1]).toMatchObject({ requestedAccountId: SPARE_ACCOUNT, unavailableAccountIds: [LIMITED_ACCOUNT] });
-  expect(failedOver.runs[0]!.attempts[1]).toMatchObject({ state: "running", accountId: SPARE_ACCOUNT });
+  expect(h.spawnInputs).toHaveLength(1);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
 });
 
 test("a Claude session limit preserves dirty work, stage identity and review rounds through controller recovery", async () => {
@@ -1247,11 +1245,11 @@ test("a Claude session limit preserves dirty work, stage identity and review rou
     h.ports.accountForTranscript = () => ({ accountId: LIMITED_ACCOUNT, label: LIMITED_ACCOUNT_LABEL });
     await tickPipelines([], h.ports);
     const switching = loadPipelines().find(item => item.id === pipeline.id)!;
-    expect(switching.cursor).toMatchObject({ stageId: "build", state: "pending" });
-    expect(switching.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(3);
+    expect(switching.state).toBe("needs_decision");
+    expect(switching.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
     expect(switching.runs.find(run => run.stageId === "build")!.attempts[1]).toMatchObject({
-      state: "failed", conversationId: limited.conversationId,
-      usageLimitedAccounts: [{ accountId: LIMITED_ACCOUNT, engine: "claude", resetsAt: Date.parse("2026-08-27T11:30:00Z") / 1_000 }],
+      conversationId: limited.conversationId,
+      providerWait: { resetsAt: Date.parse("2026-08-27T11:30:00Z") / 1_000 },
     });
     expect(switching.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
     expect(edgeRoundsUsed(switching, { from: "build", to: "review", kind: "pass" })).toBe(roundCount);
@@ -1261,13 +1259,8 @@ test("a Claude session limit preserves dirty work, stage identity and review rou
     const resumed = loadPipelines().find(item => item.id === pipeline.id)!;
     expect(resumed.id).toBe(pipeline.id);
     expect(resumed.branch).toBe(pipeline.branch);
-    expect(resumed.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(3);
-    expect(resumed.runs.find(run => run.stageId === "build")!.attempts[2]).toMatchObject({
-      state: "running", accountId: SPARE_ACCOUNT,
-      usageLimitedAccounts: switching.runs.find(run => run.stageId === "build")!.attempts[1]!.usageLimitedAccounts,
-    });
-    expect(h.spawnInputs).toHaveLength(4);
-    expect(h.spawnInputs[3]!.requestedAccountId).toBe(SPARE_ACCOUNT);
+    expect(resumed.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
+    expect(h.spawnInputs).toHaveLength(3);
     expect(reseats).toEqual([]);
     expect(continuations).toEqual([]);
     expect(edgeRoundsUsed(resumed, { from: "build", to: "review", kind: "pass" })).toBe(roundCount);
@@ -1277,521 +1270,4 @@ test("a Claude session limit preserves dirty work, stage identity and review rou
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("a Claude stage waits without a free allowed account and launches on the spare when capacity returns", async () => {
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const running = loadPipelines().find((item) => item.id === pipeline.id)!;
-  const attempt = running.runs[0]!.attempts[0]!;
-  attempt.paneId = null;
-  savePipelines([running]);
-  readFixtures(h, { "/codex/stage-1.jsonl": limitInterruptedTranscript("claude-no-capacity") });
-  usageLimitPorts(h, { kind: "exhausted", resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] });
-
-  await tickPipelines([], h.ports);
-  const parked = loadPipelines().find((item) => item.id === pipeline.id)!;
-  expect(parked).toMatchObject({ state: "running", stateDetail: expect.stringContaining("waiting for claude session limit") });
-  expect(parked.runs[0]!.attempts).toHaveLength(1);
-  expect(parked.runs[0]!.attempts[0]).toMatchObject({ conversationId: attempt.conversationId, state: "running" });
-
-  h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
-    engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed",
-    home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" },
-  } });
-  const reseats: string[] = [];
-  const continuations: string[] = [];
-  h.ports.requestConversationReseat = async (conversationId, accountId) => { reseats.push(`${conversationId}:${accountId}`); };
-  h.ports.resumeSeveredTurn = async (input) => { continuations.push(input.clientMessageId); return true; };
-
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const resumed = loadPipelines().find(item => item.id === pipeline.id)!;
-  expect(resumed.state).toBe("running");
-  expect(resumed.runs[0]!.attempts).toHaveLength(2);
-  expect(resumed.runs[0]!.attempts[1]).toMatchObject({ state: "running", accountId: SPARE_ACCOUNT });
-  expect(resumed.runs[0]!.attempts[1]!.conversationId).not.toBe(attempt.conversationId);
-  expect(reseats).toEqual([]);
-  expect(continuations).toEqual([]);
-});
-
-test("a Claude stage retains the source account's confirmed reset when no allowed account is free", async () => {
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const running = loadPipelines().find((item) => item.id === pipeline.id)!;
-  const attempt = running.runs[0]!.attempts[0]!;
-  attempt.paneId = null;
-  savePipelines([running]);
-  readFixtures(h, { "/codex/stage-1.jsonl": limitInterruptedTranscript("claude-known-reset") });
-
-  const now = Date.now();
-  const resetsAt = Math.floor(now / 1_000) + 15 * 60;
-  const observation: DurableQuotaObservation = {
-    engine: "claude", accountId: LIMITED_ACCOUNT, authenticated: true,
-    authCheckedAt: new Date(now - 1_000).toISOString(),
-    limits: { session: { usedPercent: 100, resetsAt }, weekly: null, plan: "max", capturedAt: Math.floor(now / 1_000) },
-    provenance: { source: "live", reason: null, staleSince: null },
-    observedAt: new Date(now - 1_000).toISOString(), bootId: "known-reset",
-  };
-  const selection = (unavailableIds: string[] = []) => selectProjectAccount({
-    project: pipeline.project, engine: "claude", model: "fable",
-    accounts: [{ id: LIMITED_ACCOUNT, authPresent: true }, { id: SPARE_ACCOUNT, authPresent: true }],
-    observations: [observation],
-    bindings: [{ engine: "claude", accountId: LIMITED_ACCOUNT, project: pipeline.project, createdAt: new Date(now).toISOString() }],
-    unavailableIds, now,
-  });
-  expect(selection()).toMatchObject({ kind: "exhausted", resetsAt });
-  h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT];
-  h.ports.accountLabel = () => LIMITED_ACCOUNT_LABEL;
-  h.ports.resolveProjectSpawn = (_engine, request) => {
-    const selected = selection(request.unavailableIds ?? []);
-    return selected.kind === "available"
-      ? { kind: "unavailable", allowedAccountIds: [LIMITED_ACCOUNT] }
-      : selected;
-  };
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "known-reset-registry.json"));
-  registry.recordQuotaObservation(observation);
-  setAgentRegistryForTests(registry);
-  try {
-    h.ports.claudeAccountReset = defaultPipelinePorts().claudeAccountReset;
-  } finally {
-    setAgentRegistryForTests(null);
-  }
-  expect(h.ports.claudeAccountReset?.(LIMITED_ACCOUNT, "fable")).toBe(resetsAt);
-
-  await tickPipelines([], h.ports);
-  const parked = loadPipelines().find((item) => item.id === pipeline.id)!;
-  expect(parked).toMatchObject({
-    state: "running",
-    stateDetail: expect.stringContaining("waiting for claude session limit"),
-  });
-  expect(parked.runs[0]!.attempts[0]!.usageLimitedAccounts).toMatchObject([
-    { accountId: LIMITED_ACCOUNT, resetsAt },
-  ]);
-
-  const dateNow = spyOn(Date, "now").mockImplementation(() => (resetsAt + 61) * 1_000);
-  try {
-    h.ports.now = () => new Date(Date.now()).toISOString();
-    h.ports.resumeSeveredTurn = async () => true;
-    await tickPipelines([], h.ports);
-    const resumed = loadPipelines().find((item) => item.id === pipeline.id)!;
-    expect(resumed.state).toBe("running");
-    expect(resumed.runs[0]!.attempts).toHaveLength(1);
-    expect(resumed.runs[0]!.attempts[0]).toMatchObject({ state: "running", conversationId: attempt.conversationId });
-  } finally {
-    dateNow.mockRestore();
-  }
-});
-
-test("a removed waiting account stays stopped and starts a linked attempt when allowed capacity returns", async () => {
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const running = loadPipelines().find((item) => item.id === pipeline.id)!;
-  const attempt = running.runs[0]!.attempts[0]!;
-  attempt.paneId = null;
-  savePipelines([running]);
-  readFixtures(h, { "/codex/stage-1.jsonl": limitInterruptedTranscript("claude-source-reset") });
-  usageLimitPorts(h, { kind: "exhausted", resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT] });
-  let recovered = false;
-  let allowed = [LIMITED_ACCOUNT];
-  h.ports.allowedAccountIds = () => allowed;
-  h.ports.claudeAccountRecovered = () => recovered;
-  h.ports.resolveProjectSpawn = () => recovered && allowed.includes(LIMITED_ACCOUNT)
-    ? { kind: "available", account: { engine: "claude", accountId: LIMITED_ACCOUNT, kind: "managed",
-      home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
-    : { kind: "exhausted", resetsAt: null, allowedAccountIds: allowed };
-  const continuations: string[] = [];
-  const cohorts: Array<string | undefined> = [];
-  h.ports.resumeSeveredTurn = async (input) => { continuations.push(input.conversationId); cohorts.push(input.cohortAt); return true; };
-
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  recovered = true;
-  allowed = [SPARE_ACCOUNT];
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  allowed = [LIMITED_ACCOUNT];
-  await tickPipelines([], h.ports);
-  const resumed = loadPipelines()[0]!;
-  expect(resumed.state).toBe("running");
-  expect(resumed.runs[0]!.attempts).toHaveLength(2);
-  expect(resumed.runs[0]!.attempts[0]).toMatchObject({ conversationId: attempt.conversationId, state: "failed",
-    suspension: { stoppedAt: expect.any(String) } });
-  expect(resumed.runs[0]!.attempts[1]).toMatchObject({ accountId: LIMITED_ACCOUNT,
-    restartContext: { previousAttempt: 1, transcriptPath: attempt.agentPath }, input: attempt.input });
-  expect(resumed.worktreeDir).toBe(running.worktreeDir);
-  expect(continuations).toEqual([]);
-  expect(cohorts).toEqual([]);
-});
-
-test("a Claude account without a known new reset stays excluded within the native cut chain", async () => {
-  const h = harness();
-  await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const lane = loadPipelines()[0]!;
-  lane.runs[0]!.attempts[0]!.paneId = null;
-  savePipelines([lane]);
-  readFixtures(h, {
-    "/codex/stage-1.jsonl": limitInterruptedTranscript("claude-limited-a"),
-    "/codex/stage-2.jsonl": stageTranscript("claude-limited-b", [{ type: "assistant", timestamp: "2026-08-27T09:50:00.000Z", isApiErrorMessage: true, error: "rate_limit",
-      message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: PROVIDER_LIMIT_NOTICE }] } }]),
-  });
-  h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
-  h.ports.claudeAccountRecovered = () => true;
-  h.ports.resolveProjectSpawn = (_engine, input) => {
-    const available = [SPARE_ACCOUNT, LIMITED_ACCOUNT].find(id => !input.unavailableIds?.includes(id));
-    return available ? { kind: "available", account: { engine: "claude", accountId: available, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } }
-      : { kind: "exhausted", resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT, SPARE_ACCOUNT] };
-  };
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const fresh = loadPipelines()[0]!;
-  fresh.runs[0]!.attempts[1]!.paneId = null;
-  savePipelines([fresh]);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.runs[0]!.attempts[1]!.providerWait?.stageRetry).toBeDefined();
-  expect(h.spawnInputs).toHaveLength(2);
-  expect(h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
-});
-
-
-test("separate Claude limit turns on one account receive separate registry deliveries", async () => {
-  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const running = loadPipelines()[0]!;
-  running.runs[0]!.attempts[0]!.paneId = null;
-  savePipelines([running]);
-  const source = limitInterruptedTranscript("claude-repeat-limit-1");
-  const fixtures = { "/codex/stage-1.jsonl": source };
-  readFixtures(h, fixtures);
-  usageLimitPorts(h, { kind: "exhausted", resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT] });
-  h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT];
-  let recovered = false;
-  h.ports.claudeAccountRecovered = () => recovered;
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "claude-repeat-limit-registry.json"));
-  registry.reconcileConversations([{ engine: "claude", path: source, accountId: LIMITED_ACCOUNT,
-    launchProfile: emptyLaunchProfile({ cwd: pipeline.worktreeDir, project: pipeline.project, model: "fable", effort: "high" }),
-    turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-08-27T09:41:00.000Z" },
-    observedAt: "2026-08-27T09:41:01.000Z" }]);
-  const conversation = registry.conversationForPath(source)!;
-  const deliveries: string[] = [];
-  h.ports.resumeSeveredTurn = async (input) => {
-    const receipt = registry.holdDelivery(conversation.id, input.text, input.clientMessageId);
-    deliveries.push(receipt.id);
-    registry.recordDeliveryOutcome(receipt.id, "delivered");
-    return true;
-  };
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  recovered = true;
-  await tickPipelines([], h.ports);
-  expect(deliveries).toHaveLength(1);
-  await tickPipelines([], h.ports);
-  expect(deliveries.at(-1)).toBe(deliveries[0]);
-
-  recovered = false;
-  fs.appendFileSync(source, [
-    { type: "user", uuid: "repeat-limit-controller", promptSource: "sdk", timestamp: "2026-08-27T09:42:00.000Z", message: { role: "user", content: "continue" } },
-    { type: "assistant", timestamp: "2026-08-27T09:50:00.000Z", isApiErrorMessage: true, error: "rate_limit",
-      message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: PROVIDER_LIMIT_NOTICE }] } },
-  ].map(record => JSON.stringify(record) + "\n").join(""));
-  await stampPipelinePrompt(source, "repeat-limit-controller", "continue");
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  recovered = true;
-  await tickPipelines([], h.ports);
-  expect(new Set(deliveries).size).toBe(2);
-  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-});
-
-test("an explicitly pinned Claude stage waits despite another free account and resumes on its own", async () => {
-  const h = harness();
-  await create(h.ports, [{ ...usageLimitStage(LIMITED_ACCOUNT)[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const running = loadPipelines()[0]!;
-  running.runs[0]!.attempts[0]!.paneId = null;
-  savePipelines([running]);
-  readFixtures(h, { "/codex/stage-1.jsonl": limitInterruptedTranscript("claude-pinned-limit") });
-  usageLimitPorts(h, { kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed",
-    home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
-  let recovered = false;
-  h.ports.claudeAccountRecovered = () => recovered;
-  const reseats: string[] = [];
-  const continuations: string[] = [];
-  h.ports.requestConversationReseat = async (_id, target) => { reseats.push(target); };
-  h.ports.resumeSeveredTurn = async (input) => { continuations.push(input.conversationId); return true; };
-
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  expect(reseats).toEqual([]);
-  recovered = true;
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-  expect(reseats).toEqual([]);
-  expect(continuations.length).toBeGreaterThan(0);
-  expect(new Set(continuations)).toEqual(new Set([running.runs[0]!.attempts[0]!.conversationId!]));
-});
-
-test("a recorded Claude limit launches a fresh target registry conversation and settles there", async () => {
-  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const sourcePath = limitInterruptedTranscript("claude-real-source");
-  const targetPath = stageTranscript("claude-real-fresh-target", [
-    { type: "user", timestamp: "2026-08-27T09:42:00.000Z", message: { role: "user", content: "run the same stage in its worktree" } },
-    { type: "assistant", timestamp: "2026-08-27T09:43:00.000Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: PASS_TEXT }] } },
-  ]);
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "claude-limit-fresh-registry.json"));
-  const launchProfile = emptyLaunchProfile({ cwd: pipeline.worktreeDir, project: pipeline.project, model: "fable", effort: "high" });
-  registry.reconcileConversations([{ engine: "claude", path: sourcePath, accountId: LIMITED_ACCOUNT, launchProfile,
-    turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-08-27T09:41:00.000Z" }, observedAt: "2026-08-27T09:41:01.000Z" }]);
-  const source = registry.conversationForPath(sourcePath)!;
-  const running = loadPipelines()[0]!;
-  Object.assign(running.runs[0]!.attempts[0]!, { conversationId: source.id, agentPath: sourcePath, accountId: LIMITED_ACCOUNT, paneId: null });
-  savePipelines([running]);
-  h.ports.pathForConversation = id => registry.conversation(id as typeof source.id)?.generations.at(-1)?.path ?? null;
-  h.ports.accountForTranscript = (_engine, pathname) => {
-    const generation = registry.conversationForPath(pathname)?.generations.find(item => item.path === pathname);
-    return generation?.accountId ? { accountId: generation.accountId, label: "account" } : null;
-  };
-  h.ports.durableTurnEvidence = durableStageTurnEvidence;
-  h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
-  const baseSpawn = h.ports.spawnAgent;
-  h.ports.spawnAgent = async (input, reserved) => {
-    expect(input.requestedAccountId).toBe(SPARE_ACCOUNT);
-    const launched = await baseSpawn(input, async () => {});
-    registry.reconcileConversations([{ engine: "claude", path: targetPath, accountId: input.requestedAccountId!, launchProfile,
-      turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-08-27T09:43:00.000Z" }, observedAt: "2026-08-27T09:43:01.000Z" }]);
-    const target = registry.conversationForPath(targetPath)!;
-    await reserved({ launchId: launched.launchId, conversationId: target.id, accountId: SPARE_ACCOUNT });
-    return { ...launched, conversationId: target.id, transcript: targetPath, accountId: SPARE_ACCOUNT, paneId: null };
-  };
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const settled = loadPipelines()[0]!;
-  expect(settled.runs[0]!.attempts).toHaveLength(2);
-  expect(settled.runs[0]!.attempts[1]).toMatchObject({ agentPath: targetPath, accountId: SPARE_ACCOUNT, verdict: { status: "pass" } });
-  expect(settled.runs[0]!.attempts[1]!.conversationId).not.toBe(source.id);
-  expect(registry.conversation(source.id)!.generations).toHaveLength(1);
-  expect(registry.conversation(source.id)!.migration).toBeNull();
-  expect(registry.pendingDeliveries(source.id)).toHaveLength(0);
-  expect(h.spawnInputs).toHaveLength(2);
-});
-
-
-test("a failed Claude migration retains its original operation while the stage launches fresh", async () => {
-  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const { advanceConversationMigration } = await import("@/lib/accounts/migration/coordinator");
-  const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const sourcePath = limitInterruptedTranscript("claude-failed-migration");
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "claude-failed-migration-registry.json"));
-  registry.reconcileConversations([{
-    engine: "claude", path: sourcePath, accountId: LIMITED_ACCOUNT,
-    launchProfile: emptyLaunchProfile({ cwd: pipeline.worktreeDir, project: pipeline.project, model: "fable", effort: "high" }),
-    turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-08-27T09:41:00.000Z" },
-    observedAt: "2026-08-27T09:41:01.000Z",
-  }]);
-  const conversation = registry.conversationForPath(sourcePath)!;
-  registry.setEngineRouting("claude", "account-previously-limited");
-  const running = loadPipelines()[0]!;
-  Object.assign(running.runs[0]!.attempts[0]!, {
-    conversationId: conversation.id, agentPath: sourcePath, accountId: LIMITED_ACCOUNT, paneId: null,
-  });
-  savePipelines([running]);
-  setAgentRegistryForTests(registry);
-  try {
-    const defaults = defaultPipelinePorts();
-    h.ports.requestConversationReseat = defaults.requestConversationReseat;
-    h.ports.conversationMigration = defaults.conversationMigration;
-    h.ports.durableTurnEvidence = durableStageTurnEvidence;
-    h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
-      engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed",
-      home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" },
-    } });
-    h.ports.accountForTranscript = () => ({ accountId: LIMITED_ACCOUNT, label: LIMITED_ACCOUNT_LABEL });
-    h.ports.pathForConversation = (id) => id === conversation.id ? sourcePath : null;
-    h.ports.resumeSeveredTurn = async (input) => (await enqueueStructuredMessage({
-      path: input.transcriptPath, conversationId: input.conversationId,
-      clientMessageId: input.clientMessageId, text: input.text,
-    }, {
-      enabled: () => true, client: () => null, registry: () => registry,
-      requestMigrationTick: () => {}, kick: async () => {},
-    }))?.ok === true;
-
-    registry.requestConversationReseat(conversation.id, SPARE_ACCOUNT);
-    const first = registry.conversation(conversation.id)!.migration!;
-    expect(first).toMatchObject({ phase: "requested", targetId: SPARE_ACCOUNT });
-    const failed = await advanceConversationMigration(conversation.id, registry, {
-      virtualSource: true,
-      async create() { throw new Error("provider temporarily unavailable"); },
-      async verify() {},
-    });
-    expect(failed.migration).toMatchObject({ phase: "failed-recoverable", operationId: first.operationId });
-
-    await tickPipelines([], h.ports);
-    await tickPipelines([], h.ports);
-    expect(registry.conversation(conversation.id)!.migration).toMatchObject({
-      phase: "failed-recoverable", operationId: first.operationId, targetId: SPARE_ACCOUNT,
-    });
-    expect(registry.pendingDeliveries(conversation.id)).toHaveLength(0);
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[1]).toMatchObject({ accountId: SPARE_ACCOUNT, state: "running" });
-    expect(h.spawnInputs[1]!.unavailableAccountIds).not.toContain(SPARE_ACCOUNT);
-
-  } finally {
-    setAgentRegistryForTests(null);
-  }
-});
-
-test("a delivered Claude limit continuation releases later dead-host recovery", async () => {
-  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const h = harness();
-  const pipeline = await create(h.ports, [{ ...usageLimitStage()[0], engine: "claude", model: "fable" }] as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const sourcePath = limitInterruptedTranscript("claude-delivered-then-dead");
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "claude-delivered-then-dead-registry.json"));
-  registry.reconcileConversations([{
-    engine: "claude", path: sourcePath, accountId: LIMITED_ACCOUNT,
-    launchProfile: emptyLaunchProfile({ cwd: pipeline.worktreeDir, project: pipeline.project, model: "fable", effort: "high" }),
-    turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-08-27T09:41:00.000Z" },
-    observedAt: "2026-08-27T09:41:01.000Z",
-  }]);
-  const conversation = registry.conversationForPath(sourcePath)!;
-  const running = loadPipelines()[0]!;
-  Object.assign(running.runs[0]!.attempts[0]!, {
-    conversationId: conversation.id, agentPath: sourcePath, accountId: LIMITED_ACCOUNT, paneId: null,
-  });
-  savePipelines([running]);
-  readFixtures(h, { [sourcePath]: sourcePath });
-  usageLimitPorts(h, { kind: "exhausted", resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT] });
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-
-  h.ports.claudeAccountRecovered = () => true;
-  h.ports.resumeSeveredTurn = async (input) => {
-    const receipt = registry.holdDelivery(conversation.id, input.text, input.clientMessageId);
-    registry.recordDeliveryOutcome(receipt.id, "delivered");
-    return true;
-  };
-  setAgentRegistryForTests(registry);
-  try {
-    h.ports.conversationDeliveryCompleted = defaultPipelinePorts().conversationDeliveryCompleted;
-  } finally {
-    setAgentRegistryForTests(null);
-  }
-  await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.state).toBe("running");
-  h.ports.durableTurnEvidence = async () => null;
-  h.ports.conversationHostUnavailableSince = async () => new Date(1).toISOString();
-  await tickPipelines([], h.ports);
-  h.advanceWallClock(30_000);
-  await tickPipelines([], h.ports);
-  const recovered = loadPipelines()[0]!;
-  expect(recovered.state).toBe("running");
-  expect(recovered.runs[0]!.attempts).toHaveLength(2);
-  expect(recovered.stateDetail).not.toContain("Claude limit: continuing");
-  expect(h.calls.some((call) => call.startsWith("stop-host:build:1:"))).toBe(true);
-});
-
-test("a failover attempt edited to another engine launches there with none of the old engine's limits (graph slice 1)", async () => {
-  const h = harness();
-  h.setStageHost("conversation_stage_1", { outcome: "stopped" });
-  const resetsAt = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
-  const pipeline = await create(h.ports, usageLimitStage() as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  readFixtures(h, { "/codex/stage-1.jsonl": codexUsageLimitTranscript("failover-engine-override", resetsAt) });
-  usageLimitPorts(h, {
-    kind: "available",
-    account: {
-      engine: "codex",
-      accountId: SPARE_ACCOUNT,
-      kind: "managed",
-      home: process.env.LLV_STATE_DIR!,
-      transcriptRoot: process.env.LLV_STATE_DIR!,
-      env: { NODE_ENV: "test" },
-    },
-  });
-  await tickPipelines([], h.ports);
-  const retrying = loadPipelines()[0]!.runs[0]!.attempts[1]!;
-  expect(retrying).toMatchObject({ state: "pending", usageLimitedAccounts: [{ accountId: LIMITED_ACCOUNT, engine: "codex", resetsAt }] });
-  expect(retrying.definition).toBeUndefined();
-
-  const edited = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "architect" } }, h.ports);
-  expect(edited.graphEdit).toMatchObject({ effect: "applied", appliesFromAttempt: 2 });
-
-  /* The Claude account shares the limited Codex account's id and never hit a limit. */
-  const checks: Array<{ engine: string; unavailableIds: string[] }> = [];
-  Object.assign(h.ports, {
-    resolveProjectSpawn: (engine: "claude" | "codex", request: { unavailableIds?: string[] }) => {
-      checks.push({ engine, unavailableIds: [...(request.unavailableIds ?? [])] });
-      return { kind: "unavailable", allowedAccountIds: [LIMITED_ACCOUNT] };
-    },
-  });
-  await tickPipelines([], h.ports);
-
-  const launched = loadPipelines()[0]!;
-  expect(checks).toEqual([]);
-  expect(launched.state).toBe("running");
-  expect(launched.runs[0]!.attempts[1]).toMatchObject({ state: "running", accountId: LIMITED_ACCOUNT });
-  expect(launched.runs[0]!.attempts[1]!.effectiveRole.engine).toBe("claude");
-  expect(h.spawnInputs).toHaveLength(2);
-  expect(h.spawnInputs[1]!.role.engine).toBe("claude");
-  expect(h.spawnInputs[1]!.unavailableAccountIds).toEqual([]);
-});
-
-test("a usage limit hit after the stage moved to another engine retries there without checking the old engine (graph slice 1)", async () => {
-  const h = harness();
-  h.setStageHost("conversation_stage_1", { outcome: "stopped" });
-  const resetsAt = Math.floor(Date.parse("2026-09-07T10:05:00.000Z") / 1_000);
-  const pipeline = await create(h.ports, usageLimitStage() as never);
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-  const edited = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "architect" } }, h.ports);
-  expect(edited.graphEdit).toMatchObject({ effect: "pending-next-attempt", appliesFromAttempt: 2 });
-
-  readFixtures(h, { "/codex/stage-1.jsonl": codexUsageLimitTranscript("limit-after-engine-override", resetsAt) });
-  const checks: string[] = [];
-  usageLimitPorts(h, { kind: "exhausted", resetsAt, allowedAccountIds: [LIMITED_ACCOUNT] });
-  Object.assign(h.ports, {
-    resolveProjectSpawn: (engine: "claude" | "codex") => {
-      checks.push(engine);
-      return { kind: "exhausted", resetsAt, allowedAccountIds: [LIMITED_ACCOUNT] };
-    },
-  });
-  await tickPipelines([], h.ports);
-  await tickPipelines([], h.ports);
-
-  const retried = loadPipelines()[0]!;
-  expect(checks).toEqual([]);
-  expect(retried.state).toBe("running");
-  expect(retried.runs[0]!.attempts[0]).toMatchObject({ state: "failed", usageLimitedAccounts: [{ accountId: LIMITED_ACCOUNT, engine: "codex", resetsAt }] });
-  expect(retried.runs[0]!.attempts[1]).toMatchObject({ state: "running" });
-  expect(h.spawnInputs).toHaveLength(2);
-  expect(h.spawnInputs[1]!.role.engine).toBe("claude");
-  expect(h.spawnInputs[1]!.unavailableAccountIds).toEqual([]);
 });

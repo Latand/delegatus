@@ -14,7 +14,7 @@ const { listCodexAccounts } = await import("../codex");
 const { accountsCollectionRevision } = await import("../accountsStore");
 const { trackAccountLeases } = await import("../accountMutation.contention.fixture");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("../codexRuntime");
-const { reconcileAccountLogins } = await import("./controller");
+const { reconcileAccountLogins } = await import("@/lib/maintenance/viewer");
 
 afterAll(() => {
   setManagedCodexRuntimeForTests(null);

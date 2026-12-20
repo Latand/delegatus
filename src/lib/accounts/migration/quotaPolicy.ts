@@ -1,13 +1,9 @@
 import { claudeSpawnTier } from "@/lib/agent/models";
 import { modelTierWindows, tierWindowKey, type EngineLimits, type LimitWindow, type LimitsProvenance, type QuotaWindowKey } from "@/lib/types";
 
-import type { AutoBalancePolicy, DurableQuotaObservation, MigrationEvidence, MigrationEngine } from "./contracts";
+import type { DurableQuotaObservation } from "./contracts";
 
 export const AUTO_BALANCE_THRESHOLD = 25;
-export const AUTO_BALANCE_COOLDOWN_MS = 15 * 60 * 1000;
-export const AUTO_BALANCE_RETURN_WINDOW_MS = 60 * 60 * 1000;
-export const AUTO_BALANCE_RETURN_ERC = 35;
-export const AUTO_BALANCE_SAMPLE_GAP_MS = 60 * 1000;
 export const AUTO_BALANCE_FRESH_MS = 5 * 60 * 1000;
 
 /** Engines with durable quota observations. Migration remains two-engine. */
@@ -113,30 +109,4 @@ export function effectiveRemaining(observation: QuotaObservation, now = Date.now
   if (!windows.length) return reached ? { window: "session", percent: 0 } : null;
   return windows.map(({ window, value }) => ({ window, percent: reached ? 0 : 100 - value.usedPercent }))
     .sort((a, b) => a.percent - b.percent || a.window.localeCompare(b.window))[0] ?? null;
-}
-
-export interface BalanceDecision { targetId: string; evidence: MigrationEvidence; }
-
-export function chooseAutoBalance(
-  engine: MigrationEngine,
-  activeId: string,
-  observations: QuotaObservation[],
-  policy: AutoBalancePolicy,
-  now = Date.now(),
-  options: EffectiveRemainingOptions = {},
-): BalanceDecision | null {
-  if (!policy.enabled || (policy.cooldownUntil && Date.parse(policy.cooldownUntil) > now)) return null;
-  const active = observations.find((item) => item.engine === engine && item.accountId === activeId);
-  const activeRemaining = active && effectiveRemaining(active, now, options);
-  if (!active || !activeRemaining || activeRemaining.percent >= AUTO_BALANCE_THRESHOLD) return null;
-  const candidates = observations.flatMap((item) => {
-    if (item.engine !== engine || item.accountId === activeId) return [];
-    const remaining = effectiveRemaining(item, now, options);
-    const departedAt = policy.departed[item.accountId] ? Date.parse(policy.departed[item.accountId]) : 0;
-    const returnBlocked = departedAt > 0 && now - departedAt < AUTO_BALANCE_RETURN_WINDOW_MS && (remaining?.percent ?? 0) <= AUTO_BALANCE_RETURN_ERC;
-    return remaining && remaining.percent > AUTO_BALANCE_THRESHOLD && !returnBlocked ? [{ item, remaining }] : [];
-  }).sort((a, b) => b.remaining.percent - a.remaining.percent || a.item.accountId.localeCompare(b.item.accountId));
-  const winner = candidates[0];
-  if (!winner) return null;
-  return { targetId: winner.item.accountId, evidence: { sourceId: activeId, sourcePercent: activeRemaining.percent, sourceWindow: activeRemaining.window, targetId: winner.item.accountId, targetPercent: winner.remaining.percent, targetWindow: winner.remaining.window, observedAt: new Date(now).toISOString() } };
 }

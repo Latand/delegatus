@@ -4500,7 +4500,7 @@ export const en = {
   "resources.background.now": "Now: {pass}",
   "resources.background.worker.disk-cleanup": "Disk cleanup",
   "resources.background.worker.file-scan": "File scanner",
-  "resources.background.worker.account-migrations": "Account migrations",
+  "resources.background.worker.account-migrations": "Viewer maintenance",
   "resources.background.worker.release-retention": "Old releases",
   "resources.background.pass.disk-cleaner": "Automatic cleaner",
   "resources.background.pass.attempt-temp": "Stage scratch",

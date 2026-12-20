@@ -39,7 +39,7 @@ test("seat tick actions wait for committed worktree recovery without blocking co
   let loadedControllers = 0;
   await startCurrentReleaseControllers({}, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadSeatTick: async () => ({ startSeatTick: () => { tickStarted = true; return true; } }),
   }, { beforeSeatTick: recovery, onStep: () => { loadedControllers++; } });
   expect(loadedControllers).toBe(3);
@@ -61,7 +61,7 @@ test("a failed recovery keeps the seat tick fenced until a same-generation retry
   }, controller.signal, () => {}, 0);
   await startCurrentReleaseControllers({}, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadSeatTick: async () => ({ startSeatTick: () => { tickStarted = true; return true; } }),
   }, { beforeSeatTick: recovery });
   await Promise.resolve();
@@ -95,7 +95,7 @@ test.each(["before", "after"] as const)("withdrawing a fence %s acknowledgement 
     await activateViewerRuntimeWhenCurrent(async () => {
       await startCurrentReleaseControllers({}, {
         loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-        loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+        loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
         loadSeatTick: async () => ({ startSeatTick: () => { ticks++; return true; } }),
       }, { beforeSeatTick: recovery.committed });
       void recovery.start().catch(() => {});
@@ -258,7 +258,7 @@ test("the release owner starts auto-update and the «Готово» sweep with t
   const started: string[] = [];
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadSelfUpdateAuto: async () => ({ startSelfUpdateAuto: () => { started.push("auto"); } }),
     loadCloudEnvironmentController: async () => ({ startCloudEnvironmentController: () => { started.push("cloud"); } }),
     loadLinkedBoardSync: async () => ({ startLinkedBoardSync: () => { started.push("boards"); } }),
@@ -273,7 +273,7 @@ test.each([true, false])("pressure observation starts independently of cleanup w
   const started: string[] = [];
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadDiskPressureWatch: async () => ({ startDiskPressureWatch: () => { started.push("pressure"); } }),
     loadTempSweep: async () => { if (!succeeds) throw new Error("cleanup unavailable"); return { startTempSweep: () => { started.push("temp"); } }; },
   });
@@ -284,7 +284,7 @@ test("an auto-update loader failure leaves the other controllers running", async
   const started: string[] = [];
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadSelfUpdateAuto: async () => { throw new Error("loader failed"); },
   });
   expect(started).toEqual(["pipeline"]);
@@ -306,7 +306,7 @@ test.each([true, false])("required durable drain recovery failure refuses autono
       loadSelfUpdateAuto: async () => { throw new Error("required updater could not start"); },
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
       loadSeatTick: async () => ({ startSeatTick: () => { started.push("seat"); return true; } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     })).rejects.toThrow("required updater could not start");
     expect(started).toEqual([]);
   } finally {
@@ -319,7 +319,7 @@ test("a seat-channel startup failure leaves saved-answer delivery running", asyn
   const started: string[] = [];
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadSeatChannel: async () => ({ startSeatChannel: () => { throw new Error("channel read refused"); } }),
     loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }),
   });
@@ -329,7 +329,7 @@ test("a seat-channel startup failure leaves saved-answer delivery running", asyn
 test("the answer-timer clock starts at boot beside saved-answer delivery, and its failure stops neither", async () => {
   const started: string[] = [];
   const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }),
     loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) };
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
@@ -348,7 +348,7 @@ test("the answer-timer clock starts at boot beside saved-answer delivery, and it
 test("the secret request sweep starts at boot, and its failure stops no other controller", async () => {
   const started: string[] = [];
   const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }),
     loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }) };
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
     loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) });
@@ -366,14 +366,14 @@ test("the secret request sweep starts at boot, and its failure stops no other co
 test("voice timers start at boot, and their failure stops no other controller", async () => {
   const started: string[] = [];
   const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }) };
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => {} }) };
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
     loadVoiceTimers: async () => ({ startVoiceTimers: () => { started.push("timers"); } }) });
   expect(started).toEqual(["pipeline", "timers"]);
   started.length = 0;
   await startCurrentReleaseControllers({}, { ...controllers,
     loadVoiceTimers: async () => { throw new Error("timer store refused"); },
-    loadAccountMigrationController: async () => { started.push("accounts"); return { startAccountMigrationController: async () => {} }; } });
+    loadViewerMaintenance: async () => { started.push("accounts"); return { startViewerMaintenance: async () => {} }; } });
   expect(started).toEqual(["pipeline", "accounts"]);
 });
 

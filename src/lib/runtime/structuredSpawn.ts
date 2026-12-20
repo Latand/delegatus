@@ -60,8 +60,6 @@ import { readHotStateAuthority, withHotStateAuthorityAttempt } from "@/lib/state
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { rememberHandoffChild, persistHandoffLineage } from "@/lib/handoffLineage";
-import { en } from "@/lib/i18n/en";
-import { uk } from "@/lib/i18n/uk";
 import { fetchClaudeLimits } from "@/lib/limits";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
@@ -126,12 +124,6 @@ const SETUP_WRITER_RETRY_MS = 2_000;
 const PRE_EXEC_WRITER_RETRY_MS = 5_000;
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
 const PINNED_SPAWN_HEALTH_TIMEOUT_MS = 600;
-
-export function queuedPinnedSpawnTitle(locale: "en" | "uk", retryAt: string): string {
-  const localized = locale === "uk" ? uk["spawnCard.pinUnavailableQueued"] : en["spawnCard.pinUnavailableQueued"];
-  const template = typeof localized === "string" ? localized : en["spawnCard.pinUnavailableQueued"];
-  return template.replace("{retryAt}", retryAt);
-}
 
 export async function resolvePinnedSpawnAdmission(
   engine: "claude" | "codex" | "copilot" | "antigravity",
@@ -1278,6 +1270,11 @@ async function actuateQueuedPinnedSpawn(
   if (!claimedQueue) {
     return failQueuedPinnedSpawn(registry, admissionClaim.receipt, "queued pinned spawn lost its durable admission payload");
   }
+  // Legacy quota queues never received a direct launch admission. They
+  // cannot acquire one merely because a provider window elapsed.
+  if (!claimedQueue.admissionDeadlineAt) {
+    return failQueuedPinnedSpawn(registry, admissionClaim.receipt, "Usage limit reached. Start again explicitly when ready.");
+  }
   /* This is the receipt's first execution: the queue held it before any
      process existed. Its task membership (#1586) is a prerequisite of that
      execution the same way it is at reservation — a receipt queued before the
@@ -1292,7 +1289,6 @@ async function actuateQueuedPinnedSpawn(
   }
   await releaseIfCancelled();
   let account: AccountContext;
-  let admission: SpawnAccountAdmission;
   try {
     const launchAccountId = claimedQueue.launchAccountId ?? claimedQueue.accountId;
     account = (options.resolveSpawnAccount
@@ -1300,9 +1296,6 @@ async function actuateQueuedPinnedSpawn(
     if (account.engine !== receipt.engine || account.accountId !== launchAccountId) {
       throw new Error("queued pinned spawn resolved a different account");
     }
-    admission = claimedQueue.admissionDeadlineAt
-      ? { kind: "admissible", basis: "current", stale: false, retryAt: null }
-      : await (options.resolvePinnedSpawnAdmission ?? resolvePinnedSpawnAdmission)(receipt.engine, account);
   } catch (error) {
     await releaseIfCancelled();
     try { curatorAuthorize(); }
@@ -1312,27 +1305,6 @@ async function actuateQueuedPinnedSpawn(
   await releaseIfCancelled();
   try { curatorAuthorize(); }
   catch (error) { return failQueuedPinnedSpawn(registry, admissionClaim.receipt, structuredSpawnFailureReason(error)); }
-  if (admission.kind === "retry-at") {
-    const nextRetryMs = Date.parse(admission.retryAt);
-    if (!Number.isFinite(nextRetryMs) || nextRetryMs <= currentTime) {
-      return failQueuedPinnedSpawn(registry, admissionClaim.receipt, "pinned account retry deadline did not advance");
-    }
-    const nextRetryAt = new Date(nextRetryMs).toISOString();
-    const refreshed = (await registry.deliveryWriteOrBusy({ label: "registry.queuePinnedSpawn" }, registry.queuePinnedSpawn.bind(registry, receipt.launchId, {
-      ...claimedQueue,
-      retryAt: nextRetryAt,
-    }, queuedPinnedSpawnTitle(claimedQueue.locale, nextRetryAt))));
-    return refreshed.admissionOwner
-      ? (await registry.deliveryWriteOrBusy({ label: "registry.releaseSpawnActuation" }, registry.releaseSpawnActuation.bind(registry, refreshed.launchId, refreshed.admissionOwner))).receipt
-      : refreshed;
-  }
-  if (admission.kind === "unavailable") {
-    return failQueuedPinnedSpawn(
-      registry,
-      admissionClaim.receipt,
-      `pinned account is unavailable: ${admission.reason}`,
-    );
-  }
   if (!ownerRelaySpawnAuthorized(receipt.clientAttemptId))
     return failQueuedPinnedSpawn(registry, admissionClaim.receipt, "owner relay queued launch authorization revoked");
   let response: SpawnResponse | null = null;

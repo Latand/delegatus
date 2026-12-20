@@ -1,9 +1,8 @@
 import { expect, test, tickPipelines, loadPipelines, savePipelines, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, providerRecoveryHarness, cutChainKit, CHAIN_RESET } from "./engine.fixture";
 
-// The closed chain's confirmation wait goes with it.
 for (const engine of ["claude", "codex"] as const) {
   for (const pool of [false, true]) {
-    test.each(["held-fails", "held-lasting", "held-reply", "three-held-fails"] as const)(`${engine} a moved retry starts its own confirmation wait (pool=${pool}, %s)`, async activity => {
+    test.each(["held-fails", "held-lasting", "held-reply", "three-held-fails"] as const)(`${engine} held delivery cannot restart a quota stop (pool=${pool}, %s)`, async activity => {
       const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", null, !pool);
       f.advance(Date.parse("2026-10-05T17:22:09Z") - f.now());
       let reset = CHAIN_RESET["10pm"];
@@ -25,7 +24,7 @@ for (const engine of ["claude", "codex"] as const) {
       readFixtures(f.h, { "/codex/stage-1.jsonl": file });
       const tick = async () => { await tickPipelines([], { ...f.h.ports }); };
       await tick();
-      expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
+      expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
       // A harness wake is written just before the retry time; its answer is not yet.
       f.h.setConversationActive(true);
       f.advance(Date.parse("2026-10-05T19:00:58Z") - f.now());
@@ -33,12 +32,11 @@ for (const engine of ["claude", "codex"] as const) {
       k.write();
       f.advance(2_000);
       await tick();
-      expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.controllerWait?.startedAt).toBe("2026-10-05T19:01:00.000Z");
       // The agent answers and works for hours.
       f.advance(30_000);
       k.output(true);
       k.write();
-      while (f.now() < Date.parse("2026-10-05T21:29:00Z")) { f.advance(f.now() < Date.parse("2026-10-05T19:05:00Z") ? 30_000 : 10 * 60_000); await tick(); }
+      f.advance(Date.parse("2026-10-05T21:29:00Z") - f.now()); await tick();
       expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
       f.advance(Date.parse("2026-10-05T21:30:00Z") - f.now());
       k.finishTool();
@@ -58,9 +56,6 @@ for (const engine of ["claude", "codex"] as const) {
       f.advance(3_000);
       await tick();
       const due = reset * 1000 + 60_000;
-      expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait).toMatchObject({ resumeAt: new Date(due).toISOString(), stageRetry: {} });
-      while (f.now() < due - 30_000) { f.advance(due - f.now() > 10 * 60_000 ? 10 * 60_000 : 30_000); await tick(); }
-      // A held delivery is outstanding at the retry time.
       f.advance(due - f.now());
       held = true;
       await tick();
@@ -72,25 +67,12 @@ for (const engine of ["claude", "codex"] as const) {
         k.write();
         held = false;
       }
-      const lasting = activity === "held-lasting";
-      for (let n = 0; n < 10 && f.h.spawnInputs.length < 2; n++) {
-        f.advance(30_000);
-        if (!lasting && activity !== "held-reply") held = false;
-        await tick();
-      }
-      if (lasting) {
-        // Five minutes of real uncertainty spend the new chain's own budget only.
-        expect(f.h.spawnInputs).toHaveLength(1);
-        expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeDefined();
-        while (f.now() < due + 12 * 60_000) { f.advance(30_000); await tick(); }
-        expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.providerWait?.stageRetry).toBeUndefined();
-        expect(loadPipelines()[0]!.stateDetail).toMatch(/could not confirm unchanged cut evidence/);
-        expect(f.h.spawnInputs).toHaveLength(1);
-        return;
-      }
-      const owed = activity !== "held-reply";
-      expect({ spawns: f.h.spawnInputs.length, state: loadPipelines()[0]!.state })
-        .toEqual(owed ? { spawns: 2, state: "running" } : { spawns: 1, state: "needs_decision" });
+      if (activity !== "held-lasting") held = false;
+      f.advance(12 * 60_000);
+      await tick();
+      expect(loadPipelines()[0]!.state).toBe("needs_decision");
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(f.sends).toEqual([]);
     });
   }
 }

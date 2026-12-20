@@ -1,4 +1,3 @@
-
 import { discardUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 
 /* DELEGATUS_* folds into LLV_* ahead of every read of the environment below,
@@ -93,9 +92,7 @@ const socketPath = process.env.LLV_RUNTIME_HOST_SOCKET || defaultEndpoint.socket
    that exits at boot. Only the explicit rollback refuses. */
 const activationRefusal = runtimeHostActivationRefusal();
 if (activationRefusal) throw new Error(activationRefusal);
-if (process.env.LLV_RUNTIME_LEGACY_SCHEDULER === "1" && process.env.LLV_ACCOUNT_CONTROLLER_DISABLED !== "1") {
-  throw new Error("runtime legacy scheduler requires LLV_ACCOUNT_CONTROLLER_DISABLED=1 to preserve single-writer reconciliation");
-}
+// The opt-in legacy scheduler only publishes file hydration events. The Viewer owns maintenance.
 const fence = new RuntimeHostFence(
   process.env.LLV_RUNTIME_HOST_FENCE?.trim() || runtimeHostFencePath(socketPath, stateDir()),
 );

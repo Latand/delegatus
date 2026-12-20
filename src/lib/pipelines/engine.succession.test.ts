@@ -1,7 +1,7 @@
 import { expect, test, tickPipelines, loadPipelines, savePipelines, entry, harness, runningStructuredStage, stageTranscript, readFixtures, expectProviderParkAt, providerRecoveryHarness } from "./engine.fixture";
 import type { PipelinePorts } from "./engine.fixture";
 
-test.each(["continuation", "capacity"] as const)("a legacy %s quota park whose stated reset passed retries without operator input", async (cause) => {
+test.each(["continuation", "capacity"] as const)("a legacy %s quota park stays stopped when its stated reset passes", async (cause) => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, true);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
@@ -10,18 +10,15 @@ test.each(["continuation", "capacity"] as const)("a legacy %s quota park whose s
   const legacy = loadPipelines()[0]!;
   const attempt = legacy.runs[0]!.attempts[0]!;
   delete attempt.providerWait!.stageRetry;
-  const recovery = attempt.providerRecoveries!.at(-1)!;
-  if (cause === "capacity") {
-    recovery.summary = "account capacity recovery exhausted";
-    attempt.providerWait!.capacityProbes = 3;
-    legacy.stateDetail = attempt.error = `stage cut by ${attempt.providerWait!.condition.label}: no account capacity returned; capacity recovery exhausted after 3 due probes`;
-  } else legacy.stateDetail = attempt.error = recovery.summary;
+  attempt.providerWait!.capacityProbes = cause === "capacity" ? 3 : 0;
+  legacy.stateDetail = attempt.error = "account capacity recovery exhausted";
   savePipelines([legacy]);
   f.advance(180_000);
   await tickPipelines([], { ...f.h.ports });
-  expect(f.h.spawnInputs).toHaveLength(2);
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(f.sends).toEqual([]);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
-
 
 test("a native Claude weekly reset remains authoritative over an earlier cached session reset", async () => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your weekly limit");
@@ -38,9 +35,8 @@ test("a native Claude weekly reset remains authoritative over an earlier cached 
   f.advance(earlyReset + 60_000 - f.now());
   await tickPipelines([], f.h.ports);
   expect(f.sends).toHaveLength(0);
-  expect(loadPipelines()[0]!.state).toBe("running");
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
 });
-
 
 test("three delayed auth race continuations exhaust with the provider cause", async () => {
   const f = await providerRecoveryHarness("claude", "server_error", "Failed to refresh OAuth token: retry in a minute");
@@ -58,7 +54,6 @@ test("three delayed auth race continuations exhaust with the provider cause", as
   expect(loadPipelines()[0]!.state).toBe("needs_decision");
   expect(loadPipelines()[0]!.stateDetail).toContain("auth refresh race after 3 tries");
 });
-
 
 test.each([false, true])("a silent dead read-write host relaunches with WIP and parks on its second death, inherited=%s", async (inherited) => {
   const h = harness();
@@ -95,7 +90,6 @@ test.each([false, true])("a silent dead read-write host relaunches with WIP and 
   expect(h.spawnInputs).toHaveLength(2);
 });
 
-
 /* #3811: a Viewer restart left the agent working. Startup kept holding its row
    because every record the agent wrote moved the restart cut evidence, so the
    row read unhosted for as long as the agent worked. */
@@ -125,7 +119,6 @@ test.each(["alive", "gone"] as const)("a row held for its restart cut evidence o
   }
 });
 
-
 test("a silent dead pane-hosted stage relaunches with WIP after the bounded wait", async () => {
   const h = harness();
   await runningStructuredStage(h);
@@ -143,7 +136,6 @@ test("a silent dead pane-hosted stage relaunches with WIP after the bounded wait
   expect(h.spawnInputs[1]!.prompt).toContain("keeping uncommitted work");
   expect(h.calls.some((call) => /reset|clean/.test(call))).toBe(false);
 });
-
 
 test("audit item B: a Codex turn_aborted resumes with WIP and never requests a verdict or spends a fix round", async () => {
   const h = harness();
@@ -171,42 +163,14 @@ test("audit item B: a Codex turn_aborted resumes with WIP and never requests a v
   expect(h.calls.some((call) => /reset|clean/.test(call))).toBe(false);
 });
 
-
-test("unknown resets retain the three-continuation bound across repeated limit turns", async () => {
+test("unknown resets stay stopped across repeated limit turns", async () => {
   const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your weekly limit");
-  for (let n = 0; n < 3; n += 1) {
+  for (const delay of [0, 60_000, 6 * 3600_000, 24 * 3600_000]) {
+    f.advance(delay);
     f.cut();
-    await tickPipelines([], f.h.ports);
-    expect(loadPipelines()[0]!.state).toBe("running");
-    f.advance(30 * 60_000);
-    await tickPipelines([], f.h.ports);
-    expect(f.sends).toHaveLength(n + 1);
-    f.advance(1_000);
+    await tickPipelines([], { ...f.h.ports });
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
+    expect(f.sends).toEqual([]);
+    expect(f.h.spawnInputs).toHaveLength(1);
   }
-  f.cut();
-  await tickPipelines([], f.h.ports);
-  expect(loadPipelines()[0]!.state).toBe("needs_decision");
-  expect(loadPipelines()[0]!.stateDetail).toContain("weekly limit");
-});
-
-
-test.each([false, true])("a busy resumed turn retires the old unknown-reset wait, assistant progress=%s", async (assistantProgress) => {
-  const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your weekly limit");
-  await tickPipelines([], f.h.ports);
-  f.advance(30 * 60_000);
-  await tickPipelines([], f.h.ports);
-  expect(f.sends).toHaveLength(1);
-  f.advance(1_000);
-  f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "busy", lastRecordAt: f.now(),
-    message: assistantProgress ? { text: "Working on the current stage", ts: f.now() } : null });
-  f.advance(6 * 60 * 60_000);
-  await tickPipelines([], f.h.ports);
-  const active = loadPipelines()[0]!;
-  expect(active.state).toBe("running");
-  expect(active.stateDetail).toBeNull();
-  expect(active.runs[0]!.attempts[0]!.providerWait).toBeUndefined();
-  // A started turn retires its old cut; only agent output clears expenditure.
-  expect(active.runs[0]!.attempts[0]!.providerRecoveryBudget?.tries).toBe(assistantProgress ? undefined : 1);
-  expect(f.sends).toHaveLength(1);
-  expect(f.h.spawnInputs).toHaveLength(1);
 });
