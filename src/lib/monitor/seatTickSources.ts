@@ -27,9 +27,7 @@ import { readSeatTurnOutcome, type SeatTurnOutcome } from "./seatAuthIncident";
 import { recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
-import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
-import { contextReading, readOrchestratorTranscriptFacts } from "@/lib/orchestrator/health";
-import type { SeatContextUsage } from "./seatAutoRotation";
+import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
 import { attemptTempSweepStatus, tempSweepStatus } from "@/lib/tempSweep";
@@ -864,16 +862,7 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
-    seatContextUsage: (conversationId) => {
-      const conversation = agentRegistry().conversation(conversationId as never);
-      const generation = conversation?.generations.at(-1);
-      if (!conversation || !generation || (conversation.engine !== "claude" && conversation.engine !== "codex")) return null;
-      const model = generation.launchProfile?.model ?? null;
-      const facts = readOrchestratorTranscriptFacts(generation.path, null);
-      const policy = contextWindowPolicyFor(conversation.engine, model, facts);
-      const reading = contextReading({ policy, facts });
-      return { engine: conversation.engine, model, tokens: reading.tokens, windowTokens: reading.limit, estimated: reading.estimated };
-    },
+    seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);
       const generation = conversation?.generations.at(-1);
