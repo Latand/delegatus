@@ -37,7 +37,9 @@ const { POST: observerPOST } = await import("@/app/api/observer/mcp/route");
 const { viewerMcpBindings, viewerMcpToolPolicy, productionDomainDependencies } = await import("../bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES } = await import("../server");
 const { withWorkspaceMcpFence } = await import("../workspaceFence");
-const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
+const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
+const unregister = registerPipelineTick(async () => {});
+const { AgentRegistry, setAgentRegistryForTests, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { buildPipeline } = await import("@/lib/pipelines/store");
 const { loadTasks } = await import("@/lib/tasks/store");
 const { connectThroughOAuth } = await import("@/lib/oauth/oauthFlow.fixture");
@@ -80,6 +82,7 @@ let patched: Array<{ memberId?: string; id: string; action: unknown; actor: unkn
 const cookies = new Map<string, string>();
 
 afterAll(() => {
+  unregister();
   for (const key of Object.keys(process.env)) if (!(key in restoreEnv)) delete process.env[key];
   Object.assign(process.env, restoreEnv);
   fs.rmSync(sandbox, { recursive: true, force: true });
@@ -393,12 +396,22 @@ describe("the project action grant", () => {
 
   test("the shared delivery handler sends to the designated seat and stamps the member's authorship", async () => {
     const { access } = await connect(member, ACT);
+    const registry = new AgentRegistry(path.join(sandbox, "registry.json"));
+    setAgentRegistryForTests(registry);
+    const spawn = registry.beginSpawnRequest({ engine: "codex", cwd: sandbox, explicitProject: ALPHA,
+      conversationId: "conversation_seat_alpha", launchProfile: { cwd: sandbox, title: "Relay fixture", role: "worker" } });
+    if (spawn.kind !== "created") throw new Error("could not create the fixture seat");
+    registry.completeSpawn(spawn.receipt.launchId, {
+      key: { engine: "codex", sessionId: "seat_alpha" }, artifactPath: path.join(sandbox, "seat.jsonl"), cwd: sandbox,
+      accountId: null, status: "starting", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn",
+    });
     const sent: string[] = [];
     setConversationHostDependenciesForTests({
       completedFileScan: async () => ({ snapshot: { files: [] } }) as never,
       recordOperatorRequest: () => null,
       priorSubmission: () => "unknown",
       enqueueStructuredMessage: async input => {
+        if (sent.length) store.removeWorkspaceMember(W_ALPHA, member.id);
         input.admissionGuard?.();
         sent.push(input.clientMessageId!);
         return { ok: true, structured: true, outcome: "queued", target: null, operationId: "queued-message" } as never;
@@ -407,6 +420,7 @@ describe("the project action grant", () => {
     });
     const args = { project: ALPHA, text: "Check the queue" };
     expect(await call(access, "send_message_to_orchestrator", args)).toMatchObject({ ok: true, outcome: "queued" });
+    expect(await call(access, "send_message_to_orchestrator", args)).toMatchObject({ ok: false });
     expect(sent).toHaveLength(1);
     expect(store.messageAuthors(sent).get(sent[0]!)).toEqual({ memberId: member.id, conversationId: "conversation_seat_alpha" });
     expect(JSON.stringify(mutations())).not.toContain(args.text);
@@ -467,7 +481,12 @@ describe("the project action grant", () => {
     }
     expect(patched).toEqual([]);
     expect(loadTasks().find(task => task.id === taskId)?.text).toBe("Foreign card");
+    const { workspaceScope } = await import("@/lib/team/workspaceAccess");
+    const { replaceConversationCatalog } = await import("@/lib/scanner/conversationCatalog");
+    replaceConversationCatalog([{ path: "unassigned.jsonl", root: "codex-sessions", name: "unassigned", project: "repo-unassigned",
+      title: "unassigned", firstPrompt: "", engine: "codex", kind: "session", fmt: "codex", mtime: 0, size: 0 }]);
     store.putWorkspaceMember(W_ALPHA, member.id, "manager", owner.id, AT);
+    expect(workspaceScope(store, member.id).access("repo-unassigned")).toBe("manager");
     expect(await call(access, "rotate_orchestrator", { project: "repo-unassigned" })).toMatchObject({ ok: false, code: "workspace_forbidden" });
   });
 

@@ -57,7 +57,6 @@ export type ActionName = keyof typeof ACTIONS;
 export function isAction(name: string): name is ActionName { return Object.hasOwn(ACTIONS, name); }
 
 export interface ActionPorts {
-  send: typeof import("@/app/api/conversation-host/handlers").conversationHostPOST;
   rotate: typeof import("@/lib/orchestrator/seatCommand").executeOrchestratorRotation;
 }
 
@@ -82,7 +81,7 @@ export async function callAction(name: ActionName, args: Record<string, unknown>
   let result: Record<string, unknown>;
   switch (name) {
     case "send_message_to_orchestrator": {
-      const send = ports?.send ?? (await import("@/app/api/conversation-host/handlers")).conversationHostPOST;
+      const { conversationHostPOST } = await import("@/app/api/conversation-host/handlers");
       authorize();
       // Same in-process delivery as the voice companion. The relay recovers
       // the original recipient before choosing the current seat.
@@ -90,7 +89,7 @@ export async function callAction(name: ActionName, args: Record<string, unknown>
         method: "POST", headers: { host: "localhost", "content-type": "application/json" },
         body: JSON.stringify({ orchestratorRelayProject: target, text: args.text, clientMessageId: key, policy: "steer-or-queue" }),
       });
-      const response = await send(request, { actor: member, assertAuthority: authorize });
+      const response = await conversationHostPOST(request, { actor: member, assertAuthority: authorize });
       const body = await response.json() as Record<string, unknown>;
       result = { ok: response.ok && body.ok !== false, code: body.code, outcome: body.outcome, operationId: body.operationId };
       break;

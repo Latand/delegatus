@@ -49,6 +49,7 @@ import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
 import { noteConversationImages } from "@/lib/runtime/imageProjects";
 import { admitConversationMember } from "@/lib/team/authorship";
 import { recordedLegatusDelivery, type PrototypeRoundRef } from "@/lib/prototypeReview/legatusDelivery";
+import { currentSeat } from "@/lib/orchestrator/seatChannel";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 interface SendResponse {
@@ -258,6 +259,14 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     }
     relay = admitted;
     if (assertAuthority) {
+      const check = assertAuthority;
+      const project = body.orchestratorRelayProject;
+      assertAuthority = () => {
+        check();
+        if (!admitted.operationId && currentSeat(project)?.conversationId !== admitted.recipient) {
+          throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused");
+        }
+      };
       try { assertAuthority(); }
       catch { return NextResponse.json({ error: "relay authority changed", admission: "refused" }, { status: 403 }); }
     }
@@ -569,7 +578,11 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     return reason ? { reason } : {};
   };
   const deliveryGuard = legatus?.guard ?? relay?.admissionGuard;
-  const admissionGuard = assertAuthority ? () => { assertAuthority(); deliveryGuard?.(); } : deliveryGuard;
+  const admissionGuard = assertAuthority ? () => {
+    try { assertAuthority(); }
+    catch { throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused"); }
+    deliveryGuard?.();
+  } : deliveryGuard;
   try { admissionGuard?.(); }
   catch {
     await releaseAttachments("refused");

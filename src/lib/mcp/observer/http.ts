@@ -269,7 +269,7 @@ function registerActions(server: McpServer, call: ManagedCall, tokenHash: string
   for (const name of Object.keys(ACTIONS) as ActionName[]) {
     const tool = ACTIONS[name];
     server.registerTool(name, { description: tool.description, inputSchema: tool.input, annotations: { readOnlyHint: false } },
-      async (input) => {
+      async (input: unknown) => {
         const args = input as Record<string, unknown>;
         let result: Record<string, unknown>;
         let failed = false;
@@ -307,7 +307,8 @@ export async function handleObserverMcpRequest(request: Request): Promise<Respon
     return typeof params?.name === "string" ? [{ name: params.name, args: params.arguments ?? {} }] : [];
   });
   const denied = (code: string) => {
-    for (const { name, args } of tools) if (isAction(name)) actionAudit(call, name, args, "refused", code);
+    // Bound audit writes for oversized batches refused before dispatch.
+    for (const { name, args } of tools.slice(0, perMinute)) if (isAction(name)) actionAudit(call, name, args, "refused", code);
   };
 
   /* Calls a minute per access token, counted in the team store, so a restart
