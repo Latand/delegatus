@@ -141,3 +141,53 @@ test("the verified Legatus service launch keeps its member binding and fences bo
   expect(escaped).toMatchObject({ status: 403, body: { code: "workspace_forbidden" } });
   expect(escaped.profile).toBeUndefined();
 });
+
+test("a team member's named account is refused past the operator's reserve; the owner's own choice passes it", async () => {
+  const { BINDINGS_SOURCE } = await import("@/lib/accounts/accountsStore");
+  const { seedAccountSource, clearAccountFixture } = await import("@/lib/accounts/accountsStoreFixture");
+  const { ProjectAccountRefusedError } = await import("@/lib/accounts/manager");
+  const { MEMBER_COOKIE, mintSession } = await import("@/lib/team/sessions");
+  const project = projectForCwd(cwd)!;
+  const reserved = "claude-reserved";
+  seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [{ engine: "claude", accountId: reserved, project, createdAt: AT }] });
+  const account = { engine: "claude" as const, accountId: reserved, kind: "managed" as const,
+    home: path.join(sandbox, "claude"), transcriptRoot: path.join(sandbox, "claude", "sessions"), env: { NODE_ENV: "test" as const } };
+  const exemptions: (boolean | undefined)[] = [];
+  const named = async (person: Member, clientAttemptId: string) => {
+    const session = mintSession(store, person.id, "passkey", { surface: "desktop", browser: "chrome" });
+    const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
+      headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json",
+        cookie: `${MEMBER_COOKIE}=${session.value}` },
+      body: JSON.stringify({ clientAttemptId, title: "Named account", engine: "claude", model: defaultModelFor("claude"), role: "builder",
+        cwd, prompt: "inspect", accountId: reserved }) });
+    const response = await executeSpawnRequest(request, {
+      registry: () => registry,
+      assertStructuredRuntime: () => {},
+      // The seam refuses a named account past the reserve unless the caller is exempt.
+      resolveHealthySpawnAccount: async (_engine, _requested, _project, _model, _tier, _ranking, options) => {
+        exemptions.push(options?.reserveExempt);
+        if (options?.reserveExempt) return account;
+        throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: null, allowedAccountIds: [reserved],
+          reserve: { accountIds: [reserved], reason: `${reserved} is at its 85% reserve ceiling` } }, "claude", project);
+      },
+      resolveSpawnAccount: () => account,
+      resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
+      runtimeHostClient: () => ({} as RuntimeHostClient),
+      defer: () => {},
+      storeImages: () => [],
+      spawnStructuredConversation: async () => { throw new Error("deferred launch is outside admission test"); },
+    } as SpawnCommandDependencies);
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    const refused = await named(member, "reserve-member");
+    expect(refused.status).toBe(409);
+    expect(String(refused.body.error)).toContain("reserve");
+    expect(registry.spawnReceiptForClientAttempt("reserve-member")).toBeFalsy();
+    const admitted = await named(owner, "reserve-owner");
+    expect(admitted.status).toBe(202);
+    expect(exemptions).toEqual([false, true]);
+  } finally {
+    clearAccountFixture(BINDINGS_SOURCE);
+  }
+});

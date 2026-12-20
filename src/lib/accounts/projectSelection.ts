@@ -1,4 +1,6 @@
-import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSelection";
+import { accountQuotaVerdict, selectHeadlessAccount, selectLeastUsedAccount, type AccountCapacityRanking, type HeadlessAccountSelection } from "./headlessSelection";
+import { ceilingBreach, effectiveCeiling, type CeilingBreach } from "./usageCeiling";
+import { accountReserveStatuses, type ReserveStatus } from "./accountReserve";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
@@ -112,10 +114,28 @@ import {
 export type ProjectAccountSelection =
   /** `accountId: null` means nothing constrained or preferred the choice, so the
       engine's own default account stands. */
-  | { kind: "available"; accountId: string | null }
+  | { kind: "available"; accountId: string | null; ceilingsIgnored?: true }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
-  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
+  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[]; reserve?: ReserveRefusal }
   | { kind: "unavailable"; allowedAccountIds: string[] };
+
+/** The operator's account reserve refused this work: which accounts it held
+    back and why, so the refusal (and the parked stage) names the reserve. */
+export interface ReserveRefusal {
+  accountIds: string[];
+  reason: string;
+}
+
+function reserveRefusal(statuses: readonly ReserveStatus[], allowedAccountIds: string[], resetsAt: number | null = null): Extract<ProjectAccountSelection, { kind: "exhausted" }> {
+  const lifts = statuses.flatMap(status => status.until === null ? [] : [status.until]);
+  const until = lifts.length ? Math.min(...lifts) : null;
+  return {
+    kind: "exhausted",
+    resetsAt: until === null ? resetsAt : resetsAt === null ? until : Math.min(until, resetsAt),
+    allowedAccountIds,
+    reserve: { accountIds: statuses.map(status => status.accountId), reason: statuses.map(status => status.reason).join("; ") },
+  };
+}
 
 export interface ProjectAccountSelectionInput {
   project: string | null;
@@ -169,6 +189,24 @@ export interface ProjectAccountSelectionInput {
       engine's launch default, exactly as it always did. */
   model?: string | null;
   now?: number;
+  /**
+   * The operator's reserve does not refuse `requestedId`: the operator named
+   * this account themselves (the launch draft's picker, a stage pin or runtime
+   * switch they set), or the check is continuity for work already running on
+   * it. Every other named account — an agent's stage pin or `accountId` — is
+   * refused past the reserve, with the reason.
+   */
+  reserveExempt?: boolean;
+  /** Reserve verdicts per account; omitted reads the installed reserves. */
+  reserves?: ReadonlyMap<string, ReserveStatus>;
+}
+
+/** The reserve verdicts a selection answers to: Claude and Codex only. */
+function reservesFor(input: Pick<ProjectAccountSelectionInput, "engine" | "accounts" | "observations" | "model" | "reserves" | "requestedId">, now: number): ReadonlyMap<string, ReserveStatus> {
+  if (input.reserves) return input.reserves;
+  if (input.engine !== "claude" && input.engine !== "codex") return new Map();
+  const ids = [...new Set([...input.accounts.map(account => account.id), ...(input.requestedId?.trim() ? [input.requestedId.trim()] : [])])];
+  return accountReserveStatuses(input.engine, ids, input.observations, now, input.model);
 }
 
 /**
@@ -197,6 +235,14 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   };
   const requestedGuard = requestedId && guarded(requestedId);
   if (requestedGuard) return { kind: "exhausted", ...requestedGuard, allowedAccountIds: [requestedId!] };
+  const now = input.now ?? Date.now();
+  const reserves = reservesFor(input, now);
+  /* A named account past the operator's reserve is refused with the reason,
+     unless the operator named it. Running work never reaches here. */
+  const requestedReserve = requestedId ? reserves.get(requestedId) : undefined;
+  if (requestedId && requestedReserve?.blocks && !input.reserveExempt) {
+    return reserveRefusal([requestedReserve], [requestedId]);
+  }
   if (requestedId && allowed !== null && !allowed.includes(requestedId)) {
     /* A control someone exercised is a capability, not a request the record
        gets to veto, so it resolves. The crossing is NOT reported back through
@@ -220,21 +266,62 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     : null;
   const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
+  const paid = (id: string) => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now);
+  /* The operator's reserve is a fence: an account past it leaves every step
+     below, the least-used one included. */
+  const reserved = new Map(candidates.flatMap(account => {
+    const status = reserves.get(account.id);
+    return status?.blocks && !(requestedId && input.reserveExempt) ? [[account.id, status] as const] : [];
+  }));
+  const open = candidates.filter(account => !reserved.has(account.id));
+  /* Weekly ceilings govern Claude and Codex only. */
+  const ceilinged = input.engine === "claude" || input.engine === "codex";
+  const ceilingOf = (id: string) => effectiveCeiling(input.bindings, input.project, input.engine, id);
+  /* Accounts over their ceiling leave the ordinary ranking. */
+  const observationOf = (id: string) => input.observations.find(item => item.accountId === id);
+  const over = new Set(!ceilinged ? [] : permitted
+    .filter(account => !unavailable.has(account.id)
+      && ceilingBreach(observationOf(account.id), ceilingOf(account.id), now, input.model))
+    .map(account => account.id));
+  /* A recovery target over its ceiling gives way while another is under; one
+     the capacity rules already refuse keeps that answer, reset included. */
+  if (requestedId && over.has(requestedId)
+    && accountQuotaVerdict([...input.observations], requestedId, now, input.model).capacity !== "exhausted"
+    && permitted.some(account => account.id !== requestedId
+    && !unavailable.has(account.id) && !over.has(account.id) && !reserves.get(account.id)?.blocks
+    && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], account.id, now, input.model).capacity))) {
+    return { kind: "unavailable", allowedAccountIds: allowed ?? permitted.map(account => account.id) };
+  }
   const selected = selectHeadlessAccount(
-    candidates,
+    open.filter(account => !over.has(account.id)),
     [...input.observations],
     preferred,
     [...(input.excludedIds ?? [])],
-    input.now,
+    now,
     input.model,
-    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    paid,
     input.ranking,
     requestedId ? undefined : fallbackIds,
+    ceilinged ? ceilingOf : undefined,
   );
   if (selected.kind === "available") return selected;
+  /* Every allowed account is over its ceiling or spent: ceilings are ignored
+     and the least used one takes the work, so a launch never waits on them. */
+  let outcome: HeadlessAccountSelection = selected;
+  if (over.size) {
+    const leastUsed = input.ranking ? null
+      : selectLeastUsedAccount(open, [...input.observations], preferred, [...(input.excludedIds ?? [])], now, input.model, paid);
+    if (leastUsed) return { kind: "available", accountId: leastUsed, ceilingsIgnored: true };
+    /* Nothing is left to take: the refusal is today's, read without ceilings. */
+    outcome = selectHeadlessAccount(open, [...input.observations], preferred, [...(input.excludedIds ?? [])], now, input.model, paid,
+      input.ranking, requestedId ? undefined : fallbackIds);
+    if (outcome.kind === "available") return input.ranking ? outcome : { ...outcome, ceilingsIgnored: true };
+  }
   const consulted = requestedId ? [requestedId] : allowed ?? permitted.map((account) => account.id);
-  return selected.kind === "exhausted"
-    ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted }
+  /* Only the reserve held the remaining accounts back: park with its reason. */
+  if (reserved.size) return reserveRefusal([...reserved.values()], consulted, outcome.kind === "exhausted" ? outcome.resetsAt : null);
+  return outcome.kind === "exhausted"
+    ? { kind: "exhausted", resetsAt: outcome.resetsAt, allowedAccountIds: consulted }
     : { kind: "unavailable", allowedAccountIds: consulted };
 }
 
@@ -267,6 +354,8 @@ export interface AutomaticAccountTargetInput {
       engine's launch default, exactly as it always did. */
   model?: string | null;
   now?: number;
+  /** Reserve verdicts per account; omitted reads the installed reserves. */
+  reserves?: ReadonlyMap<string, ReserveStatus>;
 }
 
 export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput): ProjectAccountSelection {
@@ -275,6 +364,14 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   const blocked = accountCreditGuardBlock(input.engine, targetId, input.observations.find(item => item.accountId === targetId)?.limits);
   const guarded = blocked && !turboCreditExemptFor(input.project, targetId, input.now) ? blocked : null;
   if (guarded) return { kind: "exhausted", ...guarded, allowedAccountIds: allowed ?? [targetId] };
+  /* An automatic move onto an account past the operator's reserve parks this
+     work with the reason, bound project or not. */
+  const now = input.now ?? Date.now();
+  // The target and its alternatives must use the same reserve snapshot.
+  const reserves = input.reserves ?? accountReserveStatuses(input.engine,
+    [...new Set([targetId, ...allowed ?? []])], input.observations, now, input.model);
+  const targetReserve = reserves.get(targetId);
+  if (targetReserve?.blocks) return reserveRefusal([targetReserve], allowed ?? [targetId]);
   if (allowed === null) {
     /* An unbound migration already names its target. Preserve its historical
        admission; the reset-aware ranking applies when choosing a new account. */
@@ -283,9 +380,17 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   if (!allowed.includes(targetId)) {
     return { kind: "not_allowed", accountId: targetId, allowedAccountIds: allowed };
   }
+  /* A target over its weekly ceiling parks only while another allowed account
+     is under its own; when all are over, the move goes ahead as capacity says. */
+  const ceilingOf = (id: string) => effectiveCeiling(input.bindings, input.project, input.engine, id);
+  const overCeiling = (id: string) => ceilingBreach(input.observations.find(item => item.accountId === id), ceilingOf(id), now, input.model);
+  if (overCeiling(targetId) && allowed.some(id => id !== targetId && !reserves.get(id)?.blocks && !overCeiling(id)
+    && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], id, now, input.model).capacity))) {
+    return { kind: "unavailable", allowedAccountIds: allowed };
+  }
   const fallbackIds = fallbackAccountIdsForProject(input.project, input.engine, input.bindings);
   if (fallbackIds.includes(targetId)) {
-    const primary = selectProjectAccount({ ...input,
+    const primary = selectProjectAccount({ ...input, now, reserves,
       accounts: allowed.filter(id => !fallbackIds.includes(id)).map(id => ({ id, authPresent: true })) });
     if (primary.kind === "available") return { kind: "unavailable", allowedAccountIds: allowed };
   }
@@ -324,6 +429,40 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  */
 export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
   if (allowedAccountIdsForProject(input.project, input.engine, input.bindings) === null) return false;
+  /* Placement is continuity for work already running there, so the operator's
+     reserve (which fences new launches only) does not move it. */
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
-    requestedId: input.accountId, requireCapacity: true }).kind === "available";
+    requestedId: input.accountId, requireCapacity: true, reserveExempt: true }).kind === "available";
+}
+
+/** One account over its weekly ceiling, as the views show it. */
+export interface OverCeilingAccount extends CeilingBreach { accountId: string }
+
+/**
+ * The ceiling facts of one project and engine for the panel and the MCP
+ * answers: each permitted account's effective ceiling, the ones over it on
+ * their latest reading, and whether the pick ignores ceilings because all are.
+ */
+export function projectCeilingView(input: {
+  project: string | null;
+  engine: BindingEngine;
+  accounts: readonly { id: string; authPresent: boolean }[];
+  observations: readonly DurableQuotaObservation[];
+  bindings: readonly AccountProjectBinding[];
+  model?: string | null;
+  now?: number;
+  ceilingsIgnored: boolean;
+}): { ceilings: Record<string, number>; overCeiling: OverCeilingAccount[]; ceilingsIgnored: boolean } {
+  const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
+  const now = input.now ?? Date.now();
+  const permitted = allowed === null ? [...input.accounts] : input.accounts.filter(account => allowed.includes(account.id));
+  const ceilings: Record<string, number> = {};
+  const overCeiling: OverCeilingAccount[] = [];
+  for (const account of permitted) {
+    const ceiling = effectiveCeiling(input.bindings, input.project, input.engine, account.id);
+    ceilings[account.id] = ceiling;
+    const breach = ceilingBreach(input.observations.find(item => item.accountId === account.id), ceiling, now, input.model);
+    if (breach) overCeiling.push({ accountId: account.id, ...breach });
+  }
+  return { ceilings, overCeiling, ceilingsIgnored: input.ceilingsIgnored };
 }

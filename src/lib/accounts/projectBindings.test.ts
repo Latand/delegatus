@@ -11,7 +11,9 @@ import {
   bindAccountToProject,
   projectAccountRefusalDetail,
   projectAllowsAccount,
+  forgetAccountProjectBindings,
   projectsForAccount,
+  setAccountProjectBinding,
   unbindAccountFromProject,
 } from "./projectBindings";
 import { withAccountMutationLockAsync } from "./accountMutation";
@@ -452,4 +454,94 @@ test("fallback binding persists, clears and defaults legacy rows to false", () =
   expect(bindAccountToProject("claude", RESERVED, ATLAS, undefined, false)).toMatchObject({ ok: true, changed: true, bindings: [{ fallback: false }] });
   expect(bindAccountToProject("claude", SHARED, ATLAS, undefined, true).ok).toBe(true);
   expect(accountProjectBindings().find(binding => binding.accountId === SHARED)?.fallback).toBe(true);
+});
+
+/* ── Per-project weekly ceilings and roles (the accounts panel's write) ─── */
+
+const CATALOG = [RESERVED, SHARED, "acct-third"];
+
+test("the first change on an unrestricted project binds the other accounts as primary and keeps their ceilings empty", () => {
+  const result = setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: 80 }, CATALOG, () => "2026-12-08T10:00:00.000Z");
+  expect(result.ok).toBe(true);
+  expect(allowedAccountIdsForProject(ATLAS, "claude")).toEqual([...CATALOG].sort());
+  const rows = accountProjectBindings().filter(binding => binding.project === ATLAS);
+  expect(rows.find(row => row.accountId === SHARED)).toMatchObject({ ceiling: 80, fallback: false });
+  expect(rows.filter(row => row.accountId !== SHARED).every(row => row.ceiling === undefined && row.fallback === false)).toBe(true);
+  // Another project and the other engine stay unrestricted.
+  expect(allowedAccountIdsForProject(BEACON, "claude")).toBeNull();
+  expect(allowedAccountIdsForProject(ATLAS, "codex")).toBeNull();
+});
+
+test("a ceiling round-trips, null clears it back to the default, and 100 is accepted", () => {
+  setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: 90 }, CATALOG);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)?.ceiling).toBe(90);
+  setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: 100 }, CATALOG);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)?.ceiling).toBe(100);
+  const cleared = setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: null }, CATALOG);
+  expect(cleared.ok).toBe(true);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)).not.toHaveProperty("ceiling");
+});
+
+test("a ceiling outside 1 to 100, a fraction or a string is refused and writes nothing", () => {
+  for (const ceiling of [0, 101, -5, 1.5, "95", Number.NaN]) {
+    expect(setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: ceiling as number }, CATALOG)).toMatchObject({ ok: false, code: "INVALID_CEILING" });
+  }
+  expect(setAccountProjectBinding("claude", SHARED, ATLAS, { role: "boss" as "primary" }, CATALOG)).toMatchObject({ ok: false, code: "INVALID_ROLE" });
+  expect(setAccountProjectBinding("gemini", SHARED, ATLAS, { ceiling: 50 }, CATALOG)).toMatchObject({ ok: false, code: "INVALID_ENGINE" });
+  expect(accountProjectBindings()).toEqual([]);
+});
+
+test("a role moves an account between primary and reserve, and off removes its row with its ceiling", () => {
+  setAccountProjectBinding("claude", SHARED, ATLAS, { role: "fallback", ceiling: 70 }, CATALOG);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)).toMatchObject({ fallback: true, ceiling: 70 });
+  setAccountProjectBinding("claude", SHARED, ATLAS, { role: "primary" }, CATALOG);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)).toMatchObject({ fallback: false, ceiling: 70 });
+  const off = setAccountProjectBinding("claude", SHARED, ATLAS, { role: "off" }, CATALOG);
+  expect(off.ok).toBe(true);
+  expect(allowedAccountIdsForProject(ATLAS, "claude")).toEqual([RESERVED, "acct-third"]);
+  // Back on, the ceiling is gone with the row.
+  setAccountProjectBinding("claude", SHARED, ATLAS, { role: "primary" }, CATALOG);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)).not.toHaveProperty("ceiling");
+});
+
+test("the last allowed account cannot be switched off, bound or not", () => {
+  expect(setAccountProjectBinding("claude", RESERVED, ATLAS, { role: "off" }, [RESERVED])).toMatchObject({ ok: false, code: "LAST_ACCOUNT" });
+  expect(accountProjectBindings()).toEqual([]);
+  bindAccountToProject("claude", RESERVED, ATLAS);
+  expect(setAccountProjectBinding("claude", RESERVED, ATLAS, { role: "off" }, CATALOG)).toMatchObject({ ok: false, code: "LAST_ACCOUNT" });
+  expect(allowedAccountIdsForProject(ATLAS, "claude")).toEqual([RESERVED]);
+});
+
+test("the agent-side writes keep a ceiling: set-fallback leaves it, remove drops it, and a forgotten account takes its rows", () => {
+  setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: 60 }, CATALOG);
+  expect(bindAccountToProject("claude", SHARED, ATLAS, undefined, true, true)).toMatchObject({ ok: true });
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)).toMatchObject({ fallback: true, ceiling: 60 });
+  expect(bindAccountToProject("claude", SHARED, ATLAS)).toMatchObject({ ok: true, changed: false });
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)?.ceiling).toBe(60);
+  unbindAccountFromProject("claude", SHARED, ATLAS);
+  expect(accountProjectBindings().find(row => row.accountId === SHARED)).toBeUndefined();
+  setAccountProjectBinding("claude", RESERVED, BEACON, { ceiling: 50 }, CATALOG);
+  expect(forgetAccountProjectBindings("claude", RESERVED)).toBeGreaterThan(0);
+  expect(accountProjectBindings().some(row => row.accountId === RESERVED)).toBe(false);
+});
+
+test("a record holding a ceiling this release cannot read is refused whole, never read as unbound", () => {
+  damage(JSON.stringify({ schemaVersion: 1, bindings: [{ engine: "claude", accountId: SHARED, project: ATLAS, createdAt: "2026-12-08T10:00:00.000Z", ceiling: 150 }] }));
+  expect(() => accountProjectBindings()).toThrow(AccountProjectBindingsUnreadableError);
+  expect(setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: 50 }, CATALOG)).toMatchObject({ ok: false, code: "RECORD_UNREADABLE" });
+});
+
+test.skipIf(!REFUSABLE_UID)("a set that cannot be written is refused and leaves no partial pool", async () => {
+  fs.mkdirSync(STATE, { recursive: true });
+  await withAccountMutationLockAsync(async () => {
+    fs.chmodSync(STATE, 0o500);
+    try {
+      const result = setAccountProjectBinding("claude", SHARED, ATLAS, { ceiling: 80 }, CATALOG);
+      expect(result.ok).toBe(false);
+      expect(fs.existsSync(RECORD)).toBe(false);
+    } finally {
+      fs.chmodSync(STATE, 0o700);
+    }
+  });
+  expect(allowedAccountIdsForProject(ATLAS, "claude")).toBeNull();
 });

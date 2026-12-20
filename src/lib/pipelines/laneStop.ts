@@ -25,8 +25,8 @@ const STOP_PHRASES: ReadonlyArray<readonly [LaneStopKind, RegExp]> = [
   ["commit", /committing the passed stage|stage \S+ created a commit/i],
   /* The engine's publication park (`publicationParkDetail`). */
   ["publish", /publishing the passed stage/i],
-  /* `projectBindings.ts`: an exhausted or empty binding. */
-  ["capacity", /no allowed \S+ account (has capacity|is available)/i],
+  /* `projectBindings.ts`: an exhausted or empty binding, or the operator's account reserve. */
+  ["capacity", /no allowed \S+ account (has capacity|is available|has room under the operator's reserve)/i],
   ["auth", /requires authentication|authentication check failed/i],
   /* A lost or cut stage host, a spawn that never recovered. */
   ["transport", /stage host was lost|spawn recovery|transport|interrupted by a Delegatus restart/i],

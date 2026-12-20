@@ -82,7 +82,9 @@ export type ProjectSpawnResolution =
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
   /** Every account the project permits has a fresh zero-capacity sample. The
       caller reports and parks; an account outside the set is not a fallback. */
-  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
+  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[];
+    /** The operator's account reserve held these accounts back (`accountReserve.ts`). */
+    reserve?: { accountIds: string[]; reason: string } }
   | { kind: "unavailable"; allowedAccountIds: string[] };
 
 export type ProjectSpawnRequest = {
@@ -92,6 +94,12 @@ export type ProjectSpawnRequest = {
   requestedId?: string | null;
   /** Automatically selected recovery target: require current capacity without substituting another account. */
   requireCapacity?: boolean;
+  /**
+   * The operator's account reserve does not refuse `requestedId`: the operator
+   * named that account themselves, or the check is continuity for work that
+   * already runs on it. Every other named account is refused past the reserve.
+   */
+  reserveExempt?: boolean;
   /** Use subscription capacity for an automatic seat replacement. */
   ranking?: "seat-recovery";
   /**

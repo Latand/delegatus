@@ -1359,6 +1359,23 @@ test("an opened row keeps a credit reading time that differs from the limits' by
   } finally { setSystemTime(); }
 });
 
+test("an opened row keeps what spending credits does directly under the credits switch, ahead of the reserve controls", async () => {
+  setLocale("en");
+  setSystemTime(new Date("2026-11-05T09:00:00Z"));
+  try {
+    const observed = "2026-11-05T08:00:00Z";
+    const account = { ...managedAcc, spendCredits: true, paidCredits: { balance: "100", checkedAt: observed },
+      limits: { freshness: "fresh" as const, session: null, weekly: { usedPercent: 99, resetsAt: null, windowMinutes: 10_080, observedAt: Date.parse(observed) / 1000 }, checkedAt: observed } };
+    const view = await mount(state(login({ phase: "authenticated" }), { engine: "codex", accounts: [account] }));
+    mounted.push(view);
+    openRow(view.host, account.id);
+    const lines = [...view.host.querySelectorAll("[data-account-spend-credits], [data-account-credits-note], [data-account-reserve-controls]")];
+    expect(lines.map((line) => line.hasAttribute("data-account-spend-credits") ? "switch" : line.hasAttribute("data-account-credits-note") ? "note" : "reserve"))
+      .toEqual(["switch", "note", "reserve"]);
+    expect(lines[1]!.textContent).toBe(translate("en", "accounts.spendCreditsOnShort"));
+  } finally { setSystemTime(); }
+});
+
 test("an opened row with a stale reading says when it was read once, on the Refresh line; the closed row keeps its note", async () => {
   const observedAt = Date.parse("2020-01-01T09:00:00.000Z") / 1000;
   const view = await mount(state(login({ phase: "authenticated" }), {
@@ -1475,4 +1492,261 @@ test("the sparkline places the week on the popover's axis and reads an over-pace
   expect(sparklineGeometry({ ...series(50), resetsAt: null })).toBeNull();
   expect(sparklineGeometry({ ...series(50), windowUnreported: true })).toBeNull();
   expect(sparklineGeometry({ ...series(50), samples: [{ t: start, remaining: 100 }] })).toBeNull();
+});
+
+/* ── Per-project roles and weekly ceilings in the open row ────────────── */
+
+const projectAccounts = ["acc-a", "acc-b"].map((id) => ({ id, label: id.toUpperCase(), kind: "managed" as const, authPresent: true, authHealth: "authenticated" as const, loginPending: false, loginState: "authenticated" as const, deviceAuth: null, login: null }));
+const projectBase = (over: Partial<ProjectAccountContext> = {}): ProjectAccountContext => ({
+  project: "project-fixture", restricted: false, allowed: [], carrying: [], outsidePool: [], ...over,
+});
+/** A select's change, as React hears it: the DOM's own change event. The
+    test DOM's select hides React's props key from enumeration, so the handler
+    is reached the way a browser reaches it. */
+const choose = (select: HTMLSelectElement, value: string) => {
+  flushSync(() => {
+    select.value = value;
+    select.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event);
+  });
+};
+const optionTexts = (select: Element) => [...select.querySelectorAll("option")].map((option) => option.textContent);
+
+test.each(["en", "uk"] as const)("an open row in a project panel offers the role and the weekly ceiling, with their own words in %s", async (locale) => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase());
+    mounted.push(view);
+    // Closed rows carry neither line.
+    expect(view.host.querySelector("[data-project-account-lines]")).toBeNull();
+    openRow(view.host, "acc-a");
+    const row = view.host.querySelector('[data-account-row="acc-a"]')!;
+    expect(row.querySelector("[data-project-account-lines]")).not.toBeNull();
+    expect(view.host.querySelector('[data-account-row="acc-b"] [data-project-account-lines]')).toBeNull();
+    const role = row.querySelector<HTMLSelectElement>('[data-project-account-role="acc-a"]')!;
+    const ceiling = row.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!;
+    expect(optionTexts(role)).toEqual(["rolePrimary", "roleFallback", "roleOff"].map((key) => translate(locale, `projectAccounts.${key}` as "projectAccounts.rolePrimary")));
+    expect(optionTexts(ceiling)).toHaveLength(6);
+    expect(optionTexts(ceiling)[0]).toBe(translate(locale, "projectAccounts.ceilingDefault"));
+    expect(optionTexts(ceiling)).toContain(translate(locale, "projectAccounts.ceilingNone"));
+    expect(role.value).toBe("primary");
+    expect(ceiling.value).toBe("default");
+    expect(row.textContent).toContain(translate(locale, "projectAccounts.role"));
+    expect(row.textContent).toContain(translate(locale, "projectAccounts.ceiling"));
+  } finally { setLocale(previous); }
+});
+
+test("the install-wide panel has no project, so its rows carry neither line", async () => {
+  const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "footer");
+  mounted.push(view);
+  openRow(view.host, "acc-a");
+  expect(view.host.querySelector("[data-project-account-lines]")).toBeNull();
+});
+
+test("choosing a ceiling or a role posts one set, and the default choice writes null", async () => {
+  const posts: unknown[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    posts.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  let changed = 0;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex" }), "header",
+      projectBase({ storedCeilings: { "acc-a": 90 }, onChanged: () => { changed += 1; } }));
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    const ceiling = view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!;
+    expect(ceiling.value).toBe("90");
+    choose(ceiling, "default");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-project-account-role="acc-a"]')!, "fallback");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!, "100");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(posts).toEqual([
+      { method: "POST", body: { action: "set", project: "project-fixture", engine: "codex", accountId: "acc-a", ceiling: null } },
+      { method: "POST", body: { action: "set", project: "project-fixture", engine: "codex", accountId: "acc-a", role: "fallback" } },
+      { method: "POST", body: { action: "set", project: "project-fixture", engine: "codex", accountId: "acc-a", ceiling: 100 } },
+    ]);
+    expect(changed).toBe(3);
+  } finally { globalThis.fetch = saved; }
+});
+
+test("a ceiling the list does not offer shows as one extra choice, and an account that is off cannot take a ceiling", async () => {
+  const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header",
+    projectBase({ restricted: true, allowed: [{ accountId: "acc-a", label: "A" }], storedCeilings: { "acc-a": 85 } }));
+  mounted.push(view);
+  openRow(view.host, "acc-a");
+  const ceiling = view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!;
+  expect(ceiling.querySelectorAll("option")).toHaveLength(7);
+  expect(ceiling.value).toBe("85");
+  openRow(view.host, "acc-b");
+  const off = view.host.querySelector<HTMLSelectElement>('[data-project-account-role="acc-b"]')!;
+  expect(off.value).toBe("off");
+  expect(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-b"]')!.disabled).toBe(true);
+});
+
+test("«Не брати» is disabled with its reason on the last allowed account", async () => {
+  const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header",
+    projectBase({ restricted: true, allowed: [{ accountId: "acc-a", label: "A" }] }));
+  mounted.push(view);
+  openRow(view.host, "acc-a");
+  const role = view.host.querySelector<HTMLSelectElement>('[data-project-account-role="acc-a"]')!;
+  expect(role.querySelector<HTMLOptionElement>('option[value="off"]')!.disabled).toBe(true);
+  expect(view.host.querySelector("[data-project-account-last]")?.textContent).toBe(translate(getLocale(), "projectAccounts.lastAllowed"));
+  // The unrestricted pool of one account reads the same.
+  const single = await mount(state(login(), { accounts: [projectAccounts[0]!], active: "acc-a" }), "header", projectBase());
+  mounted.push(single);
+  openRow(single.host, "acc-a");
+  expect(single.host.querySelector<HTMLOptionElement>('[data-project-account-role="acc-a"] option[value="off"]')!.disabled).toBe(true);
+});
+
+test("a refused save shows an alert and returns the choice to what is on record", async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ message: "the binding could not be written" }), { status: 500, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase());
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    choose(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!, "50");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(view.host.querySelector('[data-project-account-failed][role="alert"]')?.textContent).toBe(translate(getLocale(), "projectAccounts.saveFailed"));
+    expect(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!.value).toBe("default");
+  } finally { globalThis.fetch = saved; }
+});
+
+test.each(["en", "uk"] as const)("a reading at the ceiling is said once on the row and again in the dot's popover in %s", async (locale) => {
+  const previous = getLocale();
+  const now = 1_800_000_000;
+  setSystemTime(new Date(now * 1000));
+  setLocale(locale);
+  try {
+    const resetsAt = now + 2 * 86_400;
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase({
+      nextChosenAccountId: "acc-b", ceilingsIgnored: true,
+      overCeiling: [{ accountId: "acc-a", window: "weekly", usedPercent: 96, ceiling: 95, resetsAt }, { accountId: "acc-b", window: "weekly", usedPercent: 95, ceiling: 95, resetsAt: null }],
+    }));
+    mounted.push(view);
+    const words = (key: "projectAccounts.ceilingReached" | "projectAccounts.ceilingReachedNoReset", params: Record<string, string | number>) => translate(locale, key, params);
+    const note = (id: string) => view.host.querySelector(`[data-account-row="${id}"] [data-account-note="ceiling"]`)?.textContent;
+    expect(note("acc-a")).toBe(words("projectAccounts.ceilingReached", { ceiling: 95, used: 96, time: formatResetClock(resetsAt, now) }));
+    expect(note("acc-b")).toBe(words("projectAccounts.ceilingReachedNoReset", { ceiling: 95, used: 95 }));
+    // The next row's popover also says that every account is at its ceiling.
+    flushSync(() => { (view.host.querySelector('[data-account-row="acc-b"] [data-account-status]') as HTMLButtonElement).click(); });
+    const popover = document.body.querySelector('[data-account-status-popover="acc-b"]')!.textContent!;
+    expect(popover).toContain(translate(locale, "projectAccounts.allOver"));
+    expect(popover).toContain(words("projectAccounts.ceilingReachedNoReset", { ceiling: 95, used: 95 }));
+  } finally { setLocale(previous); }
+});
+
+/* ── The operator's account reserve on the row ─────────────────────────── */
+
+test.each(["en", "uk"] as const)("the row shows the reserve with today's spend against the pace, and an amber dot whose popover says when it holds new work in %s", async (locale) => {
+  const previous = getLocale();
+  const now = 1_800_000_000;
+  setSystemTime(new Date(now * 1000));
+  setLocale(locale);
+  try {
+    const until = now + 6 * 3_600;
+    const accounts = [
+      { ...projectAccounts[0]!, reserve: { shape: "pace" as const, percent: 5, daytime: null, active: true, usedPercent: 63, resetsAt: now + 4 * 86_400, pacePerDay: 7.9, todaySpend: 8.1, blocks: true, until } },
+      { ...projectAccounts[1]!, reserve: { shape: "ceiling" as const, percent: 85, daytime: { start: 8, end: 23 }, active: false, usedPercent: 88, resetsAt: now + 86_400, pacePerDay: null, todaySpend: null, blocks: false, until: null } },
+    ];
+    const view = await mount(state(login(), { accounts, active: "acc-a", engine: "codex" }), "header");
+    mounted.push(view);
+    const line = (id: string) => view.host.querySelector(`[data-account-reserve="${id}"]`)!;
+    const words = (key: Parameters<typeof translate>[1], params: Record<string, string | number> = {}) => translate(locale, key, params);
+    const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+    const decimal = locale === "uk" ? "," : ".";
+    const holding = words("accounts.reserve.holdingUntil", { time: formatResetClock(until, now) });
+    // Two facts at most: the setting, and today's spend against the pace in the locale's decimals. The hold is not on the line.
+    expect(line("acc-a").getAttribute("data-account-reserve-blocks")).toBe("true");
+    expect(line("acc-a").textContent).toBe([words("accounts.reserve.paceLine", { percent: 5 }), words("accounts.reserve.today", { spend: `8${decimal}1`, pace: `7${decimal}9` })].join(" · "));
+    expect(line("acc-a").textContent).not.toContain(holding);
+    expect(line("acc-a").className).toContain("text-muted");
+    // The hours join the setting in one clause, the range held together by word joiners.
+    expect(line("acc-b").getAttribute("data-account-reserve-blocks")).toBeNull();
+    expect(line("acc-b").textContent).toBe(words("accounts.reserve.ceilingLineNights", { percent: 85, range: "08:00\u2060–\u206023:00" }));
+    // Status as a dot: amber while the reserve holds, the hold on its own popover line, no pill.
+    const dot = (id: string) => view.host.querySelector<HTMLButtonElement>(`[data-account-row="${id}"] [data-account-status]`)!;
+    expect(dot("acc-a").getAttribute("data-account-status-tone")).toBe("warning");
+    expect(dot("acc-a").getAttribute("aria-label")).toContain(holding);
+    expect(dot("acc-b").getAttribute("data-account-status-tone")).not.toBe("warning");
+    flushSync(() => { dot("acc-a").click(); });
+    const popover = document.body.querySelector('[data-account-status-popover="acc-a"]')!;
+    expect(popover.querySelector("[data-account-status-hold]")?.textContent).toBe(capital(holding));
+    expect(popover.textContent).not.toContain(words("accounts.reserve.label"));
+    // An open row's selects say the setting and its hours, so the line keeps only the pace.
+    openRow(view.host, "acc-a");
+    expect(line("acc-a").textContent).toBe(capital(words("accounts.reserve.today", { spend: `8${decimal}1`, pace: `7${decimal}9` })));
+    openRow(view.host, "acc-b");
+    expect(view.host.querySelector('[data-account-reserve="acc-b"]')).toBeNull();
+  } finally { setLocale(previous); }
+});
+
+test("the open row sets the reserve and its hours through the operator route, and says running turns continue", async () => {
+  const patches: unknown[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    patches.push({ url: String(_input), method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  let reads = 0;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex", refresh: async () => { reads += 1; return true; } }), "header");
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    const select = view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!;
+    expect(select.value).toBe("none");
+    // The hours control and the running-turns line appear only once there is a reserve to apply.
+    expect(view.host.querySelector('[data-account-reserve-daytime="acc-a"]')).toBeNull();
+    expect(view.host.querySelector('[data-account-reserve-scope]')).toBeNull();
+    choose(select, "ceiling:85");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(view.host.querySelector('[data-account-reserve-scope]')?.textContent).toBe(translate(getLocale(), "accounts.reserve.scope"));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-daytime="acc-a"]')!, "8-23");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "none");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(patches).toEqual([
+      { url: "/api/accounts/reserve", method: "PATCH", body: { engine: "codex", accountId: "acc-a", reserve: { shape: "ceiling", percent: 85, daytime: null } } },
+      { url: "/api/accounts/reserve", method: "PATCH", body: { engine: "codex", accountId: "acc-a", reserve: { shape: "ceiling", percent: 85, daytime: { start: 8, end: 23 } } } },
+      { url: "/api/accounts/reserve", method: "PATCH", body: { engine: "codex", accountId: "acc-a", reserve: null } },
+    ]);
+    expect(reads).toBe(3);
+  } finally { globalThis.fetch = saved; }
+});
+
+test("a Claude row sets its reserve on the Claude engine through the same control", async () => {
+  const patches: unknown[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    patches.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "claude", refresh: async () => true }), "header");
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "ceiling:85");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(patches).toEqual([{ engine: "claude", accountId: "acc-a", reserve: { shape: "ceiling", percent: 85, daytime: null } }]);
+  } finally { globalThis.fetch = saved; }
+});
+
+test("a refused reserve save shows an alert and returns the choice to what is on record", async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ error: "only the operator may change an account reserve" }), { status: 403, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex" }), "header");
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    choose(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!, "pace:5");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(view.host.querySelector('[data-account-reserve-failed][role="alert"]')?.textContent).toBe(translate(getLocale(), "accounts.reserve.saveFailed"));
+    expect(view.host.querySelector<HTMLSelectElement>('[data-account-reserve-select="acc-a"]')!.value).toBe("none");
+  } finally { globalThis.fetch = saved; }
 });
