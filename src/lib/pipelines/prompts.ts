@@ -96,6 +96,8 @@ export function isStagePromptContext(value: unknown): value is StagePromptContex
         && !/^(?:[/\\]|[A-Za-z]:)/.test(skill) && !skill.includes("\0") && !skill.split(/[/\\]/).includes("..")));
 }
 
+const AFTER_REVIEW_GUIDANCE = "The controller runs all tests and full checks once after the final review. During this stage write or inspect tests and report the paths and cases for publication. Only parse or compile the changed sources in isolated scratch. Do not start tests, project builds, whole-project types or heavy-check admission. This schedule overrides earlier requests for in-stage test runs.";
+
 export function renderStagePrompt(
   pipeline: Pipeline,
   stage: PipelineStage,
@@ -201,7 +203,8 @@ export function renderStagePrompt(
     ...pipelineDeliveryGuidance(pipeline),
     "Pipeline nesting is forbidden. Never create or start another pipeline from this stage.",
     DELEGATUS_MECHANICS,
-    testGuidance,
+    pipeline.publishAfterReview && pipeline.publication !== "internal" && pipeline.delivery?.disposition === "owner"
+      && pipeline.delivery.target.remote ? AFTER_REVIEW_GUIDANCE : testGuidance,
     "",
     /* One completion channel, one fallback (#1797): asking for the call AND an
        unconditional fenced block let a stage treat the block as the real answer

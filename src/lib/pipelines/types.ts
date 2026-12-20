@@ -547,6 +547,8 @@ export type PipelineStageAttempt = {
   expectedReviewHeadSha?: string | null;
   /** Exact clean SHA captured by the first launched reviewer round. */
   reviewHeadSha?: string | null;
+  /** Tree of the input commit, before any controller-owned output commit. */
+  reviewTreeSha?: string;
   /** Publication accepted only clean main integrations after this passed SHA.
       The review's exact-head fields continue to name what was reviewed. */
   publicationIntegration?: { passedSha: string; acceptedSha: string; mainSha: string };
@@ -797,7 +799,9 @@ export type PipelineStageAttempt = {
   publicationRepairAbandonment?: { at: string; reason: string };
   /** Fresh producer repair identity and durable lane-wide round. The original
       passed attempt remains history; controller restarts retain this budget. */
-  publicationRepairFrom?: { stageId: string; attempt: number; round: number };
+  publicationRepairFrom?: { stageId: string; attempt: number; round: number; finalHead?: string };
+  /** Accepted result of a final check repair. The review keeps its own SHA. */
+  repairedHeadSha?: string;
   /** One privacy-only metadata rewrite may replace the unpublished tip while
       retaining its verified published ancestor and a fresh commit receipt. */
   publicationMetadataRewrite?: { stageId: string; attempt: number; round: number; publishedSha: string };
@@ -1157,6 +1161,8 @@ export type PipelineDelivery = {
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
+  /** A draft still waiting for the final publication plan. */
+  untestedSha?: string;
   operation?: {
     id: string;
     /** Pending reservation consumed by this execution. Keeps logical recovery
@@ -1165,6 +1171,7 @@ export type PipelineDelivery = {
     epoch: number;
     sha: string;
     requestKey?: string;
+    policy?: "light" | "full";
     /** This reservation continues the committing pass. False records that its
         successful push reached a later refusal, which needs an explicit retry. */
     passedStage?: boolean;
@@ -1174,6 +1181,8 @@ export type PipelineDelivery = {
     app403Deadline?: string;
     state: "pending" | "running" | "settled";
     executor?: { pid: number; identity: string | null; lock: string; lockIdentity?: string; finished?: boolean;
+      /** Exact draft verified alongside the executor's interim result. */
+      draftNumber?: number;
       /** Current child's execution limit; its private ledger credits admission
           waits even when the Viewer generation has exited. */
       command?: { deadline: string; waitRoot: string };
@@ -1335,11 +1344,10 @@ export type Pipeline = {
   lastPassedCommit: string;
   /** Omitted publishes when the owner delivery has a remote; otherwise local-only. See {@link PipelinePublication}. */
   publication?: PipelinePublication;
-  /** The revision the orchestrator last published to the delivery branch under
-      the `remote-branch` policy. Under that policy the review layer fences
-      every round on the published head, so publication is the pipeline's job,
-      not a stage's; recording what landed lets a steady state skip the remote
-      probe entirely. Null while nothing is published. */
+  /** Absent on lanes created under the per-pass publisher. */
+  publishAfterReview?: true;
+  /** Last revision published to the delivery branch. It can lag local review.
+      Only the settled operation proves which checks covered it. */
   publishedCommit?: string | null;
   /** Fresh publication producer attempts spent by this lane. Kept separately
       from attempt history so controller recovery reads the budget in constant work. */
@@ -1591,6 +1599,7 @@ export type CreatePipelineRequest = {
    to one and forgotten in the other is the defect this constant prevents. */
 export const PIPELINE_ACTIONS = [
   "publish",
+  "publish-early",
   "set-delivery-remote",
   "takeover",
   "start",

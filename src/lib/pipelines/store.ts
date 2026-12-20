@@ -949,7 +949,7 @@ export function loadPipelinesForProjection(): Pipeline[] {
 export function withDeliveryPublicationDetail(pipeline: Pipeline): Pipeline {
   const delivery = pipeline.delivery;
   if (!delivery) return pipeline;
-  const publication = `Viewer publication: ${delivery.disposition}; owner ${delivery.ownerId}, epoch ${delivery.epoch}${delivery.publish === "disabled" ? "; disabled" : ""}`;
+  const publication = `Viewer publication: ${delivery.untestedSha ? "not tested yet · " : ""}${delivery.disposition}; owner ${delivery.ownerId}, epoch ${delivery.epoch}${delivery.publish === "disabled" ? "; disabled" : ""}`;
   const detail = pipeline.stateDetail;
   return { ...pipeline, stateDetail: detail?.includes(publication) ? detail : [detail, publication].filter(Boolean).join(" · ") };
 }
@@ -1730,6 +1730,7 @@ export function buildPipeline(input: {
     baseRef: "",
     baseRefPinned: false,
     lastPassedCommit: "",
+    publishAfterReview: true,
     ...(input.publication ? { publication: input.publication } : {}),
     publishedCommit: null,
     stages: (JSON.parse(JSON.stringify(input.stages)) as PipelineStage[]).map((stage) => ({

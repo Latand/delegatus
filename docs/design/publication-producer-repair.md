@@ -1,5 +1,14 @@
 # Fresh producers after publication refusal
 
+New lanes follow [tests once after review](tests-once-after-review.md).
+For a final type, lint or test refusal the controller selects a fresh
+attempt of the last accepted writer. Its pass returns directly to the
+full publication. The accepted repair chain and the original review keep
+separate commit IDs. The two-attempt limit and the activity, delivery,
+background-work and checkout guards below apply to both schedules.
+
+## Retained lanes
+
 A passed stage can retain an accepted commit that the repository's pre-push
 hook refuses. The existing producer continuation remains the first repair
 opportunity. Once it has settled or cannot be delivered, type, lint and test

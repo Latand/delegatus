@@ -170,6 +170,8 @@ export type StagePullRequestRecovery = { allowTerminalRefresh?: boolean; authori
 export async function ensureStagePullRequest(pipeline: Pipeline, attempt: PipelineStageAttempt, exec: ExecPort, acceptedHead = pipeline.lastPassedCommit,
   timing: HeadRetryTiming = { now: () => performance.now(), sleep }, recovery: StagePullRequestRecovery = {}): Promise<StagePullRequestResult> {
   const delivery = pipeline.delivery;
+  const interim = delivery?.operation?.policy === "light";
+  const reconcileLabel = interim || !!delivery?.untestedSha;
   const pendingRefresh = delivery && delivery.pendingPullRequestRefresh?.epoch === delivery.epoch
     && delivery.pendingPullRequestRefresh.sha === acceptedHead ? delivery.pendingPullRequestRefresh : undefined;
   const terminalRefresh = recovery.allowTerminalRefresh === true && Boolean(pendingRefresh)
@@ -192,7 +194,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
   const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
   const recheck = terminalRecheck(pipeline, acceptedHead);
-  const refresh = isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh);
+  const refresh = !interim && (isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh));
   // Summary/output are internal reports. Deferred refreshes also derive the
   // public result from the durable producer, including records from old controllers.
   const publicResult = (producer = stagePullRequestProducer(pipeline, attempt)) =>
@@ -220,8 +222,14 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     && delivery.target.repository === proofTarget.repository && delivery.target.prRepository === proofTarget.prRepository
     && pipeline.baseBranch === proofTarget.baseBranch && pipeline.worktreeDir === proofTarget.worktreeDir
     && pipeline.lastPassedCommit === proofTarget.lastPassedCommit
-    && pipeline.publishedCommit === acceptedHead && !!settledPublicationForHead(pipeline, acceptedHead)
+    && pipeline.publishedCommit === acceptedHead && !!settledPublicationForHead(pipeline, acceptedHead, interim ? "light" : "full")
     && (recovery.authorize?.() ?? true);
+  const verifyMarker = async (number: number): Promise<StagePullRequestResult> => {
+    if (!reconcileLabel) return { ok: true };
+    const marker = await reconcileDraftLabel(repository, number, acceptedHead, interim, pipeline.worktreeDir, exec, ownsPublication);
+    if (marker.ok && !interim) delete delivery.untestedSha;
+    return marker;
+  };
   const gitProvesPublication = async (staleHead?: string, staleHeadIsAncestor = false): Promise<boolean> => {
     if (!ownsPublication()
       || !/^[0-9a-f]{40}$/.test(acceptedHead)
@@ -283,7 +291,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     // A stale PR head can remain unchanged across every retry. If the exact
     // published branch and its ancestry already prove the delivery, hand the
     // result to the Git-evidence path without spending the retry budget.
-    if (found.staleHead) {
+    if (!reconcileLabel && found.staleHead) {
       const proven = await gitProvesPublication(found.staleHead);
       if (proven || !ownsPublication()) return found;
     }
@@ -349,7 +357,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       // foreign and divergent reads.
       delete delivery.pullRequestRefusal;
     }
-    if (provesPublication && (found.retryHead || found.unavailable) && !refusalMatches()) {
+    if (!reconcileLabel && provesPublication && (found.retryHead || found.unavailable) && !refusalMatches()) {
       // No forge writes on this path. Retain the linked PR (or the validated
       // discovery), and re-read the forge on the next settlement. The attempt
       // keeps the advisory across storage/restart without changing its verdict.
@@ -469,12 +477,16 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
             const checked = await inspectPullRequestText("title/body", text);
             if (!checked.ok) return checked;
           }
+          const marker = await verifyMarker(existing.number);
+          if (!marker.ok) return marker;
           delivery.target.pr = existing.number;
           attempt.error = inspection.error;
           delete attempt.pullRequestInspection;
           return { ok: true };
         }
         if ((incomplete && !pendingRefresh) || alreadyUpdated) {
+          const marker = await verifyMarker(number!);
+          if (!marker.ok) return marker;
           delivery.target.pr = number!;
           if (incomplete) attempt.error = `pull request publication privacy gate inspection-error: existing PR inputs ${JSON.stringify({
             body: typeof found.body === "string" ? "available" : "missing", title: typeof found.title === "string" ? "available" : "missing" })}`;
@@ -512,6 +524,8 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         if (refresh) delete delivery.pendingPullRequestRefresh;
       } finally { await fs.rm(directory, { recursive: true, force: true }); }
     }
+    const marker = await verifyMarker(number);
+    if (!marker.ok) return marker;
     delivery.target.pr = number;
     delete delivery.pendingFirstPullRequest;
     if (refresh) delete delivery.pendingPullRequestRefresh;
@@ -520,4 +534,44 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   } catch { return { ok: false, error: refresh
     ? "the delivery pull request body refresh could not be verified; the stage cannot pass without it"
     : "the delivery pull request could not be verified; the stage cannot pass without it" }; }
+}
+
+/** The forge can lose a write reply. Verify the draft, label and exact
+ * head together before treating it as delivered. Normal merge readiness
+ * remains with the merge queue. */
+export async function reconcileDraftLabel(repository: string, number: number, head: string, interim: boolean,
+  cwd: string, exec: ExecPort, owns: () => boolean): Promise<StagePullRequestResult> {
+  const marker = "not tested yet";
+  const refused = { ok: false as const, error: "the draft status and test label could not be verified on the accepted head" };
+  const call = (args: string[]) => {
+    if (!owns()) throw new Error("publication ownership changed");
+    return exec("gh", args, cwd, engineForgeWriteEnv(), { timeoutMs: 30_000 });
+  };
+  const read = async () => {
+    const result = await call(["pr", "view", String(number), "--repo", repository, "--json", "headRefOid,isDraft,labels,state"]);
+    if (result.code !== 0 || !owns()) return null;
+    const row = JSON.parse(result.stdout);
+    if (row.state !== "OPEN" || row.headRefOid !== head || typeof row.isDraft !== "boolean" || !Array.isArray(row.labels)) return null;
+    return { draft: row.isDraft, labelled: row.labels.some((label: { name?: string }) => label.name === marker) };
+  };
+  try {
+    let status = await read();
+    if (interim && status && !status.draft) {
+      await call(["pr", "ready", String(number), "--undo", "--repo", repository]);
+      status = await read();
+    }
+    if (!status || (interim && !status.draft)) return refused;
+    if (status.labelled !== interim) {
+      if (interim) {
+        // Creation without --force preserves any existing repository label.
+        await call(["label", "create", marker, "--repo", repository, "--color", "FBCA04"]);
+        status = await read();
+        if (!status?.draft) return refused;
+        if (status.labelled) return { ok: true };
+      }
+      await call(["pr", "edit", String(number), "--repo", repository, interim ? "--add-label" : "--remove-label", marker]);
+      status = await read();
+    }
+    return status && status.labelled === interim && (!interim || status.draft) && owns() ? { ok: true } : refused;
+  } catch { return refused; }
 }

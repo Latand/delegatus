@@ -67,6 +67,8 @@ export function pipelineCorpus(count: number, attemptsPerStage = 6): Pipeline[] 
       srcConversationId: null,
       now: new Date(Date.now() - index * 60_000).toISOString(),
     });
+    // Historical records include intermediate publications and repairs.
+    delete pipeline.publishAfterReview;
     pipeline.spec = CORPUS_BODY_MARKERS.spec.repeat(500);
     if (index % 4 === 0) {
       pipeline.state = "closed";
