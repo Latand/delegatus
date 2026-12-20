@@ -79,6 +79,7 @@ function filters(args: McpToolArgs) {
 export function mcpPageCursorCaller(): string | null {
   const caller = currentMcpHttpCaller();
   if (caller) return caller.capability ? hash(["capability", caller.capability])
+    : caller.oauthMember ? hash(["oauth-grant", caller.oauthMember.grantId, caller.oauthMember.memberId])
     : caller.nativePeer?.startIdentity && caller.nativePeer.bootEpoch ? hash(["native", caller.nativePeer])
       : hash(["unidentified-http-adapter", caller.paginationIdentity ?? unidentifiedCallerIdentity(caller)]);
   // Candidate probes and local stdio services have one caller per process.

@@ -12,7 +12,7 @@ import { QuotaController, type QuotaProbePort } from "./quotaController";
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-controller-"));
 const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, reconcileAccountMigrationCycle,
-  startAccountMigrationController } = await import("./controller");
+  startAccountQuotaObserver, startAccountMigrationController } = await import("./controller");
 
 afterAll(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -187,16 +187,43 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
   }
 });
 
-test("quota worker reaches its timer without preparing a full registry snapshot", async () => {
-  const registry = new AgentRegistry(path.join(stateDir, "quota-startup-keyed.json"));
+test("starting the quota observer twice schedules one bounded refresh without inventory", () => {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const keys = ["__llvQuotaRefreshStop", "__llvQuotaRefreshStartedAt"];
+  const saved = new Map(keys.map(key => [key, globals[key]]));
+  const registry = agentRegistry();
+  const prepare = spyOn(registry, "prepareReadOnlySnapshot");
+  try {
+    for (const key of keys) delete globals[key];
+    startAccountQuotaObserver();
+    const stop = globals.__llvQuotaRefreshStop;
+    expect(typeof stop).toBe("function");
+    expect(typeof globals.__llvQuotaRefreshStartedAt).toBe("number");
+    startAccountQuotaObserver();
+    expect(globals.__llvQuotaRefreshStop).toBe(stop);
+    expect(prepare).not.toHaveBeenCalled();
+  } finally {
+    (globals.__llvQuotaRefreshStop as (() => void) | undefined)?.();
+    prepare.mockRestore();
+    for (const [key, value] of saved) { if (value === undefined) delete globals[key]; else globals[key] = value; }
+  }
+});
+
+// The quota sidecar inherits the Viewer's environment, including the switch
+// that turns automatic account migration off; it polls either way.
+test.each([undefined, "1"])("quota worker reaches its timer without preparing a full registry snapshot (migration switched off: %s)", async disabled => {
+  const registry = new AgentRegistry(path.join(stateDir, `quota-startup-keyed-${disabled ?? "on"}.json`));
   const globals = globalThis as unknown as Record<string, unknown>;
   const previousStop = globals.__llvAccountQuotaStopPolling;
   const previousWorker = process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER;
+  const previousDisabled = process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
   const prepare = spyOn(registry, "prepareReadOnlySnapshot");
   setAgentRegistryForTests(registry);
   try {
     delete globals.__llvAccountQuotaStopPolling;
     process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER = "1";
+    if (disabled === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = disabled;
     await startAccountMigrationController();
     expect(prepare).not.toHaveBeenCalled();
     expect(typeof globals.__llvAccountQuotaStopPolling).toBe("function");
@@ -206,6 +233,8 @@ test("quota worker reaches its timer without preparing a full registry snapshot"
     else globals.__llvAccountQuotaStopPolling = previousStop;
     if (previousWorker === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER;
     else process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER = previousWorker;
+    if (previousDisabled === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = previousDisabled;
     setAgentRegistryForTests(null);
     registry.close();
   }

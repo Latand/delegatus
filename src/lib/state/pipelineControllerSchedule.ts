@@ -87,7 +87,30 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
     ON CONFLICT(row_key) DO UPDATE SET dirty=1,due_at=0`);
 }
 
-export type PipelineTickWork = { row_key: string; row_order: number; generation: number; attempt_cursor: number; dirty: number; due_at: number };
+/** `priority` marks a row selected ahead of the walks; its selection leaves
+ * the walk cursors where they were. */
+export type PipelineTickWork = { row_key: string; row_order: number; generation: number; attempt_cursor: number; dirty: number; due_at: number;
+  priority?: "provisioning" };
+
+/** Provisioning lanes whose job retry or step deadline has come, served
+ * ahead of the walks. A lane before its first attempt bounds each wait by its
+ * own step deadline, and that bound only holds if the lane runs when it comes
+ * due. The due walk serves the oldest due row first, so a retry due seconds
+ * from now otherwise waits behind every overdue lane, and finished lanes keep
+ * a controller obligation (host reaping, stage Git retirement) until they are
+ * archived, each re-acknowledged 30 seconds out. At most two per pass, and
+ * never the whole pass, so the walks keep moving. The projection is the slot
+ * table the real store maintains. */
+const PROVISIONING_PRIORITY_PER_PASS = 2;
+function dueProvisioningWork(db: Database, now: number, excluded: readonly string[], count: number): PipelineTickWork[] {
+  if (count < 1 || !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_provision_slot'").get()) return [];
+  return db.query<PipelineTickWork, [number, number, string, number]>(`SELECT w.* FROM pipeline_provision_slot s
+    JOIN pipeline_tick_work w ON w.row_key=s.row_key
+    WHERE s.due_at>0 AND s.due_at<=? AND (w.dirty=1 OR w.due_at<=?)
+      AND w.row_key NOT IN (SELECT value FROM json_each(?))
+    ORDER BY s.due_at,s.row_key LIMIT ?`).all(now, now, JSON.stringify(excluded), count)
+    .map(row => ({ ...row, priority: "provisioning" as const }));
+}
 
 /** Reserve capacity for the fair walk even under continuous dirty writes.
  * It also covers runtime/account events that do not write a pipeline row. */
@@ -99,6 +122,14 @@ export function selectPipelineTickWork(db: Database, now: number, excluded: read
     if (ready.length === limit) return ready;
     return [...ready, ...selectPipelineTickWork(db, now, [...excluded, ...ready.map(row => row.row_key)], limit - ready.length)];
   }
+  const provisioning = dueProvisioningWork(db, now, excluded, Math.min(PROVISIONING_PRIORITY_PER_PASS, limit - 1));
+  if (provisioning.length) {
+    return [...provisioning, ...selectPipelineWalk(db, now, [...excluded, ...provisioning.map(row => row.row_key)], limit - provisioning.length)];
+  }
+  return selectPipelineWalk(db, now, excluded, limit);
+}
+
+function selectPipelineWalk(db: Database, now: number, excluded: readonly string[], limit: number): PipelineTickWork[] {
   const cursor = db.query<{ row_order: number; row_key: string; dirty: number | null }, []>(`
     SELECT cursor.row_order,cursor.row_key,work.dirty FROM pipeline_tick_cursor cursor
     LEFT JOIN pipeline_tick_work work ON work.row_key=cursor.row_key

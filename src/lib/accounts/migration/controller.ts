@@ -741,6 +741,32 @@ function startAccountWorker(role: AccountWorkerRole): void {
   });
 }
 
+/**
+ * The quota sidecar alone: it observes every account's usage on its own
+ * cadence for the accounts panel, account selection and limits history.
+ * Observation never moves work between accounts (its evaluations carry no
+ * switch signature), so a Viewer that switched automatic account migration
+ * off still starts it. Without it, from 2026-12-15 only the one account the
+ * footer reads was ever sampled again.
+ */
+export function startAccountQuotaObserver(): void {
+  const registry = agentRegistry();
+  globalController.__llvQuotaRefreshStop ??= scheduleQuotaRefresh(() => {
+    const launch = inventoryWorkerLaunch();
+    const child = spawnQuotaWorker(launch.executable, [launch.workerPath], {
+      cwd: process.cwd(), env: { ...withoutUnsupportedApiCredentials(process.env), LLV_STATE_OWNER: "tool", LLV_ACCOUNT_QUOTA_PASS: quotaBootId },
+    });
+    child.once("close", () => {
+      if (!viewerWorkerOwnsRelease()) return;
+      // The quota writer ran in another process. Recheck even after a partial pass.
+      registry.invalidateAccountCreditGuard();
+      void Promise.resolve(requestStructuredDeliveryQueue()).catch(error =>
+        console.error("[account limits] paid-credit guard reconciliation deferred", error));
+    });
+    return child;
+  });
+}
+
 /** Only the Viewer knows the state of adoption. Keep the cold catalog walk
  * out of its startup window, even across recoverable failures. A broken
  * adoption must not disable inventory indefinitely. */
@@ -779,20 +805,7 @@ export async function startAccountMigrationController(): Promise<void> {
     return;
   }
   await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
-  globalController.__llvQuotaRefreshStop ??= scheduleQuotaRefresh(() => {
-    const launch = inventoryWorkerLaunch();
-    const child = spawnQuotaWorker(launch.executable, [launch.workerPath], {
-      cwd: process.cwd(), env: { ...withoutUnsupportedApiCredentials(process.env), LLV_STATE_OWNER: "tool", LLV_ACCOUNT_QUOTA_PASS: quotaBootId },
-    });
-    child.once("close", () => {
-      if (!viewerWorkerOwnsRelease()) return;
-      // The quota writer ran in another process. Recheck even after a partial pass.
-      registry.invalidateAccountCreditGuard();
-      void Promise.resolve(requestStructuredDeliveryQueue()).catch(error =>
-        console.error("[account limits] paid-credit guard reconciliation deferred", error));
-    });
-    return child;
-  });
+  startAccountQuotaObserver();
   const fastController = globalController.__llvAccountMigrationFastController ??= (() => {
     return new AccountMigrationController(registry, null, () => reconcileAccountMigrationCycle(registry, null));
   })();
