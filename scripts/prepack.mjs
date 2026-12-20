@@ -2,6 +2,7 @@ import { cp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import v8 from "node:v8";
 
 import { headRevision, restorePackageRevision, stampPackageRevision } from "./package-revision.mjs";
 import { assembleStandaloneRuntime } from "./package-standalone.mjs";
@@ -52,12 +53,25 @@ if (process.versions.bun) {
 }
 `;
 
+function withNextBuildHeap(options = "") {
+  const fixed = [...options.matchAll(/(?:^|\s)["']?--max[-_]old[-_]space[-_]size(?:=|\s+)["']?(\d+)/g)];
+  const withoutPercent = options.replace(/(?:^|\s)"?--max[-_]old[-_]space[-_]size[-_]percentage(?:=|\s+)"?\d+"?(?=\s|$)/g, " ");
+  // Node has already applied NODE_OPTIONS to this process. Its heap limit
+  // captures the effective percentage cap, including container memory.
+  const effectiveMiB = withoutPercent === options ? 0
+    : Math.ceil(v8.getHeapStatistics().heap_size_limit / (1024 * 1024));
+  const heap = Math.max(11264, effectiveMiB, ...fixed.map(match => Number(match[1])));
+  return `${withoutPercent.trim()} --max-old-space-size=${heap}`.trim();
+}
+
 function runNextBuild() {
   return new Promise((resolve, reject) => {
     const env = { ...withoutUnsupportedApiCredentials(process.env), LLV_STANDALONE: "1" };
     for (const key of Object.keys(env)) {
       if (key.startsWith("__NEXT_PRIVATE_")) delete env[key];
     }
+    // Apply the floor from next.config.ts before Node starts the build process.
+    env.NODE_OPTIONS = withNextBuildHeap(env.NODE_OPTIONS);
     const child = spawn(nextBin, ["build", "--webpack"], viewerChildProcessOptions({
       cwd: root,
       env,

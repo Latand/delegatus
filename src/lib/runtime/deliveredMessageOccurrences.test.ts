@@ -89,6 +89,21 @@ test("a delivered, stamped record projects its digest, settlement time, sender, 
   ]);
 });
 
+test("a linked-seat relay projects a sender name that carries its source installation label, verified or not", () => {
+  const linkedSeat = { project: `repo-${"1".repeat(32)}`, installationLabel: "Machine A", decisionScope: "foreign-only" as const };
+  const source = { installationId: ["00112233", "0000", "4000", "8000", "000000000001"].join("-"), seatEpoch: 7, seatId: "0011223344556677" };
+  const relay = (id: string, seat: object) => delivery({ id, contentDigest: RELAY_DIGEST,
+    command: { operationId: id, kind: "send", policy: "queue", origin: { kind: "agent", role: "orchestrator", project: "widget on Machine A", linkedSeat: seat } },
+  } as Partial<HeldDelivery> & { id: string });
+  const occurrences = heldDeliveryOccurrences(TRANSCRIPT, snapshot([relay("d-verified", { ...linkedSeat, source }), relay("d-unverified", linkedSeat)]));
+  expect(occurrences).toEqual([
+    { textDigest: RELAY_DIGEST, deliveredAt: "2026-08-24T09:00:01.000Z", origin: "agent", senderRole: "orchestrator",
+      senderProject: "widget on Machine A", linkedSeat: { ...linkedSeat, source } },
+    { textDigest: RELAY_DIGEST, deliveredAt: "2026-08-24T09:00:01.000Z", origin: "agent", senderRole: "orchestrator",
+      senderProject: "widget on Machine A", linkedSeat },
+  ]);
+});
+
 test("a record addressed through a conversation alias still belongs to the transcript's conversation", () => {
   const occurrences = heldDeliveryOccurrences(TRANSCRIPT, snapshot([
     delivery({ id: "d-alias", conversationId: "conversation_worker_old" as HeldDelivery["conversationId"] }),

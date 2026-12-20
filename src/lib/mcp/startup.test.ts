@@ -11,11 +11,91 @@ import { guardViewerMcpStartup } from "./startup";
 import { systemScheduler } from "@/lib/deadline";
 import { ownExternalFixtureChild, reapFixtureChildren } from "./ownedFixtureChildren";
 import { MCP_CHECK_HEADER, MCP_CHECK_PATTERN, MCP_REFUSAL_HEADER } from "./httpResponse";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "./initializeDeadline";
 import { serveViewerDeploymentProxy, serveViewerLocalEntry } from "@/runtime-host/deploymentProxy";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { handleMcpHttpRequest, setMcpHttpDependenciesForTests } from "./http";
 import type { NextRequest } from "next/server";
+
+test.each(["recover", "expired", "deadline", "backoff deadline", "unknown", "denied", "revoked", "late success", "close"] as const)(
+  "cold initialize handles %s within the launch deadline", async mode => {
+    const original = { ...process.env };
+    const input = new PassThrough(), output = new PassThrough();
+    const transport = new StdioServerTransport(input, output);
+    const timers: Array<{ ms: number; fire: () => void }> = [];
+    const timing = spyOn(systemScheduler, "setTimeout").mockImplementation((fire, ms) => {
+      const timer = { ms, fire };
+      timers.push(timer);
+      return timer;
+    });
+    const clearing = spyOn(systemScheduler, "clearTimeout").mockImplementation(() => {});
+    const clock = spyOn(Date, "now").mockReturnValue(2_000);
+    process.env[MCP_INITIALIZE_DEADLINE_ENV] = mode === "expired" ? "2000" : "2500";
+    process.env.LLV_SPAWN_CAPABILITY = "C".repeat(43);
+    process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
+    const checks: string[] = [];
+    const accepted: unknown[] = [];
+    transport.onmessage = message => {
+      accepted.push(message);
+      if ("id" in message && message.id !== undefined) void transport.send({ jsonrpc: "2.0", id: message.id, result: {} });
+    };
+    guardViewerMcpStartup(transport, async (_url, init) => {
+      checks.push(new Headers(init?.headers).get(MCP_CHECK_HEADER)!);
+      if (mode === "unknown" || mode === "denied" || (mode === "revoked" && checks.length === 2)) return new Response(null, {
+        status: 403, headers: mode === "denied" ? {} : { [MCP_REFUSAL_HEADER]: "capability-unknown" },
+      });
+      if (mode === "late success") clock.mockReturnValue(2_500);
+      if (mode === "late success" || checks.length === 2) return Response.json({ result: { capabilities: { tools: {} } } });
+      if (mode === "deadline") {
+        clock.mockReturnValue(2_500);
+        timers[0]!.fire();
+        init?.signal?.throwIfAborted();
+      }
+      if (mode === "backoff deadline") {
+        clock.mockReturnValue(2_450);
+        setImmediate(() => { clock.mockReturnValue(2_500); timers[0]!.fire(); });
+      }
+      if (mode === "close") {
+        await transport.close();
+        expect(init?.signal?.aborted).toBe(true);
+      }
+      if (mode === "recover") clock.mockReturnValue(2_250);
+      throw new Error("synthetic Viewer control failure");
+    });
+    try {
+      await transport.start();
+      const reply = once(output, "data");
+      input.write('{"jsonrpc":"2.0","id":14,"method":"initialize"}\n');
+      const response = JSON.parse(String((await reply)[0]));
+      expect(response.id).toBe(14);
+      if (mode === "recover") {
+        expect(response.result).toEqual({});
+        expect(accepted).toHaveLength(1);
+        expect(timers.map(timer => timer.ms)).toEqual([500, 500, 250]);
+        expect(new Set(checks).size).toBe(2);
+      } else {
+        expect(accepted).toHaveLength(0);
+        expect(checks).toHaveLength(mode === "expired" ? 0 : mode === "revoked" ? 2 : 1);
+        expect(response.error).toMatchObject({ code: -32002 });
+        if (mode === "expired" || mode === "late success") expect(response.error.message).toContain("exceeded the structured launch deadline");
+        else expect(response.error.message).toContain(`initialize check ${checks.at(-1)}`);
+        if (mode === "unknown" || mode === "revoked") expect(response.error.message).toContain("HTTP 403, capability-unknown");
+        else if (mode === "denied") expect(response.error.message).toContain("HTTP 403, unlabelled");
+        else if (mode !== "expired" && mode !== "late success") expect(response.error.message).toContain("Viewer control is unavailable");
+        expect(timers.map(timer => timer.ms)).toEqual(mode === "expired" ? [] : mode === "revoked" ? [500, 500, 500] : [500, 500]);
+      }
+    } finally {
+      await transport.close();
+      input.destroy(); output.destroy();
+      clock.mockRestore(); timing.mockRestore(); clearing.mockRestore();
+      for (const key of [MCP_INITIALIZE_DEADLINE_ENV, "LLV_SPAWN_CAPABILITY", "LLV_VIEWER_CONTROL_URL"]) {
+        if (original[key] === undefined) delete process.env[key];
+        else process.env[key] = original[key];
+      }
+    }
+  },
+);
 
 for (const mode of ["reset", "body-reset", "node-body-reset", "gateway", "revoked-after-reset", "malformed", "deadline", "deadline-in-backoff", "closed"] as const) {
   test(`established discovery handles ${mode} under one recovery deadline`, async () => {

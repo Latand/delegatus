@@ -41,11 +41,19 @@ keep detectors advisory and leave the final decision with a person.
    explain the match privately, without an automatic public comment.
 3. **Show the exact candidate and ask once.** Read it with `issue_report show`,
    display its returned `previewText` unchanged, then pass `approvalForm.issueReport`
-   to `publish_prototype_review` without a task id. Keep public text, privacy
+   to `publish_prototype_review` without a task id, with `issueReportRecommend`
+   naming the one choice the seat recommends. The form offers: publish the
+   report; publish it and have a lane fix the defect and open a pull request to
+   the Delegatus repository; fix it locally without publishing, where the
+   installation may change its own Delegatus checkout; ask for an edit; decline.
+   Forms asked before these choices existed keep their three options and still
+   publish on the first. Keep public text, privacy
    judgment, remaining hints and source warnings visible together. A clean scan
    provides no privacy guarantee.
-4. **Respect the answer.** Explicit approval files the stored text through
-   `issue_report publish`. A plain decline stops reporting without another
+4. **Respect the answer.** Explicit approval, on either publishing choice,
+   files the stored text through `issue_report publish`; after the fix choice
+   its answer carries `fixRequested` and the seat starts the fix lane. The
+   local-fix choice publishes nothing and starts the fix lane. A plain decline stops reporting without another
    reporter handoff or question. A requested edit or an explicit reopening may
    return to the reporter; changed text needs a new preview and approval form.
    Silence, custom notes, agent decisions and accepting recommendations remain
