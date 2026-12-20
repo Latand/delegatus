@@ -183,20 +183,11 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
      the delivery remote pushes to. */
   const pushName = githubRepositoryOfRemote(delivery.target.remote);
   const prName = deliveryPullRequestRepository(delivery.target);
-  if (!prName || !pushName) return { ok: false, error: "the delivery remote has no supported pull request service" };
-  // Preview admits recorded repository renames; settlement uses the same view.
-  const canonical = canonicalRepository();
-  const pushRepository = canonical(pushName).toLowerCase();
-  const repository = canonical(prName).toLowerCase();
-  const crossRepository = repository !== pushRepository;
-  if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
   const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
   const recheck = terminalRecheck(pipeline, acceptedHead);
   const refresh = isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh);
-  // Summary/output are internal reports. Deferred refreshes also derive the
-  // public result from the durable producer, including records from old controllers.
   const publicResult = (producer = stagePullRequestProducer(pipeline, attempt)) =>
-    recheck ? recheckResult(recheck) : producer.report?.result?.trim() || "Fix stage passed.";
+    producer.report?.result?.trim() || "Fix stage passed.";
   // Only this attempt's accepted publication can explain a temporarily stale
   // PR head. Other settlements skip backoff and need fresh Git proof below.
   const operation = delivery.operation;
@@ -239,6 +230,25 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       return ownsPublication() && remote.code === 0 && remote.stdout.trim() === `${acceptedHead}\trefs/heads/${branch}`;
     } catch { return false; }
   };
+  if (!prName || !pushName) {
+    if (!delivery.target.pr && !delivery.target.prRepository && await gitProvesPublication()) return { ok: true };
+    return { ok: false, error: "the delivery remote has no supported pull request service or verified Git-only publication" };
+  }
+  // Preview admits recorded repository renames; settlement uses the same view.
+  const canonical = canonicalRepository();
+  const pushRepository = canonical(pushName).toLowerCase();
+  const repository = canonical(prName).toLowerCase();
+  const crossRepository = repository !== pushRepository;
+  if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
+  const replacementSummary = () => {
+    const repair = attempt.publicationTextRepair;
+    if (repair?.sha === pipeline.lastPassedCommit && (repair.pullRequestHead ?? repair.sha) === acceptedHead
+      && repair.replacement?.epoch === delivery.epoch) return repair.replacement.summary;
+  };
+  // Older deferred records may contain transcript prose. Keep only snapshots
+  // written from public text, and let an exact-head recheck supersede them.
+  const deferredResult = (producer?: PipelineStageAttempt) => recheck ? recheckResult(recheck)
+    : pendingRefresh?.summarySource === "stage-summary" ? pendingRefresh.summary : publicResult(producer);
   const readOnce = async (timeoutMs: number): Promise<Found> => {
     const linked = delivery.target.pr;
     const fields = "number,headRefName,baseRefName,state,headRefOid,isCrossRepository"
@@ -355,10 +365,10 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       // keeps the advisory across storage/restart without changing its verdict.
       const number = found.retryHead ? found.number! : delivery.target.pr ?? null;
       if (refresh && number !== null) {
-        const summary = publicResult();
+        const summary = replacementSummary() ?? deferredResult();
         if (summary.length > 60 * 1024) return refused("body", "size", "size");
         delivery.pendingPullRequestRefresh = { epoch: delivery.epoch, sha: acceptedHead, number,
-          summary };
+          summary, summarySource: "stage-summary" };
       }
       attempt.error = found.retryHead
         ? "publication verified by Git; the pull request head is an older ancestor; forge confirmation deferred"
@@ -390,12 +400,14 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     if (number !== null && attempt.pullRequestInspection) attempt.error = attempt.pullRequestInspection.detail;
     if (number === null || refresh) {
       const producer = stagePullRequestProducer(pipeline, attempt);
-      const rawSummary = producer.report?.summary?.trim() || producer.output?.trim() || "";
-      const rawResult = publicResult(producer);
+      const replacement = replacementSummary();
+      const rawSummary = replacement ?? producer.report?.summary?.trim() ?? "";
+      const rawResult = replacement ?? deferredResult(producer);
       const summary = refresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
       const result = publicationSummary(rawResult);
       const update = `${RESULT_START}\n## Latest pipeline result\n\nHead: \`${acceptedHead}\`\n\n`
-        + (recheck ? result : `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${result}`)
+        + (recheck ? recheckResult(recheck) + (replacement ? `\n\nFix result: ${result}` : "")
+          : `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${result}`)
         + `\n${RESULT_END}\n\n`;
       // Preserve the producer's description and attribution footer byte for
       // byte. Comparing the whole body also recovers a lost edit acknowledgement.

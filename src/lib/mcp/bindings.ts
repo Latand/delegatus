@@ -240,7 +240,7 @@ import { operatorMemoryEnabled, storedOperatorRoot } from "@/lib/memory/operator
 import { readMemoryProblem } from "@/lib/memory/roleProblems";
 import { RoleMemoryRefusal, storedLessonRevision } from "@/lib/memory/roleStore";
 import { RoleMemoryChanged, renderReportAsync, scrubIssueReportAsync } from "@/lib/memory/privacy";
-import { continueReviewActorRefusal, createPipelineFromRequest, legacyReviewActorRefusal, decisionAnswerActorRefusal, getPipeline as getPipelineRecord, getPipelines, patchPipeline, reportStageCompletion, stageGuardShapeError, type PipelineMutationResult, type StageCompletionRequest } from "@/lib/pipelines/engine";
+import { continueReviewActorRefusal, createPipelineFromRequest, legacyReviewActorRefusal, decisionAnswerActorRefusal, getPipeline as getPipelineRecord, getPipelines, patchPipeline, publicationSummaryActorRefusal, reportStageCompletion, stageGuardShapeError, type PipelineMutationResult, type StageCompletionRequest } from "@/lib/pipelines/engine";
 import { latestOperationalPipelineAttempt, latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { requestPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { queuedPipelineCreationMessage, queuedPipelineCreationStatus } from "@/lib/pipelines/creationQueue";
@@ -3125,10 +3125,14 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   const before = readPipelineById(dependencies, pipelineId);
   const beforeFields = fieldValues(before);
   if (action === "retry-stage") retryStageLaunch(request, before);
+  const assertAction = action === "publish" && args.prSummary !== undefined ? () => {
+    assertWorkspaceMcpCall();
+    context?.assertCaller?.();
+  } : assertWorkspaceMcpCall;
   /* Decisions, pause/resume and graph edits carry the server-attributed actor. */
   const result = action === "skip-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
-      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
+      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertAction)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
@@ -3148,7 +3152,8 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
     if (result.details) throw new McpToolRefusal(message, { code: result.code, details: result.details });
     /* A refused conversion carries its editable preview. */
     if (result.legacyReviewPreview) throw new McpToolRefusal(message, { legacyReviewPreview: result.legacyReviewPreview });
-    if (result.code === "short_id_ambiguous") throw new McpToolRefusal(message, { code: result.code, field: result.field, retryable: false, status: result.status });
+    if (result.code === "short_id_ambiguous" || (result.code === "STAGE_CHANGED" && action === "publish" && args.prSummary !== undefined))
+      throw new McpToolRefusal(message, { code: result.code, field: result.field, retryable: false, status: result.status });
     if (action === "publish" || action === "takeover" || action === "set-delivery-remote") throw new McpToolRefusal(message, { code: "delivery_refused", status: result.status });
     if (action === "attach-link" || action === "detach-link") throw new McpToolRefusal(message, { code: result.code ?? "WORK_LINK_INVALID", field: "link", status: result.status });
     /* A stale guard names what moved, so the caller re-reads before retrying. */
@@ -10274,6 +10279,17 @@ export function viewerMcpBindings(
           const assertSource = pipelineSourceAuthority(domainDependencies, context);
           assertSource();
           return assertSource;
+        }
+        const publicationSummary = args.action === "publish" && args.prSummary !== undefined;
+        if (publicationSummary) {
+          const id = required(args, "pipelineId");
+          return () => {
+            assertPipelineSeatAuthority(domainDependencies);
+            const pipeline = readPipelineById(domainDependencies, id);
+            if (!pipeline) throw new McpToolRefusal("pipeline not found", { status: 404 });
+            const refusal = publicationSummaryActorRefusal(pipeline, pauseResumeActorOf(domainDependencies));
+            if (refusal) throw new McpToolRefusal(refusal.error ?? "PR summary authority changed", { status: refusal.status });
+          };
         }
         if (!PIPELINE_RECEIPT_ACTIONS.has(args.action as PipelineAction)) return;
         const id = required(args, "pipelineId");

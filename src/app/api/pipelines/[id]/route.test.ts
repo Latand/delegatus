@@ -244,6 +244,18 @@ test("publish passes the admitted caller, which a custody acceptance authorizes"
   expect(forwardedActor).toEqual({ kind: "operator" });
 });
 
+test.each(["anonymous", "service", "operator"])("replacement PR summary needs attributed HTTP authority (%s)", async kind => {
+  const before = patchCalls;
+  const headers = kind === "service" ? internalServiceHeaders("mcp")
+    : kind === "operator" ? { cookie: `llv_operator=${soloBrowserSession()}` } : {};
+  const response = await PATCH(new NextRequest("http://127.0.0.1/api/pipelines/pipeline-1", {
+    method: "PATCH", headers: { host: "127.0.0.1", ...headers },
+    body: JSON.stringify({ action: "publish", prSummary: "Summarize the fixture.", expectedRevision: "12345678" }),
+  }), { params: Promise.resolve({ id: "pipeline-1" }) });
+  expect(response.status).toBe(kind === "operator" ? 200 : 403);
+  expect(patchCalls).toBe(before + (kind === "operator" ? 1 : 0));
+});
+
 test("skip PATCH preserves the authenticated agent despite a submitted operator claim", async () => {
   const authenticated = spyOn(agentRegistry(), "conversationIdForSpawnCapabilityDigest").mockReturnValue("conversation_skip_agent");
   forwardedActor = undefined;
