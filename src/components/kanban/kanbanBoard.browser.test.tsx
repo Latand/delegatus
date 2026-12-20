@@ -56645,18 +56645,19 @@ describe("Year in Delegatus", () => {
     const { ActivityStore } = await import("@/lib/activity/store");
     const { readYear } = await import("@/lib/activity/year");
     const { HOUR, DAY, commitUsage } = await import("@/lib/activity/tokenStore");
-    const { usageCounts } = await import("@/lib/activity/tokenUsage.fixture");
+    const { usageCounts, claudeUsage } = await import("@/lib/activity/tokenUsage.fixture");
+    const { ingestTranscripts } = await import("@/lib/activity/ingest");
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "year");
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "deck-"));
     const previous = process.env.LLV_STATE_DIR;
     const start = Date.UTC(2026, 0, 1), now = Date.UTC(2026, 11, 20, 12);
     async function snapshots() {
       process.env.LLV_STATE_DIR = scratch;
+      const empty = await readYear(new AbortController().signal, now);
       const store = ActivityStore.open();
       try {
         fs.writeFileSync(path.join(scratch, "activity/settings.json"), JSON.stringify({ v: 1, tz: "UTC" }));
         store.db.exec("UPDATE usage_meta SET zone='UTC'");
-        const empty = await readYear(new AbortController().signal, now);
         const insert = store.db.query(`INSERT INTO activity_turns VALUES('',?,1,?,NULL,'claude','',NULL,NULL,?,?)`);
         insert.run("short", scratch, start, start + 60000);
         store.db.exec("UPDATE activity_meta SET version=1");
@@ -56693,7 +56694,38 @@ describe("Year in Delegatus", () => {
         else process.env.LLV_STATE_DIR = previous;
       }
     }
-    const years = await snapshots();
+    const tokenCount = 1_245_678;
+    async function tokenSnapshots() {
+      const root = path.join(scratch, "tokens");
+      process.env.LLV_STATE_DIR = root;
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(root, "activity/settings.json"), JSON.stringify({ v: 1, tz: "UTC" }));
+        store.db.exec("UPDATE usage_meta SET zone='UTC'");
+        const file = path.join(root, "usage.jsonl");
+        const append = async (id: string, count: number, complete: boolean) => {
+          const record = claudeUsage(id, new Date(start).toISOString(), 0);
+          record.message.usage.input_tokens = count;
+          fs.appendFileSync(file, JSON.stringify(record) + "\n");
+          const { size, mtimeMs } = fs.statSync(file);
+          const pass = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+            store, listedAt: start + DAY, now: () => start + DAY, complete,
+            resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one" }),
+          });
+          expect(pass.failures).toEqual([]);
+          return readYear(new AbortController().signal, now);
+        };
+        const counted = await append("zero", 0, false);
+        const tokens = await append("tokens", tokenCount, true);
+        const fresh = await readYear(new AbortController().signal, start + DAY);
+        return { counted, tokens, fresh };
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    const years = { ...await snapshots(), ...await tokenSnapshots() };
     let reads = 0;
     let mode: keyof typeof years | "failed" = "full";
     let release: (() => void) | undefined;
@@ -56711,7 +56743,7 @@ describe("Year in Delegatus", () => {
     const browser = await chromium.launch(LAUNCH);
     const errors: string[] = [];
     try {
-      for (const [width, height] of [[360, 640], [390, 844], [768, 900], [1280, 800]]) {
+      for (const [width, height] of [[320, 568], [360, 640], [390, 844], [768, 900], [1280, 800]]) {
         for (const scheme of ["dark", "light"] as const) for (const lang of ["uk", "en"] as const) {
           const dir = path.join(out, `${width}-${lang}-${scheme}`);
           fs.mkdirSync(dir, { recursive: true });
@@ -56805,13 +56837,16 @@ describe("Year in Delegatus", () => {
             expect(lines?.trim()).toBeTruthy();
             for (const line of lines!.trim().split("\n")) expect(label).toContain(line);
             const download = page.getByRole("button", { name: translate(lang, "year.download") });
-            const waiting = page.waitForEvent("download");
-            await download.click();
-            const file = await waiting;
-            expect(file.suggestedFilename()).toBe("Delegatus.png");
-            const bytes = fs.readFileSync(await file.path());
-            expect(bytes.equals(Buffer.from(await portrait.evaluate(c => (c as HTMLCanvasElement).toDataURL().split(",")[1]!), "base64"))).toBe(true);
-            if (width === 390) fs.writeFileSync(path.join(dir, "12-export.png"), bytes);
+            const checkDownload = async (name: string) => {
+              const waiting = page.waitForEvent("download");
+              await download.click();
+              const file = await waiting;
+              expect(file.suggestedFilename()).toBe("Delegatus.png");
+              const bytes = fs.readFileSync(await file.path());
+              expect(bytes.equals(Buffer.from(await portrait.evaluate(c => (c as HTMLCanvasElement).toDataURL().split(",")[1]!), "base64"))).toBe(true);
+              if (width === 390) fs.writeFileSync(path.join(dir, name), bytes);
+            };
+            await checkDownload("12-export.png");
             await page.keyboard.press("ArrowLeft");
             await page.locator('[data-year-step="peak"]').waitFor();
             mode = "failed";
@@ -56828,11 +56863,39 @@ describe("Year in Delegatus", () => {
             await download.click();
             await page.getByRole("button", { name: translate(lang, "activity.retry") }).waitFor();
             await frame("portrait", "17-retry");
-            for (mode of ["empty", "small"] as const) {
+            const warning = translate(lang, "year.partial");
+            for (mode of ["empty", "small", "counted"] as const) {
               await page.goto(server.base + "year");
-              await frame("empty", mode === "empty" ? "18-empty" : "19-small");
+              await frame("empty", { empty: "18-empty", small: "19-small", counted: "20-counted" }[mode]);
               expect(await page.locator("h1").textContent()).toBe(translate(lang, mode === "empty" ? "activity.tokens.coverage.none" : "year.small"));
+              expect(await download.count()).toBe(0);
+              expect(await next.count()).toBe(0);
+              expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(mode !== "empty");
             }
+            mode = "tokens";
+            await page.goto(server.base + "year");
+            await frame("ocean", "21-tokens");
+            expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(true);
+            await next.click();
+            await frame("portrait", "22-tokens-portrait");
+            const unit = translate(lang, "activity.tokens.figure");
+            const compact = tokenCount.toLocaleString(lang, { notation: "compact", maximumSignificantDigits: 3 });
+            const drawn = await portrait.getAttribute("data-lines");
+            expect(drawn).toContain(unit + " · " + compact);
+            expect(drawn).toContain(warning);
+            const alt = await portrait.getAttribute("aria-label");
+            expect(alt).toContain(unit + " · " + tokenCount.toLocaleString(lang));
+            expect(alt).toContain(warning);
+            await checkDownload("23-tokens-export.png");
+            mode = "fresh";
+            await page.goto(server.base + "year");
+            await frame("ocean", "24-fresh");
+            expect(await page.getByText(warning, { exact: true }).count()).toBe(0);
+            await next.click();
+            await frame("portrait", "25-fresh-portrait");
+            expect(await portrait.getAttribute("data-lines")).not.toContain(warning);
+            expect(await portrait.getAttribute("aria-label")).not.toContain(warning);
+            await checkDownload("26-fresh-export.png");
             await page.keyboard.press("Escape");
             await page.waitForURL(server.base);
             errors.push(...pageErrors);

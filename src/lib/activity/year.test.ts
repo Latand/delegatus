@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { yearStory } from "@/components/activity/yearStory";
 import { translate } from "@/lib/i18n/core";
+import { INGEST_CAUGHT_UP_MS } from "./hostSources";
+import { ingestTranscripts } from "./ingest";
 import { ActivityStore, type TurnOwner } from "./store";
 import { commitUsage, DAY, HOUR } from "./tokenStore";
-import { usageRecord } from "./tokenUsage.fixture";
+import { claudeUsage, usageRecord } from "./tokenUsage.fixture";
 import { readYear, YEAR_TURNS, YEAR_USAGE, type Year } from "./year";
 
 const first = Date.UTC(2024, 0, 1), now = Date.UTC(2024, 11, 31, 12);
@@ -33,6 +35,23 @@ function zone(tz: string) {
 const read = (at = now) => readYear(new AbortController().signal, at);
 const deck = (data: Year) => yearStory(data, "en", (key, params) => translate("en", key, params));
 const owner: TurnOwner = { conversation: "one", engine: "claude", role: "builder", pipelineId: null, stageId: null, project: null };
+function transcript(rows: unknown[]) {
+  const file = path.join(dir, "activity.jsonl");
+  fs.writeFileSync(file, rows.map(row => JSON.stringify(row) + "\n").join(""));
+  const { size, mtimeMs } = fs.statSync(file);
+  return async (at: number, complete = true) => {
+    const result = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+      store, listedAt: at, now: () => at, complete,
+      resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one", agent: owner }),
+    });
+    expect(result.failures).toEqual([]);
+    return result;
+  };
+}
+const prompt = (timestamp: string) => ({
+  type: "user", timestamp, uuid: "turn", promptId: "prompt", sessionId: "session", entrypoint: "cli", promptSource: "typed",
+  message: { role: "user", content: "start" },
+});
 function turn(conversation: string, start: number, end: number) {
   const turn = { start, end };
   store.commitFile(conversation, { offset: 1, size: 1, mtimeMs: end, prompted: false,
@@ -112,6 +131,49 @@ test("night ends at local seven on both DST changes, award uses unrounded millis
   expect(deck(await read(first + DAY)).portrait.award).toHaveLength(0);
 });
 
+test("the hour before Santiago skips midnight belongs entirely to the previous evening", async () => {
+  zone("America/Santiago");
+  const ingest = transcript([prompt("2026-09-06T03:00:00Z"), claudeUsage("done", "2026-09-06T04:00:00Z")]);
+  const at = Date.UTC(2026, 8, 6, 5);
+  await ingest(at);
+  const data = await read(at);
+  expect(data.fleet?.total).toBe(HOUR);
+  expect(data.fleet?.daily.slice(247)).toEqual([HOUR, 0]);
+  expect(data.fleet?.night).toBe(0);
+  expect(deck(data).cards.some(c => c.kind === "night")).toBe(false);
+  expect(deck(data).portrait.award).toEqual([]);
+});
+
+test("an unchanged complete token pass expires inside the cache lifetime and recovers on fresh ingest", async () => {
+  const ingest = transcript([claudeUsage("before", "2023-12-31T23:59:00Z"), prompt("2024-01-01T10:00:00Z"),
+    claudeUsage("after", "2024-01-01T10:01:00Z")]);
+  const pass = first + DAY, edge = pass + INGEST_CAUGHT_UP_MS;
+  await ingest(pass);
+  const check = async (at: number, partial: boolean) => {
+    const data = await read(at);
+    expect(data.fleet?.total).toBe(60000);
+    expect(data.usage).toMatchObject({ total: 120, partial });
+    const { cards, portrait } = deck(data);
+    expect(cards.map(c => [c.kind, c.partial])).toEqual([["ocean", partial], ["cache", partial]]);
+    expect(portrait.partial).toBe(partial ? "Partial records" : "");
+  };
+  await check(edge, false);
+  await check(edge + 1, true);
+  expect((await ingest(edge + 2)).filesSkipped).toBe(1);
+  await check(edge + 2, false);
+  store.setHostState("", { error: "unreadable" });
+  await check(edge + 2, true);
+});
+
+test("a counted zero-token response without a turn survives as an observation only", async () => {
+  expect((await read()).usage?.hasRequests).toBe(false);
+  await transcript([claudeUsage("zero", new Date(now - HOUR).toISOString(), 0)])(now, false);
+  const data = await read();
+  expect(data.fleet?.total).toBe(0);
+  expect(data.usage).toMatchObject({ hasRequests: true, total: 0, model: null, partial: true });
+  expect(deck(data).cards).toEqual([]);
+});
+
 test("nested token counters, unknown leaders, ties, reconciliation, invalid subsets and zone fences", async () => {
   usage("first");
   const one = await read();
@@ -150,12 +212,16 @@ test("one snapshot per key, rollback, rollover, invalidation, last disconnect an
   store.setHostState("", { coveredFrom: first, coveredUntil: now });
   expect((await read()).fleet?.partial).toBe(false);
   expect((await read(now + DAY)).through).toBe("2025-01-01");
-  let ticks = 0;
-  await expect(readYear(new AbortController().signal, now, () => ticks++ * 2500)).rejects.toThrow("interrupted");
   const b = new AbortController(), last = readYear(b.signal, now);
   b.abort();
   await expect(last).rejects.toThrow();
   await new Promise(resolve => setImmediate(resolve));
+  expect((await read()).through).toBe("2024-12-31");
+});
+
+test("the monotonic deadline interrupts a read and releases its snapshot", async () => {
+  let ticks = 0;
+  await expect(readYear(new AbortController().signal, now, () => ticks++ * 2500)).rejects.toThrow("interrupted");
   expect((await read()).through).toBe("2024-12-31");
 });
 
@@ -185,13 +251,14 @@ test("indexed seeks skip history, bounded overlap discards the entire fleet and 
 });
 
 test("the last permitted row counts, a surplus row discards the source even with future starts", async () => {
+  const count = () => readYear(new AbortController().signal, now, () => 0);
   store.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500000)
     INSERT INTO activity_turns SELECT '',i,1,i,NULL,'claude','',NULL,NULL,${first}+i*10000,${first}+i*10000+9000 FROM n`);
-  const result = await read();
+  const result = await count();
   expect(result.fleet?.total).toBe(500000 * 9000);
   expect(result.fleet?.peak).toBeNull();
   turn("future", now + DAY, now + 2 * DAY);
-  await expect(read()).rejects.toThrow("limit");
+  await expect(count()).rejects.toThrow("limit");
 }, 30000);
 
 test("aliases, zero input, minute thresholds and a model dimension beyond its cap", async () => {

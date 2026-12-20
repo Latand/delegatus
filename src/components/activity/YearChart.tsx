@@ -115,7 +115,7 @@ function paint(canvas: HTMLCanvasElement, portrait: Portrait) {
     }
     ctx.restore();
   }
-  tiles.forEach((text, i) => {
+  tiles.forEach(({ text }, i) => {
     const gap = award.length ? 100 : 148;
     const y = (award.length ? 934 : 816) + (i - (tiles.length - 1) / 2) * gap;
     line(text, y, text.length <= 32 ? 58 : 44);
@@ -145,7 +145,7 @@ export function YearPortrait({ portrait }: { portrait: Portrait }) {
     return () => { theme.disconnect(); media.removeEventListener("change", draw); };
   }, [portrait]);
   return <canvas ref={ref} width={1080} height={1350} role="img"
-    aria-label={[portrait.heading, ...portrait.award, ...portrait.tiles, portrait.scope, portrait.through, portrait.partial].join(" ")}
+    aria-label={[portrait.heading, ...portrait.award, ...portrait.tiles.map(tile => tile.label), portrait.scope, portrait.through, portrait.partial].join(" ")}
     className="block mx-auto rounded-surface border border-border w-full max-w-[clamp(280px,calc(80dvh-120px),520px)]" />;
 }
 

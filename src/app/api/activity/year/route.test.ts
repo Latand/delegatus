@@ -1,4 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,7 +25,25 @@ const get = (headers: Record<string, string> = {}, query = "") =>
   GET(new NextRequest("http://127.0.0.1/api/activity/year" + query, { headers: { host: "127.0.0.1", ...headers } }));
 
 test("solo, team owner, cold and cached refusals, session revoked during the snapshot and generic read failure", async () => {
-  expect((await get()).status).toBe(200);
+  const missing = await get();
+  expect(missing.status).toBe(200);
+  expect(await missing.json()).toMatchObject({ fleet: null, usage: null, partial: false });
+  const file = activityStorePath();
+  expect(fs.existsSync(file)).toBe(false);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const legacy = new Database(file, { create: true });
+  try {
+    legacy.exec('PRAGMA user_version=1; CREATE TABLE activity_turns (start INTEGER, "end" INTEGER)');
+    const start = Date.UTC(2026, 0, 1);
+    legacy.query("INSERT INTO activity_turns VALUES (?, ?)").run(start, start + 3600000);
+  } finally { legacy.close(); }
+  const original = fs.readFileSync(file);
+  const unsupported = await get();
+  expect(unsupported.status).toBe(503);
+  expect(unsupported.headers.get("cache-control")).toBe("no-store");
+  expect(await unsupported.json()).toBeNull();
+  expect(fs.readFileSync(file).equals(original)).toBe(true);
+  fs.unlinkSync(file);
   const store = ActivityStore.open();
   store.close();
   const agent = { [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) };

@@ -88,8 +88,8 @@ export function YearDeck() {
     return () => window.removeEventListener("keydown", key);
   }, [last]);
 
-  const partial = beat?.partial || (!last && year?.partial);
-  const empty = year?.fleet?.total || year?.usage?.total ? "year.small" : "activity.tokens.coverage.none";
+  const partial = beat?.partial || (!last && (year?.partial || year?.fleet?.partial || year?.usage?.partial));
+  const empty = year?.fleet?.total || year?.usage?.hasRequests || year?.usage?.total ? "year.small" : "activity.tokens.coverage.none";
   const label = failed ? t("activity.failed") : year ? t(empty) : t("common.loadingCap");
   return <main data-year="" className="grid h-dvh grid-rows-[auto_minmax(0,1fr)_auto] bg-board text-primary pl-[max(12px,env(safe-area-inset-left))] pr-[max(12px,env(safe-area-inset-right))] pt-[max(8px,env(safe-area-inset-top))] pb-[max(8px,env(safe-area-inset-bottom))]">
     <MarkPatterns />

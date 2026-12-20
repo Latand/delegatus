@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { setImmediate as yieldLoop } from "node:timers/promises";
 import { ENGINE_MODELS } from "@/lib/agent/models";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -20,9 +21,10 @@ export const YEAR_USAGE = `SELECT day, key, requests, input, cache_read, cache_w
 const limits = { turns: 500_000, pending: 16_384, all: 366, engine: 732, model: 32_768 };
 type Turn = { start: number; end: number; conversation: string };
 type Summary = Parameters<typeof countsFromRow>[0] & { day: string; key: string };
-type Day = ZonedDay & { month: number; morning: number };
+type Day = Pick<ZonedDay, "date" | "start"> & { month: number; morning: number };
 type Window = {
   store: ActivityStore; days: Day[]; now: number; tz: string; clock: (at: number) => string;
+  ingestPartial: boolean;
   check: () => void; pause: () => Promise<void>;
 };
 type Host = ReturnType<ActivityStore["hostState"]>;
@@ -31,13 +33,29 @@ const months = (days: Day[]) => Array<number>(days.at(-1)!.month + 1).fill(0);
 
 function calendar(from: string, to: string, tz: string) {
   const format = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-  const clock = (at: number) => zonedDays(at, 1, tz)[0]!.date + "T" + format.format(at);
-  const days = dateRangeDays({ from, to }, tz).map(day => {
+  const local = new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
+  const dateAt = (at: number) => {
+    const parts = Object.fromEntries(local.formatToParts(at).map(p => [p.type, p.value]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  };
+  const clock = (at: number) => dateAt(at) + "T" + format.format(at);
+  const days = dateRangeDays({ from, to }, tz).map(({ date, start }) => {
+    // Midnight can be skipped or repeated. Only accept the first instant
+    // of the date, searching around the offset estimate when it missed.
+    if (dateAt(start) !== date || dateAt(start - 1) >= date) {
+      let low = start - 24 * HOUR, high = start + 24 * HOUR;
+      while (high - low > 1) {
+        const mid = Math.floor((low + high) / 2);
+        if (dateAt(mid) < date) low = mid;
+        else high = mid;
+      }
+      start = high;
+    }
     // Resolve the wall hour using the offset in effect that morning.
-    const guess = day.start + 7 * HOUR;
+    const guess = start + 7 * HOUR;
     const [hour, minute] = format.format(guess).split(":").map(Number);
     const morning = guess + (7 - hour) * HOUR - minute * 60_000;
-    return { ...day, morning, month: month(day.date) };
+    return { date, start, morning, month: month(date) };
   });
   return { days, clock };
 }
@@ -84,8 +102,7 @@ async function fleet(w: Window, host: Host) {
   const active = new Active();
   let end = now, index = days.length - 1, total = 0, night = 0, peak = 0, peakAt = now;
   let longest = 0, startAt = now, events = 0, seen = 0;
-  let partial = host?.coveredFrom == null || host.coveredFrom > first || host.coveredUntil == null
-    || host.coveredUntil < now - INGEST_CAUGHT_UP_MS || host.error !== null;
+  let partial = w.ingestPartial || host?.coveredFrom == null || host.coveredFrom > first;
   function gap(start: number) {
     const n = active.counts.size;
     while (end > start && n) {
@@ -158,7 +175,7 @@ async function usage(w: Window, meta: UsageMeta | null) {
   const from = days[0]!.date, to = days.at(-1)!.date;
   if (!meta || meta.zone !== tz || meta.target_zone || meta.rebuild_phase || (meta.zone_since && meta.zone_since > from)
     || (meta.expired_before && meta.expired_before > from)) return undefined;
-  let partial = meta.counted_from == null || meta.counted_from > days[0]!.start || meta.complete !== 1
+  let partial = w.ingestPartial || meta.counted_from == null || meta.counted_from > days[0]!.start || meta.complete !== 1
     || !!(meta.pending_bytes || meta.skipped_old || meta.malformed || meta.branch_skipped) || days.some(d => d.start % HOUR);
   const input = months(days), output = months(days);
   const all = emptyTokens(), models = new Map<string, number>();
@@ -204,7 +221,7 @@ async function usage(w: Window, meta: UsageMeta | null) {
   if (claude + codex !== total || requests !== all.requests) partial = true;
   const label = requests === all.requests && best ? publicModel(winner) : null;
   return {
-    total, input, output, partial, cache: all.cacheRead, incoming: total - all.output,
+    total, input, output, partial, hasRequests: all.requests > 0, cache: all.cacheRead, incoming: total - all.output,
     derby: claude && codex && claude + codex === total ? { claude, codex } : null,
     model: label ? { label, best, requests } : null,
   };
@@ -253,7 +270,11 @@ export async function readYear(signal: AbortSignal, now = Date.now(), monotonic 
   const { tz } = readActivitySettings(statePath("activity"));
   const through = zonedDays(now, 1, tz)[0]!.date, from = through.slice(0, 4) + "-01-01";
   const file = activityStorePath(), store = ActivityStore.openReadOnly(file);
-  if (!store) return { through, fleet: null, usage: null, partial: false };
+  if (!store) {
+    // openReadOnly also declines older schemas. Leave migration to the writer.
+    if (statSync(file, { throwIfNoEntry: false })) throw new Error("unsupported activity store");
+    return { through, fleet: null, usage: null, partial: false };
+  }
   let transferred = false;
   try {
     store.db.exec("BEGIN");
@@ -262,7 +283,8 @@ export async function readYear(signal: AbortSignal, now = Date.now(), monotonic 
     const host = store.hostState(LOCAL_HOST_KEY), meta = usageMeta(store.db);
     const coverage = meta && [meta.version, meta.zone, meta.zone_since, meta.expired_before, meta.counted_from,
       meta.complete, meta.pending_bytes, meta.skipped_old, meta.malformed, meta.branch_skipped, meta.target_zone, meta.rebuild_phase];
-    const key = JSON.stringify([file, id, host?.coveredFrom, host?.coveredUntil, host?.error != null, coverage, from, through, tz]);
+    const ingestPartial = host?.coveredUntil == null || host.coveredUntil < now - INGEST_CAUGHT_UP_MS || host.error !== null;
+    const key = JSON.stringify([file, id, host?.coveredFrom, host?.coveredUntil, ingestPartial, coverage, from, through, tz]);
     const old = owner.cache.get(key);
     if (old && now >= old.at && now - old.at < 60_000) return old.year;
     owner.cache.clear();
@@ -279,7 +301,7 @@ export async function readYear(signal: AbortSignal, now = Date.now(), monotonic 
     const job: Pending = { key, at: now, readers: 0, work: Promise.resolve().then(async () => {
       try {
         check();
-        return await compute({ ...calendar(from, through, tz), store, tz, now, check, pause }, through, host, meta);
+        return await compute({ ...calendar(from, through, tz), store, tz, now, ingestPartial, check, pause }, through, host, meta);
       } finally { close(store); }
     }).then(year => {
       check();

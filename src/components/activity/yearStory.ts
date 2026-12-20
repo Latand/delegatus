@@ -14,7 +14,7 @@ export type Chart =
   | { kind: "ruler" };
 export type Beat = {
   kind: Kind; title: string; line: string; hero: string; chart: Chart; partial: boolean;
-  caption?: string; model?: typeof catalogue[number]; full?: string; tile?: string;
+  caption?: string; model?: typeof catalogue[number]; full?: string; tile?: string; tileLabel?: string;
 };
 
 // Round a pair together, keeping either nonempty side visible at the edges.
@@ -77,7 +77,9 @@ export function yearStory(year: Year, locale: Locale, t: TFunction) {
   if (u?.total) {
     const totalCompact = u.total.toLocaleString(locale, { notation: "compact", maximumSignificantDigits: 3 });
     add("ocean", t("year.tokens", { totalCompact }), totalCompact, { kind: "columns", values: u.input, upper: u.output, labels: monthLabels },
-      { full: t("year.tokens", { totalCompact: number(u.total) }) });
+      { full: t("year.tokens", { totalCompact: number(u.total) }),
+        tile: t("activity.tokens.figure") + " · " + totalCompact,
+        tileLabel: t("activity.tokens.figure") + " · " + number(u.total) });
   }
   if (u?.cache && u.incoming) {
     const [cachePct] = shares(u.cache, u.incoming, locale);
@@ -101,7 +103,7 @@ export function yearStory(year: Year, locale: Locale, t: TFunction) {
     scope: t("year.scope"), through: t("year.through", { date: date(through) }),
     partial: cards.some(c => c.partial) ? t("year.partial") : "",
     award: earned ? [t("year.archetype"), t("year.admiral"), t("year.reason", { nightPct: shares(f.night, f.total, locale)[0] })] : [],
-    tiles: tiles.map(c => c.tile ?? c.line),
+    tiles: tiles.map(c => ({ text: c.tile ?? c.line, label: c.tileLabel ?? c.tile ?? c.line })),
     chart: (cards.find(c => c.kind === "fleet") ?? cards.find(c => c.kind === "ocean") ?? cards[0])?.chart,
   };
   return { cards, portrait };
