@@ -114,15 +114,15 @@ export function AccountReserveControls({ account, engine, state, phone, classNam
   const daytimeChoices: string[] = (DAYTIME_CHOICES as readonly string[]).includes(shownDaytime) || shownDaytime === "always"
     ? [...DAYTIME_CHOICES] : [...DAYTIME_CHOICES, shownDaytime];
   const control = phone ? "min-h-11" : "";
-  const select = "max-w-full justify-self-start";
+  const select = "w-full";
   const label = (value: string) => {
     const [shape, percent] = value.split(":");
     return shape === "ceiling" ? t("accounts.reserve.optionCeiling", { percent }) : t("accounts.reserve.optionPace", { percent });
   };
   return (
     <div data-account-reserve-controls={account.id} className="flex flex-col gap-1">
-      {/* One label column for both selects, so they start at the same x at every width. */}
-      <div className={`grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1 ${className}`}>
+      {/* One label column for both selects, so they start at the same x and share the wider one's width. */}
+      <div className={`grid grid-cols-[auto_minmax(0,max-content)] items-center gap-x-2 gap-y-1 ${className}`}>
       <label className="contents">
         <span className="text-muted">{t("accounts.reserve.label")}</span>
         <Select

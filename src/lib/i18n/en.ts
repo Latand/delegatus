@@ -1385,7 +1385,7 @@ export const en = {
   "accounts.reserve.paceLine": "Quota reserve: keeps {percent}% for the reset",
   "accounts.reserve.paceLineNights": "Quota reserve: keeps {percent}% for the reset outside {range}",
   "accounts.reserve.pace": "pace {pace}%/\u2060day",
-  "accounts.reserve.today": "today {spend} of {pace}% a day",
+  "accounts.reserve.today": "today\u00a0{spend} of\u00a0{pace}% a\u00a0day",
   "accounts.reserve.holding": "the reserve holds new work",
   "accounts.reserve.holdingUntil": "the reserve holds new work until {time}",
   "accounts.copyCli": "Copy CLI",

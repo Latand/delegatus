@@ -1384,7 +1384,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "accounts.reserve.paceLine": "Резерв ліміту: лишає {percent}% до скидання",
   "accounts.reserve.paceLineNights": "Резерв ліміту: лишає {percent}% до скидання поза {range}",
   "accounts.reserve.pace": "темп {pace}%/\u2060день",
-  "accounts.reserve.today": "сьогодні {spend} з {pace}% на день",
+  "accounts.reserve.today": "сьогодні\u00a0{spend} з\u00a0{pace}% на\u00a0день",
   "accounts.reserve.holding": "резерв тримає нову роботу",
   "accounts.reserve.holdingUntil": "резерв тримає нову роботу до {time}",
   "accounts.copyCli": "Копіювати CLI",
