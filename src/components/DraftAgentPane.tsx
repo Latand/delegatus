@@ -545,6 +545,7 @@ export function DraftAgentPane({
   const composer = useComposer({
     initialText: () => readField(draftId, "text") || (src ? t("draft.readPrompt", { src }) : ""),
     persistText: (value) => writeField(draftId, "text", value),
+    dictationScope: `llvAgentDraft:${draftId}`,
     submit: (overrideText) => send(overrideText),
     disabled: Boolean(attempt),
     imageCapability: structuredSpawnImageCapability,

@@ -7665,37 +7665,66 @@ describe("message document links", () => {
 
 
 describe("dictation recovery status", () => {
-  browserTest("the missing tail, the buffer stop, both reconnect stops and reconnecting remain readable with the draft", async () => {
+  /* P0, 2026-12-19: a dropped connection erased the dictated words and kept no audio while the
+     notice claimed the text was in the draft. Each outcome now says exactly what is kept; a
+     recording whose transcription failed is offered again from this browser's storage, as a
+     reload finds it, and the retry replaces the kept words with the transcription. */
+  browserTest("lost words keep the shown text and the audio, retry replaces them, and every outcome says what is kept", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "dictation-status");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
     const sockets = ownedBrowserSocketEnvironment();
     let browser: Browser | null = null;
+    const draft = "Confirmed opening words remain in the draft.";
+    const shown = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" };
+    const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["tail", "buffer", "reconnect", "reconnect-lost", "reconnecting"] as const;
-      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "tail" ? translate(lang, "dictation.tailMissing")
-        : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
-          : issue === "reconnect" ? translate(lang, "dictation.reconnectFailed", { seconds: 90 })
-            : issue === "reconnect-lost" ? translate(lang, "dictation.reconnectLost", { seconds: 90 }) : translate(lang, "mic.reconnecting");
+      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "offline"] as const;
+      const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
+        translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
+      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
+        : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
+          : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
           const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
-          if (issue === "reconnecting") {
+          const field = page.locator("textarea");
+          if (issue === "reconnecting" || issue === "offline") {
             // Recording continues: the stop control and its running timer stay beside the notice, inside the row.
-            const chip = page.locator("[data-mic-reconnecting]");
+            const chip = page.locator(issue === "offline" ? "[data-mic-offline]" : "[data-mic-reconnecting]");
             expect(await chip.getAttribute("aria-label")).toBe(translate(lang, "mic.stopRecognize"));
             expect(await chip.innerText()).toContain("1:13");
+            if (issue === "offline") expect(await chip.getAttribute("title")).toBe(translate(lang, "dictation.offline"));
             const row = await chip.boundingBox(); expect(row).not.toBeNull();
             expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
           }
-          expect(await page.locator("textarea").inputValue()).toBe("Confirmed opening words remain in the draft.");
+          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          // A notice that says the shown words stay in the field is true: they are there.
+          if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+          if (issue === "stored" || issue === "retried") {
+            // The words that were on screen are in the field, and the retry sits beside the notice.
+            expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+            const box = await retry.boundingBox(); expect(box).not.toBeNull();
+            expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+            expect(box!.y + box!.height).toBeLessThanOrEqual(844);
+            expect(box!.height).toBeGreaterThanOrEqual(width < 640 ? 44 : 32);
+          } else {
+            expect(await retry.count()).toBe(0);
+            if (issue !== "unsaved") expect(await field.inputValue()).toBe(draft);
+          }
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
           expect(await message.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+          if (issue === "retried") {
+            await retry.click();
+            await page.waitForFunction(() => !document.querySelector("[data-testid='dictation-stored']"));
+            // The transcription replaces the kept words in place; nothing is doubled and the notice is gone.
+            expect(await field.inputValue()).toBe(`${draft} ${recovered[lang]}`);
+          }
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${issue}.png`), fullPage: true });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
