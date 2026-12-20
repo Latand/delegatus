@@ -12,7 +12,7 @@ import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
 import { attemptTempTally, scheduledSweep } from "@/lib/pipelines/worktreeSweepWorker";
 import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
-import { FileTransactionBusyError, legacySweepWriterEnded, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyProofPorts, sweepLegacyRefusal, withFileTransactionAsync } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, type SweepLegacyProofGap, legacySweepWriterEnded, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyProofPorts, sweepLegacyRefusal, withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { attemptRetentionCategory, attemptScratchCategories } from "@/lib/state/diskPressure";
 import { seatTickMachineLine } from "@/lib/monitor/seatTickSources";
 import { attemptTempSweepStatus } from "@/lib/tempSweep";
@@ -389,7 +389,7 @@ test("an admission that ends by abort records the claims it found and the ones i
   let abortDuringProof: AbortController | null = null;
   const reads = spyOn(fsp, "readdir").mockImplementation((async (...args: Parameters<typeof fsp.readdir>) => {
     if (String(args[0]) === proc) abortDuringProof?.abort();
-    return readdir(...(args as [string]));
+    return readdir(...args);
   }) as typeof fsp.readdir);
   restore.push(() => reads.mockRestore());
   const admit = async () => {
@@ -479,7 +479,7 @@ test("a legacy claim is proven ended only by a complete process table from the i
   // The writer's PID now names another process; only start times count.
   processTable({ processes: [["100", "500"], ["4321", "900"]] });
   expect(await legacySweepWriterEnded(record)).toEqual({ ended: true });
-  const gaps: [Parameters<typeof processTable>[0], string, string?][] = [
+  const gaps: [Parameters<typeof processTable>[0], SweepLegacyProofGap, string?][] = [
     [{ processes: [["100", "500"], ["300", "777"]] }, "start_time_in_use"],
     [{ processes: [["100", "500"]], namespace: "pid:[4026532001]" }, "not_initial_pid_namespace"],
     [{ processes: [["100", "500"]], mount: "rw,nosuid - proc proc rw,hidepid=2" }, "process_table_hidden"],
