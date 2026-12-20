@@ -84,7 +84,8 @@ import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { AccountContext, ProjectSpawnResolution } from "@/lib/accounts/contracts";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
+import { selectionInactiveIds } from "@/lib/accounts/projectSelection";
 import {
   ENGINE_NOT_CONNECTED,
   engineNotConnectedDetails,
@@ -9755,6 +9756,16 @@ async function spawnCorrelatedRunStage(
       const previous = spawnAdmissionFailure(attempt);
       const reason = previous && !detail.includes(previous) ? new SpawnAdmissionBudgetExhausted(previous).message : detail;
       await park(pipeline, controllerWaitParkDetail(attempt, ports.now(), reason, admissionStartedAt), attempt);
+      return;
+    }
+    /* The stage names an account the operator hid. Nothing was reserved, so it
+       parks with that reason and stays parked: no capacity hold, provider retry
+       or quota reset re-admits it. Reassigning the stage's account, or showing
+       the account again, and retrying the stage does. */
+    if (error instanceof ProjectAccountRefusedError && error.resolution.kind === "inactive"
+      && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId) {
+      attempt.completedAt = ports.now();
+      await park(pipeline, detail, attempt, { kind: "account-inactive" });
       return;
     }
     if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
@@ -19887,6 +19898,10 @@ async function applyPipelinePatch(
                 : `project ${pipeline.project} allows no ${engine} account`,
               status: 409,
             };
+          }
+          /* Reassigning onto an account the operator hid would park the stage again. */
+          if ((engine === "claude" || engine === "codex") && selectionInactiveIds(engine).has(requested)) {
+            return { error: projectAccountRefusalDetail({ kind: "inactive", accountId: requested, allowedAccountIds: allowed ?? [] }, engine, pipeline.project), status: 409 };
           }
           target.account = requested;
         }

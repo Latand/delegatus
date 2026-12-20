@@ -46,7 +46,7 @@ import type { ViewerDeploymentList, ViewerDeploymentReceipt, ViewerDeploymentReq
 
 import { failedUpdateId, launchUpdateAgent, productionUpdateAgentPorts, updateAgentView, type UpdateAgentPorts, type UpdateAgentResult } from "./agentFallback";
 import { applyCheck, initialCheck, type CheckSlice, type ManagedComparison, type ManagedServing } from "./checkState";
-import { CheckError, ensureCommit, targetOnCurrentBranch, trackedUpdateHistory, updateRange, type CheckInput, type CheckOutcome } from "./git";
+import { CheckError, ensureCommit, GREEN_SCAN_LIMIT, targetOnCurrentBranch, trackedUpdateHistory, updateRange, type CheckInput, type CheckOutcome } from "./git";
 import { readLauncherRecord, launcherControlFile, type LauncherProcess, type LauncherRecord, type LauncherRole } from "./launcher";
 import {
   DeploymentBusyError,
@@ -451,7 +451,8 @@ export class SelfUpdateService {
     this.changes.emit();
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
-    if (enabled) { this.ensureChecked(); void this.autoTick(); }
+    // The automatic target is judged by a check made while they are on.
+    if (enabled) { if (this.slice.autoTarget === undefined && this.slice.check.state !== "checking") void this.check(); else this.ensureChecked(); void this.autoTick(); }
     else this.schedulePoll();
     return { ok: true, ...(receiptId ? { replaySnapshot } : {}) };
   }
@@ -487,7 +488,9 @@ export class SelfUpdateService {
     if (this.disabledByAdmin) return { availability: "disabled-by-admin", enabled: false, off: null, phase: "idle", target: null, green: null, blockers: null, waitingSince: null, longWait: false, decision: null, drain: null };
     const built = snapshot.installed.sha;
     const target = auto.off ? (this.described.get(auto.off.target) ?? { ...UNKNOWN_REVISION, sha: auto.off.target, short: shortSha(auto.off.target) })
-      : auto.drain ? auto.drain.target : auto.managedPending?.target ?? this.slice.available ?? (built && (snapshot.serving.web?.sha !== built || snapshot.serving.runtimeHost?.sha !== built) ? snapshot.installed : null);
+      // With no green revision to install, the offered one and its verdict
+      // say what automatic updates wait for.
+      : auto.drain ? auto.drain.target : auto.managedPending?.target ?? this.autoAvailable() ?? this.slice.available ?? (built && (snapshot.serving.web?.sha !== built || snapshot.serving.runtimeHost?.sha !== built) ? snapshot.installed : null);
     const sha = target?.sha ?? null;
     const pending = auto.pending;
     const managedPending = auto.managedPending;
@@ -657,7 +660,7 @@ export class SelfUpdateService {
     if (!this.autoEnabled && !this.hasAutoCustody()) return;
     if ((await this.autoAvailability(decision)) !== "available" || (!this.autoEnabled && !this.hasAutoCustody()) || this.auto.pending) return;
     const staleBuilt = snapshot.installed.sha && (snapshot.serving.web?.short !== snapshot.installed.short || snapshot.serving.runtimeHost?.short !== snapshot.installed.short);
-    const target = this.auto.drain ? this.auto.drain.target : this.slice.available ?? ((staleBuilt || this.auto.waitingSince) ? snapshot.installed : null);
+    const target = this.auto.drain ? this.auto.drain.target : this.autoAvailable() ?? ((staleBuilt || this.auto.waitingSince) ? snapshot.installed : null);
     if (!target?.sha) return;
     const serves = (revision: Revision | null) => revision?.sha === target.sha || revision?.short === target.short;
     if (snapshot.installed.sha === target.sha && observedHealthy && serves(snapshot.serving.web) && serves(snapshot.serving.runtimeHost)) {
@@ -680,7 +683,7 @@ export class SelfUpdateService {
       if (snapshot.busy || this.checking || snapshot.check.state === "checking" || needsMemory()) return;
       green = await this.refreshGreen(target.sha, record.checkout!, green);
       const admissionSnapshot = await this.snapshot();
-      if (green.state !== "green" || (!this.autoEnabled && !this.hasAutoCustody()) || this.auto.pending || (!this.draining() && this.slice.available?.sha !== target.sha)
+      if (green.state !== "green" || (!this.autoEnabled && !this.hasAutoCustody()) || this.auto.pending || (!this.draining() && this.autoAvailable()?.sha !== target.sha)
         || this.active() || admissionSnapshot.busy || this.checking || admissionSnapshot.check.state === "checking" || needsMemory()) return;
       const runner = this.runnerFor(record);
       if (!this.auto.rollbackCaptured) {
@@ -780,12 +783,19 @@ export class SelfUpdateService {
     }
   }
 
+  /** The revision automatic updates install: the newest the last check found
+      green under the automatic policy, or the offered update when that check
+      did not judge one. A red or unfinished tip is never this target. */
+  private autoAvailable(): Revision | null {
+    return this.slice.autoTarget !== undefined ? this.slice.autoTarget : this.slice.available;
+  }
+
   private async autoGreen(target: string, repo: string, now: number): Promise<GreenVerdict> {
     let green = this.auto.green[target] ?? null;
     if (!green || (["pending", "unknown", "red", "untested-tree"].includes(green.state) && (!green.nextAt || Date.parse(green.nextAt) <= now))) {
       green = await this.greenReader.read(this.deps.remote, this.deps.branch, target, repo, green?.firstReadAt, ["red", "untested-tree"].includes(green?.state ?? ""));
       if (["pending", "unknown", "red", "untested-tree"].includes(green.state)) green = { ...green, nextAt: green.nextAt ?? new Date(now + 15 * 60_000).toISOString() };
-      this.auto = { ...this.auto, green: Object.fromEntries(Object.entries({ ...this.auto.green, [target]: green }).slice(-8)) };
+      this.auto = { ...this.auto, green: Object.fromEntries(Object.entries({ ...this.auto.green, [target]: green }).slice(-2 * GREEN_SCAN_LIMIT)) };
       this.saveAuto();
     }
     return green;
@@ -810,9 +820,9 @@ export class SelfUpdateService {
       current green main. Keep the cohort's hold and cumulative wait intact. */
   private async advanceFailedDrain(target: Revision, repo: string, now: number, managed = false): Promise<void> {
     const drain = this.auto.drain;
-    const candidate = this.slice.available;
+    const candidate = this.autoAvailable();
     const eligible = () => this.autoEnabled && !this.hasAutoCustody() && !this.checking
-      && this.slice.check.state === "update-available" && this.slice.available?.sha === candidate?.sha
+      && this.slice.check.state === "update-available" && this.autoAvailable()?.sha === candidate?.sha
       && this.auto.drain?.id === drain?.id && this.auto.drain?.target.sha === target.sha
       && this.auto.green[target.sha]?.state === "red"
       && this.runner?.state.state !== "running" && this.savedUpdate?.state !== "running";
@@ -846,7 +856,7 @@ export class SelfUpdateService {
       this.saveAuto();
     }
     if (!this.draining()) {
-      const revision = snapshot.mode === "checkout" && snapshot.installed.sha === target ? snapshot.installed : snapshot.available;
+      const revision = snapshot.mode === "checkout" && snapshot.installed.sha === target ? snapshot.installed : this.autoAvailable();
       if (revision?.sha === target) {
         const drain = { id: randomUUID(), target: revision, since: at, overranAt: null, blockers: null };
         // Checkpoint ownership before publishing persistent admission. Both
@@ -1076,7 +1086,7 @@ export class SelfUpdateService {
       // and do not admit a request. Re-enabling will re-check current policy.
       if (!this.autoEnabled) return;
       if ((this.slice.check.state === "update-available" || this.slice.check.state === "up-to-date")
-        && this.slice.available?.sha !== pending.target.sha) {
+        && this.autoAvailable()?.sha !== pending.target.sha) {
         // The host does not know this key and a successful check moved past
         // its target. No accepted transaction remains to own launch custody.
         // Recheck admission without resetting the cumulative wait.
@@ -1090,8 +1100,8 @@ export class SelfUpdateService {
     if (!this.autoEnabled) return;
     if ((await this.autoAvailability(decision)) !== "available" || !this.autoEnabled || managedActive(this.managed)
       || this.checking || snapshot.check.state === "checking") return;
-    const target = this.draining() ? this.auto.drain!.target : pending?.target ?? this.slice.available;
-    if (this.slice.check.state !== "update-available" || !target?.sha || (!this.draining() && this.slice.available?.sha !== target.sha)
+    const target = this.draining() ? this.auto.drain!.target : pending?.target ?? this.autoAvailable();
+    if (this.slice.check.state !== "update-available" || !target?.sha || (!this.draining() && this.autoAvailable()?.sha !== target.sha)
       || snapshot.installed.sha === target.sha
       || this.managed?.phase === "succeeded" && this.managed.target === target.sha) return;
     const now = this.deps.now();
@@ -1119,7 +1129,7 @@ export class SelfUpdateService {
     const finalSnapshot = await this.snapshot();
     const finalProbe = this.deps.quiet ? await probeQuiet(finalSnapshot, this.deps.quiet, this.deps.now(), this.draining(), "live") : null;
     this.autoBlockers = finalProbe?.blockers ?? null;
-    if (!this.quietAdmits(finalProbe) || (!this.draining() && finalSnapshot.available?.sha !== target.sha) || finalSnapshot.installed.sha === target.sha
+    if (!this.quietAdmits(finalProbe) || (!this.draining() && this.autoAvailable()?.sha !== target.sha) || finalSnapshot.installed.sha === target.sha
       || this.checking || finalSnapshot.check.state === "checking" || !this.autoEnabled) {
       this.auto = { ...this.auto, quietSince: null, lastBlockers: finalProbe?.blockers ?? this.auto.lastBlockers };
       this.saveAuto();
@@ -1135,7 +1145,7 @@ export class SelfUpdateService {
       const current = await this.decide();
       if (current.mode !== "managed" || (await this.autoAvailability(current)) !== "available" || !this.autoEnabled
         || managedActive(this.managed) || this.checking || this.slice.check.state !== "update-available"
-        || (!this.draining() && this.slice.available?.sha !== target.sha)) return;
+        || (!this.draining() && this.autoAvailable()?.sha !== target.sha)) return;
       green = await this.refreshGreen(target.sha, repo, green);
       const currentArtifact = await this.managedArtifactGreen(target.sha, repo, this.deps.now(), true);
       if (currentArtifact.state !== "green") {
@@ -1150,7 +1160,7 @@ export class SelfUpdateService {
       this.autoBlockers = admissionProbe?.blockers ?? null;
       if (activeRestartGate(gateFile, this.deps.now()) !== gateId || !reachable || green.state !== "green" || !this.quietAdmits(admissionProbe) || !this.autoEnabled || this.checking || this.active()
         || admissionSnapshot.check.state === "checking" || admissionSnapshot.installed.sha === target.sha
-        || (!this.draining() && (admissionSnapshot.available?.sha !== target.sha || this.slice.available?.sha !== target.sha))) {
+        || (!this.draining() && this.autoAvailable()?.sha !== target.sha)) {
         this.auto = { ...this.auto, quietSince: null, lastBlockers: admissionProbe?.blockers ?? this.auto.lastBlockers };
         this.saveAuto();
         return;
@@ -1334,7 +1344,7 @@ export class SelfUpdateService {
     // ApplyController alone releases its request's hold after serving proof.
     if (!lease?.persistent || lease.id === "unreadable" || lease.id === this.apply.current?.requestId
       || !/^[a-f0-9]{40}$/i.test(lease.target)) return;
-    const target = [this.auto.managedPending?.target, this.slice.available, this.slice.installed]
+    const target = [this.auto.managedPending?.target, this.slice.autoTarget, this.slice.available, this.slice.installed]
       .find(revision => revision?.sha === lease.target)
       ?? { ...UNKNOWN_REVISION, sha: lease.target, short: shortSha(lease.target) };
     const admitted = this.hasAutoCustody();
@@ -1558,14 +1568,33 @@ export class SelfUpdateService {
 
   private async checkInput(decision: ModeDecision): Promise<CheckInput | null> {
     const { remote, branch } = this.deps;
+    const github = !!githubRepositoryOfRemote(remote);
+    // Automatic updates judge with their own policy and persisted verdicts,
+    // and only while they are on: an install with them off reads no more of
+    // GitHub than its Update needs.
+    const auto = (repo: string, managed: boolean) => github && this.autoEnabled ? {
+      auto: async (sha: string) => {
+        const verdict = await this.autoGreen(sha, repo, this.deps.now());
+        return verdict.state === "green" && managed ? this.managedArtifactGreen(sha, repo, this.deps.now()) : verdict;
+      },
+    } : {};
     if (decision.mode === "checkout" && decision.record?.checkout) {
-      const installed = (await new ReleasePointer(decision.record.releasePointer, decision.record.checkout).current()).sha || "HEAD";
-      return { repo: decision.record.checkout, remote, branch, installed };
+      const repo = decision.record.checkout;
+      const installed = (await new ReleasePointer(decision.record.releasePointer, repo).current()).sha || "HEAD";
+      return { repo, remote, branch, installed, ...(github ? { green: {
+        // The policy Update's own admission applies, so what it offers passes.
+        manual: (sha: string) => this.greenReader.read(remote, branch, sha, repo, undefined, false, "manual-update"),
+        ...auto(repo, false),
+      } } : {}) };
     }
     if (decision.mode === "managed") {
       const revision = this.deps.web.revision;
       if (!revision) throw new CheckError("no-release-target", "The serving Viewer revision is unknown");
-      return { repo: await this.deps.prepareCheckRepo(), remote, branch, installed: revision, fetchInstalled: true };
+      // Update installs the selection scan's newest verified revision; the
+      // offered tip stays the scan's starting point.
+      const repo = await this.deps.prepareCheckRepo();
+      const green = auto(repo, true);
+      return { repo, remote, branch, installed: revision, fetchInstalled: true, ...("auto" in green ? { green } : {}) };
     }
     return null;
   }

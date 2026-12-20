@@ -6019,6 +6019,17 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
   // forwards content and retains structuredContent as metadata. Keep their
   // JSON text once; internal clients still consume the structured object.
   // No registered tool declares outputSchema, so text-only output is valid.
+  registerViewerMcpTools(server, service, tools, textOnly);
+  return server;
+}
+
+/**
+ * Register the Viewer MCP tools on a server: the one registry every surface
+ * serves, the agents' stdio and `/api/mcp` servers and the external OAuth
+ * endpoint (`src/lib/mcp/observer/http.ts`), so a tool added here appears on
+ * each of them.
+ */
+export function registerViewerMcpTools(server: McpServer, service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false): void {
   const response = (result: McpToolResult) => mcpToolResponse(result,
     textOnly || mcpTextResultClient(server.server.getClientVersion()?.name));
   for (const toolName of tools) {
@@ -6094,7 +6105,6 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
       }
     });
   }
-  return server;
 }
 
 /** The retired names exist only for a runtime-host-admitted update probe.
@@ -6136,11 +6146,14 @@ export const MCP_HTTP_CLIENT_ID = "llv-spawn-capability";
     for a request that did not come through it (every stdio call). */
 function mcpHttpCallerFromAuthInfo(authInfo: unknown): (McpHttpCaller & { cancelSignal: (requestId: unknown) => AbortSignal | null }) | null {
   if (!authInfo || typeof authInfo !== "object") return null;
-  const { clientId, token, extra } = authInfo as { clientId?: unknown; token?: unknown; extra?: { cancelSignal?: unknown; nativePeer?: McpHttpCaller["nativePeer"]; unidentified?: boolean; paginationIdentity?: unknown } };
+  const { clientId, token, extra } = authInfo as { clientId?: unknown; token?: unknown; extra?: { cancelSignal?: unknown; nativePeer?: McpHttpCaller["nativePeer"]; unidentified?: boolean; paginationIdentity?: unknown; oauthMember?: unknown } };
   if (clientId !== MCP_HTTP_CLIENT_ID || typeof token !== "string" || !token) return null;
   const lookup = typeof extra?.cancelSignal === "function" ? extra.cancelSignal as (requestId: unknown) => unknown : null;
+  const member = extra?.oauthMember as { memberId?: unknown; grantId?: unknown } | undefined;
   return {
-    ...(extra?.nativePeer ? { nativePeer: extra.nativePeer } : extra?.unidentified ? {
+    ...(member && typeof member.memberId === "string" && member.memberId && typeof member.grantId === "string" && member.grantId
+      ? { oauthMember: { memberId: member.memberId, grantId: member.grantId } }
+      : extra?.nativePeer ? { nativePeer: extra.nativePeer } : extra?.unidentified ? {
       ...(typeof extra.paginationIdentity === "string" && extra.paginationIdentity ? { paginationIdentity: extra.paginationIdentity } : {}),
     } : { capability: token }),
     cancelSignal: (requestId) => {
