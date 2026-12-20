@@ -13,6 +13,7 @@ import { maintenanceAnnouncements, maintenancePageToken } from "./seatMaintenanc
 import { isTerminalHighSignalEvent } from "@/lib/lifecycle/vocabulary";
 
 import { seatTickRetryGuardRef, seatTickSourceGapRef, ORCHESTRATOR_ALERT_REF, SEAT_TICK_SETTINGS_REF } from "./cards";
+import { SEAT_TICK_CHECK_ERROR_LIMIT } from "./seatTickWatchdog";
 import { evidenceStallReason } from "./classify";
 import { seatTickReminders, seatTickStoppedLanes, taskIsOverdue, reminderDeliveredVersion, pauseReminderReady, recentReminderVersion, retainedWaitingSweepVersion } from "./seatTickReminders";
 import { TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_MOVE } from "@/lib/tasks/dueStep";
@@ -1053,7 +1054,7 @@ function evidenceGaps(input: SeatTickCheckInput): SeatTickEvidenceGap[] {
       source: "children",
       gap: input.childrenUnavailable,
       detail: `the seat's spawned children could not be read (${input.childrenUnavailable}): `
-        + `${seatTickChildrenGapClause(input.childrenUnavailable)}, so a running or finished worker cannot be named in this wake`,
+        + `${seatTickChildrenGapClause(input.childrenUnavailable, input.discoveryDetail)}, so a running or finished worker cannot be named in this wake`,
     });
   }
   return gaps;
@@ -1065,13 +1066,13 @@ function evidenceGaps(input: SeatTickCheckInput): SeatTickEvidenceGap[] {
  * verdict and the standing card, so the three cannot describe one token three
  * ways.
  */
-export function seatTickChildrenGapClause(gap: SeatTickChildrenGap): string {
+export function seatTickChildrenGapClause(gap: SeatTickChildrenGap, discoveryDetail?: string): string {
   switch (gap) {
     case "registry-unreadable": return "the registry read failed";
     case "children-unindexed": return "the registry backend has no indexed lineage projection, so children cannot be paged";
     case "migration-pending": return "the SQLite accounting has not finished importing the legacy tick state";
     case "migration-blocked": return "the legacy tick state at state/seat-tick.json cannot be imported and blocks every wake until it is fixed or removed";
-    case "discovery-incomplete": return "an owner's lineage page or the seat file's revocations could not be read to the end";
+    case "discovery-incomplete": return discoveryDetail || "an owner's lineage page or the seat file's revocations could not be read to the end";
     case "ledger-gap": return "a child's event ledger was replaced, torn, malformed or skipped a sequence";
     case "ledger-pending": return "a child left its running state and its ledger has not been read yet";
     case "child-departed": return "a tracked child no longer projects under this seat and project";
@@ -1127,7 +1128,7 @@ function sourceGapReport(
            the legacy file looked at, a torn ledger wants nothing, a departed
            child wants the seat's spawn records checked. */
         : `The seat's spawned children have not been fully accountable since ${since}: `
-          + seatTickChildrenGapClause(gap.gap as SeatTickChildrenGap),
+          + seatTickChildrenGapClause(gap.gap as SeatTickChildrenGap, input.discoveryDetail),
     },
     gap: { ...gap, reported: true },
   };
@@ -1727,9 +1728,15 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   if (reasons.length > 0) {
     // A priority deployment omits backlog; an unreadable ask source cannot
     // complete it. Both can deliver known work while retaining catch-up debt.
-    const catchUp = input.deploySettlementWakeDue || input.workerAsksObserved === false ? null : seatTickCatchUp(input);
+    // Stuck discovery cannot hold known work either: the wake names the
+    // missing evidence and the catch-up stays owed until discovery ends.
+    const standing = discoveryGapStanding(input);
+    const catchUp = input.deploySettlementWakeDue || input.workerAsksObserved === false || (standing && input.discoveryStalled) ? null : seatTickCatchUp(input);
     if (catchUp && (input.childrenCatchUpPending || ["discovery-incomplete", "ledger-pending", "migration-pending"].includes(input.childrenUnavailable ?? ""))) {
-      return { verdict: { kind: "error", detail: "catch-up is collecting the remaining held child outcomes; the next check continues" },
+      // Discovery still moving holds the catch-up without failing the check.
+      return { verdict: { kind: standing ? "quiet" : "error", detail: input.childrenUnavailable === "discovery-incomplete"
+        ? `catch-up awaits child discovery (discovery-incomplete): ${seatTickChildrenGapClause(input.childrenUnavailable, input.discoveryDetail)}`
+        : "catch-up is collecting the remaining held child outcomes; the next check continues" },
         state, cards, reportedSourceGap, reportedChildrenGap };
     }
     if (catchUp) offered = offered.filter(item => !catchUp.after || seatTickCatchUpItemCursor(item) > catchUp.after)
@@ -1775,7 +1782,16 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
     const subject = first.source === "children"
       ? "the seat's spawned children"
       : "the open pull requests of this project's finished lanes";
-    const clause = first.source === "children" ? `: ${seatTickChildrenGapClause(first.gap as SeatTickChildrenGap)}` : "";
+    const clause = first.source === "children" ? `: ${seatTickChildrenGapClause(first.gap as SeatTickChildrenGap, input.discoveryDetail)}` : "";
+    /* Discovery that keeps missing one damaged page is carded and named on
+       every wake; failing each check on it alone would reopen the check
+       alarm for a condition already on the board. */
+    if (discoveryGapStanding(input) && gaps.every(gap => gap.source === "children")) {
+      return {
+        verdict: { kind: "quiet", detail: `no known work is owed; ${subject} remain partly unverified (${first.gap})${clause}; discovery continues next check` },
+        state, cards, reportedSourceGap, reportedChildrenGap,
+      };
+    }
     return {
       verdict: {
         kind: "error",
@@ -1814,6 +1830,17 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   }
 
   return { verdict: { kind: "quiet", detail: `${intervalAgenda ? "nothing owed" : "no eligible interval agenda: unparented workers and inbox cards alone do not qualify"}${unplaced}` }, state: { ...quiet(state, at), idleSince: null }, cards: [] };
+}
+
+/** Whether child discovery has stayed incomplete for long enough that a
+    check failing on it alone would only feed the check-error alarm. The run
+    starts with one failed check; from the next one the gap is named without
+    failing, so discovery alone never reaches the alarm. Known work waits for
+    a catch-up only while discovery still moves (`discoveryStalled`). */
+function discoveryGapStanding(input: SeatTickCheckInput): boolean {
+  const gap = input.state.childrenGap;
+  return input.childrenUnavailable === "discovery-incomplete" && !input.childrenCatchUpPending
+    && gap?.gap === "discovery-incomplete" && gap.attempts >= SEAT_TICK_CHECK_ERROR_LIMIT - 1;
 }
 
 /* ── The report ledger (docs/design/orchestrator-reports.md §5.1) ─────────── */

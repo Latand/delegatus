@@ -12,7 +12,7 @@ import type { OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 import { overdueSweepCursor, shownOverdueDates } from "./seatTickReminders";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { forEachCooperatively as forEachSharedRow } from "@/lib/cooperative";
-import { forEachSeatTickRow as forEachCooperatively, seatTickYield as yieldToRuntime, assertSeatTickWork, guardedSeatTickPort, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkSignal } from "./seatTickWork";
+import { forEachSeatTickRow as forEachCooperatively, seatTickYield as yieldToRuntime, assertSeatTickWork, guardedSeatTickPort, seatTickMutation, seatTickWorkNow, seatTickWorkRemainingMs, seatTickWorkSignal } from "./seatTickWork";
 import { systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
@@ -45,7 +45,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOwner, type OwnerDiscovery, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -55,11 +55,14 @@ import {
   SPAWN_STARTING_ADMISSION_LEASE_MS,
   type AgentRegistryEntry,
   type RegistryFile,
+  type SeatChildrenAnchor,
   type SeatChildrenPage,
   type SpawnLineageEdge,
   type SpawnReceipt,
 } from "@/lib/agent/registry";
 import { linkedContext, machineLabel, runsHere } from "@/lib/links/linked";
+import { stateLockDeferral } from "@/lib/state/lockWait";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
@@ -2434,6 +2437,11 @@ const READY_PAGE = 20;
 const POLL_PROJECTION_LIMIT = PROJECTION_LIMIT - READY_PAGE;
 /** Lineage edges one discovery page reads. */
 const DISCOVERY_PAGE = 20;
+// Empty lineage pages consume no projection rows, so also cap owner visits.
+const PREDECESSOR_VISITS = 100;
+/** Completed owners visited per check even while priority owners wait. */
+const ORDINARY_OWNER_VISITS = 2;
+const DISCOVERY_MS = 500;
 
 /**
  * The last record of a transcript the Viewer can actually resolve (#1783).
@@ -2610,6 +2618,8 @@ function projectChild(
 interface ChildEvidence {
   children: SeatTickChildInput[];
   unavailable: SeatTickChildrenGap | null;
+  discoveryDetail?: string;
+  discoveryStalled?: boolean;
   catchUpPending: boolean;
   ledgerWarnings: SeatTickSignalInput[];
 }
@@ -2702,36 +2712,80 @@ async function childWork(
   let bytesLeft = TICK_LEDGER_BYTES;
   const coldVisits: AccountingChild[] = [];
 
-  /** One owner's next discovery page. */
-  const discover = async (owner: AccountingOwner): Promise<boolean> => {
-    const page = seatChildren(owner.conversationId, owner.after, DISCOVERY_PAGE);
-    if (!page) return false;
-    const discoveries = [page];
-    let bootstrap = owner.bootstrap;
-    let after = page.after;
-    if (!owner.after && !owner.bootstrap && !page.complete) {
-      // Capture the tail independently; the unread history keeps its own cursor.
-      bootstrap = { after: page.after };
-      after = page.latest ?? page.after;
-    } else if (bootstrap && projectedRows <= 20) {
-      const history = seatChildren(owner.conversationId, bootstrap.after, DISCOVERY_PAGE);
-      if (history) {
-        discoveries.push(history);
-        bootstrap = history.complete ? undefined : { after: history.after };
-      }
+  const missing = new Set<string>();
+  // Discovery shares the check's own clock, so its cutoff is the check's.
+  const deadline = seatTickWorkNow() + Math.min(DISCOVERY_MS, (seatTickWorkRemainingMs() ?? Infinity) / 4);
+  const expired = () => seatTickWorkNow() >= deadline;
+  const mutateDiscovery = <T>(label: string, operation: () => T) =>
+    seatTickMutation(label, operation, Math.max(0, deadline - seatTickWorkNow()));
+  /** A discovery commit the accounting lock defers keeps its evidence for
+      the next check rather than failing the children read. */
+  const commitDiscovery = async (label: string, operation: () => unknown): Promise<boolean> => {
+    try { await mutateDiscovery(label, operation); return true; }
+    catch (error) {
+      if (!stateLockDeferral(error) && !(error instanceof FileTransactionBusyError)) throw error;
+      assertSeatTickWork();
+      missing.add("a discovery page waits for the accounting lock");
+      return false;
     }
-    const discovered: { child: AccountingChild; position: TicketPosition }[] = [];
-    for (const discoveredPage of discoveries) for (const id of discoveredPage.keys) {
-      const edge = discoveredPage.file.lineageEdges[id];
-      const child = classify(discoveredPage, id);
+  };
+  let damagedEpoch: number | undefined;
+  /** Whether this check moved discovery forward at all; a gap that stands
+      without moving is stuck rather than still being read. */
+  let progressed = false;
+
+  /** Classify a page's edges in order while time remains. Returns the anchor
+      after the last covered edge, so a cut leaves the rest of the page to the
+      next visit; without per-edge orders a cut keeps the page's own start. */
+  const cover = (page: SeatChildrenPage, start: SeatChildrenAnchor | null, owner: AccountingOwner,
+    discovered: { child: AccountingChild; position: TicketPosition }[]): { anchor: SeatChildrenAnchor | null; cut: boolean } => {
+    for (const [index, id] of page.keys.entries()) {
+      if (expired()) {
+        const order = index > 0 ? page.orders?.[index - 1] : undefined;
+        return { anchor: order === undefined ? start : { key: page.keys[index - 1]!, order }, cut: true };
+      }
+      const edge = page.file.lineageEdges[id];
+      const child = classify(page, id);
       if (child && edge?.evidence.launchId) discovered.push({
         child: accounting.child(id, owner.conversationId, edge.evidence.launchId, child.input),
         position: child.input.status === "terminal" ? "head" : "tail",
       });
     }
-    await seatTickMutation("discovery", () => accounting.discovery({ ...owner, after: page.evidenceGap ? owner.after : after, bootstrap }, discovered));
-    if (bootstrap || discoveries.some((value) => value.evidenceGap || !value.complete)) gaps.add("discovery-incomplete");
-    return true;
+    return { anchor: page.after, cut: false };
+  };
+
+  /** Preserve a failed anchor, including when a short history page would
+      otherwise end bootstrap. Already classified children remain usable. */
+  const discover = (owner: AccountingOwner): OwnerDiscovery | null => {
+    const page = seatChildren(owner.conversationId, owner.after, DISCOVERY_PAGE);
+    if (!page) return null;
+    const discovered: { child: AccountingChild; position: TicketPosition }[] = [];
+    const forward = cover(page, owner.after, owner, discovered);
+    let cut = forward.cut;
+    let damaged = page.evidenceGap;
+    let bootstrap = owner.bootstrap;
+    let after = page.evidenceGap ? owner.after : forward.anchor;
+    if (!owner.after && !bootstrap && !page.complete && !page.evidenceGap) {
+      // The first page is history: continue it from what was covered and
+      // follow new edges from the high water captured with it.
+      bootstrap = { after: forward.anchor };
+      after = page.latest ?? page.after;
+    } else if (bootstrap && !cut && projectedRows <= 20 && !expired()) {
+      const history = seatChildren(owner.conversationId, bootstrap.after, DISCOVERY_PAGE);
+      if (history) {
+        const covered = cover(history, bootstrap.after, owner, discovered);
+        cut = covered.cut;
+        damaged ||= history.evidenceGap;
+        if (!history.evidenceGap) bootstrap = history.complete && !covered.cut ? undefined : { after: covered.anchor };
+      }
+    }
+    if (damaged) damagedEpoch ??= owner.epoch;
+    if (cut) missing.add("the discovery deadline cut a lineage page");
+    const incomplete = damaged || cut || !!bootstrap || !page.complete;
+    // A stuck page moves nothing: no child, no anchor and no finished owner.
+    const moved = discovered.length > 0 || JSON.stringify([after, bootstrap ?? null]) !== JSON.stringify([owner.after, owner.bootstrap ?? null])
+      || (!incomplete && owner.pollKey.includes("/!"));
+    return { owner: { ...owner, after, bootstrap }, children: discovered, incomplete, moved };
   };
 
   // Discovery predates the loop's yield. A newly hosted child must not get
@@ -2836,23 +2890,62 @@ async function childWork(
   let catchUpPending = false;
   let readablePageLimited = false;
   try {
-    const active = await seatTickMutation("owner", () => accounting.owner(seat.conversationId, seat.seatEpoch));
-    if (await seatTickMutation("discoverRevokedOwners", () => accounting.discoverRevokedOwners(orchestratorSeatRevocationSource(), (ownerProject) => canonicalOrchestratorProject(ownerProject) === project))) {
-      gaps.add("discovery-incomplete");
+    const active = await mutateDiscovery("owner", () => accounting.owner(seat.conversationId, seat.seatEpoch));
+    const current = expired() ? null : discover(active);
+    if (!current && expired()) missing.add("the active seat lineage is still pending");
+    if (current && await commitDiscovery("discovery", () => accounting.discoverPages([current]))) progressed ||= current.moved === true;
+    // Read one revocation page outside the lock; a retried commit reuses it
+    // and a scan another controller moved meanwhile defers it.
+    const scanBefore = JSON.stringify(accounting.row()?.ownerScan ?? null);
+    const revocations = expired() ? null : accounting.planRevokedOwners(orchestratorSeatRevocationSource(project), expired);
+    let revocationsIncomplete = !revocations;
+    if (revocations?.kind === "settled") revocationsIncomplete = revocations.incomplete;
+    else if (revocations) {
+      let incomplete = true;
+      if (await commitDiscovery("discoverRevokedOwners", () => { incomplete = accounting.commitRevokedOwners(revocations, expired); })) revocationsIncomplete = incomplete;
     }
-    if (await discover(active)) {
-      /* The active owner's ticket just moved to the tail, so the head of the
-         owner queue is the predecessor whose turn it is — unless the active
-         seat is the only owner there is. */
-      const ticket = accounting.page("owner-poll", 1)[0];
-      if (projectedRows <= 20 && ticket?.kind === "owner-poll") {
+    progressed ||= JSON.stringify(accounting.row()?.ownerScan ?? null) !== scanBefore;
+    if (revocationsIncomplete) missing.add("the remaining seat revocations have not been verified");
+    // Priority owners share the cap with a reserved ordinary visit, so a
+    // completed predecessor's late child is found beside a standing backlog.
+    if (current && !expired() && projectedRows <= 20) {
+      const tickets = accounting.ownerVisits(PREDECESSOR_VISITS, ORDINARY_OWNER_VISITS);
+      const pages: OwnerDiscovery[] = [];
+      for (const ticket of tickets) {
+        if (expired() || projectedRows > 20 || ticket.kind !== "owner-poll") break;
+        if (ticket.target === active.key) continue;
+        if (pages.length && pages.length % 16 === 0) {
+          await yieldToRuntime();
+          if (expired()) break;
+        }
         const owner = accounting.get(ticket.target);
         if (!owner || owner.kind !== "owner") throw new Error("missing owner provenance");
-        const migrated = owner.pollKey ? owner : await seatTickMutation("owner", () => accounting.owner(owner.conversationId, owner.epoch));
-        if (migrated.pollKey !== ticket.key) await seatTickMutation("drop", () => accounting.drop(ticket));
-        else if (migrated.key !== active.key) await discover(migrated);
+        const migrated = owner.pollKey ? owner : await mutateDiscovery("owner", () => accounting.owner(owner.conversationId, owner.epoch));
+        if (migrated.pollKey !== ticket.key) await mutateDiscovery("drop", () => accounting.drop(ticket));
+        else {
+          // A failed read must not discard the earlier pages in this batch
+          // or leave this owner ahead of all its healthy peers indefinitely.
+          try {
+            const page = discover(migrated);
+            if (page) { pages.push(page); if (expired()) break; continue; }
+          } catch {
+            assertSeatTickWork();
+            gaps.add("registry-unreadable");
+          }
+          pages.push({ owner: migrated, children: [], incomplete: true });
+          break;
+        }
       }
+      if (pages.length && await commitDiscovery("discovery", () => accounting.discoverPages(pages))) progressed ||= pages.some(page => page.moved);
     }
+    if (damagedEpoch !== undefined) missing.add(`lineage evidence for seat epoch ${damagedEpoch} is incomplete`);
+    const outstanding = accounting.pendingOwners(1)[0];
+    if (outstanding) {
+      const next = accounting.get(outstanding.target);
+      if (next?.kind !== "owner") throw new Error("missing owner provenance");
+      missing.add(`lineage pages remain from seat epoch ${next.epoch}`);
+    }
+    if (missing.size) gaps.add("discovery-incomplete");
     const observedRunning = new Set<string>();
     const running = accounting.page("running", RUNNING_PAGE);
     for (const ticket of running) {
@@ -2992,7 +3085,7 @@ async function childWork(
       });
     }
   } catch { gaps.add("registry-unreadable"); }
-  return { children, unavailable: worstChildrenGap(gaps), catchUpPending, ledgerWarnings: [...ledgerWarnings.values()] };
+  return { children, unavailable: worstChildrenGap(gaps), discoveryDetail: [...missing].join(", "), discoveryStalled: missing.size > 0 && !progressed, catchUpPending, ledgerWarnings: [...ledgerWarnings.values()] };
 }
 
 function stageAttempt(lane: Pipeline) {
@@ -3677,7 +3770,7 @@ async function gatherSeatTickInputWork(
   }
   const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
   await yieldToRuntime();
-  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
+  const { children, unavailable: childrenUnavailable, discoveryDetail, discoveryStalled, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* An unreadable board costs this check its routed asks, never the check:
      the waits stay routed and the next check reads them again. */
   let workerAsks: readonly SeatTickWorkerAskInput[] = [];
@@ -3765,6 +3858,8 @@ async function gatherSeatTickInputWork(
     releaseAlerts,
     children,
     childrenUnavailable,
+    discoveryDetail,
+    ...(discoveryStalled ? { discoveryStalled } : {}),
     childrenCatchUpPending,
     changeFingerprint: seatTickFingerprint(pipelines, tasks, children, pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance),
     digestFingerprint: changeFingerprint(pipelines, tasks, children, pullRequests, pullRequestsUnavailable, ownLanes, settledDeploys, settledMaintenance, "digest", pullRequestsObserved),

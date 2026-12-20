@@ -136,6 +136,8 @@ export class SeatTickWork {
 export function seatTickWorkDetail(): string | undefined { return currentWork.getStore()?.detail(); }
 export function seatTickWorkSignal(): AbortSignal | undefined { return currentWork.getStore()?.signal; }
 export function seatTickWorkRemainingMs(): number | undefined { return currentWork.getStore()?.remainingMs; }
+/** The check's own monotonic clock, so bounded steps share its cutoff. */
+export function seatTickWorkNow(): number { return currentWork.getStore()?.clock() ?? performance.now(); }
 export function seatTickQueueSpan(phase: string): () => void {
   return currentWork.getStore()?.timings.begin(phase) ?? (() => {});
 }
@@ -166,7 +168,9 @@ export function outsideSeatTickWork<T>(operation: () => T): T { return currentWo
 
 /** Retry acquisition only; the state store removes the retry context before
  * entering a transaction callback. Every retry rechecks the check deadline. */
-export function seatTickMutation<T>(label: string, operation: () => T): Promise<T> {
+export function seatTickMutation<T>(label: string, operation: () => T, maxWaitMs?: number): Promise<T> {
+  const remaining = seatTickWorkRemainingMs();
+  const waitMs = maxWaitMs === undefined ? remaining : Math.min(maxWaitMs, remaining ?? Infinity);
   return waitForStateLock(`seat-tick.${label}`, () => { assertSeatTickWork(); return operation(); },
-    { waitMs: seatTickWorkRemainingMs(), signal: seatTickWorkSignal() });
+    { waitMs, signal: seatTickWorkSignal() });
 }

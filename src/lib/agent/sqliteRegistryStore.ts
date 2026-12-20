@@ -6791,6 +6791,7 @@ export class SqliteAgentRegistryStore {
       return {
         file,
         keys: rows.map((row) => row.row_key),
+        orders: rows.map((row) => row.row_order),
         after: keys ? after : last ? { key: last.row_key, order: last.row_order } : anchor,
         latest: latest ? { key: latest.row_key, order: latest.row_order } : null,
         complete: rows.length < limit,

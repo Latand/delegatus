@@ -274,32 +274,40 @@ test("predecessor owners come from the seat record's committed revocations, read
       { project: "viewer", conversationId: "not-a-conversation", seatEpoch: 5, revokedAt: "2026-09-05T10:00:00.000Z" },
     ];
     let reads = 0;
-    const source = { identity: () => identity, revocations: () => { reads += 1; return revocations; } };
-    expect(accounting.discoverRevokedOwners(source, (project) => project === "viewer")).toBe(false);
+    const source = {
+      version: () => identity === null ? null : { identity, revision: 0 },
+      matches: (project: string) => project === "viewer",
+      page: () => {
+        reads += 1;
+        return revocations && { rows: revocations.map((value, i) => ({ key: String(i + 1), value })), complete: true };
+      },
+    };
+    const scan = () => accounting.discoverRevokedOwners(source, () => false);
+    expect(scan()).toBe(false);
     const owners = accounting.page("owner", 20).flatMap((row) => row.kind === "owner" ? [row] : []);
     expect(owners.map((owner) => [owner.conversationId, owner.epoch])).toEqual([[predecessor, 6]]);
     expect(accounting.page("owner-poll", 20)).toHaveLength(1);
     /* Unchanged: not read again, no new rows. */
     const revision = accounting.row()!.revision;
-    expect(accounting.discoverRevokedOwners(source, (project) => project === "viewer")).toBe(false);
+    expect(scan()).toBe(false);
     expect(accounting.row()!.revision).toBe(revision);
     expect(reads).toBe(1);
     /* A record that cannot be established is a gap until it changes, and so is
        one that cannot be read at all; an empty one is not. */
     identity = "revision-2";
     revocations = null;
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(true);
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(true);
+    expect(scan()).toBe(true);
+    expect(scan()).toBe(true);
     expect(reads).toBe(2);
     identity = null;
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(true);
+    expect(scan()).toBe(true);
     identity = "revision-3";
     revocations = [];
-    expect(accounting.discoverRevokedOwners(source, () => true)).toBe(false);
+    expect(scan()).toBe(false);
     /* A contradictory owner for a recorded epoch is refused, never overwritten. */
     identity = "revision-4";
     revocations = [{ project: "viewer", conversationId: ["conversation", "impostor"].join("_"), seatEpoch: 6, revokedAt: "2026-09-05T11:00:00.000Z" }];
-    expect(() => accounting.discoverRevokedOwners(source, (project) => project === "viewer")).toThrow("contradictory predecessor ownership");
+    expect(() => scan()).toThrow("contradictory predecessor ownership");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -313,9 +321,20 @@ test("predecessor discovery resumes past recorded owners after reopening and cac
       project: "viewer", conversationId: [CONVERSATION, index].join("_"),
       seatEpoch: index + 1, revokedAt: "2026-09-05T10:00:00.000Z",
     }));
+    let revision = 1;
     let reads = 0;
-    const source = { identity: () => String(history.length), revocations: () => { reads++; return history; } };
-    const discover = (store: SeatTickAccounting) => store.discoverRevokedOwners(source, project => project === "viewer");
+    const keyOf = (index: number) => String(index + 1).padStart(8, "0");
+    const source = {
+      version: () => ({ identity: "seats", revision }),
+      matches: (project: string) => project === "viewer",
+      page: (after: string | undefined, limit: number) => {
+        reads++;
+        const start = after === undefined ? 0 : Number(after);
+        const rows = history.slice(start, start + limit).map((value, offset) => ({ key: keyOf(start + offset), value }));
+        return { rows, complete: start + limit >= history.length, after, revision, validatedThrough: revision };
+      },
+    };
+    const discover = (store: SeatTickAccounting) => store.discoverRevokedOwners(source, () => false);
     expect(discover(accounting)).toBe(true);
     expect(accounting.page("owner", 250)).toHaveLength(200);
     const reopened = new SeatTickAccounting(filename, "viewer");
@@ -324,8 +343,9 @@ test("predecessor discovery resumes past recorded owners after reopening and cac
     expect(reopened.page("owner-poll", 250)).toHaveLength(history.length);
     expect(discover(reopened)).toBe(false);
     expect(reads).toBe(2);
-    // A new seat can arrive at the front of a long, already recorded list.
-    history.unshift({ ...history[0]!, seatEpoch: 202, conversationId: [CONVERSATION, "new"].join("_") });
+    // A seat appended to a long, already recorded list is read from the cursor.
+    history.push({ ...history[0]!, seatEpoch: 202, conversationId: [CONVERSATION, "new"].join("_") });
+    revision++;
     expect(discover(reopened)).toBe(false);
     expect(reopened.page("owner-poll", 250)).toHaveLength(history.length);
     expect(reads).toBe(3);
@@ -455,6 +475,64 @@ test("cold FIFO visits remain reserved beside a full priority backlog", () => {
       }
     }
     expect(seen.size).toBe(20);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("owner visits reserve ordinary turns beside a standing priority backlog under one cap", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounting-owner-visits-"));
+  try {
+    const accounting = new SeatTickAccounting(path.join(dir, "state.sqlite"), "project");
+    accounting.initialize(emptySeatTickState(), null);
+    const owners = Array.from({ length: 6 }, (_, n) => accounting.owner([CONVERSATION, n].join("_"), n + 1));
+    // Three finished owners rotate at the tail; three stay unfinished at the head.
+    accounting.discoverPages(owners.map((owner, n) => ({ owner, children: [], incomplete: n >= 3 })));
+    const target = (visits: ReturnType<typeof accounting.ownerVisits>) => visits.map(ticket => ticket.target);
+    const first = accounting.ownerVisits(4, 2);
+    expect(target(first)).toEqual([owners[0]!.key, owners[1]!.key, owners[3]!.key, owners[4]!.key]);
+    expect(accounting.pendingOwners(10)).toHaveLength(3);
+    // Each visit moves the finished owner to the tail, so every one recurs.
+    const visited = new Set<string>();
+    for (let check = 0; check < 3; check++) {
+      const visits = accounting.ownerVisits(4, 2);
+      expect(visits).toHaveLength(4);
+      const ordinary = visits.filter(ticket => !ticket.key.includes("/!"));
+      expect(ordinary).toHaveLength(2);
+      for (const ticket of ordinary) visited.add(ticket.target);
+      accounting.discoverPages(ordinary.map(ticket => ({ owner: accounting.get(ticket.target) as typeof owners[number], children: [], incomplete: false })));
+    }
+    expect([...visited].sort()).toEqual(owners.slice(0, 3).map(owner => owner.key).sort());
+    expect(accounting.ownerVisits(1, 2)).toHaveLength(1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a revocation page validated short of its revision keeps the cursor and stays incomplete", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounting-validation-"));
+  try {
+    const accounting = new SeatTickAccounting(path.join(dir, "state.sqlite"), "viewer");
+    accounting.initialize(emptySeatTickState(), null);
+    const row = (n: number) => ({ key: String(n).padStart(4, "0"), value: { project: "viewer", conversationId: [CONVERSATION, n].join("_"), seatEpoch: n, revokedAt: "2026-09-05T10:00:00.000Z" } });
+    let revision = 10;
+    let validated = 10;
+    const calls: unknown[][] = [];
+    const source = {
+      version: () => ({ identity: "seats", revision }),
+      matches: (project: string) => project === "viewer",
+      page: (after: string | undefined, limit: number, through?: number) => {
+        calls.push([after, through]);
+        return after === undefined ? { rows: [row(1), row(2)], complete: true, revision, validatedThrough: revision }
+          : { rows: [], complete: true, after, revision, validatedThrough: validated };
+      },
+    };
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(false);
+    revision = 20;
+    validated = 14;
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(true);
+    expect(accounting.row()!.ownerScan).toMatchObject({ revision: 14, after: "0002", gap: true });
+    validated = 20;
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(false);
+    expect(accounting.discoverRevokedOwners(source, () => false)).toBe(false);
+    expect(calls).toEqual([[undefined, undefined], ["0002", 10], ["0002", 14]]);
+    expect(accounting.page("owner", 10)).toHaveLength(2);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
