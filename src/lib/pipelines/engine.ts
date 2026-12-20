@@ -3999,6 +3999,7 @@ async function settleOnRecordedReport(
   attempt.error = null;
   pipeline.state = "running";
   pipeline.stateDetail = null;
+  delete attempt.backgroundWait;
   markVerdictRecoverySucceeded(attempt, ports.now(), durable?.message?.ts ?? unixMs(attempt.report.at));
   await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
   return true;
@@ -8949,8 +8950,10 @@ async function holdForRecordedChecks(
   const open = openStageCheckRows(attempt);
   if (!open.length) {
     const resumed = attempt.stageCheckWaits?.filter(row => row.delivery?.awaitingTurn) ?? [];
-    const unanswered = resumed.find(row => stageCheckTurnAt(durable) <= row.delivery!.turnAt);
-    if (!attempt.report && unanswered) {
+    const unanswered = resumed.find(row => attempt.report
+      ? attempt.report.seq === row.interimReportSeq
+      : stageCheckTurnAt(durable) <= row.delivery!.turnAt);
+    if (unanswered) {
       const acceptedAt = unixMs(unanswered.delivery!.acceptedAt!);
       if (unixMs(now) >= Math.max(unixMs(unanswered.until), acceptedAt + STAGE_CHECK_DELIVERY_WAIT_MS)) {
         closeStageCheckRows(attempt, now, "parked");

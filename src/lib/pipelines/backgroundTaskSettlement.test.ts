@@ -864,13 +864,13 @@ for (const engine of ["claude", "codex"] as const) {
   test.skipIf(process.platform !== "linux")(`a queued ${engine} recorder holds the lane beyond an hour and its receipt resumes it once`, async () => {
     const h = harness();
     if (engine === "codex") h.ports.roleLookup = () => ({
-      engine, model: "test", effort: "high", access: "read-write", promptScaffold: "Builder guidance",
+      engine, model: "gpt-6-astra", effort: "high", access: "read-write", promptScaffold: "Builder guidance",
     });
     const lane = await runningStage(h, true);
     if (engine === "codex") {
       const terminalAt = h.now() + 1_000;
       h.ports.durableTurnEvidence = async () => ({ turn: "terminal", message: { ts: terminalAt, text: fenced("pass") }, lastRecordAt: terminalAt });
-      h.ports.conversationGeneration = () => ({ engine, model: "test", effort: "high", serviceTier: null,
+      h.ports.conversationGeneration = () => ({ engine, model: "gpt-6-astra", effort: "high", serviceTier: null,
         accountId: "default", sessionId: "session-1", agentPath: transcript });
     }
     const tmp = stageScratch();
@@ -1006,9 +1006,10 @@ test("an interim report stays open through a later recorded run and requires a f
   await tickPipelines([], h.ports);
   expect(delivered).toEqual([`stage-check-${loadPipelines()[0]!.id}-build-1-${waitRunId}`]);
   expect(attempt().state).toBe("running");
-  expect(attempt().verdict).toBeUndefined();
+  expect(attempt().verdict).toBeNull();
   const fresh = await reportStageCompletion({ verdict: "fail", findings: [{ severity: "P1", text: "check exited 17" }] }, agent, h.ports);
   expect(fresh.report?.seq).toBe(early.report!.seq + 1);
+  endForCheck(h, "Done.");
   await tickPipelines([], h.ports);
   expect(attempt().state).toBe("failed");
 });
