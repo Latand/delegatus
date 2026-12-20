@@ -1560,6 +1560,11 @@ export function pipelineRecordReader(pipelineId: string) {
   };
 }
 
+export function findPipelineLaunchOwner(launchId: string): Pipeline | null {
+  const id = pipelineStore().pipelineLaunchOwner(launchId);
+  return id ? findPipelineRecord(id) : null;
+}
+
 /** Full-record read by id: the hot registry first, then the archive. */
 export function findPipelineRecord(pipelineId: string): Pipeline | null {
   return pipelineStore().get(pipelineId) ?? archiveStore().get(pipelineId);

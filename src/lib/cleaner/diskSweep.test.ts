@@ -71,7 +71,9 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
     }] }];
     const parked = { ...closedLane, ...pipelineIdentity("parked-fixture", closedLane.task, repo),
       id: "parked-fixture", state: "paused", pausedState: "running", closedAt: null } as const;
-    fs.mkdirSync(path.join(parked.worktreeDir!, ".git"), { recursive: true });
+    // Both the terminal producer and an established paused consumer lost their checkouts.
+    expect(fs.existsSync(parked.worktreeDir!)).toBeFalse();
+    expect(fs.existsSync(closedLane.worktreeDir!)).toBeFalse();
     const foreign = { ...closedLane, ...pipelineIdentity("foreign-fixture", closedLane.task, repo),
       id: "foreign-fixture", project: "foreign-project" };
     const alias = { ...closedLane, ...pipelineIdentity("alias-fixture", closedLane.task, repo),

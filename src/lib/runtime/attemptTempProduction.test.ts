@@ -657,6 +657,65 @@ const emptyScan = () => ({ ownNamespace: null, processes: [] });
 const workPorts = { scan: emptyScan, availableBytes: () => 412e9 };
 const workMode: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
 
+test.skipIf(process.platform !== "linux").each(["completed", "closed"] as const)(
+  "a %s lane retires unreleased scratch after grace, a missing checkout and a live holder", async terminal => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "scratch-terminal-")); roots.push(root); isolateState(root);
+    const { runAttemptTempSweep } = await import("./attemptTempProduction");
+    const start = Date.parse("2035-01-15T00:00:00Z"), close = start + 60_000, due = close + 15 * 60_000;
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const store = new AttemptTempStore();
+    let fd: number | undefined;
+    try {
+      const repo = path.join(root, "repo"); fs.mkdirSync(repo);
+      const lane = finishedLane(repo, new Date(close).toISOString());
+      const launchId = "fixture-launch", conversationId = "conversation_fixture" as const;
+      const attempt: PipelineStageAttempt = { n: 1, state: "running", launchId, conversationId,
+        effectiveRole: lane.stages[0]!.effectiveRole, sessionId: null, agentPath: null, paneId: null, flowId: null,
+        startedAt: new Date(start).toISOString(), completedAt: null, input: null, activatedBy: null, output: null, verdict: null, error: null };
+      lane.state = "running"; lane.closedAt = null; lane.runs = [{ stageId: "build", attempts: [attempt] }];
+      const other = { ...lane, ...pipelineIdentity("other", lane.task, repo), id: "other", checkoutVerified: true, runs: [] };
+      savePipelines([lane, other]);
+      expect(tempOwnerForConversation(registry, "conversation_wrong", launchId).pipelineId).toBeNull();
+      const access = await materializeOwnedStructuredHostAccess(false, { ...process.env, HOME: root }, null,
+        () => tempOwnerForConversation(registry, conversationId, launchId));
+      const directory = access.scratchDirectory!, file = path.join(directory, "payload");
+      fs.writeFileSync(file, "held");
+      for (const dir of [directory, access.env.LLV_AGENT_SANDBOX_ROOT!])
+        expect(store.owner(dir)).toMatchObject({ pipelineId: lane.id, launchId, released: 0 });
+      const tick = () => runAttemptTempSweep({ ...workPorts, references, scan: (): ProcessScan => ({
+        ownNamespace: null, processes: fd === undefined ? [] : [{ pid: process.pid, namespace: null, stamped: false,
+          paths: [fs.readlinkSync(`/proc/self/fd/${fd}`)] }],
+      }) }, workMode);
+      await tick();
+      expect(store.retentionExpiry(directory)).toBeNull();
+      expect(fs.existsSync(file)).toBeTrue();
+      attempt.state = "passed"; attempt.completedAt = new Date(close).toISOString();
+      lane.state = terminal; lane.closedAt = attempt.completedAt;
+      savePipelines([lane, other]);
+      clock.mockReturnValue(due - 1);
+      expect((await tick())?.removed).toBe(0);
+      expect(store.retentionExpiry(directory)).toBe(due);
+      clock.mockReturnValue(due);
+      const proof = await attemptScratchAuthority(store.owner(directory)!);
+      expect(proof.isCurrent()).toBeTrue();
+      fs.mkdirSync(other.worktreeDir, { recursive: true });
+      expect(proof.isCurrent()).toBeFalse();
+      fs.rmdirSync(other.worktreeDir);
+      fd = fs.openSync(file, "r");
+      expect((await tick())?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "process_reference" }));
+      expect(fs.existsSync(file)).toBeTrue();
+      fs.closeSync(fd); fd = undefined;
+      clock.mockReturnValue(due + 31 * 60_000);
+      expect((await tick())?.removed).toBe(1);
+      expect(store.has(directory)).toBeFalse();
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      registry.close(); store.close(); clock.mockRestore();
+    }
+  });
+
 async function productionFixtureTick(at: number, args: readonly string[] = [], env?: NodeJS.ProcessEnv) {
   const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
     "--production-report", String(at), "--fixture-container-inventory", ...args],
@@ -1979,7 +2038,7 @@ test("a paused lane's repository checkout keeps a released producer payload with
 
 test("a planned checkout on an unrelated draft does not delay an expired scratch root", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-draft-checkout-retirement-")); roots.push(root); isolateState(root);
-  const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
+  const now = Date.parse("2035-01-15T00:16:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
   const producer = finishedLane(root, "2035-01-15T00:00:30.000Z");
   const attempt = { n: 1, state: "passed" as const, launchId: "draft-retirement-attempt", effectiveRole: producer.stages[0]!.effectiveRole,
     conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,

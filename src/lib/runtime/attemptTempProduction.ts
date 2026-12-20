@@ -66,6 +66,11 @@ function openLaneCheckouts(stateFile: string, revision: number): readonly string
   return openLaneCheckoutSnapshot.paths;
 }
 
+function checkoutAbsent(directory: string) {
+  try { return path.isAbsolute(directory) && !fs.lstatSync(directory, { throwIfNoEntry: false }); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+}
+
 export async function attemptTempAuthority(owner: AttemptTempOwner, _inventory = new RepositoryLinkInventory(), now = Date.now,
   retentionMs = FINISHED_LANE_RETENTION_MS, policy: "lane" | "attempt" | "scratch" = "lane"): Promise<AttemptTempAuthority> {
   if (!owner.pipelineId) {
@@ -103,7 +108,17 @@ export async function attemptTempAuthority(owner: AttemptTempOwner, _inventory =
   if (attempt?.launchId === owner.launchId && attempt.state === "running") return observed("live");
   if (policy === "scratch") {
     const expiry = attemptScratchExpiry(pipeline, owner);
-    if (expiry !== null) return { ...observed(now() >= expiry ? "expired" : "closed", expiry), ...(checkouts.length ? { checkouts } : {}) };
+    if (expiry !== null) {
+      const authority = observed(now() >= expiry ? "expired" : "closed", expiry);
+      // An absent consumer checkout cannot link into a settled producer.
+      // Keep open producers conservative and revoke on return or read error.
+      if (attempt && (pipeline.state === "completed" || pipeline.state === "closed")) {
+        const missing = new Set(checkouts.filter(checkoutAbsent));
+        if (missing.size) return { ...authority, checkouts: checkouts.filter(root => !missing.has(root)),
+          isCurrent: () => authority.isCurrent() && [...missing].every(checkoutAbsent) };
+      }
+      return { ...authority, ...(checkouts.length ? { checkouts } : {}) };
+    }
     return observed(attempt || pipeline.state === "closed" || pipeline.state === "completed" ? "live" : "unknown");
   }
   if (pipeline.state === "closed" || pipeline.state === "completed") {
