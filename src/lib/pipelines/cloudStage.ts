@@ -40,8 +40,15 @@ export function cloudStageDeadlineMs(runtime: CloudRuntime, access: EffectivePip
 export type CloudThreadReference = { threadId: string; turnId: string;
   hosted?: { environmentId: string; cwd: string; model: string } };
 
+/** The assignment text a new journal's digests cover. */
+export const CLAUDE_SUBMISSION_FORMAT = 2;
+
 /** Claude's run and follow-up receipts, persisted before every remote write. */
 export type ClaudeSubmission = {
+  /** Recovery rebuilds the parts and compares digests, so a journal keeps the text
+   * it began with. Absent is the first text, without the line about replies to a
+   * hook; any change to the submitted bytes needs a new number. */
+  format?: typeof CLAUDE_SUBMISSION_FORMAT;
   nonce: string;
   startedAt: number;
   sessionId?: string;
@@ -206,7 +213,7 @@ export function validClaudeSubmission(value: unknown): value is ClaudeSubmission
   const row = record(value), sending = record(row.sending);
   const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const token = (value: unknown) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
-  return token(row.nonce) && Number.isSafeInteger(row.startedAt) && Number(row.startedAt) >= 0
+  return token(row.nonce) && (row.format === undefined || row.format === CLAUDE_SUBMISSION_FORMAT) && Number.isSafeInteger(row.startedAt) && Number(row.startedAt) >= 0
     && (row.sessionId === undefined || typeof row.sessionId === "string" && /^(?:session|cse)_[A-Za-z0-9_-]{1,150}$/.test(row.sessionId))
     && Array.isArray(row.sent) && row.sent.length <= 100 && row.sent.every(digest)
     && (row.sending === undefined || digest(sending.digest) && (sending.token === undefined || token(sending.token)) && (sending.final === undefined || typeof sending.final === "boolean"))

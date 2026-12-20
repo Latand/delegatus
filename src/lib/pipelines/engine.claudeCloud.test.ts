@@ -307,6 +307,25 @@ async function interruptedSubmission() {
   return result;
 }
 
+test("the journal the controller writes is finished after an interruption with the bytes it began with", async () => {
+  const { h, fake } = await fixture();
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await step(h);
+    const record = lane(), cloud = record.runs[0]!.attempts.at(-1)!.cloud!, journal = cloud.claudeSubmission!;
+    expect(journal.format).toBe(2);
+    expect(journal.sent).toHaveLength(3);
+    const delivered = [...fake.sent];
+    delete journal.lastToken; delete journal.complete; delete cloud.thread;
+    Object.assign(journal, { sent: journal.sent.slice(0, 2) });
+    Object.assign(cloud, { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true });
+    savePipelines([record]);
+    for (let i = 0; i < 6 && !attempt().cloud?.taskId; i++) await step(h);
+    expect(attempt().cloud?.submissionRecovery?.state).toBe("found");
+    expect(fake.sent).toEqual([...delivered, delivered[2]!]);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
 test("an interrupted Claude submission adopts its bound session after restart without sending again", async () => {
   const { h, fake } = await interruptedSubmission();
   try {

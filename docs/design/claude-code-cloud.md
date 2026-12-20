@@ -1057,7 +1057,10 @@ and S3 timings.
   tree; work only after part N/N has arrived, and begin the final message with
   the line `Receipt <token>`, copying the token from part N/N's header (4.4,
   Poll and read). If a hook then asks for a commit or a push, do neither and
-  answer without that line.
+  answer without that line. Part digests cover these lines, and recovery
+  rebuilds the parts to compare them. A submission journal therefore records the
+  text it began with (`ClaudeSubmission.format`), and a journal without the
+  number is rebuilt without the sentence about a hook.
 - Learned rules arrive as the first assignment part. Local
   Claude gets them in the system prompt and Codex in developer instructions; a
   cloud session has neither channel. Delivery is recorded in the memory

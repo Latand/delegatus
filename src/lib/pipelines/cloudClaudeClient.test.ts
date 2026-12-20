@@ -842,7 +842,90 @@ test("a changed prompt cannot replay an already delivered input digest", async (
   const journal = { ...submissionJournal(), sessionId: fake.sessionId,
     sent: [createHash("sha256").update("/model sonnet").digest("hex")] };
   const result = await createClaudeCloudStageClient(fake.dependencies).recoverSubmission!(submitInput({ claudeSubmission: journal }));
-  expect(result.state).toBe("unknown");
+  expect(result.state === "unknown" && result.reason).toContain("Claude Cloud recovered input differs from its saved digest");
   expect(fake.runCalls()).toBe(0);
   expect(fake.sent).toHaveLength(0);
+});
+
+/* Digests of what the installed build (a9b672476) submits for `submitInput`,
+ * taken from its own client: /model, /effort, then the assignment parts. Its
+ * journals carry no `format`, and recovery has to rebuild these bytes. */
+const COMMANDS = ["e2c324715d6689e8738dc998821db097a076106c13f4e8ce78c3d346c530fd0e", "13f861383899177f6973382852e1a02c8658d38e4366425f172f212e75d8b404"];
+const INSTALLED = {
+  "one-part": { input: {}, sent: [...COMMANDS, "f41f9a0c93cc852f6d78c7d6aa4b8ae66964fb2a6e68decee7182b22f13fba1d"] },
+  "two-part": { input: { prompt: "x".repeat(118_000), writable: true }, sent: [...COMMANDS,
+    "0897f0930b0352e227c2f34db26c47e2a902de5b5fd0cb75933a23312e022176", "c5c4b47feaba4d2dd4c7ff5c25932e048ebd90905af583873ece8230844c309d"] },
+};
+const digestOf = (text: string) => createHash("sha256").update(text).digest("hex");
+const partToken = (part: number) => digestOf(`${"a".repeat(32)}:part:${part}`).slice(0, 32);
+
+async function recoverJournal(fake: ReturnType<typeof fakeClaudeCloud>, saved: ClaudeSubmission, overrides: Record<string, unknown>) {
+  let journal = structuredClone(saved);
+  const result = await createClaudeCloudStageClient(fake.dependencies).recoverSubmission!(submitInput({ ...overrides, claudeSubmission: journal,
+    checkpointSubmission: async (next: ClaudeSubmission) => {
+      expect(validClaudeSubmission(JSON.parse(JSON.stringify(next)))).toBe(true);
+      journal = structuredClone(next);
+    } }));
+  return { result, journal };
+}
+
+test.each([["one-part", 0], ["one-part", 1], ["one-part", 2], ["two-part", 0], ["two-part", 1], ["two-part", 2], ["two-part", 3]] as const)(
+  "a %s journal of the installed build, saved after %i messages, is finished with exactly the rest", async (size, delivered) => {
+    const fake = provider(), { input, sent } = INSTALLED[size];
+    fake.open(fake.sessionId, `Delegatus stage run, nonce ${"a".repeat(32)}`);
+    const { result, journal } = await recoverJournal(fake, { ...submissionJournal(), sessionId: fake.sessionId, sent: sent.slice(0, delivered) }, input);
+    if (result.state !== "found") throw new Error(result.reason);
+    expect(fake.sent.map(digestOf)).toEqual(sent.slice(delivered));
+    expect(journal).toMatchObject({ sent, complete: true });
+    expect(journal.format).toBeUndefined();
+    expect(fake.runCalls()).toBe(0);
+    expect(await createClaudeCloudStageClient(fake.dependencies).poll(access(result.receipt))).toMatchObject({ state: "completed" });
+  });
+
+test.each([[2, 0], [3, 1]] as const)("an installed build's journal with message %i in flight is read back, and that message is not sent again", async (index, part) => {
+  const { input, sent } = INSTALLED["two-part"];
+  /* The session holds the delivered text; a journal without `format` rebuilds it. */
+  const earlier = provider();
+  await createClaudeCloudStageClient(earlier.dependencies).submit(submitInput({ ...input, claudeSubmission: submissionJournal(), checkpointSubmission: async () => {} }));
+  expect(earlier.sent.map(digestOf)).toEqual(sent);
+  const fake = provider();
+  fake.open(fake.sessionId, `Delegatus stage run, nonce ${"a".repeat(32)}`);
+  fake.deliver(earlier.sent[index]!, fake.sessionId);
+  const { result, journal } = await recoverJournal(fake, { ...submissionJournal(), sessionId: fake.sessionId, sent: sent.slice(0, index),
+    sending: { digest: sent[index]!, token: partToken(part), final: index === 3 } }, input);
+  expect(result.state).toBe("found");
+  expect(fake.sent.map(digestOf)).toEqual(sent.slice(index + 1));
+  expect(journal).toMatchObject({ sent, complete: true, lastToken: partToken(1) });
+});
+
+test.each(["saved", "in flight"])("a new journal interrupted with part one %s recovers with the text it began with", async stop => {
+  const fake = provider(), { input, sent: installed } = INSTALLED["two-part"];
+  let journal: ClaudeSubmission = { ...submissionJournal(), format: 2 };
+  let stopped = false;
+  const checkpoint = async (next: ClaudeSubmission) => {
+    expect(validClaudeSubmission(JSON.parse(JSON.stringify(next)))).toBe(true);
+    /* Part one in flight: it was delivered and the save that would say so is lost. */
+    if (!stopped && stop === "in flight" && next.sent.length === 3) { stopped = true; throw new Error("fixture controller stopped"); }
+    journal = structuredClone(next);
+    if (!stopped && stop === "saved" && next.sent.length === 3) { stopped = true; throw new Error("fixture controller stopped"); }
+  };
+  await expect(createClaudeCloudStageClient(fake.dependencies).submit(submitInput({ ...input, claudeSubmission: journal, checkpointSubmission: checkpoint }))).rejects.toThrow("fixture controller stopped");
+  expect(fake.sent).toHaveLength(3);
+  const recovered = await createClaudeCloudStageClient(fake.dependencies).recoverSubmission!(submitInput({ ...input, claudeSubmission: journal, checkpointSubmission: checkpoint }));
+  expect(recovered.state).toBe("found");
+  expect(fake.sent).toHaveLength(4);
+  expect(journal).toMatchObject({ format: 2, sent: fake.sent.map(digestOf), complete: true });
+  /* The new text, so the cases above are not passing on a build that never changed it. */
+  expect(journal.sent[2]).not.toBe(installed[2]);
+});
+
+test("an installed journal whose assignment changed stays unknown and names the mismatch", async () => {
+  const fake = provider(), { input, sent } = INSTALLED["two-part"];
+  const { result } = await recoverJournal(fake, { ...submissionJournal(), sessionId: fake.sessionId, sent: sent.slice(0, 3) }, { ...input, prompt: "y".repeat(118_000) });
+  expect(result.state === "unknown" && result.reason).toContain("Claude Cloud recovered input differs from its saved digest");
+  expect(fake.sent).toHaveLength(0);
+});
+
+test("a journal in an unknown format is refused", () => {
+  expect(validClaudeSubmission({ ...submissionJournal(), format: 3 })).toBe(false);
 });

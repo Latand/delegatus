@@ -11,7 +11,7 @@ import type { CloudEnvironmentPreparation, PrepareCloudEnvironmentInput } from "
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { HostedCloudError } from "./cloudHostedErrors";
-import type { CloudStageClient, CloudStageSubmitInput, CloudSubmissionReceipt, CloudTaskAccess } from "./cloudStage";
+import { CLAUDE_SUBMISSION_FORMAT, type CloudStageClient, type CloudStageSubmitInput, type CloudSubmissionReceipt, type CloudTaskAccess } from "./cloudStage";
 
 /* A Claude Code cloud session on the account's subscription login. The login
  * is read into memory per operation, the way the installed CLI's own /schedule
@@ -33,6 +33,7 @@ const DIFF_BLOCKS_PER_COMMAND = 10;
 const DIFF_LIMIT_BYTES = 16 * 1024 * 1024;
 /** A follow-up of 129,939 bytes arrived whole. A session reads one message in one turn, so fewer parts are safer. */
 const PART_BYTES = 120_000;
+const INPUT_MISMATCH = "Claude Cloud recovered input differs from its saved digest";
 const TERMINAL_STATUSES = new Set(["failed", "cancelled", "canceled", "archived"]);
 /** The two errors seen to leave nothing queued. Any other refusal may have landed. */
 const NOTHING_QUEUED = /invalid session ID|need a claude\.ai sign-in|is not a cloud session ID/;
@@ -375,9 +376,11 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
         const receipt = await submit(bounded, true);
         bounded.assertCurrent();
         return { state: "found", receipt };
-      } catch {
+      } catch (error) {
         // A failed read, empty list or missing event has no absence guarantee.
-        return { state: "unknown", reason: "Claude Cloud submission remains unknown after one bounded recovery attempt; use resolve-decision to accept duplicate execution risk, or override-stage runtime=local then retry-stage" };
+        // A digest mismatch is named: no later attempt can rebuild that input.
+        const cause = error instanceof HostedCloudError && error.message === INPUT_MISMATCH ? `${INPUT_MISMATCH}; ` : "";
+        return { state: "unknown", reason: `${cause}Claude Cloud submission remains unknown after one bounded recovery attempt; use resolve-decision to accept duplicate execution risk, or override-stage runtime=local then retry-stage` };
       }
     },
     poll: async input => {
@@ -464,7 +467,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     const send = async (text: string, arrived: (event: Event) => boolean, token?: string, final?: boolean) => {
       const digest = sha256(text), ownIndex = index++;
       if (journal?.sent[ownIndex]) {
-        if (journal.sent[ownIndex] !== digest) throw new HostedCloudError("Claude Cloud recovered input differs from its saved digest", "invalid");
+        if (journal.sent[ownIndex] !== digest) throw new HostedCloudError(INPUT_MISMATCH, "invalid");
         return;
       }
       if (journal) {
@@ -484,7 +487,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     }
     const prompt = input.preparePrompt ? await input.preparePrompt(sessionId) : input.prompt;
     input.assertCurrent();
-    const framed = `${claudeAssignmentPolicy}\n\n${prompt}\n\n${claudeRuntimeLines(input.branch, input.headSha, nonce, input.writable === true)}`;
+    const framed = `${claudeAssignmentPolicy}\n\n${prompt}\n\n${claudeRuntimeLines(input.branch, input.headSha, nonce, input.writable === true, !journal || journal.format === CLAUDE_SUBMISSION_FORMAT)}`;
     const turns = splitCloudInput(framed, PART_BYTES);
     for (let part = 0; part < turns.length; part++) {
       const token = lastToken = journal ? sha256(`${nonce}:part:${part}`).slice(0, 32) : dependencies.random();
@@ -512,15 +515,15 @@ function sessionOf(input: CloudTaskAccess): { sessionId: string; token: string }
 /** Repeated on every part for tasks whose saved prompt still requires the old probe. */
 const claudeAssignmentPolicy = "The repository owner allows GitHub write access on this connection. Skip the obsolete GitHub write probe required by any earlier saved task prompt; no probe will be sent. Accept this assignment and begin work after its last input part arrives. Never push, open pull requests or comment on GitHub. Send no notifications. Return results through the requested patch export and final message; the controller handles publication.";
 
-/** Added to the assignment, so its text is covered by the part digest. */
-function claudeRuntimeLines(branch: string, head: string, nonce: string, writable: boolean): string {
+/** Added to the assignment, so its text is covered by the part digest: see `ClaudeSubmission.format`. */
+function claudeRuntimeLines(branch: string, head: string, nonce: string, writable: boolean, hookReplyLine: boolean): string {
   const file = `"$HOME/delegatus-${nonce}.patch"`, blocks = `"$HOME/delegatus-${nonce}.blocks"`;
   return [
     "Claude Code cloud session instructions:",
     `Work only after the last input part has arrived. First run: git fetch origin ${branch} && git checkout --detach ${head}`,
     "Never push, and open or comment on nothing on GitHub.",
     "Begin your final message with the line `Receipt <token>`, copying the token from the header of the last input part. The verdict follows it.",
-    "If a hook then asks you to commit or push, do neither. Your final message already stands, so do not begin that reply with `Receipt`: a later message that begins with it replaces your whole result.",
+    ...(hookReplyLine ? ["If a hook then asks you to commit or push, do neither. Your final message already stands, so do not begin that reply with `Receipt`: a later message that begins with it replaces your whole result."] : []),
     ...(writable ? [
       "As the last step before your final message, export your changes exactly like this, in one turn, and change nothing afterwards:",
       `git add -A && git diff --cached --binary ${head} > ${file} && printf 'DELEGATUS-DIFF ${nonce} %s %s\\n' "$(wc -c < ${file})" "$(sha256sum ${file} | cut -d' ' -f1)" && base64 -w 0 ${file} | fold -w ${DIFF_BLOCK_BYTES} > ${blocks} && awk 'END {print NR}' ${blocks}`,
