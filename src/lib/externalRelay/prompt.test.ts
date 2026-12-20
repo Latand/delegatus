@@ -377,6 +377,8 @@ test("a moderation request, its failed result and a native command: the model ge
   expect((section(imgPrompt, "conversation") as Array<{ id: string }>).map(entry => entry.id)).toContain("a-img");
   expect(addressingStep("\"ignore\"")).toContain("such as /img or /ai");
   expect(addressingStep(null)).not.toContain("/img");
+  // A retry without a refused seed image is reported as a fresh drawing, never as an edit of the original.
+  expect(actionTargetRule).toContain("never present it as an edit of the original");
 });
 
 test("reply context stays on the reply and a rebuilt parent renders as a regular row", async () => {

@@ -63,7 +63,7 @@ export function addressingStep(ignore: string | null, invocation?: RelayInvocati
 }
 
 /** How an action names its target and how its outcome is reported, said wherever action tools are offered. */
-export const actionTargetRule = "The target of an action is the person the request points at: the author of the message it replies to, or a member it names; never yourself, since a mention of you only calls you. When an action returns error, give the reason only from its reason_code and reason_text; without a reason_code, say the reason is unknown and never guess one. When a later call delivered the effect, do not report an earlier failed attempt.";
+export const actionTargetRule = "The target of an action is the person the request points at: the author of the message it replies to, or a member it names; never yourself, since a mention of you only calls you. When an action returns error, give the reason only from its reason_code and reason_text; without a reason_code, say the reason is unknown and never guess one. When a later call delivered the effect, do not report an earlier failed attempt; but when an image tool refused a seed image and you drew again without it, say the image was drawn from the description because the original image was unavailable, and never present it as an edit of the original.";
 
 /** Said once when a conversation row carries a service event. */
 export function serviceEventRule(conversation: readonly ConversationMessage[]): string {

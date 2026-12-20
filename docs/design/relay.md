@@ -1689,7 +1689,9 @@ prompt says that an action targets the person the request points at (the
 author of the replied-to message, or a member it names) and never the
 assistant itself, that a failed action is reported only as its output says,
 with an unknown reason called unknown, and that an earlier failed attempt is
-not reported once a later call delivered the effect. The owner's seat choice
+not reported once a later call delivered the effect, except that an image
+drawn again without a refused seed image is described as drawn from the
+description, never as an edit of the original. The owner's seat choice
 sends a failed action of the chat's own service to the project that builds it,
 and when the agent still cannot tell, it sends to its best guess and names it
 rather than asking. All of these are the model's decisions; no code classifies
