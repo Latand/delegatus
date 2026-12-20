@@ -36,6 +36,7 @@ import type { FileEntry } from "@/lib/types";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { LogTailState } from "@/hooks/useLogTail";
 import { useComposer } from "@/hooks/useComposer";
+import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 
 import { BranchPane } from "@/components/BranchPane";
 import { RuntimePill } from "@/components/RuntimePill";
@@ -2951,19 +2952,51 @@ function mountMemberAccounts(root: HTMLElement) {
   );
 }
 
-/** Existing composer error surface with the preserved draft, in each failure outcome, and the
-    recording that keeps running while its connection is re-established. */
+/** Existing composer error surface after dictation lost words, in each outcome, and the recording
+    that keeps running while its connection is re-established or after it went offline. `stored`
+    and `retried` drive the real hook over this browser's IndexedDB: a recording whose final
+    transcription failed is seeded through the real store, as a reload finds it, and `retried`
+    answers the retry from the batch route. */
+const DICTATION_SCOPE = "dictation-evidence";
+const DICTATION_DRAFT = "Confirmed opening words remain in the draft.";
+const DICTATION_SHOWN = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" } as const;
+const DICTATION_RECOVERED = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." } as const;
 function DictationStatusFixture() {
-  const { t } = useLocale();
-  const composer = useComposer({ initialText: () => "Confirmed opening words remain in the draft.", persistText() {}, submit() {} });
   const issue = params.get("issue");
-  const reconnecting = issue === "reconnecting";
-  const status = reconnecting ? composer.status : { kind: "err" as const, text: issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: 90 })
-    : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: 90 })
-      : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
-  const dictation = reconnecting ? { ...composer.dictation, phase: "rec" as const, reconnecting: true, elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
+  const lang = params.get("lang") === "uk" ? "uk" : "en";
+  const seeded = issue === "stored" || issue === "retried";
+  const [ready, setReady] = useState(!seeded);
+  useEffect(() => {
+    if (!seeded) return;
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input instanceof Request ? input.url : input), location.href).pathname === "/api/transcribe") {
+        return Response.json({ text: DICTATION_RECOVERED[lang] });
+      }
+      return realFetch(input, init);
+    }) as typeof window.fetch;
+    void (async () => {
+      const store = dictationAudioStore()!;
+      await store.remove("dictation-evidence-recording");
+      await store.begin({ id: "dictation-evidence-recording", scope: DICTATION_SCOPE, sampleRate: 16_000, language: lang, startedAt: Date.now() });
+      store.append("dictation-evidence-recording", new Int16Array(16_000 * 14).fill(900), 0);
+      await store.fail("dictation-evidence-recording", DICTATION_SHOWN[lang]);
+      setReady(true);
+    })();
+  }, [seeded, lang]);
+  return ready ? <DictationStatusComposer issue={issue} lang={lang} /> : null;
+}
+function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: "en" | "uk" }) {
+  const { t } = useLocale();
+  const seeded = issue === "stored" || issue === "retried";
+  const composer = useComposer({ initialText: () => seeded || issue === "unsaved" ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
+    dictationScope: seeded ? DICTATION_SCOPE : undefined });
+  const recording = issue === "reconnecting" || issue === "offline";
+  const status = recording || seeded ? composer.status : { kind: "err" as const, text: issue === "buffer" ? t("dictation.bufferLimit")
+    : [t("dictation.notRecognized", { seconds: 14 }), t("dictation.shownKept"), t("dictation.audioNotSaved")].join(" ") };
+  const dictation = recording ? { ...composer.dictation, phase: "rec" as const, reconnecting: issue === "reconnecting", offline: issue === "offline", elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
-    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: reconnecting || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
+    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: recording || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
       textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
       leftSlot={null} sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
       sendLabelIdle={t("composer.sendToAgent")} sendLabelRecording={t("composer.sendToAgent")}
