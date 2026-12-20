@@ -189,8 +189,17 @@ const DEPLOY_ADMISSION_WAIT_MS = 10_000;
 const LAUNCH_SETUP_WAIT_MS = 60_000;
 const LAUNCH_SETUP_CLEANUP_WAIT_MS = 1_000;
 
-function launchSetupRefusal(launchId: string): string {
-  return `Stage launch setup is still settling (launch ${launchId}). The Viewer was kept running.`;
+export function launchSetupRefusal(launchId: string, quiet?: Pick<QuietPorts, "launchSetupPipeline">): string {
+  const detail = `Stage launch setup is still settling (launch ${launchId}`;
+  const next = "The Viewer was kept running. Retry the deploy after setup settles.";
+  let pipeline;
+  try { pipeline = quiet?.launchSetupPipeline?.(launchId); }
+  catch {
+    return `${detail}). ${next} Ask the Delegatus operator to verify the owner and cleanup for this launch ID.`;
+  }
+  const owner = pipeline ? `pipeline ${pipeline.id}${pipeline.stageId ? `, stage ${pipeline.stageId}` : ""}` : "spawn";
+  const action = pipeline ? "Look up this launch ID in the pipeline's stage attempts" : "Check the original spawn result for this launch ID";
+  return `${detail}, owned by ${owner}). ${action}. ${next} If it stays blocked, ask the Delegatus operator to verify cleanup for this launch ID.`;
 }
 
 type CheckoutBusyReceipt = { state: "busy"; deploymentId?: string; revision?: string;
@@ -217,7 +226,7 @@ class Changes {
 
 class StaleApplyDispatch extends Error {}
 class LaunchSetupApplyRefusal extends StaleApplyDispatch {
-  constructor(readonly requestId: string, launchId: string) { super(launchSetupRefusal(launchId)); }
+  constructor(readonly requestId: string, launchId: string, quiet?: QuietPorts) { super(launchSetupRefusal(launchId, quiet)); }
 }
 
 export class SelfUpdateService {
@@ -1973,7 +1982,7 @@ export class SelfUpdateService {
       const blocked = quiet.launchSetupBlocker();
       if (!blocked) return;
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new LaunchSetupApplyRefusal(intent.requestId, blocked);
+      if (remaining <= 0) throw new LaunchSetupApplyRefusal(intent.requestId, blocked, quiet);
       await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, remaining)));
     }
   }
@@ -2003,7 +2012,7 @@ export class SelfUpdateService {
       || !record.launcher.startIdentity || !this.deps.processAlive(record.launcher.pid, record.launcher.startIdentity)
       || existsSync(record.requestFile) || this.deps.quiet && activity === null
       || activity !== quietDispatchVersion(this.deps.quiet, this.deps.now()) || blockingLaunch) {
-      if (blockingLaunch) throw new LaunchSetupApplyRefusal(applyIntent.requestId, blockingLaunch);
+      if (blockingLaunch) throw new LaunchSetupApplyRefusal(applyIntent.requestId, blockingLaunch, this.deps.quiet);
       throw new StaleApplyDispatch("Stale apply dispatch was refused; accepted custody is retained");
     }
     if (current.record.launcher.relaunch === 1) {
@@ -2029,7 +2038,7 @@ export class SelfUpdateService {
         || JSON.stringify(finalIntent) !== binding || JSON.stringify(this.apply.current) !== binding
         || this.deps.quiet && activity === null || activity !== quietDispatchVersion(this.deps.quiet, this.deps.now())
         || lateBlockingLaunch || existsSync(current.record.requestFile)) {
-        if (lateBlockingLaunch) throw new LaunchSetupApplyRefusal(intent.requestId, lateBlockingLaunch);
+        if (lateBlockingLaunch) throw new LaunchSetupApplyRefusal(intent.requestId, lateBlockingLaunch, this.deps.quiet);
         throw new StaleApplyDispatch("Stale credential preflight was refused; accepted custody is retained");
       }
       writeAtomic(launcherControlFile(current.record.requestFile, "trial"), {
@@ -2123,7 +2132,7 @@ export class SelfUpdateService {
           || this.deps.quiet && preflightActivity === null
           || preflightActivity !== quietDispatchVersion(this.deps.quiet, this.deps.now())
           || blockingLaunch || existsSync(record.requestFile))
-          return refuse(409, "cannot-restart", blockingLaunch ? launchSetupRefusal(blockingLaunch) : "Stale launcher preflight was refused; accepted custody is retained");
+          return refuse(409, "cannot-restart", blockingLaunch ? launchSetupRefusal(blockingLaunch, this.deps.quiet) : "Stale launcher preflight was refused; accepted custody is retained");
         if (!loads) {
           const previousEntry = this.deps.install ? this.deps.install.entry(record)
             : readFileSync(`/proc/${record.launcher.pid}/cmdline`, "utf8").split("\0").find(arg => arg.endsWith("/bin/cli.mjs"));
@@ -2193,7 +2202,7 @@ export class SelfUpdateService {
         return refuse(409, "cannot-restart", "Update custody changed while waiting for stage launch setup");
       }
       const blockingLaunch = this.deps.quiet?.launchSetupBlocker?.();
-      if (blockingLaunch) return refuse(409, "cannot-restart", launchSetupRefusal(blockingLaunch));
+      if (blockingLaunch) return refuse(409, "cannot-restart", launchSetupRefusal(blockingLaunch, this.deps.quiet));
       const previousEntry = this.deps.install ? this.deps.install.entry(record)
         : readFileSync(`/proc/${record.launcher.pid}/cmdline`, "utf8").split("\0").find(arg => arg.endsWith("/bin/cli.mjs"));
       if (!previousEntry || !this.deps.processAlive(record.launcher.pid, record.launcher.startIdentity!)) return refuse(409, "cannot-restart", "The launcher identity changed");
