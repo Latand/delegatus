@@ -19486,7 +19486,6 @@ async function applyPipelinePatch(
           ...(inPlace ? { inPlace: true as const, cut: req.applyNowCut ?? "boundary" } : {}),
           ...(typeof req.turbo === "string" && req.turbo ? { turbo: req.turbo.slice(0, 80) } : {}),
           from: { ...(nativeGeneration ?? currentRuntimeSeat(live)), conversationId: live.conversationId, launchId: live.launchId, sessionId: nativeGeneration?.sessionId ?? live.sessionId, agentPath: nativeGeneration?.agentPath ?? live.agentPath }, to };
-        if (live.suspension?.detail === USAGE_GUARD_DETAIL) delete live.suspension;
         live.runtimeSwitches = [...(live.runtimeSwitches ?? []).slice(-7), runtimeSwitch];
       }
       // All target validation and switch replay/conflict checks precede the

@@ -101,7 +101,7 @@ finally {
 resetBlockingWaitsForTests(() => { });
 // Exclude first-boot backfill and drain both initial pages before steady ticks.
 for (let n = 0; n < 3; n++)
-    await enforceAccountCreditGuard(registry, [], async () => true, async () => false, async () => null, { onlyIfChanged: true });
+    await enforceAccountCreditGuard(registry, [], async () => true, async () => false, { onlyIfChanged: true });
 guardStoreCalls = 0;
 guardMaxSlice = 0;
 maxDelay = 0;
@@ -120,7 +120,7 @@ try {
     for (let n = 0; n < 4; n++) {
         await Bun.sleep(1000);
         const t = performance.now();
-        await enforceAccountCreditGuard(registry, [], async () => true, async () => false, async () => null, { onlyIfChanged: true });
+        await enforceAccountCreditGuard(registry, [], async () => true, async () => false, { onlyIfChanged: true });
         tickTimes.push(performance.now() - t);
     }
     let unmigratedCaller: { caller: string; synchronousMs: number; timerAdvancedAtReturn: boolean } | null = null;

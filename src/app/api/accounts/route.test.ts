@@ -688,9 +688,12 @@ test("Hide moves an account out of the list into the inactive rows, never as the
   const nowS = Math.floor(Date.now() / 1000);
   const sample = (accountId: string, usedPercent: number) => ({ engine: "claude" as const, accountId, authenticated: true, authCheckedAt: observedAt, observedAt, bootId: "route-test",
     provenance: { source: "live" as const, reason: null, staleSince: null }, limits: { session: null, weekly: { usedPercent, resetsAt: nowS + 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS } });
-  agentRegistry().recordQuotaEvaluation({ engine: "claude", observations: [sample(active.id, 80), sample(roomy.id, 5)], signature: null, bootId: "route-test", now: observedAt, minimumGapMs: 60_000 });
+  agentRegistry().recordQuotaObservations([sample(active.id, 80), sample(roomy.id, 5)]);
   type Body = { claude: { accounts: { id: string; nextChosen?: boolean }[]; inactive: { id: string; nextChosen?: boolean; projects?: { project: string }[] }[] } };
-  expect(((await (await GET()).json()) as Body).claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+  /* The routed account stays the next choice; a roomier peer does not take it. */
+  const listed = (await (await GET()).json()) as Body;
+  expect(listed.claude.accounts.filter(row => row.nextChosen).map(row => row.id)).toEqual([active.id]);
+  expect(listed.claude.inactive).toEqual([]);
 
   expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { ...operator, host: "evil.example", origin: "https://evil.example" })).status).toBe(403);
   expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { host: "localhost", "content-type": "application/json" })).status).toBe(403);
@@ -704,7 +707,7 @@ test("Hide moves an account out of the list into the inactive rows, never as the
   const hidden = (await (await GET()).json()) as Body;
   expect(hidden.claude.accounts.map(row => row.id)).not.toContain(roomy.id);
   expect(hidden.claude.inactive.map(row => row.id)).toEqual([roomy.id]);
-  /* Its bindings ride along untouched; the next choice moves to a visible account. */
+  /* Its bindings ride along untouched; the next choice stays on a visible account. */
   expect(hidden.claude.inactive[0]!.projects?.map(row => row.project)).toEqual(["project-atlas"]);
   expect(hidden.claude.inactive[0]!.nextChosen).not.toBe(true);
   expect(hidden.claude.accounts.find(row => row.id === active.id)?.nextChosen).toBe(true);
@@ -712,7 +715,8 @@ test("Hide moves an account out of the list into the inactive rows, never as the
   expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: false })).status).toBe(200);
   const shown = (await (await GET()).json()) as Body;
   expect(shown.claude.inactive).toEqual([]);
-  expect(shown.claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+  expect(shown.claude.accounts.map(row => row.id)).toContain(roomy.id);
+  expect(shown.claude.accounts.filter(row => row.nextChosen).map(row => row.id)).toEqual([active.id]);
 });
 
 test("Copilot accounts with unknown auth stay selectable until known signed out", async () => {

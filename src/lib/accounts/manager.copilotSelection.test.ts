@@ -73,7 +73,7 @@ test("Copilot refuses new work on the exhausted active account and keeps the pee
   accounts.recordQuotaObservation(observation(first.id, 100));
   accounts.recordQuotaObservation(observation(second.id, 10));
   setActiveCopilotAccount(first.id);
-  const blocked = { kind: "exhausted", resetsAt: Math.floor(now / 1000) + 86_400 };
+  const blocked = { kind: "exhausted" as const, resetsAt: Math.floor(now / 1000) + 86_400 };
   expect(accountManager.resolveHeadlessSpawn("copilot", null, [], null)).toEqual(blocked);
   expect(accountManager.resolveProjectSpawn("copilot", { project: "unbound" })).toMatchObject({ ...blocked, allowedAccountIds: [first.id] });
   await expect(resolveHealthySpawnAccount("copilot", null, null)).rejects.toThrow("quota");

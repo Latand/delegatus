@@ -248,7 +248,8 @@ test.each(["before-dispatch", "after-success"] as const)(
       if (dispatched) expect(attempt.suspension?.stoppedAt).toBeDefined();
       else {
         expect(attempt.launchId).toBeNull();
-        expect(attempt.suspension?.stoppedAt).toBe(attempt.completedAt);
+        expect(attempt.completedAt).toEqual(expect.any(String));
+        expect(attempt.suspension?.stoppedAt).toBe(attempt.completedAt!);
         expect(h.calls).not.toContain("stop-host:build:2:none");
       }
       expect(selectionRequests).toHaveLength(selections);
