@@ -9,8 +9,8 @@ import { RELEASE_DEFAULTS, type ReleaseSetting } from "@/lib/release/settings";
 import { agentRegistry } from "@/lib/agent/registry";
 import { orchestratorSeatForCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
-import { AUTO_ROTATE_DEFAULT_PERCENT } from "./seatTickSettings";
-import { autoRotationRetryAt, type AutoRotationAttempt } from "./seatAutoRotation";
+import { AUTO_ROTATE_DEFAULT_AGE_HOURS, AUTO_ROTATE_DEFAULT_PERCENT, AUTO_ROTATE_MAX_AGE_HOURS, autoRotateMaxAgeHours } from "./seatTickSettings";
+import { autoRotationCompactionClamp, autoRotationRetryAt, type AutoRotationAttempt, type SeatAutoRotationState } from "./seatAutoRotation";
 import { boardMaintenanceAnswer, type BoardMaintenanceAnswer } from "@/lib/boardMaintenance/answer";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { SEAT_TICK_INTERVAL_ELIGIBILITY, seatTickSettingsCardText } from "./cards";
@@ -106,6 +106,11 @@ export interface SeatTickSettingsAnswer {
   turbo?: import("./turboRuntime").TurboAnswer;
   release?: Partial<ReleaseSetting> & typeof RELEASE_DEFAULTS & { available: boolean; status: ReleaseStatus };
   autoRotate?: { enabled: boolean; thresholdPercent: number; defaultPercent: number; minPercent: number; maxPercent: number;
+    /** Hours after which the seat conversation rotates at an idle moment; 0 is off.
+        Optional because an answer from an older server lacks these fields. */
+    maxAgeHours?: number; defaultAgeHours?: number; maxAgeLimit?: number;
+    /** Claude compacts this seat below the threshold, so the trigger sits under its compaction point. */
+    compaction?: { compactAtTokens: number; rotateAtTokens: number } | null;
     windowKnown: boolean | null; lastAttempt: (AutoRotationAttempt & { nextAttemptAt: string }) | null;
     setBy: SeatTickSettingsActor | null; updatedAt: string | null; why: string | null };
   /** Panel-only; omitted from the closed switch reading. */
@@ -318,11 +323,13 @@ export function seatTickSettingsAnswer(
   }
 
   let autoAttempt: AutoRotationAttempt | undefined;
+  let autoState: SeatAutoRotationState | undefined;
   let state: SeatTickActualState | null = null;
   let stateError: string | null = null;
   try {
     const row = (ports.readState ?? peekSeatTickState)(project);
     autoAttempt = row.autoRotation?.lastAttempt;
+    autoState = row.autoRotation;
     state = recorded(row) ? actualState(row, retryGuardWakes, now, confirmationDeadline(row, own, policy?.checkIntervalMs, now)) : null;
   } catch (error) {
     stateError = error instanceof Error ? error.message : "the tick's record could not be read";
@@ -353,13 +360,18 @@ export function seatTickSettingsAnswer(
   }
   const active = orchestratorSeatForCurrentProject(project).active;
   const conversation = active?.conversationId ? agentRegistry().conversation(active.conversationId as never) : null;
+  const seatEngine = conversation?.engine ?? active?.engine ?? null;
+  const seatModel = conversation?.generations.at(-1)?.launchProfile?.model ?? active?.model ?? null;
+  const thresholdPercent = settings.autoRotate?.thresholdPercent ?? AUTO_ROTATE_DEFAULT_PERCENT;
   return {
     ...(checkErrorAlarm ? { checkErrorAlarm } : {}),
     autonomy: { active: autonomyActive(settings.autonomy, now), until: settings.autonomy?.until ?? null, startedAt: settings.autonomy?.startedAt ?? null, episode: effective.autonomy ?? null, proactive: { enabled: effective.enabled && proactiveActive(effective.autonomy, now) } },
     release: { ...RELEASE_DEFAULTS, ...settings.release, available: viewerOwnProjectKeys().includes(project), status: releaseStatus(project) },
-    autoRotate: { enabled: settings.autoRotate?.enabled ?? false, thresholdPercent: settings.autoRotate?.thresholdPercent ?? AUTO_ROTATE_DEFAULT_PERCENT,
+    autoRotate: { enabled: settings.autoRotate?.enabled ?? false, thresholdPercent,
       defaultPercent: AUTO_ROTATE_DEFAULT_PERCENT, minPercent: 50, maxPercent: 90,
-      windowKnown: active ? contextWindowPolicyFor(conversation?.engine ?? active.engine ?? null, conversation?.generations.at(-1)?.launchProfile?.model ?? active.model ?? null) !== null : null,
+      maxAgeHours: autoRotateMaxAgeHours(settings.autoRotate), defaultAgeHours: AUTO_ROTATE_DEFAULT_AGE_HOURS, maxAgeLimit: AUTO_ROTATE_MAX_AGE_HOURS,
+      compaction: active ? autoRotationCompactionClamp(autoState, seatEngine, seatModel, thresholdPercent) : null,
+      windowKnown: active ? contextWindowPolicyFor(seatEngine, seatModel) !== null : null,
       lastAttempt: autoAttempt?.state === "failed" ? { ...autoAttempt, nextAttemptAt: autoRotationRetryAt(autoAttempt) } : null,
       setBy: settings.autoRotate?.setBy ?? null, updatedAt: settings.autoRotate?.updatedAt ?? null, why: settings.autoRotate?.why ?? null },
     curation: (ports.curation ?? curationAnswer)(project, effective, now),
@@ -425,6 +437,16 @@ export async function seatTickSettingsAnswerCooperatively(
   const { now, settings, curation } = await readCurationPanel(project, readSettings(project), readSettings,
     { budget: 5000, wakeIntervalMs: SEAT_TICK_WAKE_INTERVAL_MS, signal, now: ports.now });
   return seatTickSettingsAnswer(project, changed, actor, { ...ports, now: () => now, settings: () => settings, curation: () => curation });
+}
+
+/** Where Claude compacts the project's current seat, when that moves the rotation trigger under the threshold. */
+export function autoRotationCompactionAnswer(project: string, thresholdPercent: number): { compaction?: { compactAtTokens: number; rotateAtTokens: number } } {
+  const active = orchestratorSeatForCurrentProject(project).active;
+  if (!active) return {};
+  const conversation = active.conversationId ? agentRegistry().conversation(active.conversationId as never) : null;
+  const clamp = autoRotationCompactionClamp(peekSeatTickState(project).autoRotation, conversation?.engine ?? active.engine ?? null,
+    conversation?.generations.at(-1)?.launchProfile?.model ?? active.model ?? null, thresholdPercent);
+  return clamp ? { compaction: clamp } : {};
 }
 
 /** Compact tool reads include a failure only; successful attempts stay in the journal. */

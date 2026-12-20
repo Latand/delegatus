@@ -36,6 +36,24 @@ import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-engine-"));
 seedForgeCommitAccount();
+/* A stage launch asks the Codex CLI which MCP servers its account configures
+   (`codex mcp list --json`). These fixtures give every account an empty
+   private home, where the real CLI answers `[]`; answer the same from a pinned
+   fake, so the suite runs where no Codex CLI is installed (the dedicated test
+   runner, hosted CI). Any other invocation fails loudly instead of passing. */
+const priorCodexBinary = process.env.LLV_CODEX_BINARY;
+export const FIXTURE_CODEX_BINARY = path.join(process.env.LLV_STATE_DIR!, "fixture-bin", "codex");
+fs.mkdirSync(path.dirname(FIXTURE_CODEX_BINARY), { recursive: true });
+fs.writeFileSync(FIXTURE_CODEX_BINARY, [
+  "#!/bin/sh",
+  "case \" $* \" in",
+  "  *\" mcp list --json \"*) printf '[]\\n' ;;",
+  "  *\" --version \"*) printf 'codex-cli 0.0.0-engine-fixture\\n' ;;",
+  "  *) printf 'engine fixture codex: unsupported invocation: %s\\n' \"$*\" >&2; exit 64 ;;",
+  "esac",
+  "",
+].join("\n"), { mode: 0o700 });
+if (priorCodexBinary === undefined) process.env.LLV_CODEX_BINARY = FIXTURE_CODEX_BINARY;
 const engineModule = await import("./engine");
 // Native Git and reserved-host fixtures model their forge separately;
 // PR delivery regressions use a GitHub target and execute the real helper.
@@ -76,6 +94,10 @@ type HostState = import("@/lib/runtime/engineHost").HostState;
 registerPipelineTick(async () => {});
 
 afterAll(async () => {
+  if (process.env.LLV_CODEX_BINARY === FIXTURE_CODEX_BINARY) {
+    if (priorCodexBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = priorCodexBinary;
+  }
   await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
   closeAgentRegistryForTests();
   fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true });
@@ -173,6 +195,16 @@ function harness() {
           .filter(sha => /^[0-9a-f]{40}$/.test(sha))
           .map(sha => `${sha}\0${identity.GIT_AUTHOR_NAME}\0${identity.GIT_AUTHOR_EMAIL}\0${identity.GIT_COMMITTER_NAME}\0${identity.GIT_COMMITTER_EMAIL}`)
           .join("\n") + "\n", stderr: "" };
+      }
+      // Git creates the checkout it registers; model that so the first stage
+      // can start in the provisioning tick (#4460).
+      if (args[0] === "worktree" && args[1] === "add") {
+        const target = args[2] === "-b" ? args[4] : args[2];
+        // Only inside this suite's own roots: the default fixture repository
+        // is a virtual /repo whose checkout no stage ever enters.
+        const inside = (root: string | undefined) => !!root && !!target && !path.relative(root, target).startsWith("..") && !path.isAbsolute(path.relative(root, target));
+        if (target && (inside(process.env.LLV_STATE_DIR) || inside(os.tmpdir()))) fs.mkdirSync(target, { recursive: true });
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (args[0] === "write-tree") return { code: 0, stdout: `${"8".repeat(40)}\n`, stderr: "" };
       if (args[0] === "symbolic-ref") return { code: 0, stdout: `refs/heads/${loadPipelines()[0]?.branch ?? "pipeline/test"}\n`, stderr: "" };
@@ -539,14 +571,23 @@ function slowRemote(h: ReturnType<typeof harness>, options: { held?: boolean } =
    process holds for a moment (#2115), and a checkout the load killed at its
    bound (#2176): each is retried by the controller on a bounded backoff
    instead of parking the lane on its first sighting. */
-function provisionRetryClock(h: ReturnType<typeof harness>): { scheduled: number[]; advance: (ms: number) => void } {
+/** Provisioning arms its retries on the job clock (#4460). `scheduled` keeps
+    each armed delay; `advance` moves the wall clock and fires what is due. */
+function provisionRetryClock(h: ReturnType<typeof harness>): { scheduled: number[]; advance: (ms: number) => void; retryDelay: () => number | undefined } {
   const scheduled: number[] = [];
   let clock = Date.parse("2026-09-25T15:20:00.000Z");
   Object.assign(h.ports, {
     scheduleTick: (delayMs: number) => { scheduled.push(delayMs); },
     now: () => new Date(clock).toISOString(),
   });
-  return { scheduled, advance: (ms) => { clock += ms; } };
+  /* Since the bounded provisioning job (#4460) a lane's backoff is booked on
+     its record and woken by the job's own timer, never through scheduleTick:
+     read the booked delay from the record. */
+  const retryDelay = () => {
+    const job = loadPipelines()[0]?.provisioningJob;
+    return job?.status === "waiting" && job.retryAt !== undefined ? job.retryAt - clock : undefined;
+  };
+  return { scheduled, advance: (ms) => { clock += ms; }, retryDelay };
 }
 
 const DNS_FAILURE = "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\nfatal: Could not read from remote repository.";

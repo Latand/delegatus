@@ -1,0 +1,78 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { scanAutoCompactions } from "./compactionScan";
+
+const directories: string[] = [];
+afterEach(() => { for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
+function transcript(): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-scan-"));
+  directories.push(directory);
+  return path.join(directory, "seat.jsonl");
+}
+
+const boundary = (preTokens: number, at: string, trigger = "auto") => JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: at,
+  compactMetadata: { trigger, preTokens, postTokens: 14_000 } }) + "\n";
+const text = (bytes: number) => JSON.stringify({ type: "user", message: { role: "user", content: "x".repeat(bytes) } }) + "\n";
+
+describe("automatic compaction scan", () => {
+  test("counts automatic boundaries and keeps the newest one, reading only what was appended", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(100) + boundary(367_372, "2026-12-18T19:21:47.428Z") + text(100));
+    expect(scanAutoCompactions(file)).toEqual({ count: 1, lastPreTokens: 367_372, lastAt: "2026-12-18T19:21:47.428Z", complete: true });
+    fs.appendFileSync(file, boundary(200_000, "2026-12-18T20:00:00.000Z", "manual") + boundary(366_783, "2026-12-19T03:25:43.939Z"));
+    expect(scanAutoCompactions(file)).toEqual({ count: 2, lastPreTokens: 366_783, lastAt: "2026-12-19T03:25:43.939Z", complete: true });
+    // A second read of an unchanged file counts nothing twice.
+    expect(scanAutoCompactions(file)?.count).toBe(2);
+  });
+
+  test("a row still being written is read once it is complete", () => {
+    const file = transcript();
+    const row = boundary(367_000, "2026-12-20T01:00:00.000Z");
+    fs.writeFileSync(file, text(10) + row.slice(0, 40));
+    expect(scanAutoCompactions(file)).toMatchObject({ count: 0, complete: false });
+    fs.appendFileSync(file, row.slice(40));
+    expect(scanAutoCompactions(file)).toMatchObject({ count: 1, lastPreTokens: 367_000, complete: true });
+  });
+
+  test("rows across chunk boundaries and a pasted row longer than a chunk", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(1024 * 1024 - 30) + boundary(300_000, "2026-12-20T02:00:00.000Z") + text(3 * 1024 * 1024)
+      + boundary(310_000, "2026-12-20T03:00:00.000Z") + text(10));
+    expect(scanAutoCompactions(file)).toEqual({ count: 2, lastPreTokens: 310_000, lastAt: "2026-12-20T03:00:00.000Z", complete: true });
+  });
+
+  test("a long transcript is caught up over several bounded reads", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(2 * 1024 * 1024) + boundary(360_000, "2026-12-20T04:00:00.000Z") + text(2 * 1024 * 1024)
+      + boundary(361_000, "2026-12-20T05:00:00.000Z"));
+    const budget = 1024 * 1024;
+    const seen: number[] = [];
+    let scan = scanAutoCompactions(file, budget);
+    for (let reads = 1; scan && !scan.complete; reads++) {
+      seen.push(scan.count);
+      expect(reads).toBeLessThan(10);
+      scan = scanAutoCompactions(file, budget);
+    }
+    expect(seen[0]).toBe(0);
+    expect(scan).toEqual({ count: 2, lastPreTokens: 361_000, lastAt: "2026-12-20T05:00:00.000Z", complete: true });
+  });
+
+  test("a replaced file is scanned afresh, and a missing one reads as unknown", () => {
+    const file = transcript();
+    fs.writeFileSync(file, boundary(360_000, "2026-12-20T04:00:00.000Z") + boundary(361_000, "2026-12-20T05:00:00.000Z"));
+    expect(scanAutoCompactions(file)?.count).toBe(2);
+    const replacement = `${file}.new`;
+    fs.writeFileSync(replacement, text(10));
+    fs.renameSync(replacement, file);
+    expect(scanAutoCompactions(file)).toEqual({ count: 0, lastPreTokens: null, lastAt: null, complete: true });
+    expect(scanAutoCompactions(path.join(path.dirname(file), "absent.jsonl"))).toBeNull();
+  });
+
+  test("a malformed boundary-looking row is ignored", () => {
+    const file = transcript();
+    fs.writeFileSync(file, `{"subtype":"compact_boundary", broken\n` + JSON.stringify({ type: "user", message: { content: "\"compact_boundary\"" } }) + "\n");
+    expect(scanAutoCompactions(file)).toMatchObject({ count: 0, complete: true });
+  });
+});

@@ -4746,9 +4746,8 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
 }, 600_000);
 
 /*
- * The chat row's posting switch: one tap allows a chat with no alias under
- * the one its title suggests; an alias typed into a chat that suggests none
- * rides with the tap on the switch; and a rename of an allowed chat followed
+ * The chat row's posting switch: one tap allows a chat with no alias and the
+ * server names it, whatever its title; and a rename of an allowed chat followed
  * by switching it off is one save. The field's blur between them used to
  * save first, disable the switch, and swallow the tap. Each case must end on
  * the switch's new state after exactly one POST, by touch on the phone and by
@@ -4757,7 +4756,7 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram bot switch"
  */
-browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides with the tap", async () => {
+browserTest("telegram bot switch: one tap allows a chat without an alias", async () => {
   fs.mkdirSync(BOT_OUT, { recursive: true });
   fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
   const { base, stop } = await serveFixture();
@@ -4769,8 +4768,8 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
     { name: "desktop-1440", viewport: { width: 1_440, height: 900 }, phone: false },
   ];
   const steps = [
-    { scene: "typed", title: "Реліз", fill: "release", expect: { chatId: "-1000000000505", alias: "release", postAllowed: true } },
-    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "person-a", postAllowed: true } },
+    { scene: "typed", title: "Реліз", fill: null, expect: { chatId: "-1000000000505", alias: "", postAllowed: true } },
+    { scene: "chats", title: "Person A", fill: null, expect: { chatId: "700000303", alias: "", postAllowed: true } },
     { scene: "chats", title: "Team Reports", fill: "team-weekly", expect: { chatId: "-1000000000101", alias: "team-weekly", postAllowed: false } },
   ] as const;
   try {
@@ -4782,7 +4781,7 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
           const page = await context.newPage();
           await page.goto(`${base}/?bot=${step.scene}`);
           await openTelegramPanel(page, surface.phone);
-          const field = page.locator(`input[aria-label="Alias agents use: ${step.title}"]`);
+          const field = page.locator(`input[aria-label="Chat name for agents (optional): ${step.title}"]`);
           const toggle = page.locator(`[role="switch"][aria-label="Agents may post: ${step.title}"]`);
           if (step.fill !== null) await field.fill(step.fill);
           if (surface.phone) await toggle.tap();

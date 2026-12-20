@@ -319,7 +319,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const formatTime = useFormatTime();
   const busy = state.busy || Boolean(state.pending?.has(chat.chatId));
   const save = (chatId: string, alias: string, postAllowed: boolean) => here(() => state.setChat(chatId, alias, postAllowed));
-  const { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, save);
+  const { alias, setAlias, suggestion, posting, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, save);
   const [tested, setTested] = useState(false);
   const botSeesAll = state.status?.bot?.canReadAllGroupMessages === true;
   const group = chat.type === "group" || chat.type === "supergroup";
@@ -345,7 +345,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
         <SwitchRow
           label={t("telegram.bot.mayPost")}
           enabled={posting}
-          disabled={busy || (!posting && adopt === "")}
+          disabled={busy}
           onToggle={toggle}
           onPressStart={pressStart}
           switchAttrs={{ "data-telegram-chat-switch": "" }}
@@ -382,7 +382,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
       {chat.reports?.some((entry) => entry.refused) ? <TextRow tone="warning" attrs={{ "data-telegram-chat-reports": "refused" }}>{t(posting ? "telegram.bot.reportsRefusedPosting" : "telegram.bot.reportsRefused", { names: chat.reports.filter((entry) => entry.refused).map((entry) => entry.name).join(", ") })}</TextRow> : null}
       {lastPost && lastPostBy ? <TextRow tone="muted">{t("telegram.bot.lastPost", { time: lastPost, by: lastPostBy })}{chat.lastDelivery?.state === "sent" && chat.lastDelivery.bot ? ` · ${t("telegram.bot.via", { bot: chat.lastDelivery.bot.name })}` : ""}</TextRow> : null}
       {showField ? (
-        <FieldRow label={t("telegram.bot.aliasLabel")} hint={!posting && draft === "" ? t("telegram.bot.aliasHint") : undefined}>
+        <FieldRow label={t("telegram.bot.aliasLabel")} hint={t("telegram.bot.aliasHint")}>
           <RowField
             type="text"
             value={alias}
