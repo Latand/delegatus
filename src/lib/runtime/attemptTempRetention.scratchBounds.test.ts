@@ -145,8 +145,8 @@ test.skipIf(process.platform !== "linux")("a live process whose cwd is a vanishe
     const vanishedHelper = path.join("/proc", String(2 ** 22 + 1), "fdinfo");
     expect(fs.existsSync(vanishedHelper)).toBeFalse();
     // Both processes are alive: they carry the namespace the scan reads from /proc.
-    const renderer = { pid: process.pid, namespace: "mnt:[fixture]", stamped: false, paths: [vanishedHelper] };
-    const worker = { pid: process.pid, namespace: "mnt:[fixture]", stamped: false, paths: [busy] };
+    const renderer = { pid: process.pid, namespace: "mnt:[fixture]", stamped: false, cwd: vanishedHelper, paths: [vanishedHelper] };
+    const worker = { pid: process.pid, namespace: "mnt:[fixture]", stamped: false, cwd: busy, paths: [busy] };
     const report = await sweepAttemptTemps(f.store, { ...f.options, scheduledOnly: true, requireExpired: true,
       scan: () => ({ ownNamespace: null, processes: [renderer, worker] }),
       references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true) });
@@ -175,7 +175,7 @@ test.skipIf(process.platform !== "linux")("over its cap with ample free space, t
     const expired = f.make(scratch, "llv-stage-aaaaaa", 150 * 1024 * MiB), closed = f.make(scratch, "llv-stage-bbbbbb", 60 * 1024 * MiB);
     const busy = f.make(scratch, "llv-stage-cccccc", 60 * 1024 * MiB), mounted = f.make(scratch, "llv-stage-dddddd", 60 * 1024 * MiB);
     dockerWithMounts(f, [{ Type: "bind", Source: f.root, Destination: f.root }, { Type: "bind", Source: mounted, Destination: "/data" }]);
-    const worker = { pid: process.pid, namespace: "mnt:[fixture]", stamped: false, paths: [busy] };
+    const worker = { pid: process.pid, namespace: "mnt:[fixture]", stamped: false, cwd: busy, paths: [busy] };
     const { references: _unused, ...ordinary } = f.options;
     const options = { ...ordinary, capBytes: 100 * 1024 * MiB, availableBytes: () => 300e9, scheduledOnly: true as const, requireExpired: true as const,
       scan: () => ({ ownNamespace: null, processes: [worker] }),

@@ -16,6 +16,8 @@ import { diskCleanerSignals, recordDiskCleanerReport } from "@/lib/cleaner/diskR
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { installStateOwnershipGraph, MODULE_CONSUMER_SOURCE } from "./stateOwnershipGraph.fixture";
 import { buildPipeline, loadPipelinesForList, savePipelines } from "@/lib/pipelines/store";
+import { readDeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { protectedPathsFile } from "@/lib/maintenance/protectedPaths";
 
 // Replay fixtures signal started() before interruption so W4 retains quarantine
 // custody. A pre-removal refusal instead restores the original path.
@@ -166,6 +168,36 @@ test.each([false, true])("fixed proc observer availability=%s preserves holds an
   const report = await h.run(); expect(report.errors).toEqual([]);
   expect(report.removed.map(row => row.dir)).toEqual(available ? h.dirs.slice(2, 5) : []);
   for (const directory of [h.dirs[0]!, h.dirs[1]!, ...h.dirs.slice(-3)]) expect(exists(directory)).toBeTrue();
+});
+
+test("release retention keeps a release the protected-path list names and records its plan before the first removal", async () => {
+  const h = fixture(), previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(h.root, "protected-state");
+  try {
+    const named = path.join(h.dirs[2]!, ".next", "server");
+    fs.mkdirSync(path.dirname(protectedPathsFile()), { recursive: true });
+    fs.writeFileSync(protectedPathsFile(), JSON.stringify({ migrationHold: false, paths: [{ path: named, reason: "named by a migration" }] }));
+    let atRemoval: ReturnType<typeof readDeletionPlan> | null = null;
+    h.ports.removeTree = async entry => {
+      atRemoval ??= readDeletionPlan("release-retention");
+      await fs.promises.rm(entry, { recursive: true, force: true });
+    };
+    const report = await h.run();
+    expect(report.errors).toEqual([]);
+    expect(report.removed.length).toBeGreaterThan(0);
+    expect(report.removed.map(row => row.dir)).not.toContain(h.dirs[2]);
+    expect(exists(path.join(named, "app.js"))).toBeTrue();
+    // Nothing inside a protected release is trimmed either.
+    expect(exists(path.join(h.dirs[2]!, ".next/cache/webpack/cache"))).toBeTrue();
+    expect(report.kept).toContainEqual({ dir: h.dirs[2], reason: `skipped-protected: named by a migration (${named})`, bytes: expect.any(Number) });
+    expect(atRemoval).not.toBeNull();
+    const line = atRemoval!.find(row => row.run === report.plan?.run)!;
+    expect(line.protected).toEqual([{ path: h.dirs[2], protectedBy: named, reason: "named by a migration" }]);
+    for (const removed of report.removed) expect(line.planned).toContain(removed.dir);
+    expect(line.planned).not.toContain(h.dirs[2]);
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+  }
 });
 
 test.each([true, false])("a fresh install without a releases directory has nothing to retain (checkout=%s)", async checkout => {
@@ -1235,6 +1267,53 @@ test("a clean disposable release still expires", async () => {
   const listed = h.git(["worktree", "list", "--porcelain"]);
   expect(listed).not.toContain(h.candidate); expect(listed).toContain(h.active); expect(listed).toContain(h.newest);
   expect(fs.readdirSync(h.record.releasesDir).some(name => name.startsWith(".delegatus-trash-"))).toBeFalse();
+});
+
+test.each([false, true])("a release whose build output ships package images expires; nested Git metadata=%s keeps it", async nestedGit => {
+  const h = realReleaseFixture();
+  // Release checkouts ignore their installed dependencies and Next build.
+  // A Git built without templates creates no info directory.
+  fs.mkdirSync(path.join(h.root, "source/.git/info"), { recursive: true });
+  fs.appendFileSync(path.join(h.root, "source/.git/info/exclude"), "node_modules/\n");
+  for (const file of ["node_modules/pkg/index.js", "node_modules/pkg/icon.svg", "node_modules/pkg/dist/logo.png", ".next/static/media/font.png",
+    ...(nestedGit ? ["node_modules/pkg/.git/HEAD"] : [])]) {
+    fs.mkdirSync(path.dirname(path.join(h.candidate, file)), { recursive: true });
+    fs.writeFileSync(path.join(h.candidate, file), "package content\n");
+  }
+  const old = new Date(h.now - 4 * DAY);
+  for (const file of [h.candidate, path.join(h.candidate, ".next"), path.join(h.candidate, ".next/DELEGATUS_RELEASE_READY"), path.join(h.candidate, ".next/BUILD_ID")]) fs.utimesSync(file, old, old);
+  const report = await h.run();
+  expect(report.errors).toEqual([]);
+  if (nestedGit) {
+    expect(fs.existsSync(path.join(h.candidate, "node_modules/pkg/.git/HEAD"))).toBeTrue();
+    expect(report.kept).toContainEqual(expect.objectContaining({ dir: h.candidate, reason: "uncommitted" }));
+  } else {
+    expect(report.removed.map(row => row.dir)).toContain(h.candidate);
+    expect(fs.existsSync(h.candidate)).toBeFalse();
+  }
+  expect(fs.existsSync(h.active)).toBeTrue(); expect(fs.existsSync(h.newest)).toBeTrue();
+});
+
+test("successive default-budget passes reach the keep count over releases whose dependencies ship images", async () => {
+  const h = fixture(20);
+  delete h.ports.maxCandidates;
+  h.ports.env = { LLV_SELF_UPDATE_KEEP_RELEASES: "3" };
+  for (const dir of h.dirs) for (const file of ["node_modules/dep/icon.svg", "node_modules/dep/logo.png", ".next/static/media/image.png"]) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), "package image");
+  }
+  const run = h.ports.git!;
+  // Git lists the ignored build output of whichever tree it is asked about.
+  h.ports.git = async (args, cwd) => args[0] === "status"
+    ? { code: 0, stderr: "", stdout: [".next", "node_modules"].filter(name => fs.existsSync(path.join(cwd, name))).map(name => `!! ${name}/\0`).join("") }
+    : run(args, cwd);
+  const remaining = () => h.dirs.filter(dir => fs.existsSync(dir));
+  for (let pass = 0; pass < 12 && remaining().length > 4; pass++) {
+    const report = await h.run();
+    expect(report.errors).toEqual([]);
+  }
+  // The active release and the newest three are left; nothing else.
+  expect(remaining()).toEqual([h.dirs[0]!, ...h.dirs.slice(-3)]);
 });
 
 test("an interrupted release removal finishes next pass even after its registration was pruned", async () => {

@@ -121,7 +121,7 @@ test.skipIf(process.platform !== "linux").each([false, true])(
     }) as typeof fs.lstatSync);
     cleanup.push(() => { stat.mockRestore(); });
     const sweep = (now: number) => sweepAttemptTemps(store, { now: () => now, maxRoots: 1, state: async () => "expired",
-      scan: () => ({ ownNamespace: null, processes: [{ pid: 1, namespace: null, stamped: false, paths: [consumer] }] }) });
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 1, namespace: null, stamped: false, cwd: consumer, paths: [consumer] }] }) });
     const report = await sweep(NOW);
     stat.mockRestore();
     const firstTick = { original: fs.existsSync(directory), link: fs.existsSync(path.join(dependency, "payload")),
@@ -526,7 +526,7 @@ test.skipIf(process.platform !== "linux").each(["mountinfo", "fdinfo", "protecti
     }) as typeof fs.lstatSync);
     cleanup.push(() => { stat.mockRestore(); });
     const report = await f.sweep(() => ({ ownNamespace: null, processes: [
-      { pid: child.pid, namespace: null, stamped: false, paths: [fs.readlinkSync(`/proc/${child.pid}/cwd`)] },
+      { pid: child.pid, namespace: null, stamped: false, cwd: fs.readlinkSync(`/proc/${child.pid}/cwd`), paths: [fs.readlinkSync(`/proc/${child.pid}/cwd`)] },
     ] }));
     expect(injected).toBeTrue();
     expect(report).toMatchObject({ removed: 0, errors: 0, deferred: 1 });
@@ -563,7 +563,7 @@ test.skipIf(process.platform !== "linux")(
     }) as typeof fs.lstatSync);
     cleanup.push(() => { stat.mockRestore(); });
     const report = await f.sweep(() => ({ ownNamespace: null, processes: [
-      { pid: child.pid, namespace: null, stamped: false, paths: [fs.readlinkSync(`/proc/${child.pid}/cwd`)] },
+      { pid: child.pid, namespace: null, stamped: false, cwd: fs.readlinkSync(`/proc/${child.pid}/cwd`), paths: [fs.readlinkSync(`/proc/${child.pid}/cwd`)] },
     ] }));
     expect(injected).toBeTrue();
     expect(report).toMatchObject({ removed: 0, deferred: 1, errors: 0 });

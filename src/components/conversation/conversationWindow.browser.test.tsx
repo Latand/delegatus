@@ -7665,37 +7665,66 @@ describe("message document links", () => {
 
 
 describe("dictation recovery status", () => {
-  browserTest("the missing tail, the buffer stop, both reconnect stops and reconnecting remain readable with the draft", async () => {
+  /* P0, 2026-12-19: a dropped connection erased the dictated words and kept no audio while the
+     notice claimed the text was in the draft. Each outcome now says exactly what is kept; a
+     recording whose transcription failed is offered again from this browser's storage, as a
+     reload finds it, and the retry replaces the kept words with the transcription. */
+  browserTest("lost words keep the shown text and the audio, retry replaces them, and every outcome says what is kept", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "dictation-status");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
     const sockets = ownedBrowserSocketEnvironment();
     let browser: Browser | null = null;
+    const draft = "Confirmed opening words remain in the draft.";
+    const shown = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" };
+    const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["tail", "buffer", "reconnect", "reconnect-lost", "reconnecting"] as const;
-      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "tail" ? translate(lang, "dictation.tailMissing")
-        : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
-          : issue === "reconnect" ? translate(lang, "dictation.reconnectFailed", { seconds: 90 })
-            : issue === "reconnect-lost" ? translate(lang, "dictation.reconnectLost", { seconds: 90 }) : translate(lang, "mic.reconnecting");
+      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "offline"] as const;
+      const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
+        translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
+      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
+        : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
+          : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
           const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
-          if (issue === "reconnecting") {
+          const field = page.locator("textarea");
+          if (issue === "reconnecting" || issue === "offline") {
             // Recording continues: the stop control and its running timer stay beside the notice, inside the row.
-            const chip = page.locator("[data-mic-reconnecting]");
+            const chip = page.locator(issue === "offline" ? "[data-mic-offline]" : "[data-mic-reconnecting]");
             expect(await chip.getAttribute("aria-label")).toBe(translate(lang, "mic.stopRecognize"));
             expect(await chip.innerText()).toContain("1:13");
+            if (issue === "offline") expect(await chip.getAttribute("title")).toBe(translate(lang, "dictation.offline"));
             const row = await chip.boundingBox(); expect(row).not.toBeNull();
             expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
           }
-          expect(await page.locator("textarea").inputValue()).toBe("Confirmed opening words remain in the draft.");
+          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          // A notice that says the shown words stay in the field is true: they are there.
+          if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+          if (issue === "stored" || issue === "retried") {
+            // The words that were on screen are in the field, and the retry sits beside the notice.
+            expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+            const box = await retry.boundingBox(); expect(box).not.toBeNull();
+            expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+            expect(box!.y + box!.height).toBeLessThanOrEqual(844);
+            expect(box!.height).toBeGreaterThanOrEqual(width < 640 ? 44 : 32);
+          } else {
+            expect(await retry.count()).toBe(0);
+            if (issue !== "unsaved") expect(await field.inputValue()).toBe(draft);
+          }
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
           expect(await message.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+          if (issue === "retried") {
+            await retry.click();
+            await page.waitForFunction(() => !document.querySelector("[data-testid='dictation-stored']"));
+            // The transcription replaces the kept words in place; nothing is doubled and the notice is gone.
+            expect(await field.inputValue()).toBe(`${draft} ${recovered[lang]}`);
+          }
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${issue}.png`), fullPage: true });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -8212,4 +8241,101 @@ describe("operator delivery evidence", () => {
       await browser.close(); sockets.close(); served.stop();
     }
   }, 180_000);
+});
+
+describe("an acknowledged unconfirmed delivery leaves the composer chip", () => {
+  /*
+   * The `unconfirmed-acknowledged` fixture: the production composer bar and
+   * receipt list over two sends whose fate nobody confirmed, behind the
+   * «Unconfirmed: 2» chip in the pane's own slot. First a Discard whose repeats
+   * were refused: the row says so in its own sentence and keeps Discard. Then
+   * the settlement record's acknowledgement for one operation, then for the
+   * other: the chip counts one, then is gone. Readings go to
+   * `evidence/unconfirmed-acknowledged/frames.json`; frames to
+   * `$LLV_EVIDENCE_DIR/unconfirmed-acknowledged/` (or `.artifacts/`), which is
+   * not committed.
+   */
+  const VIEWPORTS = [
+    { name: "desktop-1440", width: 1440, height: 900, touch: false },
+    { name: "phone-390", width: 390, height: 844, touch: true },
+  ] as const;
+
+  browserTest("before, with a refused Discard, and after each acknowledgement, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "unconfirmed-acknowledged");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=unconfirmed-acknowledged&lang=${lang}`,
+          { width: viewport.width, height: viewport.height }, scheme, lang, "reduce", viewport.touch);
+        const key = `${viewport.name}-${lang}-${scheme}`;
+        try {
+          await page.locator("[data-receipts-chip]").waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          const read = () => page.evaluate(() => {
+            const chip = document.querySelector<HTMLElement>("[data-receipts-chip]");
+            const failed = document.querySelector<HTMLElement>("[data-receipt-discard-failed]");
+            const card = failed?.closest("[data-delivery-check-card]") ?? null;
+            const discard = card?.querySelector<HTMLButtonElement>("[data-receipt-discard]") ?? null;
+            const inView = (element: Element | null) => {
+              if (!element) return null;
+              const box = element.getBoundingClientRect();
+              return box.width > 0 && box.height > 0 && box.left >= -0.5 && box.right <= innerWidth + 0.5
+                && box.top >= -0.5 && box.bottom <= innerHeight + 0.5;
+            };
+            return {
+              chip: chip ? chip.textContent?.trim() ?? "" : null,
+              chipLabel: chip?.getAttribute("aria-label") ?? null,
+              cards: document.querySelectorAll("[data-delivery-check-card]").length,
+              failedText: failed?.textContent?.trim() ?? null,
+              failedRole: failed?.getAttribute("role") ?? null,
+              failedColor: failed ? getComputedStyle(failed).color : null,
+              failedInView: inView(failed),
+              discardEnabled: discard ? !discard.disabled : null,
+              discardInView: inView(discard),
+              overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+            };
+          });
+          const before = await read();
+          await page.screenshot({ path: path.join(out, `${key}-1-before.png`) });
+          await page.locator("[data-receipts-chip]").click();
+          await page.evaluate(() => (document.querySelector("[data-fail-discard]") as HTMLButtonElement).click());
+          await page.locator("[data-receipt-discard-failed]").waitFor();
+          const failed = await read();
+          await page.screenshot({ path: path.join(out, `${key}-2-discard-failed.png`) });
+          await page.evaluate(() => (document.querySelector("[data-acknowledge]") as HTMLButtonElement).click());
+          await page.waitForSelector("[data-evidence-case][data-acknowledged='1']");
+          const one = await read();
+          await page.screenshot({ path: path.join(out, `${key}-3-one-acknowledged.png`) });
+          await page.evaluate(() => (document.querySelector("[data-acknowledge]") as HTMLButtonElement).click());
+          await page.waitForSelector("[data-evidence-case][data-acknowledged='2']");
+          await page.waitForFunction(() => !document.querySelector("[data-runtime-receipt-stack]"));
+          const after = await read();
+          await page.screenshot({ path: path.join(out, `${key}-4-after.png`) });
+          readings[key] = { before, failed, one, after };
+
+          expect(pageErrors).toEqual([]);
+          expect(before.chip).toContain(translate(lang, "runtime.receipt.chipUnconfirmed", { count: 2 }));
+          expect(before.overflowX).toBe(0);
+          expect(failed.failedText).toBe(translate(lang, "composer.deliveryDiscardFailed"));
+          expect(failed.failedRole).toBe("alert");
+          expect(failed.discardEnabled).toBe(true);
+          expect(failed.failedInView).toBe(true);
+          expect(failed.discardInView).toBe(true);
+          expect(failed.overflowX).toBe(0);
+          /* The first acknowledgement takes the row with the refused Discard. */
+          expect(one.failedText).toBeNull();
+          expect(one.cards).toBe(1);
+          expect(after.chip).toBeNull();
+          expect(after.cards).toBe(0);
+          expect(after.overflowX).toBe(0);
+        } finally { await context.close(); }
+      }
+      const file = "evidence/unconfirmed-acknowledged/frames.json";
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); served.stop(); }
+  }, 300_000);
 });

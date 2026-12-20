@@ -4,9 +4,9 @@ import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
 import { attemptTempEffectiveCapBytes, AttemptTempStore, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
-import { loadPipelinesForList, pipelineChangeSource, pipelineRecordReader } from "@/lib/pipelines/store";
+import { laneRetentionFacts, pipelineChangeSource, pipelineRecordReader, type LaneRetentionFacts } from "@/lib/pipelines/store";
 import { laneFinish, FINISHED_LANE_RETENTION_MS } from "@/lib/pipelines/laneFinish";
-import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import type { PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { ProvisionStep } from "@/lib/pipelines/provisioningRecord";
 import { attemptTempJournalPath, tempSweepMode } from "@/lib/tempSweep";
 import { attemptTempFailureDetail } from "./attemptTempDiagnostics";
@@ -38,11 +38,11 @@ let openLaneCheckoutSnapshot: { stateFile: string; revision: number; candidates:
 // has a launch receipt, including when dependency preparation is paused.
 const verifiedCheckoutSteps = new Set<ProvisionStep>(["checkingDependencies", "validatingSealedGraph",
   "preparingToolchain", "waitingForCache", "installingPrivateDependencies", "waitingForLegacyInstaller", "applyingCheckout"]);
-function establishedCheckout(lane: Pipeline): boolean {
+export function establishedCheckout(lane: LaneRetentionFacts): boolean {
   const state = lane.state === "paused" ? lane.pausedState : lane.state;
   return lane.checkoutVerified === true
     || lane.runs.some(run => run.attempts.some(attempt => !attempt.historical && (!!attempt.launchId || !!attempt.retiredLaunches?.length)))
-    || !!lane.provisioningJob && verifiedCheckoutSteps.has(lane.provisioningJob.step)
+    || !!lane.provisioningJob?.step && verifiedCheckoutSteps.has(lane.provisioningJob.step)
     || !!lane.lastPassedCommit && (state === "running" || state === "needs_review");
 }
 
@@ -50,7 +50,8 @@ function openLaneCheckouts(stateFile: string, revision: number): readonly string
   const sameRevision = !!openLaneCheckoutSnapshot && openLaneCheckoutSnapshot.stateFile === stateFile
     && openLaneCheckoutSnapshot.revision === revision;
   const candidates = sameRevision ? openLaneCheckoutSnapshot!.candidates : new Map<string, boolean>();
-  if (!sameRevision) for (const lane of loadPipelinesForList()) {
+  // The helper's memory cap rules out loading every lane whole for this.
+  if (!sameRevision) for (const lane of laneRetentionFacts()) {
     if (lane.state === "draft" || lane.state === "closed" || lane.state === "completed") continue;
     const established = establishedCheckout(lane);
     for (const root of [lane.worktreeDir, lane.repoDir]) if (root) candidates.set(root, established || candidates.get(root) === true);

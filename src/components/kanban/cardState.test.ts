@@ -186,3 +186,41 @@ test("a message stuck in delivery is named as what it is, owes no answer, and yi
   expect(both.subject.kind === "conversation" && both.subject.need.kind).toBe("question");
   expect(cardAnswers(both)).toBe(true);
 });
+
+/* #5088: a stage's question the lane's own form answers, and the accepted answer waiting for its launch. */
+const asked = (extra: Partial<Pipeline> = {}): Pipeline => lane("ask", "needs_decision", {
+  stages: [{ id: "implement", kind: "run", next: null, onFail: null, role: { roleId: "builder" } }] as never,
+  cursor: { stageId: "implement", state: "needs_decision" } as never,
+  runs: [{ stageId: "implement", attempts: [{ n: 1, state: "needs_decision", startedAt: iso(40), completedAt: iso(12), verdict: { status: "needs_decision", findings: [] }, report: { summary: "Ship it unsigned?" } }] }] as never,
+  ...extra,
+});
+const answeredLane = (state: string): Pipeline => {
+  const pipeline = asked({ state: "running", cursor: { stageId: "implement", state: "pending" } as never });
+  pipeline.decisionAnswers = [{ clientRequestId: "board-answer-1", expectedRevision: "a".repeat(64), stageId: "implement", attempt: 1, nextAttempt: 2, question: "Ship it unsigned?", answer: "Yes.", actor: { kind: "operator" }, at: iso(1) }] as never;
+  pipeline.runs[0]!.attempts.push({ n: 2, state, decisionAnswerId: "board-answer-1" } as never);
+  return pipeline;
+};
+
+test("a stage's question with no seat is the operator's, under the stage's own name, and «Answer» opens the card", () => {
+  const state = cardState(card([asked()]), NOW / 1000)!;
+  expect(state.owner).toBe("you");
+  expect(state.subject.kind === "lane" && state.subject.lane.answer).toBe("question");
+  expect(cardStateText(en, state, clock)).toBe("Needs your answer: Implement asked a question");
+  expect(cardStateText(uk, state, clock)).toBe("Потрібна ваша відповідь: «Implement» поставив питання");
+  expect(cardAnswers(state)).toBe(true);
+});
+
+test("a question the seat holds stays the seat's", () => {
+  expect(cardState(card([routed(asked(), "seat")]), NOW / 1000)!.owner).toBe("seat");
+});
+
+test("an accepted answer waiting for its launch names the wait, and the lane is not working", () => {
+  const waiting = answeredLane("pending");
+  expect(laneState(waiting)).toMatchObject({ owner: "waiting", answer: "delivery" });
+  const state = cardState(card([waiting]), NOW / 1000)!;
+  expect(state.owner).toBe("waiting");
+  expect(cardStateText(en, state, clock)).toBe("Waiting to launch with your answer: Implement");
+  expect(cardStateText(uk, state, clock)).toBe("Чекає запуску з вашою відповіддю: Implement");
+  /* Spawning, the stage launches with it: the lane works again. */
+  expect(laneState(answeredLane("spawning")).owner).toBe("working");
+});
