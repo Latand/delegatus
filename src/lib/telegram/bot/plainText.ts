@@ -9,7 +9,7 @@ export interface MessageText { text: string; entities?: LinkEntity[]; parse_mode
 // Capture the authority of explicit URLs, bare dotted names and IPv6 literals.
 // Consume the path and query up to surrounding punctuation, including Unicode quotes.
 const LABEL_ADDRESSES = new RegExp(
-  /(?<![\p{L}\p{M}\p{N}_%-])/.source + "(?:"
+  /(?<![\p{L}\p{M}\p{N}_%-])/u.source + "(?:"
   + /(?:[a-z][a-z\d+.-]*:)?\/\/([^\s\p{Quotation_Mark}/?#<>(),;`]*)/u.source + "|"
   + /((?:[\w.%+-]+(?::[\w.%+-]*)?@)?(?:\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}_%-]+(?:[.。．｡][\p{L}\p{M}\p{N}_%-]+)+[.。．｡]?)(?::\d+)?)/u.source
   + ")" + /(?:[/?#][^\s\p{Quotation_Mark}<>(),;`]*)?/u.source,
