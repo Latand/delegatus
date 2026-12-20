@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { NextRequest } from "next/server";
 import { blockingWaitDiagnostics } from "@/lib/blockingWaits";
 import { FileTransactionBusyError, withFileTransactionSync } from "@/lib/state/fileTransaction";
-import { writeFishAudioModel, writeTtsBackend, writeTtsVoice } from "@/lib/ttsBackend";
+import { writeTtsBackend, writeTtsVoice } from "@/lib/ttsBackend";
 import { GET, POST } from "./route";
 
 if (process.argv[3] === "hold") {
@@ -32,7 +32,6 @@ const server = Bun.serve({
       const started = performance.now();
       try {
         if (body.voice !== undefined) writeTtsVoice(body.backend, body.voice);
-        else if (body.model !== undefined) writeFishAudioModel(body.model);
         else writeTtsBackend(body.backend);
         return Response.json({ refused: false, elapsedMs: performance.now() - started });
       } catch (error) {
