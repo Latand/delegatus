@@ -1117,8 +1117,10 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     // A single file already gets whole-step reuse after passing; partial
     // checkpoints cannot help it, so avoid another input traversal there.
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
-    const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
-    const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
+    // Carried results also need matching before/after environments, even on
+    // workers without the service manager required for local checkpoints.
+    const checkpointEnvironment = cleanupIdentity || carryIn ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
+    const inputs = cleanupIdentity && checkpointEnvironment ? gateInputSnapshot(root, base,
       [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
@@ -1154,9 +1156,6 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const sameHeadInputs = () => !inputsChanged && (serviceCleanupIdentity(root, env) === cleanupIdentity
       && headCheckpointEnvironment(root, sandbox, inherited)?.key === checkpointEnvironment?.key
       && inputs?.snapshot()?.key === initial?.key);
-    if (reused.length) verifyHeadReuse = () => {
-      if (!sameHeadInputs()) throw new Error("head checkpoint inputs changed during this run; fresh checks required");
-    };
     const sourceInputs = initial?.components["working inputs"] ?? workingInputsFingerprint(root);
     const sourceDependencies = initial?.components.dependencies ?? installedFingerprint(root);
     const verifySourceInputs = () => {
@@ -1164,6 +1163,11 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         || installedFingerprint(root) !== sourceDependencies) {
         throw new Error("head inputs changed during sampling; comparison refused");
       }
+    };
+    if (reused.length) verifyHeadReuse = () => {
+      if (!sameHeadInputs()) throw new Error("head checkpoint inputs changed during this run; fresh checks required");
+      // Without a local gate snapshot, check the source and dependencies directly.
+      if (!initial) verifySourceInputs();
     };
     const workers = comparisonFileWorkers(files, runnerCap, sharesPortableRunner());
     // A hook deadline can kill the comparator before its finally runs. Seal

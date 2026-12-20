@@ -84,6 +84,8 @@ try {
 // No user service manager is needed, as there is none on the test machine.
 processTest("a fresh checkout resumes a stopped selection from the carried green head files", () => {
   const f = fixture();
+  delete f.env.DBUS_SESSION_BUS_ADDRESS;
+  delete f.env.LLV_GATE_CHECKPOINT_CLEANUP;
   const firstWave = Math.min(2, descendantTestSlots(process.env), testRunnerCap(f.env.LLV_GATE_TEST_RUNNERS));
   f.env.LLV_GATE_TEST_RUNNERS = String(firstWave);
   rmSync(path.join(f.repo, "a.test.ts")); rmSync(path.join(f.repo, "b.test.ts"));
@@ -97,10 +99,17 @@ processTest("a fresh checkout resumes a stopped selection from the carried green
   // The parent clock passes the phase budget once the first wave has sampled.
   writeFileSync(driver, `import * as comparator from ${JSON.stringify(path.join(import.meta.dir, "local-gate-tests.ts"))};
 import { existsSync, readFileSync } from "node:fs";
-const expires = process.argv.at(-1) === "stop";
+const mode = process.argv.at(-1);
+const expires = mode === "stop";
+const log = (line: string) => {
+  console.log(line);
+  if (mode === "rewrite" && line.startsWith("touched-tests: green head")) {
+    require("node:fs").appendFileSync("slow-0.test.ts", "// changed during sampling");
+  }
+};
 Object.defineProperty(performance, "now", { value: () => expires && existsSync(${JSON.stringify(marker)})
   && readFileSync(${JSON.stringify(marker)}, "utf8").trim().split("\\n").length >= ${firstWave} ? 20_000 : 0 });
-try { await comparator.touchedTests(process.cwd(), ${JSON.stringify(base)}, ${JSON.stringify(files)}, { budgets: { fileMs: 300_000, runMs: 15_000 } }); }
+try { await comparator.touchedTests(process.cwd(), ${JSON.stringify(base)}, ${JSON.stringify(files)}, { log, budgets: { fileMs: 300_000, runMs: 15_000 } }); }
 catch (error) { const ending = comparator.comparatorEnding(error); console.error(ending.line); process.exitCode = ending.code; }
 `);
   const job = (mode: string, carry?: string) => {
@@ -123,6 +132,10 @@ catch (error) { const ending = comparator.comparatorEnding(error); console.error
   expect(resumed.stdout.match(/reused complete green head file .* from an earlier test machine run/g)).toHaveLength(firstWave);
   // Every file ran exactly once across the two jobs.
   expect(f.samples()).toEqual(Object.fromEntries(files.map(file => [file, 1])));
+  const rewritten = job("rewrite", carry);
+  expect(rewritten.stdout).toContain("reused complete green head file slow-0.test.ts");
+  expect(rewritten.status, rewritten.stdout + rewritten.stderr).toBe(1);
+  expect(rewritten.stderr).toContain("head inputs changed during sampling");
   // A record for another head is not reused.
   writeFileSync(path.join(f.repo, "slow-0.test.ts"), f.source("slow-0 changed"));
   f.git("commit", "-q", "-am", "Another head");
