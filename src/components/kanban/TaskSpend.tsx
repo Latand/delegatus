@@ -3,10 +3,11 @@
 import { useEffect, useId, useReducer, useRef, useState } from "react";
 
 import { intlLocale } from "@/components/activity/format";
-import { compact, money } from "@/components/activity/tokenParts";
+import { compact } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { PLACEMENT_PENDING, TooltipBubble, type BubblePosition } from "@/components/TooltipBubble";
-import type { SpendBudget, SpendRange, TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
+import type { TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
+import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
 import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendRanker, windowTextScanner, type Box, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
@@ -40,50 +41,6 @@ function timedPlacement<T>(place: () => T): T {
   }
 }
 
-type Kind = "num" | "tiny" | "floor" | "tokens";
-
-function providerKind(provider: TaskSpendProvider): Kind {
-  if (provider.bound === "tokens") return "tokens";
-  if (provider.bound === "floor") return "floor";
-  return provider.weeklyPp < 1 ? "tiny" : "num";
-}
-
-/** Filled cells of the scale: none below 1 %, one to 4 %, two to 14 %, three to 29 %, four from 30 %. Pass the figure the popover prints. */
-export function spendCells(pp: number): number {
-  if (pp < 1) return 0;
-  const shown = Math.round(pp);
-  return shown <= 4 ? 1 : shown <= 14 ? 2 : shown <= 29 ? 3 : 4;
-}
-
-/** A lower bound fills by its floored figure, as it prints, so the scale never claims more than «≥». */
-const providerCells = (provider: TaskSpendProvider) => spendCells(provider.bound === "floor" ? Math.floor(provider.weeklyPp) : provider.weeklyPp);
-
-const decimal = (value: number, locale: Locale) => new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 1 }).format(value);
-
-function estimatePercent(pp: number, locale: Locale): string {
-  if (pp < 0.1) return "<0.1%";
-  return `${decimal(Math.round(pp * 10) / 10, locale)}%`;
-}
-
-function accountPlan(account: TaskSpendAccount): string | null {
-  if (account.plan === "max" && account.planTier === "default_claude_max_20x") return "Max 20×";
-  if (account.plan === "max" && account.planTier === "default_claude_max_5x") return "Max 5×";
-  const plan = account.plan?.trim();
-  return plan ? plan.charAt(0).toUpperCase() + plan.slice(1) : null;
-}
-
-const GRADE_ORDER: SpendBudget["grade"][] = ["measured", "measured-thin", "published", "inferred"];
-
-/** One budget line per provider: the widest range its accounts' plans give, at the weakest grade among them. */
-function budgetText(budgets: SpendBudget[], locale: Locale, t: TFunction): string | null {
-  if (!budgets.length) return null;
-  const number = new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 0 });
-  const grade = budgets.reduce((worst, b) => (GRADE_ORDER.indexOf(b.grade) > GRADE_ORDER.indexOf(worst) ? b.grade : worst), budgets[0].grade);
-  return t("taskSpend.budget", {
-    low: number.format(Math.min(...budgets.map(b => b.low))), high: number.format(Math.max(...budgets.map(b => b.high))), grade: t(`taskSpend.grade.${grade}`),
-  });
-}
-
 /** What a screen reader hears for the marks: one clause per provider. */
 export function taskSpendAria(t: TFunction, summary: TaskSpendSummary, locale: Locale): string {
   const parts = summary.providers.map(provider => t("taskSpend.aria.tokens", {
@@ -92,125 +49,68 @@ export function taskSpendAria(t: TFunction, summary: TaskSpendSummary, locale: L
   return t("taskSpend.aria", { parts: parts.join(", ") });
 }
 
-function Scale({ cells }: { cells: number }) {
-  return (
-    <svg className="scale" viewBox="0 0 15 8" aria-hidden data-cells={cells}>
-      {[0, 4, 8, 12].map((x, index) => <rect key={x} x={x} width={3} height={8} rx={0.75} className={index < cells ? "on" : undefined} />)}
-    </svg>
-  );
-}
-
 function Marks({ summary }: { summary: TaskSpendSummary }) {
   const { locale } = useLocale();
-  return (
-    <>
-      {summary.providers.map((provider) => {
-        const kind = providerKind(provider);
-        return (
-          <span key={provider.engine} className="spend-p" data-engine={provider.engine} data-kind={kind}>
-            <EngineMark engine={provider.engine} size={12} />
-            {kind === "tokens" ? <span className="spend-n">{compact(provider.tokens, locale)}</span> : (
-              <>
-                <Scale cells={providerCells(provider)} />
-              </>
-            )}
-          </span>
-        );
-      })}
-    </>
-  );
-}
-
-/** The sign stands against its figure here, as it does in the share: «≈$196», «≈12.4%». */
-function usd(value: number, locale: Locale): string {
-  return value > 0 && value < 0.01 ? `<$${decimalCents(0.01, locale)}` : money(value, locale).replace("≈ ", "≈");
-}
-
-const decimalCents = (value: number, locale: Locale) =>
-  new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 2 }).format(value);
-
-/**
- * The share as the headline prints it, with its range at the same precision: «≈1.5% of week (1–2.6%)».
- * A lower bound prints as «≥12.4% of week», never a two-sided range.
- */
-function shareText(pp: number, range: SpendRange | null, locale: Locale, t: TFunction, floor = false): string {
-  const bound = (value: number) => decimal(Math.round(value * 10) / 10, locale);
-  if (floor) return t("taskSpend.share", { value: `≥${decimal(Math.floor(pp * 10 + 1e-9) / 10, locale)}%` });
-  const span = range ? ` (${bound(range.low)}–${bound(range.high)}%)` : "";
-  return `${t("taskSpend.share", { value: pp < 0.1 ? "<0.1%" : `≈${estimatePercent(pp, locale)}` })}${span}`;
-}
-
-/** Model ids stay whole: a line breaks between ids, never inside one. */
-function ModelIds({ models }: { models: readonly string[] }) {
-  return <>{models.map((model, at) => <span key={model}>{at > 0 ? ", " : null}<span className="model-id">{model}</span></span>)}</>;
-}
-
-/** A message that names models around a `{models}` slot, with each id kept whole. */
-function withModels(template: (models: string) => string, models: readonly string[]) {
-  const [before = "", after = ""] = template("\u0000").split("\u0000");
-  return <>{before}<ModelIds models={models} />{after}</>;
+  return summary.providers.map(provider => (
+    <span key={provider.engine} className="spend-p" data-engine={provider.engine}>
+      <EngineMark engine={provider.engine} size={12} />
+      <span className="spend-n">{compact(provider.tokens, locale)}</span>
+    </span>
+  ));
 }
 
 function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
   const { t, locale } = useLocale();
-  const engine = ENGINE_NAME[provider.engine];
-  const kind = providerKind(provider);
-  const partial = provider.apiUsd !== null && provider.unpricedTokens > 0;
-  const api = provider.apiUsd === null
-    ? (provider.unpricedModels.length ? withModels(models => t("taskSpend.noApiModels", { models }), provider.unpricedModels) : t("taskSpend.noApi"))
-    : t(provider.apiPricedTokens < provider.tokens ? "taskSpend.partialApi" : "taskSpend.api", { value: usd(provider.apiUsd, locale) });
-  const accounts = provider.accounts ?? [];
-  const several = accounts.length > 1;
-  const budget = provider.basis && provider.basis !== "measured" ? budgetText(provider.budgets, locale, t) : null;
-  /* A guest has no account lines, so the provider's own share leads its basis line. */
-  const guestShare = provider.accounts === null ? (kind === "tokens" ? null : shareText(provider.weeklyPp, provider.range, locale, t, kind === "floor")) : null;
-  /* Tokens with no share say why: a missing plan or budget has its own line, otherwise the model has no price to weigh them by. */
-  const noShare = kind === "tokens" && !provider.issues.some(issue => issue !== "historicalPriceCoverage")
-    ? t(provider.unpricedModels.length || provider.apiUsd === null ? "taskSpend.noShare.unpriced" : "taskSpend.noShare.other") : null;
-  const basis = provider.basis ? [guestShare, t(`taskSpend.basis.${provider.basis}`), budget].filter(Boolean).join(" · ") : null;
+  const dollars = new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 2 });
+  const price = (usd: number | null, partial: boolean) => {
+    if (usd === null) return t("taskSpend.noApi");
+    const value = usd > 0 && usd < 0.01 ? `<$${dollars.format(0.01)}` : `≈$${dollars.format(usd)}`;
+    return partial ? t("taskSpend.partialApi", { value }) : value;
+  };
+  const tokens = (n: number) => t("taskSpend.tokens", { tokens: compact(n, locale) });
+  const models = provider.models ?? [];
+  const single = models.length === 1 && models[0].tokens === provider.tokens;
+  const missing = provider.tokens - models.reduce((sum, m) => sum + m.tokens, 0);
   return (
-    <span className="pop-block" data-spend-provider={provider.engine} data-kind={kind}>
+    <span className="pop-block" data-spend-provider={provider.engine}>
       <span className="pop-row">
         <EngineMark engine={provider.engine} size={12} />
         <span className="pop-main">
-          <b>{engine}</b>
-          {" "}{t("taskSpend.tokens", { tokens: compact(provider.tokens, locale) })} · <span className="spend-unit">{api}</span>
+          <b>{ENGINE_NAME[provider.engine]}</b>{" "}{tokens(provider.tokens)} ·{" "}
+          <span className="spend-unit">{price(provider.apiUsd, provider.apiPricedTokens < provider.tokens)}</span>
         </span>
       </span>
-      {provider.floor ? <span className="pop-sub meter-note pop-warn">{t("taskSpend.floor.before-counting")}</span> : null}
-      {accounts.map((account) => {
-        const hasShare = account.weeklyPp !== null;
-        /* One account with no share has nothing to add to its provider's line. */
-        if (!several && !hasShare) return null;
-        const label = account.key === "unknown" ? t("taskSpend.unattributed") : account.label;
-        const plan = accountPlan(account);
-        const parts = [
-          label,
-          plan,
-          hasShare ? shareText(account.weeklyPp!, account.range, locale, t, kind === "floor") : t("taskSpend.tokens", { tokens: compact(account.tokens, locale) }),
-          several && account.apiUsd !== null ? usd(account.apiUsd, locale) : null,
-        ].filter(Boolean);
-        return <span key={account.key} className="pop-sub meter-note" data-spend-account={account.key}>{parts.join(" · ")}</span>;
-      })}
-      {basis ? <span className="pop-sub meter-note pop-basis">{basis}</span> : null}
-      {noShare ? <span className="pop-sub meter-note" data-spend-reason="">{noShare}</span> : null}
-      {[...new Set(provider.issues)].map(issue => <span key={issue} className="pop-sub meter-note" data-spend-reason="">{t(`taskSpend.issue.${issue}`)}</span>)}
-      {partial ? <span className="pop-sub meter-note">
-        {t("taskSpend.unpriced", { tokens: compact(provider.unpricedTokens, locale) })}
-        {provider.unpricedModels.length > 0 ? <> (<ModelIds models={provider.unpricedModels} />)</> : null}
+      {models.map(m => (
+        <span key={m.model} className="pop-sub meter-note" data-spend-model={m.model}>
+          <span className="model-id">{m.model}</span>
+          {single ? null : <> · {tokens(m.tokens)} · {price(m.apiUsd, m.apiPricedTokens < m.tokens)}</>}
+          {m.apiUsd !== null && m.apiPricedTokens < m.tokens
+            ? <> · {t("taskSpend.unpriced", { tokens: compact(m.tokens - m.apiPricedTokens, locale) })}</> : null}
+        </span>
+      ))}
+      {missing > 0 && models.length > 0 ? <span className="pop-sub meter-note">
+        {t("taskSpend.other", { tokens: compact(missing, locale) })}
       </span> : null}
+      {!models.length && provider.unpricedTokens > 0 ? <span className="pop-sub meter-note">
+        {provider.apiUsd !== null ? t("taskSpend.unpriced", { tokens: compact(provider.unpricedTokens, locale) }) : null}
+        {provider.unpricedModels.length ? " " + provider.unpricedModels.join(", ") : null}
+      </span> : null}
+      {provider.floor ? <span className="pop-sub meter-note pop-warn">{t("taskSpend.floor.before-counting")}</span> : null}
+      {provider.issues.includes("historicalPriceCoverage")
+        ? <span className="pop-sub meter-note">{t("taskSpend.issue.historicalPriceCoverage")}</span> : null}
     </span>
   );
 }
 
-/** The card popover and the phone task screen share the same estimates: each figure once per provider. */
+/** Desktop and phone use one explanation for all engines. */
 function SpendLines({ summary, total = false }: { summary: TaskSpendSummary; total?: boolean }) {
   const { t, locale } = useLocale();
   const tokens = summary.providers.reduce((sum, p) => sum + p.tokens, 0);
   return (
     <>
       {summary.providers.map(provider => <SpendProvider key={provider.engine} provider={provider}/>)}
-      {total && summary.providers.length > 1 ? <span className="pop-note">{t("taskSpend.tokens", { tokens: compact(tokens, locale) })}</span> : null}
+      {total && summary.providers.length > 1 ? <span>{t("taskSpend.tokens", { tokens: compact(tokens, locale) })}</span> : null}
+      <span className="pop-note">{t("taskSpend.comparison", { date: PRICE_TABLE_DATE })}</span>
     </>
   );
 }

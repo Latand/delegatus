@@ -22901,14 +22901,77 @@ describe("the orchestrator's parallel self in the seat's feed", () => {
   }, 600_000);
 });
 
-describe("task limit spend: a scale on the card's state line, the numbers in its popover", () => {
+describe("task API prices on paired Claude and Codex cards", () => {
+  browserTest("token badges, both popovers and the touch task screen", async () => {
+    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const [width, height, touch] of [[1440, 900, false], [390, 844, false], [320, 640, true], [390, 844, true], [440, 780, true]] as const) {
+          const narrow = width <= 440 && !touch;
+          const url = server.base + "?spend=pair" + (narrow ? "&narrowPair" : "");
+          const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, theme, lang, "reduce", touch);
+          const frame = (state: string) => page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${touch ? "touch" : "hover"}-${state}.png`) });
+          const cases = [
+            ["t-search", "claude", "claude-opus-5-5", "18", "72"],
+            [width <= 440 ? "t-upload" : "t-interrupt", "codex", "gpt-6.3-astra", lang === "en" ? "29.8" : "29,8", lang === "en" ? "238.4" : "238,4"],
+          ] as const;
+          try {
+            if (touch) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+            const boxes = [];
+            for (const [id, engine, , count] of cases) {
+              const badge = page.locator(`[data-spend="${id}"]`);
+              await badge.waitFor({ timeout: 30_000 });
+              expect(await badge.locator(`[data-engine-mark="${engine}"]`).count()).toBe(1);
+              expect(await badge.locator(".scale").count()).toBe(0);
+              expect((await badge.innerText()).replace(/\s/g, "")).toBe(count + (lang === "en" ? "m" : "млн"));
+              const box = (await badge.boundingBox())!;
+              expect(box.x >= 0 && box.x + box.width <= width).toBe(true);
+              boxes.push(box);
+            }
+            if (!touch) expect(boxes[0].x + boxes[0].width).toBeLessThan(boxes[1].x);
+            await frame("badges");
+            for (const [id, engine, model, count, cost] of cases) {
+              const badge = page.locator(`[data-spend="${id}"]`);
+              if (touch) {
+                expect(await badge.getAttribute("role")).toBeNull();
+                await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+              } else await badge.hover();
+              const details = page.locator(touch ? `[data-phone-task-spend="${id}"]` : `[data-spend-pop="${id}"]`);
+              await details.waitFor({ timeout: 10_000 });
+              if (touch) await details.scrollIntoViewIfNeeded();
+              const text = await details.innerText();
+              expect(text).toContain(model);
+              expect(text).toContain(count);
+              expect(text).toContain("≈$" + cost);
+              expect(text.match(/USD/g)).toHaveLength(1);
+              expect(text).toContain(lang === "en" ? "Actual payments" : "Фактичну оплату");
+              const box = (await details.boundingBox())!;
+              expect(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height).toBe(true);
+              expect(await details.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+              await frame(engine);
+              if (touch) await page.goBack();
+              else await page.mouse.move(0, 0);
+              await details.waitFor({ state: "detached" });
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+});
+
+describe("task limit spend: token totals on the card and API prices in the popover", () => {
   const CASES = {
-    "t-upload": { state: "one provider", marks: [["codex", "num", 1]], pop: [/23m tokens|23\sмлн токенів/, /≈1.1%/, /plan budget|бюджетом плану/] },
-    "t-search": { state: "two providers", marks: [["claude", "num", 1], ["codex", "num", 1]], pop: [/193m tokens|193\sмлн токенів/, /≈2.1%/, /≈1%/, /≈1.2%/, /≈0.4%/, /usage rate|темпом/, /226/] },
-    "t-export": { state: "several accounts", marks: [["claude", "tiny", 0], ["codex", "num", 2]], pop: [/≈0.4%/, /≈4.2%/, /≈2.1%/, /≈1%/] },
-    "t-links": { state: "tiny", marks: [["claude", "tiny", 0]], pop: [/≈0[.,]3%/] },
-    "t-interrupt": { state: "large, estimate with incomplete history", marks: [["claude", "floor", 2], ["codex", "num", 4]], pop: [/≥12.4%/, /≈21.3%/, /≈12.9%/] },
-    "t-disk": { state: "plan unreported", marks: [["claude", "tokens", null], ["codex", "num", 1]], pop: [/Claude 41/, /(reported account plan is needed|потрібен план акаунта)/, /≈1%/] },
+    "t-upload": { state: "one provider", marks: [["codex", "23"]], pop: [/23m tokens|23\sмлн токенів/, /≈\$2[.,]3/] },
+    "t-search": { state: "two providers", marks: [["claude", "193"], ["codex", "33"]], pop: [/193m tokens|193\sмлн токенів/, /≈\$19[.,]3/, /≈\$3[.,]3/, /226/] },
+    "t-export": { state: "several accounts", marks: [["claude", "21"], ["codex", "119"]], pop: [/≈\$2[.,]1/, /≈\$11[.,]9/] },
+    "t-links": { state: "tiny", marks: [["claude", "17"]], pop: [/≈\$1[.,]7/] },
+    "t-interrupt": { state: "incomplete history", marks: [["claude", "610"], ["codex", "652"]], pop: [/≈\$61/, /≈\$65[.,]2/, /Excludes work|Роботу до/] },
+    "t-disk": { state: "plan unreported", marks: [["claude", "41"], ["codex", "21"]], pop: [/Claude 41/, /≈\$4[.,]1/] },
   } as const;
   /* Every control a person can press that the bubble stands over, by the part of its box no clipping ancestor hides, grouped by where it lives:
      the tab row, a column header, the card's own title, buttons, state button and stage chips, and a neighbour card's. The seat's controls are the seat cases' own. */
@@ -23021,7 +23084,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       env: { ...process.env, TMPDIR: "/dev/shm" } });
     const failures: string[] = [];
     const readings: unknown[] = [];
-    /* The marks of one card: each provider's engine, kind and filled cells, and how the line fits. */
+    /* The marks of one card: each provider's engine and tokens, and how the line fits. */
     const marksReading = (page: Page, selector: string) => page.evaluate((selector) => {
       const host = document.querySelector<HTMLElement>(selector);
       const spend = host?.querySelector<HTMLElement>(".spend");
@@ -23036,9 +23099,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       return {
         role: spend.getAttribute("role"), label: spend.getAttribute("aria-label"), hidden: spend.getAttribute("aria-hidden"),
         providers: [...spend.querySelectorAll<HTMLElement>(".spend-p")].map((p) => ({
-          engine: p.dataset.engine, kind: p.dataset.kind,
-          cells: p.querySelector("svg.scale") ? p.querySelectorAll("svg.scale rect.on").length : null,
-          word: p.querySelector(".spend-n")?.textContent ?? null, floorSign: Boolean(p.querySelector(".scale-floor")),
+          engine: p.dataset.engine, count: p.querySelector(".spend-n")?.textContent?.split(/\D/)[0],
         })),
         digits: /\d/.test(spend.textContent ?? ""),
         overlapsWords: ranges.some((r) => hit(r, own)),
@@ -23077,9 +23138,9 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               const marks = await marksReading(page, `${card(id)} .card-state`);
               readings.push({ label, id, state: expected.state, marks });
               if (!marks) { failures.push(`${label} ${id}: no marks`); continue; }
-              const got = marks.providers.map((p) => [p.engine, p.kind, p.cells]);
+              const got = marks.providers.map((p) => [p.engine, p.count]);
               if (JSON.stringify(got) !== JSON.stringify(expected.marks)) failures.push(`${label} ${id}: marks ${JSON.stringify(got)} ≠ ${JSON.stringify(expected.marks)}`);
-              if (marks.digits !== (id === "t-disk")) failures.push(`${label} ${id}: the card's token mark does not match the expected state`);
+              if (!marks.digits) failures.push(`${label} ${id}: the card's token mark does not match the expected state`);
               if (marks.overlapsWords) failures.push(`${label} ${id}: the marks overlap the state sentence`);
               if (!marks.insideCard) failures.push(`${label} ${id}: the marks leave the card ${JSON.stringify(marks.own)}`);
               if (marks.role !== "button" || !marks.label) failures.push(`${label} ${id}: the marks are no labelled control`);
@@ -23090,7 +23151,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               readings.push({ label, id, popover: pop });
               const text = pop.lines.join("\n");
               for (const want of expected.pop) if (!want.test(text)) failures.push(`${label} ${id}: the popover lacks ${want}:\n${text}`);
-              if (!/(±30%|plan budget|бюджетом плану)/.test(text) || !/API/.test(text)) failures.push(`${label} ${id}: missing estimate basis or API total`);
+              if (!text.includes("USD") || !text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
               if (pop.clipped) failures.push(`${label} ${id}: ${pop.clipped} popover lines are cut`);
               if (pop.outside) failures.push(`${label} ${id}: ${pop.outside} account lines or bars leave the bubble`);
               /* A control of the tab row, a column header or the card itself is never under the bubble; other cards' text may be, when no place keeps clear of both (recorded in the readings). */
@@ -23098,7 +23159,6 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                 const controls = await controlsCovered(page, id);
                 for (const [group, names] of Object.entries(controls)) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
               }
-              /* The fixture's 80-character label cannot share a line with its figure: it is printed whole, on lines of its own. */
               if (pop.lines.length > 12) failures.push(`${label} ${id}: the compact popover renders ${pop.lines.length} rows`);
               if (new Set(pop.numX).size > 1) failures.push(`${label} ${id}: account figures start at ${pop.numX.join(", ")}`);
               if (pop.box.left < 0 || pop.box.top < 0 || pop.box.right > pop.viewport.width || pop.box.bottom > pop.viewport.height) failures.push(`${label} ${id}: the popover leaves the window ${JSON.stringify(pop.box)}`);
@@ -23129,10 +23189,10 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                 const faceLabel = await face.getAttribute("aria-label");
                 readings.push({ label, id, state: CASES[id].state, marks, faceLabel });
                 if (!marks) { failures.push(`${label} ${id}: no marks on the phone card`); continue; }
-                const got = marks.providers.map((p) => [p.engine, p.kind, p.cells]);
+                const got = marks.providers.map((p) => [p.engine, p.count]);
                 if (JSON.stringify(got) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone marks ${JSON.stringify(got)}`);
                 if (marks.role !== null || marks.hidden !== "true") failures.push(`${label} ${id}: the phone face's marks are not passive`);
-                if (marks.overlapsWords || !marks.insideCard || marks.digits !== (id === "t-disk")) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
+                if (marks.overlapsWords || !marks.insideCard || !marks.digits) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
                 if (!faceLabel?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the face's label does not read the spend: ${faceLabel}`);
               }
             }
@@ -23159,10 +23219,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               if (fit.cut) failures.push(`${label} ${id}: ${fit.cut} Limits lines are cut`);
               if (fit.outside) failures.push(`${label} ${id}: ${fit.outside} account lines leave the Limits section`);
               if (new Set(fit.numX).size > 1) failures.push(`${label} ${id}: Limits figures start at ${fit.numX.join(", ")}`);
-              if (id === "t-interrupt" && !fit.labels.some((l) => l.includes("Research workstation in the second office"))) failures.push(`${label} ${id}: the full account detail is not present in the Limits section: ${JSON.stringify(fit.labels)}`);
               for (const want of CASES[id].pop) if (!want.test(text)) failures.push(`${label} ${id}: the Limits section lacks ${want}`);
-              if (id === "t-interrupt" && !/Research workstation in the second office/.test(text)) failures.push(`${label} ${id}: the phone Limits section omits account detail`);
-              if (id === "t-links" && !/≈0[.,]3%/.test(text)) failures.push(`${label} ${id}: the phone Limits section omits the account estimate`);
               await page.screenshot({ path: path.join(out, `${label}-task-${id}.png`) });
               await page.goBack();
               await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
@@ -23195,9 +23252,9 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
   }, 900_000);
 
   /* The states the estimate meets, with realistic figures (`?spend=critic`): the popover and the phone's Limits section are compact, print
-     each figure once, give a guest the share with its basis, and stand beside their own card without covering another card's title,
+     each figure once, give a guest the same model breakdown, and stand beside their own card without covering another card's title,
      text outside the cards (headers, sidebar), their own card's title or the seat. A neighbour card's body text is not asserted here. */
-  browserTest("critic states: compact popover and Limits section, a guest's share, no covered titles, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
+  browserTest("critic states: compact popover and Limits section, a guest's API prices, no covered titles, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -23209,34 +23266,18 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     } as const;
     const shape = (page: Page, scope: string) => page.evaluate((scope) => {
       const root = document.querySelector<HTMLElement>(scope)!;
-      const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-account]")].map((el) => {
-        const range = document.createRange(); range.selectNodeContents(el);
-        const rects = [...range.getClientRects()];
-        return { text: el.innerText.replace(/\s+/g, " ").trim(), lines: new Set(rects.map((b) => Math.round(b.top))).size, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom };
-      });
-      const providers = [...root.querySelectorAll<HTMLElement>("[data-spend-provider]")].map((el) => ({ engine: el.dataset.spendProvider!, kind: el.dataset.kind!, text: el.innerText.replace(/\s+/g, " ").trim(), basis: el.querySelector(".pop-basis")?.textContent ?? null, reasons: el.querySelectorAll("[data-spend-reason]").length }));
+      const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-model]")].map(el => el.textContent);
+      const accounts = root.querySelectorAll("[data-spend-account]").length;
       const brokenIds = [...root.querySelectorAll<HTMLElement>(".model-id")].filter((el) => { const range = document.createRange(); range.selectNodeContents(el); return new Set([...range.getClientRects()].map((b) => Math.round(b.top))).size > 1; }).map((el) => el.textContent ?? "");
-      return { rows, providers, brokenIds, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
+      return { rows, accounts, brokenIds, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
     }, scope);
     const judge = (label: string, id: string, got: Awaited<ReturnType<typeof shape>>, guest: boolean) => {
-      if (/30m|cache/i.test(got.text)) failures.push(`${label} ${id}: a pricing assumption is printed: ${got.text}`);
-      if (/\d\.\d\d%|\d,\d\d%/.test(got.text)) failures.push(`${label} ${id}: a range prints two decimals: ${got.text}`);
-      if (/Estimate.*Estimate|Оцінка.*Оцінка[^а-я]/.test(got.text) && got.providers.length === 1) failures.push(`${label} ${id}: the basis is printed twice`);
-      for (const p of got.providers) {
-        const figure = /(\d+(?:[.,]\d+)?\s?(?:m|млн|bn|млрд))\s(?:tokens|токенів)/.exec(p.text);
-        if (figure && p.text.split(figure[0]).length - 1 > 1) failures.push(`${label} ${id}: ${p.engine} prints ${figure[0]} more than once: ${p.text}`);
-        if (guest && p.kind !== "tokens" && !(p.basis && /≈/.test(p.basis) && /%/.test(p.basis))) failures.push(`${label} ${id}: a guest's ${p.engine} has no share and basis: ${p.text}`);
-      }
-      if (/≈\s\$|≈\s\d/.test(got.text)) failures.push(`${label} ${id}: the ≈ sign is spaced from its figure in one place and not another: ${got.text}`);
-      if (/Budget \$|Бюджет \$/.test(got.text)) failures.push(`${label} ${id}: the budget line reads like a plan price: ${got.text}`);
-      if (/\$900/.test(got.text) && !/(Plan week ≈\$900–\$2,300 at API prices|Тиждень плану ≈\$900–\$2\D300 за цінами API) \(/.test(got.text)) failures.push(`${label} ${id}: the budget line does not name its unit: ${got.text}`);
+      if (got.text.match(/USD/g)?.length !== 1 || !got.text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
+      if (!got.rows.length || !got.text.includes("≈$")) failures.push(`${label} ${id}: missing model or price`);
+      if (id === "t-export" && (!got.text.includes("claude-preview-x") || !got.text.includes("gpt-6.3-sol-preview")
+        || !/No API price|Ціни API немає/.test(got.text))) failures.push(`${label} ${id}: missing unpriced models`);
       if (got.brokenIds.length) failures.push(`${label} ${id}: a model id breaks across lines: ${got.brokenIds.join(", ")}`);
-      for (const p of got.providers) {
-        if (p.kind === "tokens" && p.reasons < 1) failures.push(`${label} ${id}: ${p.engine} has tokens and no share and prints no reason: ${p.text}`);
-        if (p.kind === "floor" && (/≈\d/.test(p.text.replace(/≈\$\d[\d,.]*/g, "")) || !/≥\d/.test(p.text))) failures.push(`${label} ${id}: a floor provider's lines do not print «≥» alone: ${p.text}`);
-      }
-      if (guest && got.rows.length) failures.push(`${label} ${id}: account lines reached a guest`);
-      for (const row of got.rows) if (row.lines > 2) failures.push(`${label} ${id}: an account takes ${row.lines} lines: ${row.text}`);
+      if (guest && got.accounts) failures.push(`${label} ${id}: account lines reached a guest`);
     };
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
@@ -23276,7 +23317,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
             }
           } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
         }
-        /* A member who is not the owner: each provider's share and basis, no account. */
+        /* A member who is not the owner: each provider's model and price, no account. */
         for (const width of [1440, 390] as const) {
           const label = `guest-${lang}-${theme}-${width}`;
           const phone = width <= 440;
@@ -23323,7 +23364,6 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
             const got = await shape(page, `[data-phone-task-spend="${id}"]`);
             readings.push({ label, id, shape: got });
             judge(label, id, got, false);
-            for (let at = 1; at < got.rows.length; at += 1) if (got.rows[at]!.top - got.rows[at - 1]!.bottom < 3 && got.rows[at]!.top >= got.rows[at - 1]!.bottom - 1) failures.push(`${label} ${id}: accounts run together with no gap`);
             await page.screenshot({ path: path.join(out, `${label}-${STATES[id]}-task-section.png`) });
             await page.goBack();
             await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
