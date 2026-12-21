@@ -1,0 +1,79 @@
+name: Prepare npm archive inventory
+run-name: Prepare npm inventory ${{ inputs.revision }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Integrated main commit to prepare before its release tag is pushed
+        required: true
+        type: string
+
+concurrency:
+  group: npm-inventory-${{ inputs.revision }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: release-source
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          fetch-depth: 0
+          path: release-source
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: release-source/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Verify the integrated release revision
+        env:
+          RELEASE_REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Release revision must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$RELEASE_REVISION"
+          git merge-base --is-ancestor "$RELEASE_REVISION" origin/main
+
+      - name: Install dependencies and prepare the exact revision
+        run: node scripts/ci-install.mjs
+
+      - name: Pack and record the prepared inventory
+        env:
+          NODE_OPTIONS: --max-old-space-size=11264
+          RELEASE_REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          package_dir="$(mktemp -d "${RUNNER_TEMP}/npm-package.XXXXXX")"
+          npm pack --pack-destination "$package_dir"
+          mapfile -t tarballs < <(find "$package_dir" -maxdepth 1 -type f -name '*.tgz' -print)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "Expected npm pack to produce exactly one tarball" >&2
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          tar -xOzf "$tarball" package/package.json > "$RUNNER_TEMP/package.json"
+          node scripts/package-revision.mjs --verify "$RUNNER_TEMP/package.json" "$RELEASE_REVISION"
+          tar -tzf "$tarball" > "$RUNNER_TEMP/npm-prepare-${RELEASE_REVISION}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-prepare-${{ inputs.revision }}
+          path: ${{ runner.temp }}/npm-prepare-${{ inputs.revision }}.txt
+          if-no-files-found: error
+          retention-days: 90
