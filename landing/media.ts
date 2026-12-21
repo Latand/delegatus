@@ -34,9 +34,10 @@ const FILM_SIZES = filmSizes(manifest);
 
 /* A single `bytes=` range against a file of `size` bytes: inclusive start and
    end, "unsatisfiable", or null when the header asks for something this
-   handler answers with the whole file (several ranges, another unit, junk). */
+   handler answers with the whole file (several ranges, another unit, junk).
+   Range units are case-insensitive (RFC 9110 §14.1), so `BYTES=` is a range. */
 export function parseRange(header: string, size: number): { start: number; end: number } | "unsatisfiable" | null {
-  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
   if (!match || (!match[1] && !match[2])) return null;
   if (!match[1]) {
     const suffix = Number(match[2]);

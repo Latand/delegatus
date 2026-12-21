@@ -44,6 +44,14 @@ describe("parseRange", () => {
     expect(parseRange("bytes=990-5000", 1000)).toEqual({ start: 990, end: 999 });
   });
 
+  test("reads the unit in any case", () => {
+    for (const unit of ["BYTES", "Bytes", "bYtEs"]) {
+      expect(parseRange(`${unit}=100-199`, 1000)).toEqual({ start: 100, end: 199 });
+      expect(parseRange(`${unit}=-100`, 1000)).toEqual({ start: 900, end: 999 });
+      expect(parseRange(`${unit}=1000-`, 1000)).toBe("unsatisfiable");
+    }
+  });
+
   test("leaves several ranges, other units and junk to the whole file", () => {
     for (const header of ["bytes=0-1,5-6", "items=0-1", "bytes=-", "bytes=5-2", "nonsense"]) expect(parseRange(header, 1000)).toBeNull();
   });
@@ -85,6 +93,17 @@ describe("mediaResponse", () => {
     expect(suffix.status).toBe(206);
     expect(suffix.headers.get("Content-Range")).toBe(`bytes ${FILE.length - 512}-${FILE.length - 1}/${FILE.length}`);
     expect(new Uint8Array(await suffix.arrayBuffer())).toEqual(FILE.slice(-512));
+  });
+
+  test("a unit in another case is cut like bytes=", async () => {
+    for (const unit of ["BYTES", "Bytes"]) {
+      const response = await serve({ Range: `${unit}=100-199` });
+      expect(response.status).toBe(206);
+      expect(response.headers.get("Content-Range")).toBe(`bytes 100-199/${FILE.length}`);
+      expect(response.headers.get("Content-Length")).toBe("100");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(FILE.slice(100, 200));
+    }
+    expect((await serve({ Range: `BYTES=${FILE.length}-` })).status).toBe(416);
   });
 
   test("a request without a range gets the whole file, its length and that ranges work", async () => {
@@ -182,7 +201,8 @@ describe("mediaResponse", () => {
   });
 
   test("HEAD ignores Range and describes the whole file with no body", async () => {
-    for (const headers of [{}, { Range: "bytes=0-9" }, { Range: `bytes=${FILE.length}-` }]) {
+    const cases: Record<string, string>[] = [{}, { Range: "bytes=0-9" }, { Range: `bytes=${FILE.length}-` }];
+    for (const headers of cases) {
       const response = await serve(headers, undefined, "HEAD");
       expect(response.status).toBe(200);
       expect(response.headers.get("Content-Length")).toBe(String(FILE.length));

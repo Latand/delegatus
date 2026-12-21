@@ -92,7 +92,9 @@ test("films answer ranges, preconditions and HEAD through workerd's asset bindin
     assert.ok(etag);
 
     const open = 1_000_000 < size ? size - 300_001 : 1;
-    for (const [range, start, end] of [["bytes=100-199", 100, 199], ["bytes=-512", size - 512, size - 1], [`bytes=${open}-`, open, size - 1]]) {
+    // Range units are case-insensitive (RFC 9110 §14.1).
+    const ranges = [["bytes=100-199", 100, 199], ["bytes=-512", size - 512, size - 1], [`bytes=${open}-`, open, size - 1], ["BYTES=100-199", 100, 199], ["Bytes=-512", size - 512, size - 1]];
+    for (const [range, start, end] of ranges) {
       const { response, body } = await r.send(film.path, { headers: { Range: range } });
       assert.equal(response.status, 206, range);
       assert.equal(response.headers.get("content-range"), `bytes ${start}-${end}/${size}`, range);
@@ -100,10 +102,12 @@ test("films answer ranges, preconditions and HEAD through workerd's asset bindin
       assert.ok(body.equals(film.bytes.subarray(start, end + 1)), range);
     }
 
-    const past = await r.send(film.path, { headers: { Range: `bytes=${size + 1000}-` } });
-    assert.equal(past.response.status, 416);
-    assert.equal(past.response.headers.get("content-range"), `bytes */${size}`);
-    assert.equal(past.body.length, 0);
+    for (const unit of ["bytes", "BYTES"]) {
+      const past = await r.send(film.path, { headers: { Range: `${unit}=${size + 1000}-` } });
+      assert.equal(past.response.status, 416, unit);
+      assert.equal(past.response.headers.get("content-range"), `bytes */${size}`, unit);
+      assert.equal(past.body.length, 0, unit);
+    }
 
     for (const headers of [{ "If-None-Match": etag }, { Range: "bytes=0-9", "If-None-Match": etag }, { Range: "bytes=0-9", "If-None-Match": `W/${etag}` }]) {
       const { response, body } = await r.send(film.path, { headers });
