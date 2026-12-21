@@ -31,11 +31,6 @@ const TEXT = {
     deny: "Deny",
     errorTitle: "This connection request cannot be used",
     manageAsks: (client: string) => `<strong>${client}</strong> asks to manage ${PRODUCT_NAME} on your behalf.`,
-    actScope: "It can read the items below and take these actions wherever your current permissions allow.",
-    actItems: ["send messages to project orchestrators and request seat rotation",
-      "create and edit tasks, including text, status, deadlines and reasons, holds and notes",
-      "answer decision forms and prototype reviews",
-      "pause, resume, close or publish pipelines and retry a stage"],
     manageScopeOwner: "You are the owner, so it will be able to do everything you can do, in every project.",
     manageScopeMember: "It will be able to do what you can do, only in the projects of your workspaces.",
     manageItems: ["read the board, Legatus, conversations, events, deployments and pull requests", "create and change tasks, start and steer pipelines, answer forms",
@@ -58,11 +53,6 @@ const TEXT = {
     deny: "Відмовити",
     errorTitle: "Цей запит на підключення не можна використати",
     manageAsks: (client: string) => `<strong>${client}</strong> просить керувати ${PRODUCT_NAME} від вашого імені.`,
-    actScope: "У межах ваших поточних прав застосунок зможе читати наведені дані й виконувати такі дії.",
-    actItems: ["писати оркестраторам проєктів і запитувати ротацію їхніх місць",
-      "створювати й редагувати задачі, змінювати текст, статус, термін і причину перенесення, очікування та примітку",
-      "відповідати на форми рішень і оцінювати прототипи",
-      "призупиняти, поновлювати, закривати й публікувати конвеєри та повторювати етап"],
     manageScopeOwner: "Ви власник, тож він зможе робити все, що можете ви, в усіх проєктах.",
     manageScopeMember: "Він зможе робити те, що можете ви, лише в проєктах ваших робочих просторів.",
     manageItems: ["читати дошку, Legatus, розмови, події, деплої й pull request-и", "створювати й змінювати задачі, запускати й вести конвеєри, відповідати на форми",
@@ -119,7 +109,6 @@ export interface ConsentView {
   memberName: string;
   /** The grant carries `delegatus.manage`: the application will act, not only read. */
   manage?: boolean;
-  act?: boolean;
   /** The signed-in person is the owner, whose authority is installation-wide. */
   owner?: boolean;
   fields: Record<string, string>;
@@ -129,13 +118,11 @@ export function consentPage(view: ConsentView): string {
   const t = TEXT[view.locale];
   const hidden = Object.entries(view.fields).map(([name, value]) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`).join("");
   const list = (items: readonly string[]) => `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`;
-  const scope = view.act
-    ? `<p>${escapeHtml(t.actScope)} (delegatus.act)</p>${list([...t.items, ...t.actItems])}<p><strong>${escapeHtml(t.manageWarning)}</strong></p>`
-    : view.manage
+  const scope = view.manage
     ? `<p>${escapeHtml(view.owner ? t.manageScopeOwner : t.manageScopeMember)}</p>${list(t.manageItems)}<p><strong>${escapeHtml(t.manageWarning)}</strong></p>`
     : `<p>${escapeHtml(t.reads)}</p>${list(t.items)}<p><strong>${escapeHtml(t.never)}</strong></p>`;
   return page(view.locale, t.title, `<h1>${escapeHtml(t.title)}</h1>`
-    + `<p>${(view.manage || view.act ? t.manageAsks : t.asks)(escapeHtml(view.clientName))}</p>`
+    + `<p>${(view.manage ? t.manageAsks : t.asks)(escapeHtml(view.clientName))}</p>`
     + `<p class="muted">${view.clientHost ? t.verified(escapeHtml(view.clientHost)) : escapeHtml(t.unverified)}</p>`
     + `<p>${t.as(escapeHtml(view.memberName))}</p>`
     + scope
@@ -143,7 +130,7 @@ export function consentPage(view: ConsentView): string {
     + `<p class="muted">${escapeHtml(t.revoke)}</p>`
     + `<form method="post" action="/oauth/authorize">${hidden}<div class="actions">`
     + `<button type="submit" name="decision" value="deny">${escapeHtml(t.deny)}</button>`
-    + `<button type="submit" name="decision" value="allow" class="allow">${escapeHtml(view.manage || view.act ? t.manageAllow : t.allow)}</button></div></form>`);
+    + `<button type="submit" name="decision" value="allow" class="allow">${escapeHtml(view.manage ? t.manageAllow : t.allow)}</button></div></form>`);
 }
 
 export function errorPage(locale: ConsentLocale, message: string): string {

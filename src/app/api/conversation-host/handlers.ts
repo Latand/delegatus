@@ -49,7 +49,6 @@ import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
 import { noteConversationImages } from "@/lib/runtime/imageProjects";
 import { admitConversationMember } from "@/lib/team/authorship";
 import { recordedLegatusDelivery, type PrototypeRoundRef } from "@/lib/prototypeReview/legatusDelivery";
-import { currentSeat } from "@/lib/orchestrator/seatChannel";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 interface SendResponse {
@@ -137,12 +136,12 @@ async function recordAuthorizedOperatorActivity(
   return { byOperator: true, conversationId: target.conversationId || fallbackEntry?.conversationId || "" };
 }
 
-export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor; assertAuthority?: () => void }): Promise<NextResponse<ConversationHostPostBody>>;
+export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>>;
 // HTTP mounts expose the one-argument signature; their framework context is
 // never an actor option. The explicit overload is for trusted in-process sends.
 export function conversationHostPOST(req: NextRequest): Promise<NextResponse<ConversationHostPostBody>>;
-export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor; assertAuthority?: () => void }): Promise<NextResponse<ConversationHostPostBody>> {
-  return handleConversationHostPOST(req, options?.actor, undefined, options?.assertAuthority);
+export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
+  return handleConversationHostPOST(req, options?.actor);
 }
 
 function legatusDeliveryRefusal() {
@@ -174,7 +173,7 @@ export async function sendRecordedLegatusDecision(round: PrototypeRoundRef, clie
 }
 
 async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamActor,
-  legatus?: { origin: ReturnType<typeof recordedLegatusDelivery>["origin"]; guard: () => void }, assertAuthority?: () => void): Promise<NextResponse<ConversationHostPostBody>> {
+  legatus?: { origin: ReturnType<typeof recordedLegatusDelivery>["origin"]; guard: () => void }): Promise<NextResponse<ConversationHostPostBody>> {
   const ingressAt = new Date().toISOString();
   const dependencies = conversationHostDependencies();
   const rejection = rejectCrossOrigin(req);
@@ -184,7 +183,6 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   const actorRejection = () => {
     if (!trustedActor) return null;
     try {
-      assertAuthority?.();
       if (trustedActor.kind === "member" && existingTeamStore()?.member(trustedActor.memberId)?.status === "active") return null;
       if (trustedActor.kind === "operator" && teamMode() === "solo") return null;
     } catch { /* Unreadable membership cannot authorize a send. */ }
@@ -249,7 +247,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     const anonymousRelay = refuseAnonymous(trustedActor ?? teamActor(req));
     if (anonymousRelay) return anonymousRelay;
     const admitted = admitOrchestratorRelay(req, body.orchestratorRelayProject,
-      typeof body.conversationId === "string" ? body.conversationId : assertAuthority ? undefined : "",
+      typeof body.conversationId === "string" ? body.conversationId : "",
       typeof body.text === "string" ? body.text : "",
       typeof body.clientMessageId === "string" ? body.clientMessageId : undefined,
       voiceBinding ? { sessionId: voiceBinding.sessionId as string, proposalId: voiceBinding.proposalId as string } : undefined,
@@ -258,18 +256,6 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       return NextResponse.json({ error: admitted.error, code: admitted.code, ...(admitted.reason ? { reason: admitted.reason } : {}), admission: "refused" }, { status: admitted.status });
     }
     relay = admitted;
-    if (assertAuthority) {
-      const check = assertAuthority;
-      const project = body.orchestratorRelayProject;
-      assertAuthority = () => {
-        check();
-        if (!admitted.operationId && currentSeat(project)?.conversationId !== admitted.recipient) {
-          throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused");
-        }
-      };
-      try { assertAuthority(); }
-      catch { return NextResponse.json({ error: "relay authority changed", admission: "refused" }, { status: 403 }); }
-    }
     if (body.conversationId !== admitted.recipient) {
       body.conversationId = admitted.recipient;
       delete body.path;
@@ -577,12 +563,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     const reason = code === "orchestrator_relay_refused" ? relay?.refusalReason?.() : undefined;
     return reason ? { reason } : {};
   };
-  const deliveryGuard = legatus?.guard ?? relay?.admissionGuard;
-  const admissionGuard = assertAuthority ? () => {
-    try { assertAuthority(); }
-    catch { throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused"); }
-    deliveryGuard?.();
-  } : deliveryGuard;
+  const admissionGuard = legatus?.guard ?? relay?.admissionGuard;
   try { admissionGuard?.(); }
   catch {
     await releaseAttachments("refused");

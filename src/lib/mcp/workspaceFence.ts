@@ -14,7 +14,6 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
-import { actionGrantActive } from "@/lib/oauth/actionAuthority";
 import { existingTeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
@@ -146,10 +145,7 @@ export function withWorkspaceMcpFence(
       // A Legatus seat and a person on the OAuth endpoint act across every
       // project their principal reaches, with no project of their own.
       const spanning = Boolean(legatus || external);
-      // Even an owner must retain the action grant through receipt replay
-      // and the locked write. MEMBER_WORKSPACE_SET calls canAct for both roles.
-      const principal = external?.action ? { memberId: external.memberId, workspaceId: MEMBER_WORKSPACE_SET } : resolvePrincipal(store);
-      if (external?.action && !actionGrantActive(store, external)) denied("action-grant");
+      const principal = resolvePrincipal(store);
       const principalIdentity = JSON.stringify(principal);
       const conversationProject = (id: string): string | null => {
         if (dependencies.workspaceProject) return dependencies.workspaceProject(id);
@@ -357,7 +353,6 @@ export function withWorkspaceMcpFence(
         return { project: owner, projectText };
       };
       const assert = () => {
-        if (external?.action && !actionGrantActive(existingTeamStore(), external)) denied("action-grant");
         assertTranscriptReader();
         assertLegatusCaller();
         if (historyRead && existingTeamStore()?.workspaceAccessRevision() !== workspaceRevision) denied("transcript-access-changed");

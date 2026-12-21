@@ -22,7 +22,6 @@ import { AsyncResource } from "node:async_hooks";
 import { z } from "zod";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
-import { recordTeamEvent } from "@/lib/team/events";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
@@ -2639,19 +2638,6 @@ async function withTaskCallLease<R>(context: McpToolCallContext = {}, operation:
   finally { deadline.signal.removeEventListener("abort", expire); deadline.release(); lease.expire(); }
 }
 
-/** The board stores human edits as operator actions and names the member
-    in the team activity feed, as the task routes do. */
-function actionMember() {
-  const caller = currentMcpHttpCaller()?.oauthMember;
-  return caller?.action ? caller.memberId : undefined;
-}
-
-function recordActionTask(action: "task.created" | "task.changed", task: BoardTask) {
-  const memberId = actionMember();
-  if (memberId) recordTeamEvent({ actor: { kind: "member", memberId }, action, project: task.project,
-    subject: { kind: "task", id: task.id, title: task.text.split("\n")[0] ?? null } });
-}
-
 async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   /* A new task runs on the machine that creates it (M.4); "here" is the only
      machine a create names. */
@@ -2676,16 +2662,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
        attaches only stored images within its reach. */
     const attachmentExists = reach === null ? undefined
       : (att: Parameters<typeof attachmentPath>[0]) => fs.existsSync(attachmentPath(att)) && attachmentWithinReach(att, reach, state.tasks);
-    const member = actionMember();
-    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
-      explicit: true, actor: member ? "operator" : "agent", noteAuthor: member ? { kind: "operator" } : caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: member ? { kind: "operator" as const } : pauseResumeActorOf(dependencies) } : {}) });
-    // Ordinary creates only consume note on a finding. Keep the connector's
-    // initial note in the same transaction and receipt as the new card.
-    if (member && outcome.ok && !outcome.replay && input.note != null) {
-      const noted = patchTask(outcome.tasks, outcome.task.id, { note: input.note }, outcome.task.createdAt, { actor: "operator" });
-      if (!noted.ok) return { state: undefined, result: noted };
-      outcome = { ...outcome, tasks: noted.tasks, task: noted.task };
-    }
+    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
     // Publish the new owner task and its seat-tick eligibility atomically.
     // Replays and matched findings retain the task's existing status.
     if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && dependencies
@@ -2708,7 +2685,6 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   }), { subject: "tasks" }));
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task);
-  if (!result.replay) recordActionTask("task.created", result.task);
   if (!result.replay) logMaintenanceWrite(maintainer, result.matched ? "update_task" : "create_task", prior, result.task, fields);
   if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
   return { ...taskAcknowledgement(result.task, args, fields), replay: result.replay, ...(result.matched !== undefined ? { matched: result.matched } : {}), ...(result.notes ? { notes: result.notes } : {}), ...taskTextLanguageWarnings(args.text, dependencies) };
@@ -2761,7 +2737,7 @@ function admitTaskDuePatch(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   const taskId = required(args, "taskId");
   const task = taskSelectionSource()?.read(taskId);
   if (!task) return; // The ordinary command owns the missing-task refusal.
-  const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: actionMember() ? "operator" : "agent", dueStepLane: dueStepLaneOf(dependencies) });
+  const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: "agent", dueStepLane: dueStepLaneOf(dependencies) });
   if (!result.ok) throw new McpUnadmittedRefusal(result.error, { code: result.code ?? "TASK_INVALID_FIELD", field: result.field, status: result.status });
 }
 
@@ -2817,11 +2793,10 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const retiredSeat = !!maintainer && closingOrHiding && !!prior && !!dependencies.registrySnapshot && retiredSeatTask(prior, dependencies.registrySnapshot());
     assertMaintenanceWrite(maintainer ? maintenanceCaller(dependencies) : null, args, prior, false, open?.id, liveAgent, retiredSeat);
     const before = fieldValues(prior);
-    const member = actionMember();
-    const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
+    const noteAuthor = caller.kind === "manager"
       ? { kind: "orchestrator" as const, conversationId: caller.conversationId }
       : { kind: "agent" as const, conversationId: caller.conversationId };
-    const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: member ? "operator" : "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: member ? { kind: "operator" } : pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
+    const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
@@ -2845,7 +2820,6 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     throw new Refusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   }
   if (updated) {
-    recordActionTask("task.changed", updated);
     logMaintenanceWrite(maintainer, "update_task", prior, updated, changedFields);
     if (changedFields.includes("text") || changedFields.includes("details")) keepReportPicturesSoon([updated.text, updated.details]);
   }
@@ -3153,10 +3127,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   if (action === "retry-stage") retryStageLaunch(request, before);
   /* Decisions, pause/resume, graph edits and retry-stage carry the server-attributed
      actor: releasing a delivered stage launch is the creator's, seat's or operator's. */
-  const member = actionMember();
-  const result = member
-    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertWorkspaceMcpCall, member)
-    : action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
+  const result = action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
       pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);

@@ -11,7 +11,7 @@ import { existingTeamStore, type TeamStore } from "@/lib/team/store";
 import { OAuthClientError, registerClient, resolveClient, storedClient } from "./clients";
 import {
   ACCESS_TOKEN_MS, AUTHORIZATION_CODE_MS, GRANT_ABSOLUTE_MS, OAUTH_AUTHORIZE_PATH, OAUTH_REGISTER_PATH, OAUTH_REVOKE_PATH, OAUTH_TOKEN_PATH,
-  ACT_SCOPE, MANAGE_SCOPE, OBSERVER_SCOPE, REFRESH_IDLE_MS, REQUESTED_SCOPE, SUPPORTED_SCOPES, grantedScope, scopeIncludes, matchingRedirectUri, oauthNotFound, oauthOrigin, observerResource, protectedResourceMetadataUrl,
+  MANAGE_SCOPE, OBSERVER_SCOPE, REFRESH_IDLE_MS, REQUESTED_SCOPE, SUPPORTED_SCOPES, grantedScope, scopeIncludes, matchingRedirectUri, oauthNotFound, oauthOrigin, observerResource, protectedResourceMetadataUrl,
   withOAuthCors,
 } from "./config";
 import { CONSENT_HEADERS, consentLocale, consentPage, errorPage, type ConsentLocale } from "./consentPage";
@@ -88,9 +88,7 @@ export function authorizationServerMetadata(request: Request): Response {
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     revocation_endpoint_auth_methods_supported: ["none"],
-    // Clients may request the whole advertised set. The older registry
-    // grant remains available only by explicit request.
-    scopes_supported: SUPPORTED_SCOPES.filter(scope => scope !== MANAGE_SCOPE),
+    scopes_supported: [...SUPPORTED_SCOPES],
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
   }, { headers: { "cache-control": "public, max-age=300" } }));
@@ -102,7 +100,7 @@ export function protectedResourceMetadata(request: Request): Response {
   return withOAuthCors(Response.json({
     resource: observerResource(origin),
     authorization_servers: [origin],
-    scopes_supported: [OBSERVER_SCOPE, ACT_SCOPE],
+    scopes_supported: [OBSERVER_SCOPE, MANAGE_SCOPE],
     bearer_methods_supported: ["header"],
     resource_name: "Delegatus",
   }, { headers: { "cache-control": "public, max-age=300" } }));
@@ -236,8 +234,7 @@ async function renderConsent(request: NextRequest, store: TeamStore, session: Li
   };
   const redirect = new URL(checked.redirectUri);
   return htmlAnswer(consentPage({ locale, clientName: check.clientName, clientHost: check.clientHost, redirectTarget: `${redirect.protocol}//${redirect.host}`,
-    memberName: session.member.name, owner: session.member.role === "owner", manage: scopeIncludes(checked.scope, MANAGE_SCOPE),
-    act: scopeIncludes(checked.scope, ACT_SCOPE), fields }));
+    memberName: session.member.name, owner: session.member.role === "owner", manage: scopeIncludes(checked.scope, MANAGE_SCOPE), fields }));
 }
 
 export async function authorizePost(request: NextRequest): Promise<Response> {
@@ -372,11 +369,13 @@ export async function tokenEndpoint(request: Request): Promise<Response> {
       if (token.expiresAt <= now || grant.expiresAt <= now) return { refused: "expired" };
       if (grant.clientId !== client.clientId) return { refused: "client_mismatch" };
       if (!memberActive(store, grant.memberId)) return { refused: "member_inactive" };
-      const scope = requestedScope === null ? grant.scope : grantedScope(requestedScope);
-      if (!scope || scope.split(" ").some(name => !scopeIncludes(grant.scope, name))) return { refused: "scope" };
+      if (requestedScope !== null) {
+        const narrowed = grantedScope(requestedScope);
+        if (!narrowed || narrowed.split(" ").some((name) => !grant.scope.split(" ").includes(name))) return { refused: "scope" };
+      }
       issued.pair = issuePair(grant.id, now, grant.expiresAt);
-      issued.scope = scope;
-      return { tokens: issued.pair.tokens, scope };
+      issued.scope = grant.scope;
+      return issued.pair.tokens;
     });
     if (result.outcome === "rotated" && issued.pair) {
       records.audit("token_refreshed", now, { grantId: result.grant.id, clientId: client.clientId, memberId: result.grant.memberId });

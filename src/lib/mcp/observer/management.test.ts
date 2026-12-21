@@ -19,7 +19,6 @@ for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR",
   fs.mkdirSync(dir, { recursive: true });
   process.env[key] = dir;
 }
-process.env.LLV_STRUCTURED_HOSTS = "1";
 process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
 process.env.LLV_RUNTIME_HOST_SOCKET = path.join(sandbox, "absent.sock");
 process.env.LLV_RUNTIME_HOST_CONTROL_SOCKET = path.join(sandbox, "absent-control.sock");
@@ -30,16 +29,12 @@ process.env.DELEGATUS_PUBLIC_ORIGIN = ORIGIN;
 delete process.env.LLV_PUBLIC_ORIGIN;
 delete process.env.LLV_SPAWN_CAPABILITY;
 
-const { setConversationHostDependenciesForTests } = await import("@/app/api/conversation-host/dependencies");
-const { findSeatRound, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
 const { NextRequest } = await import("next/server");
 const { POST: observerPOST } = await import("@/app/api/observer/mcp/route");
 const { viewerMcpBindings, viewerMcpToolPolicy, productionDomainDependencies } = await import("../bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES } = await import("../server");
 const { withWorkspaceMcpFence } = await import("../workspaceFence");
-const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
-const unregister = registerPipelineTick(async () => {});
-const { AgentRegistry, setAgentRegistryForTests, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
+const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { buildPipeline } = await import("@/lib/pipelines/store");
 const { loadTasks } = await import("@/lib/tasks/store");
 const { connectThroughOAuth } = await import("@/lib/oauth/oauthFlow.fixture");
@@ -78,11 +73,10 @@ let now: number;
 let owner: Member;
 let member: Member;
 let pipelines: Pipeline[];
-let patched: Array<{ memberId?: string; id: string; action: unknown; actor: unknown }>;
+let patched: Array<{ id: string; action: unknown; actor: unknown }>;
 const cookies = new Map<string, string>();
 
 afterAll(() => {
-  unregister();
   for (const key of Object.keys(process.env)) if (!(key in restoreEnv)) delete process.env[key];
   Object.assign(process.env, restoreEnv);
   fs.rmSync(sandbox, { recursive: true, force: true });
@@ -106,11 +100,11 @@ function service(): McpToolService {
     listPipelineRecords: () => pipelines,
     readPipelineRecord: (id: string) => pipelines.find((row) => row.id === id),
     pipelineSelectionSource: undefined,
-    patchPipeline: async (id: string, request: { action?: unknown }, _ports: unknown, actor: unknown, assertAuthority?: (project?: string) => void, memberId?: string) => {
+    patchPipeline: async (id: string, request: { action?: unknown }, _ports: unknown, actor: unknown, assertAuthority?: (project?: string) => void) => {
       const pipeline = pipelines.find((row) => row.id === id);
       if (!pipeline) return { error: "pipeline not found", status: 404 };
       assertAuthority?.(pipeline.project);
-      patched.push({ id, action: request.action, actor, ...(memberId && { memberId }) });
+      patched.push({ id, action: request.action, actor });
       return { pipeline: { ...pipeline, state: "paused" } };
     },
   } as unknown as ViewerMcpDomainDependencies;
@@ -139,14 +133,12 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setConversationHostDependenciesForTests(null);
   setObserverHttpDependenciesForTests(null);
   setOAuthClockForTests(null);
   closeAgentRegistryForTests();
   resetTeamStoreForTests();
 });
 
-const ACT = "delegatus.read delegatus.act offline_access";
 const MANAGE = "delegatus.read delegatus.manage offline_access";
 const connect = (actor: Member, scope = MANAGE) => connectThroughOAuth(ORIGIN, cookies.get(actor.id)!, "Claude", scope);
 
@@ -167,7 +159,7 @@ async function listed(token: string): Promise<string[]> {
 
 let key = 0;
 async function call(token: string, name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-  const response = await observerPOST(rpc(token, "tools/call", { name, arguments: name === "answer_decision" ? args : { clientRequestId: `external-${key += 1}`, ...args } }));
+  const response = await observerPOST(rpc(token, "tools/call", { name, arguments: { clientRequestId: `external-${key += 1}`, ...args } }));
   expect(response.status, name).toBe(200);
   const body = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
   const text = body.result.content[0]!.text;
@@ -307,7 +299,7 @@ describe("a read grant", () => {
     const refused = await observerPOST(rpc(access, "tools/call", { name: "create_task", arguments: { project: ALPHA, text: "read grant task", ...DUE } }));
     expect(refused.status).toBe(403);
     expect(refused.headers.get("www-authenticate")).toContain('error="insufficient_scope"');
-    expect(refused.headers.get("www-authenticate")).toContain('scope="delegatus.read delegatus.act"');
+    expect(refused.headers.get("www-authenticate")).toContain('scope="delegatus.read delegatus.manage"');
     expect(loadTasks().some((row) => row.text.startsWith("read grant task"))).toBe(false);
     const reads = await observerPOST(rpc(access, "tools/call", { name: "list_tasks", arguments: {} }));
     expect(reads.status).toBe(403);
@@ -331,219 +323,5 @@ describe("the perimeter", () => {
       host: "127.0.0.1:8898", "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${access}`,
     }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }));
     expect(response.status).toBe(404);
-  });
-});
-
-describe("the project action grant", () => {
-  const names = ["send_message_to_orchestrator", "create_task", "update_task", "answer_decision", "pipeline_action", "rotate_orchestrator"];
-  const lane = { pipelineId: `pipe-${ALPHA}`, action: "pause", clientRequestId: "pause-once" };
-  const submit = (access: string, name: string, args: Record<string, unknown> = {}) =>
-    observerPOST(rpc(access, "tools/call", { name, arguments: args }));
-
-  test("consent and listing are limited to the named actions, including for the owner", async () => {
-    const { access, consentPage, scope } = await connect(owner, ACT);
-    expect(scope).toBe(ACT);
-    expect(consentPage).toContain("request seat rotation");
-    expect(consentPage).toContain("decision forms and prototype reviews");
-    expect(consentPage).not.toContain("every other Delegatus tool");
-    expect(await listed(access)).toEqual([...OBSERVER_TOOL_NAMES, ...names].sort());
-    const read = await connect(owner, "delegatus.read");
-    for (const name of names) expect((await submit(read.access, name)).status).toBe(403);
-    for (const name of ["spawn_agent", "create_pipeline", "deploy_exact_sha"]) expect((await submit(access, name)).status).toBe(403);
-    for (const extra of [{ action: "skip-stage" }, { actor: "operator" }, { account: "other" }, { nativeCallerProof: "forged" }]) {
-      expect((await submit(access, "pipeline_action", { ...lane, ...extra })).status).toBe(400);
-    }
-    expect(patched).toEqual([]);
-  });
-
-  test("the task handlers record the member, guard receipt replay and isolate keys by grant", async () => {
-    const { access, clientId } = await connect(member, ACT);
-    const args = { project: ALPHA, text: "Connector task", note: "Initial note", ...DUE, clientRequestId: "new-card" };
-    const created = await call(access, "create_task", args);
-    expect(created).toMatchObject({ ok: true, replayed: false });
-    expect(await call(access, "create_task", args)).toMatchObject({ ok: true, replayed: true });
-    const row = loadTasks().find(task => task.text === args.text)!;
-    expect(row.note?.text).toBe(args.note);
-    const edit = { taskId: row.id, text: "Edited through OAuth", note: "Review pending", status: "blocked",
-      hold: { kind: "operator", note: "Choose an option" }, dueAt: "2031-02-01T10:00:00.000Z", dueReason: "Needs review", clientRequestId: "edit-card" };
-    expect(await call(access, "update_task", edit)).toMatchObject({ ok: true });
-    expect(loadTasks().find(task => task.id === row.id)).toMatchObject({ text: edit.text, status: edit.status, dueAt: edit.dueAt,
-      note: { text: edit.note, author: { kind: "operator" } }, hold: { kind: "operator" } });
-    expect(store.events({ limit: 10, actions: ["task.created", "task.changed"] }).map(event => event.actor))
-      .toEqual(Array(2).fill({ kind: "member", memberId: member.id }));
-    expect(mutations()[0]).toMatchObject({ memberId: member.id, clientId, detail: { tool: "update_task", target: row.id, outcome: "ok" } });
-    const audit = JSON.stringify(mutations());
-    for (const value of [access, edit.note, edit.text, edit.clientRequestId]) expect(audit).not.toContain(value);
-    const second = await connect(member, ACT);
-    expect(await call(second.access, "create_task", args)).toMatchObject({ ok: true, replayed: false });
-    expect(loadTasks().filter(task => task.text === args.text)).toHaveLength(1);
-    store.removeWorkspaceMember(W_ALPHA, member.id);
-    expect(await call(access, "update_task", edit)).toMatchObject({ ok: false, code: "workspace_forbidden" });
-    expect(await call(access, "create_task", args)).toMatchObject({ ok: false, code: "workspace_forbidden" });
-  });
-
-  test("each pipeline operation carries the human actor and workspace member into the engine", async () => {
-    const { access } = await connect(member, ACT);
-    const actions = ["pause", "resume", "retry-stage", "close", "publish"];
-    for (const action of actions) {
-      const args = { ...lane, action, clientRequestId: `lane-${action}` };
-      expect(await call(access, "pipeline_action", args)).toMatchObject({ ok: true });
-      expect(await call(access, "pipeline_action", args)).toMatchObject({ ok: true, replayed: true });
-    }
-    expect(patched).toEqual(actions.map(action => ({ id: lane.pipelineId, action, actor: { kind: "operator" }, memberId: member.id })));
-    expect(mutations()[0]?.detail).toMatchObject({ target: lane.pipelineId, action: "publish", outcome: "ok" });
-  });
-
-  test("the shared delivery handler sends to the designated seat and stamps the member's authorship", async () => {
-    const { access } = await connect(member, ACT);
-    const registry = new AgentRegistry(path.join(sandbox, "registry.json"));
-    setAgentRegistryForTests(registry);
-    const spawn = registry.beginSpawnRequest({ engine: "codex", cwd: sandbox, explicitProject: ALPHA,
-      conversationId: "conversation_seat_alpha", launchProfile: { cwd: sandbox, title: "Relay fixture", role: "worker" } });
-    if (spawn.kind !== "created") throw new Error("could not create the fixture seat");
-    registry.completeSpawn(spawn.receipt.launchId, {
-      key: { engine: "codex", sessionId: "seat_alpha" }, artifactPath: path.join(sandbox, "seat.jsonl"), cwd: sandbox,
-      accountId: null, status: "starting", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn",
-    });
-    const sent: string[] = [];
-    setConversationHostDependenciesForTests({
-      completedFileScan: async () => ({ snapshot: { files: [] } }) as never,
-      recordOperatorRequest: () => null,
-      priorSubmission: () => "unknown",
-      enqueueStructuredMessage: async input => {
-        if (sent.length) store.removeWorkspaceMember(W_ALPHA, member.id);
-        input.admissionGuard?.();
-        sent.push(input.clientMessageId!);
-        return { ok: true, structured: true, outcome: "queued", target: null, operationId: "queued-message" } as never;
-      },
-      deliverConversationMessage: async () => { throw new Error("unexpected fallback"); },
-    });
-    const args = { project: ALPHA, text: "Check the queue" };
-    expect(await call(access, "send_message_to_orchestrator", args)).toMatchObject({ ok: true, outcome: "queued" });
-    expect(await call(access, "send_message_to_orchestrator", args)).toMatchObject({ ok: false });
-    expect(sent).toHaveLength(1);
-    expect(store.messageAuthors(sent).get(sent[0]!)).toEqual({ memberId: member.id, conversationId: "conversation_seat_alpha" });
-    expect(JSON.stringify(mutations())).not.toContain(args.text);
-  });
-
-  test("rotation binds the successor to the member and rechecks access at admission", async () => {
-    const { access } = await connect(member, ACT);
-    const rotations: unknown[] = [];
-    const built = service();
-    setObserverHttpDependenciesForTests({ sources: () => ({}) as ObserverSources, service: async () => built, actionPorts: {
-      rotate: async (body, _dependencies, actor, admission) => {
-        if (rotations.length) store.removeWorkspaceMember(W_ALPHA, member.id);
-        admission!.assertOwner!();
-        rotations.push({ project: body.project, actor, memberId: admission?.workspaceMemberId });
-        return { status: 200, body: { conversationId: "conversation_next" } };
-      },
-    } });
-    expect(await call(access, "rotate_orchestrator", { project: ALPHA })).toMatchObject({ ok: true });
-    expect(await call(access, "rotate_orchestrator", { project: ALPHA })).toMatchObject({ ok: false, code: "workspace_forbidden" });
-    expect(rotations).toEqual([{ project: ALPHA, actor: { kind: "operator", conversationId: null }, memberId: member.id }]);
-  });
-
-  test("forms and reviews use the stored project and save decidedBy, with no second delivery for the same answer", async () => {
-    const { access } = await connect(member, ACT);
-    for (const [index, project] of [ALPHA, ALPHA, BETA].entries()) {
-      const reviewId = "pr_" + String(index + 1).repeat(32);
-      const form = index !== 1;
-      insertSeatRound({ id: reviewId, taskId: null, project, title: "Choose a layout", createdAt: AT,
-        source: { conversationId: null }, publicationKey: reviewId, inputDigest: "a".repeat(64),
-        ...(form && { questions: [{ id: "layout", text: "Which layout?", options: [{ label: "Wide" }, { label: "Tall" }] }] }),
-        variants: form ? [] : [{ number: 1, name: "Wide", description: "Wide layout", frames: [], videos: [] }] });
-      const args = { project: ALPHA, reviewId, comment: "", chosen: form ? [] : [1],
-        ...(form && { answers: [{ questionId: "layout", options: [1] }] }) };
-      const answer = await call(access, "answer_decision", args);
-      if (project === BETA) {
-        expect(answer.ok).toBe(false);
-        expect(findSeatRound(reviewId)?.decision).toBeUndefined();
-      } else {
-        expect(answer).toMatchObject({ ok: true, changed: true });
-        expect(await call(access, "answer_decision", args)).toMatchObject({ ok: true, changed: false });
-        expect(findSeatRound(reviewId)?.decision).toMatchObject({ decidedBy: { kind: "member", memberId: member.id }, revision: 1 });
-      }
-    }
-  });
-
-  test("a task review records the consenting member, while native association still needs an owner session", async () => {
-    const { access } = await connect(member, ACT);
-    const { mutateTasks, loadPrototypeTask } = await import("@/lib/tasks/store");
-    expect(await createTask(access, ALPHA, "Review task")).toMatchObject({ ok: true });
-    const taskId = loadTasks().find(task => task.text === "Review task")!.id;
-    const reviewId = "pr_" + "c".repeat(32);
-    const round = { id: reviewId, taskId, project: ALPHA, title: "Choose layout", createdAt: AT,
-      source: { conversationId: null }, publicationKey: reviewId, inputDigest: "c".repeat(64),
-      variants: [{ number: 1, name: "Wide", description: "Wide layout", frames: [], videos: [] }] };
-    mutateTasks(tasks => ({ tasks: tasks.map(task => task.id === taskId ? { ...task, prototypeReviews: [round] } : task), result: null }));
-    const answer = { project: ALPHA, reviewId, taskId, chosen: [1], comment: "" };
-    expect(await call(access, "answer_decision", answer)).toMatchObject({ ok: true, changed: true });
-    expect(loadPrototypeTask(taskId)?.prototypeReviews?.[0]?.decision?.decidedBy).toEqual({ kind: "member", memberId: member.id });
-
-    const id = "pr_" + "d".repeat(32);
-    const transcript = path.join(sandbox, "native.jsonl");
-    insertSeatRound({ ...round, id, taskId: null, publicationKey: id, nativeAssociation: {
-      home: sandbox, cwd: sandbox, pid: 42, processIdentity: "fixture", domain: "test", sessionId: "native",
-      transcript, generationProof: "fixture", conversationId: "conversation_native", startedAt: START,
-      recordIdentity: { pid: 42, sessionId: "native", procStart: "fixture", pidDomain: "test", startedAt: START, kind: "fixture" },
-    } });
-    for (const token of [access, (await connect(owner, ACT)).access]) {
-      expect(await call(token, "answer_decision", { ...answer, reviewId: id, taskId: null }))
-        .toMatchObject({ ok: false, code: "decision_forbidden" });
-    }
-    expect(findSeatRound(id)?.decision).toBeUndefined();
-  });
-
-  test("no project permission, no action, even for a manager with read access to unassigned work", async () => {
-    const { access } = await connect(member, ACT);
-    const other = await connect(owner, ACT);
-    expect(await createTask(other.access, BETA, "Foreign card")).toMatchObject({ ok: true });
-    const taskId = loadTasks().find(task => task.text === "Foreign card")!.id;
-    const inputs = [
-      { project: BETA, text: "Wrong seat" }, { project: BETA, text: "Wrong project", ...DUE },
-      { taskId, text: "Not permitted" }, { project: BETA, reviewId: "pr_" + "b".repeat(32), chosen: [1], comment: "" },
-      { pipelineId: `pipe-${BETA}`, action: "publish" }, { project: BETA },
-    ];
-    for (const [i, name] of names.entries()) {
-      expect(await call(access, name, inputs[i])).toMatchObject({ ok: false, code: "workspace_forbidden" });
-    }
-    expect(patched).toEqual([]);
-    expect(loadTasks().find(task => task.id === taskId)?.text).toBe("Foreign card");
-    const { workspaceScope } = await import("@/lib/team/workspaceAccess");
-    const { replaceConversationCatalog } = await import("@/lib/scanner/conversationCatalog");
-    replaceConversationCatalog([{ path: "unassigned.jsonl", root: "codex-sessions", name: "unassigned", project: "repo-unassigned",
-      title: "unassigned", firstPrompt: "", engine: "codex", kind: "session", fmt: "codex", mtime: 0, size: 0 }]);
-    store.putWorkspaceMember(W_ALPHA, member.id, "manager", owner.id, AT);
-    expect(workspaceScope(store, member.id).access("repo-unassigned")).toBe("manager");
-    expect(await call(access, "rotate_orchestrator", { project: "repo-unassigned" })).toMatchObject({ ok: false, code: "workspace_forbidden" });
-  });
-
-  test("revocation before dispatch and subsequent 401, including an owner grant", async () => {
-    const { access } = await connect(owner, ACT);
-    const built = service();
-    setObserverHttpDependenciesForTests({ sources: () => ({}) as ObserverSources, service: async () => ({
-      callTool: (name, args, context) => {
-        for (const grant of store.oauth().grantsFor(null, now)) store.oauth().revokeGrant(grant.id, now, "member_revoked");
-        return built.callTool(name, args, context);
-      },
-    }) });
-    expect(await call(access, "pipeline_action", lane)).toMatchObject({ ok: false, code: "oauth_grant_inactive" });
-    expect(patched).toEqual([]);
-    expect((await submit(access, "pipeline_action", lane)).status).toBe(401);
-  });
-
-  test("actions share the read rate budget, and no UI or internal API accepts the bearer", async () => {
-    const { access } = await connect(owner, ACT);
-    for (const route of ["/api/mcp", "/api/tasks", "/api/tasks/t", "/api/pipelines/p", "/api/orchestrator/message",
-      "/api/orchestrator/rotate", "/api/projects/decisions", "/api/conversation-host", "/api/tasks/t/prototypes"]) {
-      for (const method of ["POST", "PATCH"]) {
-        const response = proxy(new NextRequest(`${ORIGIN}${route}`, { method, headers: { host: HOST, authorization: `Bearer ${access}`, origin: ORIGIN } }));
-        expect(response.headers.get("x-middleware-next"), `${method} ${route}`).not.toBe("1");
-      }
-    }
-    for (let n = 0; n < 60; n++) expect((await observerPOST(rpc(access, "ping"))).status).toBe(200);
-    expect((await submit(access, "pipeline_action", lane)).status).toBe(429);
-    expect(patched).toEqual([]);
-    expect(mutations()[0]?.detail).toMatchObject({ code: "rate_limited", outcome: "refused" });
   });
 });

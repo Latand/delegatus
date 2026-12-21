@@ -20,14 +20,12 @@ export const OAUTH_REVOKE_PATH = "/oauth/revoke";
 
 /** Reads: the ten observer tools. Every grant carries it. */
 export const OBSERVER_SCOPE = "delegatus.read";
-/** Explicit project actions listed on the consent page. */
-export const ACT_SCOPE = "delegatus.act";
 /** Management: the whole Delegatus MCP tool surface, acting as the member. */
 export const MANAGE_SCOPE = "delegatus.manage";
 export const OFFLINE_SCOPE = "offline_access";
-export const SUPPORTED_SCOPES = [OBSERVER_SCOPE, ACT_SCOPE, MANAGE_SCOPE, OFFLINE_SCOPE] as const;
+export const SUPPORTED_SCOPES = [OBSERVER_SCOPE, MANAGE_SCOPE, OFFLINE_SCOPE] as const;
 /** What the endpoint asks a client to request: reads and management. */
-export const REQUESTED_SCOPE = `${OBSERVER_SCOPE} ${ACT_SCOPE}`;
+export const REQUESTED_SCOPE = `${OBSERVER_SCOPE} ${MANAGE_SCOPE}`;
 
 export const ACCESS_TOKEN_MS = 3_600_000;
 export const REFRESH_IDLE_MS = 30 * 24 * 3_600_000;
@@ -119,8 +117,6 @@ export function grantedScope(requested: unknown): string | null {
   if (typeof requested !== "string") return null;
   const names = new Set(requested.split(" ").filter(Boolean));
   for (const name of names) if (!(SUPPORTED_SCOPES as readonly string[]).includes(name)) return null;
-  // Never combine a limited grant with the unrestricted registry.
-  if (names.has(ACT_SCOPE) && names.has(MANAGE_SCOPE)) return null;
   names.add(OBSERVER_SCOPE);
   return SUPPORTED_SCOPES.filter((name) => names.has(name)).join(" ");
 }
