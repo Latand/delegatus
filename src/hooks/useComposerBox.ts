@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { cardComposerBudget, KEYBOARD_TRANSCRIPT_FLOOR_SHARE, keyboardInset, seatComposerBudget, TRANSCRIPT_FLOOR_SHARE } from "@/lib/composerScroll";
+import { cardComposerBudget, keyboardComposerBudget, keyboardInset, MOBILE_STAGED_STRIP_PX, seatComposerBudget } from "@/lib/composerScroll";
 
 /** The box a composer's budget is a share of: the conversation it is laid out
     in. The card composer's own `max-height` is written as a percentage, so the
@@ -44,7 +44,9 @@ function readableFeed(transcript: HTMLElement): HTMLElement | null {
 
     While the on-screen keyboard is up the transcript keeps a smaller floor
     (`KEYBOARD_TRANSCRIPT_FLOOR_SHARE`), because the box is then only the strip
-    above the keyboard and the field is what the operator is writing in.
+    above the keyboard and the field is what the operator is writing in. The
+    blank band the voice companion's head keeps at the end of the feed is the
+    feed's own margin, and counts as the conversation's there.
 
     Null where the box holds no transcript to keep a floor for: the card's
     share of the whole box applies there, from its height alone. */
@@ -53,12 +55,15 @@ function composerBudget(box: HTMLElement, form: HTMLElement, transcript: HTMLEle
   const top = box.getBoundingClientRect().top;
   const feed = transcript.getBoundingClientRect();
   const body = box.clientHeight - Math.max(0, feed.top - top);
-  const readable = readableFeed(transcript)?.getBoundingClientRect().height ?? feed.height;
+  const scrollport = readableFeed(transcript);
+  const readable = scrollport?.getBoundingClientRect().height ?? feed.height;
   const rows = body - readable - form.getBoundingClientRect().height;
   const surface = box.closest<HTMLElement>("[data-composer-grows]");
   if (!surface) {
-    const keyboardUp = keyboardInset(window.innerHeight, window.visualViewport) > 0;
-    return Math.floor(cardComposerBudget(body, rows, keyboardUp ? KEYBOARD_TRANSCRIPT_FLOOR_SHARE : TRANSCRIPT_FLOOR_SHARE));
+    if (keyboardInset(window.innerHeight, window.visualViewport) === 0) return Math.floor(cardComposerBudget(body, rows));
+    const band = scrollport ? parseFloat(getComputedStyle(scrollport).marginBottom) || 0 : 0;
+    const strip = form.querySelector('[data-testid="attachment-tray"]') ? MOBILE_STAGED_STRIP_PX : 0;
+    return Math.floor(keyboardComposerBudget(body, rows, band, strip));
   }
   const limit = parseFloat(getComputedStyle(surface).maxHeight);
   return Math.floor(seatComposerBudget({

@@ -27,6 +27,7 @@ import { useCodexRealtime } from "@/hooks/useCodexRealtime";
 import { interruptFoundTurnMoved, interruptRuntime, useRuntimeSelector, type CommandResult, type RuntimeSessionView } from "@/hooks/useRuntime";
 import { parseSelectedContextRef, stripTaskReferenceLines, taskReferencePrelude, taskReferencesFromText, withSelectedTasks, type SelectedContextRef } from "@/lib/selection/selectedContext";
 import { composerSelectedContext } from "@/lib/selection/viewerSelectedContext";
+import { restoreScroll, scrolledByHand } from "@/hooks/useAutosizePinned";
 import { useComposerBox } from "@/hooks/useComposerBox";
 import { useDeliveryProgress } from "@/hooks/useDeliveryProgress";
 import type { DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
@@ -1914,7 +1915,10 @@ const FOCUS_CLAIM_TTL_MS = 10_000;
 interface ComposerFocusClaim {
   start: number;
   end: number;
+  direction: "forward" | "backward" | "none";
   scrollTop: number;
+  /** The operator had scrolled the field off its end by hand. */
+  byHand: boolean;
   at: number;
 }
 const composerFocusClaims = new Map<string, ComposerFocusClaim>();
@@ -1944,8 +1948,8 @@ function ComposerFocusContinuity({ claimKeys }: {
       if (focusIsOrphaned && nowMs() - claim.at < FOCUS_CLAIM_TTL_MS) {
         el.focus({ preventScroll: true });
         const end = Math.min(claim.end, el.value.length);
-        el.setSelectionRange(Math.min(claim.start, end), end);
-        el.scrollTop = claim.scrollTop;
+        el.setSelectionRange(Math.min(claim.start, end), end, claim.direction);
+        restoreScroll(el, claim.scrollTop, claim.byHand);
       }
     }
     /* The record runs in the deletion pass, while the textarea is still in the
@@ -1961,7 +1965,9 @@ function ComposerFocusContinuity({ claimKeys }: {
       const claim: ComposerFocusClaim = {
         start: outgoing.selectionStart ?? outgoing.value.length,
         end: outgoing.selectionEnd ?? outgoing.value.length,
+        direction: outgoing.selectionDirection,
         scrollTop: outgoing.scrollTop,
+        byHand: scrolledByHand(outgoing),
         at,
       };
       for (const key of keys) composerFocusClaims.set(key, claim);
