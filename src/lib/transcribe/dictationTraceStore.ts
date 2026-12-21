@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import { statePath } from "@/lib/configDir";
 import { dictationBufferSamples, DICTATION_MAX_SAMPLE_RATE } from "./dictationBuffer";
-import { DICTATION_RETIRE_LIMIT, DICTATION_RETIRE_REASONS, type DictationTrace } from "./dictationTrace";
+import { DICTATION_IDENTITY_BRANCHES, DICTATION_RETIRE_LIMIT, DICTATION_RETIRE_REASONS, type DictationTrace } from "./dictationTrace";
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const time = count.nullable();
@@ -21,6 +21,8 @@ export const dictationTraceSchema = z.object({
   reconnects: count.default(0),
   /* Snapshots written before retirements were recorded cannot say why: they read as unknown. */
   retireReasons: z.array(z.enum(DICTATION_RETIRE_REASONS)).max(DICTATION_RETIRE_LIMIT).default(["unknown"]),
+  identityRecoveries: z.array(z.object({ branch: z.enum(DICTATION_IDENTITY_BRANCHES), baseSample: count }).strict())
+    .max(DICTATION_RETIRE_LIMIT).default([]),
   providerErrorCode: count.max(9999).nullable().default(null),
   closeCode: count.max(4999).nullable(), closeReason: z.enum(["none", "normal", "abnormal", "error"]),
   tokenOutcome: z.enum(["pending", "ok", "deadline", "unavailable"]),
