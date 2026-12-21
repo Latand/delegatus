@@ -6173,6 +6173,14 @@ export class SqliteAgentRegistryStore {
       WHERE ${where} ORDER BY row_order LIMIT ?`).all(...args, limit).map(row => row.row_key);
   }
 
+  /** Seek the insertion tail independently of the held-state page. A long
+      history of settled sends must neither hide a stuck send nor be decoded. */
+  recentDeliveryKeys(limit: number): string[] {
+    return this.db.query<{ row_key: string }, [number]>(
+      "SELECT row_key FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order DESC LIMIT ?",
+    ).all(limit).map(row => row.row_key);
+  }
+
   /** One seek per filter value; limit before merging, decoding or sorting.
    * registry_rows includes current archived rows, so predecessor writers and
    * hot/archive moves keep this selection complete. */

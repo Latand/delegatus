@@ -42,7 +42,7 @@ import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
-import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
+import type { DurableQuotaObservation, HeldDelivery } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
 import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
@@ -89,7 +89,7 @@ import { forgeCacheView } from "@/lib/forge/cache";
 import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
-import type { RuntimeReceiptStatus } from "@/lib/runtime/contracts";
+import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { latestLedgerDeployment, ledgerDeployment, ledgerDeployments } from "@/lib/runtime/deploymentLedger";
 import { findSeatDeploymentByKey, recoverSeatDeploymentRequests, seatDeploymentsFor, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import {
@@ -653,7 +653,7 @@ export interface SeatTickSources {
   /** Runs the lifecycle projection over the pipelines before the journal is
       paged, so stage events reach `lane-event` (docs/design/orchestrator-reports.md
       §1.9). Absent: the journal is read as it stands. */
-  refreshLifecycle?: (pipelines: readonly Pipeline[]) => void;
+  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void;
   /** The report log, the project's Bridge reports setting and the operator's
       language (§5.1). Absent: the check keeps no report ledger, as with bridge
       reports off. */
@@ -930,8 +930,14 @@ export function defaultSeatTickSources(): SeatTickSources {
         () => registry.withdrawHeldDelivery(delivery.id, operationId, reason));
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
-    refreshLifecycle: (pipelines) => {
-      refreshLifecycleJournal({ pipelines: [...pipelines] });
+    refreshLifecycle: (pipelines, deployments) => {
+      let deliveries: HeldDelivery[] = [];
+      try {
+        deliveries = agentRegistry().lifecycleDeliveries();
+      } catch (error) {
+        console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
+      }
+      refreshLifecycleJournal({ pipelines: [...pipelines], deliveries, deployments });
     },
     reports: {
       log: (project) => withViewerOperation("seat-tick.reports", () => performanceSpans.wait("seat-tick.reports", async () => {
@@ -1716,7 +1722,7 @@ export function readRetirementJournalWindow(filename: string, sinceMs: number): 
   return { covered: false, sweeps };
 }
 
-function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
+function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, latest: ReturnType<typeof latestLedgerDeployment>, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
   telegramFailuresShown: readonly SeatTickTelegramFailureShown[] = []): SeatTickSignalInput[] {
   /* A Telegram failure a landed wake showed is not raised again, also not to
      a successor seat after rotation, and is recorded on its round. */
@@ -1754,7 +1760,6 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
      had all succeeded (#1262). A signal that says production rolled back is one
      an orchestrator acts on, so it has to be about the deployment that actually
      happened last. */
-  const latest = sources.latestDeployment();
   const last = latest.state === "ok" ? latest.value : null;
   if (last && last.terminal && last.phase !== "succeeded") {
     found.push({ id: "deploy", label: `the last deployment ended ${last.phase}` });
@@ -3710,10 +3715,13 @@ async function gatherSeatTickInputWork(
      terminal because it is not in this project's slice would be the same claim
      made about the wrong pipeline. */
   const openPipelineIds = openSeatPipelineIds(hotLanes);
-  /* The projection writes stage, verdict and deploy events into the journal;
+  // Share the ledger read with the latest-deployment signal. Preparing the
+  // ledger ordering twice would scan deployment metadata twice per check.
+  const latest = sources.latestDeployment(undefined, !!sources.refreshLifecycle);
+  /* The projection writes stage, verdict, delivery and deploy events into the journal;
      nothing else runs it on a schedule, so the tick runs it before it reads. */
   try {
-    sources.refreshLifecycle?.(hotLanes);
+    sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
   } catch (error) {
     console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
   }
@@ -3776,7 +3784,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, latest, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,

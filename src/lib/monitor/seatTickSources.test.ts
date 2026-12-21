@@ -1063,6 +1063,66 @@ function deployment(over: { phase: string; terminal?: boolean }): ReturnType<Sea
   return { state: "ok", value: { phase: over.phase, terminal: over.terminal ?? true } } as never;
 }
 
+test("the tick journals a checkout outcome and a held delivery before reading events without MCP", async () => {
+  const { defaultSeatTickSources } = await import("./seatTickSources");
+  const { lifecycleEventId, readLifecycleJournal } = await import("@/lib/lifecycle/journal");
+  const { saveCheckoutDeployment } = await import("@/lib/selfUpdate/deployments");
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "tick-journal-"));
+  const registry = new AgentRegistry(path.join(dir, "registry.json"), () => false, undefined,
+    { sqliteMode: "sqlite", sqliteFilename: path.join(dir, "registry.sqlite") });
+  const at = new Date(NOW).toISOString();
+  const deploymentId = "checkout-tick";
+  const production = defaultSeatTickSources();
+  const ports = sources({ pipelines: [] });
+  const env = { ...process.env, LLV_STATE_DIR: dir, LLV_RUNTIME_JOURNAL: path.join(dir, "absent.sqlite") };
+  let reads = 0;
+  ports.latestDeployment = (_, recent) => {
+    reads++;
+    return production.latestDeployment(env, recent);
+  };
+  ports.refreshLifecycle = production.refreshLifecycle;
+  try {
+    await registry.prepareRecoveryIndexes();
+    const conversation = registry.ensureConversation("codex", path.join(dir, "recipient.jsonl"), null);
+    registry.setConversationMigration(conversation.id, {
+      intentId: "tick-migration", phase: "requested", targetId: "default", revision: 1, error: null, updatedAt: at,
+    });
+    const held = registry.holdDelivery(conversation.id, "pending", "tick-held");
+    expect(held.state).toBe("held");
+    setAgentRegistryForTests(registry);
+    const snapshot = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw Error("whole registry read"); });
+    const directory = path.join(dir, "self-update");
+    fs.mkdirSync(directory);
+    for (const id of [deploymentId, "checkout-next"]) {
+      saveCheckoutDeployment(directory, {
+        deploymentId: id, idempotencyKey: id, requestedRevision: "main", revision: "a".repeat(40),
+        phase: id === deploymentId ? "succeeded" : "admitted", terminal: id === deploymentId,
+        candidate: null, previous: null, mcpRuntime: { candidate: null, previous: null, publications: [], health: [] },
+        health: [], error: null, owner: { pid: 1, startIdentity: null }, createdAt: at, updatedAt: at, revisionNumber: 1,
+      });
+    }
+    const deploy = lifecycleEventId(`deployment:${deploymentId}:succeeded`);
+    const delivery = lifecycleEventId(`delivery:${held.id}:held`);
+    const observed: string[] = [];
+    ports.lifecycleJournal = () => {
+      const file = readLifecycleJournal();
+      observed.push(...file.events.map(event => event.id));
+      return file;
+    };
+    await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+    expect(reads).toBe(1);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(observed).toContain(deploy);
+    expect(observed).toContain(delivery);
+    const events = readLifecycleJournal().events;
+    expect(events.find(event => event.id === deploy)).toMatchObject({ type: "deploy_succeeded", at });
+    expect(events.find(event => event.id === delivery)).toMatchObject({ type: "delivery_held", conversationId: conversation.id });
+  } finally {
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
+
 test("the deployment signal reports the latest deployment, and stays silent when it succeeded", async () => {
   const healthy = await gather({ latestDeployment: deployment({ phase: "succeeded" }) });
   expect(healthy.signals).toEqual([]);

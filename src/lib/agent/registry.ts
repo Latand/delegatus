@@ -7598,6 +7598,19 @@ export class AgentRegistry {
       : project(this.readOnlySnapshot());
   }
 
+  /** Current holds plus recent outcomes, using the same normalized rows as
+      the registry snapshot without materializing the inventory on a tick. */
+  lifecycleDeliveries(): HeldDelivery[] {
+    const limit = 20;
+    return this.readKeyed(file => {
+      const held = registryCollectionPage(file, "heldDeliveries", "", limit, { field: "state", value: "held" });
+      const recent = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+        ? this.sqliteStore.recentDeliveryKeys(limit)
+        : Object.keys(file.heldDeliveries).slice(-limit);
+      return [...new Set([...held, ...recent])].map(key => clone(file.heldDeliveries[key]!));
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Ordered controller discovery, with predicates applied before payloads are
       decoded. Terminal delivery history stays available for keyed receipts. */
   migrationWorkPage<C extends "heldDeliveries" | "conversations" | "pendingSuccessorCleanups" | "migrationIntents">(
