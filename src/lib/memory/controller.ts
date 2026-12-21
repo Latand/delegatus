@@ -166,8 +166,6 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     const context = transcript ? memoryTurnContext(transcript, engine as "claude" | "codex", prompt, conversationId) : [];
     // Recall terms follow the research order within the bounded transcript view.
     const recallQuery = [prompt, ...context.slice().reverse().map(turn => turn.text)].join("\n");
-    const latestReply = context.findLast(turn => turn.role === "assistant");
-    if (latestReply) index.recordCitations(conversationId, latestReply.citationText ?? latestReply.text);
     let reserved = 0;
     const month = spendMonth(new Date());
     counted = true;

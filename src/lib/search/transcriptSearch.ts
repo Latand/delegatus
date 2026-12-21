@@ -398,6 +398,11 @@ function openWriterDatabase(): Database {
       );
     `);
     migrateSearchSchema(db);
+    // Coalesce changed journals for local outcome attribution. An older
+    // helper can acknowledge only the exact revision it inspected.
+    db.exec(`CREATE TABLE IF NOT EXISTS transcript_memory_pending (
+      revision INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL
+    )`);
     db.exec(`CREATE TABLE IF NOT EXISTS transcript_checkpoints (
       path TEXT PRIMARY KEY REFERENCES transcript_files(path) ON DELETE CASCADE,
       identity TEXT NOT NULL,
@@ -948,6 +953,7 @@ function removeTranscript(db: Database, pathname: string): void {
   db.query("DELETE FROM transcript_messages_fts WHERE rowid IN (SELECT id FROM transcript_messages WHERE transcript_path = ?)")
     .run(pathname);
   db.query("DELETE FROM transcript_messages WHERE transcript_path = ?").run(pathname);
+  db.query("DELETE FROM transcript_memory_pending WHERE path = ?").run(pathname);
   db.query("DELETE FROM transcript_files WHERE path = ?").run(pathname);
 }
 
@@ -1070,6 +1076,9 @@ export async function indexTranscriptSources(
           db.query("DELETE FROM transcript_messages WHERE transcript_path = ? AND message_index >= ?").run(source.path, messageIndex);
           db.query("UPDATE transcript_search_sequence SET last_id = ? WHERE singleton = 1").run(lastId);
           db.query("UPDATE transcript_files SET messages_count = ? WHERE path = ?").run(messageIndex, source.path);
+          if (file && (source.engine === "codex" || source.engine === "claude")) {
+            db.query("INSERT OR REPLACE INTO transcript_memory_pending(path) VALUES (?)").run(source.path);
+          }
           db.exec("COMMIT");
           messagesIndexed += messageIndex - startMessageIndex;
         });
@@ -1867,4 +1876,26 @@ export function searchTranscripts(options: TranscriptSearchOptions): TranscriptS
   } finally {
     steps.return(undefined as never);
   }
+}
+
+/** Called only in the leased memory helper, after source refresh. No read
+ * transaction spans journal parsing or a write to the memory ledger. */
+export function consumeMemoryJournals(visit: (file: string, engine: "claude" | "codex", size: number) => void) {
+  const filename = statePath("transcript-search.sqlite");
+  if (!fs.existsSync(filename)) return;
+  const Database = sqliteDatabase();
+  const db = observeSqlite(new Database(filename, { strict: true }), "transcript-search");
+  try {
+    db.exec("PRAGMA busy_timeout = 250");
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE name='transcript_memory_pending'").get()) return;
+    const pending = db.query<{ revision: number; path: string; engine: "claude" | "codex"; size: number }, []>(`
+      SELECT p.revision,p.path,f.engine,f.size FROM transcript_memory_pending p
+      JOIN transcript_files f ON f.path=p.path ORDER BY p.revision LIMIT 64`).all();
+    const deadline = performance.now() + 5000;
+    for (const row of pending) {
+      if (performance.now() > deadline) break;
+      visit(row.path, row.engine, row.size);
+      db.query("DELETE FROM transcript_memory_pending WHERE revision=? AND path=?").run(row.revision, row.path);
+    }
+  } finally { db.close(); }
 }

@@ -16,7 +16,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         || typeof roots.codexHome !== "string" || ![...roots.claudeHomes, ...roots.skillRoots].every(value => typeof value === "string")
         || Object.keys(roots).some(key => !["claudeHomes", "skillRoots", "codexHome"].includes(key)))) throw Error("invalid roots");
       const { refreshMemoryIndexLocally, memoryIndex } = await import("./memory/service");
-      try { process.stdout.write(JSON.stringify({ refresh: await refreshMemoryIndexLocally(roots) }) + "\n"); }
+      try {
+        const refresh = await refreshMemoryIndexLocally(roots);
+        if (!refresh.filesFailed) {
+          const { collectOutcomes } = await import("./memory/collectOutcomes");
+          collectOutcomes(memoryIndex());
+        }
+        process.stdout.write(JSON.stringify({ refresh }) + "\n");
+      }
       finally { memoryIndex().close(); }
       break;
     }

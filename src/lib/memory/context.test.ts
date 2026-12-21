@@ -71,7 +71,7 @@ for (const length of [100, 4200]) test(`citation accounting retains the tail of 
       fs.writeFileSync(filename, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "x".repeat(length) + suffix }] } }) + "\n");
       const context = memoryTurnContext(filename, "codex", "Continue");
       const reply = context.findLast(t => t.role === "assistant")!;
-      index.recordCitations("conversation-fixture", (reply as typeof reply & { citationText?: string }).citationText ?? reply.text);
+      index.recordTurn({ conversation: "conversation-fixture", request: "turn-fixture", engine: "codex", replies: [reply.citationText ?? reply.text] });
       if (suffix.includes("7-8")) expect(index.offers(entries[0].id)[0].outcome).toBe("cited");
       else expect(index.offers(entries[0].id)[0].outcome).toBeNull();
       expect(reply.text.length).toBeLessThanOrEqual(4000);
