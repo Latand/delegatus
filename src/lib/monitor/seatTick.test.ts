@@ -2453,6 +2453,38 @@ describe("a board that waits only on the operator", () => {
     expect(replayDay({ pipelines: [parked] })).toEqual([["interval"], ["stalled"]]);
   });
 
+  test("each parked decision attempt keeps a distinct agenda version when its lane also fulfills a persisted stall", () => {
+    const updatedAt = new Date(NOW - 2 * MINUTE).toISOString();
+    const pipeline = lane({ state: "inert", updatedAt,
+      stageActivity: { lifecycle: "stalled", reason: "host_alive_transcript_silent" } });
+    const before = stateWith({ lastWakeAt: new Date(NOW - 61 * MINUTE).toISOString(), stalledSeen: [pipeline.id] });
+    const firstInput = input({ pipelines: [pipeline], ownLanes: [ownLane({ settled: "needs_decision",
+      decisionAttempt: { stageId: "build", attempt: 1 }, updatedAt })], state: before });
+    const first = seatTickDecision(firstInput);
+    expect(reasonsOf(first.verdict)).toContain("own-lane-settled");
+    if (first.verdict.kind !== "wake") throw new Error("expected first decision attempt wake");
+    const firstItem = first.verdict.items.find(item => item.laneAnnouncement)!;
+    expect(firstItem.stallToken).toBeDefined();
+    const firstCommit = plan(first.verdict, "attempt-one", 0);
+    const landed = seatTickWakeCommit(first.state, firstCommit, NOW);
+
+    const secondInput = input({ now: NOW + MINUTE, pipelines: [pipeline], ownLanes: [ownLane({ settled: "needs_decision",
+      decisionAttempt: { stageId: "build", attempt: 2 }, updatedAt })], state: landed });
+    const second = seatTickDecision(secondInput);
+    expect(reasonsOf(second.verdict)).toContain("own-lane-settled");
+    if (second.verdict.kind !== "wake") throw new Error("expected replacement decision attempt wake");
+    const secondItem = second.verdict.items.find(item => item.laneAnnouncement)!;
+    expect(secondItem.stallToken).toBe(firstItem.stallToken);
+    expect(secondItem.laneAnnouncement).not.toBe(firstItem.laneAnnouncement);
+    expect(secondItem.itemVersion).toBe(firstItem.itemVersion);
+    expect(firstItem.creditVersions).toContain("decision:pipeline_a1:needs_decision:build:1");
+    expect(secondItem.creditVersions).toContain("decision:pipeline_a1:needs_decision:build:2");
+    const secondCommit = plan(second.verdict, "attempt-two", 0);
+    expect(secondCommit.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:2"]);
+    expect(secondCommit.reportedStalls).toEqual(firstCommit.reportedStalls);
+    expect(secondCommit.itemsShown).toContain("decision:pipeline_a1:needs_decision:build:2");
+  });
+
   test("a pull request waiting for the operator's merge word wakes the seat once", () => {
     expect(replayDay({ pullRequests: [pullRequest()] })).toEqual([["unmerged-pr"]]);
   });
@@ -2968,6 +3000,30 @@ describe("waits routed to the seat", () => {
     expect(decision.verdict.items[0]!.label).toContain(boardTask.id);
     expect(decision.verdict.taskPage?.rows ?? []).toEqual([]);
     expect(seatTickWakeCommitPlan(decision.verdict, { fingerprint: "quota-deploy", eventsThrough: 0 })).toBeTruthy();
+  });
+
+  test("a pause reminder keeps the parked decision visible before crediting its version", () => {
+    /* A pause with no resume condition is reminded once it is a day old. */
+    const since = new Date(NOW - 25 * 60 * MINUTE).toISOString();
+    const pipeline = lane({ state: "inert", updatedAt: since, pausedBy: "other", pausedAt: since,
+      pause: { reason: "awaiting operator" } });
+    const own = ownLane({ settled: "needs_decision", decisionAttempt: { stageId: "build", attempt: 2 }, updatedAt: since });
+    const decision = seatTickDecision(input({ pipelines: [pipeline], ownLanes: [own],
+      state: stateWith({ announcedLanes: ["pipeline_a1:needs_decision"], lastWakeAt: since }) }));
+    expect(reasonsOf(decision.verdict)).toContain("own-lane-settled");
+    expect(decision.verdict.kind).toBe("wake");
+    if (decision.verdict.kind !== "wake") return;
+    const item = decision.verdict.items.find(row => row.id === pipeline.id)!;
+    expect(item.reminderKind).toBe("pause");
+    expect(item.label).toContain("paused; reason: awaiting operator");
+    expect(item.label).toContain("lane you launched: parked on a decision");
+    expect(item.laneAnnouncement).toBe("pipeline_a1:needs_decision:build:2");
+    const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: "pause-decision", eventsThrough: 0 })!;
+    expect(commit.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:2"]);
+    expect(commit.acknowledgmentLines).toContainEqual(expect.objectContaining({
+      key: "lane:pipeline_a1:needs_decision:build:2",
+      line: expect.stringContaining("lane you launched: parked on a decision"),
+    }));
   });
 
   test("an ask wakes the seat on the next check, without waiting for the interval, and names the question and the way to answer", () => {

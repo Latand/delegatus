@@ -86,6 +86,7 @@ import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototy
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
 import { fireTasksChanged } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
+import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
@@ -3876,10 +3877,35 @@ const SPEND_CRITIC: Record<string, TaskSpendSummary> = {
     ]),
   ] },
 };
+const SPEND_PAIR: Record<string, TaskSpendSummary> = {};
+if (SPEND === "pair") {
+  const phone = innerWidth <= 440;
+  const keep = new Set(["t-search", phone ? "t-upload" : "t-interrupt"]);
+  tasks.splice(0, tasks.length, ...tasks.filter(t => keep.has(t.id)));
+  pipelines.splice(0, pipelines.length, ...pipelines.filter(p => p.taskIds.some(id => keep.has(id))));
+  for (const [id, engine, model, tokens, apiUsd] of [
+    ["t-search", "claude", "claude-opus-5-5", 18_000_000, 72],
+    [phone ? "t-upload" : "t-interrupt", "codex", "gpt-6.3-astra", 29_800_000, 238.4],
+  ] as const) {
+    if (id === "t-upload") Object.assign(uploadUi, { engine, model, fmt: "codex", root: "codex-sessions" });
+    SPEND_PAIR[id] = { providers: [criticProvider(engine, [], {
+      tokens, apiUsd, apiPricedTokens: tokens, models: [{ model, tokens, apiUsd, apiPricedTokens: tokens }],
+    })] };
+  }
+}
 function spendAnswer(ids: readonly string[]): { generatedAt: number; tasks: Record<string, TaskSpendSummary> } {
   const tasks: Record<string, TaskSpendSummary> = {};
   for (const id of ids) {
-    const summary = (SPEND === "critic" || SPEND === "criticguest" ? SPEND_CRITIC : SPEND_TASKS)[id];
+    const summary = (SPEND === "pair" ? SPEND_PAIR : SPEND === "critic" || SPEND === "criticguest" ? SPEND_CRITIC : SPEND_TASKS)[id];
+    if (summary && SPEND !== "pair") {
+      for (const p of summary.providers) {
+        const model = p.engine === "claude" ? "claude-opus-5-5" : "gpt-6.3-astra";
+        p.models = [
+          ...(p.apiPricedTokens ? [{ model, tokens: p.apiPricedTokens, apiUsd: p.apiUsd, apiPricedTokens: p.apiPricedTokens }] : []),
+          ...p.unpricedModels.map(name => ({ model: name, tokens: p.unpricedTokens, apiUsd: null, apiPricedTokens: 0 })),
+        ];
+      }
+    }
     if (summary) tasks[id] = SPEND === "guest" || SPEND === "criticguest" ? { providers: summary.providers.map((provider) => ({ ...provider, accounts: null })) } : summary;
   }
   return { generatedAt: Date.now(), tasks };
@@ -6413,6 +6439,15 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
 ) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
   <div className="bg-panel" style={{ width: diskDensity === "full" ? "100%" : 248, marginTop: "auto" }}>
     <ResourcesFooter density={diskDensity === "full" ? "full" : diskDensity === "detail" ? "detail" : "line"} />
+  </div>
+) : SPEND === "pair" && params.has("narrowPair") ? (
+  /* A narrow pointer preview exercises both interactive badges together.
+     Touch devices use the Viewer's passive faces and task screen below. */
+  <div className="kb gap-2 p-2" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", alignContent: "center" }}>
+    {tasks.map(item => <article key={item.id} className="card" data-kanban-card={`task:${item.id}`}>
+      <h3 className="title">{item.text.split("\n")[0]}</h3>
+      <div className="card-state"><TaskSpendMarks taskId={item.id} interactive /></div>
+    </article>)}
   </div>
 ) : SCENARIO === "task-queue-preview" ? queueTaskPreview : SCENARIO === "native-queue-proof" ? queueProofPreview : SCENARIO === "service-tier" || SCENARIO === "role-defaults" ? (
   SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>

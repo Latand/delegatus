@@ -60,6 +60,8 @@ export type StructuredControlResult =
   /** Provider recovery proved that admission changed before the command reached
       the runtime journal. The caller may refresh custody and retry safely. */
   | { status: 409; body: { ok: false; outcome: "failed"; code: "provider_recovery_admission_refused"; error: string } }
+  /** An interrupt bound to the turn its caller saw, when another turn runs now: nothing was sent. */
+  | { status: 409; body: { ok: false; outcome: "failed"; code: "stale-turn"; error: string } }
   /** Picking the account it runs on once a message engaged the pick (#1846): too late to take back here. */
   | { status: 409; body: { error: string; code: "switch-applying"; applying: string } }
   /** The calling process has no structured control channel at all (no
@@ -110,6 +112,10 @@ export interface StructuredControlRequest {
   actor?: AccountChoiceActor;
   /** Verified control authorship, separately from account-choice attribution. */
   controlOrigin?: import("./messageOrigin").MessageOrigin;
+  /** `interrupt` only: the turn the caller saw running. The interrupt is
+      refused when the conversation now runs another one, and the queue's own
+      stale-turn fence refuses it if the turn moves after admission. */
+  turnId?: string;
 }
 
 /** An account pick for this conversation that has not settled (#1846). */
@@ -664,6 +670,11 @@ export async function dispatchStructuredControl(
       }
     }
     const sessionKey = { engine: conversation.engine, sessionId: generation.id };
+    const runningTurn = checkpointControlFacts(entry?.structuredHost).turnId;
+    if (request.action === "interrupt" && request.turnId !== undefined && request.turnId !== runningTurn) {
+      return { status: 409, body: { ok: false, outcome: "failed", code: "stale-turn",
+        error: "the turn this interrupt was meant for is no longer running" } };
+    }
     const command: RuntimeOperationCommand = request.action === "kill"
       ? { kind: "kill", operationId, idempotencyKey: operationId, conversationId: conversation.id, sessionKey, pendingSendIds,
           ...(targets ? { targets } : {}),
@@ -698,7 +709,7 @@ export async function dispatchStructuredControl(
               operationId,
               idempotencyKey: operationId,
               conversationId: conversation.id,
-              turnId: checkpointControlFacts(entry?.structuredHost).turnId,
+              turnId: request.turnId ?? runningTurn,
             };
     dependencies.authorizeReconfigure?.();
     assertSwitchCurrent?.();

@@ -238,3 +238,63 @@ test("late answers cannot overwrite a newer check or move to another conversatio
     expect(container.textContent).toBe("unknown");
   } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
 });
+
+/* A missed read cannot revoke an arrival: an empty or failed batch is read
+   again at most twice, and neither it nor a batch without this message turns a
+   confirmed message back to unknown. */
+test("a confirmed message stays confirmed through failed, empty and unmatched reads, and an empty read is retried twice", async () => {
+  const { DELIVERY_PROGRESS_POLL_MS, useOperatorMessage } = await import("./useDeliveryProgress");
+  const originalInterval = globalThis.setInterval;
+  const originalTimeout = globalThis.setTimeout;
+  const originalFetch = globalThis.fetch;
+  const retries: Array<{ ms: number; run: () => void }> = [];
+  globalThis.setInterval = ((callback: () => void, ms: number) => originalInterval(callback, ms === DELIVERY_PROGRESS_POLL_MS ? 100_000 : ms)) as typeof setInterval;
+  globalThis.setTimeout = ((callback: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms && ms % DELIVERY_PROGRESS_POLL_MS === 0) {
+      retries.push({ ms, run: callback });
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalTimeout(callback, ms, ...rest);
+  }) as typeof setTimeout;
+  const requests: Array<(value: Response) => void> = [];
+  globalThis.fetch = Object.assign(() => new Promise<Response>(resolve => requests.push(resolve)), { preconnect() {} });
+  const ref = { conversationId: "conversation_kept", submissionId: "kept" };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Reading() {
+    const { delivery, check } = useOperatorMessage(ref.conversationId, ref.submissionId, "one");
+    return <button onClick={check}>{delivery.state}</button>;
+  }
+  const reply = (index: number, response: Response) => act(async () => requests[index]!(response));
+  try {
+    await act(async () => root.render(<Reading />));
+    await reply(0, Response.json({ operatorMessages: [{ ...ref, state: "confirmed", proof: "claude-echo" }] }));
+    expect(container.textContent).toBe("confirmed");
+
+    await act(async () => container.querySelector("button")!.click());
+    await reply(1, new Response(null, { status: 503 }));
+    expect(container.textContent).toBe("confirmed");
+    expect(retries.map(retry => retry.ms)).toEqual([DELIVERY_PROGRESS_POLL_MS]);
+    await act(async () => retries[0]!.run());
+    await reply(2, Response.json({ operatorMessages: [] }));
+    expect(container.textContent).toBe("confirmed");
+    expect(retries.map(retry => retry.ms)).toEqual([DELIVERY_PROGRESS_POLL_MS, 2 * DELIVERY_PROGRESS_POLL_MS]);
+    await act(async () => retries[1]!.run());
+    await reply(3, Response.json({ operatorMessages: [] }));
+    /* Two retries, then the read stops; the arrival stands. */
+    expect(requests).toHaveLength(4);
+    expect(retries).toHaveLength(2);
+    expect(container.textContent).toBe("confirmed");
+
+    /* A batch that answered other messages but not this one is no retraction either. */
+    await act(async () => container.querySelector("button")!.click());
+    await reply(4, Response.json({ operatorMessages: [{ ...ref, submissionId: "another", state: "unknown" }] }));
+    expect(retries).toHaveLength(2);
+    expect(container.textContent).toBe("confirmed");
+  } finally {
+    globalThis.setInterval = originalInterval;
+    globalThis.setTimeout = originalTimeout;
+    globalThis.fetch = originalFetch;
+    await act(async () => root.unmount());
+  }
+});
