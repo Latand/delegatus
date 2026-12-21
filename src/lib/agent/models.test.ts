@@ -24,8 +24,9 @@ import {
   normalizeClaudeLaunchModel,
   validateLaunchModel, listedModels, claudeSpawnTier, claudeTierDisplayName } from "./models";
 
-test("the model catalog exposes Opus 5.5 and GPT-6.1-Sol as launch defaults while retaining the catalogue", () => {
-  expect(ENGINE_MODELS.claude[0]).toEqual({ id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review" });
+test("the model catalog exposes Opus 5.6 and GPT-6.1-Sol as launch defaults while retaining the catalogue", () => {
+  expect(ENGINE_MODELS.claude[0]).toEqual({ id: "claude-opus-5-6", label: "Opus 5.6", shortLabel: "Opus 5.6", use: "review" });
+  expect(ENGINE_MODELS.claude[1]).toEqual({ id: "claude-sonnet-5-6", label: "Sonnet 5.6", shortLabel: "Sonnet 5.6", use: "implement" });
   expect(ENGINE_MODELS.codex).toEqual([
     { id: CODEX_GPT63_ASTRA_MODEL, label: "GPT-6.3-Astra", shortLabel: "6.3-Astra", use: "review" },
     { id: CODEX_GPT62_SOL_MODEL, label: "GPT-6.2-Sol", shortLabel: "6.2-Sol", use: "review" },
@@ -40,7 +41,7 @@ test("the model catalog exposes Opus 5.5 and GPT-6.1-Sol as launch defaults whil
     { id: CODEX_LUNA_MODEL, label: "GPT-5.6-Luna", shortLabel: "5.6-Luna", use: "general", retired: true },
   ]);
   expect(defaultModelFor("codex")).toBe(CODEX_GPT61_SOL_MODEL);
-  expect(defaultModelFor("claude")).toBe("opus");
+  expect(defaultModelFor("claude")).toBe("claude-opus-5-6");
 });
 
 test("GPT-6-Astra is launchable and takes image input, and Sol keeps both", () => {
@@ -157,9 +158,9 @@ test("the fable alias names the release the installed CLI runs, and Fable 5.2 la
   expect(normalizeClaudeLaunchModel("claude-fable-5-2")).toBe("fable");
   expect(claudeSpawnTier("claude-fable-5-2")).toBe("fable");
   // Fresh menus offer the pinned Fable 5.2 row; the alias and 5.1 are listed only while current.
-  expect(listedModels("claude").map((option) => option.id)).toEqual(["opus", "claude-fable-5-2", "sonnet", "claude-sonnet-5-5", "claude-haiku-5-5"]);
-  expect(listedModels("claude", "claude-fable-5-1").map((option) => option.id)).toEqual(["opus", "claude-fable-5-2", "claude-fable-5-1", "sonnet", "claude-sonnet-5-5", "claude-haiku-5-5"]);
-  expect(listedModels("claude", "fable").map((option) => option.id)).toEqual(["opus", "fable", "claude-fable-5-2", "sonnet", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+  expect(listedModels("claude").map((option) => option.id)).toEqual(["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-haiku-5-5"]);
+  expect(listedModels("claude", "claude-fable-5-1").map((option) => option.id)).toEqual(["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-fable-5-1", "claude-haiku-5-5"]);
+  expect(listedModels("claude", "fable").map((option) => option.id)).toEqual(["claude-opus-5-6", "claude-sonnet-5-6", "fable", "claude-fable-5-2", "claude-haiku-5-5"]);
 });
 
 test("unknown or unsafe Claude transcript model ids omit the launch override", () => {
@@ -203,10 +204,15 @@ test("the provider's own label names the row, and a codenamed bucket is never sh
 
 test("Claude Sonnet 5.5 is a pinned catalog row that launches and displays as Sonnet 5.5", () => {
   const ids = ENGINE_MODELS.claude.map((option) => option.id);
-  expect(ids).toEqual(["opus", "fable", "claude-fable-5-2", "claude-fable-5-1", "sonnet", "claude-sonnet-5-5", "haiku", "claude-haiku-5-5", "claude-haiku-4-5"]);
+  expect(ids).toEqual(["claude-opus-5-6", "claude-sonnet-5-6", "opus", "claude-opus-5-5", "fable", "claude-fable-5-2", "claude-fable-5-1", "sonnet", "claude-sonnet-5-5", "haiku", "claude-haiku-5-5", "claude-haiku-4-5"]);
+  /* Retired since Sonnet 5.6 shipped: saved pins keep launching and reading as 5.5. */
   expect(ENGINE_MODELS.claude.find((option) => option.id === "claude-sonnet-5-5")).toEqual({
-    id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement",
+    id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement", retired: true,
   });
+  expect(validateLaunchModel("claude", "claude-opus-5-6")).toEqual({ model: "claude-opus-5-6" });
+  expect(validateLaunchModel("claude", "claude-sonnet-5-6")).toEqual({ model: "claude-sonnet-5-6" });
+  expect(claudeSpawnTier("claude-sonnet-5-6")).toBe("sonnet");
+  expect(claudeSpawnTier("claude-opus-5-6")).toBe("opus");
   expect(validateLaunchModel("claude", "claude-sonnet-5-5")).toEqual({ model: "claude-sonnet-5-5" });
   expect(validateLaunchModel("claude", " claude-sonnet-5-5 ")).toEqual({ model: "claude-sonnet-5-5" });
   expect(modelDisplayName("claude", "claude-sonnet-5-5")).toBe("Sonnet 5.5");
@@ -221,7 +227,8 @@ test("claudeCatalogModelId keeps a pinned catalog id and folds every other id to
   expect(claudeCatalogModelId("claude-sonnet-5-5-20260928")).toBe("claude-sonnet-5-5");
   expect(claudeCatalogModelId("sonnet")).toBe("sonnet");
   expect(claudeCatalogModelId("claude-sonnet-5")).toBe("sonnet");
-  expect(claudeCatalogModelId("claude-opus-5-5")).toBe("opus");
+  expect(claudeCatalogModelId("claude-opus-5-5")).toBe("claude-opus-5-5");
+  expect(claudeCatalogModelId("claude-opus-5-6-20261221")).toBe("claude-opus-5-6");
   expect(claudeCatalogModelId("gpt-5.6-sol")).toBeNull();
   expect(claudeCatalogModelId(null)).toBeNull();
   expect(claudeCatalogModelId(undefined)).toBeNull();
@@ -262,7 +269,7 @@ test("Haiku 5.5 is listed once while the CLI alias stays a valid launch id", () 
 test("fresh menus offer only the current Codex choices and one Haiku 5.5 row", () => {
   expect(listedModels("codex").map((option) => option.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
   expect(listedModels("codex", "").map((option) => option.id)).toEqual(listedModels("codex").map((option) => option.id));
-  expect(listedModels("claude").map((option) => option.id)).toEqual(["opus", "claude-fable-5-2", "sonnet", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+  expect(listedModels("claude").map((option) => option.id)).toEqual(["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-haiku-5-5"]);
   // Every offered row launches and carries the effort ladder the backend admitted.
   for (const engine of ["claude", "codex"] as const) {
     for (const option of listedModels(engine)) expect(validateLaunchModel(engine, option.id)).toEqual({ model: option.id });
