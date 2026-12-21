@@ -11,6 +11,8 @@ export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" 
   reviewer?: { flowId: string; round: number | null };
   claimEpoch: number | null;
   turnRef: string | null;
+  /** The lane was already awaiting intervention when the census was taken. */
+  parkedAtCut?: true;
   /** An idle predecessor can still produce a startup cut, e.g. for background work. */
   watching: boolean;
 };

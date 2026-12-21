@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { captureProcessIdentity } from "@/lib/processIdentity";
 import { compactDeployment } from "@/lib/mcp/compactAnswers";
 import { viewerDeploymentSummary } from "@/lib/runtime/contracts";
 import { structuredRestartFixture } from "@/lib/runtime/startupRecipient.fixture";
@@ -40,7 +41,9 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
   mkdirSync(dir);
   const deliveries = new Set<string>();
   const stages: Pipeline[] = [];
+  const registry = { current: null as ReturnType<typeof structuredRestartFixture>["registry"] | null };
   const evidence = checkoutWorkEvidence({
+    hostEntry: key => registry.current?.hostEntry(key) ?? null,
     hosts: () => structuredClone(hosts), pipelines: () => stages,
     pipeline: id => stages.find(row => row.id === id) ?? null,
     cuts: conversation => recipientInterruptionEvidence(cuts, [conversation]).records,
@@ -81,7 +84,7 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
     expect(successor.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId, error } }, true, clock.now))
       .toBe(rollback ? "failed" : "done");
   };
-  const record = (n: number, patch: { claimEpoch?: number; answeredBy?: string; stage?: CutIdentity["stage"]; boundary?: string } = {}) => {
+  const record = (n: number, patch: { hostKey?: string; claimEpoch?: number; answeredBy?: string; stage?: CutIdentity["stage"]; boundary?: string } = {}) => {
     const item = host(n);
     return interruptionObligationStore(cuts).record({
       engine: "codex", conversationId: `conversation_worker_${n}`, path: join(root, `host-${n}.jsonl`),
@@ -90,7 +93,7 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
       reason: "viewer-restart", recordedAt: iso(clock.now), ...patch,
     }).obligation;
   };
-  return { hosts, clock, root, dir, cuts, dispatch, record, evidence, writer, reader, status, inventory, deploy, stages,
+  return { registry, hosts, clock, root, dir, cuts, dispatch, record, evidence, writer, reader, status, inventory, deploy, stages,
     deliver: (conversation: string, key: string) => deliveries.add(JSON.stringify([conversation, key])) };
 }
 
@@ -110,6 +113,82 @@ test("a native switch with no interrupted turns carries an empty inventory throu
 function stageHost(n: number, pipelineId: string, stageId: string, attempt: number | null): CutIdentity {
   return { ...host(n), stage: { pipelineId, stageId, attempt }, owner: "pipeline controller", watching: true };
 }
+
+test.each(["paused", "needs_decision", "lost", "cut", "new decision"] as const)(
+  "a successor checks parked stage custody before settling the report (%s)", async scenario => {
+    const item = stageHost(1, "lane", "build", 1);
+    const f = fixture([item]);
+    const { registry, sessionId } = structuredRestartFixture(f.root, "codex");
+    try {
+      f.registry.current = registry;
+      item.hostKey = `codex:${sessionId}`;
+      item.process = captureProcessIdentity(process.pid);
+      const before = registry.hostEntry(item.hostKey)!;
+      registry.upsert({ ...before, status: "idle", claimEpoch: 6, structuredHost: { ...before.structuredHost!,
+        endpoint: `codex-unix:${join(f.root, "rpc.sock")}`, writerClaimEpoch: 6, process: scenario === "lost"
+          ? { ...item.process, startIdentity: "different" } : item.process } });
+      const lane = { id: "lane", state: scenario === "new decision" ? "running" : scenario === "paused" ? "paused" : "needs_decision",
+        runs: [{ stageId: "build", attempts: [{ n: 1, state: scenario === "new decision" ? "running" : "needs_decision",
+          conversationId: item.conversationId }] }] } as Pipeline;
+      f.stages.push(lane);
+      const id = "checkout-parked";
+      f.deploy(id);
+      lane.state = "needs_decision";
+      lane.runs[0].attempts[0].state = "needs_decision";
+      if (scenario === "cut") {
+        f.record(1, { stage: item.stage, hostKey: item.hostKey });
+      }
+      await initializeRecipientInterruptionIndex(f.cuts);
+      if (scenario !== "new decision" && scenario !== "cut") {
+        expect(f.evidence.read(f.inventory(id).rows[0], start, Infinity, false).state).toBeUndefined();
+      }
+      const observer = f.reader({ ...f.evidence, read: (row, at, next) => f.evidence.read(row, at, next, true) });
+      observer.start();
+      await observer.sample();
+      const survived = scenario === "paused" || scenario === "needs_decision";
+      expect(f.inventory(id).rows[0].state).toBe(survived ? "not_interrupted" : "given_up");
+      expect(f.status(id).protectedWork).toMatchObject(survived
+        ? { state: "recovered", givenUp: 0, owed: 0, recovered: 0, items: [] }
+        : { state: "needs_decision", givenUp: 1 });
+    } finally { registry.close(); }
+  },
+);
+
+test.each(["turn", "wakeup"])("a fresh %s recovers a restored stage without a delivery receipt", async evidence => {
+  const item = stageHost(1, "lane", "visual", 1);
+  const f = fixture([item]);
+  const { registry, sessionId } = structuredRestartFixture(f.root, "claude");
+  try {
+    f.registry.current = registry;
+    item.hostKey = `claude:${sessionId}`;
+    f.stages.push({ id: "lane", state: "running", cursor: { stageId: "visual" },
+      runs: [{ stageId: "visual", attempts: [{ n: 1, state: "running", conversationId: item.conversationId }] }] } as Pipeline);
+    const id = "checkout-wait";
+    f.deploy(id);
+    f.stages[0].runs[0].attempts[0].restoreContinuation = { cutAt: iso(start), conversationId: item.conversationId!,
+      transcriptPath: "visual", count: 1, promptBoundary: 1, requestedAt: iso(start), deadline: iso(start + 180000),
+      clientMessageId: "restore-visual" };
+    f.clock.now += 181000;
+    const before = registry.hostEntry(item.hostKey)!;
+    const turn = (started: number) => registry.upsert({ ...before, status: "live", claimEpoch: 6,
+      structuredHost: { ...before.structuredHost!, writerClaimEpoch: 6, process: captureProcessIdentity(process.pid),
+        activeTurnRef: "waiting", agentStateTurnStartedAt: started } });
+    turn(start);
+    const observer = f.reader();
+    observer.start();
+    await observer.sample();
+    expect(f.status(id).protectedWork).toMatchObject({ state: "observing", owed: 1 });
+    if (evidence === "turn") turn(start + 1);
+    else {
+      f.stages[0].runs[0].attempts[0].backgroundWait = {
+        openedAt: iso(f.clock.now), since: iso(f.clock.now), until: iso(f.clock.now + 180000),
+        silentSince: start + 1, tasks: [{ id: "scheduled", kind: "wakeup" }],
+      };
+    }
+    await observer.sample();
+    expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", recovered: 1, owed: 0, givenUp: 0 });
+  } finally { registry.close(); }
+});
 
 test("the inventory drops completed and closed lanes, including archived stage hosts", () => {
   const hosts = [stageHost(1, "done", "build", 1), stageHost(2, "closed", "fix", 2)];

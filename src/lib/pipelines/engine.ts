@@ -8594,11 +8594,19 @@ async function continueRestoredClaudeStage(
   const active = await ports.conversationAgentActive(conversationId);
   if (!current()) return true;
   if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
-  // A real running turn keeps working. Idle/dead runtime evidence also covers
-  // the busy transcript Claude leaves after its synthetic no-response record.
-  if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
+  // A queued continuation can itself be waiting behind the active turn or
+  // a pending question. Use the same runtime fence as continuationAllowed.
+  if (active === true && !interrupted) return true;
   if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)) return true;
   if (unixMs(ports.now()) >= unixMs(recovery.deadline)) {
+    // A scheduled wakeup leaves the runtime idle between turns. Only work
+    // started after this cut can belong to the restored host.
+    if (active !== false && interrupted !== "dead" && interrupted !== "stalled"
+      && liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(ports.now())).some(task => task.startedAt > unixMs(recovery.cutAt))) {
+      const host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
+      if (!current() || durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
+      if (host?.state === "alive" && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return true;
+    }
     if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore("no stage report arrived after the restart");
     recovery.count += 1;

@@ -1,6 +1,6 @@
-import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
+import { processIdentityStatus, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
-import { agentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
@@ -22,7 +22,7 @@ type EvidencePorts = {
   delivered(conversation: string, key: string): boolean;
   recognitionComplete(hostKey: string): boolean;
   completed?(row: Readonly<WorkRow>): boolean;
-  retained?(row: Readonly<WorkRow>): boolean;
+  hostEntry?(key: string): AgentRegistryEntry | null;
 };
 
 const durable: EvidencePorts = {
@@ -41,17 +41,26 @@ const durable: EvidencePorts = {
     return record.state === "read" && record.turn?.turnId === row.turnRef
       && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
   },
-  retained: row => {
-    if (!row.hostKey || !row.process || row.claimEpoch === null) return false;
-    const entry = agentRegistry().hostEntry(row.hostKey);
-    const host = entry?.structuredHost;
-    return !!entry && !!host?.process?.startIdentity && host.kind === "codex-app-server"
-      && (entry.status === "live" || entry.status === "idle") && codexSocketPath(host.endpoint) !== null
-      && entry.claimEpoch > row.claimEpoch && host.writerClaimEpoch === entry.claimEpoch
-      && sameRecordedProcessIdentity(host.process, row.process);
-  },
+  hostEntry: key => agentRegistry().hostEntry(key),
   recognitionComplete: key => structuredStartupAxis() === "ready" && !restartCutEvidenceUnresolved(key),
 };
+
+function successorHost(ports: EvidencePorts, row: Readonly<WorkRow>) {
+  if (!row.hostKey || row.claimEpoch === null) return null;
+  const entry = ports.hostEntry?.(row.hostKey);
+  const host = entry?.structuredHost;
+  if (!entry || !host || entry.claimEpoch <= row.claimEpoch || host.writerClaimEpoch !== entry.claimEpoch
+    || (entry.status !== "live" && entry.status !== "idle")) return null;
+  return host;
+}
+
+function retained(ports: EvidencePorts, row: Readonly<WorkRow>) {
+  if (!row.process) return false;
+  const host = successorHost(ports, row);
+  return !!host?.process?.startIdentity && host.kind === "codex-app-server"
+    && codexSocketPath(host.endpoint) !== null && sameRecordedProcessIdentity(host.process, row.process)
+    && (!row.parkedAtCut || processIdentityStatus(host.process) === "alive");
+}
 
 function staleStageHost(host: CutIdentity, lane: Pipeline | null): boolean {
   if (!lane || !host.stage) return false;
@@ -79,7 +88,10 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
       if (!host.stage) return true;
       const id = host.stage.pipelineId;
       try {
-        return !staleStageHost(host, lanes.get(id) ?? ports.pipeline(id));
+        const lane = lanes.get(id) ?? ports.pipeline(id);
+        if (staleStageHost(host, lane)) return false;
+        if (lane?.state === "paused" || lane?.state === "needs_decision") host.parkedAtCut = true;
+        return true;
       } catch {
         errors.add("Stage cut inventory is unreadable");
         return true;
@@ -112,6 +124,8 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
 const recovered = (reason: string) => ({ state: "recovered" as const, reason, watching: false });
 const givenUp = (reason: string) => ({ state: "given_up" as const, reason, watching: false });
 
+const decision = givenUp("The stage controller requires an operator decision");
+
 function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number): WorkObservation | null {
   const stage = row.stage!;
   const lane = ports.pipeline(stage.pipelineId);
@@ -139,15 +153,31 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
     if (inWindow(at) && delivered(attempt, resume?.clientMessageId)) return recovered("The stage continuation was delivered");
   }
+  const restore = attempt.restoreContinuation;
+  if (attempt.state === "running" && restore && restore.conversationId === row.conversationId && inWindow(restore.cutAt)) {
+    const host = successorHost(ports, row);
+    const resumed = host?.agentStateTurnStartedAt;
+    const waiting = attempt.backgroundWait;
+    const freshWait = waiting && inWindow(waiting.since) && Date.parse(waiting.since) > Date.parse(restore.cutAt)
+      && (waiting.silentSince ?? 0) > Date.parse(restore.cutAt) && waiting.tasks.length > 0;
+    const freshTurn = host?.activeTurnRef && host.activeTurnRef !== row.turnRef
+      && resumed != null && resumed > Date.parse(restore.cutAt) && resumed < next;
+    if ((freshTurn || freshWait) && host?.kind === "claude-broker" && host.process && processIdentityStatus(host.process) === "alive") {
+      return recovered("The restored stage resumed work on a live host");
+    }
+  }
   if (link && inWindow(link.requestedAt) && lane?.state !== "closed") return { watching: false, reason: "Awaiting the stage controller's replacement" };
   if (attempt.state === "failed" || attempt.state === "skipped") return givenUp(`The interrupted attempt was ${attempt.state} without a report`);
-  if (lane?.state === "closed" || attempt.state === "needs_decision") return givenUp("The stage controller requires an operator decision");
+  if (lane?.state === "closed" || attempt.state === "needs_decision") return decision;
   return null;
 }
 
 function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number, successor: boolean): WorkObservation {
   const stage = row.stage && stageOutcome(ports, row, cutAt, next);
-  if (stage?.state) return stage;
+  // The predecessor can sample before ownership transfers. A decision that
+  // predates the cut must stay observable until the successor checks custody.
+  const parked = row.parkedAtCut && row.stage && !row.obligationId;
+  if (stage?.state && !(parked && stage === decision)) return stage;
   if (row.reviewer && row.reviewer.round !== null) {
     const round = ports.flow?.(row.reviewer.flowId)?.rounds.find(candidate => candidate.n === row.reviewer!.round);
     if (round?.verdict && round.reviewedAt && Date.parse(round.reviewedAt) >= cutAt && Date.parse(round.reviewedAt) < next) {
@@ -175,7 +205,12 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   }
   if (matching.length > 1) return { watching: false, reason: "Multiple interruption records match this predecessor" };
   const cut = matching[0];
-  if (!cut && successor && ports.retained?.(row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
+  if (!cut && parked && (!successor || !row.hostKey || !ports.recognitionComplete(row.hostKey))) {
+    return { reason: "Awaiting startup recognition of the parked stage" };
+  }
+  if (!cut && !row.obligationId && successor && retained(ports, row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
+  if (parked && !cut) return stage ?? { reason: "The parked stage host has not been retained" };
+  if (stage?.state) return stage;
   if (!cut && !row.obligationId && !row.stage && (row.completedAtHandoff
     || successor && row.hostKey && ports.recognitionComplete(row.hostKey) && ports.completed?.(row))) {
     return { state: "not_interrupted", reason: "The captured turn completed before release" };
