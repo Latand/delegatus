@@ -281,7 +281,9 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
     }),
     ...(graphEdits?.length ? { graphEdits: [graphEdits.at(-1)!] } : {}),
     ...(decisionAnswers ? { decisionAnswers: decisionAnswers.map(answer => ({ ...answer, question: clipText(answer.question), answer: clipText(answer.answer) })) } : {}),
-    ...(stageReports ? { stageReports: [...latestReports.values()].map(entry => ({ ...entry, summary: clipNullable(entry.summary) ?? null })) } : {}),
+    ...(stageReports ? { stageReports: [...latestReports.values()].map(entry => ({ ...entry,
+      /* A question the lane waits on is asked in its own form, whole (`laneQuestion.ts`). */
+      summary: (pipeline.state === "needs_decision" && entry.status === "needs_decision" ? entry.summary : clipNullable(entry.summary)) ?? null })) } : {}),
     ...(projectedDelivery !== undefined ? { delivery: projectedDelivery } : {}),
     ...(spec !== undefined && !terminal ? { spec } : {}),
     ...(boardRevision ? { boardRevision } : {}),

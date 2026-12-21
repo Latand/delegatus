@@ -4,6 +4,8 @@ import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
 import { KANBAN_STATUSES, buildKanbanModel, type KanbanModel } from "@/components/kanban/kanbanModel";
 import { stageIdentity } from "@/components/kanban/stageIdentity";
 import { taskChronology } from "@/components/kanban/taskChronologyModel";
+import { conversationTaskId, conversationTaskIndex } from "@/components/feed/fileGrant";
+import { laneAnswerDelivery, laneQuestion } from "@/components/pipelines/laneQuestion";
 import { pipelineLinkedTasks, stageAccess, stageAgentRowModel, stageOverrideBody } from "@/components/pipelines/pipelineModel";
 import type { SchemeLayout } from "@/components/scheme/layout";
 import { buildTaskBands } from "@/components/scheme/taskBands";
@@ -466,4 +468,45 @@ test("the attempt a lane stands stopped on keeps its whole diagnostic: the chron
   // A lane that stands on no stop keeps no long diagnostic.
   const running = lane("moving", "running", ["open"], { runs: [{ stageId: "build", attempts: [failed(1, diagnostic)] }] } as unknown as Partial<Pipeline>);
   expect(boardSummary(input({ pipelines: [running] })).pipelines[0]!.runs[0]!.attempts[0]!.error).toBe(clipText(diagnostic));
+});
+
+test("a lane's question reads whole from the summary, whichever record holds its words", () => {
+  const asking = (id: string, extra: Record<string, unknown>, summary: string | null) => {
+    const asked = attempt(1, "needs_decision", { verdict: { status: "needs_decision", findings: [] }, output: null, ...extra });
+    const base = lane(id, "needs_decision", ["open"], { cursor: { stageId: "review", input: LONG, state: "needs_decision", activatedBy: null } } as never);
+    return { ...base, runs: [base.runs[0]!, { stageId: "review", attempts: [asked] }],
+      stageReports: [{ seq: 1, at: iso(NOW_MS - DAY), actor: { kind: "operator" }, stageId: "review", attempt: 1, status: "needs_decision", findings: 0, replaces: null, summary }] } as unknown as Pipeline;
+  };
+  /* The attempt's own report holds the question; an attempt that lost it leaves the lane's journal entry. */
+  const lanes = [asking("reported", {}, "A shorter line"), asking("journalled", { report: null }, LONG)];
+  const projected = boardSummary(input({ pipelines: lanes })).pipelines;
+  for (const [index, full] of lanes.entries()) {
+    expect(laneQuestion(full)!.text).toBe(LONG.trim());
+    expect(laneQuestion(projected[index]!)).toEqual({ ...laneQuestion(full)!, stage: projected[index]!.stages[1]! });
+  }
+  /* The same entry on a lane that moved on is history and stays clipped. */
+  const [moved] = boardSummary(input({ pipelines: [{ ...lanes[1]!, state: "running" } as Pipeline] })).pipelines;
+  expect(moved!.stageReports![0]!.summary!.length).toBe(BOARD_TEXT_CLIP);
+});
+
+test("an accepted answer waiting for its launch reads the same from the summary", () => {
+  const base = lane("answered", "running", ["open"]);
+  const continuation = attempt(2, "pending", { decisionAnswerId: "answer-answered", conversationId: null, agentPath: null, launchId: null });
+  const full = { ...base, runs: [base.runs[0]!, { stageId: "review", attempts: [attempt(1, "needs_decision"), continuation] }] } as unknown as Pipeline;
+  const [projected] = boardSummary(input({ pipelines: [full] })).pipelines;
+  expect(laneAnswerDelivery(full)!.state).toBe("waiting");
+  expect(laneAnswerDelivery(projected!)).toMatchObject({ state: "waiting", answer: { clientRequestId: "answer-answered", stageId: "review" }, stage: { id: "review" } });
+});
+
+test("every conversation in the feed keeps the task its files are read for", () => {
+  /* A second old task holds a loaded conversation, and its other rows are pruned. */
+  const holder = task("holder", "done", [...manyRows, row("loaded", { path: files[4]!.path, conversationId: files[4]!.conversationId })]);
+  const all = input({ tasks: [...tasks, holder] });
+  const summary = boardSummary(all);
+  const full = conversationTaskIndex(all.tasks, all.pipelines);
+  const kept = conversationTaskIndex(summary.tasks, summary.pipelines);
+  expect(files.map(entry => conversationTaskId(kept, entry))).toEqual(files.map(entry => conversationTaskId(full, entry)));
+  expect(conversationTaskId(kept, files[4]!)).toBe("holder");
+  /* A lane's stage conversations stand under the lane's task, also when that task is left out. */
+  for (const run of pipelines[2]!.runs) for (const entry of run.attempts) expect(kept.get(entry.conversationId!)).toBe(full.get(entry.conversationId!)!);
 });
