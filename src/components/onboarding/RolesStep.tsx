@@ -10,7 +10,7 @@ import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
 import { AntigravityConfirm, roleWriteRefusal } from "./AntigravityConfirm";
 import {
-  antigravityMoves, configOf, ENGINE_NAME, engineAbsent, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
+  antigravityMoves, catalogRow, configOf, ENGINE_NAME, engineAbsent, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
   type EngineStatus, type MappingCatalogItem, type MoveReceipt, type RoleMove, type RowKey,
 } from "./AgentMappingTable";
 
@@ -83,7 +83,8 @@ export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record
   const signedIn = ENGINE_ORDER.filter((engine) => statuses[engine].connected);
   const unknown = ENGINE_ORDER.filter((engine) => statuses[engine].unknown);
   const any = signedIn.length > 0;
-  const view = (row: RowKey): RoleRowView | null => {
+  const view = (key: RowKey): RoleRowView | null => {
+    const row = catalogRow(roles, key);
     const stored = configOf(roles, row);
     if (!stored) return null;
     const shipped = shippedOf(roles, row);

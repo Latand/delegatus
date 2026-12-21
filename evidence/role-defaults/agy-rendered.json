@@ -140,43 +140,43 @@
       "locale": "en",
       "width": 700,
       "selected": "GPT-OSS 120B (Medium)",
-      "selectWidth": 626,
+      "selectWidth": 192,
       "labels": [
         {
           "label": "Gemini 4 Neon",
-          "room": 504
+          "room": 70
         },
         {
           "label": "Gemini 4 Argon",
-          "room": 498.7
+          "room": 64.7
         },
         {
           "label": "Gemini 4 Hydrogen",
-          "room": 478
+          "room": 44
         },
         {
           "label": "Gemini 3.8 Flash",
-          "room": 492.6
+          "room": 58.6
         },
         {
           "label": "Claude Opus 5.5",
-          "room": 494
+          "room": 60
         },
         {
           "label": "Claude Sonnet 5.5",
-          "room": 484
+          "room": 50
         },
         {
           "label": "GPT-OSS 120B (Medium)",
-          "room": 446
+          "room": 12
         },
         {
           "label": "Orchestrator (Neon)",
-          "room": 474
+          "room": 40
         },
         {
           "label": "Orchestrator (Argon)",
-          "room": 468.7
+          "room": 34.7
         }
       ],
       "pageErrors": []
@@ -320,43 +320,43 @@
       "locale": "uk",
       "width": 700,
       "selected": "GPT-OSS 120B (Medium)",
-      "selectWidth": 626,
+      "selectWidth": 192,
       "labels": [
         {
           "label": "Gemini 4 Neon",
-          "room": 504
+          "room": 70
         },
         {
           "label": "Gemini 4 Argon",
-          "room": 498.7
+          "room": 64.7
         },
         {
           "label": "Gemini 4 Hydrogen",
-          "room": 478
+          "room": 44
         },
         {
           "label": "Gemini 3.8 Flash",
-          "room": 492.6
+          "room": 58.6
         },
         {
           "label": "Claude Opus 5.5",
-          "room": 494
+          "room": 60
         },
         {
           "label": "Claude Sonnet 5.5",
-          "room": 484
+          "room": 50
         },
         {
           "label": "GPT-OSS 120B (Medium)",
-          "room": 446
+          "room": 12
         },
         {
           "label": "Orchestrator (Neon)",
-          "room": 474
+          "room": 40
         },
         {
           "label": "Orchestrator (Argon)",
-          "room": 468.7
+          "room": 34.7
         }
       ],
       "pageErrors": []
