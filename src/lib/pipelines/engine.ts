@@ -471,7 +471,7 @@ export interface PipelinePorts {
   /** Stops a settled earlier stage agent whose recorded processes still run in
       the worktree a new attempt is waiting for, by those recorded identities
       only. `deferred` while its host is in a turn. */
-  stopSettledStageWriter?(target: PipelineStageHostRef, operationId: string): Promise<PipelineStageStopResult>;
+  stopSettledStageWriter?(target: PipelineStageHostRef, operationId: string, guard?: StageStopProbes["observationGuard"]): Promise<PipelineStageStopResult>;
   /** Monotonic milliseconds, kept apart from `now()` so a teardown budget can be
       bounded independently of the ISO timestamps written to the record. */
   monotonicNow(): number;
@@ -1789,7 +1789,11 @@ export async function stopSettledPipelineStageWriter(
     if (busy()) return { outcome: "deferred" };
     let turnBegan = false;
     const guard = (): { status: 409; error: string } | null => {
-      if (!busy()) return null;
+      if (probes.observationGuard && (!target.launchId || !probe.launchMatches(target.launchId)
+        || target.agentPath !== probe.transcriptPath)) {
+        return { status: 409, error: "the stage writer changed before its stop" };
+      }
+      if (!busy()) return probes.observationGuard?.() ?? null;
       turnBegan = true;
       return { status: 409, error: "the stage host began a turn before its stop" };
     };
@@ -2759,9 +2763,9 @@ export function defaultPipelinePorts(
       return changed && stopped.outcome === "failed" ? null : stopped;
     },
     stopStagePane: async () => ({ outcome: "not-running" }),
-    stopSettledStageWriter: (target, operationId) => withViewerOperation("pipelines.prior-writer-stop", () =>
+    stopSettledStageWriter: (target, operationId, observationGuard) => withViewerOperation("pipelines.prior-writer-stop", () =>
       performanceSpans.wait("pipeline.prior-writer-stop", () =>
-        stopSettledPipelineStageWriter(target, { operationId, termination: dependencies.termination }))),
+        stopSettledPipelineStageWriter(target, { operationId, observationGuard, termination: dependencies.termination }))),
     stageHostTreeStillRunning: (conversationIds) => {
       const current = registry.readOnlySnapshot();
       for (const id of conversationIds) {
@@ -19675,11 +19679,17 @@ async function applyPipelinePatch(
       /* Settlement is authoritative for launch admission, including retained
          recovery receipts. Keep native execution and writer checks independent
          of the launch ledger so a stale receipt cannot veto a settled stage. */
-      const completedRetry = settledAttempt && stage?.kind === "run" && attempt?.state === "failed" && !attempt.paneId && !attempt.cloud && !attempt.historical
+      const settledWriter = settledAttempt && stage?.kind === "run" && attempt?.state === "failed" && !attempt.paneId && !attempt.cloud && !attempt.historical
         && !!attempt.completedAt && attempt.verdict?.status === "fail" && (!attempt.report || attempt.report.verdict.status === "fail")
         && !!attempt.agentPath && !!attempt.conversationId && attempt.launchId === retryLaunchId
-        && ports.spawnReceipt(retryLaunchId!)?.state === "path-pending";
-      const completedRetryFence = completedRetry ? remoteActionFence(pipeline) : null;
+        && !!retryLaunchId;
+      const completedRetryFence = settledWriter ? remoteActionFence(pipeline) : null;
+      const pendingPath = settledWriter && ports.spawnReceipt(retryLaunchId!)?.state === "path-pending";
+      // Ordinary settled failures with no resident writer retain their
+      // existing retry path, even if the transcript has since been retired.
+      const residentWriter = settledWriter && !pendingPath && !providerError && !restoreRetry
+        && (await ports.conversationHostProcess?.(attempt.conversationId!))?.state === "alive";
+      const completedRetry = pendingPath || residentWriter;
       let completedEvidence: StageTurnEvidence | null = null;
       const completedTurnFinished = (evidence: StageTurnEvidence | null): boolean => {
         if (attempt!.report) return reportTurnFinished(attempt!, evidence);
@@ -19693,6 +19703,8 @@ async function applyPipelinePatch(
         assertAuthority?.();
         const ownerError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
         if (remoteActionFence(pipeline) !== completedRetryFence || ownerError
+          || residentWriter && (ports.pathForConversation(attempt!.conversationId!) !== attempt!.agentPath
+            || ports.conversationIdForPath(attempt!.agentPath!) !== attempt!.conversationId)
           || !ports.sourcePathAllowed(attempt!.agentPath!) || pipelineSurvivorRefusal(pipeline)
           || ports.conversationDeliveryOutstanding?.(attempt!.conversationId!) !== false) {
           return { error: ownerError || "the completed attempt's retry ownership or delivery evidence changed; retry was cancelled", status: 409 };
@@ -19857,7 +19869,10 @@ async function applyPipelinePatch(
         // both withdraw on newer work. An unknown stop grants no retry.
         const stopped = await ports.stopSettledStageWriter?.({ stageId: stage.id, attempt: attempt.n,
           launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: null },
-        `pipeline_retry_${pipeline.id}_${stage.id}_${attempt.n}`);
+        `pipeline_retry_${pipeline.id}_${stage.id}_${attempt.n}`, residentWriter ? () => {
+          const refusal = completedRetryRefusal();
+          return refusal ? { status: 409, error: refusal.error! } : null;
+        } : undefined);
         const changed = completedRetryRefusal(false);
         if (changed) return changed;
         if (stopped?.outcome === "unresolved") {
@@ -19910,6 +19925,14 @@ async function applyPipelinePatch(
         if (restoreRetry) {
           const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
           if (refusal) return refusal;
+        }
+        if (residentWriter) {
+          const host = await ports.conversationHostProcess?.(attempt!.conversationId!);
+          const changed = completedRetryRefusal();
+          if (changed) return changed;
+          if (host?.state !== "gone" || ports.stageHostTreeStillRunning?.([attempt!.conversationId!])) {
+            return { error: "the failed attempt still has a live or unverified stage host; retry was cancelled", status: 409 };
+          }
         }
         assertAuthority?.();
         if (attempt && (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)

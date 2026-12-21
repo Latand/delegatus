@@ -1,3 +1,4 @@
+import { reportScheduleReady, installReportSchedule } from "./pipelineReportSchedule";
 import { declaredIndexes } from "./declaredIndexes";
 import { pipelineControllerObligationSql } from "./pipelineControllerIndex";
 import type { Database } from "bun:sqlite";
@@ -45,6 +46,7 @@ function installPriorityCursors(db: Database): void {
  * acknowledgment is conditional on the revision that was actually observed. */
 export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
+  if (!reportScheduleReady(objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db);
   if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
   if (!refresh && objects.has("pipeline_tick_delete")) {
     if (!pipelineControllerScheduleIndexes.ready(objects) && mayRunStateStartupMutation(directory)) {
@@ -90,7 +92,7 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
 /** `priority` marks a row selected ahead of the walks; its selection leaves
  * the walk cursors where they were. */
 export type PipelineTickWork = { row_key: string; row_order: number; generation: number; attempt_cursor: number; dirty: number; due_at: number;
-  priority?: "provisioning" };
+  priority?: "provisioning" | "report"; reportDue?: number };
 
 /** Provisioning lanes whose job retry or step deadline has come, served
  * ahead of the walks. A lane before its first attempt bounds each wait by its
@@ -122,6 +124,22 @@ export function selectPipelineTickWork(db: Database, now: number, excluded: read
     if (ready.length === limit) return ready;
     return [...ready, ...selectPipelineTickWork(db, now, [...excluded, ...ready.map(row => row.row_key)], limit - ready.length)];
   }
+  // Leave room for provisioning and the ordinary cursor under sustained load.
+  if (limit > 1) {
+    const reports = db.query<PipelineTickWork, [number, string, number]>(`SELECT w.*, r.due_at AS reportDue
+      FROM pipeline_report_wait r INDEXED BY pipeline_report_due CROSS JOIN pipeline_tick_work w
+      WHERE r.due_at<=? AND w.row_key=r.row_key AND r.row_key NOT IN (SELECT value FROM json_each(?))
+      ORDER BY r.due_at,r.row_key LIMIT ?`).all(now, JSON.stringify(excluded), Math.min(2, limit - 1));
+    if (reports.length) {
+      const skip = [...excluded, ...reports.map(row => row.row_key)];
+      return [...reports.map(row => ({ ...row, priority: "report" as const })),
+        ...selectRemainingWork(db, now, skip, limit - reports.length)];
+    }
+  }
+  return selectRemainingWork(db, now, excluded, limit);
+}
+
+function selectRemainingWork(db: Database, now: number, excluded: readonly string[], limit: number) {
   const provisioning = dueProvisioningWork(db, now, excluded, Math.min(PROVISIONING_PRIORITY_PER_PASS, limit - 1));
   if (provisioning.length) {
     return [...provisioning, ...selectPipelineWalk(db, now, [...excluded, ...provisioning.map(row => row.row_key)], limit - provisioning.length)];

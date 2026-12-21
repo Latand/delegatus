@@ -2,6 +2,7 @@ import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { operatorDecisionSchema, operatorDecisionSchemaNames } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
+import { reportScheduleReady } from "./pipelineReportSchedule";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
@@ -990,6 +991,7 @@ function openRawDatabase(filename: string): Database {
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && (reportScheduleReady(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (operatorDecisionSchemaNames.every(name => names.has(name)) || !mayRunStateStartupMutation(path.dirname(filename)))
@@ -2327,6 +2329,18 @@ export function sharedStateReadonlyDatabase(filename: string): Database {
   return db;
 }
 
+/** The runtime host can wake a report without loading or initializing the
+ * pipeline registry. A session outside a reported lane takes no writer lock. */
+export async function wakePipelineReport(filename: string, conversation: string): Promise<void> {
+  const waiting = await waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule",
+    () => sharedStateReadonlyDatabase(filename).query("SELECT 1 FROM pipeline_report_wait WHERE conversation=? LIMIT 1").get(conversation)),
+  { waitMs: 0 });
+  if (!waiting) return;
+  await stateTransactionAsync(filename, "pipelines.controller-schedule", db => {
+    db.query("UPDATE pipeline_report_wait SET due_at=-1 WHERE conversation=?").run(conversation);
+  });
+}
+
 export type OverdueTaskCursor = readonly [priority: number, dueAt: number, rowKey: string];
 type OverdueTaskRow = { row_key: string; priority: number; eligible_at: number; advance: number | null };
 
@@ -2619,6 +2633,10 @@ export class SqliteStateCollection<T> {
     return rows;
   }
 
+  pipelineReportDue(now: number): boolean {
+    return !!sharedStateReadonlyDatabase(this.filename).query("SELECT 1 FROM pipeline_report_wait WHERE due_at<=? LIMIT 1").get(now);
+  }
+
   pipelineTickWork(now: number, excluded: readonly string[], limit = 4, preferred: readonly string[] = []): PipelineTickWork[] {
     return selectPipelineTickWork(sharedStateReadonlyDatabase(this.filename), now, excluded, limit, preferred);
   }
@@ -2731,6 +2749,15 @@ export class SqliteStateCollection<T> {
 
   async recordPipelineTickSelection(work: PipelineTickWork, now: number): Promise<void> {
     // A priority pick was taken outside the walks; their positions stand.
+    if (work.priority === "report") {
+      // Rotate before lane I/O, even on timeout. A newer signal wins over
+      // an older selection, and a missed signal costs one short poll.
+      await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
+        db.query(`UPDATE pipeline_report_wait SET due_at=? WHERE row_key=? AND due_at=?
+          AND EXISTS (SELECT 1 FROM pipeline_tick_work WHERE row_key=? AND generation=?)`)
+          .run(now + 2_000, work.row_key, work.reportDue!, work.row_key, work.generation);
+      });
+    }
     if (work.priority) return;
     await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
       db.query("UPDATE pipeline_tick_cursor SET row_order=?,row_key=? WHERE id=1").run(work.row_order, work.row_key);

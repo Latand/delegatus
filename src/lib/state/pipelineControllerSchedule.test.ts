@@ -114,6 +114,37 @@ async function provisioningBacklog(lanes: ProvisioningLane[], backlogSize: numbe
   return { store, filename, cursors, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
+test("turn end overtakes overdue peers and a stale ack, then retries a lost wake without starving the walk", async () => {
+  const now = 1_800_000_000_000;
+  const { wakePipelineReport } = await import("./sqliteStateStore");
+  const lanes = ["a", "b", "c"].map(id => ({
+    id, createdAt: "2026-12-18T00:00:01.000Z", state: "running", cursor: { stageId: "build", state: "running" },
+    runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", conversationId: "worker-" + id, report: { seq: 1 } }] }],
+  }));
+  const fixture = await provisioningBacklog(lanes, 80, now);
+  const { store } = fixture;
+  try {
+    const first = store.pipelineTickWork(now, [], 4);
+    expect(first.map(item => item.priority)).toEqual(["report", "report", undefined, undefined]);
+    expect(first[2]!.row_key.startsWith("done-")).toBe(true);
+    const stale = first[1]!;
+    await store.recordPipelineTickSelection(stale, now);
+    await wakePipelineReport(fixture.filename, "worker-b");
+    await store.acknowledgePipelineTick(stale, -1, now + 30_000);
+    const next = store.pipelineTickWork(now + 1, [], 4);
+    expect(next[0]).toMatchObject({ row_key: "b", priority: "report" });
+    expect(store.pipelineTickWork(now + 1, ["b"], 4).some(row => row.row_key === "b")).toBe(false);
+    for (const row of next) await store.recordPipelineTickSelection(row, now + 1);
+    const remaining = store.pipelineTickWork(now + 2, [], 4);
+    expect(remaining[0]).toMatchObject({ row_key: "c", priority: "report" });
+    await store.recordPipelineTickSelection(remaining[0]!, now + 2);
+    await wakePipelineReport(fixture.filename, "old-worker");
+    expect(store.pipelineReportDue(now + 2_000)).toBe(false);
+    expect(store.pipelineReportDue(now + 2_001)).toBe(true);
+    expect(store.pipelineTickWork(now + 2_001, [], 4).slice(0, 2).map(row => row.row_key)).toEqual(["a", "b"]);
+  } finally { fixture.cleanup(); }
+});
+
 test("a due provisioning retry is served in the next pass behind an overdue backlog, from a reopened store", async () => {
   const base = 1_800_000_000_000;
   const retryAt = base + 5_000;
