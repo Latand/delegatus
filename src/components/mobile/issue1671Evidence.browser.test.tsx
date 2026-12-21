@@ -6281,6 +6281,9 @@ browserTest("#2166 slice 3: the phone's interface walk at 390", async () => {
     await page.locator('[data-mobile2-open="menu"]').first().click();
     await page.locator('[data-mobile2-menu-row="help"]').click();
     await page.waitForSelector('[data-testid="menu-interface-walk"]', { state: "visible", timeout: 5_000 });
+    const year = page.locator('[data-mobile2-menu-row="year"]');
+    expect(await year.isVisible()).toBe(true);
+    expect(await year.evaluate(el => el.previousElementSibling?.getAttribute("data-mobile2-menu-row"))).toBe("interface-walk");
     /* The sheet opens at its top, below the fold of the onboarding rows; the render shows the new row. */
     await page.locator('[data-testid="menu-interface-walk"]').evaluate((row) => row.scrollIntoView({ block: "center" }));
     await pause(page, 400);
