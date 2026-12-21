@@ -57088,3 +57088,242 @@ describe("Year in Delegatus", () => {
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }, 360_000);
 });
+
+/*
+ * Three from-scratch directions for the board (docs/design/board-rewrite/README.md):
+ * the docs fixture draws a variant where the product draws its columns, inside
+ * the real bar, Orchestrator row and phone shell. Each variant's six frames are
+ * read for the design's checklist and written to
+ * $LLV_EVIDENCE_DIR/board-rewrite/, or .artifacts/board-rewrite/.
+ */
+describe("board rewrite prototype (docs/design/board-rewrite)", () => {
+  type Reading = { text: string[]; contrast: string[]; cards: string[]; headers: string[]; wide: string[] };
+  /* Runs in the page: what a person could not read or press, as short lines. */
+  const read = (): Reading => {
+    const out: Reading = { text: [], contrast: [], cards: [], headers: [], wide: [] };
+    const roots = [...document.querySelectorAll<HTMLElement>("[data-br-board], [data-br-menu], .br-tag")];
+    const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const rgba = (colour: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = colour; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data] as number[]; };
+    const over = (top: number[], under: number[]) => { const a = top[3]! / 255; return [0, 1, 2].map((i) => top[i]! * a + under[i]! * (1 - a)).concat(255); };
+    const ground = (element: Element | null): number[] => {
+      const layers: number[][] = [];
+      for (let at = element; at; at = at.parentElement) { const c = rgba(getComputedStyle(at).backgroundColor); if (c[3]) layers.push(c); if (c[3] === 255) break; }
+      return layers.reverse().reduce((under, layer) => over(layer, under), [255, 255, 255, 255]);
+    };
+    const light = (c: number[]) => { const [r, g, b] = c.map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!; };
+    const lines: { words: string; box: DOMRect; holder: HTMLElement }[] = [];
+    for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const holder = walker.currentNode.parentElement!;
+        const words = walker.currentNode.textContent!.trim();
+        if (!words || holder.closest("svg")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        for (const box of range.getClientRects()) {
+          const top = box.width < 2 ? null : document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          if (!top || !(top === holder || holder.contains(top) || (top.contains(holder) && top.closest("[data-br-board], [data-br-menu], .br-tag")))) continue;
+          const hidden = (at: HTMLElement | null): boolean => {
+            if (!at || at === root.parentElement) return false;
+            const style = getComputedStyle(at);
+            const edge = at.getBoundingClientRect();
+            const head = at.classList.contains("br-body") ? Math.max(edge.top, at.previousElementSibling?.getBoundingClientRect().bottom ?? 0) : edge.top;
+            return (style.overflowY !== "visible" && (box.top >= edge.bottom - 2 || box.bottom <= head + 2)) || hidden(at.parentElement);
+          };
+          if (hidden(holder)) continue;
+          lines.push({ words: words.slice(0, 40), box, holder });
+          for (let at: HTMLElement | null = holder; at && at !== root.parentElement; at = at.parentElement) {
+            const style = getComputedStyle(at);
+            const edge = at.getBoundingClientRect();
+            const scroller = at.classList.contains("br-body");
+            /* A column cut above by its own scroll is scrolling, and so is a board wider than its window; anything else cut is a fault. */
+            if (!at.classList.contains("br-desktop") && style.overflowX !== "visible" && (box.right > edge.right + 1 || box.left < edge.left - 1)) out.text.push(`cut beside: ${words.slice(0, 40)}`);
+            if (style.overflowY !== "visible" && (box.bottom > edge.bottom + 2 || (!scroller && box.top < edge.top - 2))) out.text.push(`cut across: ${words.slice(0, 40)}`);
+          }
+          const back = ground(holder);
+          const [a, b] = [light(over(rgba(getComputedStyle(holder).color), back)), light(back)];
+          const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          if (ratio < 4.5) out.contrast.push(`${ratio.toFixed(2)}: ${words.slice(0, 40)}`);
+        }
+      }
+    }
+    lines.forEach((one, i) => lines.slice(i + 1).forEach((two) => {
+      if (Math.min(one.box.right, two.box.right) - Math.max(one.box.left, two.box.left) > 2 && Math.min(one.box.bottom, two.box.bottom) - Math.max(one.box.top, two.box.top) > 4) out.text.push(`overlap: ${one.words} / ${two.words}`);
+    }));
+    for (const mark of document.querySelectorAll("[data-br-board] :is(.br-dot, .br-node, .br-capsule, .v2-spine > i, .v3-beads i)")) {
+      const box = mark.getBoundingClientRect();
+      const under = lines.find((line) => line.holder.closest("[data-br-card]") === mark.closest("[data-br-card]") && !line.holder.closest("[data-br-spend-pop]") && Math.min(line.box.right, box.right) - Math.max(line.box.left, box.left) > 1 && Math.min(line.box.bottom, box.bottom) - Math.max(line.box.top, box.top) > 1);
+      if (under && !mark.contains(under.holder)) out.text.push(`a mark over: ${under.words}`);
+    }
+    const seen = (element: HTMLElement) => element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    for (const card of document.querySelectorAll<HTMLElement>("[data-br-card]")) {
+      const id = card.dataset.brCard!;
+      const dot = card.querySelector<HTMLElement>(".br-dot")!;
+      const size = dot.getBoundingClientRect().width;
+      if (size < 6 || size > 8) out.cards.push(`${id}: dot ${size}`);
+      if (dot.firstElementChild!.childElementCount > 3) out.cards.push(`${id}: dot popover ${dot.firstElementChild!.childElementCount} lines`);
+      if (card.scrollWidth > card.clientWidth + 1) out.wide.push(id);
+      if (card.querySelector("input, textarea, [contenteditable]")) out.cards.push(`${id}: an editor in the card`);
+      if (card.hasAttribute("data-opened") || card.matches(":focus-within, [data-menu]") || card.querySelector("[data-br-spend-pop]")) continue;
+      const extra = [...card.querySelectorAll<HTMLElement>("button, .br-answer")].filter((b) => seen(b) && !b.closest(".br-title") && !b.matches("[data-br-spend]")).map((b) => b.textContent!.trim());
+      const asks = card.dataset.doing === "ask";
+      if (extra.length !== (asks ? 1 : 0)) out.cards.push(`${id}: buttons at rest ${JSON.stringify(extra)}`);
+    }
+    for (const column of document.querySelectorAll<HTMLElement>("[data-br-board] [data-column], .br-tabs")) {
+      if (column.scrollWidth > column.clientWidth + 1) out.wide.push(column.dataset.column ?? "tabs");
+      const header = column.querySelector("header");
+      if (!header) continue;
+      const buttons = [...header.querySelectorAll("button")];
+      if (header.getBoundingClientRect().height > 41) out.headers.push(`${column.dataset.column}: ${header.getBoundingClientRect().height}px`);
+      if (buttons.filter(seen).length > 1) out.headers.push(`${column.dataset.column}: ${buttons.filter(seen).length} buttons at rest`);
+      if (buttons.some((b) => !b.title)) out.headers.push(`${column.dataset.column}: a button without a tooltip`);
+    }
+    return out;
+  };
+  const clean: Reading = { text: [], contrast: [], cards: [], headers: [], wide: [] };
+
+  browserTest("three variants: one board of tasks, six frames each, whole and legible in uk and en, dark and light", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-rewrite");
+    fs.mkdirSync(out, { recursive: true });
+    const { serveEvidenceFixture: serve, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const { default: postcss } = await import("postcss");
+    const { default: tailwind } = await import("@tailwindcss/postcss");
+    const sheet = path.resolve("docs/design/board-rewrite/prototype/prototype.css");
+    const css = (await postcss([tailwind()]).process(fs.readFileSync(sheet, "utf8"), { from: sheet })).css;
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "board-rewrite-"));
+    const served = await serve(bundle, "docs/design/board-rewrite/prototype/board.fixture.tsx", { "/style.css": () => new Response(css, { headers: { "content-type": "text/css" } }) });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser: Browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const now = new Date("2026-12-21T16:05:00Z");
+    const failures: string[] = [];
+    const tasks: string[] = [];
+    const DESKTOP = { width: 1440, height: 900 };
+    const PHONE = { width: 390, height: 844 };
+    /* What the opened, menu and spend frames are about: the card that shows most of its variant. */
+    const OPEN = { 1: "webhook", 2: "signature", 3: "webhook" } as const;
+    const MENU = { 1: "webhook", 2: "clients", 3: "clients" } as const;
+    const frame = async (variant: 1 | 2 | 3, name: string, view: { width: number; height: number }, scheme: "light" | "dark", lang: "uk" | "en", act?: (page: Page) => Promise<void>) => {
+      const phone = view.width < 600;
+      const { context, page, pageErrors } = await openFixture(browser, `${served.base}?variant=${variant}#p=atlas`, view, scheme, lang, "reduce", phone, phone ? 2 : 1, now);
+      const label = `v${variant}-${name}`;
+      try {
+        page.setDefaultTimeout(20_000);
+        await page.locator("[data-br-card]").first().waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        await page.waitForFunction(() => !document.querySelector("[data-phone-kanban], [data-kanban-board]")?.getAnimations({ subtree: true }).some((a) => a.playState === "running" && a.effect?.getTiming().iterations !== Infinity));
+        await act?.(page);
+        if (!phone) await page.mouse.move(700, 58);
+        const reading = await page.evaluate(read);
+        for (const [what, list] of Object.entries(reading) as [string, string[]][]) for (const line of new Set(list)) failures.push(`${label} ${what} · ${line}`);
+        if (!(await page.locator(".br-tag").innerText()).includes(String(variant))) failures.push(`${label}: no variant number`);
+        if (!phone && !act) tasks.push((await page.locator("[data-br-card]").evaluateAll((cards) => cards.map((card) => (card as HTMLElement).dataset.brCard))).join(" "));
+        await page.screenshot({ path: path.join(out, `${label}.png`) });
+        failures.push(...pageErrors.map((error) => `${label} page error · ${error}`));
+      } catch (error) {
+        await page.screenshot({ path: path.join(out, `${label}-stopped.png`) }).catch(() => {});
+        failures.push(`${label} stopped · ${String(error).split("\n")[0]}`);
+      } finally { await context.close(); }
+    };
+    const expectThat = (holds: boolean, message: string) => { if (!holds) failures.push(message); };
+    /* A press on the title opens the card where it stands: no rename field, no jump. */
+    const open = (variant: 1 | 2 | 3, id: string) => async (page: Page) => {
+      const title = page.locator(`[data-br-card=${id}] .br-title button`);
+      const before = (await title.boundingBox())!;
+      if (before.y > 400 || variant === 1) await title.click(); else await title.tap().catch(() => title.click());
+      await page.locator(`[data-br-card=${id}][data-opened]`).waitFor();
+      const after = (await title.boundingBox())!;
+      expectThat(Math.abs(before.x - after.x) < 1 && Math.abs(before.y - after.y) < 1, `v${variant}: ${id}'s title moved by ${after.x - before.x}, ${after.y - before.y}`);
+      expectThat(await page.locator("[data-opened]").count() === 1, `v${variant}: more than one card open`);
+      expectThat(await page.locator(`[data-br-card=${id}] .br-links a`).count() === 2, `v${variant}: Ask or the conversations are not one press away`);
+    };
+    const menu = (variant: 1 | 2 | 3, phone: boolean) => async (page: Page) => {
+      const card = page.locator(`[data-br-card=${MENU[variant]}]`);
+      if (phone) await card.dispatchEvent("contextmenu");
+      else {
+        /* The paused card stands low in the column, so its frame is scrolled to the tasks around it. */
+        if (variant > 1) await page.locator(`[data-br-card=${variant === 2 ? "webhook" : "report"}]`).evaluate((at) => { const body = at.closest(".br-body")!; body.scrollTop += at.getBoundingClientRect().top - body.getBoundingClientRect().top - 11; });
+        await card.hover();
+        await page.locator(`[data-br-more=${MENU[variant]}]`).click();
+      }
+      const panel = page.locator("[data-br-menu]");
+      await panel.waitFor();
+      const shape = await panel.evaluate((at) => {
+        const rows = [...at.querySelectorAll<HTMLElement>("[role=menuitem]")];
+        const groups = [...at.querySelectorAll(".br-menu-group")];
+        const danger = rows.findIndex((row) => row.dataset.tone === "danger");
+        return {
+          width: at.getBoundingClientRect().width, scrolls: at.scrollHeight > at.clientHeight + 1 || at.scrollWidth > at.clientWidth + 1, groups: groups.length,
+          bare: rows.filter((row) => !row.querySelector("svg")).length, twoLines: rows.filter((row) => row.querySelector("span")!.getClientRects().length > 1 || row.offsetHeight > 48).length,
+          moveFirst: /Перемістити|Move/.test(groups[0]!.textContent!), dangerLast: danger < 0 || danger === rows.length - 1,
+          bottom: at.getBoundingClientRect().bottom <= innerHeight + 1,
+        };
+      });
+      expectThat((phone || shape.width <= 320) && !shape.scrolls && shape.groups >= 3 && !shape.bare && !shape.twoLines && !shape.moveFirst && shape.dangerLast && shape.bottom, `v${variant} ${phone ? "phone" : "desktop"} menu: ${JSON.stringify(shape)}`);
+      if (phone) return;
+      /* A section unfolds inside the menu, which neither scrolls nor leaves the window. */
+      const fold = panel.locator("[aria-expanded=false]").last();
+      await fold.click();
+      const settled = () => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await settled();
+      expectThat(await panel.evaluate((at) => at.scrollHeight <= at.clientHeight + 1 && at.getBoundingClientRect().bottom <= innerHeight), `v${variant}: the unfolded menu leaves the window`);
+      await panel.locator("[aria-expanded=true]").click();
+      await settled();
+    };
+    const spend = (variant: 1 | 2 | 3) => async (page: Page) => {
+      await page.locator("[data-br-spend=webhook]").click();
+      const panel = page.locator("[data-br-spend-pop]");
+      await panel.waitFor();
+      const shape = await panel.evaluate((at) => {
+        const box = at.getBoundingClientRect();
+        const column = at.closest("[data-column]")!.getBoundingClientRect();
+        return {
+          inside: box.left >= column.left && box.right <= column.right && box.bottom <= innerHeight,
+          clear: [...document.querySelectorAll("[data-br-board] header")].every((header) => header.getBoundingClientRect().bottom <= box.top),
+          scrolls: at.scrollWidth > at.clientWidth + 1, models: ["Opus 5.6", "Sonnet 5.6", "GPT-6.3 Astra", "GPT-6.1 Terra"].filter((name) => at.textContent!.includes(name)).length,
+          unpriced: at.querySelector("[data-missing]")?.textContent?.trim() ?? "",
+        };
+      });
+      expectThat(shape.inside && shape.clear && !shape.scrolls && shape.models === 4 && shape.unpriced.length > 0, `v${variant} spend: ${JSON.stringify(shape)}`);
+    };
+    /* On the phone the lane stands up: its marks share one vertical line, and all five tabs are in view. */
+    const upright = (variant: 1 | 2 | 3) => async (page: Page) => {
+      const marks = await page.locator("[data-br-card=webhook]").evaluate((card) => [...card.querySelectorAll(".v1-tall > li > :first-child, .v2-spine > i, .v2-now > .br-dot, .v3-beads[data-tall] i")].map((mark) => { const box = mark.getBoundingClientRect(); return Math.round(box.left + box.width / 2); }));
+      expectThat(marks.length >= 3 && Math.max(...marks) - Math.min(...marks) <= 1, `v${variant} phone chain: ${marks}`);
+      expectThat(await page.locator(".br-tabs [role=tab]").evaluateAll((tabs) => tabs.length === 5 && tabs.every((tab) => tab.getBoundingClientRect().right <= innerWidth)), `v${variant}: a phone tab is out of view`);
+    };
+    try {
+      for (const variant of [1, 2, 3] as const) {
+        await Promise.all([
+          frame(variant, "desktop-dark-uk", DESKTOP, "dark", "uk"),
+          frame(variant, "desktop-light-en", DESKTOP, "light", "en", open(variant, OPEN[variant])),
+          frame(variant, "menu-dark-uk", DESKTOP, "dark", "uk", menu(variant, false)),
+          frame(variant, "spend-dark-uk", DESKTOP, "dark", "uk", spend(variant)),
+        ]);
+        await Promise.all([
+          frame(variant, "phone-dark-uk", PHONE, "dark", "uk", upright(variant)),
+          frame(variant, "phone-menu-dark-uk", PHONE, "dark", "uk", menu(variant, true)),
+          /* Beyond the six: the narrow desktop and the opened phone card, in the other theme and language. */
+          frame(variant, "extra-1024-light-uk", { width: 1024, height: 768 }, "light", "uk"),
+          frame(variant, "extra-phone-open-light-en", PHONE, "light", "en", open(variant, "webhook")),
+        ]);
+      }
+      expect(tasks).toHaveLength(6);
+      expect(new Set(tasks).size).toBe(1);
+      expect(failures).toEqual([]);
+      /* The reading sees a cut title, a pale word and a stray button. */
+      const { context, page } = await openFixture(browser, `${served.base}?variant=1#p=atlas`, DESKTOP, "dark", "en", "reduce", false, 1, now);
+      await page.locator("[data-br-card]").first().waitFor();
+      await page.mouse.move(700, 58);
+      expect(await page.evaluate(read)).toEqual(clean);
+      await page.addStyleTag({ content: "[data-br-card=webhook] .br-title{height:24px;overflow:hidden}[data-br-card=report] .v1-say{color:#444}[data-br-more=parser]{opacity:1!important}" });
+      const broken = await page.evaluate(read);
+      expect([broken.text.length > 0, broken.contrast.length > 0, broken.cards.length]).toEqual([true, true, 1]);
+      await context.close();
+    } finally {
+      await browser.close();
+      served.stop();
+      sockets.close();
+      fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 240_000);
+});

@@ -1,0 +1,76 @@
+# The board from scratch: three directions
+
+Five surfaces drawn again as one system: the task card, the column header, the
+spend popover, the card menu and the phone board. Each variant answers one
+question about a task and lets that question decide all five. They stand inside
+the real Viewer, with its bar, sidebar, Orchestrator row and phone shell, and
+change no product component.
+
+The tasks are the same in all three and invented: 27 of them, with long
+Ukrainian titles, a run of seven stages, a paused run, one that publishes, one
+that queues for the CPU, one that waits for an answer, a failed check, a Done
+column of 14 cards and an empty Waiting column.
+
+## The variants
+
+**1. Stage chain.** Where is the work?
+The chain is the largest thing after the title: the dot stands on it where the run has got to, and the state is written there.
+A 2 px bar in the header gives each column's running, waiting and paused shares; the spend folds out of the card's lower edge; the menu starts with the pipeline.
+
+**2. What it needs.** What do I have to do?
+A column is one sheet of short rows, and only a real question to you rises out of it, with Answer under it and one "needs you" number in the header that filters the column.
+Every other row says its state and what comes next; the menu keeps one order for every card and lights the row that fits.
+
+**3. Story.** What happened?
+The newest event leads in larger type with its time and up to three pictures; cards that changed since the last look are lighter than those already seen.
+Opened, a card reads as a summary and then events, newest first; the header counts changes and the menu is the shortest of the three.
+
+## What left the card, and where it went
+
+The same in all three unless a column says otherwise.
+
+| Today | New place |
+| --- | --- |
+| Rename by click on the title | Card menu, "Rename". A press on the title or the body opens the card in place. |
+| Pin a column | Column ⋯, "Keep wide" |
+| Widen a column | Column ⋯, "Widen column" |
+| "+ Agent" on the face | Dropped from the card. "Ask" (opened card; menu in 2 and 3) opens the large window, where an agent is added. |
+| Move status | Card menu, "Move", never in the first group. In 3 it is inside "Edit card". |
+| Colour and icon pickers | Card menu, "Look". In 3, "Colour and icon" inside "Edit card". |
+| Dates on the face | Dropped. An overdue date is a few words in the state line and never colours the card; the creation date is under "Technical details". |
+| Timeline | Desktop: the bar's "Timeline", as today. Phone: the fifth tab. |
+| Skip and retry a stage | 1: menu, "Retry or skip". 2: two rows of the menu's second group. 3: the large window, through "Open stages". |
+| Close the pipeline | 1 and 2: last row of the menu. 3: the large window, through "Open stages". |
+| Past attempts | The large window, through "Open stages" |
+| Conversations, composer and graph in the card | The large window, from a stage's name, the conversations link or "Ask" |
+| Status pill | An 8 px dot; hover or focus gives at most three short lines |
+| ⋯ always on the face | Desktop: over the card's top edge under the pointer or the focus, and on the opened card; the right button opens the same menu. Phone: long press, or ⋯ on the opened card. |
+
+## Choices worth judging
+
+- **2: the column's ⋯ is hidden at rest.** It comes with the pointer or the focus, because the "needs you" number is the header's one button.
+- **2: the chain stands at the row's left edge** as a thin joined line. The stage it has reached and the next one are named in the row's foot; the other names are in the opened card.
+- **3 has no pipeline controls but Pause in its menu.** That keeps the menu short and puts retry, skip and close one window further away.
+- **1024 px with the sidebar open:** the columns scroll sideways, as they do today.
+- Every link into the large window is drawn but leads nowhere here, and so are the menu's commands.
+
+## Rendering
+
+The kanban driver has one case for this page. It draws each variant's frames,
+reads them for cut, overlapping or pale text, stray buttons, menu and popover
+bounds and a title that moves, and writes them to
+`$LLV_EVIDENCE_DIR/board-rewrite/`:
+
+```
+LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chrome> LLV_STATE_DIR=<private dir> \
+  bash scripts/gate-slot.sh bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "board rewrite prototype"
+```
+
+Six frames per variant (`v1`, `v2`, `v3`) are kept beside this file in `frames/`,
+which is not committed: `desktop-dark-uk`, `desktop-light-en` (one card opened),
+`menu-dark-uk`, `spend-dark-uk`, `phone-dark-uk` and `phone-menu-dark-uk`.
+
+`prototype/board.fixture.tsx` is the entry and `?variant=1|2|3#p=atlas` picks the
+variant. `boot.ts` empties the evidence fixture's own board, `data.ts` holds the
+tasks, `parts.tsx`, `frame.tsx` and `menus.ts` what the variants share, and
+`variant1.tsx` to `variant3.tsx` one direction each.

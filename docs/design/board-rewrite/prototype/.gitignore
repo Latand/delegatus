@@ -1,0 +1,3 @@
+# Rendered frames stay out of the tree: ../frames and $LLV_EVIDENCE_DIR hold them (../README.md, "Rendering").
+*.png
+frames/
