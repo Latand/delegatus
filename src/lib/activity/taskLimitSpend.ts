@@ -16,7 +16,7 @@ import { invalidateUnattributedCodexRates, LIMIT_RATE_SCHEMA, nearestRate, refre
 import { apiCost, estimateVersionAtTime, estimateShare, meterCost, meterVersion, planBudget, planWithoutFixedLimit, reportedPlan, shareBasis } from "./subscriptionEstimate";
 import { priceTier, pricingDateAt } from "./tokenPrices";
 import { activityOperation } from "./operation";
-import type { TaskSpendAccount, TaskSpendProvider, TaskSpendResponse, SpendEngine } from "./taskLimitSpendTypes";
+import type { TaskSpendAccount, TaskSpendModel, TaskSpendProvider, TaskSpendResponse, SpendEngine } from "./taskLimitSpendTypes";
 
 export interface SpendDependencies {
   now(): number;
@@ -43,6 +43,7 @@ export interface SpendRow {
   task: string; account: string; engine: SpendEngine; tokens: number; unpriced_tokens: number; weight: number; rated_weight: number;
   weekly_pp: number | null; window_start: number | null; window_pp: number | null; session_start: number | null; session_pp: number | null;
   first_hour: number; last_hour: number; floor: "before-counting" | "uncounted" | null; computed_at: number;
+  model_totals?: string;
   api_usd: number | null; api_priced_tokens: number; unpriced_models: string;
   api_expired_usd: number | null; api_expired_priced_tokens: number; api_history_missing: number;
 }
@@ -83,10 +84,26 @@ export function windowStart(observation: EngineLimits,
   return value?.resetsAt != null && value.resetsAt > now / 1000 ? value.resetsAt - (value.windowMinutes ?? (window === "weekly" ? 10080 : 300))*60 : null;
 }
 
+// Keep the stored page and board response bounded even for arbitrary transcript
+// model ids. Unattributed tokens always remain in the provider total.
+function addModel(models: TaskSpendModel[], item: TaskSpendModel) {
+  const prior = models.find(m => m.model === item.model);
+  if (prior) {
+    prior.tokens += item.tokens;
+    prior.apiUsd = sumOptional(prior.apiUsd, item.apiUsd);
+    prior.apiPricedTokens += item.apiPricedTokens;
+  } else if (models.length < 32) models.push({ ...item });
+}
+
+function modelTotals(row: SpendRow): TaskSpendModel[] {
+  return JSON.parse(row.model_totals ?? "[]");
+}
+
 /** Pure page reducer. Previously persisted partials let a large task cross pass and process boundaries. */
 export function computeTaskRows(task: BoardTask, hours: readonly SpendHour[], rates: readonly LimitRate[], observations: SpendObservations,
   countedFrom: number | null, now: number, previous: SpendRow[] = [], pricingDate = pricingDateAt(now)): SpendRow[] {
   const result = new Map(previous.map(r => [r.account,r]));
+  const pageModels = new Map<SpendRow, TaskSpendModel[]>();
   const currentMeterVersion = meterVersion();
   const weeklyRates = new Map<string, LimitRate>();
   const sessionRates = new Map<string, LimitRate[]>();
@@ -119,6 +136,12 @@ export function computeTaskRows(task: BoardTask, hours: readonly SpendHour[], ra
     const counts = countsFromRow(h), tokens = tokenTotal(counts);
     const cost = apiCost(h.model, h.tier, counts, pricingDate);
     const weight = meterCost(h.model, h.tier, h.engine, counts);
+    const named = /^[a-z0-9][a-z0-9._-]{0,119}$/i.test(h.model) && h.model !== "unknown";
+    if (tokens > 0 && named) {
+      const models = pageModels.get(row) ?? modelTotals(row);
+      addModel(models, { model: h.model, tokens, apiUsd: cost, apiPricedTokens: cost === null ? 0 : tokens });
+      pageModels.set(row, models);
+    }
     row.tokens += tokens; row.first_hour = Math.min(row.first_hour,h.hour); row.last_hour = Math.max(row.last_hour,h.hour);
     if (cost !== null) {
       row.api_usd = (row.api_usd ?? 0) + cost;
@@ -127,8 +150,7 @@ export function computeTaskRows(task: BoardTask, hours: readonly SpendHour[], ra
       row.unpriced_tokens += tokens;
       // A bounded sample names unpriced models even when a task has many.
       const models: string[] = JSON.parse(row.unpriced_models);
-      if (models.length < 4 && /^[a-z0-9][a-z0-9._-]{0,119}$/i.test(h.model)
-        && h.model !== "unknown" && !models.includes(h.model)) row.unpriced_models = JSON.stringify([...models, h.model]);
+      if (models.length < 4 && named && !models.includes(h.model)) row.unpriced_models = JSON.stringify([...models, h.model]);
     }
     if (weight === null) continue;
     row.weight += weight;
@@ -149,6 +171,7 @@ export function computeTaskRows(task: BoardTask, hours: readonly SpendHour[], ra
     const sessionRate = nearestRate(sessionRates.get(account) ?? [],day);
     if (sessionRate !== null && session !== null && h.hour >= Math.floor(session*1000/HOUR)) row.session_pp = (row.session_pp ?? 0) + weight*sessionRate;
   }
+  for (const [row, models] of pageModels) row.model_totals = JSON.stringify(models);
   return [...result.values()];
 }
 
@@ -166,8 +189,10 @@ export function retainExpiredContributions(current: SpendRow[], expired: readonl
       continue;
     }
     if (prior.last_hour < cutoffHour) {
+      const models = modelTotals(next);
+      for (const model of modelTotals(prior)) addModel(models, model);
       merged.set(prior.account,{
-        ...next, tokens: prior.tokens + next.tokens, unpriced_tokens: prior.unpriced_tokens + next.unpriced_tokens,
+        ...next, model_totals: JSON.stringify(models), tokens: prior.tokens + next.tokens, unpriced_tokens: prior.unpriced_tokens + next.unpriced_tokens,
         weight: prior.weight + next.weight, rated_weight: prior.rated_weight + next.rated_weight,
         weekly_pp: sumOptional(prior.weekly_pp,next.weekly_pp), api_usd: sumOptional(prior.api_usd,next.api_usd),
         api_priced_tokens: prior.api_priced_tokens + next.api_priced_tokens,
@@ -193,8 +218,27 @@ export function retainExpiredContributions(current: SpendRow[], expired: readonl
       ? priorExpiredApi : priorExpiredApi + Math.max(0,prior.api_usd-priorExpiredApi-(next.api_usd ?? 0));
     const expiredPriced = repricing || historicalMissing
       ? priorExpiredPriced : priorExpiredPriced + Math.max(0,prior.api_priced_tokens-priorExpiredPriced-next.api_priced_tokens);
+    // Carry a straddling breakdown only when the old model rows account
+    // for the retained total. Repricing cannot recover expired model costs.
+    const models = modelTotals(next);
+    if (expiredTokens && !repricing && !historicalMissing) {
+      const old = modelTotals(prior);
+      const delta = old.map(m => {
+        const live = models.find(n => n.model === m.model);
+        const tokens = m.tokens - (live?.tokens ?? 0);
+        const apiPricedTokens = m.apiPricedTokens - (live?.apiPricedTokens ?? 0);
+        const apiUsd = apiPricedTokens > 0 ? (m.apiUsd ?? 0) - (live?.apiUsd ?? 0) : null;
+        return { model: m.model, tokens, apiPricedTokens, apiUsd };
+      }).filter(m => m.tokens > 0);
+      if (delta.every(m => m.apiPricedTokens >= 0 && m.apiPricedTokens <= m.tokens && (m.apiUsd ?? 0) >= 0)
+          && delta.reduce((n,m) => n + m.tokens, 0) === expiredTokens
+          && delta.reduce((n,m) => n + m.apiPricedTokens, 0) === expiredPriced
+          && Math.abs(delta.reduce((n,m) => n + (m.apiUsd ?? 0), 0) - expiredApi) < 1e-8) {
+        for (const model of delta) addModel(models, model);
+      }
+    }
     merged.set(prior.account,{
-      ...next, tokens: next.tokens + expiredTokens, unpriced_tokens: next.unpriced_tokens + expiredUnpriced,
+      ...next, model_totals: JSON.stringify(models), tokens: next.tokens + expiredTokens, unpriced_tokens: next.unpriced_tokens + expiredUnpriced,
       weight: next.weight + expiredWeight, rated_weight: next.rated_weight + expiredRated,
       weekly_pp: sumOptional(Math.max(0,(prior.weekly_pp ?? 0)-(next.weekly_pp ?? 0)),next.weekly_pp),
       api_usd: sumOptional(expiredApi,next.api_usd),
@@ -438,11 +482,11 @@ export function refreshTaskLimitSpend(store: ActivityStore, overrides: Partial<S
           db.query("DELETE FROM task_limit_spend WHERE task=?").run(id);
           const put = db.query(`INSERT INTO task_limit_spend
             (task,account,engine,tokens,unpriced_tokens,weight,rated_weight,weekly_pp,window_start,window_pp,session_start,session_pp,
-             first_hour,last_hour,floor,computed_at,api_usd,api_priced_tokens,unpriced_models,api_expired_usd,api_expired_priced_tokens,api_history_missing)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+             first_hour,last_hour,floor,computed_at,api_usd,api_priced_tokens,unpriced_models,api_expired_usd,api_expired_priced_tokens,api_history_missing,model_totals)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
           for (const r of finalRows) put.run(r.task,r.account,r.engine,r.tokens,r.unpriced_tokens,r.weight,r.rated_weight,r.weekly_pp,
             r.window_start,r.window_pp,r.session_start,r.session_pp,r.first_hour,r.last_hour,r.floor === "before-counting" ? r.floor : null,
-            now,r.api_usd,r.api_priced_tokens,r.unpriced_models,r.api_expired_usd,r.api_expired_priced_tokens,r.api_history_missing);
+            now,r.api_usd,r.api_priced_tokens,r.unpriced_models,r.api_expired_usd,r.api_expired_priced_tokens,r.api_history_missing,r.model_totals ?? "[]");
           db.query("DELETE FROM task_spend_progress WHERE task=?").run(id); clearDirty(db,item); completed++;
         });
       });
@@ -525,6 +569,7 @@ export function readTaskLimitSpend(db: Database | null, ids: readonly string[], 
     }
     if (row.api_history_missing && !provider.issues.includes("historicalPriceCoverage")) provider.issues.push("historicalPriceCoverage");
     provider.outsideBudget ||= share.outsideBudget;
+    for (const model of modelTotals(row)) addModel(provider.models ??= [], model);
     provider.tokens += row.tokens;
     provider.apiUsd = sumOptional(provider.apiUsd, row.api_usd);
     provider.apiPricedTokens += row.api_priced_tokens ?? 0;
@@ -555,6 +600,7 @@ export function readTaskLimitSpend(db: Database | null, ids: readonly string[], 
       const weights = contributions.get(p)!;
       p.basis = shareBasis(weights.measured, weights.planned);
       if (p.basis) p.bound = p.floor ? "floor" : "approx";
+      p.models?.sort((a,b) => b.tokens - a.tokens || a.model.localeCompare(b.model));
       p.accounts?.sort((a,b)=>Number(b.weeklyPp !== null)-Number(a.weeklyPp !== null) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
     }
   }

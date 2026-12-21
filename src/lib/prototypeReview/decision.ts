@@ -64,10 +64,12 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
   return seat?.conversationId === receipt.conversationId && seat.seatEpoch === receipt.seatEpoch;
 }
 
-export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void }
+export type PrototypeDeliveryContext = NextRequest
+  | { kind: "oauth-member"; memberId: string; authorize: (project?: string) => void }
+  | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void }
   | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline"; authorize: (project?: string) => void;
       approveIssueReport?: (round: PrototypeReviewRound) => PrototypeDecision["issueReportApproval"] };
-const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
+const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "oauth-member" || request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
 /** The persisted delivery text: retries use these exact bytes. A changed
     decision whose earlier message may already have reached the seat says it
@@ -263,6 +265,7 @@ export function browserDecisionActor(request: NextRequest, project: string | nul
 
 function decidedBy(request: PrototypeDeliveryContext, project: string, expectedProject?: string): NonNullable<PrototypeDecision["decidedBy"]> {
   if (inProcess(request)) {
+    if (request.kind === "oauth-member") return { kind: "member", memberId: request.memberId };
     if (request.kind === "legatus") {
       try {
         const citation = legatusDecisionRule(project, request.conversationId, request.ruleId);
@@ -321,12 +324,13 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
         }
       }
       if (request.kind === "autonomous-seat" && (round.nativeAssociation || canonicalOrchestratorProject(task?.project ?? round.project ?? "") !== request.project)) throw new PrototypeError("autonomy cannot decide this form", 403);
-      if (task && (runsElsewhere(task) || (!round.decision && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id))) {
+      if (task && (runsElsewhere(task) || (request.kind !== "oauth-member" && !round.decision && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id))) {
         throw new PrototypeError("prototype round is no longer waiting", 409);
       }
     }
     let nativeAssociationApproval: PrototypeDecision["nativeAssociationApproval"];
     if (round.nativeAssociation) {
+      if (inProcess(request) && request.kind === "oauth-member") throw new PrototypeError(NATIVE_ASSOCIATION_AUTHORIZATION_ERROR, 403);
       if (inProcess(request)) nativeAssociationApproval = "paired-owner";
       else {
         if (!directOperatorActivityAuthority(request).ok || request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) || !authenticatedOwner(request, ownerReviewDestination().chatId)) {
@@ -392,7 +396,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       && JSON.stringify(prior.answers) === JSON.stringify(answers) && prior.skipped === skipped && prior.rejected === input.reject
       && prior.originalReply === input.originalReply && prior.recommendedWithReservation === input.recommendedWithReservation
       && prior.reportOperatorProof === reportOperatorProof && prior.nativeAssociationApproval === nativeAssociationApproval) return false;
-    if (prior && inProcess(request) && !round.nativeAssociation) {
+    if (prior && inProcess(request) && request.kind !== "oauth-member" && !round.nativeAssociation) {
       const ownerReplacesLegatus = request.kind === "operator-in-process" && prior.decidedBy?.kind === "legatus"
         && (!task || task.prototypeReviews?.at(-1)?.id === round.id);
       if (!ownerReplacesLegatus) throw new PrototypeError("prototype round is already decided", 409);
@@ -418,7 +422,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       decidedBy: actor, ...(actor.kind === "member" && ownerMember(actor.memberId) ? { byOwner: true as const } : {}), ...(ownerAnsweredAt ? { ownerAnsweredAt } : {}), ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
-  }, !inProcess(request) || request.kind === "operator-in-process");
+  }, !inProcess(request) || request.kind === "operator-in-process" || request.kind === "oauth-member");
 }
 
 /** A delivery attempt's word on a decision that changed meanwhile is about a

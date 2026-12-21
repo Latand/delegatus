@@ -83,9 +83,10 @@ export interface McpHttpDependencies {
 
 const SERVICE_KEY = Symbol.for("llv.mcp.httpService");
 
-/** One tool service per Viewer process, shared by every request. Held on
-    `globalThis` so every bundle that serves the route shares it. */
-function productionService(): Promise<McpToolService> {
+/** One tool service per Viewer process, shared by every request, including
+    the external OAuth endpoint's (`./observer/http.ts`). Held on `globalThis`
+    so every bundle that serves the route shares it. */
+export function productionService(): Promise<McpToolService> {
   const holder = globalThis as typeof globalThis & { [SERVICE_KEY]?: Promise<McpToolService> };
   const existing = holder[SERVICE_KEY];
   if (existing) return existing;

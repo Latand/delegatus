@@ -69,20 +69,22 @@ export class BoardSelection {
     this.db.query("DELETE FROM terms WHERE id=?").run(id);
     this.db.query("DELETE FROM links WHERE pipeline=?").run(id);
   }
-  private put(row: Metadata, source: Database) {
+  /** The task links of a row the record reader accepts, or null for a row it
+   * rejects. A rejected active row falls back to the archive in that reader,
+   * so it must never displace an archive candidate with the same id here. */
+  private admit(row: Metadata, source: Database): string[] | null {
     this.work.metadataRows++;
+    if (this.collection !== "pipelines") return [];
+    if (row.links === null) return null;
+    const taskIds: unknown = parseSqliteJson(row.links, source);
+    return Array.isArray(taskIds) && taskIds.every(task => typeof task === "string")
+      && new Set(taskIds).size === taskIds.length ? taskIds : null;
+  }
+  private put(row: Metadata, taskIds: readonly string[]) {
     this.remove(row.id);
     const text = row.text.toLowerCase();
-    if (this.collection === "pipelines") {
-      // The record reader rejects these retained rows. Remove their old
-      // postings on replay and keep them out of totals, pages and task links.
-      if (row.links === null) return;
-      const taskIds: unknown = parseSqliteJson(row.links, source);
-      if (!Array.isArray(taskIds) || !taskIds.every(task => typeof task === "string")
-        || new Set(taskIds).size !== taskIds.length) return;
-      const addLink = this.db.query("INSERT OR IGNORE INTO links VALUES (?,?)");
-      for (const task of taskIds) addLink.run(task, row.id);
-    }
+    const addLink = this.db.query("INSERT OR IGNORE INTO links VALUES (?,?)");
+    for (const task of taskIds) addLink.run(task, row.id);
     this.db.query("INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)").run(row.id, row.time, row.project, row.status, row.placement, row.priority, row.hidden, text);
     const add = this.db.query("INSERT OR IGNORE INTO terms VALUES (?,?)");
     for (const term of grams(text)) add.run(term, row.id);
@@ -115,9 +117,12 @@ export class BoardSelection {
           const indexedScope = this.collection === "pipelines" && this.collections.length === 1 ? "" : project;
           const projectKeys = indexedScope ? [indexedScope, ...Object.keys(this.projects.aliases()).filter(key => this.projects.canonical(key) === indexedScope)] : [];
           const readRows = source.query<Metadata, SQLQueryBindings[]>(this.metadataSql(projectKeys));
-          // Active rows take precedence, as they do in the by-id reader.
+          // Admitted active rows take precedence, as they do in the by-id reader.
           for (const collection of [...this.collections].reverse()) {
-            for (const row of readRows.iterate(collection, ...projectKeys)) this.put(row, source);
+            for (const row of readRows.iterate(collection, ...projectKeys)) {
+              const taskIds = this.admit(row, source);
+              if (taskIds) this.put(row, taskIds);
+            }
           }
         } else {
           const changedKeys = new Set(updates.flatMap(update => update.changes.map(change => change.row_key)));
@@ -126,12 +131,13 @@ export class BoardSelection {
           // changed id once from the same snapshot across both collections.
           for (const key of changedKeys) {
             if (this.collection === "tasks" && !key.startsWith("t:")) continue;
-            let row: Metadata | null = null;
+            let admitted: { row: Metadata; taskIds: string[] } | null = null;
             for (const collection of this.collections) {
-              row = readRow.get(collection, key);
-              if (row) break;
+              const row = readRow.get(collection, key);
+              const taskIds = row && this.admit(row, source);
+              if (row && taskIds) { admitted = { row, taskIds }; break; }
             }
-            if (row) this.put(row, source);
+            if (admitted) this.put(admitted.row, admitted.taskIds);
             else this.remove(this.collection === "tasks" ? key.slice(2) : key);
           }
         }
