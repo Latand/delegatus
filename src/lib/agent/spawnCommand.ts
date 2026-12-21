@@ -140,11 +140,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });

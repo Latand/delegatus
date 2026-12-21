@@ -8,56 +8,31 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
-### Removed
-
-- **Fish Audio is no longer a read-aloud provider.** Its free model ended on
-  30 November 2026, so the provider is gone from the read-aloud menu, the
-  services settings and the speech API. A saved Fish Audio choice falls back
-  to the default provider, and the saved key is left as it is in Settings → Keys.
-
-### Fixed
-
-- **Updates take the newest version whose CI passed.** A red or unfinished
-  newest commit on `main` used to block the Update button and automatic
-  updates alike. Both now skip such commits and offer the newest one of the
-  last eight that passed its checks, and automatic updates stay on while they
-  wait for one. A release directory an earlier attempt left behind that cannot
-  be reused now says why, where the panel used to show "checkout exited with
-  code 1".
-
-- **Opening a document from an evidence folder says why it fails.** The preview
-  serves only images from the evidence folder, so a Markdown or text report
-  linked from there showed "Access denied", which reads like a file-permission
-  fault. It now answers "This file type cannot be previewed" for any other type
-  under an evidence root and keeps "Access denied" for paths outside the allowed
-  roots. The Orchestrator role prompt and `docs/design/task-file-preview.md` say
-  where a document the operator should open belongs: the project checkout or
-  the stage scratch ([#5199]).
-
-### Changed
-
-- **OpenAI dictation shows your words while you speak.** Words spoken before the
-  connection opens are kept, and you can edit your draft while the transcript
-  streams. If OpenAI has yet to finish the last phrase eight seconds after
-  Stop, dictation transcribes the retained audio in a batch.
-
-## [2.8.0] — 2026-12-10
+## [2.8.0] — 2026-12-21
 
 ### Added
 - **Legatus has its own screen.** A sidebar and phone entry opens Legatus, and
   "Needs you" from any board opens its column with the waiting forms of every
   project you can reach. The owner starts it there. Its orchestrator cards put
   seats with an active tick first, and the phone shows all of those. The header
-  carries the tick, engine and workers, with CPU and RAM meters. The "Answered
-  for you" tab is still empty. Legatus is named as such in its own conversation
-  and wears a crimson legate's helmet ([#4690], [#4719], [#4726], [#4780]).
+  carries the tick, engine and workers, with CPU and RAM meters. The autonomy
+  panel shows whether Legatus is running and can answer. In "Answered for
+  you" the owner can see what Legatus chose and why, mark a decision as
+  theirs or ask to change it. Legatus wears a crimson legate's helmet
+  ([#4690], [#4719], [#4726], [#4780], #5171, #5321).
 - **A decision form can carry an answer deadline.** The Legatus seat sets one,
   from 5 minutes to 7 days ahead, on a form it can settle from the recommended
   answers. When it expires with the "Legatus answers forms" switch on, those
   answers are taken in Legatus's name, and an answer you save first stands.
-  Extending, cancelling and restoring a deadline, and marking a decision as
-  yours, work through the API only: no countdown or buttons are on screen yet
-  ([#4689]).
+  Desktop and phone show the time left. You can add 30 minutes, cancel
+  the timer or restore it. A form only you can answer says so
+  ([#4689], #5321).
+- **Answer a stopped stage from its card.** The open card, the Stages pane
+  and the phone task screen let you answer the stage's question even when
+  the project's orchestrator is down (#5197).
+- **An issue report can come with a fix.** The form offers to publish the
+  report and ask for a fix by pull request, or to have the defect
+  fixed locally without publishing it (#5138).
 - **Legatus can approve clean issue reports for the Delegatus repository.** It
   requires both the issue-report policy and the installation-wide Legatus
   switch to be on. The policy is set through the API; settings have no switch
@@ -109,29 +84,77 @@ compatibility raises the major version.
 - **An owner's relay request continues on another account** when Codex refuses
   it for quota before any action, if the project's pool has an account with room
   ([#4837]).
-- **Learned memory profiles keep a private Git history.** The owner can export
-  it as a bundle and sync it with a private remote; a public remote is refused.
-  This works through the API, and `delegatus memory-profile format` prints the
-  file layout. There is no screen for it yet ([#4698], [#4713]).
+- **Learned memory profiles keep a private Git history.** In the memory
+  window you can create a profile on this machine, choose which rules to
+  leave out, record changes, read the history and save a copy to a file.
+  Sync with a private remote is available through the API. A public remote
+  is refused. `delegatus memory-profile format` prints the file layout
+  ([#4698], [#4713], #4900).
+- **Connect Claude to Delegatus over MCP.** With OAuth you can grant read-only
+  access, allow project actions such as creating tasks and answering forms,
+  or grant access to the full set of tools. The connector acts within the
+  permissions of the member who authorized it (#5178, #5191, #5233, #5343).
+- **Agents can follow an attached video.** GPT-6.3 Astra can watch it
+  directly. Other Codex models receive key frames and audio or a local
+  transcript. Claude receives the frames and transcript (#5139).
+- **Year in Delegatus** looks back at your busiest day, longest streak,
+  agent-hours, models and tokens from local activity (#5336).
+- **Hide an account you no longer use.** It leaves the pickers and waits
+  under Inactive with its project assignments intact. Show it again or
+  sign in to bring it back. The default account stays visible (#5224).
+- **Telegram group history is optional.** In Telegram settings you can
+  save messages a paired clone sees in a group you belong to, including
+  replies and topics. Each group starts with this off (#5140).
+- **Server health checks can send a one-line Telegram alert** to one
+  configured chat with a dedicated alert key (#5194).
 - **A project can let GitHub CI decide publication checks.** The setting starts
-  off and is set through the API; with it on, publication still checks privacy
+  off and is set through the API. With it on, publication still checks privacy
   and whitespace on your machine ([#4711]).
-- **Codex CLI 0.173.0 and 0.174.0 and Claude Code 2.1.334 are supported**
-  ([#4725], [#4872]).
+- **Download the macOS and Debian or Ubuntu installers** from the project
+  site's install section, alongside the first-run instructions (#5175).
+- **GPT-6.3 Astra is selectable.** The supported Codex CLI versions are
+  0.175.0, 0.177.1 and 0.178.0. Claude Code support reaches 2.1.337
+  (#4968, #4977, #5139).
 
 ### Changed
-- **Update installs the newest version that passed every check.** A newer
-  candidate still being measured is reported as pending; if it is the only
-  candidate ahead of a managed install, Update returns 409 and admits no
-  deployment. When an older verified candidate ahead of the installed version
-  exists, Update can install it. Managed installs no longer deploy a failed
-  revision again by hand
-  ([#4855]).
+- **Update skips a failed or unfinished build.** The Update button and
+  automatic updates each look back over the last eight commits on `main`
+  for the newest one that passes their checks. Automatic updates stay on
+  while they wait. Managed installs still require a verified revision
+  ahead of the installed one ([#4855], #5275).
+- **OpenAI dictation shows your words while you speak.** Speech before the
+  connection opens is kept, and you can edit the draft as text arrives.
+  After a dropped connection, the composer tells you how much audio is
+  missing from the text and whether it was saved. "Retry transcription"
+  uses the saved recording (#4969, #5290).
+- **One token badge covers every engine on a task.** Hover to see the
+  breakdown by model and what the same work would cost at API prices.
+  Token reports count Legatus separately (#4983, #5344).
+- **Seats can rotate by age.** With auto-rotation on, a conversation
+  rotates when idle after six hours by default. Set the age to zero to
+  disable this limit. Delegatus also learns when Claude compacts a seat's
+  history so it can rotate earlier next time (#5309).
+- **The visual critic compares matching screens** when the brief names a
+  design reference and checks for twelve recurring design problems (#4973).
+- **Lane pull requests open as drafts** until required checks pass.
+  A ready pull request stays ready. The merger can put compatible reviewed
+  changes through one full run together (#4966, #5105, #5131, #5174).
+- **Telegram bots and clones send MP4s as playable videos.** You can
+  allow a chat without giving an agent an alias. The report group picker
+  shows chat pictures (#5135, #5208, #5289).
+- **Relay requests can go straight to Legatus.** A verified owner's
+  explicit project choice stands. In a guest chat the agent sees the
+  message you replied to and recent messages. The external relay uses
+  the Codex Cloud account's default service tier (#4850, #4854, #5203,
+  #5288).
 - **Agents send Telegram files directly to allowlisted chats.** The owner
   confirmation page is gone, including the remembered approval. Excel workbooks
   with formulas and other calculated content go through regular inspection. A
-  detected credential blocks the send and tells the agent the class and line
-  ([#4753], [#4853]).
+  detected credential normally blocks the send and tells the agent the
+  class and line. On the operator's explicit order, the operator or a
+  current seat can send a secret as a document to the paired owner's
+  private bot chat. The audit records who sent it and the
+  credential class without the secret ([#4753], [#4853], #5255).
 - **"Needs you" lists only forms that wait for an answer:** decision and
   prototype rounds and secret requests. A stopped lane wakes its project's seat
   and says so in grey on its card. The paid "Asks you" classifier, its switch
@@ -161,7 +184,57 @@ compatibility raises the major version.
 - **The relay service can tell a Delegatus status notice from an agent's
   reply,** when it supports that marker ([#4825]).
 
+### Removed
+- **Fish Audio is no longer a read-aloud provider.** A saved choice falls
+  back to the default provider. The saved key stays in Settings → Keys
+  (#5219).
+
 ### Fixed
+- **Message delivery.** The composer checks the original receipt before
+  offering a resend and clears the warning after confirmation or
+  acknowledgement. Queued pictures travel with their text, and messages
+  sent to a busy seat survive context compaction (#4976, #5101, #5154,
+  #5269, #5323).
+- **Seats pick up waiting work.** Urgent Legatus messages reach an idle
+  seat between ticks. A replacement inherits queued messages, long
+  handoff notes arrive in full, and a lane that stops on another question
+  wakes its seat again (#4752, #5116, #5165, #5201, #5238, #5329).
+- **Restarts and interruptions.** A web restart leaves a working seat and
+  its background commands running. Interrupt stops a long Claude turn,
+  and a restored state directory can recover interrupted work
+  (#5133, #5179, #5181, #5190).
+- **Boards and attachments.** Typing stays responsive during scans and
+  board updates resume after a shared worker drops its last snapshot.
+  Workspace members can open the whole album on a task and the files
+  and pictures in its conversation (#5166, #5170, #5182, #5184).
+- **Telegram replies stay with the form you replied to.** Questions and
+  report sections are spaced apart, and a misleading link label stays
+  plain text. A clone retries a rate-limited send (#5111, #5244, #5294,
+  #5328).
+- **Read-aloud continues after a temporary failure on one passage.**
+  Ambient call audio keeps playing when you lock an iPhone (#4978, #5097).
+- **Account limits still refresh with automatic switching off.** Generated
+  invitations, phone links and review links use the public address set
+  with `DELEGATUS_PUBLIC_ORIGIN` (#4921, #5198, #5230).
+- **Document previews explain the file type limit.** Evidence folders
+  allow image previews only. Opening a text report there now says
+  "This file type cannot be previewed". You can open the report from
+  the project checkout or stage scratch ([#5199], #5200).
+- **Pipeline cards show the next configured engine after an override.**
+  Auto-merge names missing checks, and a final fix accepted after the
+  review budget runs out reaches publication (#5147, #5113, #5305).
+- **A launch interrupted during setup can be retried.** A delivery
+  receipt protects a stage that already received its work. Due retries
+  get a turn even when new launches are waiting (#4353, #5239, #5284).
+- **Lessons from corrections keep their review credit** through duplicate
+  submissions and undo. Stages without a role also get instructions to
+  record corrections (#4677).
+- **Disk cleanup resumes interrupted passes** and reclaims expired stage
+  folders after a move. If a file scan hits its memory limit, the previous
+  catalog stays available (#5022, #5095, #5176, #5195, #5213).
+- **A failed update can reuse or rebuild its release directory.** When
+  checkout cannot proceed, the panel explains why. A rehearsal that could
+  not reach a verdict is marked for retry (#4972, #5145, #5275).
 - **Stuck and refused agents.** A Claude API request that stalls is reported,
   and on Linux an explicit resume recovers it; a Codex turn that is sleeping on
   purpose stays alive; a failed suspended stage can be retried; a resumed Claude
@@ -217,12 +290,17 @@ compatibility raises the major version.
 - **The macOS app can use the microphone** for dictation ([#4805]).
 
 ### Security
+- **An automated Telegram Business reply cannot start work as the owner.**
+  Messages from linked seats name their source installation and carry no
+  local Legatus approval (#5162, #5332).
 - **Relay owner answers with a truncated or unmasked credential are refused**
-  ([#4866]).
+  ([#4866], #5150).
 - **Team members see Legatus history, search results and form media only for
   projects they can open** ([#4829], [#4845]).
 
 ### Maintainer notes
+- **Dedicated runners** can take publication checks, builds and recorded runs.
+  Queue time is credited to the check budget (#5156, #5185, #5188, #5192).
 - **Publication and CI.** Pre-push runs at most four test runners and reuses its
   plan across CPU admission; the publisher is ready for privacy-scan admission;
   squash attribution is verified against the merged PR; tracker audit installs
@@ -6676,8 +6754,8 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 - Implement→review flows with fresh headless reviewer rounds.
 - Remote access over Tailscale behind a token gate.
 
-[Unreleased]: https://github.com/Latand/delegatus/compare/b3fd7b50b09d32240719ae9ea835afa74fbd44ea...HEAD
-[2.8.0]: https://github.com/Latand/delegatus/compare/1c1344776a599789fd90eb925adad361eafec4da...b3fd7b50b09d32240719ae9ea835afa74fbd44ea
+[Unreleased]: https://github.com/Latand/delegatus/compare/1f1cdc9733962c70fe2fbb4ee1dc111221e01728...HEAD
+[2.8.0]: https://github.com/Latand/delegatus/compare/1c1344776a599789fd90eb925adad361eafec4da...1f1cdc9733962c70fe2fbb4ee1dc111221e01728
 [2.7.0]: https://github.com/Latand/delegatus/compare/0e536253bb6cc31580432503eca482e0f82c6ec7...1c1344776a599789fd90eb925adad361eafec4da
 [2.6.0]: https://github.com/Latand/delegatus/compare/d77a75c2a94267f88d3438472559cf495e8ebd72...0e536253bb6cc31580432503eca482e0f82c6ec7
 [2.5.0]: https://github.com/Latand/delegatus/compare/9ca90b0e18a402d35cee267ae61e3b00b4b71fab...d77a75c2a94267f88d3438472559cf495e8ebd72
