@@ -106,6 +106,8 @@ const inputMediaSchema = z.object({
 }).strict();
 const claimMediaSchema = inputMediaSchema.extend({ byte_size: z.number().int().positive().safe().optional() });
 const mentionSchema = z.object({ author_key: id, offset: z.number().int().min(0).max(31999), length: z.number().int().min(1).max(128) }).strict();
+const messageOrigin = z.enum(["human", "bot", "business_bot"]);
+export type RelayMessageOrigin = z.infer<typeof messageOrigin>;
 const messageSchema = z.object({
   id,
   media: z.array(inputMediaSchema).max(MAX_INPUT_MEDIA_REFS).optional(),
@@ -113,6 +115,9 @@ const messageSchema = z.object({
     key: id,
     name: boundedString(128),
     self: z.boolean(),
+    // Who sent the item (relay.md §A.8). business_bot is a Telegram Business
+    // bot replying from the owner's account; absent on older payloads.
+    origin: messageOrigin.optional().catch(undefined),
     tags: z.array(boundedString(32)).max(4).optional(),
   }),
   sent_at: time,
@@ -145,9 +150,16 @@ type RequesterAnchor = {
   conversation: readonly z.infer<typeof messageSchema>[];
 };
 
+/** An automated Business reply is sent by a bot from the owner's account. It
+ * names the owner as its author and still carries no request from anyone. */
+export function automatedTrigger(input: Pick<RequesterAnchor, "respond_to" | "conversation">): boolean {
+  return input.respond_to !== null && input.conversation.some(message => message.id === input.respond_to
+    && message.author.origin === "business_bot");
+}
+
 /** A requester identifies the unique, human-authored trigger in this claim. */
 export function requesterTrigger(input: RequesterAnchor) {
-  if (!input.requester || input.respond_to === null) return null;
+  if (!input.requester || input.respond_to === null || automatedTrigger(input)) return null;
   const matches = input.conversation.filter(message => message.id === input.respond_to);
   const trigger = matches[0];
   return matches.length === 1 && trigger && !trigger.author.self && trigger.author.key === input.requester.key
@@ -159,6 +171,7 @@ export function ownerRequesterTrigger(input: RequesterAnchor) {
 }
 
 export const INVALID_REQUESTER_DETAIL = "Requester does not match the triggering author or the owner delivery context.";
+export const AUTOMATED_TRIGGER_DETAIL = "The triggering message is an automated Business reply sent from the owner's account; it carries no request.";
 const toolSchema = z.object({
   name: boundedString(64).refine((value) => value.length > 0),
   summary: boundedString(240),
@@ -373,7 +386,11 @@ export const requestSchema = z.preprocess((raw, context) => {
       || !requester.is_owner && (requester.is_admin || requester.can_restrict_members || requester.can_delete_messages)
     : requester && (!requesterTrigger(input) || requester.is_owner && requester.is_anonymous_admin
         || request.owner_delivery && !requester.is_owner);
-  if (invalidRequester)
+  // Before any requester or owner authority is recognized: an automated
+  // Business reply starts no work, whatever requester the claim names.
+  if (automatedTrigger(input))
+    context.addIssue({ code: "custom", path: ["input", "respond_to"], message: AUTOMATED_TRIGGER_DETAIL });
+  else if (invalidRequester)
     context.addIssue({ code: "custom", path: ["input", "requester"], message: INVALID_REQUESTER_DETAIL });
   if (request.delivery === "guest") {
     if (request.answer.progress !== "none" || request.owner_delivery || request.input.format || request.answer.attachments
