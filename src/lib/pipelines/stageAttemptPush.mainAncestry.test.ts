@@ -63,6 +63,36 @@ test("a pushed stage head is proved before controller staging can sweep scratch 
   } finally { await f.close(); }
 });
 
+test.each(["shared ancestor", "missing merge receipt", "delivery only", "timeout"] as const)(
+  "a published side cannot bypass custody with %s", async fault => {
+    const f = await fixture();
+    try {
+      await f.git(f.foreign, "commit", "--allow-empty", "-m", "shared ancestor");
+      const ancestor = await f.git(f.foreign, "rev-parse", "HEAD");
+      await f.git(f.foreign, "commit", "--allow-empty", "-m", "side tip");
+      const side = await f.git(f.foreign, "rev-parse", "HEAD");
+      const branch = fault === "delivery only" ? "pipeline/proof" : "other";
+      await f.git(f.foreign, "push", "origin", `HEAD:refs/heads/${branch}`);
+      await f.own("fetch", "origin", branch);
+      if (fault === "shared ancestor") await f.own("merge", "--ff-only", ancestor);
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "integrate side", side);
+      const merge = await f.own("rev-parse", "HEAD");
+      if (fault === "missing merge receipt") await fs.rm(path.join(f.receipt, "commits", merge));
+      const exec: typeof realExec = async (command, args, cwd, env, options) => {
+        if (fault === "timeout" && args[0] === "ls-remote" && args.includes("refs/heads/*"))
+          return { code: 124, stdout: "", stderr: "timeout" };
+        return realExec(command, args, cwd, env, options);
+      };
+      const result = await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW,
+        fault === "delivery only" ? { acceptedHead: f.pipeline.baseRef } : undefined);
+      const refused = fault === "shared ancestor" ? ancestor : fault === "missing merge receipt" ? merge : side;
+      expect(result).toMatchObject(fault === "timeout" ? { ok: false, deferred: true }
+        : { ok: false, error: expect.stringContaining(`commit ${refused} was not created`) });
+      expect(await f.own("rev-parse", "HEAD")).toBe(merge);
+    } finally { await f.close(); }
+  });
+
 test.each(["local", "pushed", "repair"] as const)("PR-base successor refuses a foreign merge parent during %s settlement", async mode => {
   const f = await fixture(false, true, {});
   try {

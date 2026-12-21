@@ -206,7 +206,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const delivery = pipeline.delivery;
     if (!delivery || !delivery.active || delivery.disposition !== "owner" || delivery.ownerId !== pipeline.id
       || delivery.publish !== "enabled") return null;
-    // Only durable same-stage replacement/decision edges carry creation proof.
+    // Earlier launches in this stage can prove individual commits with their own receipts.
     // A later start is a boundary to verify, never evidence of who made its prefix.
     const directories = directory ? [directory] : [];
     let anchor = start.head;
@@ -402,6 +402,24 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       if (fetched.code !== 0) throw new StagePushRemoteUnavailable();
       return baseTip = sha;
     };
+    let publishedSides: Set<string> | undefined;
+    const publishedSide = async (parent: string): Promise<boolean> => {
+      if (!publishedSides) {
+        // Only an independent branch on the verified fetch repository can
+        // attest a merge parent. Local tracking refs can be written by the lane.
+        const heads = await exec("git", ["ls-remote", "--refs", deliveryUrl, "refs/heads/*"],
+          pipeline.worktreeDir, undefined, { timeoutMs: 5000 });
+        if (heads.code !== 0) throw new StagePushRemoteUnavailable();
+        publishedSides = new Set();
+        for (const row of heads.stdout.split("\n")) {
+          if (!row) continue;
+          const match = /^([0-9a-f]{40})\t(refs\/heads\/\S+)$/.exec(row);
+          if (!match) throw new Error("malformed remote branch evidence");
+          if (match[2] !== ref && match[2] !== `refs/heads/${DEFAULT_PIPELINE_BASE_BRANCH}`) publishedSides.add(match[1]);
+        }
+      }
+      return publishedSides.has(parent);
+    };
     const verifiedSuffix = async (target: string, from = repair?.acceptedHead ?? anchor): Promise<string | null> => {
       if (target === from) return null;
       if (target === tip && integrationBase !== null) return null;
@@ -423,9 +441,12 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
         if ((await exec("git", ["merge-base", "--is-ancestor", suffixAnchor, target], pipeline.worktreeDir)).code !== 0)
           return `commit ${target} does not descend from the pipeline base`;
       }
+      // Topological order visits every child before its parents, even across
+      // pages. A single ordinary path overrides every published side path.
+      const needsProof = new Map<string, boolean>();
       // Bound each read, not the number of commits a real stage may create.
       for (let offset = 0; ; offset += 128) {
-        const log = await exec("git", ["rev-list", "--topo-order", "--max-count=128", `--skip=${offset}`, `${suffixAnchor}..${target}`,
+        const log = await exec("git", ["rev-list", "--topo-order", "--parents", "--max-count=128", `--skip=${offset}`, `${suffixAnchor}..${target}`,
           ...[...historyPrefixes].map(sha => `^${sha}`)], pipeline.worktreeDir);
         if (log.code !== 0) return `commit ${target} has unreadable ancestry`;
         const commits = log.stdout.trim().split("\n").filter(Boolean);
@@ -435,13 +456,23 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
           }
           return `commit ${target} has no readable suffix evidence`;
         }
-        for (const sha of commits) {
-          if (!/^[0-9a-f]{40}$/.test(sha)) return `commit ${target} has malformed ancestry evidence`;
+        for (const row of commits) {
+          const [sha, ...parents] = row.split(" ");
+          if (!sha || ![sha, ...parents].every(id => /^[0-9a-f]{40}$/.test(id))) return `commit ${target} has malformed ancestry evidence`;
+          const required = needsProof.get(sha) ?? true;
+          needsProof.delete(sha);
           let created = false;
-          for (const receipts of directories) {
-            if (await smallFile(path.join(receipts, "commits", sha)) === "") { created = true; break; }
+          if (required) {
+            for (const receipts of directories) {
+              if (await smallFile(path.join(receipts, "commits", sha)) === "") { created = true; break; }
+            }
           }
-          if (created) continue;
+          for (const [index, parent] of parents.entries()) {
+            if (needsProof.get(parent)) continue;
+            const side = created && index > 0 && await publishedSide(parent);
+            needsProof.set(parent, required && !side);
+          }
+          if (!required || created) continue;
           if (await nativeCreation(sha)) continue;
           // A stage merges current main to keep up. Its already published
           // ancestors belong to the base, so they need no stage receipt.

@@ -166,6 +166,51 @@ async function parked() {
   return { ...h, id, request };
 }
 
+test("resolve-decision retains the earlier attempt's merge of a published PR branch", async () => {
+  const { fixture, NOW } = await import("./stageAttemptPush.fixture");
+  const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
+  const { realExec } = await import("@/lib/workflows/provision");
+  const { settleStageAttemptPush } = await import("./stageAttemptPush");
+  const f = await fixture();
+  const launch = "stage-proof-decision-child";
+  try {
+    await f.git(f.foreign, "commit", "--allow-empty", "-m", "other branch ancestor");
+    await f.git(f.foreign, "commit", "--allow-empty", "-m", "other branch tip");
+    await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/other");
+    await f.own("fetch", "origin", "other");
+    await f.commit("first attempt output");
+    await f.own("merge", "--no-ff", "-m", "integrate other branch", "FETCH_HEAD");
+    const merge = await f.own("rev-parse", "HEAD");
+
+    const h = await parked();
+    const result = await patchPipeline(h.id, h.request, h.ports, manager);
+    expect(result.error).toBeUndefined();
+    const resumed = current();
+    const run = resumed.runs.find(item => item.stageId === "build")!;
+    const [parent, child] = run.attempts;
+    expect(parent.verdict?.status).toBe("needs_decision");
+    expect(child.decisionAnswerId).toBe(h.request.clientRequestId);
+    // Bind the controller's two attempts to the real Git fixture launches.
+    Object.assign(parent, f.attempt, { completedAt: "2026-10-16T09:30:00.000Z" });
+    Object.assign(child, { launchId: launch, startedAt: "2026-10-16T10:00:00.000Z" });
+    f.pipeline.runs = [run];
+    f.pipeline.decisionAnswers = resumed.decisionAnswers;
+    Object.assign(f.env, await prepareStageGitGuard(launch, f.lane, realExec, child.startedAt!, async () => {}));
+    const head = await f.commit("second attempt output");
+    expect(await f.own("rev-parse", "HEAD^")).toBe(merge);
+    expect(await settleStageAttemptPush(f.pipeline, child, realExec, NOW)).toBeNull();
+    expect(await f.own("rev-parse", "HEAD")).toBe(head);
+
+    await f.git(f.foreign, "push", "origin", "--delete", "other");
+    expect(await settleStageAttemptPush(f.pipeline, child, realExec, NOW)).toMatchObject({
+      ok: false, error: expect.stringContaining("was not created in the attempt worktree"),
+    });
+  } finally {
+    fs.rmSync(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+    await f.close();
+  }
+});
+
 test.each(["0", "1"])("settled question -> fenced answer -> fresh attempt -> final output (drain %s)", async (mode) => {
   process.env.LLV_PIPELINE_ACTIVATION_DRAIN = mode;
   const h = await parked();
