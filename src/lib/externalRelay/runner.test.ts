@@ -1248,11 +1248,13 @@ test("a duplicate claim leaves the held lease alone", async () => {
   const script = stub(
     `const a=process.argv.slice(2);await Bun.stdin.text();await Bun.sleep(500);await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`,
   );
+  const paired = relay(`${server.origin}/v1`);
+  const request = { ...sampleRequest, request_id: "rq_duplicate" };
+  const first = runClaimedRequest(paired, request, undefined, { command: script });
   try {
-    const paired = relay(`${server.origin}/v1`);
-    const request = { ...sampleRequest, request_id: "rq_duplicate" };
-    const first = runClaimedRequest(paired, request, undefined, { command: script });
-    for (let i = 0; i < 30 && readRunLedger().runs.length === 0; i++) await Bun.sleep(20);
+    // The ledger becomes visible before reserveRunAsync returns and marks the
+    // request active. Wait for the original module before checking its copy.
+    for (let i = 0; i < 30 && runningCount(paired.id, "target_1") === 0; i++) await Bun.sleep(20);
     expect(readRunLedger().runs.map((run) => run.requestId)).toContain(request.request_id);
     const routeCopy = await import("./runner.ts" + "?route-copy") as typeof import("./runner");
     expect(routeCopy.runningCount(paired.id, "target_1")).toBe(1);
@@ -1261,7 +1263,7 @@ test("a duplicate claim leaves the held lease alone", async () => {
     expect((await first)?.outcome).toBe("answered");
     expect(completions).toHaveLength(1);
   } finally {
-    await server.close();
+    try { await first; } finally { await server.close(); }
   }
 });
 test("newly confirmed targets default to a 30 minute hard cap and have no grants", async () => {
