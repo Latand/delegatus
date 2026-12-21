@@ -188,6 +188,105 @@ const HEAD_RETRY_BUDGET_MS = 30_000;
 type HeadRetryTiming = { now(): number; sleep(ms: number): Promise<void> };
 export type StagePullRequestRecovery = { allowTerminalRefresh?: boolean; authorize?: () => boolean };
 
+type Found = { ok: true; number: number | null; body?: string; title?: string; gitEvidence?: true }
+  | (Extract<StagePullRequestResult, { ok: false }> & { retryHead?: true; staleHead?: string; number?: number; unavailable?: true });
+
+function pullRequestReader(pipeline: Pipeline, delivery: NonNullable<Pipeline["delivery"]>, exec: ExecPort,
+  acceptedHead: string, refresh: boolean, repository: string, pushRepository: string, canonical: ReturnType<typeof canonicalRepository>) {
+  const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
+  const crossRepository = repository !== pushRepository;
+  return async (timeoutMs: number): Promise<Found> => {
+    const linked = delivery.target.pr;
+    const fields = "number,headRefName,baseRefName,state,headRefOid,isCrossRepository"
+      + (crossRepository ? ",headRepository,headRepositoryOwner" : "") + (refresh ? ",body,title" : "");
+    const args = linked !== undefined
+      ? ["pr", "view", String(linked), "--repo", repository, "--json", fields]
+      : ["pr", "list", "--repo", repository, "--head", branch,
+        "--state", "open", "--limit", "2", "--json", fields];
+    let rows: unknown;
+    try {
+      const read = await exec("gh", args, pipeline.worktreeDir, undefined, { timeoutMs });
+      if (read.code !== 0) return { ok: false, unavailable: true, error: "the delivery pull request lookup failed" };
+      rows = linked !== undefined ? [JSON.parse(read.stdout)] : JSON.parse(read.stdout);
+    } catch { return { ok: false, unavailable: true, error: refresh
+      ? "the delivery pull request body refresh could not be verified; the stage cannot pass without it"
+      : "the delivery pull request could not be verified; the stage cannot pass without it" }; }
+    if (!Array.isArray(rows) || rows.length > 1) return { ok: false, error: "the delivery pull request is ambiguous" };
+    if (!rows.length) return { ok: true, number: null };
+    const pr = rows[0];
+    // Check the head before the base so an earlier PR with the wrong
+    // destination remains a visible refusal.
+    const mismatches = [
+      !Number.isSafeInteger(pr?.number) || pr.number < 1 || (linked !== undefined && pr.number !== linked) ? "number" : null,
+      pr?.state !== "OPEN" ? `state (expected OPEN, received ${["CLOSED", "MERGED"].includes(pr?.state) ? pr.state : "unknown"})` : null,
+      pr?.headRefName !== branch ? "headRefName" : null,
+      pr?.headRefOid !== acceptedHead ? "headRefOid" : null,
+      pr?.isCrossRepository !== crossRepository ? `isCrossRepository (expected ${crossRepository ? "the fork" : "same repository"})` : null,
+      crossRepository && canonical(`${pr?.headRepositoryOwner?.login}/${pr?.headRepository?.name}`.toLowerCase()).toLowerCase() !== pushRepository
+        ? "headRepository (expected the delivery remote's repository)" : null,
+      pr?.baseRefName !== pipeline.baseBranch
+        ? "baseRefName (expected the lane's baseBranch; correct the PR base before retrying)" : null,
+    ].filter(Boolean);
+    if (mismatches.length) return { ok: false, number: Number.isSafeInteger(pr?.number) ? pr.number : linked,
+      error: `the delivery pull request differs in ${mismatches.join(", ")}`,
+      ...(mismatches.length === 1 && mismatches[0] === "headRefOid" ? { retryHead: true, staleHead: pr.headRefOid, number: pr.number } : {}) };
+    return { ok: true, number: pr.number,
+      body: typeof pr.body === "string" ? pr.body : undefined, title: typeof pr.title === "string" ? pr.title : undefined };
+  };
+}
+
+/** An explicit title edit can only touch the linked PR. A Git receipt alone
+ * cannot verify the result, even if the forge lost the write response. */
+export async function updateStagePullRequestTitle(pipeline: Pipeline, title: string, exec: ExecPort,
+  authorize: () => boolean): Promise<StagePullRequestResult> {
+  const delivery = pipeline.delivery;
+  // A completed lane may already have released its worktree.
+  if (pipeline.state === "completed" && !await pathExists(pipeline.worktreeDir)) {
+    pipeline = { ...pipeline, worktreeDir: pipeline.repoDir };
+  }
+  const number = delivery?.target.pr;
+  const pr = delivery && deliveryPullRequestRepository(delivery.target);
+  const push = delivery && githubRepositoryOfRemote(delivery.target.remote);
+  if (!delivery || !number || !pr || !push) return { ok: false, error: "missing delivery pull request target" };
+  const canonical = canonicalRepository();
+  const repository = canonical(pr).toLowerCase();
+  const read = pullRequestReader(pipeline, delivery, exec, pipeline.publishedCommit ?? pipeline.lastPassedCommit,
+    true, repository, canonical(push).toLowerCase(), canonical);
+  const found = await read(15_000);
+  if (!found.ok) return found;
+  if (found.title === undefined || found.body === undefined) return { ok: false, error: "incomplete pull request text" };
+  if (found.title === title) return { ok: true };
+  const combined = await inspectPullRequestText("title/body", `${title}\n${found.body}`);
+  if (!combined.ok) return combined;
+  const gate = path.join(pipeline.worktreeDir, "scripts", "privacy-publication-gate.ts");
+  if (await pathExists(gate)) {
+    const directory = await fs.mkdtemp(path.join(pipelineArtifactsDir(pipeline.id), "title-"));
+    try {
+      const file = path.join(directory, "title.txt");
+      const body = path.join(directory, "body.md");
+      await fs.writeFile(file, title, { mode: 0o600 });
+      await fs.writeFile(body, found.body, { mode: 0o600 });
+      const checked = await inspectRepositoryText("title", file, gate, file, body, pipeline, exec, { now: () => performance.now(), sleep });
+      if (!checked.ok) return checked;
+    } finally { await fs.rm(directory, { recursive: true, force: true }); }
+  }
+  if (!authorize()) return { ok: false, error: "title edit lost its delivery or caller authority" };
+  try {
+    await exec("gh", ["api", "-X", "PATCH", `repos/${repository}/pulls/${number}`, "-f", `title=${title}`],
+      pipeline.worktreeDir, engineForgeWriteEnv(), { timeoutMs: 30_000 });
+  } catch { /* Read back even after a transport failure. */ }
+  const verified = await read(15_000);
+  return verified.ok && verified.title === title ? { ok: true }
+    : { ok: false, error: "could not verify the pull request title after PATCH" };
+}
+
+async function pathExists(file: string) {
+  return fs.access(file).then(() => true).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  });
+}
+
 /** Called under the settlement's lane lock and cancellation fence, outside
  * the state mutation lease. Discovery recovers a create whose reply was lost. */
 export async function ensureStagePullRequest(pipeline: Pipeline, attempt: PipelineStageAttempt, exec: ExecPort, acceptedHead = pipeline.lastPassedCommit,
@@ -230,8 +329,6 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     && operation.epoch === delivery.epoch && operation.state === "settled" && operation.passedStage === true
     && operation.requestKey === `pass:${pipeline.cursor?.stageId}:${attempt.n}`
     && operation.result?.ok === true && operation.result.remote === "published";
-  type Found = { ok: true; number: number | null; body?: string; title?: string; gitEvidence?: true }
-    | (Extract<StagePullRequestResult, { ok: false }> & { retryHead?: true; staleHead?: string; number?: number; unavailable?: true });
   // Publication and review capture use Git. This proof never authorizes a
   // forge merge, which still requires its head to equal the reviewed commit.
   const proofTarget = { remote: delivery.target.remote, branch: delivery.target.branch, pr: delivery.target.pr,
@@ -265,44 +362,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       return ownsPublication() && remote.code === 0 && remote.stdout.trim() === `${acceptedHead}\trefs/heads/${branch}`;
     } catch { return false; }
   };
-  const readOnce = async (timeoutMs: number): Promise<Found> => {
-    const linked = delivery.target.pr;
-    const fields = "number,headRefName,baseRefName,state,headRefOid,isCrossRepository"
-      + (crossRepository ? ",headRepository,headRepositoryOwner" : "") + (refresh ? ",body,title" : "");
-    const args = linked !== undefined
-      ? ["pr", "view", String(linked), "--repo", repository, "--json", fields]
-      : ["pr", "list", "--repo", repository, "--head", branch,
-        "--state", "open", "--limit", "2", "--json", fields];
-    let rows: unknown;
-    try {
-      const read = await exec("gh", args, pipeline.worktreeDir, undefined, { timeoutMs });
-      if (read.code !== 0) return { ok: false, unavailable: true, error: "the delivery pull request lookup failed" };
-      rows = linked !== undefined ? [JSON.parse(read.stdout)] : JSON.parse(read.stdout);
-    } catch { return { ok: false, unavailable: true, error: refresh
-      ? "the delivery pull request body refresh could not be verified; the stage cannot pass without it"
-      : "the delivery pull request could not be verified; the stage cannot pass without it" }; }
-    if (!Array.isArray(rows) || rows.length > 1) return { ok: false, error: "the delivery pull request is ambiguous" };
-    if (!rows.length) return { ok: true, number: null };
-    const pr = rows[0];
-    // Check the head before the base so an earlier PR with the wrong
-    // destination remains a visible refusal.
-    const mismatches = [
-      !Number.isSafeInteger(pr?.number) || pr.number < 1 || (linked !== undefined && pr.number !== linked) ? "number" : null,
-      pr?.state !== "OPEN" ? `state (expected OPEN, received ${["CLOSED", "MERGED"].includes(pr?.state) ? pr.state : "unknown"})` : null,
-      pr?.headRefName !== branch ? "headRefName" : null,
-      pr?.headRefOid !== acceptedHead ? "headRefOid" : null,
-      pr?.isCrossRepository !== crossRepository ? `isCrossRepository (expected ${crossRepository ? "the fork" : "same repository"})` : null,
-      crossRepository && canonical(`${pr?.headRepositoryOwner?.login}/${pr?.headRepository?.name}`.toLowerCase()).toLowerCase() !== pushRepository
-        ? "headRepository (expected the delivery remote's repository)" : null,
-      pr?.baseRefName !== pipeline.baseBranch
-        ? "baseRefName (expected the lane's baseBranch; correct the PR base before retrying)" : null,
-    ].filter(Boolean);
-    if (mismatches.length) return { ok: false, number: Number.isSafeInteger(pr?.number) ? pr.number : linked,
-      error: `the delivery pull request differs in ${mismatches.join(", ")}`,
-      ...(mismatches.length === 1 && mismatches[0] === "headRefOid" ? { retryHead: true, staleHead: pr.headRefOid, number: pr.number } : {}) };
-    return { ok: true, number: pr.number,
-      body: typeof pr.body === "string" ? pr.body : undefined, title: typeof pr.title === "string" ? pr.title : undefined };
-  };
+  const readOnce = pullRequestReader(pipeline, delivery, exec, acceptedHead, refresh, repository, pushRepository, canonical);
   const find = async (): Promise<Found> => {
     let found = await readOnce(30_000);
     if (found.ok || !found.retryHead || !justPublished) return found;
@@ -455,10 +515,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         await fs.writeFile(bodyFile, body, { mode: 0o600 });
         await fs.writeFile(titleFile, title, { mode: 0o600 });
         const gate = path.join(pipeline.worktreeDir, "scripts", "privacy-publication-gate.ts");
-        const hasGate = await fs.access(gate).then(() => true).catch(error => {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-          throw error;
-        });
+        const hasGate = await pathExists(gate);
         let inspection: Extract<StagePullRequestResult, { ok: false }> | undefined;
         if (hasGate) {
           for (const [part, file] of [["title", titleFile], ["body", bodyFile]] as const) {
