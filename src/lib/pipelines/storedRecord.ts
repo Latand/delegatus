@@ -231,7 +231,8 @@ function isHeadContinuation(value: unknown): boolean {
   return ["sha", "parentSha"].every(key => typeof row[key] === "string" && /^[0-9a-f]{40}$/i.test(row[key] as string))
     && typeof row.at === "string" && Number.isFinite(Date.parse(row.at))
     && (row.by === "operator" || row.by === "agent")
-    && (row.conversationId === undefined || typeof row.conversationId === "string");
+    && (row.conversationId === undefined || typeof row.conversationId === "string")
+    && (row.parkedReason === undefined || typeof row.parkedReason === "string");
 }
 
 /** New optional cleanup checkpoints keep legacy repair rows readable. */

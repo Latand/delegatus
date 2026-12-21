@@ -2033,6 +2033,36 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("draft-no-auto-merge")).toBeUndefined();
   });
 
+  test("the published head of a stage that did not pass keeps the PR a draft", async () => {
+    const record = lane("parked-failed");
+    record.baseBranch = "main";
+    record.state = "needs_decision";
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.lastPassedCommit = HEAD_A;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    expect(h.writes).toEqual([]);
+    // The lane accepts the head with a later pass: the same evidence readies it.
+    h.pipeline(record.id).lastPassedCommit = HEAD_X;
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test("a head that stops being accepted before the ready write keeps the PR a draft", async () => {
+    const [record] = draftLanes([11]);
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record!], prs: [openPr(11, { isDraft: true })] });
+    const write = h.ports.write;
+    await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {
+      h.pipeline("draft-11").lastPassedCommit = HEAD_B;
+      return write(args, repository, guard);
+    } });
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+  });
+
   /** Completed lanes with their own PR, one per number, on one repository and base. */
   const draftLanes = (numbers: number[]) => numbers.map(number => {
     const record = lane(`draft-${number}`);
@@ -2133,7 +2163,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await sweepAutoMerge(ports);
     expect(attempts).toBe(1);
     failing = false;
-    h.pipeline("draft-11").publishedCommit = HEAD_X;
+    h.pipeline("draft-11").lastPassedCommit = h.pipeline("draft-11").publishedCommit = HEAD_X;
     h.prs.get(11)!.head = HEAD_X;
     await sweepAutoMerge(ports);
     // The read, then the confirmation read after marking the PR ready.

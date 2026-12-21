@@ -1,6 +1,9 @@
-import { expect, test, loadPipelines, savePipelines, patchPipeline, fs, path, realProvisioningRepo } from "./engine.fixture";
+import { expect, test, harness, create as createLane, loadPipelines, savePipelines, patchPipeline, rawPatchPipeline, tickPipelines, fs, path, realProvisioningRepo } from "./engine.fixture";
 import { settlePipelineControllerJobs } from "./controllerJobs";
-import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
+import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/settings";
+import { createClaudeCloudStageClient } from "./cloudClaudeClient";
+import { fakeClaudeCloud } from "./claudeCloud.fixture";
+import { PUBLICATION_PENDING_DETAIL } from "./headContinuation";
 import { create, stage, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
 
 const failVerdict = 'Partial.\n\n```json\n{"status":"fail","findings":["P1 — existing.txt:1 the work is unfinished"]}\n```';
@@ -11,7 +14,12 @@ const diffOf = (after: string, before = "before") => [
 
 /** A Codex Cloud builder in a real repository whose first attempt returned a
     partial diff and a fail verdict, with that diff committed by the seat. */
-async function partialCloudBuilder(name: string, committed = true) {
+const builder = { ...stage, id: "build", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}}", next: null };
+const fixer = { ...builder, id: "fix", role: { roleId: "builder", params: { mode: "apply-fixes" } }, next: "review" };
+const reviewer = { ...stage, id: "review", next: null };
+const failReason = "P1 — existing.txt:1 the work is unfinished";
+
+async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) {
   const native = await realProvisioningRepo(name);
   const { repo, root, git, realExec } = native;
   fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
@@ -23,7 +31,7 @@ async function partialCloudBuilder(name: string, committed = true) {
   const { h } = context;
   h.ports.exec = realExec;
   const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
-  await create(h.ports, [{ ...stage, id: "build", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}}", next: null }] as never,
+  await create(h.ports, stages as never,
     { publication: "remote-branch", repoDir: repo });
   setCodexCloudEnvironmentId(lane().project, "env-fixture");
   let reply = failVerdict, diff = diffOf("partial");
@@ -34,11 +42,15 @@ async function partialCloudBuilder(name: string, committed = true) {
   const base = lane().lastPassedCommit;
   expect({ state: lane().state, detail: lane().stateDetail }).toMatchObject({ state: "needs_decision" });
   expect(attempt().verdict?.status).toBe("fail");
-  expect(await git(lane().worktreeDir, "diff", "--cached", "--name-only")).toBe("existing.txt");
-  if (committed) await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
+  if (attempt().effectiveRole.access === "read-write") {
+    expect(await git(lane().worktreeDir, "diff", "--cached", "--name-only")).toBe("existing.txt");
+    await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
+  }
   const remoteHead = async () => (await git(repo, "ls-remote", "--heads", "origin", `refs/heads/${lane().branch}`)).split("\t")[0]!;
+  const head = () => git(lane().worktreeDir, "rev-parse", "HEAD");
+  const publish = async (acceptedSha: string) => patchPipeline(lane().id, { action: "publish", acceptedSha }, h.ports);
   const settle = async (h2: typeof h) => { for (let i = 0; i < 4; i++) await step(h2); };
-  return { ...context, ...native, base, remoteHead, settle, worktree: () => lane().worktreeDir,
+  return { ...context, ...native, base, origin, remoteHead, head, publish, settle, worktree: () => lane().worktreeDir,
     reply: (next: string) => { reply = next; }, diff: (next: string) => { diff = next; },
     cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); } };
 }
@@ -173,8 +185,239 @@ test("a continuation whose worktree was reset starts from the accepted head agai
     expect(attempt().cloud?.continuedFrom).toBeUndefined();
     expect(attempt().cloud?.headSha).toBe(f.base);
     // The remote lane branch is ahead of the accepted head, so the Cloud attempt is refused
-    // and names the publish route instead of silently building on a head nobody accepted.
+    // and names the reset instead of a publication the fast-forward rule would refuse.
     expect(submits).toHaveLength(1);
     expect(attempt().error).toContain("published lane branch");
+    expect(attempt().error).toContain(`Reset the lane worktree to ${head}`);
+    expect(attempt().error).not.toContain("pipeline_action publish");
+    // A different head that dropped the published one is refused with the same way back.
+    fs.writeFileSync(path.join(f.worktree(), "existing.txt"), "other\n");
+    await git(f.worktree(), "commit", "-am", "Diverge");
+    const refused = await f.publish(await f.head());
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain(`Reset the lane worktree to ${head}`);
+    expect(lane().runs[0]!.attempts.filter(item => item.headContinuation).map(item => item.headContinuation!.sha)).toEqual([head]);
+    // Following it continues the lane.
+    await git(f.worktree(), "reset", "--hard", head);
+    f.reply(passVerdict); f.diff(diffOf("complete", "partial"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits.at(-1)!.headSha).toBe(head);
+    expect(lane().state).toBe("completed");
   } finally { await f.cleanup(); }
 }, 90_000);
+
+test.each(["empty", "partial"] as const)("a continued fixer that fails again parks again and accepts nothing (%s diff)", async change => {
+  const f = await partialCloudBuilder(`continuation-fixer-${change}`, [fixer, reviewer]);
+  try {
+    const { h, submits } = f;
+    const head = await f.head();
+    expect((await f.publish(head)).error).toBeUndefined();
+    await f.settle(h);
+    f.diff(change === "empty" ? "" : diffOf("partial two", "partial"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h); await f.settle(h);
+    expect(attempt().cloud?.continuedFrom?.sha).toBe(head);
+    expect({ state: lane().state, cursor: lane().cursor?.stageId }).toEqual({ state: "needs_decision", cursor: "fix" });
+    expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+    expect(attempt().acceptedForReview).toBeUndefined();
+    expect(lane().lastPassedCommit).toBe(f.base);
+    expect(lane().runs.find(run => run.stageId === "review")?.attempts ?? []).toHaveLength(0);
+    expect(submits).toHaveLength(2);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a read-only stage never publishes a head for continuation and pays for no second run", async () => {
+  const f = await partialCloudBuilder("continuation-read-only", [reviewer]);
+  try {
+    const { h, git, submits } = f;
+    fs.writeFileSync(path.join(f.worktree(), "existing.txt"), "fixed\n");
+    await git(f.worktree(), "commit", "-am", "Seat fix");
+    const refused = await f.publish(await f.head());
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("read-only");
+    expect(refused.error).not.toContain("pipeline_action publish");
+    expect(attempt().headContinuation).toBeUndefined();
+    expect(await f.remoteHead()).toBe(f.base);
+    f.reply(passVerdict);
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits).toHaveLength(1);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain("read-only");
+    expect(attempt().error).not.toContain("pipeline_action publish");
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a retry before the publication settles is refused and the publication still lands", async () => {
+  const f = await partialCloudBuilder("continuation-early-retry");
+  try {
+    const { h, submits } = f;
+    const head = await f.head();
+    const operator = { kind: "operator" } as never;
+    expect((await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    for (const state of ["pending", "running"] as const) {
+      const record = lane();
+      record.delivery!.operation!.state = state;
+      savePipelines([record]);
+      const early = await rawPatchPipeline(lane().id, { action: "retry-stage" }, h.ports, operator);
+      expect(early.status).toBe(409);
+      expect(early.error).toContain("still being published");
+      expect(lane().runs[0]!.attempts).toHaveLength(1);
+      expect(lane().state).toBe("needs_decision");
+      record.delivery!.operation!.state = "pending";
+      savePipelines([record]);
+    }
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(head);
+    f.reply(passVerdict); f.diff(diffOf("complete", "partial"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits.map(item => item.headSha)).toEqual([f.base, head]);
+    expect(lane().state).toBe("completed");
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("the lane keeps its own reason after a landed publication, a refused one and a repeat", async () => {
+  const f = await partialCloudBuilder("continuation-reason");
+  try {
+    const { h } = f;
+    const head = await f.head();
+    expect(lane().stateDetail).toBe(failReason);
+    const hook = path.join(f.origin, "hooks", "pre-receive");
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, "#!/bin/sh\necho REFUSED-BY-POLICY >&2\nexit 1\n", { mode: 0o755 });
+    // Twice: a repeated request must not record the refusal as the stage's reason.
+    for (let round = 0; round < 2; round++) {
+      expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+      await f.settle(h);
+      expect(lane().delivery?.operation?.result?.ok).toBe(false);
+      expect(lane().stateDetail).toStartWith("publishing the failed stage's head: ");
+      expect(lane().stateDetail).toEndWith(`\nThe stage is still parked on: ${failReason}`);
+      expect(lane().state).toBe("needs_decision");
+      expect(lane().lastPassedCommit).toBe(f.base);
+      expect(await f.remoteHead()).toBe(f.base);
+    }
+    fs.rmSync(hook);
+    expect((await f.publish(head)).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(head);
+    expect(lane().stateDetail).toBe(failReason);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test.each([true, false])("a restart mid-publication restores the lane's reason (push landed: %p)", async landed => {
+  const f = await partialCloudBuilder(`continuation-restart-${landed}`);
+  try {
+    const { h, submits } = f;
+    const head = await f.head();
+    expect((await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, { kind: "operator" } as never)).error).toBeUndefined();
+    expect(lane().stateDetail).toBe(PUBLICATION_PENDING_DETAIL);
+    const { publishPipelineBranch } = await import("./git");
+    await publishPipelineBranch(lane(), async (command, args, cwd, env, options) => {
+      if (args[0] === "push") {
+        if (landed) await h.ports.exec(command, args, cwd, env, options);
+        throw new Error("publisher interrupted");
+      }
+      return h.ports.exec(command, args, cwd, env, options);
+    }, { acceptedSha: head });
+    // The stopped Viewer recorded neither the outcome nor its own end.
+    const record = lane(), executor = record.delivery!.operation!.executor!;
+    expect(record.delivery!.operation!.state).toBe("running");
+    delete executor.finished; delete executor.result; executor.pid = 999_999;
+    savePipelines([record]);
+    await f.settle(h);
+    expect(lane().delivery?.operation?.state).toBe("settled");
+    expect(lane().lastPassedCommit).toBe(f.base);
+    if (landed) expect(lane().stateDetail).toBe(failReason);
+    else {
+      expect(lane().stateDetail).toContain("interrupted publication did not leave its accepted head on the remote");
+      expect(lane().stateDetail).toEndWith(failReason);
+      expect((await f.publish(head)).error).toBeUndefined();
+      await f.settle(h);
+    }
+    f.reply(passVerdict); f.diff(diffOf("complete", "partial"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits.at(-1)!.headSha).toBe(head);
+    expect(lane().state).toBe("completed");
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a builder that fails again after a continuation publishes its next head and continues from it", async () => {
+  const f = await partialCloudBuilder("continuation-rounds");
+  try {
+    const { h, git, submits } = f;
+    const first = await f.head();
+    expect((await f.publish(first)).error).toBeUndefined();
+    await f.settle(h);
+    f.diff(diffOf("two", "partial"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+    expect(lane().lastPassedCommit).toBe(f.base);
+    await git(f.worktree(), "commit", "-m", "Land the second partial diff");
+    const second = await f.head();
+    expect((await f.publish(second)).error).toBeUndefined();
+    await f.settle(h);
+    expect(lane().stateDetail).toBe(failReason);
+    f.reply(passVerdict); f.diff(diffOf("three", "two"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits.map(item => item.headSha)).toEqual([f.base, first, second]);
+    expect(lane().state).toBe("completed");
+    expect(await f.remoteHead()).toBe(lane().lastPassedCommit);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a Claude Cloud builder that ended partial continues from its published head", async () => {
+  const native = await realProvisioningRepo("continuation-claude");
+  const { repo, root, git, realExec } = native;
+  const token = "Receipt {TOKEN}\n";
+  const one = fakeClaudeCloud({ exportDiff: diffOf("partial"), finalMessage: token + failVerdict });
+  const two = fakeClaudeCloud({ sessionId: "cse_fixture0002", exportDiff: diffOf("complete", "partial") });
+  try {
+    fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
+    await git(repo, "add", "."); await git(repo, "commit", "-m", "base");
+    const origin = path.join(root, "origin.git"), remote = "https://github.com/sample/project.git";
+    await git(root, "init", "--bare", "--initial-branch=main", origin);
+    await git(repo, "remote", "add", "origin", origin); await git(repo, "push", "origin", "main");
+    const h = harness();
+    let clock = Date.UTC(2026, 10, 1);
+    h.ports.now = () => new Date(clock).toISOString();
+    h.ports.resolveProjectSpawn = (engine, request) => ({ kind: "available", account: { engine, accountId: request.requestedId ?? "account-a", kind: "managed",
+      home: path.resolve("fixture-account"), transcriptRoot: path.resolve("fixture-account"), env: { NODE_ENV: "test" } } });
+    const connect = (cloud: typeof one) => { h.ports.claudeCloudClient = createClaudeCloudStageClient({ ...cloud.dependencies, queueTaskPreparation: () => {} }); };
+    connect(one);
+    await createLane(h.ports, [{ ...builder, runtime: "claude-cloud", engine: "claude", model: "opus", effort: "high" }] as never,
+      { publication: "remote-branch", repoDir: repo });
+    const record = lane();
+    record.project = "claude-cloud-continuation"; record.inputContext = { handoffDigest: "Preserve the accepted scope." };
+    record.delivery!.target.remote = remote; record.baseBranch = "main";
+    savePipelines([record]);
+    expect(setClaudeCloudTasks(record.project, [{ accountId: "account-a", taskId: "task-1" }])).toBe(true);
+    h.ports.exec = async (command, args, cwd, env, options) => realExec(command, args.map(arg => arg === remote ? origin : arg), cwd, env, options);
+    const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
+    const run = async () => {
+      for (let i = 0; i < 16 && ["provisioning", "running"].includes(lane().state); i++) {
+        clock += 30_000; await tickPipelines([], h.ports); await settlePipelineControllerJobs();
+      }
+    };
+    await run();
+    expect({ state: lane().state, detail: lane().stateDetail }).toEqual({ state: "needs_decision", detail: failReason });
+    const base = lane().lastPassedCommit;
+    await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
+    const head = await git(lane().worktreeDir, "rev-parse", "HEAD");
+    expect((await patchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 4; i++) { await tickPipelines([], h.ports); await settlePipelineControllerJobs(); }
+    expect(lane()).toMatchObject({ state: "needs_decision", stateDetail: failReason, lastPassedCommit: base, publishedCommit: head });
+    connect(two);
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await run();
+    expect(attempt().cloud?.continuedFrom).toEqual({ sha: head, parentSha: base, attempt: 1 });
+    expect({ state: lane().state, detail: lane().stateDetail }).toMatchObject({ state: "completed" });
+    expect([one.runCalls(), two.runCalls()]).toEqual([1, 1]);
+    expect(await git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("complete");
+    expect(await git(lane().worktreeDir, "rev-parse", "HEAD~1")).toBe(head);
+  } finally { one.stop(); two.stop(); await settlePipelineControllerJobs(); fs.rmSync(root, { recursive: true, force: true }); }
+}, 120_000);

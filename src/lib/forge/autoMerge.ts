@@ -686,6 +686,14 @@ function headBeforeLocalOutput(pipeline: Pipeline): string | null {
   return typeof baseHead === "string" && /^[0-9a-f]{40}$/i.test(baseHead) && baseHead !== pipeline.lastPassedCommit ? baseHead : null;
 }
 
+/** The published head may become ready for review only when the lane accepted
+ * it. A parked lane can publish the head of a stage that did not pass, for a
+ * Cloud retry to continue; that head never leaves draft. */
+function publishedHeadAccepted(pipeline: Pipeline): boolean {
+  const published = pipeline.publishedCommit;
+  return Boolean(published) && (published === pipeline.lastPassedCommit || published === headBeforeLocalOutput(pipeline));
+}
+
 /** A terminal declared-output commit can remain local. The same proof admits
  * its preceding PR head before either open-PR checks or closed-PR receipts. */
 function admitLocalOutputHead(pipeline: Pipeline, merge: PipelineMerge, head: string): void {
@@ -854,7 +862,8 @@ async function reconcileDraftReadiness(
     const setDraft = (draft: boolean) => ports.write(
       ["pr", "ready", String(number), "--repo", repository, ...(draft ? ["--undo"] : [])],
       repository, () => {
-        if (!currentOwner()) throw new Error("Lane delivery changed before updating draft readiness");
+        const live = currentOwner();
+        if (!live || (!draft && !publishedHeadAccepted(live))) throw new Error("Lane delivery changed before updating draft readiness");
       },
     );
     try {
@@ -893,7 +902,7 @@ async function reconcileDraftReadiness(
         await reconcileDraftStop(live, expected, ports, null);
         continue;
       }
-      const reason = targetMatches
+      const reason = targetMatches && publishedHeadAccepted(live)
         ? draftCheckStop(readiness.view, currentPolicy?.contexts ?? null, unknownRequirements(currentPolicy, observed.baseBranch))
         : MERGE_REASONS.draft;
       if (reason !== null) {

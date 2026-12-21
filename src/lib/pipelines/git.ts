@@ -35,6 +35,7 @@ import { deliveryJournal, deliveryOwnerError, findPipelineRecord, pipelineArtifa
 import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
+import { PUBLICATION_PENDING_DETAIL, settleContinuationDetail } from "./headContinuation";
 import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
 import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { cpuPriorityEnv } from "@/lib/runtime/cpuPriority";
@@ -2278,7 +2279,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       // Nothing could execute before locking. Record that known refusal on
       // this admission without replacing a newer reservation or lane detail.
       delivery.operation = { ...delivery.operation, state: "settled", result };
-      if (current.stateDetail === "publication accepted; remote verification pending") current.stateDetail = result.error;
+      if (!settleContinuationDetail(current, request.acceptedSha, result)
+        && current.stateDetail === PUBLICATION_PENDING_DETAIL) current.stateDetail = result.error;
       deliveryJournal(current, "recovery", `publication refused before execution: ${result.error}`);
       tx.put(current);
     });
@@ -2318,6 +2320,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         || (!previous.fence && current.state === "paused"))) {
         const error = "publication admission superseded before execution";
         current.delivery.operation = { ...previous, state: "settled", result: { ok: false, error, outcome: "superseded" } };
+        settleContinuationDetail(current, previous.sha, { ok: false, error, outcome: "superseded" });
         deliveryJournal(current, "recovery", error); tx.put(current);
         return { error, superseded: true };
       }
@@ -2610,7 +2613,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       delivery.operation = { ...delivery.operation, state: "settled", result };
       const awaitingPass = delivery.operation.passedStage && current.cursor?.state === "committing"
         && current.runs.find((run) => run.stageId === current.cursor?.stageId)?.attempts.at(-1)?.verdict?.status === "pass";
-      if (matches(current) && (current.stateDetail === "publication accepted; remote verification pending" || awaitingPass)) current.stateDetail = result.ok
+      if (!settleContinuationDetail(current, delivery.operation.sha, result)
+        && matches(current) && (current.stateDetail === PUBLICATION_PENDING_DETAIL || awaitingPass)) current.stateDetail = result.ok
         ? result.remote === "published" ? null : "publication checked; remote is unavailable"
         : result.error;
       const timing = publicationPhaseDetail(result.phaseTimings);
@@ -2707,7 +2711,9 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       }
       current.delivery.operation = { ...current.delivery.operation, state: "settled", result };
       if (result.ok) current.publishedCommit = operation.sha;
-      else if ((current.state === "running" || (current.state === "needs_decision" && publicationPark)) && current.cursor?.state === "committing"
+      const continuation = settleContinuationDetail(current, operation.sha, result);
+      if (!continuation && result.ok && current.stateDetail === PUBLICATION_PENDING_DETAIL) current.stateDetail = null;
+      else if (!continuation && !result.ok && (current.state === "running" || (current.state === "needs_decision" && publicationPark)) && current.cursor?.state === "committing"
         && current.lastPassedCommit === operation.sha) current.stateDetail = result.error;
       const timing = publicationPhaseDetail(result.phaseTimings);
       deliveryJournal(current, "recovery", `publisher quiescent; remote reconciled${timing}`, conversationId);

@@ -25,6 +25,7 @@ import { HostedCloudError } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
+import { continuationPublicationUnsettled, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, unacceptedPublishedHeads } from "./headContinuation";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -5893,19 +5894,27 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
 }
 
 /** The parked stage attempt whose committed head can be published as the
-    start of a cloud retry. Only a stage that did not pass qualifies: a pass
-    (or a head already accepted for review) takes the passed-stage routes, and
-    nothing here changes `lastPassedCommit` or the attempt's verdict. */
+    start of a cloud retry. Only a read-write stage that did not pass
+    qualifies: a pass (or a head already accepted for review) takes the
+    passed-stage routes, a read-only stage can only settle on the accepted
+    head, and nothing here changes `lastPassedCommit` or the verdict. */
 function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   if (!stage || !attempt || pipeline.state !== "needs_decision" || !pipeline.delivery) return null;
   if (pipeline.cursor?.state === "committing" || awaitingPassedPublication(pipeline)) return null;
+  if (!continuesFailedHead(stage) || attempt.effectiveRole.access !== "read-write") return null;
   if (attempt.state !== "failed" && attempt.state !== "needs_decision") return null;
   if (attempt.verdict?.status === "pass" || attempt.acceptedForReview === true) return null;
   return attempt;
 }
 
+function continuesFailedHead(stage: PipelineStage): boolean {
+  return stage.kind === "run" && stage.effectiveRole.access === "read-write";
+}
+
+const READ_ONLY_HEAD_WAY = "This stage is read-only and settles only on the accepted head, so a commit made on top of it cannot be published for a retry. Move the lane worktree back to the accepted head before retrying, and make the change in a read-write stage.";
+const CONTINUATION_PUBLICATION_UNSETTLED = "the failed stage's head is still being published for its retry; wait for that publication to settle, then retry";
 const FAILED_HEAD_CONTINUATION_WAY = "To continue a failed stage's committed work in Cloud, publish its clean worktree HEAD with pipeline_action publish and acceptedSha set to that commit (the lane's creator, its project's seat or the operator), wait for the publication to settle, then retry-stage.";
 
 /** The accepted-head start a new Cloud attempt takes: the head an authorized
@@ -5913,6 +5922,7 @@ const FAILED_HEAD_CONTINUATION_WAY = "To continue a failed stage's committed wor
     still holds the accepted head it was built on and the worktree sits on it.
     Anything else starts from the accepted head as before. */
 function cloudContinuationOf(pipeline: Pipeline, stage: PipelineStage, currentHead: string | null): NonNullable<CloudStageAttempt["continuedFrom"]> | null {
+  if (!continuesFailedHead(stage)) return null;
   const attempts = runFor(pipeline, stage.id)?.attempts ?? [];
   for (let index = attempts.length - 1; index >= 0; index--) {
     const continuation = attempts[index]!.headContinuation;
@@ -5921,6 +5931,32 @@ function cloudContinuationOf(pipeline: Pipeline, stage: PipelineStage, currentHe
     return currentHead === continuation.sha ? { sha: continuation.sha, parentSha: continuation.parentSha, attempt: attempts[index]!.n } : null;
   }
   return null;
+}
+
+/** The head the lane branch already holds on the remote for a failed attempt,
+    when the worktree HEAD does not contain it. A fast-forward publication of
+    that HEAD is refused, so the only way on is back to the published head. */
+async function abandonedPublishedHead(pipeline: Pipeline, head: string, exec: ExecPort, remoteSha?: string | null): Promise<string | null> {
+  for (const sha of new Set(unacceptedPublishedHeads(pipeline))) {
+    if (sha === head) continue;
+    const ancestor = await exec("git", ["merge-base", "--is-ancestor", sha, head], pipeline.worktreeDir, pipelineLiteralGitEnv());
+    if (ancestor.code !== 1) continue;
+    if (remoteSha === undefined) {
+      const remote = await currentPipelineRemoteBranchHead(pipeline, exec);
+      remoteSha = remote.ok ? remote.sha : null;
+    }
+    if (remoteSha === sha) return sha;
+  }
+  return null;
+}
+
+const abandonedHeadWay = (sha: string) => `The remote lane branch already holds ${sha}, published after an earlier attempt that did not pass, and the lane worktree no longer contains it. Reset the lane worktree to ${sha}, then retry-stage; a head without that commit cannot be published.`;
+
+/** The way forward a refused Cloud start names, for the state the lane is in. */
+async function cloudStartRecovery(pipeline: Pipeline, stage: PipelineStage, head: string | null, remoteSha: string | null, exec: ExecPort): Promise<string> {
+  if (!continuesFailedHead(stage)) return READ_ONLY_HEAD_WAY;
+  const abandoned = head ? await abandonedPublishedHead(pipeline, head, exec, remoteSha) : null;
+  return abandoned ? abandonedHeadWay(abandoned) : FAILED_HEAD_CONTINUATION_WAY;
 }
 
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
@@ -7918,7 +7954,10 @@ async function fixerSelfFailCanGoToReview(
     || !fixerHasNextReviewer(pipeline, stage, attempt) || terminalAdvanceHandoff(pipeline, stage.id, attempt)) return false;
   const head = ports.deferStageGit ? ports.reviewIngressHead?.(pipeline) : await currentPipelineBranchHead(pipeline, ports.exec);
   if (!head) return null;
-  return head.ok && head.sha !== pipeline.lastPassedCommit;
+  // A continued attempt starts on a published head nobody accepted. That head
+  // is not this attempt's work, so finding the lane still on it proves nothing.
+  return head.ok && head.sha !== pipeline.lastPassedCommit && head.sha !== attempt.cloud?.continuedFrom?.sha
+    && !unacceptedPublishedHeads(pipeline).includes(head.sha);
 }
 
 function updateAttemptIdentity(pipeline: Pipeline, attempt: PipelineStageAttempt, entries: FileEntry[], ports: PipelinePorts): void {
@@ -11137,7 +11176,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           remote = await currentPipelineRemoteBranchHead(pipeline, execute);
         }
         if (!head.ok || head.sha !== cloud.headSha || !remote.ok || remote.sha !== cloud.headSha) {
-          throw new Error(`${label} requires the clean accepted head on the published lane branch. ${FAILED_HEAD_CONTINUATION_WAY}`);
+          throw new Error(`${label} requires the clean accepted head on the published lane branch. ${
+            await cloudStartRecovery(pipeline, bound, head.ok ? head.sha : null, remote.ok ? remote.sha : null, execute)}`);
         }
         if (abort.signal.aborted) throw new Error(`${label} operation timed out`);
         if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) return;
@@ -14608,7 +14648,7 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
       if (admission) {
         const result = queuePipelinePublication(current, ports.exec, { acceptedSha: admission.sha });
         current.publicationAdmission = { ...admission, state: "settled", ...(!result.ok ? { error: result.error } : {}) };
-        current.stateDetail = result.ok ? "publication accepted; remote verification pending" : result.error;
+        current.stateDetail = result.ok ? PUBLICATION_PENDING_DETAIL : result.error;
         if (current.delivery) deliveryJournal(current, "recovery", current.stateDetail);
       }
       tx.put(current);
@@ -18071,6 +18111,7 @@ async function resolveDecision(
   }
   const budgetRefusal = terminalBudgetDecisionRefusal(attempt);
   if (budgetRefusal) return budgetRefusal;
+  if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
   const custodyDecision = pipeline.state === "needs_decision" && passedStageCustodyPark(pipeline, attempt);
   const publicationDecision = pipeline.state === "needs_decision" && (passedStagePublicationPark(pipeline, attempt) || custodyDecision);
   const providerError = attempt && parkedProviderError(pipeline, attempt);
@@ -18589,7 +18630,8 @@ async function applyPipelinePatch(
       ? failedStageContinuationAttempt(pipeline) : null;
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && !failedContinuation && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
-        return { error: `accepting a moved head requires a parked passed stage in committing. ${FAILED_HEAD_CONTINUATION_WAY}`, status: 409 };
+        return { error: `accepting a moved head requires a parked passed stage in committing. ${
+          currentStage(pipeline) && !continuesFailedHead(currentStage(pipeline)!) ? READ_ONLY_HEAD_WAY : FAILED_HEAD_CONTINUATION_WAY}`, status: 409 };
       }
       if (custodyAcceptance && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
         return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
@@ -18611,6 +18653,10 @@ async function applyPipelinePatch(
         if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
           ? "the lane worktree has uncommitted changes; commit or remove them before accepting its head"
           : "could not verify the lane worktree is clean", status: 409 };
+      }
+      if (failedContinuation) {
+        const abandoned = await abandonedPublishedHead(pipeline, accepted, ports.exec);
+        if (abandoned) return { error: abandonedHeadWay(abandoned), status: 409 };
       }
     }
     if (moved && !custodyAcceptance && !failedContinuation) {
@@ -18647,9 +18693,11 @@ async function applyPipelinePatch(
         if (current.delivery.operation?.state === "pending") return { error: "another publication is already reserved for this lane; wait for it to settle", status: 409 };
         // Custody of the head, not acceptance: the verdict, lastPassedCommit
         // and the parked state stay as they are, and the provenance is recorded.
+        const parkedReason = parkedReasonBeforeContinuation(current, stageAttempt);
         stageAttempt.headContinuation = { sha: accepted, parentSha: current.lastPassedCommit, at: ports.now(),
-          by: actor?.kind === "agent" ? "agent" : "operator", ...(actor?.kind === "agent" && actor.conversationId ? { conversationId: actor.conversationId } : {}) };
-        current.stateDetail = "publication accepted; remote verification pending";
+          by: actor?.kind === "agent" ? "agent" : "operator", ...(actor?.kind === "agent" && actor.conversationId ? { conversationId: actor.conversationId } : {}),
+          ...(parkedReason ? { parkedReason } : {}) };
+        current.stateDetail = PUBLICATION_PENDING_DETAIL;
         deliveryJournal(current, "recovery", `publishing the head ${accepted} of stage attempt ${stageAttempt.n} that did not pass, as the start of a Cloud retry; it is not accepted or reviewed and the accepted head stays ${current.lastPassedCommit}`,
           actor?.kind === "agent" ? actor.conversationId : null);
         const queued = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted }, true);
@@ -18745,7 +18793,7 @@ async function applyPipelinePatch(
       const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,
         ...(resumesPass ? { publishedSha: current.publishedCommit ?? null } : {}) }, true);
       if (!reserved.ok) return { error: reserved.error, status: 409 };
-      if (current.stateDetail === null && reserved.remote !== "published") current.stateDetail = "publication accepted; remote verification pending";
+      if (current.stateDetail === null && reserved.remote !== "published") current.stateDetail = PUBLICATION_PENDING_DETAIL;
       await persist();
       requestPipelineTick();
       return { pipeline: current };
@@ -19273,6 +19321,9 @@ async function applyPipelinePatch(
       }
       const unstartedPending = stage?.kind === "run" && pipeline.cursor?.state === "pending" && unstartedPendingAttempt(attempt)
         && ["running", "paused", "needs_decision"].includes(pipeline.state);
+      // The parked attempt is part of the publication's fence. Replacing it now
+      // would cancel the push and leave the retry nothing to continue from.
+      if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
       if (!unstartedPending && pipelineHasActivation(pipeline)) {
         return { error: "the original stage activation is still reconciling", status: 409 };
       }

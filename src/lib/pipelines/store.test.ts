@@ -1485,7 +1485,8 @@ test("a published failed-stage head and a Cloud continuation survive storage and
   const lane = pipelineCorpus(2, 1)[1]!;
   const attempt = lane.runs[0]!.attempts[0]!;
   const accepted = "a".repeat(40), head = "b".repeat(40);
-  const continuation = { sha: head, parentSha: accepted, at: "2026-12-21T10:00:00.000Z", by: "agent" as const, conversationId: "conversation_seat" };
+  const continuation = { sha: head, parentSha: accepted, at: "2026-12-21T10:00:00.000Z", by: "agent" as const, conversationId: "conversation_seat",
+    parkedReason: "P1 — the work is unfinished" };
   attempt.headContinuation = continuation;
   attempt.cloud = { phase: "reserved", environmentId: "env", branch: lane.branch, headSha: head,
     continuedFrom: { sha: head, parentSha: accepted, attempt: attempt.n },
@@ -1499,7 +1500,7 @@ test("a published failed-stage head and a Cloud continuation survive storage and
   operator.runs[0]!.attempts[0]!.headContinuation = { sha: head, parentSha: accepted, at: continuation.at, by: "operator" };
   expect(isStoredPipeline(operator)).toBe(true);
   for (const invalid of [null, "head", { ...continuation, sha: "HEAD" }, { ...continuation, parentSha: "c".repeat(39) },
-    { ...continuation, by: "system" }, { ...continuation, at: "later" }, { ...continuation, conversationId: 7 }]) {
+    { ...continuation, by: "system" }, { ...continuation, at: "later" }, { ...continuation, conversationId: 7 }, { ...continuation, parkedReason: 7 }]) {
     const malformed = structuredClone(lane);
     (malformed.runs[0]!.attempts[0]! as { headContinuation: unknown }).headContinuation = invalid;
     expect(isStoredPipeline(malformed)).toBe(false);
