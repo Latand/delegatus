@@ -38,6 +38,7 @@
   --rf-verifier: #16a34a;     --rf-verifier-2: #14b8a6;     --rf-verifier-ink: #15803d;     --rf-verifier-fill: #15803d;
   --rf-cleaner: #65a30d;      --rf-cleaner-2: #22c55e;      --rf-cleaner-ink: #4d7c0f;      --rf-cleaner-fill: #4d7c0f;
   --rf-builder: #d97706;      --rf-builder-2: #f97316;      --rf-builder-ink: #b45309;      --rf-builder-fill: #b45309;
+  --rf-deep-investigator: #0891b2; --rf-deep-investigator-2: #2563eb; --rf-deep-investigator-ink: #0e7490; --rf-deep-investigator-fill: #0e7490;
   --rf-prod-auditor: #e11d48; --rf-prod-auditor-2: #f97316; --rf-prod-auditor-ink: #be123c; --rf-prod-auditor-fill: #be123c;
   --rf-deployer: #c026d3;     --rf-deployer-2: #8b5cf6;     --rf-deployer-ink: #a21caf;     --rf-deployer-fill: #a21caf;
   --rf-neutral: #94a3b8;      --rf-neutral-2: #cbd5e1;      --rf-neutral-ink: #475569;      --rf-neutral-fill: #475569;
@@ -53,6 +54,7 @@
     --rf-verifier: #4ade80;     --rf-verifier-2: #2dd4bf;     --rf-verifier-ink: #86efac;
     --rf-cleaner: #a3e635;      --rf-cleaner-2: #4ade80;      --rf-cleaner-ink: #bef264;
     --rf-builder: #fbbf24;      --rf-builder-2: #fb923c;      --rf-builder-ink: #fcd34d;
+    --rf-deep-investigator: #22d3ee; --rf-deep-investigator-2: #60a5fa; --rf-deep-investigator-ink: #67e8f9;
     --rf-prod-auditor: #fb7185; --rf-prod-auditor-2: #fb923c; --rf-prod-auditor-ink: #fda4af;
     --rf-deployer: #e879f9;     --rf-deployer-2: #a78bfa;     --rf-deployer-ink: #f0abfc;
     --rf-neutral: #64748b;      --rf-neutral-2: #94a3b8;      --rf-neutral-ink: #cbd5e1;
@@ -67,6 +69,7 @@
   --rf-verifier: #4ade80;     --rf-verifier-2: #2dd4bf;     --rf-verifier-ink: #86efac;
   --rf-cleaner: #a3e635;      --rf-cleaner-2: #4ade80;      --rf-cleaner-ink: #bef264;
   --rf-builder: #fbbf24;      --rf-builder-2: #fb923c;      --rf-builder-ink: #fcd34d;
+  --rf-deep-investigator: #22d3ee; --rf-deep-investigator-2: #60a5fa; --rf-deep-investigator-ink: #67e8f9;
   --rf-prod-auditor: #fb7185; --rf-prod-auditor-2: #fb923c; --rf-prod-auditor-ink: #fda4af;
   --rf-deployer: #e879f9;     --rf-deployer-2: #a78bfa;     --rf-deployer-ink: #f0abfc;
   --rf-neutral: #64748b;      --rf-neutral-2: #94a3b8;      --rf-neutral-ink: #cbd5e1;
@@ -82,6 +85,7 @@
 [data-role="cleaner"] { --role: var(--rf-cleaner); --role-2: var(--rf-cleaner-2); --role-ink: var(--rf-cleaner-ink); --role-fill: var(--rf-cleaner-fill); }
 [data-role="builder"] { --role: var(--rf-builder); --role-2: var(--rf-builder-2); --role-ink: var(--rf-builder-ink); --role-fill: var(--rf-builder-fill); }
 [data-role="issue-reporter"],
+[data-role="deep-investigator"] { --role: var(--rf-deep-investigator); --role-2: var(--rf-deep-investigator-2); --role-ink: var(--rf-deep-investigator-ink); --role-fill: var(--rf-deep-investigator-fill); }
 [data-role="prod-auditor"] { --role: var(--rf-prod-auditor); --role-2: var(--rf-prod-auditor-2); --role-ink: var(--rf-prod-auditor-ink); --role-fill: var(--rf-prod-auditor-fill); }
 [data-role="merger"],
 [data-role="deployer"] { --role: var(--rf-deployer); --role-2: var(--rf-deployer-2); --role-ink: var(--rf-deployer-ink); --role-fill: var(--rf-deployer-fill); }

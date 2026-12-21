@@ -1,3 +1,5 @@
+import { CODEX_GPT63_ASTRA_MODEL } from "./models";
+
 /**
  * Reasoning tiers each engine's CLI accepts, shared by the spawn UI, the API
  * validation and the command builders. Client-safe on purpose (no node:*
@@ -178,15 +180,38 @@ export function clampEffortToScale(
   return level > 0 ? scale[level - 1]! : scale[0]!;
 }
 
+// Keep the general scale unchanged. A role-less launch or a model switch
+// must never acquire persistent reasoning from a catalog or a clamped tier.
+export function roleEffortScale(
+  role: string | null | undefined,
+  engine: string,
+  model: string | null | undefined,
+  catalogModelEfforts?: readonly string[] | null,
+) {
+  const scale = effortScale(engine, model, catalogModelEfforts);
+  if (scale && role === "deep-investigator" && engine === "codex" && model?.trim() === CODEX_GPT63_ASTRA_MODEL) {
+    return [...scale, "persistent"];
+  }
+  return scale?.includes("persistent") ? scale.filter(tier => tier !== "persistent") : scale;
+}
+
+export function persistentRefusal(role: unknown, effort: unknown): string | null {
+  return typeof effort === "string" && effort.trim() === "persistent" && role !== "deep-investigator"
+    ? "persistent effort is allowed only for deep-investigator on Codex GPT-6.3 Astra" : null;
+}
+
 /** Validates the optional effort/fast fields of a spawn request body. An
     invalid effort produces a client error. Fast applies to codex and stays
     unset elsewhere. */
 export function reasoningFromBody(
   engine: AgentEngineName,
   body: { effort?: unknown; fast?: unknown; model?: unknown },
+  role?: string | null,
 ): { effort: string | null; fast: boolean | null; error?: string } {
   const rawEffort = typeof body.effort === "string" ? body.effort.trim() : "";
-  const scale = effortScale(engine, typeof body.model === "string" ? body.model : null)!;
+  const refusal = persistentRefusal(role, rawEffort);
+  if (refusal) return { effort: null, fast: null, error: refusal };
+  const scale = roleEffortScale(role, engine, typeof body.model === "string" ? body.model : null)!;
   if (rawEffort && !scale.includes(rawEffort)) {
     return { effort: null, fast: null, error: `effort for ${engine} must be one of: ${scale.join(", ")}` };
   }

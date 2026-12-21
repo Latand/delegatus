@@ -1,4 +1,4 @@
-import { effortScale } from "./efforts";
+import { persistentRefusal, roleEffortScale } from "./efforts";
 import { launchModelIds, claudeCatalogModelId, isCodexLaunchModel, validateLaunchModel } from "./models";
 
 export interface AgentReconfiguration {
@@ -12,6 +12,7 @@ export function reconfigurationFromBody(
   engine: "claude" | "codex" | "copilot" | "antigravity",
   body: { model?: unknown; effort?: unknown; fast?: unknown; accountId?: unknown },
   catalogModelEfforts?: readonly string[] | null,
+  role?: string | null,
 ): { value?: AgentReconfiguration; error?: string } {
   const model = typeof body.model === "string" ? body.model.trim() : "";
   const validModel = engine === "claude" ? claudeCatalogModelId(model)
@@ -26,7 +27,9 @@ export function reconfigurationFromBody(
   if (!validModel || !known) return { error: `model is not supported by ${engine}` };
 
   const effort = typeof body.effort === "string" ? body.effort.trim() : "";
-  if (!effortScale(engine, validModel, (engine === "copilot" || engine === "antigravity") ? catalogModelEfforts : undefined)?.includes(effort)) {
+  const refusal = persistentRefusal(role, effort);
+  if (refusal) return { error: refusal };
+  if (!roleEffortScale(role, engine, validModel, catalogModelEfforts)?.includes(effort)) {
     return { error: `effort is not supported by ${engine} model ${validModel}` };
   }
   if (engine !== "codex" && body.fast !== undefined && body.fast !== null) {

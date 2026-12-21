@@ -3,6 +3,13 @@ import { describe, expect, test } from "bun:test";
 import { reconfigurationFromBody } from "./reconfigure";
 
 describe("reconfigurationFromBody", () => {
+  test("persistent requires the stored investigator role even if the request claims it", () => {
+    const body = { model: "gpt-6.3-astra", effort: "persistent", fast: false, role: "deep-investigator" };
+    for (const role of [undefined, "legatus", "orchestrator", "builder", "reviewer"]) {
+      expect(reconfigurationFromBody("codex", body, undefined, role).error).toContain("deep-investigator");
+    }
+    expect(reconfigurationFromBody("codex", body, undefined, "deep-investigator").value?.effort).toBe("persistent");
+  });
   test("Terra 6.1 can be selected at its observed top tier without changing saved older values", () => {
     for (const model of ["gpt-6.1-terra", "gpt-5.6-terra"]) {
       expect(reconfigurationFromBody("codex", { model, effort: "ultra", fast: false })).toEqual({

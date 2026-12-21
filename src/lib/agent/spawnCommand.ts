@@ -37,7 +37,7 @@ import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine 
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
 import { NoCopilotAccountError, UnknownCopilotAccountError } from "@/lib/accounts/copilot";
 import { agentRegistry, prepareAgentRegistry, identityMaterializationFence, SpawnChildLimitError, type SpawnLauncher, type SpawnRequest } from "@/lib/agent/registry";
-import { reasoningFromBody } from "@/lib/agent/efforts";
+import { persistentRefusal, reasoningFromBody } from "@/lib/agent/efforts";
 import { guardedDiskCleanerProfile } from "./cleanerLaunchPolicy";
 import { ownerRelayHandoffSpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { scheduledCleanerRunProvenance } from "@/lib/cleaner/store";
@@ -526,14 +526,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (requestedAccount !== undefined && typeof requestedAccount !== "string") return NextResponse.json({ error: "accountId must be a string" }, { status: 400 });
   if (body.clientAttemptId !== undefined && (typeof body.clientAttemptId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.clientAttemptId))) return NextResponse.json({ error: "clientAttemptId must be 8-128 URL-safe characters" }, { status: 400 });
 
+  const effort = body.effort === undefined ? role.value?.config.effort : body.effort;
   const reasoning = reasoningFromBody(engine, {
     ...body,
     model: body.model ?? role.value?.config.model ?? defaultModelFor(engine),
-    effort: body.effort === undefined ? role.value?.config.effort : body.effort,
-  });
+    effort,
+  }, role.value?.role);
   if (reasoning.error) return NextResponse.json({ error: reasoning.error }, { status: 400 });
   const selectedModel = modelFromBody({ model: body.model === undefined ? role.value?.config.model : body.model });
   if (selectedModel.error) return NextResponse.json({ error: selectedModel.error }, { status: 400 });
+  if (reasoning.effort === "persistent" && !selectedModel.model) return refuse("persistent requires an explicit Astra model or the deep-investigator preset model");
   if (body.model !== undefined && body.model !== null && selectedModel.model) {
     const validation = validateLaunchModel(engine, selectedModel.model);
     if ("error" in validation) return NextResponse.json({ error: validation.error }, { status: 400 });
@@ -911,6 +913,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const pipelineAttemptTarget = pipelineSourceConversationId && dependencies.pipelineAttemptTargetForSource
       ? dependencies.pipelineAttemptTargetForSource(pipelineSourceConversationId)
       : null;
+    // A fallback spawn is also recorded under the source attempt's role.
+    if (pipelineAttemptTarget) {
+      const refusal = persistentRefusal(pipelineAttemptTarget.role, reasoning.effort);
+      if (refusal) return refuse(refusal);
+    }
     /* The durable display copy of the prompt is skipped for a report run
        (#1086): its prompt carries the operator's own analyst brief, which may
        name their private chats, and the issue's fence keeps registry rows down
@@ -1162,8 +1169,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       launchAccount: HealthySpawnAccountResolution,
       title: string | null,
     ) => {
+      const readOnly = diskCleaner || role.value?.role === "deep-investigator" || ownerRelayHandoffOnly;
       const specBase = freshSpecFor(engine, cwd, {
-        ...(diskCleaner || ownerRelayHandoffOnly ? { readOnly: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
         ...(engine === "codex" ? { omitSkillsInstructions: sessionOrigin === "delegated" } : {}),
         model: selectedModel.model,
         effort: reasoning.effort,
@@ -1187,7 +1195,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ...specBase,
         launchProfile: emptyLaunchProfile({
           ...(specBase.launchProfile ?? {}),
-          ...(diskCleaner || ownerRelayHandoffOnly ? { sandbox: "restricted", permissionMode: "never" } : {}),
+          ...(readOnly ? { sandbox: "restricted", permissionMode: "never" } : {}),
           ...(ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
           cwd,
           parentConversationId,

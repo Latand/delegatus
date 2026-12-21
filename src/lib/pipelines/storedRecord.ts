@@ -8,7 +8,7 @@ import { isPublicationRecovery } from "./publicationHistory";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import path from "node:path";
 import { isDismissedBy } from "@/lib/attention/dismissalTypes";
-import { effortScale } from "@/lib/agent/efforts";
+import { roleEffortScale } from "@/lib/agent/efforts";
 import { validAgentMemoryMax, normalizeAgentMemoryCap } from "@/lib/runtime/agentMemoryConfig";
 import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/limits";
@@ -20,7 +20,7 @@ import type { EffectivePipelineRole, Pipeline, PipelineCreationIntent, PipelineE
 import { stageVerdictFrom } from "./verdict";
 
 export const PIPELINES_SCHEMA_VERSION = 5;
-export const PIPELINE_ROLE_IDS = ["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "deployer", "merger", "visual-critic"] as const;
+export const PIPELINE_ROLE_IDS = ["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "deep-investigator", "prod-auditor", "deployer", "merger", "visual-critic"] as const;
 
 export function isEffectiveRole(value: unknown): value is EffectivePipelineRole {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -33,7 +33,7 @@ export function isEffectiveRole(value: unknown): value is EffectivePipelineRole 
   if (role.model && role.engine === "claude" && !normalizeClaudeLaunchModel(role.model)) return false;
   if (role.model && role.engine === "codex" && (role.model.length > 128 || !role.model.startsWith("gpt-") || /[\u0000-\u001f\u007f]/.test(role.model))) return false;
   if (role.model && role.engine === "antigravity" && "error" in validateLaunchModel("antigravity", role.model)) return false;
-  if (role.effort !== null && (typeof role.effort !== "string" || !effortScale(role.engine, role.model)!.includes(role.effort))) return false;
+  if (role.effort !== null && (typeof role.effort !== "string" || !roleEffortScale(role.roleId, role.engine, role.model)!.includes(role.effort))) return false;
   return (
     (role.roleId === null || PIPELINE_ROLE_IDS.includes(role.roleId as typeof PIPELINE_ROLE_IDS[number])) &&
     (role.access === "read-only" || role.access === "read-write") &&
@@ -162,11 +162,13 @@ function isProviderRecoveries(value: unknown): boolean {
   });
 }
 
-function isRuntimeSwitches(value: unknown): boolean {
+function isRuntimeSwitches(value: unknown, role: EffectivePipelineRole): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value) || value.length > 8) return false;
   const textOrNull = (item: unknown) => item === null || typeof item === "string";
   const seat = (item: Record<string, unknown> | undefined) => !!item && ["claude", "codex", "antigravity"].includes(String(item.engine))
+    && (item.effort !== "persistent" || typeof item.model === "string" && typeof item.engine === "string"
+      && roleEffortScale(role.roleId, item.engine, item.model)?.includes(item.effort))
     && textOrNull(item.model) && textOrNull(item.effort) && textOrNull(item.serviceTier) && textOrNull(item.accountId);
   let open = 0;
   return value.every((item, index) => item && typeof item.id === "string" && item.id.length > 0 && Number.isSafeInteger(item.seq) && item.seq > 0
@@ -382,7 +384,7 @@ function isAttempt(value: unknown, index: number): boolean {
     (attempt.budgetSpent === undefined || typeof attempt.budgetSpent === "boolean") &&
     (attempt.reviewedHead === undefined || isNullableString(attempt.reviewedHead)) &&
     isVerdictRecovery(attempt.verdictRecovery) &&
-    isRuntimeSwitches(attempt.runtimeSwitches) &&
+    isRuntimeSwitches(attempt.runtimeSwitches, attempt.effectiveRole) &&
     isStageSuspension(attempt.suspension) &&
     (attempt.accountHolds === undefined || Array.isArray(attempt.accountHolds) && attempt.accountHolds.every(isSuspensionHold)) &&
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&

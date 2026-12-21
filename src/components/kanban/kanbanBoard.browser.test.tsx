@@ -6903,26 +6903,28 @@ describe("batched turn settlement", () => {
 
 describe("shipped role defaults rendered evidence", () => {
   browserTest("default xhigh rows keep their chosen effort without a downgrade nudge in every locale and layout", async () => {
-    const out = path.resolve(".artifacts/role-defaults");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "role-defaults");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
     const cases: Record<string, unknown>[] = [];
     try {
       /* 740 and 700 are the two sides of the table's own floor, 668 px (the fixture pads the table by 24 px a side). */
-      for (const locale of ["en", "uk"] as const) for (const width of [1280, 1024, 740, 700, 660, 390]) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=role-defaults&mapping=1`, { width, height: 844 }, "light", locale, "reduce", width === 390);
+      for (const theme of ["light", "dark"] as const) for (const locale of ["en", "uk"] as const) for (const width of [1280, 1024, 740, 700, 660, 390]) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=role-defaults&mapping=1`, { width, height: 844 }, theme, locale, "reduce", width === 390);
         try {
           await page.locator('[data-mapping-row="reviewer"]').waitFor();
           await page.locator('[data-mapping-group="rare"] > button').click();
           const rows: Record<string, unknown>[] = [];
           expect(await page.locator("[data-mapping-nudge]").count()).toBe(0);
           expect(await page.locator("[data-mapping-reset]").count()).toBe(0);
-          expect(await page.locator("[data-mapping-row]").count()).toBe(19);
+          expect(await page.locator("[data-mapping-row]").count()).toBe(20);
+          expect(await page.locator('[data-mapping-row] option[value="persistent"]').count()).toBe(1);
           for (const [id, expectedEffort, expectedCost] of [
             ["reviewer", "xhigh", "very-heavy"],
             ["visual-critic", "high", "heavy"],
             ["architect", "xhigh", "very-heavy"],
+            ["deep-investigator", "xhigh", "very-heavy"],
             ["prod-auditor", "xhigh", "very-heavy"],
             ["merger", "high", "heavy"],
             ["issue-reporter", "high", "moderate"],
@@ -6933,6 +6935,10 @@ describe("shipped role defaults rendered evidence", () => {
             const cost = await row.locator("[data-cost-class]").getAttribute("data-cost-class");
             expect(effort).toBe(expectedEffort);
             expect(cost).toBe(expectedCost);
+            if (id === "deep-investigator") {
+              expect(await row.locator("select").first().inputValue()).toBe("gpt-6.3-astra");
+              expect(await row.locator('option[value="persistent"]').count()).toBe(1);
+            }
             if (id === "issue-reporter") {
               expect(await row.innerText()).toContain(translate(locale, "onboarding.agents.role.issueReporter"));
               expect(await row.locator("select").first().inputValue()).toBe("claude-sonnet-5-5");
@@ -6947,7 +6953,7 @@ describe("shipped role defaults rendered evidence", () => {
             }));
             expect(controlsFit).toBe(true);
             expect(await row.locator("[data-mapping-nudge]").count()).toBe(0);
-            await page.screenshot({ path: path.join(out, `${locale}-${width}-${id}.png`) });
+            await page.screenshot({ path: path.join(out, `${theme}-${locale}-${width}-${id}.png`) });
             rows.push({ id, effort, cost, nudge: false });
           }
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
@@ -6956,7 +6962,7 @@ describe("shipped role defaults rendered evidence", () => {
              select (the table), a visible and spoken state on a not-ready engine (the card), and no model name
              cut by the select's arrow. */
           const layout = await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout");
-          expect(layout).toBe(width >= 740 ? "table" : "card");
+          expect(layout).toBe(width >= 740 ? "table" : width >= 550 ? "dense" : "card");
           const geometry = await page.evaluate(() => {
             const ARROW = 24;
             const canvas = document.createElement("canvas").getContext("2d")!;
@@ -7000,11 +7006,12 @@ describe("shipped role defaults rendered evidence", () => {
             expect(row.agyDot).toBe(true);
           }
           expect(pageErrors).toEqual([]);
-          cases.push({ locale, width, layout, rows, geometry, overflow, pageErrors });
+          cases.push({ theme, locale, width, layout, rows, geometry, overflow, pageErrors });
         } finally { await context.close(); }
       }
-      fs.mkdirSync("evidence/role-defaults", { recursive: true });
-      fs.writeFileSync("evidence/role-defaults/rendered.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", cases }, null, 2) + "\n");
+      const record = process.env.LLV_EVIDENCE_DIR ? out : "evidence/role-defaults";
+      fs.mkdirSync(record, { recursive: true });
+      fs.writeFileSync(path.join(record, "rendered.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", cases }, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 240_000);
 

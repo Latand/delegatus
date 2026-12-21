@@ -78,7 +78,7 @@ const NEUTRAL_COSTUME: Costume = {
     + `<path fill="${INK}" d="M25.2 44.2 31 47.2 25.2 50.4Z"/><path fill="${INK}" d="M38.8 44.2 33 47.2 38.8 50.4Z"/><rect x="29.6" y="45.2" width="4.8" height="4.2" rx="1.2" fill="${INK}"/>`,
 };
 
-const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator" | "legatus">, Costume> = {
+const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator" | "legatus" | "deep-investigator">, Costume> = {
   neutral: NEUTRAL_COSTUME,
   /* A dispatcher's headset: a lighter indigo band holding the hair, cups that
      hold on the dark accent card, a boom ending in a capsule at the mouth corner. */
@@ -194,6 +194,11 @@ const CURATOR_CAP = "#84CC16";
 const COSTUMES: Record<FrameRole, Costume> = {
   ...APPROVED_COSTUMES,
   legatus: LEGATUS_COSTUME,
+  "deep-investigator": {
+    hair: "none",
+    front: `<path d="M12 19 18 6 29 9 43 5 51 19Z" fill="#0891B2" ${OUT}/>`
+      + band("M8 20Q32 15 56 20", "#67E8F9", 4),
+  },
   curator: {
     ...APPROVED_COSTUMES.cleaner,
     front: APPROVED_COSTUMES.cleaner.front?.replaceAll(/fill="#(?:F472B6|DB2777)"/g, `fill="${CURATOR_CAP}"`),

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 
 import { statePath } from "@/lib/configDir";
-import { effortScale } from "@/lib/agent/efforts";
+import { persistentRefusal, roleEffortScale } from "@/lib/agent/efforts";
 import { validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
 import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 
@@ -95,7 +95,9 @@ function isCompatibleConfig(id: string, config: RoleConfig): boolean {
   if (config.engine === "codex" && !config.model.startsWith("gpt-")) return false;
   if (config.engine === "antigravity" && "error" in validateLaunchModel("antigravity", config.model)) return false;
   if (config.serviceTier && config.engine !== "codex") return false;
-  const scale = effortScale(config.engine, config.model)!;
+  const refusal = persistentRefusal(id, config.effort);
+  if (refusal) throw new RoleStoreError(refusal);
+  const scale = roleEffortScale(id, config.engine, config.model)!;
   if (!scale.includes(config.effort)) {
     throw new RoleStoreError(`invalid role override: ${id}; effort for ${config.engine}/${config.model} must be one of: ${scale.join(", ")}`);
   }

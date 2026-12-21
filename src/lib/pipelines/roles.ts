@@ -2,7 +2,7 @@ import { configForParams, listRoles, roleFenceBlock, roleScaffoldBody, validateR
 import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES } from "@/lib/roles/defaults";
 import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/store";
 import { codexLaunchTier } from "@/lib/accounts/codexServiceTiers";
-import { effortScale } from "@/lib/agent/efforts";
+import { persistentRefusal, roleEffortScale } from "@/lib/agent/efforts";
 import { validateLaunchModel } from "@/lib/agent/models";
 import { isReadOnlyLockedRole, roleEngineRefusal } from "@/lib/roles/locks";
 import { defaultRoleParameterValue } from "@/lib/roles/parameters";
@@ -16,6 +16,7 @@ export const PIPELINE_ROLE_IDS: readonly PipelineRoleId[] = [
   "builder",
   "architect",
   "cleaner",
+  "deep-investigator",
   "prod-auditor",
   "deployer",
   "merger",
@@ -174,6 +175,8 @@ export function resolvePipelineRole(
   }
   const model = value(stage.model, registered?.model ?? builder.model);
   const effort = value(stage.effort, registered?.effort ?? builder.effort);
+  const refusal = persistentRefusal(roleId, effort);
+  if (refusal) return { error: refusal };
   const row = registered ?? builder;
   const tier = codexLaunchTier({ engine, model, fast: undefined, serviceTier: stage.serviceTier,
     roleDefault: stage.preferredServiceTier ?? row.serviceTier,
@@ -183,7 +186,7 @@ export function resolvePipelineRole(
     const validation = validateLaunchModel(engine, model);
     if ("error" in validation) return { error: validation.error, field: "model" };
   }
-  const scale = effortScale(engine, model)!;
+  const scale = roleEffortScale(roleId, engine, model)!;
   if (effort && !scale.includes(effort)) {
     return { error: `stage effort for ${engine}/${model ?? "default"} must be one of: ${scale.join(", ")}` };
   }

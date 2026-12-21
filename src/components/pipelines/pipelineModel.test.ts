@@ -1885,7 +1885,7 @@ describe("stage cloud task link", () => {
 /* The stage picker mirrors the server's PIPELINE_ROLE_IDS minus the roles a
    pipeline may not run, so a UI lane can end on a visual-critic stage. */
 test("the stage role picker offers every pipeline role, the visual critic included, and never the deployer", () => {
-  expect(PIPELINE_ROLE_OPTIONS).toEqual(["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "merger", "visual-critic"]);
+  expect(PIPELINE_ROLE_OPTIONS).toEqual(["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "deep-investigator", "prod-auditor", "merger", "visual-critic"]);
   expect(PIPELINE_ROLE_OPTIONS).toEqual(PIPELINE_ROLE_IDS.filter((roleId) => !PIPELINE_DISALLOWED_ROLE_IDS.includes(roleId)));
   expect(PIPELINE_ROLE_OPTIONS).not.toContain("deployer");
 });

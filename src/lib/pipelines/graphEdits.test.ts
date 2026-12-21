@@ -10,7 +10,7 @@ import { pipelineRoleLookup } from "./roles";
    mock and the state directory is private to this file, so nothing here can
    reach a host, an account or the operator's registry. */
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-graph-edits-"));
-const { createPipelineFromRequest, patchPipeline, tickPipelines } = await import("./engine");
+const { adoptAttempt, createPipelineFromRequest, patchPipeline, tickPipelines } = await import("./engine");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { loadPipelines, savePipelines } = await import("./store");
 const { graphDigest, stageDigest } = await import("./stageDigest");
@@ -512,4 +512,31 @@ test("short stage and graph digests accept current reads, refuse stale reads and
   const graph = graphDigest(current().stages);
   expect((await patchPipeline(id, { action: "add-stage", stage: stage("three", null) as never, expectedStageDigest: graph.slice(0, 7) }, h.ports, AGENT)).error).toBeUndefined();
   expect(await patchPipeline(id, { action: "add-stage", stage: stage("four", null) as never, expectedStageDigest: graph.slice(0, 8) }, h.ports, AGENT)).toMatchObject({ status: 409, code: "STAGE_CHANGED" });
+});
+
+test("override-stage refuses persistent for a builder without changing the saved stage", async () => {
+  const h = harness();
+  const id = await started(h.ports, [stage("build", null)]);
+  const before = current().stages[0]!;
+  const edited = await patchPipeline(id, {
+    action: "override-stage", stageId: "build", model: "gpt-6.3-astra", effort: "persistent",
+  }, h.ports, AGENT);
+  expect(edited.status).toBe(400);
+  expect(edited.error).toContain("deep-investigator");
+  expect(current().stages[0]).toEqual(before);
+});
+
+test("fallback adoption cannot attach persistent reasoning to a builder attempt", async () => {
+  const h = harness();
+  await started(h.ports, [stage("build", null)]);
+  const lane = current();
+  const child = {
+    sourceConversationId: lane.runs[0]!.attempts[0]!.conversationId!,
+    launchId: "launch-child", conversationId: "conversation_child", sessionId: "session-child",
+    agentPath: "/codex/child.jsonl", paneId: null, startedAt: null,
+  };
+  const runtime = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  expect(adoptAttempt(lane, "build", { ...child, runtime })).toBeNull();
+  expect(lane.runs[0]!.attempts).toHaveLength(1);
+  expect(adoptAttempt(lane, "build", { ...child, runtime: { ...runtime, effort: "ultra" } })?.effectiveRole.effort).toBe("ultra");
 });

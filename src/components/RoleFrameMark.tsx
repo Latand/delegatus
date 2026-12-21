@@ -1,6 +1,6 @@
 "use client";
 
-import { GitMerge, BadgeCheck, Bot, Brush, BrushCleaning, Bug, DraftingCompass, Eye, Hammer, Radar, Rocket, ScanEye, Shield, Waypoints, type LucideIcon } from "lucide-react";
+import { GitMerge, BadgeCheck, Bot, Brush, BrushCleaning, Bug, DraftingCompass, Eye, Hammer, Microscope, Radar, Rocket, ScanEye, Shield, Waypoints, type LucideIcon } from "lucide-react";
 
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { FrameRole } from "@/lib/roleFrames";
@@ -20,6 +20,7 @@ const EMBLEM: Record<FrameRole, LucideIcon> = {
   cleaner: Brush,
   maintainer: BrushCleaning,
   curator: ScanEye,
+  "deep-investigator": Microscope,
   "prod-auditor": Radar,
   merger: GitMerge,
   "issue-reporter": Bug,

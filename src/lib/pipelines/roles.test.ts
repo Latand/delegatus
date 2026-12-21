@@ -1,3 +1,4 @@
+import { isEffectiveRole } from "./storedRecord";
 import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -447,3 +448,14 @@ for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     expect(resolvePipelineRole({ engine: "codex", model, effort: "unknown" }, "run", REGISTRY_LOOKUP).error).toBeDefined();
   });
 }
+
+test("persistent stages require the investigator role at resolution and reload", () => {
+  const runtime = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const { role } = resolvePipelineRole({ role: { roleId: "deep-investigator" }, effort: runtime.effort }, "run", pipelineRoleLookup);
+  expect(role).toMatchObject({ ...runtime, access: "read-only" });
+  expect(isEffectiveRole(role)).toBe(true);
+  for (const roleId of [null, "builder", "orchestrator", "reviewer"] as const) {
+    expect(isEffectiveRole({ ...role, roleId })).toBe(false);
+    expect(resolvePipelineRole({ role: roleId ? { roleId } : undefined, ...runtime }, "run", pipelineRoleLookup).error).toContain("deep-investigator");
+  }
+});

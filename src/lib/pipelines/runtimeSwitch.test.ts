@@ -2814,3 +2814,16 @@ test("in-place applies only to a tier-only change; a model change still forks", 
   const other = await inPlaceHarness();
   expect((await other.request({ model: "gpt-6-astra", applyNowCut: "none" })).status).toBe(400);
 });
+
+test("a future investigator role cannot grant persistent to the current architect", async () => {
+  const h = harness();
+  const pipeline = await runningStage(h);
+  const edit = { action: "override-stage" as const, stageId: "plan", engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const future = await patchPipeline(pipeline.id, { ...edit, role: { roleId: "deep-investigator" } }, h.ports, { kind: "operator" });
+  expect(future.error).toBeUndefined();
+  const now = await patchPipeline(pipeline.id, { ...edit, applyNow: true }, h.ports, { kind: "operator" });
+  expect(now.error).toContain("deep-investigator");
+  const saved = loadPipelines()[0]!;
+  expect(saved.stages[0]!.effectiveRole).toMatchObject({ roleId: "deep-investigator", effort: "persistent" });
+  expect(saved.runs[0]!.attempts[0]!.effectiveRole.roleId).toBe("architect");
+});

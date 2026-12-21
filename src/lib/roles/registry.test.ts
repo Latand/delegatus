@@ -1,4 +1,9 @@
 import { expect, test } from "bun:test";
+import os from "node:os";
+
+import { freshSpecFor } from "@/lib/agent/cli";
+import { reasoningFromBody } from "@/lib/agent/efforts";
+import { roleMappingViolations } from "./mcpMapping";
 
 import { OPERATOR_CORRECTION_RULE, BUILDER_FINISH_LINE, FIX_ROUND_FINISH_LINE, RENDERED_RULES, WORKING_RULES } from "./defaults";
 import { defaultRoleParameterValue } from "./parameters";
@@ -19,7 +24,7 @@ test("merger discovers by default and preserves explicit scope with a read-write
   expect(role.value.params.prs).toBe("12@abcdef1,13@1234567");
 });
 
-test("role registry exposes the fourteen role ids and campaign-ready orchestrator config", () => {
+test("role registry exposes the role ids and campaign-ready orchestrator config", () => {
   const roles = listRoles();
 
   expect(roles.map((role) => role.id)).toEqual([
@@ -30,6 +35,7 @@ test("role registry exposes the fourteen role ids and campaign-ready orchestrato
     "builder",
     "architect",
     "cleaner",
+    "deep-investigator",
     "prod-auditor",
     "deployer",
     "merger",
@@ -46,6 +52,7 @@ test("role registry exposes the fourteen role ids and campaign-ready orchestrato
     builder: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
     architect: { engine: "claude", model: "opus", effort: "xhigh" },
     cleaner: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
+    "deep-investigator": { engine: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
     "prod-auditor": { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" },
     maintainer: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" },
     curator: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
@@ -114,7 +121,7 @@ test("role registry rejects unknown and missing required parameters with bounded
   });
   expect(resolveRole("no-such-role", {})).toEqual({
     ok: false,
-    error: "unknown role: no-such-role (allowed: orchestrator, legatus, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer, merger, maintainer, curator, issue-reporter, visual-critic)",
+    error: "unknown role: no-such-role (allowed: orchestrator, legatus, reviewer, verifier, builder, architect, cleaner, deep-investigator, prod-auditor, deployer, merger, maintainer, curator, issue-reporter, visual-critic)",
   });
 });
 
@@ -372,4 +379,28 @@ test("cleaner resolves checkout by default and validates the disk mode", () => {
     ok: true, value: { params: { mode: "disk" }, config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } },
   });
   expect(resolveSpawnRole({ role: "cleaner", roleParams: { mode: "delete" } }).ok).toBe(false);
+});
+
+test("only the deep investigator can request persistent Astra reasoning", () => {
+  const config = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const role = "deep-investigator";
+  expect(resolveSpawnRole({ role, effort: config.effort })).toMatchObject({ ok: true, value: { config } });
+  const reasoning = reasoningFromBody("codex", config, role);
+  expect(reasoning.effort).toBe("persistent");
+  const spec = freshSpecFor("codex", os.tmpdir(), { model: config.model, ...reasoning, codexHome: os.homedir(), readOnly: true });
+  expect(spec.command).toContain("model_reasoning_effort=persistent");
+  expect(spec.launchProfile).toMatchObject({ model: config.model, effort: "persistent", readOnly: true });
+  expect(reasoningFromBody("codex", config).error).toContain(role);
+  expect(resolveSpawnRole({ role, ...config, model: "gpt-6.2-astra" }).ok).toBe(false);
+  expect(roleMappingViolations({ [role]: { config } })).toEqual([]);
+  expect(roleMappingViolations({ builder: { variants: { trivial: config } } })[0]?.message).toContain(role);
+  for (const id of [undefined, ...listRoles().map(row => row.id)]) {
+    if (id === role) continue;
+    const rejected = resolveSpawnRole({ role: id, ...config, effort: " persistent " });
+    expect(rejected).toMatchObject({ ok: false, error: expect.stringContaining(role) });
+    if (id) expect(roleMappingViolations({ [id]: { config } })[0]?.message).toContain(role);
+  }
+  for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
+    expect(resolveSpawnRole({ role: "builder", ...config, effort })).toMatchObject({ ok: true, value: { config: { effort } } });
+  }
 });

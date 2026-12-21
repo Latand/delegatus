@@ -1,6 +1,6 @@
 import { codexServiceTierRefusal, tierOffers } from "@/lib/accounts/codexServiceTiers";
 import { listCodexAccounts } from "@/lib/accounts/codex";
-import { effortScale } from "@/lib/agent/efforts";
+import { effortScale, persistentRefusal, roleEffortScale } from "@/lib/agent/efforts";
 import { launchModelIds } from "@/lib/agent/models";
 
 import { ROLE_VARIANT_DEFAULTS } from "./paramConfig";
@@ -26,7 +26,7 @@ export function roleLaunchChoices(): Record<MappingEngine, Record<string, readon
 
 export type RoleMappingViolation = { field: string; message: string; expected: string };
 
-function configViolations(field: string, config: RoleConfig): RoleMappingViolation[] {
+function configViolations(id: RoleId, field: string, config: RoleConfig): RoleMappingViolation[] {
   if (config.serviceTier) {
     const accounts = listCodexAccounts();
     const offers = tierOffers(accounts, config.model, config.serviceTier);
@@ -44,11 +44,11 @@ function configViolations(field: string, config: RoleConfig): RoleMappingViolati
       expected: `one of: ${models.join(", ")}`,
     }];
   }
-  const scale = effortScale(config.engine, config.model) ?? [];
+  const scale = roleEffortScale(id, config.engine, config.model) ?? [];
   if (!scale.includes(config.effort)) {
     return [{
       field: `${field}.effort`,
-      message: `effort ${JSON.stringify(config.effort)} is not valid for ${config.engine}/${config.model}`,
+      message: persistentRefusal(id, config.effort) ?? `effort ${JSON.stringify(config.effort)} is not valid for ${config.engine}/${config.model}`,
       expected: `one of: ${scale.join(", ")}`,
     }];
   }
@@ -60,9 +60,9 @@ function configViolations(field: string, config: RoleConfig): RoleMappingViolati
 export function roleMappingViolations(patch: Partial<Record<RoleId, RoleMappingPatch>>): RoleMappingViolation[] {
   const violations: RoleMappingViolation[] = [];
   for (const [id, change] of Object.entries(patch) as [RoleId, RoleMappingPatch][]) {
-    if (change.config) violations.push(...configViolations(`overrides.${id}.config`, change.config));
+    if (change.config) violations.push(...configViolations(id, `overrides.${id}.config`, change.config));
     for (const [key, variant] of Object.entries(change.variants ?? {})) {
-      if (variant) violations.push(...configViolations(`overrides.${id}.variants.${key}`, variant));
+      if (variant) violations.push(...configViolations(id, `overrides.${id}.variants.${key}`, variant));
     }
   }
   return violations;

@@ -28,7 +28,7 @@ describe("role costumes", () => {
   });
 
   test("the twelve approved role costumes and the neutral drawing stay distinct", () => {
-    const approved = ROLE_IDS.filter((role) => role !== "curator" && role !== "legatus");
+    const approved = ROLE_IDS.filter((role) => role !== "curator" && role !== "legatus" && role !== "deep-investigator");
     expect(approved).toHaveLength(12);
     expect(new Set([...approved, "neutral"].map((role) => costumeSvg(role))).size).toBe(13);
   });
