@@ -3652,7 +3652,7 @@ class StreamEventSource extends QuietEventSource {
       // The real runtime route sends a named heartbeat every 15 seconds while
       // quiet. A slow CPU-throttled mount can outlast the client's 20-second
       // watchdog before the driver starts streaming its measured events.
-      if (PROJECT_DERIVATION) this.heartbeatTimer = window.setInterval(() => {
+      if (PROJECT_DERIVATION || memberBoard) this.heartbeatTimer = window.setInterval(() => {
         for (const listener of this.heartbeats) listener({ data: "{}" });
       }, 15_000);
     }
@@ -4563,6 +4563,14 @@ const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/
    projects (`&rail=1`) on a team install; `workspaces-team` and `workspaces-page` mount the Team page's
    Workspaces tab and one workspace's page. `&member=1` signs the member in, `&ws=client|research|long|all`
    is the browser's stored choice, `&create=1` opens New workspace. The routes answer in the page. */
+const memberBoard = SCENARIO === "workspaces-board";
+if (memberBoard) {
+  const marker = document.createElement("meta");
+  marker.name = "llv-stream-mux";
+  marker.content = "1";
+  document.head.append(marker);
+  Object.assign(window, { projectConnection: () => getRuntimeBus().getState().connection });
+}
 const WORKSPACE_PARAMS = new URLSearchParams(location.search);
 const WORKSPACES = SCENARIO?.startsWith("workspaces") ? workspacesFixture({
   uk: UK,
@@ -4575,7 +4583,7 @@ const WORKSPACES = SCENARIO?.startsWith("workspaces") ? workspacesFixture({
   noAccountList: (WORKSPACE_PARAMS.get("nopool") ?? "").split(",").filter(Boolean),
   refuseAccountList: (WORKSPACE_PARAMS.get("poolrefused") ?? "").split(",").filter(Boolean),
   projects: [{ project: PROJECT, displayName: "Atlas", smt: now - 20 * MIN }, ...railCatalog.map(({ project, displayName, smt }) => ({ project, displayName, smt }))],
-  placed: { client: [LEDGER, "harbor-docs"], research: [MESH], long: [RAIL_LONG] },
+  placed: { client: memberBoard ? [PROJECT] : [LEDGER, "harbor-docs"], research: [MESH], long: [RAIL_LONG] },
 }) : null;
 if (WORKSPACES) {
   const chosen = WORKSPACE_PARAMS.get("ws");
@@ -4869,6 +4877,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (memberBoard && (["/api/attention", "/api/self-update", "/api/view/presence", "/api/resources"].includes(url.pathname)
+    || (url.pathname === "/api/files" && (init?.method === "HEAD" || url.searchParams.get("view") === "storage-health" || url.searchParams.get("path") === "unavailable.jsonl")))) {
+    return serverFetch(input, init);
+  }
   if (url.pathname === "/api/activity/year") return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
     || ["/api/files", "/api/team", "/api/tasks", "/api/tasks/accepted-control-task"].includes(url.pathname))) return serverFetch(input, init);
@@ -6336,7 +6348,7 @@ function RetiredReviewScene() {
 }
 
 /* The team view is read once the fetch double above answers it. */
-if (WORKSPACES) void refreshTeamView();
+if (WORKSPACES && !memberBoard) void refreshTeamView();
 if (SCENARIO === "accepted-creation") void refreshTeamView();
 if (HEADER_MENU && new URLSearchParams(location.search).has("member")) void refreshTeamView();
 const diskDensity = new URLSearchParams(location.search).get("disk-density");

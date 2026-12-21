@@ -92,6 +92,17 @@ test("SSE exposes runtime host failures as a reconnectable fault frame", async (
   expect((await reader.read()).done).toBeTrue();
 });
 
+test("filtered events keep a member connected without sending the withheld payload or cursor", async () => {
+  const client = {
+    waitEvents: async (cursor: number) => ({ reset: false, floorSeq: 0, events: [event(cursor + 1)] }),
+  } as unknown as RuntimeHostClient;
+  const reader = runtimeEventStream(client, 0, new AbortController().signal, () => row => row.seq === 2).getReader();
+  try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("event: heartbeat\ndata: {}\n\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 2\n");
+  } finally { await reader.cancel(); }
+});
+
 test("SSE emits a heartbeat while the journal cursor is quiet", async () => {
   const client = {
     waitEvents: async () => ({ reset: false, floorSeq: 0, events: [] }),
@@ -172,7 +183,7 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     const second = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1");
     expect(first).toContain("id: 2");
-    expect(second).not.toContain("data:");
+    expect(second).toBe("event: heartbeat\ndata: {}\n\n");
     expect(scopes).toBe(2);
   } finally { abort.abort(); await reader.cancel(); }
 });

@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
+import { WORKSPACE_ROUTES } from "@/lib/team/workspaceRoutes";
 import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView } from "@/lib/team/contract";
 
 /*
@@ -53,16 +54,51 @@ export async function refreshTeamView(): Promise<void> {
   }
 }
 
+export function workspaceMember(view: TeamView | null): boolean {
+  return view?.mode === "team" && view.me?.role === "member";
+}
+
+export function useWorkspaceMember(): boolean {
+  return workspaceMember(useTeamView({ load: false }));
+}
+
+/** Only installation reads have the same denial for every query. Never
+ * remember a refusal for a project, conversation, write or another origin. */
+function watchInstallationReads(original: typeof fetch, origin: string) {
+  const refused = new Set<string>();
+  let authority: TeamView | null = null;
+  return async (...args: Parameters<typeof fetch>): Promise<Response> => {
+    const view = state.view;
+    if (authority !== view) {
+      refused.clear();
+      authority = view;
+    }
+    const [input, init] = args;
+    const request = input instanceof Request ? input : null;
+    const method = init?.method ?? request?.method ?? "GET";
+    if (method !== "GET" || (view && !workspaceMember(view))) return original(...args);
+    const url = new URL(request?.url ?? String(input), origin);
+    if (url.origin !== origin || WORKSPACE_ROUTES[url.pathname as keyof typeof WORKSPACE_ROUTES] !== "owner") return original(...args);
+    if (refused.has(url.pathname)) return Response.json({ code: "workspace_forbidden" }, { status: 403 });
+    const response = await original(...args);
+    if (response.status === 403) {
+      const body = await response.clone().json().catch(() => null);
+      if (body?.code === "workspace_forbidden" && authority === view && state.view === view) refused.add(url.pathname);
+    }
+    return response;
+  };
+}
+
 function ensureLoaded(): void {
   if (typeof window === "undefined") return;
   loading ??= refreshTeamView();
   if (fetchWrapped || typeof window.fetch !== "function") return;
   fetchWrapped = true;
   const original = window.fetch.bind(window);
-  /* Reads answers only: nothing is retried or changed. A clone is
-     read only for a 401, which is rare and small. */
+  const read = watchInstallationReads(original, window.location.origin);
+
   const watched = async (...args: Parameters<typeof fetch>): Promise<Response> => {
-    const response = await original(...args);
+    const response = await read(...args);
     if (response.status === 401) {
       void response.clone().json().then((body: { code?: unknown }) => {
         if (body?.code === MEMBER_REQUIRED_CODE && !state.signInRequired) emit({ ...state, signInRequired: true });
@@ -71,6 +107,21 @@ function ensureLoaded(): void {
     return response;
   };
   window.fetch = Object.assign(watched, original) as typeof fetch;
+}
+
+/** Decide which streams and polls to mount before the board starts.
+ * A missing team endpoint must never hold the boot shell indefinitely. */
+export function useViewerReady(): boolean {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    ensureLoaded();
+    let active = true;
+    const finish = () => { if (active) setReady(true); };
+    const timer = setTimeout(finish, 1500);
+    void loading?.then(finish);
+    return () => { active = false; clearTimeout(timer); };
+  }, []);
+  return ready;
 }
 
 /** The team view; `load` asks the server once per page. Only the shell's

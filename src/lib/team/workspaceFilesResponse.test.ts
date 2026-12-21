@@ -87,6 +87,21 @@ test("a validator never crosses members, changed placement, or revocation while 
   expect((await respond(request(), before, after)).status).toBe(403);
 });
 
+test("a placement change invalidates a cold catalog even with unchanged read access", async () => {
+  const scope = scopeFor(["alpha"]);
+  scope.workspaces.push({ id: "group", name: "Group", color: "teal", createdAt: "2030-01-01T00:00:00Z", projects: ["alpha"] });
+  const respond = createWorkspaceFilesResponder(async request => request.headers.has("if-none-match")
+    ? new Response(null, { status: 304 }) : Response.json(board, { headers: { etag: '"unchanged"' } }), () => scope);
+  const request = new Request("http://localhost/api/files?view=summary");
+  const first = await respond(request, scope, after);
+  expect((await first.json()).projectCatalog).toEqual([{ project: "alpha", conversations: 0, smt: 0 }]);
+  scope.workspaces[0]!.projects = [];
+  request.headers.set("if-none-match", first.headers.get("etag")!);
+  const next = await respond(request, scope, after);
+  expect(next.status).toBe(200);
+  expect((await next.json()).projectCatalog).toEqual([]);
+});
+
 test("the route cache evicts its oldest scope after sixteen entries and fails closed on source errors", async () => {
   const scope = scopeFor(["alpha"]);
   const validators: (string | null)[] = [];

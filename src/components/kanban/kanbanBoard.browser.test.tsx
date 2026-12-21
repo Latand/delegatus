@@ -714,6 +714,50 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
   }, 600_000);
 });
 
+describe("workspace member bootstrap", () => {
+  browserTest("opens the scoped rail, live runtime and conversation cards without installation polling", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "workspace-board");
+    fs.mkdirSync(out, { recursive: true });
+    const refused: string[] = [];
+    const deny = (request: Request) => {
+      refused.push(new URL(request.url).pathname);
+      return Response.json({ code: "workspace_forbidden" }, { status: 403 });
+    };
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/attention": deny, "/api/self-update": deny, "/api/view/presence": deny, "/api/files": deny, "/api/resources": deny,
+    });
+    const sockets = ownedBrowserSocketEnvironment();
+    try {
+      const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      try {
+        const { page, pageErrors } = await openFixture(browser,
+          server.base + "?scenario=workspaces-board&member=1&streaming=1&railview=overview&ws=client",
+          { width: 1440, height: 900 }, "light", "en");
+        try {
+          await page.locator("[data-workspace-chip]").waitFor();
+          await page.waitForFunction(() => (window as unknown as ProjectPerformanceWindow).projectConnection() === "live");
+          expect(await page.locator("[data-rail-footer]").count()).toBe(0);
+          await page.locator('[data-rail-project="atlas"]').waitFor();
+          await page.screenshot({ path: path.join(out, "overview.png"), animations: "disabled" });
+          await page.evaluate(() => { location.hash = "#f=unavailable.jsonl"; });
+          await page.locator("[data-stale-focus-notice]").waitFor();
+          await page.locator('[data-rail-project="atlas"]').click();
+          await page.locator('.card[data-id="task:t-export"] .tile').first().click();
+          await page.locator("[data-agent-window-frame]").first().waitFor();
+          await page.evaluate(async () => {
+            await fetch("/api/resources");
+            await fetch("/api/resources?refresh=1");
+          });
+          expect(refused.filter(route => route === "/api/files")).toHaveLength(1);
+          expect(refused.filter(route => route !== "/api/files")).toEqual(["/api/resources"]);
+          expect(pageErrors).toEqual([]);
+        } finally { await page.screenshot({ path: path.join(out, "board.png"), animations: "disabled" }); }
+      } finally { await browser.close(); }
+    } finally { sockets.close(); server.stop(); }
+  }, 90_000);
+});
+
 describe("independent creation lock", () => {
   type CreationResult = { id?: string; accepted?: boolean; error?: string; warning?: string };
   type CreationWindow = typeof window & { createAcceptedEvidence(): Promise<CreationResult>; firstResult: CreationResult | null };

@@ -30,6 +30,7 @@ import { LimitsFooter } from "./LimitsFooter";
 import { attentionTotal, buildProjectSummaries, OVERVIEW, partitionCrownedSummaries, projectKey, type ProjectSummary } from "./projectModel";
 import { ProjectRenameDialog, ProjectRowMenu, type ProjectMenuAt, type ProjectMenuTarget } from "./projectActions/ProjectRowMenu";
 import { projectRights, type ProjectRowActions } from "./projectActions/rights";
+import { useWorkspaceMember } from "./team/teamClient";
 import { WorkspaceChip, WorkspaceDot, workspaceErrorText, type WorkspaceCounts, type WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { groupAll, workspaceScope } from "./team/workspaceFilter";
 import { overviewWorkingTotal, workingAgentCounts } from "./workingAgents";
@@ -168,6 +169,7 @@ function SectionLabel({ children, count, icon, lead }: { children: ReactNode; co
 export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, pipelines, workflows, archivedProjects, crownedProjects = EMPTY_CROWNS, selected, loaded, catalogFailures = 0, now, needsYouCounts, onHide, onSelect, onToggleCrown, onCreateProject, workspace, actions, projectCwds, system }: ProjectRailProps) {
   const { t } = useLocale();
   const isMobile = useIsMobile();
+  const member = useWorkspaceMember();
   const [query, setQuery] = useState("");
   const [archiveOpen, setArchiveOpen] = useState(false);
   const summaries = useMemo(
@@ -522,7 +524,7 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
           )
         ) : null}
       </nav>
-      <RailFooter />
+      {member ? null : <RailFooter />}
       {menu && menuTarget ? (
         <ProjectRowMenu
           key={menu.project}
