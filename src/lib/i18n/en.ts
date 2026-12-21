@@ -2781,7 +2781,7 @@ export const en = {
   "legatus.autonomy.mode.on": "on",
   "legatus.autonomy.mode.off": "off",
   "legatus.autonomy.mode.unread": "unknown",
-  "legatus.autonomy.on": "Legatus answers waiting forms for you, usually with the recommended option. A form you answer first keeps your answer, and you can change Legatus's choice afterwards.",
+  "legatus.autonomy.on": "If you haven’t answered by the form’s deadline, Legatus selects the recommended options for you. You can review and change its answers in «{log}».",
   "legatus.autonomy.onNoSeat": "The switch is on, but Legatus is not running, so nothing is answered for you yet. Once it runs, it answers waiting forms for you.",
   "legatus.autonomy.off": "Legatus answers no form: every form in «Needs you» waits for your answer. To change that, turn on «{switch}»: {path}.",
   "legatus.autonomy.unread": "The switch could not be read, so this screen cannot say whether Legatus answers forms for you. The switch is «{switch}»: {path}.",
