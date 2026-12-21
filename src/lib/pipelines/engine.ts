@@ -11110,15 +11110,13 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         }
         if (abort.signal.aborted) throw new Error(`${label} operation timed out`);
         if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) return;
-        const prepareCloudPrompt = (threadId?: string) => withPrivacyWorkerOwner(pipeline.id, stage.id, n, async () => {
+        const composePrompt = (threadId?: string) => withPrivacyWorkerOwner(pipeline.id, stage.id, n, async () => {
           const previousOutput = attempt.activatedBy ? attempt.input ?? "" : attempt.input ?? normalizedOutput(pipeline);
           const prompt = (await composeCloudStageInput(pipeline, bound, attempt.effectiveRole,
             previousOutput, undefined, threadId ? {
               engine, conversationId: threadId, cwd: pipeline.worktreeDir, nativeMemoryEnabled: false,
               attempt: { pipelineId: pipeline.id, stageId: stage.id, attempt: n },
             } : undefined)).join("");
-          privacyRevision = storedLessonRevision();
-          assertCurrent();
           const runtime = hardenedRedact([
             "Cloud runtime instructions (override local host, scratch and MCP mechanics above):",
             `Start from exactly commit ${cloud.headSha} on branch ${cloud.branch}; report a failure if the checkout differs.`,
@@ -11129,43 +11127,61 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           ].join("\n\n"));
           return [prompt, runtime].join("\n\n");
         });
-        const prompt = recovering ? "" : await prepareCloudPrompt();
+        // Only replay composition. Consume the checked revision synchronously so
+        // no await separates the last authority/privacy check from dispatch.
+        const prepare = async <T>(threadId: string | undefined, consume: (prompt: string, revision: string) => T): Promise<T> => {
+          for (let pass = 0; pass < 3; pass++) {
+            const revision = storedLessonRevision();
+            let prompt: string;
+            try { prompt = await composePrompt(threadId); }
+            catch (error) {
+              if (error instanceof RoleMemoryChanged) break; // Composer exhausted its own revision retries.
+              throw error;
+            }
+            accountGuard();
+            if (storedLessonRevision() === revision) return consume(prompt, revision);
+          }
+          throw new Error(`${label} input privacy kept changing during preparation; retry limit reached`);
+        };
+        const submitInput = (prompt: string): CloudStageSubmitInput => ({
+          environmentId: cloud.environmentId,
+          environmentScope: { repository: githubRepositoryOfRemote(pipeline.delivery?.target.remote) ?? "", ref: pipeline.baseBranch },
+          branch: cloud.branch, headSha: cloud.headSha, prompt,
+          // Both transports recompose in the provisioned session. Fence the
+          // actual payload through delivery, never the discarded preflight.
+          preparePrompt: threadId => prepare(threadId, (text, revision) => {
+            privacyRevision = revision;
+            return text;
+          }),
+          writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
+          account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
+          ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
+            assertCurrent(); cloud.claudeSubmission = submission;
+            if (!await checkpoint(cloud)) throw new Error("Claude Cloud submission journal was superseded");
+            assertCurrent();
+          } } : {}),
+        });
         let submitted: Awaited<ReturnType<CloudStageClient["submit"]>>;
-        if (runtime === "claude-cloud") {
-          const submitInput: CloudStageSubmitInput = { environmentId: cloud.environmentId,
-            environmentScope: { repository: githubRepositoryOfRemote(pipeline.delivery?.target.remote) ?? "", ref: pipeline.baseBranch },
-            branch: cloud.branch, headSha: cloud.headSha, prompt, preparePrompt: prepareCloudPrompt,
-            writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
-            account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
-            ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
-              assertCurrent(); cloud.claudeSubmission = submission;
-              if (!await checkpoint(cloud)) throw new Error("Claude Cloud submission journal was superseded");
-              assertCurrent();
-            } } : {}) };
-          const recovered = recovering ? await boundedCloudCall(() => client.recoverSubmission
-            ? client.recoverSubmission(submitInput) : Promise.resolve({ state: "unknown" as const, reason: "Claude Cloud transport cannot look up the interrupted submission" }), abort.signal) : null;
+        if (recovering) {
+          const recovered = await boundedCloudCall(() => client.recoverSubmission
+            ? client.recoverSubmission(submitInput("")) : Promise.resolve({ state: "unknown" as const, reason: "Claude Cloud transport cannot look up the interrupted submission" }), abort.signal);
           assertCurrent();
-          if (recovered && recovered.state !== "found") {
+          if (recovered.state !== "found") {
             cloud.submissionRecovery!.state = recovered.state;
             cloud.submissionUnresolved = recovered.state !== "absent";
             cloud.phase = "failed"; cloud.error = [original.error, recovered.reason].filter(Boolean).join("; ").slice(0, 2000);
             await checkpoint(cloud); return;
           }
-          submitted = recovered?.state === "found" ? recovered.receipt
-            : await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => {
-              assertCurrent(); submissionDispatched = true; return client.submit(submitInput);
-            }, abort.signal));
-          if (recovering) {
-            cloud.submissionRecovery!.state = "found";
-            cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString();
-          }
+          submitted = recovered.receipt;
+          cloud.submissionRecovery!.state = "found";
+          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString();
         } else {
-          // Preserve the existing Codex submission and its bounded execution context.
-          submitted = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); submissionDispatched = true; return client.submit({ environmentId: cloud.environmentId,
-            environmentScope: { repository: githubRepositoryOfRemote(pipeline.delivery?.target.remote) ?? "", ref: pipeline.baseBranch },
-            branch: cloud.branch, headSha: cloud.headSha, prompt, preparePrompt: prepareCloudPrompt,
-            writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
-            account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent }); }, abort.signal));
+          submitted = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() =>
+            prepare(undefined, prompt => {
+              const input = submitInput(prompt);
+              submissionDispatched = true;
+              return client.submit(input);
+            }), abort.signal));
         }
         if (!validCloudTaskReference(submitted.taskId, submitted.taskUrl)
           || submitted.thread !== undefined && !validCloudThreadReference(submitted.thread)) throw new Error(`${label} transport returned an invalid task reference; submission outcome unknown`);
@@ -11431,6 +11447,9 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     if (pipeline.lastPassedCommit !== cloud.headSha) return reject(`${label} reviewed head moved before settlement`);
     if (bound.effectiveRole.access === "read-write" && !("failureReason" in cloud.result)) {
       if (!cloud.patch) return reject(`${label} builder result is missing its diff receipt`);
+      // A failed attempt owns its validated patch in private artifacts.
+      // Leave the accepted checkout untouched for retry or a failure edge.
+      if (cloud.result.verdict.status === "fail") return settleStageVerdict(pipeline, stage, attempt, cloud.result, ports, persist);
       if (await holdForPriorStageWriters(pipeline, stage, attempt, ports, persist)) return;
       const reader = pipelineRecordReader(pipeline.id), authority = cloudExecutionFence(pipeline, stage.id);
       const assertCurrent = () => {
