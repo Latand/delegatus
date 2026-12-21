@@ -310,13 +310,14 @@ export class DictationSession {
     if (update.commit) {
       const end = update.state.committedThroughMs;
       const through = end === undefined ? undefined : this.streamBase + Math.floor(end * this.ctx.sampleRate / 1000);
-      if (!update.stableCommit || through === undefined || through > sent || through <= this.baseSample) {
+      if (!update.stableCommit || through === undefined || through > sent || through < this.baseSample) {
         this.recoverIdentity("unstable-commit", update.finalAudioMs, data, sent);
         return;
       }
       this.trace.commits += update.segments;
-      this.confirmed();
-      this.trim(through);
+      // A stable initial 0 ms endpoint delivers text once (committedThroughMs
+      // filters replays), without confirming audio or resetting the retry budget.
+      if (through > this.baseSample) { this.confirmed(); this.trim(through); }
       this.callbacks.commit(update.commit, update.language);
       publishDictationTrace(this.trace);
     }

@@ -130,6 +130,18 @@ test.each([5000, 20000])("acceptance 3: capture flows during a %i ms token delay
   if (delay === 20000) expect(Socket.latest).toBeUndefined();
 });
 
+test("a zero-time final commits once and leaves the sent audio for the next endpoint", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  const first = segment("first", 0, 0);
+  ws.emit(first); ws.emit(first);
+  expect(commits).toEqual(["first"]);
+  expect(uploads).toHaveLength(0);
+  ws.emit(segment("next", 0, 100));
+  expect(commits).toEqual(["first", "next"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ identityRecoveries: [], bufferedSamples: 0, commits: 2 });
+});
+
 test("acceptance 4: replayed finals commit once; identical later speech survives", async () => {
   mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio(6400);
   const first = segment("again again", 0, 100); ws.emit(first); ws.emit(first); ws.emit(segment("again again", 100, 200));
