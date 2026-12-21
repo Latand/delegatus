@@ -226,7 +226,7 @@ test.each(["released", "replaced", "advanced", "rescheduled", "lost-reply"] as c
     now += 60_000;
     await sweepAutoMerge(ports);
     if (scenario === "rescheduled") {
-      expect(pending).toEqual({ ...released.delivery!.pendingPullRequestRefresh, nextAttemptAt: iso(T0 + 300_000) });
+      expect(pending).toEqual({ ...released.delivery!.pendingPullRequestRefresh!, nextAttemptAt: iso(T0 + 300_000) });
     } else {
       expect(pending).toBeUndefined();
     }
