@@ -347,16 +347,16 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  * engine's default, so the routed account is its placement and the lazy move
  * stays exactly as it was.
  *
- * Claude placement holds while the pool still allows the account, room or
- * not (operator decision, 2026-12-19): a Claude conversation never moves at
- * its next message because its account ran out. It follows only a change a
- * person made, the binding dropping its account or the routed account an
- * unbound project follows.
+ * A bound Claude conversation keeps its active account even when it runs
+ * out of capacity. Hiding the account or removing it from the pool releases
+ * the placement. Unbound projects still follow the routed account.
  */
 export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
   const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   if (allowed === null) return false;
-  if (input.engine === "claude") return allowed.includes(input.accountId);
+  if (input.engine === "claude") {
+    return allowed.includes(input.accountId) && !selectionInactiveIds(input.engine, input.inactiveIds).has(input.accountId);
+  }
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
     requestedId: input.accountId, requireCapacity: true }).kind === "available";
 }
