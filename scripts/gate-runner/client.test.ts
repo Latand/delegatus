@@ -103,6 +103,7 @@ test("absolute in-tree arguments become relative; anything leaving the tree runs
 test("only classified variables travel; credentials and local paths never do", () => {
   const out = scratch();
   const publication = {
+    LLV_GATE_PUBLICATION_POLICY: "github-ci", LLV_GATE_CANONICAL_TOOLS: "1",
     LLV_GATE_PUBLICATION_RECEIPT: "/fixture/publication.json", LLV_GATE_PUBLICATION_ID: "operation",
     LLV_GATE_PUBLICATION_EPOCH: "1", LLV_GATE_PUBLICATION_FENCE: "fence",
     LLV_GATE_PUBLICATION_REF: "refs/heads/main", LLV_GATE_PUBLICATION_REMOTE_HEAD: "a".repeat(40),
