@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { configuredGateLockDirectory, machineHome } from "../../src/lib/runtime/cpuAdmission";
+import { claimGatePhase, GATE_TERMINAL_ENV, loadGateTerminalBinding, recordGatePortableExit } from "../../src/lib/runtime/gateTerminal";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
 import { bounds, callers, describe, expired, type Bound } from "./callers";
 import { envClass } from "./env-classes";
@@ -1157,6 +1158,9 @@ async function main(argv: string[]): Promise<number> {
   const saturated = saturationReason(parseLoad(load.stdout), () => localAdmission(env));
   if (saturated) return here(saturated, "here");
 
+  const ticket = env.LLV_GATE_WAIT_STARTED ? loadGateTerminalBinding(env[GATE_TERMINAL_ENV]) : null;
+  let dispatched = false, cleanupConfirmed = false;
+  let commandExit: number | null = null;
   const scratch = fs.mkdtempSync(path.join(env.TMPDIR && fs.existsSync(env.TMPDIR) ? env.TMPDIR : "/tmp", "gate-runner-"));
   const id = randomBytes(6).toString("hex");
   let session: ChildProcess | null = null, uploaded = false, cancelled: NodeJS.Signals | null = null, phase: "prepare" | "run" | "outputs" = "prepare";
@@ -1170,7 +1174,7 @@ async function main(argv: string[]): Promise<number> {
   const remove = (): string | null => {
     if (!uploaded) return null;
     const result = sshSync(env, target.alias, `~/.bun/bin/bun ~/runs/${id}/serve.ts remove ~/runs/${id}`, removeTimeout(env));
-    if (result.status === 0) return null;
+    if (result.status === 0) { cleanupConfirmed = true; return null; }
     const cause = result.status === null ? "it did not finish in time" : `it exited ${result.status}`;
     markUnhealthy(env, "cleanup on the runner failed");
     say(`gate-runner: cleanup on the runner was not confirmed (${cause}); run ${id} stays there until the runner's sweep removes it`);
@@ -1240,10 +1244,21 @@ async function main(argv: string[]): Promise<number> {
       remove();
       return here(`upload failed: ssh exited ${sent.status ?? "on timeout"}`, "here");
     }
+    // Take ownership before SSH can start work. A lost recorder must not
+    // let the queued custodian certify cleanup while the runner is active.
+    if (ticket) {
+      if (!claimGatePhase(ticket, "dispatch")) { remove(); return 137; }
+      dispatched = true;
+    }
     phase = "run"; step = "the remote run";
     const result = await remoteRun(target.alias, env, id, shipment.tree, child => { session = child; });
     if (cancelled) return -1;
     if (!result.started) {
+      // Return the unstarted ticket to local admission or remoteOnly refusal.
+      if (ticket) {
+        fs.unlinkSync(path.join(ticket.dir, "gate-phase"));
+        dispatched = false;
+      }
       markUnhealthy(env, "a run failed before it started");
       remove();
       const setup = result.setup as Extract<Control, { kind: "setup-failed" }> | null;
@@ -1264,6 +1279,7 @@ async function main(argv: string[]): Promise<number> {
       logDecision(env, "remote", "no verdict", shapeName, kind);
       return 75;
     }
+    commandExit = end.code;
     if (shape.driver) {
       phase = "outputs"; step = "the return of outputs";
       const returned = returnOutputs(env, target.alias, id, tree.root, remoteEnv.outputs);
@@ -1287,6 +1303,10 @@ async function main(argv: string[]): Promise<number> {
     return end.code;
   })();
   const code = await Promise.race([work.then(value => value < 0 ? outcome : value), outcome]);
+  if (ticket && dispatched) {
+    recordGatePortableExit(ticket, { command: { exit: commandExit, signal: null }, runnerExit: code,
+      stop: null, cleanup: cleanupConfirmed ? "confirmed" : "unknown" });
+  }
   fs.rmSync(scratch, { recursive: true, force: true });
   return code;
 }

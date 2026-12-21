@@ -60,13 +60,19 @@ function nativeGateUnit(serviceValue: unknown, invocationValue: unknown, expecte
   return service.data.unit;
 }
 function signalNativeGateMain(env: NodeJS.ProcessEnv, serviceValue: unknown, invocationValue: unknown,
-  runId: string, signal: "SIGTERM" | "SIGINT"): boolean {
+  runId: string, signal: "SIGTERM" | "SIGINT") {
   const unit = nativeGateUnit(serviceValue, invocationValue, runId);
-  if (!unit) return false;
-  const active = spawnSync("systemctl", ["--user", "show", "--property=InvocationID", "--value", unit], { env, encoding: "utf8" });
-  const invocation = nativeInvocationSchema.safeParse(invocationValue);
-  if (!invocation.success || active.status !== 0 || active.stdout.trim() !== invocation.data.invocation) return false;
-  return spawnSync("systemctl", ["--user", "kill", "--signal=" + signal, "--kill-whom=main", unit], { env }).status === 0;
+  if (!unit) throw new Error("native gate reservation does not match the recorded invocation");
+  function systemctl(...args: string[]) {
+    const result = spawnSync("systemctl", ["--user", ...args], { env, encoding: "utf8", timeout: 5000 });
+    if (result.status !== 0) throw new Error(
+      `systemctl --user ${args.join(" ")} failed (${result.status ?? result.signal}): ${result.error?.message ?? result.stderr.trim()}`);
+    return result.stdout.trim();
+  }
+  const active = systemctl("show", "--property=InvocationID", "--value", unit);
+  const expected = nativeInvocationSchema.parse(invocationValue).invocation;
+  if (active !== expected) throw new Error(`systemctl reported invocation ${active} for ${unit}, expected ${expected}`);
+  systemctl("kill", "--signal=" + signal, "--kill-whom=main", unit);
 }
 function killRecordedWrapper(identity: Parameters<typeof signalFixtureIdentity>[0]): boolean {
   return signalFixtureIdentity(identity, "SIGKILL");
@@ -737,8 +743,8 @@ console.log(JSON.stringify(await held));
       if (!runId) throw new Error("recorded gate run id is unavailable");
       const service = nativeReservationSchema.parse(readEnvelope(path.join(f.dir, "gate-service.json")));
       const invocation = nativeInvocationSchema.parse(readEnvelope(path.join(f.dir, "gate-invocation.json")));
-      expect(service).toMatchObject({ runId, unit: expect.stringMatching(/^delegatus-gate-.*\.service$/) });
-      expect(invocation).toMatchObject({ ...service, invocation: expect.stringMatching(/^[a-f0-9]{32}$/) });
+      // Keep the parsed records intact for the signal guard and receipt comparison.
+      expect(nativeGateUnit(service, invocation, runId)).toBe(service.unit);
       expect(fs.existsSync(receipt)).toBe(false);
       if (mode === "install-owner-loss") {
         const first = reader();
@@ -753,7 +759,7 @@ console.log(JSON.stringify(await held));
         expect(nativeGateUnit({ ...service, unit: "delegatus-gate-invalid.service" }, invocation, runId)).toBeNull();
         expect(nativeGateUnit(service, invocation, "0".repeat(64))).toBeNull();
         expect(nativeGateUnit(service, { ...invocation, unit: `delegatus-gate-${crypto.randomUUID()}.service` }, runId)).toBeNull();
-        expect(signalNativeGateMain(env, service, invocation, runId, mode === "main-term" ? "SIGTERM" : "SIGINT")).toBe(true);
+        signalNativeGateMain(env, service, invocation, runId, mode === "main-term" ? "SIGTERM" : "SIGINT");
         expect(await closed).toBe(mode === "main-term" ? 143 : 130);
       } else {
         fs.writeFileSync(path.join(f.root, "release"), "release");
@@ -774,7 +780,8 @@ console.log(JSON.stringify(await held));
       if (mode === "install-owner-loss") expect(byId).toMatchObject({ outcome: "interrupted", reason: "managed stop: owner" });
       expect(fs.readFileSync(receipt)).toEqual(original);
       expect(fs.readFileSync(path.join(f.root, "phases"), "utf8"))
-        .toBe(mode === "install-owner-loss" ? "install\nshutdown\n" : "install\ncommand\n");
+        .toBe(mode === "install-owner-loss" ? "install\nshutdown\n"
+          : mode === "main-term" || mode === "main-int" ? "install\n" : "install\ncommand\n");
     } finally {
       fs.writeFileSync(path.join(f.root, "release"), "release");
       await stopFixtureProcess(recording.child);
