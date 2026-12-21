@@ -2681,7 +2681,7 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
         && live.lastPassedCommit === pending.sha && live.delivery.pendingPullRequestRefresh?.sha === pending.sha
         && live.delivery.pendingPullRequestRefresh?.epoch === pending.epoch
         && live.delivery.pendingPullRequestRefresh?.number === pending.number
-        && record?.summary === pending.summary && live.delivery.target.pr === pending.number);
+        && record?.summary === pending.summary && record?.kind === pending.kind && live.delivery.target.pr === pending.number);
     };
     let refreshed = false;
     try {
