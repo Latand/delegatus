@@ -1,6 +1,6 @@
 import { StateLockDeferredError } from "@/lib/state/lockWait";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
-import { assertSeatTickWork, seatTickQueueSpan, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
+import { assertSeatTickWork, seatTickQueueSpan, seatTickSourceOwed, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
 import { DeadlineExceededError } from "@/lib/deadline";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto, { createHash } from "node:crypto";
@@ -587,8 +587,11 @@ export function runSeatSourceInWorker(request: SeatSourceWorkerRequest, runtime:
      worker, stays `runtime.timeoutMs`. */
   const budget = seatTickWorkRemainingMs();
   /* While the worker still owes an answer nobody waits for, a seat check
-     would spend its time behind that work, so it retries on the next check. */
-  const deferred = () => budget !== undefined && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
+     would spend its time behind that work, so it retries on the next check.
+     A source already cut on the previous check is that retry: it waits in the
+     queue within its own deadline, or it would be deferred again every check. */
+  const owed = seatTickSourceOwed();
+  const deferred = () => budget !== undefined && !owed && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
   if (deferred()) return Promise.reject(new DeadlineExceededError("seat source worker deferred to the next check", 0));
   const deadline = Date.now() + Math.min(runtime.timeoutMs ?? FILES_RESPONSE_WORKER_TIMEOUT_MS, budget ?? Infinity);
   const previous = pool.__llvFilesResponseWorkerTail ?? Promise.resolve();
