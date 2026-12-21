@@ -1,4 +1,4 @@
-import { expect, test, harness, create as createLane, loadPipelines, savePipelines, patchPipeline, rawPatchPipeline, tickPipelines, fs, path, realProvisioningRepo } from "./engine.fixture";
+import { expect, test, harness, create as createLane, loadPipelines, savePipelines, patchPipeline, pipelineRevision, rawPatchPipeline, tickPipelines, fs, path, realProvisioningRepo } from "./engine.fixture";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
@@ -275,6 +275,32 @@ test("a retry before the publication settles is refused and the publication stil
     await f.settle(h);
     expect(submits.map(item => item.headSha)).toEqual([f.base, head]);
     expect(lane().state).toBe("completed");
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("an answered decision waits for the publication of the stage's head instead of cancelling it", async () => {
+  const f = await partialCloudBuilder("continuation-early-answer");
+  try {
+    const { h } = f;
+    const head = await f.head();
+    // The same stop, reported as a question instead of a failure.
+    const record = lane();
+    const parked = record.runs[0]!.attempts.at(-1)!;
+    parked.state = "needs_decision"; parked.verdict = { status: "needs_decision", findings: [failReason] };
+    savePipelines([record]);
+    const operator = { kind: "operator" } as never;
+    expect((await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    const answer = (clientRequestId: string) => rawPatchPipeline(lane().id, { action: "resolve-decision", clientRequestId, answer: "Continue.",
+      expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, h.ports, operator);
+    const early = await answer("answer-early");
+    expect(early.status).toBe(409);
+    expect(early.error).toContain("still being published");
+    expect(lane().runs[0]!.attempts).toHaveLength(1);
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(head);
+    expect((await answer("answer-settled")).error).toBeUndefined();
+    expect(lane().runs[0]!.attempts).toHaveLength(2);
+    expect(lane().lastPassedCommit).toBe(f.base);
   } finally { await f.cleanup(); }
 }, 90_000);
 
