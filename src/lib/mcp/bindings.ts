@@ -3155,7 +3155,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   const member = actionMember();
   const result = member
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertWorkspaceMcpCall, member)
-    : action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
+    : action === "retry-merge" || action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
       pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
