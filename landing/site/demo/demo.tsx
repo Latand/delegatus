@@ -907,7 +907,7 @@ async function navigateView(view: string) {
     /* The phone has no limit history; its frame shows the cards instead. */
     if (view === "spend" || view === "history") {
       await press(() => shown('[data-phone-kanban-tab="assigned"]'));
-      await waitFor(() => shown('[data-spend="t-refunds"] .scale'));
+      await waitFor(() => shown('[data-spend="t-refunds"] .spend-n'));
     }
     if (view === "task") scrollToTop(await waitFor(() => document.querySelector("[data-phone-task-spend]")));
     return;
@@ -956,7 +956,7 @@ async function navigateView(view: string) {
     return;
   }
   if (view === "spend") {
-    await waitFor(() => document.querySelector('[data-spend="t-refunds"] .scale'));
+    await waitFor(() => document.querySelector('[data-spend="t-refunds"] .spend-n'));
     return;
   }
   if (view === "task") {
@@ -973,7 +973,8 @@ async function navigateView(view: string) {
   if (view === "history") {
     const name = label("burndown.openAria", { engine: "Claude" });
     await press(() => byLabel(name));
-    const chart = await waitFor(() => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${CSS.escape(name)}"]`));
+    /* The chart names its account ("Claude · Main"), which the footer's opener does not. */
+    const chart = await waitFor(() => document.querySelector<HTMLElement>('[role="dialog"][data-burndown-dialog]'));
     await waitFor(() => chart.querySelector("svg path"));
     const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
     if (rail) {
