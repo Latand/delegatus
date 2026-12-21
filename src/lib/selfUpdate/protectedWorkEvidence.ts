@@ -4,7 +4,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
-import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
+import { restartCutEvidenceUnresolved, restartCutRecognized } from "@/lib/runtime/restartCutHold";
 import { structuredStartupAxis } from "@/lib/runtime/startupStatus";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
@@ -19,7 +19,11 @@ type EvidencePorts = {
   flow?: typeof loadFlow;
   cuts(conversation: string): InterruptionObligation[];
   delivered(conversation: string, key: string): boolean;
+  /** Startup finished, adoption included, and nothing holds the row. */
   recognitionComplete(hostKey: string): boolean;
+  /** Startup asked the row for a cut and decided it; adoption may still run. */
+  recognized?(hostKey: string): boolean;
+  cutsFinal?: WorkEvidence["cutsFinal"];
   completed?(row: Readonly<WorkRow>): boolean;
   retained?(row: Readonly<WorkRow>): boolean;
 };
@@ -50,6 +54,9 @@ const durable: EvidencePorts = {
       && sameRecordedProcessIdentity(host.process, row.process);
   },
   recognitionComplete: key => structuredStartupAxis() === "ready" && !restartCutEvidenceUnresolved(key),
+  recognized: restartCutRecognized,
+  // A startup still running or failed can take another look at a decided row.
+  cutsFinal: () => !["pending", "failed"].includes(structuredStartupAxis() ?? ""),
 };
 
 function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
@@ -119,6 +126,7 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
 }
 
 function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number, successor: boolean): WorkObservation {
+  const recognized = ports.recognized ?? ports.recognitionComplete;
   const stage = row.stage && stageOutcome(ports, row, cutAt, next);
   if (stage?.state) return stage;
   if (row.reviewer && row.reviewer.round !== null) {
@@ -150,10 +158,10 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   const cut = matching[0];
   if (!cut && successor && ports.retained?.(row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
   if (!cut && !row.obligationId && !row.stage && (row.completedAtHandoff
-    || successor && row.hostKey && ports.recognitionComplete(row.hostKey) && ports.completed?.(row))) {
+    || successor && row.hostKey && recognized(row.hostKey) && ports.completed?.(row))) {
     return { state: "not_interrupted", reason: "The captured turn completed before release" };
   }
-  if (!cut && row.watching && successor && row.hostKey && ports.recognitionComplete(row.hostKey)) {
+  if (!cut && row.watching && successor && row.hostKey && recognized(row.hostKey)) {
     return { state: "not_interrupted", reason: "Startup found no interruption for the predecessor" };
   }
   if (!cut) return stage ?? { reason: row.obligationId ? "The bound interruption record is unavailable"
@@ -183,5 +191,6 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
 }
 
 export function checkoutWorkEvidence(ports = durable): WorkEvidence {
-  return { capture: () => capture(ports), read: (row, cutAt, next, successor) => read(ports, row, cutAt, next, successor) };
+  return { capture: () => capture(ports), read: (row, cutAt, next, successor) => read(ports, row, cutAt, next, successor),
+    cutsFinal: ports.cutsFinal };
 }

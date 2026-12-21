@@ -97,7 +97,8 @@ import { delegatusOriginForRecipient } from "./agentMessageAuthor";
 import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
 import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
-import { holdRestartCutRow, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
+import type { CutIdentity } from "@/lib/selfUpdate/protectedWorkInventory";
+import { holdRestartCutRow, recordRestartCutRecognition, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
 import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
@@ -3076,7 +3077,9 @@ export async function pipelineStartupTargetDeferred(registry: AgentRegistry, id:
 }
 
 export interface StructuredStartupDependencies {
-  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; close: (complete: boolean) => void };
+  /** The deployment this process succeeds. It is sealed once every row has been
+      asked for its cut; a row still undecided is named on its own. */
+  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; onUnresolved: (row: CutIdentity) => void; close: (complete: boolean) => void };
   signal?: AbortSignal;
   /** Release retirement stops at awaited phase boundaries. */
   assertActive?: () => void;
@@ -3466,7 +3469,6 @@ function startStructuredHostPass(
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
         adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
     }));
-    if (!isolatedRowRetry && !deferredStartup) dependencies.deploymentHandoff?.close(true);
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
@@ -3763,6 +3765,27 @@ async function adoptStructuredHostsPass(
      the re-probe decides them or reaches its cap. */
   for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
   const stamps = recognition.stamps;
+  const nameUnresolvedRow = (key: string) => {
+    const entry = recoveryBoundarySnapshot.entries[key];
+    const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
+      !row.supersededBy && row.generations.at(-1)?.id === entry?.key.sessionId);
+    if (!dependencies.deploymentHandoff || !entry || !conversation) return;
+    const conversationId = registry.canonicalConversationId(conversation.id);
+    const stage = interruptionStageOf(recoveryBoundarySnapshot.memberships, conversationId);
+    dependencies.deploymentHandoff.onUnresolved({
+      conversationId, hostKey: key, stage, owner: stage ? "pipeline controller" : "structured startup",
+      process: entry.structuredHost?.process ?? null, claimEpoch: stamps.get(key)?.claimEpoch ?? entry.claimEpoch,
+      turnRef: entry.structuredHost?.activeTurnRef ?? null,
+      // The census reads idle the same way: only an idle row may settle without a cut.
+      watching: conversation.turn.state !== "busy" && !entry.structuredHost?.activeTurnRef,
+    });
+  };
+  /* Every cut this restart made is on file here. What follows (memberships,
+     adoption, delivery receipts, rows left for a re-probe) decides none, so the
+     deployment's handoff is sealed now and only undecided rows stay open. */
+  for (const key of [...heldHostKeys, ...checkout.waiting]) nameUnresolvedRow(key);
+  recordRestartCutRecognition(resumeDeferred, checkout.waiting);
+  if (!resumeDeferred) dependencies.deploymentHandoff?.close(true);
   const self = captureProcessIdentity(process.pid);
   const withdrawMovedProposals = (key: string, stamp: RestartCutStamp): void => {
     withdrawRestartCutProposals(
@@ -3796,6 +3819,7 @@ async function adoptStructuredHostsPass(
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
     holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
+    nameUnresolvedRow(key);
     return true;
   };
   const controllerBoundEarly = client !== null;
