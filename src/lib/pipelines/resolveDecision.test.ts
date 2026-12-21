@@ -22,7 +22,10 @@ type StageCompletionRequest = import("./engine").StageCompletionRequest;
 type Pipeline = import("./types").Pipeline;
 
 registerPipelineTick(async () => {});
-afterAll(() => fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true }));
+afterAll(async () => {
+  try { await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker(); }
+  finally { fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true }); }
+});
 
 const HEAD = "48c739bbcc87b3244aee7fb0e2d1b3f8e312548f";
 const PULL_REQUEST = '[{"url":"https://forge.example/repo/pull/1730","number":1730,"state":"OPEN"}]';
