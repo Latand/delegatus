@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 
 import { buildSeries, burndownForAccount, burndownSegments, computePace, GAP_S, gridSegments, idealRemaining, WINDOW_SECONDS, type BurndownSegments, type GridSegment, type WindowKey } from "@/lib/burndown";
 import { getLocale, useLocale, type TFunction } from "@/lib/i18n";
@@ -15,6 +15,9 @@ import { Z } from "@/components/layers";
 
 const VB_W = 320;
 const VB_H = 150;
+/** Drawn height. Tall enough for a popover of three lines under a curve near
+    40%, clear of variant 2's strip; both tabs share it, so switching never moves them. */
+const PLOT_CLASS = "h-[208px] w-full";
 const PAD = { l: 4, r: 4, t: 8, b: 4 };
 const PW = VB_W - PAD.l - PAD.r;
 const PH = VB_H - PAD.t - PAD.b;
@@ -67,6 +70,32 @@ function fmtReadingMoment(unix: number, now: number): string {
   return uk ? `${dayOf(d)}${NBSP}${at}` : `on${NBSP}${dayOf(d)}${NBSP}${at}`;
 }
 
+/** The plot's scales, in view-box units: shared by the drawing and by the
+    popover, which has to know where the curve runs. */
+function chartScales(series: BurndownSeries, now: number) {
+  const { x0, x1 } = chartXRange(series, now);
+  const span = x1 > x0 ? x1 - x0 : 1;
+  return {
+    x0,
+    x1,
+    xScale: (t: number) => PAD.l + (Math.max(x0, Math.min(x1, t)) - x0) / span * PW,
+    yScale: (pct: number) => PAD.t + LEVEL_INSET + (100 - Math.max(0, Math.min(100, pct))) / 100 * (PH - 2 * LEVEL_INSET),
+  };
+}
+
+/** A dot that stays round: the plot stretches to the panel, so a circle in it
+    turns oval, while a round cap on a non-scaling stroke keeps its pixels. */
+function RoundDot({ x, y, r, ring = 0, ringColor, color, ...data }: { x: number; y: number; r: number; ring?: number; ringColor?: string; color: string } & Record<`data-${string}`, string | undefined>) {
+  const d = `M ${x.toFixed(2)},${y.toFixed(2)} h 0.001`;
+  const shared = { d, fill: "none", strokeLinecap: "round" as const, vectorEffect: "non-scaling-stroke" };
+  return (
+    <>
+      {ring > 0 ? <path {...shared} data-burndown-ring="" stroke={ringColor} strokeWidth={2 * (r + ring)} /> : null}
+      <path {...shared} {...data} stroke={color} strokeWidth={2 * r} />
+    </>
+  );
+}
+
 /** The SVG plot: ideal even-pace diagonal (dashed, muted) vs the remaining-quota
     curve, with a "now" marker. What was observed is drawn solid; what the chart
     has to assume (a gap in the history, the span since the last reading, a
@@ -74,10 +103,7 @@ function fmtReadingMoment(unix: number, now: number): string {
     the panel width; non-scaling strokes keep the lines crisp. */
 function BurndownChart({ series, segments, tint, now, grid = null }: { series: BurndownSeries; segments: BurndownSegments; tint: string; now: number; grid?: GridDrawing | null }) {
   const { windowStart, resetsAt, samples } = series;
-  const { x0, x1 } = chartXRange(series, now);
-  const span = x1 > x0 ? x1 - x0 : 1;
-  const xScale = (t: number) => PAD.l + (Math.max(x0, Math.min(x1, t)) - x0) / span * PW;
-  const yScale = (pct: number) => PAD.t + LEVEL_INSET + (100 - Math.max(0, Math.min(100, pct))) / 100 * (PH - 2 * LEVEL_INSET);
+  const { x0, x1, xScale, yScale } = chartScales(series, now);
   const point = (s: LimitSample) => `${xScale(s.t).toFixed(2)},${yScale(s.remaining).toFixed(2)}`;
 
   const idealPath =
@@ -90,7 +116,7 @@ function BurndownChart({ series, segments, tint, now, grid = null }: { series: B
   const nowX = xScale(now);
 
   return (
-    <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" className="h-[150px] w-full" role="img" data-proto-grid-variant={grid ? grid.variant : undefined}>
+    <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" className={PLOT_CLASS} role="img" data-proto-grid-variant={grid ? grid.variant : undefined}>
       {/* Plot frame + 50% guide. The frame stays the plot's first rect: the drivers measure levels against it. */}
       <rect x={PAD.l} y={PAD.t} width={PW} height={PH} className="fill-none stroke-border" strokeWidth={1} vectorEffect="non-scaling-stroke" />
       {grid ? <GridUnder grid={grid} xScale={xScale} /> : null}
@@ -109,7 +135,7 @@ function BurndownChart({ series, segments, tint, now, grid = null }: { series: B
         ),
       )}
       {endDot ? (
-        <circle cx={xScale(endDot.t)} cy={yScale(endDot.remaining)} r={2.5} fill={segments.levelEstimated ? "var(--surface-card)" : curveColor} stroke={curveColor} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+        <RoundDot x={xScale(endDot.t)} y={yScale(endDot.remaining)} r={2.5} ring={1.5} ringColor={curveColor} color={segments.levelEstimated ? "var(--surface-card)" : curveColor} />
       ) : null}
       {now > x0 && now < x1 ? (
         <line x1={nowX} y1={PAD.t} x2={nowX} y2={PAD.t + PH} className="stroke-accent" strokeWidth={1} strokeDasharray="1 2" vectorEffect="non-scaling-stroke" opacity={0.7} />
@@ -148,6 +174,12 @@ const STRIP_Y = 137;
 const STRIP_H = 7;
 /** Where a 5-hour hit sits: on the plot's top edge, or on the strip. */
 const HIT_Y = PAD.t + 5;
+/** Radius of a hit dot and of the card-coloured ring around it, in CSS px. */
+const HIT_R = 3;
+const HIT_RING = 1;
+/** The cap that joins a window's two lines along the plot's top edge (variant 1). */
+const CAP_H = 2.5;
+const CAP_NOTCH = 2;
 /** How near a pointer must be, in CSS px, for a drawn mark to take it: a 1-px
     window line, and a hit dot of radius 3 with room for a finger's error. */
 const LINE_SLOP_PX = 1.5;
@@ -173,6 +205,11 @@ function drawsStartLine(windows: readonly { from: number; to: number }[], i: num
   return !previous || windows[i]!.from - previous.to > 60;
 }
 
+/** The strip's hatch: denser and heavier than the plot's, so 7 units of it still read as one. */
+function stripHatchId(hatchId: string): string {
+  return `${hatchId}-strip`;
+}
+
 function hitSource(hit: LimitHit): string {
   return hit.sources.length > 1 ? "both" : hit.sources[0] ?? "reading";
 }
@@ -183,11 +220,19 @@ function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) =>
   const windows = segments.flatMap((segment) => (segment.kind === "window" ? [segment] : []));
   const noData = fiveHour?.noData ?? [];
   const column = (from: number, to: number) => ({ x: xScale(from), width: Math.max(0, xScale(to) - xScale(from)) });
+  const capColumn = (from: number, to: number, ownStart: boolean) => {
+    const { x, width } = column(from, to);
+    const inset = ownStart ? 0 : Math.min(CAP_NOTCH, width / 2);
+    return { x: x + inset, width: width - inset };
+  };
   return (
     <g data-burndown-grid="">
       <defs>
         <pattern id={hatchId} patternUnits="userSpaceOnUse" width={4} height={4} patternTransform="rotate(45)">
           <line x1={0} y1={0} x2={0} y2={4} className="stroke-muted" strokeWidth={1} />
+        </pattern>
+        <pattern id={stripHatchId(hatchId)} patternUnits="userSpaceOnUse" width={2.6} height={2.6} patternTransform="rotate(45)">
+          <line x1={0} y1={0} x2={0} y2={2.6} className="stroke-muted" strokeWidth={1.8} />
         </pattern>
       </defs>
       {variant !== 2 ? noData.map((span) => (
@@ -205,6 +250,9 @@ function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) =>
           <g key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={on ? "" : undefined}>
             {drawsStartLine(windows, i) || on ? line(segment.from, "start") : null}
             {line(segment.to, "end")}
+            {/* The cap says which strips between two lines are windows; an idle stretch has none, and a window that
+                shares its first line with the one before starts its cap past it, so two caps never run into one. */}
+            <rect data-burndown-cap="" {...capColumn(segment.from, segment.to, drawsStartLine(windows, i))} y={PAD.t} height={CAP_H} className={on ? "fill-accent" : "fill-muted"} shapeRendering="crispEdges" />
           </g>
         );
       }) : null}
@@ -235,7 +283,7 @@ function GridOver({ grid, xScale, yZero, tint }: { grid: GridDrawing; xScale: (t
       {variant === 2 ? (
         <>
           {(fiveHour?.noData ?? []).map((span) => (
-            <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...strip(span.from, span.to)} fill={`url(#${hatchId})`} />
+            <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...strip(span.from, span.to)} fill={`url(#${stripHatchId(hatchId)})`} className="stroke-muted" shapeRendering="crispEdges" strokeWidth={1} vectorEffect="non-scaling-stroke" />
           ))}
           {segments.map((segment) => segment.kind === "window" ? (
             <rect key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={selected === segment ? "" : undefined}
@@ -248,13 +296,13 @@ function GridOver({ grid, xScale, yZero, tint }: { grid: GridDrawing; xScale: (t
         </>
       ) : null}
       {(fiveHour?.windows ?? []).flatMap((window) => window.hit ? [window.hit] : []).map((hit) => (
-        <circle key={`h${hit.at}`} data-burndown-hit="" data-hit-kind="5h" data-source={hitSource(hit)} cx={xScale(hit.at)} cy={hitY} r={3} className="fill-danger" stroke="var(--surface-card)" strokeWidth={1} />
+        <RoundDot key={`h${hit.at}`} data-burndown-hit="" data-hit-kind="5h" data-source={hitSource(hit)} x={xScale(hit.at)} y={hitY} r={HIT_R} ring={HIT_RING} ringColor="var(--surface-card)" color="var(--color-danger)" />
       ))}
       {hits.map((hit) => {
         const on = selected?.kind === "weekly-hit" && selected.hit === hit;
         return (
-          <circle key={`wh${hit.at}`} data-burndown-hit="" data-hit-kind="weekly" data-source={hitSource(hit)} data-selected={on ? "" : undefined} cx={xScale(hit.at)} cy={yZero} r={3}
-            className="fill-danger" stroke={on ? "var(--color-accent)" : "var(--surface-card)"} strokeWidth={on ? 1.5 : 1} />
+          <RoundDot key={`wh${hit.at}`} data-burndown-hit="" data-hit-kind="weekly" data-source={hitSource(hit)} data-selected={on ? "" : undefined} x={xScale(hit.at)} y={yZero} r={HIT_R}
+            ring={on ? HIT_RING + 0.5 : HIT_RING} ringColor={on ? "var(--color-accent)" : "var(--surface-card)"} color="var(--color-danger)" />
         );
       })}
     </g>
@@ -275,42 +323,40 @@ function fmtSpan(from: number, to: number, now: number): string {
 export type GridPopoverTone = "danger" | "warning" | "accent" | "muted" | "hollow";
 export type GridPopoverState = "running" | "ended" | "hit" | "weekly-hit" | "no-readings" | "no-reset-moment" | "idle";
 
-/** The popover of a selected stretch: status first, at most three lines, no identifiers. */
+/** The popover of a selected stretch: status first, then what tells a hit's
+    source, then where the stretch lies. Each fact is a line of its own, so a
+    wrapped line never ends in a separator. No identifiers. */
 export function gridPopover(t: TFunction, segment: PlotPart, weeklyHits: readonly LimitHit[], now: number): { state: GridPopoverState; tone: GridPopoverTone; lines: string[] } {
-  const source = (hit: LimitHit) => hit.sources.map((item) => t(item === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider")).join(", ");
+  const sources = (hit: LimitHit) => hit.sources.map((item) => t(item === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider"));
+  const hitLines = (key: "burndown.grid.hit" | "burndown.grid.weeklyHit", hit: LimitHit) => [t(key, { at: fmtReadingMoment(hit.at, now) }), ...sources(hit)];
   // A weekly hit on a week with no 5-hour window: the mark itself is what is selected.
   if (segment.kind === "weekly-hit") {
-    return { state: "weekly-hit", tone: "danger", lines: [t("burndown.grid.weeklyHit", { at: fmtReadingMoment(segment.hit.at, now), source: source(segment.hit) })] };
+    return { state: "weekly-hit", tone: "danger", lines: hitLines("burndown.grid.weeklyHit", segment.hit) };
   }
   const weeklyHit = weeklyHits.find((hit) => hit.at >= segment.from && hit.at < segment.to) ?? null;
-  const weeklyLine = weeklyHit ? t("burndown.grid.weeklyHit", { at: fmtReadingMoment(weeklyHit.at, now), source: source(weeklyHit) }) : null;
+  const weeklyLines = weeklyHit ? hitLines("burndown.grid.weeklyHit", weeklyHit) : [];
   if (segment.kind === "window") {
     const window = segment.window;
     const running = now < window.endedAt;
     const early = window.endedAt < window.end;
-    const span = fmtSpan(window.start, running ? window.end : window.endedAt, now);
-    const where = running
-      ? t("burndown.grid.endsIn", { span, eta: formatResetEta(window.end, now) })
-      : early ? t("burndown.grid.endedEarly", { span }) : span;
+    const where = [fmtSpan(window.start, running ? window.end : window.endedAt, now)];
+    if (running) where.push(t("burndown.grid.endsIn", { eta: formatResetEta(window.end, now) }));
+    else if (early) where.push(t("burndown.grid.endedEarly"));
     const status = window.hit
-      ? t("burndown.grid.hit", { at: fmtReadingMoment(window.hit.at, now), source: source(window.hit) })
-      : t(running ? "burndown.grid.running" : "burndown.grid.used", { used: Math.round(window.usedPercent) });
+      ? hitLines("burndown.grid.hit", window.hit)
+      : [t(running ? "burndown.grid.running" : "burndown.grid.used", { used: Math.round(window.usedPercent) })];
     const unread = window.firstReadingAt - window.start > GAP_S || Math.min(now, window.endedAt) - window.lastReadingAt > GAP_S;
     const left = 100 - window.usedPercent;
     const tone: GridPopoverTone = window.hit || weeklyHit || left <= 10 ? "danger" : left <= 30 ? "warning" : running ? "accent" : "muted";
     const state: GridPopoverState = window.hit ? "hit" : running ? "running" : "ended";
-    if (weeklyLine) return { state, tone, lines: [weeklyLine, status, where] };
-    if (window.hit) return { state, tone, lines: [status, where] };
-    return { state, tone, lines: unread ? [status, where, t("burndown.grid.readings", { span: fmtSpan(window.firstReadingAt, window.lastReadingAt, now) })] : [status, where] };
+    const readings = unread && !window.hit && !weeklyHit ? [t("burndown.grid.readings", { span: fmtSpan(window.firstReadingAt, window.lastReadingAt, now) })] : [];
+    return { state, tone, lines: [...weeklyLines, ...status, ...where, ...readings] };
   }
   const span = fmtSpan(segment.from, segment.to, now);
   const tone: GridPopoverTone = weeklyHit ? "danger" : "hollow";
-  if (segment.kind === "idle") {
-    const status = t("burndown.grid.idle");
-    return { state: "idle", tone, lines: weeklyLine ? [weeklyLine, status, span] : [status, span] };
-  }
+  if (segment.kind === "idle") return { state: "idle", tone, lines: [...weeklyLines, t("burndown.grid.idle"), span] };
   const status = t(segment.reason === "no-readings" ? "burndown.grid.noReadings" : "burndown.grid.noResetMoment");
-  if (weeklyLine) return { state: segment.reason, tone, lines: [weeklyLine, status, span] };
+  if (weeklyHit) return { state: segment.reason, tone, lines: [...weeklyLines, status, span] };
   const note = segment.reason === "no-readings"
     ? t("burndown.grid.noReadingsNote")
     : t("burndown.grid.noResetMomentNote", { date: dayOf(new Date(segment.to * 1000)) });
@@ -325,42 +371,119 @@ const POPOVER_DOT: Record<GridPopoverTone, string> = {
   hollow: "border border-muted",
 };
 
-/** Beside the selected column, inside the plot and clear of the hit marks on
-    its top edge, so it never covers the readout or the header. */
-function placeBesideColumn(plot: HTMLElement | null, column: HTMLElement | null, bubble: HTMLElement): BubblePosition | null {
-  if (!plot || !column) return null;
-  const area = plot.getBoundingClientRect();
-  const col = column.getBoundingClientRect();
-  const maxWidth = Math.max(120, Math.min(240, area.width - 8));
-  bubble.style.maxWidth = `${maxWidth}px`;
-  const box = bubble.getBoundingClientRect();
-  const right = col.right + 6;
-  const leftSide = col.left - 6 - box.width;
-  const inside = (x: number) => Math.max(area.left + 4, Math.min(x, area.right - 4 - box.width));
-  const left = right + box.width <= area.right - 4 ? right : leftSide >= area.left + 4 ? leftSide : inside(col.left + col.width / 2 - box.width / 2);
-  const viewportWidth = globalThis.innerWidth || area.right;
-  return { left: Math.max(8, Math.min(left, viewportWidth - box.width - 8)), top: area.top + 14, maxWidth };
+type PlotPoint = { x: number; y: number };
+
+/** The y range a line covers between two x, or null where it does not run. */
+function lineRange(line: readonly PlotPoint[], from: number, to: number): { min: number; max: number } | null {
+  let min = Infinity, max = -Infinity;
+  const take = (y: number) => { min = Math.min(min, y); max = Math.max(max, y); };
+  for (let i = 0; i < line.length; i++) {
+    const a = line[i]!;
+    if (a.x >= from && a.x <= to) take(a.y);
+    const b = line[i + 1];
+    if (!b || b.x <= a.x) continue;
+    for (const x of [from, to]) if (x > a.x && x < b.x) take(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x));
+  }
+  return max >= min ? { min, max } : null;
 }
 
-function GridPopover({ id, plotRef, columnRef, popover, selectedKey }: {
+/** Room kept between the popover and the curve or its end dot, in CSS px. */
+const CURVE_CLEAR = 6;
+const COLUMN_GAP = 6;
+const POPOVER_MAX_W = 320;
+
+/** Where a box goes in the plot: beside the selected column, on the side of the
+    curve with room for it, and as near the column as the curve allows. Hiding
+    the curve costs most, then distance from the column, then the even-pace
+    line. All in one coordinate space, CSS px. Exported for its tests. */
+export function popoverSpot({ size, column, area, curve, pace }: {
+  size: { width: number; height: number };
+  column: { left: number; right: number };
+  /** The part of the plot a popover may take: between the hit marks and the strip or the frame. */
+  area: { left: number; right: number; top: number; bottom: number };
+  curve: readonly (readonly PlotPoint[])[];
+  pace: readonly PlotPoint[];
+}): { left: number; top: number; hidden: number; score: number } {
+  const lefts: { left: number; distance: number }[] = [];
+  for (let left = column.right + COLUMN_GAP; left + size.width <= area.right; left += 4) lefts.push({ left, distance: left - column.right });
+  for (let left = column.left - COLUMN_GAP - size.width; left >= area.left; left -= 4) lefts.push({ left, distance: column.left - left - size.width });
+  if (lefts.length === 0) {
+    // Neither side holds it: over the column, which only a very narrow plot asks for.
+    lefts.push({ left: Math.max(area.left, Math.min((column.left + column.right - size.width) / 2, area.right - size.width)), distance: 1_000 });
+  }
+  let best: { left: number; top: number; hidden: number; score: number } | null = null;
+  for (const { left, distance } of lefts) {
+    const runs = curve.flatMap((line) => lineRange(line, left - CURVE_CLEAR, left + size.width + CURVE_CLEAR) ?? []);
+    const even = lineRange(pace, left, left + size.width);
+    for (const top of [area.bottom - size.height, area.top]) {
+      const covered = (run: { min: number; max: number }, clear: number) => Math.max(0, Math.min(top + size.height + clear, run.max) - Math.max(top - clear, run.min));
+      // A level line has no height of its own, so touching it counts as a pixel at least.
+      const touches = (run: { min: number; max: number }, clear: number) => run.max > top - clear && run.min < top + size.height + clear;
+      const hidden = runs.reduce((sum, run) => sum + (touches(run, CURVE_CLEAR) ? 1 + covered(run, CURVE_CLEAR) : 0), 0);
+      // Under the curve by default, so neighbouring stretches open at one height; over it when that spares the even-pace line.
+      const score = hidden * 100 + distance + (top === area.top ? 8 : 0) + (even && touches(even, 0) ? 0.4 * covered(even, 0) : 0);
+      if (!best || score < best.score) best = { left, top, hidden, score };
+    }
+  }
+  return best!;
+}
+
+/** What the popover must keep clear of, in view-box units. */
+export interface PopoverField { curve: PlotPoint[][]; pace: PlotPoint[]; top: number; bottom: number }
+
+/** Places the measured bubble with {@link popoverSpot}, trying three widths
+    and preferring the widest, so its lines wrap only when that keeps the curve clear. */
+function placeBesideColumn(plot: HTMLElement | null, column: HTMLElement | null, field: PopoverField, bubble: HTMLElement): BubblePosition | null {
+  if (!plot || !column) return null;
+  const box = plot.getBoundingClientRect();
+  if (box.width <= 0 || box.height <= 0) return null;
+  const col = column.getBoundingClientRect();
+  const toPx = (point: PlotPoint) => ({ x: box.left + point.x / VB_W * box.width, y: box.top + point.y / VB_H * box.height });
+  const curve = field.curve.map((line) => line.map(toPx));
+  const pace = field.pace.map(toPx);
+  const viewportWidth = globalThis.innerWidth || box.right;
+  const area = {
+    left: Math.max(8, box.left + 4),
+    right: Math.min(viewportWidth - 8, box.right - 4),
+    top: box.top + field.top / VB_H * box.height,
+    bottom: box.top + field.bottom / VB_H * box.height,
+  };
+  // A fixed box shrinks to the room right of its left edge, so it is measured from the window's own edge.
+  const previousLeft = bubble.style.left;
+  bubble.style.left = "0px";
+  let best: { left: number; top: number; score: number; maxWidth: number } | null = null;
+  for (const wanted of [POPOVER_MAX_W, 240, 180]) {
+    const maxWidth = Math.min(wanted, area.right - area.left);
+    bubble.style.maxWidth = `${maxWidth}px`;
+    const size = bubble.getBoundingClientRect();
+    const spot = popoverSpot({ size, column: col, area, curve, pace });
+    const score = spot.score + (POPOVER_MAX_W - wanted) / 10;
+    if (!best || score < best.score) best = { left: spot.left, top: spot.top, score, maxWidth };
+  }
+  bubble.style.left = previousLeft;
+  bubble.style.maxWidth = `${best!.maxWidth}px`;
+  return { left: best!.left, top: best!.top, maxWidth: best!.maxWidth };
+}
+
+function GridPopover({ id, plotRef, columnRef, popover, field }: {
   id: string;
   plotRef: RefObject<HTMLDivElement | null>;
   columnRef: RefObject<HTMLDivElement | null>;
   popover: { state: GridPopoverState; tone: GridPopoverTone; lines: string[] };
-  selectedKey: string;
+  field: PopoverField;
 }) {
-  // The key re-places the bubble when the selection moves.
-  const place = useCallback((bubble: HTMLElement) => (selectedKey ? placeBesideColumn(plotRef.current, columnRef.current, bubble) : null), [plotRef, columnRef, selectedKey]);
+  // A new function each render on purpose: the panel renders when the selection moves, and the bubble is placed again.
+  const place = (bubble: HTMLElement) => placeBesideColumn(plotRef.current, columnRef.current, field, bubble);
   return (
     <TooltipBubble id={id} anchorRef={columnRef} place={place} className="rounded-md border border-border bg-raised px-2 py-1 text-[11px] leading-[15px] text-primary shadow-2">
-      <span data-burndown-window-popover="" data-state={popover.state} data-tone={popover.tone} className="flex flex-col gap-0.5">
+      <span data-burndown-window-popover="" data-state={popover.state} data-tone={popover.tone} className="flex flex-col">
         {popover.lines.map((line, i) => i === 0 ? (
           <span key={i} data-line={1} className="flex items-center gap-1.5 font-semibold">
             <span aria-hidden className={`inline-block h-2 w-2 shrink-0 rounded-full ${POPOVER_DOT[popover.tone]}`} />
-            <span>{line}</span>
+            <span className="text-balance">{line}</span>
           </span>
         ) : (
-          <span key={i} data-line={i + 1} className="text-muted">{line}</span>
+          <span key={i} data-line={i + 1} className="text-balance text-muted">{line}</span>
         ))}
       </span>
     </TooltipBubble>
@@ -372,14 +495,16 @@ function GridKey({ kind, variant, tint, hatchId }: { kind: "window" | "nodata" |
   return (
     <svg data-burndown-key={kind} width={14} height={8} viewBox="0 0 14 8" aria-hidden className="shrink-0">
       {kind === "hit" ? <circle cx={7} cy={4} r={3} className="fill-danger" /> : null}
-      {kind === "nodata" ? <rect x={0.5} y={0.5} width={13} height={7} fill={`url(#${hatchId})`} className="stroke-muted" strokeWidth={1} /> : null}
+      {kind === "nodata" ? <rect x={0.5} y={0.5} width={13} height={7} fill={`url(#${variant === 2 ? stripHatchId(hatchId) : hatchId})`} className="stroke-muted" strokeWidth={1} /> : null}
       {kind === "window" && variant === 1 ? (
         <>
-          <line x1={2} y1={0} x2={2} y2={8} className="stroke-muted" strokeWidth={1} />
-          <line x1={12} y1={0} x2={12} y2={8} className="stroke-muted" strokeWidth={1} />
+          {/* On half pixels, so a 1-px line keeps the full strength it has on the chart. */}
+          <line x1={1.5} y1={0} x2={1.5} y2={8} className="stroke-muted" strokeWidth={1} shapeRendering="crispEdges" />
+          <line x1={12.5} y1={0} x2={12.5} y2={8} className="stroke-muted" strokeWidth={1} shapeRendering="crispEdges" />
+          <rect x={1} y={0} width={12} height={3} className="fill-muted" shapeRendering="crispEdges" />
         </>
       ) : null}
-      {kind === "window" && variant === 2 ? <rect x={0.5} y={1} width={13} height={6} className="stroke-muted" fill={tint} fillOpacity={0.6} /> : null}
+      {kind === "window" && variant === 2 ? <rect x={0.5} y={0.5} width={13} height={7} className="stroke-muted" fill={tint} fillOpacity={0.6} /> : null}
       {kind === "window" && variant === 3 ? <rect x={0.5} y={0.5} width={13} height={7} className="fill-muted stroke-muted" fillOpacity={0.22} strokeWidth={1} /> : null}
     </svg>
   );
@@ -410,6 +535,11 @@ function LegendKey({ kind, color, dash, dot = false }: { kind: string; color: st
       <line x1={0} y1={2} x2={14} y2={2} stroke={color} strokeWidth={dash === "4 3" ? 1.5 : 2} strokeDasharray={dash} opacity={dash === "4 3" ? 0.7 : undefined} />
     </svg>
   );
+}
+
+/** A legend mark with its word, never parted by a wrap. */
+function LegendItem({ mark, text }: { mark: ReactNode; text: string }) {
+  return <span className="flex items-center gap-1 whitespace-nowrap">{mark}{text}</span>;
 }
 
 /** Floating burndown panel for one account of one engine, anchored off the rail
@@ -574,6 +704,19 @@ export function BurndownPanel({
     const xOf = (at: number) => (PAD.l + (Math.max(gridFrom, Math.min(gridTo, at)) - gridFrom) / span * PW) / VB_W * 100;
     return { left: `${xOf(selectedPart.from)}%`, width: `${Math.max(0, xOf(selectedPart.to) - xOf(selectedPart.from))}%` };
   })() : null;
+  const gridKey = (kind: "window" | "nodata" | "hit") => <GridKey kind={kind} variant={gridVariant} tint={tint} hatchId={hatchId} />;
+  /* Where the popover may stand: under the hit marks on the top edge, over variant 2's strip and its dots, off the curve. */
+  const popoverField: PopoverField | null = gridDrawing && series && segments ? (() => {
+    const { x0, x1, xScale, yScale } = chartScales(series, now);
+    const line = (samples: readonly LimitSample[]) => samples.map((sample) => ({ x: xScale(sample.t), y: yScale(sample.remaining) }));
+    const { windowStart, resetsAt } = series;
+    return {
+      curve: [...segments.known, ...segments.estimated].map(line),
+      pace: windowStart !== null && resetsAt !== null ? line([x0, x1].map((at) => ({ t: at, remaining: idealRemaining(windowStart, resetsAt, at) }))) : [],
+      top: gridVariant === 2 ? PAD.t + 3 : HIT_Y + 4,
+      bottom: gridVariant === 2 ? STRIP_Y - 4 : PAD.t + PH - 3,
+    };
+  })() : null;
   const onPlotKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (gridParts.length === 0) return;
     const last = gridParts.length - 1;
@@ -698,54 +841,27 @@ export function BurndownPanel({
               >
                 <BurndownChart series={series} segments={segments} tint={tint} now={now} grid={gridDrawing} />
                 {columnStyle ? <div ref={columnRef} aria-hidden data-burndown-column="" className="pointer-events-none absolute top-0 h-full" style={columnStyle} /> : null}
-                {selectedPart ? (
-                  <GridPopover id={popoverId} plotRef={plotRef} columnRef={columnRef} popover={gridPopover(t, selectedPart, gridHits, now)} selectedKey={`${picked5h}:${selectedPart.from}`} />
+                {selectedPart && popoverField ? (
+                  <GridPopover id={popoverId} plotRef={plotRef} columnRef={columnRef} popover={gridPopover(t, selectedPart, gridHits, now)} field={popoverField} />
                 ) : null}
               </div>
             ) : (
               <BurndownChart series={series} segments={segments} tint={tint} now={now} />
             )}
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-muted">
-              <span className="flex items-center gap-1">
-                {idealDrawn ? (
-                  <>
-                    <LegendKey kind="ideal" color="var(--color-muted)" dash="4 3" />
-                    {t("burndown.ideal")}
-                  </>
-                ) : null}
-              </span>
-              <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
-                {segments.estimated.length > 0 ? (
-                  <span className="flex items-center gap-1">
-                    <LegendKey kind="estimated" color={tint} dash="2 3" />
-                    {t("burndown.estimated")}
-                  </span>
-                ) : null}
-                {segments.known.length > 0 ? (
-                  <span className="flex items-center gap-1">
-                    <LegendKey kind="actual" color={tint} dot={segments.known.every((run) => run.length < 2)} />
-                    {t("burndown.actual")}
-                  </span>
-                ) : null}
-                {gridDrawing?.fiveHour ? (
-                  <span className="flex items-center gap-1">
-                    <GridKey kind="window" variant={gridVariant} tint={tint} hatchId={hatchId} />
-                    {t("burndown.grid.keyWindow")}
-                  </span>
-                ) : null}
-                {gridDrawing?.fiveHour && gridDrawing.fiveHour.noData.length > 0 ? (
-                  <span className="flex items-center gap-1">
-                    <GridKey kind="nodata" variant={gridVariant} tint={tint} hatchId={hatchId} />
-                    {t("burndown.grid.keyNoData")}
-                  </span>
-                ) : null}
-                {gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour?.windows.some((item) => item.hit)) ? (
-                  <span className="flex items-center gap-1">
-                    <GridKey kind="hit" variant={gridVariant} tint={tint} hatchId={hatchId} />
-                    {t("burndown.grid.keyHit")}
-                  </span>
-                ) : null}
-              </span>
+            {/* One row from the left edge. When it wraps, it wraps between the curve's keys and the windows' keys. */}
+            <div data-burndown-legend="" className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted">
+              {[
+                [
+                  idealDrawn ? <LegendItem key="ideal" mark={<LegendKey kind="ideal" color="var(--color-muted)" dash="4 3" />} text={t("burndown.ideal")} /> : null,
+                  segments.estimated.length > 0 ? <LegendItem key="estimated" mark={<LegendKey kind="estimated" color={tint} dash="2 3" />} text={t("burndown.estimated")} /> : null,
+                  segments.known.length > 0 ? <LegendItem key="actual" mark={<LegendKey kind="actual" color={tint} dot={segments.known.every((run) => run.length < 2)} />} text={t("burndown.actual")} /> : null,
+                ],
+                [
+                  gridDrawing?.fiveHour ? <LegendItem key="window" mark={gridKey("window")} text={t("burndown.grid.keyWindow")} /> : null,
+                  gridDrawing?.fiveHour && gridDrawing.fiveHour.noData.length > 0 ? <LegendItem key="nodata" mark={gridKey("nodata")} text={t("burndown.grid.keyNoData")} /> : null,
+                  gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour?.windows.some((item) => item.hit)) ? <LegendItem key="hit" mark={gridKey("hit")} text={t("burndown.grid.keyHit")} /> : null,
+                ],
+              ].map((keys, i) => keys.some(Boolean) ? <span key={i} className="flex flex-wrap items-center gap-x-3 gap-y-1">{keys}</span> : null)}
             </div>
             <div data-burndown-readout="" className="mt-2 text-[11.5px] font-semibold text-primary">
               {readout}

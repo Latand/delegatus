@@ -21,7 +21,7 @@ Object.assign(globalThis, {
   localStorage: dom.localStorage,
 });
 
-const { BurndownPanel } = await import("./BurndownPanel");
+const { BurndownPanel, popoverSpot } = await import("./BurndownPanel");
 
 const NOW = Math.round(Date.now() / 1000);
 
@@ -445,8 +445,9 @@ test("keys walk the stretches: End is the running window, arrows step, Home is t
   expect(popover()?.state).toBe("running");
   expect(popover()?.tone).toBe("accent");
   expect(popover()?.lines[0]).toBe("29% used · running");
-  expect(popover()?.lines[1]).toMatch(/^\d\d:\d\d – \d\d:\d\d · ends in 3h$|^.+, \d\d:\d\d – .+ · ends in 3h$/u);
-  expect(popover()?.lines).toHaveLength(2);
+  expect(popover()?.lines[1]).toMatch(/^(.+, )?\d\d:\d\d – (.+, )?\d\d:\d\d$/u);
+  expect(popover()?.lines[2]).toBe("ends in 3h");
+  expect(popover()?.lines).toHaveLength(3);
   expect(plotOf().getAttribute("aria-describedby")).toBe(document.querySelector('[role="tooltip"]')?.id ?? "missing");
   await key("ArrowLeft");
   expect(popover()?.state).toBe("idle");
@@ -492,17 +493,18 @@ test("the popover is status first: a hit names its moment and sources, an early 
   await key("ArrowRight");
   expect(popover()?.state).toBe("hit");
   expect(popover()?.tone).toBe("danger");
-  expect(popover()?.lines[0]).toMatch(/^Limit hit .*at\u00a0\d\d:\d\d · reading 100%, provider refused$/u);
-  expect(popover()?.lines).toHaveLength(2);
+  expect(popover()?.lines[0]).toMatch(/^5-hour limit hit .*at\u00a0\d\d:\d\d$/u);
+  expect(popover()?.lines.slice(1, 3)).toEqual(["from a reading: 100% used", "the provider refused a request"]);
+  expect(popover()?.lines).toHaveLength(4);
   await key("ArrowRight");
   await key("ArrowRight");
   expect(popover()?.state).toBe("ended");
   expect(popover()?.tone).toBe("muted");
   expect(popover()?.lines[0]).toBe("40% used");
-  expect(popover()?.lines[1]).toMatch(/ · ended early$/u);
+  expect(popover()?.lines[2]).toBe("ended early");
   await key("ArrowRight");
   expect(popover()?.lines[0]).toBe("22% used");
-  expect(popover()?.lines[1]).not.toContain("ended early");
+  expect(popover()?.lines).toHaveLength(2);
 });
 
 test("a window read only part of the way adds the span its readings cover as a third line", async () => {
@@ -522,7 +524,7 @@ test("a weekly hit inside the selected stretch takes the first line and the stre
   await key("End");
   await key("ArrowLeft");
   await key("ArrowLeft");
-  expect(popover()?.lines).toEqual([expect.stringMatching(/^Weekly limit hit .* · reading 100%$/u), "No readings", expect.any(String)]);
+  expect(popover()?.lines).toEqual([expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d$/u), "from a reading: 100% used", "No readings", expect.any(String)]);
   expect(popover()?.tone).toBe("danger");
   expect(document.querySelectorAll('svg[role="img"] [data-burndown-hit]')).toHaveLength(2);
 });
@@ -536,12 +538,13 @@ test("the popover speaks Ukrainian in the Ukrainian locale", async () => {
     expect(plotOf().getAttribute("aria-label")).toBe("5-годинні вікна, стрілки перемикають");
     await key("End");
     expect(popover()?.lines[0]).toBe("використано 29% · триває");
-    expect(popover()?.lines[1]).toMatch(/ · закінчиться через 3 год$/u);
+    expect(popover()?.lines[2]).toBe("закінчиться через 3 год");
     await key("Home");
     expect(popover()?.lines[0]).toBe("Немає даних про 5-годинні вікна");
     await key("ArrowRight");
     await key("ArrowRight");
-    expect(popover()?.lines[0]).toMatch(/^Ліміт вичерпано .*о\u00a0\d\d:\d\d · зчитування 100%, відмова провайдера$/u);
+    expect(popover()?.lines[0]).toMatch(/^5-годинний ліміт вичерпано .*о\u00a0\d\d:\d\d$/u);
+    expect(popover()?.lines.slice(1, 3)).toEqual(["за зчитуванням: використано 100%", "провайдер відмовив у запиті"]);
   } finally {
     setLocale(previous);
   }
@@ -628,7 +631,7 @@ test("variant 1's reset line opens the window that ends on it, between adjoining
   await hover(xOf(NOW - 17 * H));
   expect(popover()?.state).toBe("ended");
   expect(popover()?.lines[0]).toBe("40% used");
-  expect(popover()?.lines[1]).toMatch(/ · ended early$/u);
+  expect(popover()?.lines[2]).toBe("ended early");
   // Off the line, the column after it is the next window.
   await hover(xOf(NOW - 17 * H) + 3);
   expect(popover()?.lines[0]).toBe("22% used");
@@ -691,7 +694,7 @@ test("a weekly-only account keeps its note, draws the weekly hit and names its s
   expect(host.querySelector('[data-burndown-key="hit"]')).not.toBeNull();
   expect(plotOf().getAttribute("aria-label")).toBe("Weekly limit hits, arrow keys move");
   await key("End");
-  expect(popover()).toEqual({ state: "weekly-hit", tone: "danger", lines: [expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d · reading 100%$/u)] });
+  expect(popover()).toEqual({ state: "weekly-hit", tone: "danger", lines: [expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d$/u), "from a reading: 100% used"] });
   await key("Escape");
   expect(popover()).toBeNull();
   // A pointer on the dot opens the same popover; away from it, nothing.
@@ -700,4 +703,74 @@ test("a weekly-only account keeps its note, draws the weekly hit and names its s
   expect(popover()?.state).toBe("weekly-hit");
   await hover(xOf(hitAt) + 40);
   expect(popover()).toBeNull();
+});
+
+test("the legend is one left-aligned row of two whole groups: the curve's keys, then the windows' keys", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  const host = await render({ engine: "claude" });
+  const groups = [...host.querySelector("[data-burndown-legend]")!.children].map((group) => [...group.querySelectorAll("[data-burndown-key]")].map((node) => node.getAttribute("data-burndown-key")));
+  expect(groups).toEqual([["ideal", "estimated", "actual"], ["window", "nodata", "hit"]]);
+  payload = payloadFor("codex", "account-a", denseSeries());
+  await act(async () => { root?.unmount(); });
+  root = null;
+  document.body.replaceChildren();
+  // With no window keys there is no empty second group.
+  const plain = await render();
+  expect(plain.querySelector("[data-burndown-legend]")!.children).toHaveLength(1);
+});
+
+test("variant 1 caps every window and no idle stretch, and the selected window's cap takes the selection's colour", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  const host = await render({ engine: "claude" });
+  const caps = () => [...host.querySelectorAll('svg[role="img"] [data-burndown-window] > [data-burndown-cap]')];
+  expect(caps()).toHaveLength(4);
+  expect(host.querySelectorAll('svg[role="img"] [data-burndown-cap]')).toHaveLength(4);
+  await key("End");
+  expect(caps().map((cap) => cap.classList.contains("fill-accent"))).toEqual([false, false, false, true]);
+});
+
+test("variant 2 outlines the no-data stretch and hatches it as its legend key does", async () => {
+  localStorage.setItem("llvProto.limitsGrid", "2");
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  const host = await render({ engine: "claude" });
+  const span = host.querySelector('svg[role="img"] [data-burndown-nodata]')!;
+  const legend = host.querySelector('[data-burndown-key="nodata"] rect')!;
+  expect(span.classList.contains("stroke-muted")).toBe(true);
+  expect(span.getAttribute("fill")).toBe(legend.getAttribute("fill"));
+  const id = /url\(#(.+)\)/u.exec(span.getAttribute("fill") ?? "")?.[1];
+  expect([...host.querySelectorAll("pattern")].some((pattern) => pattern.id === id)).toBe(true);
+});
+
+/* A plot 400 × 200 with a curve falling from its top left to (200, 118), as a week at 40% left after three days. */
+const FIELD = {
+  area: { left: 4, right: 396, top: 20, bottom: 180 },
+  curve: [[{ x: 5, y: 27 }, { x: 200, y: 118 }]],
+  pace: [{ x: 5, y: 27 }, { x: 395, y: 178 }],
+};
+
+test("the popover stands beside its column on the side of the curve with room", () => {
+  const size = { width: 280, height: 55 };
+  const early = popoverSpot({ ...FIELD, size, column: { left: 30, right: 42 } });
+  // Beside the column, and wholly under the curve's lowest point.
+  expect(early.left).toBe(48);
+  expect(early.top).toBeGreaterThan(118);
+  expect(early.top + size.height).toBeLessThanOrEqual(180);
+  expect(early.hidden).toBe(0);
+  // At the curve's end both sides hold it, and it stays the same 6 px from the column on either.
+  const late = popoverSpot({ ...FIELD, size: { width: 170, height: 55 }, column: { left: 196, right: 208 } });
+  expect([196 - 6 - 170, 208 + 6]).toContain(late.left);
+  expect(late.hidden).toBe(0);
+});
+
+test("a curve near empty leaves no room below, so the popover moves above it or past its end", () => {
+  const curve = [[{ x: 5, y: 27 }, { x: 200, y: 170 }]];
+  const spot = popoverSpot({ ...FIELD, curve, size: { width: 170, height: 55 }, column: { left: 100, right: 112 } });
+  expect(spot.hidden).toBe(0);
+  expect(spot.left).toBeGreaterThan(112);
+});
+
+test("a popover wider than either side stays inside the plot", () => {
+  const spot = popoverSpot({ ...FIELD, size: { width: 380, height: 55 }, column: { left: 196, right: 208 } });
+  expect(spot.left).toBeGreaterThanOrEqual(4);
+  expect(spot.left + 380).toBeLessThanOrEqual(396);
 });

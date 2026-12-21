@@ -17126,7 +17126,34 @@ describe("account burndown chart on the phone", () => {
           }
         }
       }
+      // Pixels of the curve, solid or dotted, that the popover lies over.
+      let hiddenCurve = 0;
+      if (popoverBox) for (const line of chart?.querySelectorAll<SVGGeometryElement>("path[data-burndown-known], path[data-burndown-estimated]") ?? []) {
+        const matrix = line.getScreenCTM();
+        const length = line.getTotalLength();
+        if (matrix) for (let at = 0; at <= length; at += 0.5) {
+          const point = line.getPointAtLength(at).matrixTransform(matrix);
+          if (point.x > popoverBox.left && point.x < popoverBox.right && point.y > popoverBox.top && point.y < popoverBox.bottom) hiddenCurve++;
+        }
+      }
+      // Rows of the legend, as the left edge and the number of keys on each.
+      const legend: { top: number; left: number; keys: number }[] = [];
+      for (const key of dialog?.querySelectorAll("[data-burndown-key]") ?? []) {
+        const item = key.parentElement!.getBoundingClientRect();
+        const row = legend.find((other) => Math.abs(other.top - item.top) < 3);
+        if (row) row.keys++;
+        else legend.push({ top: item.top, left: item.left, keys: 1 });
+      }
+      /* Text rows of each popover line. */
+      const rows = [...(popover?.querySelectorAll("[data-line]") ?? [])].map((line) => {
+        const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT).nextNode();
+        const range = document.createRange();
+        if (text) range.selectNodeContents(text);
+        return new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
+      });
+      const strip = box(chart?.querySelector('[data-proto-grid-variant="2"] [data-burndown-window]'));
       return {
+        legend, strip,
         variant: chart?.getAttribute("data-proto-grid-variant") ?? null,
         windows: chart?.querySelectorAll("[data-burndown-window]").length ?? 0,
         noData: [...(chart?.querySelectorAll("[data-burndown-nodata]") ?? [])].map((node) => node.getAttribute("data-reason")),
@@ -17134,7 +17161,7 @@ describe("account burndown chart on the phone", () => {
         plot: box(dialog?.querySelector("[data-burndown-plot]")),
         column: box(dialog?.querySelector("[data-burndown-column]")),
         sheet: box(dialog),
-        popover: popover ? { state: popover.getAttribute("data-state"), lines: [...popover.querySelectorAll("[data-line]")].map((line) => (line.textContent ?? "").trim()), box: popoverBox, foreign } : null,
+        popover: popover ? { state: popover.getAttribute("data-state"), lines: [...popover.querySelectorAll("[data-line]")].map((line) => (line.textContent ?? "").trim()), box: popoverBox, foreign, hiddenCurve, rows } : null,
         inner: { w: innerWidth, h: innerHeight },
       };
     };
@@ -17185,18 +17212,40 @@ describe("account burndown chart on the phone", () => {
               if (state === "idle") await page.screenshot({ path: path.join(out, `${key}-idle.png`) });
             }
           }
+          if (drawn.legend.some((row) => row.keys < 2 || Math.abs(row.left - drawn.legend[0]!.left) > 0.5)) failures.push(`${key}: the legend breaks as ${JSON.stringify(drawn.legend)}`);
+          /* No popover hides the curve, and none covers the column it explains. */
+          const clear = (state: Awaited<ReturnType<typeof readNow>>, name: string) => {
+            if (!state.popover?.box || !state.column) { failures.push(`${key}: ${name} opened no popover`); return; }
+            if (state.popover.hiddenCurve > 0) failures.push(`${key}: the ${name} popover hides the curve`);
+            if (state.popover.box.left < state.column.right && state.popover.box.right > state.column.left) failures.push(`${key}: the ${name} popover covers its column`);
+            if (state.strip && state.popover.box.bottom > state.strip.top) failures.push(`${key}: the ${name} popover lies over the strip`);
+            if (state.popover.foreign) failures.push(`${key}: the ${name} popover lies over other text`);
+          };
+          const readNow = () => page.evaluate(readGrid);
+          /* The running window: when it ends, which the operator asked to see. */
+          const runningBox = await marks.nth(expected.windows - 1).boundingBox();
+          if (!runningBox) throw new Error("Missing running window");
+          await select(runningBox.x + runningBox.width / 2);
+          await page.locator('[data-burndown-window-popover][data-state="running"]').waitFor({ timeout: 3000 });
+          await page.waitForTimeout(120);
+          clear(await readNow(), "running");
+          await page.screenshot({ path: path.join(out, `${key}-running.png`) });
           const gap = await page.locator("[data-burndown-nodata]").boundingBox();
           if (!gap) throw new Error("Missing no-readings span");
           await select(gap.x + gap.width / 2);
           await page.locator('[data-burndown-window-popover][data-state="no-readings"]').waitFor({ timeout: 3000 });
+          await page.waitForTimeout(120);
+          clear(await readNow(), "gap");
           await page.screenshot({ path: path.join(out, `${key}-gap.png`) });
           await select(hitBox.x + hitBox.width / 2);
           await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
           await page.waitForTimeout(120);
           const selected = await page.evaluate(readGrid);
           if (selected.popover?.state !== "hit") failures.push(`${key}: selection opened «${selected.popover?.state ?? "nothing"}»`);
-          const hitStem = translate(locale, "burndown.grid.hit", { at: "\u0001", source: "\u0001" }).split("\u0001")[0]!.trim();
-          if (!selected.popover?.lines[0]?.includes(hitStem) || !selected.popover.lines[0].includes(translate(locale, "burndown.grid.sourceReading"))) failures.push(`${key}: line 1 reads «${selected.popover?.lines[0]}»`);
+          const hitStem = translate(locale, "burndown.grid.hit", { at: "\u0001" }).split("\u0001")[0]!.trim();
+          if (!selected.popover?.lines[0]?.includes(hitStem) || selected.popover.lines[1] !== translate(locale, "burndown.grid.sourceReading")) failures.push(`${key}: the hit popover reads ${JSON.stringify(selected.popover?.lines)}`);
+          if (selected.popover?.rows.some((count) => count !== 1)) failures.push(`${key}: the hit popover wraps as ${JSON.stringify(selected.popover.rows)}`);
+          clear(selected, "hit");
           const pop = selected.popover?.box;
           if (pop && selected.sheet && (pop.left < selected.sheet.left - 0.5 || pop.right > selected.sheet.right + 0.5 || pop.top < selected.sheet.top - 0.5 || pop.bottom > selected.sheet.bottom + 0.5)) failures.push(`${key}: the popover ${JSON.stringify(pop)} leaves the sheet ${JSON.stringify(selected.sheet)}`);
           if (pop && (pop.left < 0 || pop.right > selected.inner.w || pop.bottom > selected.inner.h)) failures.push(`${key}: the popover leaves the viewport`);

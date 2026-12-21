@@ -6259,7 +6259,7 @@ function readLimitsGrid() {
     hits: [...(chart?.querySelectorAll("[data-burndown-hit]") ?? [])].map((node) => node.getAttribute("data-source")),
     keys: legendItems.map((item) => item.kind),
     legendOverlaps,
-    hitContrast: hitFill ? ratio(parse(getComputedStyle(hitFill).fill), card) : null,
+    hitContrast: hitFill ? ratio(parse(getComputedStyle(hitFill).stroke), card) : null,
     hatchContrast: hatchLine ? ratio(parse(getComputedStyle(hatchLine).stroke), card) : null,
     note: dialog?.querySelector("[data-burndown-grid-note]")?.textContent ?? null,
     plot: plot ? { x: plot.x, y: plot.y, w: plot.width, h: plot.height } : null,
@@ -6359,13 +6359,13 @@ async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang:
   const stem = (key: Parameters<typeof translate>[1], params: Record<string, string>) =>
     translate(lang, key, params).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
   must(pop.state === "hit", `${tag}: the hovered popover is «${pop.state}»`);
-  must(pop.lines[0]!.includes(stem("burndown.grid.hit", { at: "\u0001", source: "\u0001" })), `${tag}: line 1 «${pop.lines[0]}» lacks the hit stem`);
+  must(pop.lines[0]!.includes(stem("burndown.grid.hit", { at: "\u0001" })), `${tag}: line 1 «${pop.lines[0]}» lacks the hit stem`);
   for (const source of expected.sources) {
     const word = translate(lang, source === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider");
-    must(pop.lines[0]!.includes(word), `${tag}: line 1 «${pop.lines[0]}» does not name «${word}»`);
+    must(pop.lines.includes(word), `${tag}: no line of ${JSON.stringify(pop.lines)} is «${word}»`);
   }
-  if (expected.earlyEnd) must((pop.lines[1] ?? "").includes(stem("burndown.grid.endedEarly", { span: "\u0001" })), `${tag}: line 2 «${pop.lines[1]}» does not say the window ended early`);
-  must(pop.lines.length <= 3, `${tag}: the popover has ${pop.lines.length} lines`);
+  if (expected.earlyEnd) must(pop.lines.includes(translate(lang, "burndown.grid.endedEarly")), `${tag}: ${JSON.stringify(pop.lines)} does not say the window ended early`);
+  must(pop.lines.length <= 5, `${tag}: the popover has ${pop.lines.length} lines`);
   if (hover.dialog) {
     const d = hover.dialog;
     for (const r of pop.rects) {
@@ -6393,7 +6393,7 @@ async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang:
       const onLine = await page.evaluate(readLimitsGrid);
       const linePop = onLine.popover as { state?: string; lines?: string[] } | null;
       must(linePop?.state === probe.state, `${tag}: hovering the ${probe.name} line opens «${linePop?.state ?? "nothing"}», not the ending «${probe.state}» window`);
-      if (probe.name === "hit-end" && expected.earlyEnd) must((linePop?.lines?.[1] ?? "").includes(stem("burndown.grid.endedEarly", { span: "\u0001" })), `${tag}: the reset line's popover «${linePop?.lines?.[1]}» does not say the window ended early`);
+      if (probe.name === "hit-end" && expected.earlyEnd) must((linePop?.lines ?? []).includes(translate(lang, "burndown.grid.endedEarly")), `${tag}: the reset line's popover ${JSON.stringify(linePop?.lines)} does not say the window ended early`);
       const frame = `limits-chart-${tag}-line-${probe.name}.png`;
       await page.screenshot({ path: path.join(OUT_DIR, frame) });
       lineHovers.push({ probe: probe.name, frame, line: lineBox, ...onLine });
