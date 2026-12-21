@@ -119,7 +119,7 @@ test("a machine lock survives reads, guards launches and resets, and can be remo
   const role = "visual-critic";
   const write = (change: unknown) => put({ overrides: { [role]: change } });
   const stage = () => resolvePipelineRole({ role: { roleId: role }, engine: "claude" }, "run", pipelineRoleLookup);
-  const config = { engine: "codex", model: "gpt-6.1-sol", effort: "high" };
+  const config = { engine: "codex", model: "gpt-6.1-sol", effort: "high" } as const;
   expect((await write({ engineLock: "other" })).status).toBe(400);
   expect((await write({ engineLock: "codex" })).status).toBe(400);
   expect((await write({ config, engineLock: "codex" })).status).toBe(200);
