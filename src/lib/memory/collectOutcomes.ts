@@ -32,12 +32,20 @@ function sourceRead(name: string, input: Record<string, unknown>): Read | undefi
 /** Ignore partial records and any prefix without a proven user boundary.
  * Only normalized assistant prose and paired successful reads contribute. */
 export function journalTurns(bytes: Buffer, engine: Engine, conversation: string, deliveries: Map<string, string>,
-  native: Map<string, string>) {
+  native: Map<string, string>, fromByte = 0) {
   const turns: OutcomeTurn[] = [];
   let active: OutcomeTurn | undefined, turnId = "";
   const pending = new Map<string, Read>();
   let prior: { text: string; representation?: string } | undefined;
-  for (const line of bytes.toString("utf8").split("\n").slice(0, -1)) {
+  // The prefix supplies the user boundary and pending read calls only.
+  // Never apply old prose against a later revision of a memory file.
+  let position = 0;
+  for (;;) {
+    const end = bytes.indexOf(10, position);
+    if (end < 0) break;
+    const fresh = position >= fromByte;
+    const line = bytes.toString("utf8", position, end);
+    position = end + 1;
     try {
       const row = JSON.parse(line);
       const payload = row.payload;
@@ -65,13 +73,13 @@ export function journalTurns(bytes: Buffer, engine: Engine, conversation: string
         if (!active) continue;
         prior = undefined;
         if (record.kind === "message" && record.role === "assistant") {
-          active.replies.push(record.text);
+          if (fresh) active.replies.push(record.text);
         } else if (record.kind === "tool_call") {
           const name = record.name ?? call?.tool ?? "";
           const id = call?.id ?? payload?.call_id;
           if (!call?.input && !record.text.startsWith("{")) continue;
           const input = call?.input ?? JSON.parse(record.text);
-          if ((name === "mcp__viewer__search_memory" || (call?.server === "viewer" && call.tool === "search_memory"))
+          if (fresh && (name === "mcp__viewer__search_memory" || (call?.server === "viewer" && call.tool === "search_memory"))
             && typeof input.id === "string" && typeof input.clientRequestId === "string")
             active.searches!.push({ id: input.id.trim().toLowerCase(), request: input.clientRequestId.trim() });
           const read = sourceRead(name, input);
@@ -80,7 +88,7 @@ export function journalTurns(bytes: Buffer, engine: Engine, conversation: string
           const id = call?.id ?? payload?.call_id;
           const read = pending.get(id);
           pending.delete(id);
-          if (read && record.text.trim() && (call ? call.error === false : /^(?:Process exited with code 0|Exit code: 0)\s*$/m.test(record.text)))
+          if (fresh && read && record.text.trim() && (call ? call.error === false : /^(?:Process exited with code 0|Exit code: 0)\s*$/m.test(record.text)))
             active.reads!.push(read);
         }
       }
@@ -92,7 +100,7 @@ export function journalTurns(bytes: Buffer, engine: Engine, conversation: string
 }
 
 export function collectOutcomes(index: MemoryIndex) {
-  consumeMemoryJournals((file, engine, size) => {
+  consumeMemoryJournals((file, engine, size, fromByte) => {
     const owner = agentRegistry().conversationForPath(file, { skipColdKeyInitialization: true });
     if (owner && owner.engine !== engine) return;
     const conversation = owner?.id ?? "journal:" + messageTextDigest(file);
@@ -110,7 +118,7 @@ export function collectOutcomes(index: MemoryIndex) {
         if (row.engineMessageId) deliveries.set(row.engineMessageId, row.entry.id);
     }
     const native = new Map(index.nativeTurns(conversation, file).map(t => [t.request, t.digest]));
-    for (const turn of journalTurns(bytes, engine, conversation, deliveries, native)) {
+    for (const turn of journalTurns(bytes, engine, conversation, deliveries, native, fromByte - start)) {
       if (turn.replies.length || turn.reads?.length || turn.searches?.length) index.recordTurn(turn);
     }
   });

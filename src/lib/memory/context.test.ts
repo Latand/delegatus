@@ -5,6 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { journalTurns } from "./collectOutcomes";
 import { memoryTurnContext } from "./context";
 import { groundedRequest } from "./selection";
 import { MemoryIndex } from "./index";
@@ -65,17 +66,20 @@ for (const length of [100, 4200]) test(`citation accounting retains the tail of 
     fs.writeFileSync(source, "---\nname: Widget cache\ndescription: Widget cache requires invalidation.\nmetadata:\n  type: project\n---\nInvalidate the widget cache.\n");
     await index.refresh([{ path: source, engine: "claude", sourceKind: "claude_memory", project: "project-fixture" }]);
     const entries = (await index.injectionCandidates("widget", "project-fixture", "codex", "conversation-fixture"));
-    index.recordInjection(entries.map(c => ({ ...c, score: .8 })), "turn-fixture", "conversation-fixture");
+    const user = await encodeCodexStructuredUserText("Check", undefined, null, { kind: "operator" }, "b".repeat(64));
+    const opening = JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: user }] } }) + "\n";
+    const [turn] = journalTurns(Buffer.from(opening), "codex", "conversation-fixture", new Map(), new Map());
+    index.recordInjection(entries.map(c => ({ ...c, score: .8 })), turn.request, "conversation-fixture");
     const filename = path.join(root, "reply.jsonl");
     for (const suffix of ["Ordinary text", "<oai-mem-citation>\ncross.md:90-91|note=[unrelated]\n</oai-mem-citation>", "<oai-mem-citation>\ncross.md:7-8|note=[cache]\n</oai-mem-citation>"]) {
-      fs.writeFileSync(filename, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "x".repeat(length) + suffix }] } }) + "\n");
+      fs.writeFileSync(filename, opening + JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "x".repeat(length) + suffix }] } }) + "\n");
       const context = memoryTurnContext(filename, "codex", "Continue");
       const reply = context.findLast(t => t.role === "assistant")!;
-      index.recordTurn({ conversation: "conversation-fixture", request: "turn-fixture", engine: "codex", replies: [reply.citationText ?? reply.text] });
+      index.recordTurn(journalTurns(fs.readFileSync(filename), "codex", "conversation-fixture", new Map(), new Map())[0]);
       if (suffix.includes("7-8")) expect(index.offers(entries[0].id)[0].outcome).toBe("cited");
       else expect(index.offers(entries[0].id)[0].outcome).toBeNull();
       expect(reply.text.length).toBeLessThanOrEqual(4000);
-      expect(JSON.stringify(groundedRequest({ engine: "codex", prompt: "Continue", candidates: [], context }))).not.toContain("citationText");
+      if (length > 4000) expect(JSON.stringify(groundedRequest({ engine: "codex", prompt: "Continue", candidates: [], context }))).not.toContain(suffix);
     }
   } finally {
     index.close(); fs.rmSync(root, { recursive: true, force: true });

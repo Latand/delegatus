@@ -50,6 +50,12 @@ export function attributeTurn(db: Database, turn: OutcomeTurn) {
     WHERE o.conversation_id=? AND o.request_id=? AND o.channel='inject'`).all(conversation, request);
   const offered = new Set(entries.map(e => e.id));
   const changed = new Set<string>();
+  // Bind a citation or read to the lines resolved on its first observation.
+  // Even a full journal rebuild after a source reorder cannot reassign it.
+  const claim = (...identity: unknown[]) => {
+    const key = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+    return db.query("INSERT OR IGNORE INTO memory_event_claims VALUES (?)").run(key).changes === 1;
+  };
   const record = (id: string, signal: string) => {
     if (db.query("INSERT OR IGNORE INTO memory_signals VALUES (?,?,?,?)").run(id, conversation, request, signal).changes)
       changed.add(id);
@@ -64,7 +70,7 @@ export function attributeTurn(db: Database, turn: OutcomeTurn) {
         const sources = db.query<{ source: string }, [string, string, number, string]>(`
           SELECT DISTINCT source FROM memory_ranges WHERE basename=? AND
           (source=? OR substr(source,-?)=?) LIMIT 2`).all(path.basename(file), file, suffix.length, suffix);
-        if (sources.length !== 1) continue;
+        if (sources.length !== 1 || !claim("citation", conversation, request, file, first, last)) continue;
         const hits = db.query<{ id: string; engine: string }, [string, number, number]>(`
           SELECT e.id,e.engine FROM memory_ranges r JOIN memory_entries e ON e.id=r.memory_id
           WHERE r.source=? AND r.first_line<=? AND r.last_line>=?`).all(sources[0].source, last, first);
@@ -72,6 +78,8 @@ export function attributeTurn(db: Database, turn: OutcomeTurn) {
       }
     }
   }
+  const reads = entries.length ? turn.reads?.filter(read =>
+    claim("read", conversation, request, read.path, read.first, read.last)) : [];
   const vocabulary = entries.map(e => terms(e.summary + " " + e.body));
   for (const [i, entry] of entries.entries()) {
     const words = new Set([...vocabulary[i]].filter(w => !vocabulary.some((other, j) => i !== j && other.has(w))));
@@ -84,14 +92,14 @@ export function attributeTurn(db: Database, turn: OutcomeTurn) {
       }
       if (mentions(entry, words, prose, entries).echo) record(entry.id, "echoed");
     }
-    if (turn.reads?.some(read => read.path === entry.sourcePath && read.first <= entry.last_line && read.last >= entry.first_line))
+    if (reads?.some(read => read.path === entry.sourcePath && read.first <= entry.last_line && read.last >= entry.first_line))
       record(entry.id, "opened");
     for (const search of turn.searches ?? []) {
-      if (!entry.id.startsWith(search.id)) continue;
+      if (!/^m_[a-f0-9]{7,24}$/.test(search.id) || !entry.id.startsWith(search.id)) continue;
       const key = crypto.createHash("sha256").update(conversation + "\0" + search.request).digest("hex");
       if (db.query(`SELECT 1 FROM memory_offers WHERE memory_id=? AND conversation_id=? AND request_id=?
         AND channel='search' AND outcome='opened'`).get(entry.id, conversation, key)
-        && db.query("INSERT OR IGNORE INTO memory_open_claims VALUES (?,?)").run(key, entry.id).changes)
+        && claim("search", key, entry.id))
         record(entry.id, "opened");
     }
   }

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { encodeCodexStructuredUserText, structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
-import { indexTranscriptSources } from "@/lib/search/transcriptSearch";
+import { consumeMemoryJournals, indexTranscriptSources } from "@/lib/search/transcriptSearch";
 import { collectOutcomes, journalTurns } from "./collectOutcomes";
 import { MemoryIndex } from "./index";
 
@@ -105,4 +105,58 @@ test("the changed transcript feeds the final reply and a paired shell read witho
     expect(index.usefulness(a.id).weightedUses).toBe(1);
     expect(index.usefulness(b.id)).toMatchObject({ weightedUses: 0, nativeOnly: 1 });
   }
+});
+
+test("replaying a citation and a read after source reordering cannot credit the new occupant", async () => {
+  const a = await entry("granite"), b = await entry("gasket");
+  index.recordInjection([a, b], "order", "thread");
+  const event = { ...turn("order", cite("3")), reads: [{ path: file, first: 3, last: 3 }] };
+  index.recordTurn(event);
+  index.close();
+  fs.writeFileSync(file, "v1\n## General Tips\n- Copper gasket inspection.\n- Granite spindle calibration.\n  Verify spacing.\n\n");
+  index = new MemoryIndex();
+  await index.refresh([source()]);
+  expect((await entry("gasket")).id).toBe(b.id);
+  index.recordTurn(event);
+  expect(index.usefulness(a.id).weightedUses).toBe(1);
+  expect(index.usefulness(b.id).weightedUses).toBe(0);
+});
+
+test("one search receipt cannot be claimed by an unrelated entry or replayed in another turn", async () => {
+  const a = await entry("granite"), b = await entry("gasket");
+  for (const id of ["one", "two"]) index.recordInjection([a, b], id, "thread");
+  await index.open(a.id, "lookup", "thread");
+  const searches = [{ id: b.id, request: "lookup" }, { id: a.id, request: "lookup" }];
+  index.recordTurn({ ...turn("one"), searches });
+  index.recordTurn({ ...turn("two"), searches });
+  expect(index.usefulness(a.id).weightedUses).toBe(1);
+  expect(index.usefulness(b.id).weightedUses).toBe(0);
+});
+
+test("failed journal work retries behind peers and coalesces appends without losing the first boundary", async () => {
+  const paths = ["first", "second"].map(name => path.join(root, name + ".jsonl"));
+  const append = async (files: string[]) => {
+    const sources = files.map(filename => {
+      fs.appendFileSync(filename, JSON.stringify({ type: "user", message: { content: "Check" } }) + "\n");
+      const { size, mtimeMs } = fs.statSync(filename);
+      return { path: filename, engine: "claude" as const, project: "fixture", size, mtimeMs };
+    });
+    expect((await indexTranscriptSources(sources)).failures).toEqual([]);
+  };
+  await append(paths);
+  await append([paths[0]]);
+  const seen: string[] = [];
+  expect(() => consumeMemoryJournals((filename, _engine, _size, from) => {
+    if (filename === paths[0]) throw Error("retry");
+    expect(from).toBe(0);
+    seen.push(filename);
+  })).toThrow("memory outcome attribution deferred");
+  expect(seen).toEqual([paths[1]]);
+  consumeMemoryJournals((filename, _engine, size, from) => {
+    expect(from).toBe(0);
+    expect(size).toBe(fs.statSync(filename).size);
+    seen.push(filename);
+  });
+  expect(seen).toEqual([paths[1], paths[0]]);
+  consumeMemoryJournals(() => { throw Error("already consumed"); });
 });

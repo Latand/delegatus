@@ -173,7 +173,7 @@ export class MemoryIndex {
           source TEXT, first_line INTEGER, last_line INTEGER, memory_id TEXT, basename TEXT,
           PRIMARY KEY(source, first_line, memory_id), UNIQUE(basename, source, first_line, memory_id)
         );
-        CREATE TABLE IF NOT EXISTS memory_open_claims (ledger_key TEXT, memory_id TEXT, PRIMARY KEY(ledger_key, memory_id));
+        CREATE TABLE IF NOT EXISTS memory_event_claims (event_key TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS memory_signals (
           memory_id TEXT, conversation TEXT, request TEXT, signal TEXT,
           PRIMARY KEY(memory_id, conversation, request, signal)
