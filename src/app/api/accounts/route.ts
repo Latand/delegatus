@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
-import { activeCodexAccountId, codexAccountsMutationLocked, codexLegacyAccountHidden, listCodexAccounts } from "@/lib/accounts/codex";
-import { activeClaudeAccountId, claudeAccountsMutationLocked, claudeLegacyAccountHidden, listClaudeAccounts, readClaudeProviderRuntime } from "@/lib/accounts/claude";
+import { activeCodexAccountId, codexAccountsMutationLocked, codexInactiveAccountIds, codexLegacyAccountHidden, listCodexAccounts } from "@/lib/accounts/codex";
+import { activeClaudeAccountId, claudeAccountsMutationLocked, claudeInactiveAccountIds, claudeLegacyAccountHidden, listClaudeAccounts, readClaudeProviderRuntime } from "@/lib/accounts/claude";
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "@/lib/accounts/claudeLogin";
 import { providerCredentialChangedAt, readProviderMessageHealth } from "@/lib/accounts/claudeProviderHealth";
 import { antigravityAccountSection } from "@/lib/accounts/antigravityAccountSection";
@@ -108,6 +108,14 @@ function autoBalanceProjection(engine: MigrationEngine, snapshot: ReturnType<Ret
     names nothing, so the panel and the launch draft never show it active. */
 function listedOr(accounts: readonly { id: string }[], id: string | null): string | null {
   return id && accounts.some((account) => account.id === id) ? id : null;
+}
+
+/** Accounts the operator hid («Сховати») leave the main list for the panel's
+    collapsed «Неактивні» group, with the same row so it can sign in there.
+    Every other reader of `accounts` — pickers, badges, sign-in prompts — never
+    sees them. */
+function partitionInactive<T extends { id: string }>(rows: T[], inactive: ReadonlySet<string>): { accounts: T[]; inactive: T[] } {
+  return { accounts: rows.filter((row) => !inactive.has(row.id)), inactive: rows.filter((row) => inactive.has(row.id)) };
 }
 
 /** Main the operator removed: no longer listed, offered back in account setup. */
@@ -229,11 +237,14 @@ export async function GET() {
   const claudeCli = cli.claude.presence;
   const codexCli = cli.codex.presence;
   const antigravityCli = cli.antigravity.presence;
+  const codexRows = partitionInactive(codexAccounts, codexInactiveAccountIds());
+  const claudeRows = partitionInactive(claudeAccounts, claudeInactiveAccountIds());
   return NextResponse.json({
     codex: {
       active: listedOr(codexAccountList, snapshot.engineRouting.codex.activeAccountId) ?? listedOr(codexAccountList, activeCodexAccountId()) ?? "",
       cli: codexCli,
-      accounts: codexAccounts,
+      accounts: codexRows.accounts,
+      inactive: codexRows.inactive,
       hidden: codexLegacyAccountHidden() ? [HIDDEN_MAIN] : [],
       migration: codexMigration,
       autoBalance: codexAuto,
@@ -241,7 +252,8 @@ export async function GET() {
     claude: {
       active: listedOr(claudeAccountList, snapshot.engineRouting.claude.activeAccountId) ?? listedOr(claudeAccountList, activeClaudeAccountId()) ?? "",
       cli: claudeCli,
-      accounts: claudeAccounts,
+      accounts: claudeRows.accounts,
+      inactive: claudeRows.inactive,
       hidden: claudeLegacyAccountHidden() ? [HIDDEN_MAIN] : [],
       mutationLocked: claudeAccountsMutationLocked(),
       migration: claudeMigration,

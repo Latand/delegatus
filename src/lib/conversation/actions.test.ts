@@ -264,6 +264,23 @@ test("current and continuity selectors remain valid, and a control with no struc
   }
 });
 
+test("an interrupt carries the turn its caller saw to the structured control, and only an interrupt does", async () => {
+  const owner = conversation("conversation_owner", ["/sessions/current.jsonl"]);
+  const controls: Array<{ action: string; turnId?: string }> = [];
+  for (const action of ["interrupt", "compact"]) {
+    await applyConversationAction({ operationId: `turn-bound-${action}`, conversationId: owner.id, transcriptPath: "", action, turnId: "turn-seen" }, {
+      registry: () => ({ conversation: () => owner, conversationForPath: () => owner } as never),
+      structuredEnabled: () => true,
+      dispatchStructuredControl: async (request) => {
+        controls.push(request);
+        return { status: 202, body: { ok: true, structured: true, target: owner.id, operationId: request.operationId!, receipt: { operationId: request.operationId!, status: "pending" } } };
+      },
+      resumeConversation: async () => ({ ok: true, target: "%1" }),
+    });
+  }
+  expect(controls.map(control => [control.action, control.turnId])).toEqual([["interrupt", "turn-seen"], ["compact", undefined]]);
+});
+
 test("an explicit root kill carries the stable operation id through the structured ownership lane", async () => {
   const owner = conversation("conversation_owner", ["/sessions/old.jsonl", "/sessions/current.jsonl"]);
   const controls: unknown[] = [];
