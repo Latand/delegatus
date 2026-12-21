@@ -2287,6 +2287,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
   await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
+  if (ports.exec && pipelines.some(row => row.pullRequestFrames)) {
+    const { sweepPullRequestFrames } = await import("@/lib/pipelines/stagePullRequest");
+    await sweepPullRequestFrames(pipelines, ports, now);
+  }
   const pending = new Set<string>();
   const retained = new Set<string>();
   // Keep at most eight due receipts. Persisted due times rotate older work to
@@ -2693,6 +2697,7 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
       await ports.mutate(original.id, live => {
         if (!authorized() || !live.delivery?.pendingPullRequestRefresh) return false;
         live.delivery.target.pr = working.delivery?.target.pr;
+        if (working.pullRequestFrames) live.pullRequestFrames = working.pullRequestFrames;
         delete live.delivery.pendingPullRequestRefresh;
         return true;
       });
