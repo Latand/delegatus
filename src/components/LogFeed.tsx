@@ -33,6 +33,7 @@ import { useComposerStepsSlot } from "./conversation/composerStepsSlot";
 import { isOwnMessageStepKey, OwnMessageStepControl, OwnMessageStepRow, useOwnMessageSteps } from "./conversation/OwnMessageSteps";
 import { messageRowModel } from "./conversation/messageRow";
 import { publishRenderedMessageRows } from "./conversation/renderedRows";
+import { UnconfirmedMessageRows } from "./conversation/UnconfirmedMessageRows";
 import {
   adoptCanonicalAssistantClaims,
   publishCanonicalAssistantClaims,
@@ -2172,6 +2173,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                     <OperatorMessageRow
                       conversationId={row.entry?.launchOwned ? undefined : receiptConversation}
                       submissionId={row.key.slice("msg:".length)}
+                      menuScope={memoryKey ?? undefined}
                       entry={row.entry}
                       canonical={row.canonical}
                       switchHold={outboxSwitchHold}
@@ -2246,6 +2248,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                 </div>
               );
             })}
+            {/* The operator's messages whose delivery nobody could confirm and
+                that have no row above, published by this conversation's
+                composer: each with the bubble's indicator and its menu
+                (variant 1, 2026-12-19). A read-only feed offers no actions,
+                so it leaves them to the composer. */}
+            <UnconfirmedMessageRows conversation={readOnly ? null : memoryKey ?? null} />
             {/* The queue's one live region, kept when the rows joined the
                 transcript's list: three states to announce, announced once
                 each, instead of every bubble competing for the same channel.
