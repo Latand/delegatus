@@ -4,8 +4,8 @@ import { equivalentConfig, equivalentModel } from "./equivalents";
 import type { RoleConfig } from "./types";
 
 test("moving a role between engines picks the equivalent model and keeps or clamps the effort", () => {
-  expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" }, "claude")).toEqual({ engine: "claude", model: "opus", effort: "xhigh" });
-  expect(equivalentConfig({ engine: "codex", model: "gpt-5.6-terra", effort: "ultra" }, "claude")).toEqual({ engine: "claude", model: "sonnet", effort: "max" });
+  expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" }, "claude")).toEqual({ engine: "claude", model: "claude-opus-5-6", effort: "xhigh" });
+  expect(equivalentConfig({ engine: "codex", model: "gpt-5.6-terra", effort: "ultra" }, "claude")).toEqual({ engine: "claude", model: "claude-sonnet-5-6", effort: "max" });
   expect(equivalentConfig({ engine: "codex", model: "gpt-5.6-luna", effort: "low" }, "claude")).toEqual({ engine: "claude", model: "haiku", effort: "low" });
   expect(equivalentConfig({ engine: "claude", model: "fable", effort: "max" }, "codex")).toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "max" });
   expect(equivalentConfig({ engine: "claude", model: "haiku", effort: "max" }, "codex")).toEqual({ engine: "codex", model: "gpt-6-luna", effort: "max" });
@@ -18,7 +18,7 @@ test("an engine move keeps the row's memory cap, through an approved row target 
   expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "high", agentMemoryMaxBytes: cap }, "claude", { roleId: "builder" }))
     .toMatchObject({ engine: "claude", agentMemoryMaxBytes: cap });
   expect(equivalentConfig({ engine: "codex", model: "gpt-6.1-sol", effort: "high", agentMemoryMaxBytes: cap }, "claude"))
-    .toEqual({ engine: "claude", model: "opus", effort: "high", agentMemoryMaxBytes: cap });
+    .toEqual({ engine: "claude", model: "claude-opus-5-6", effort: "high", agentMemoryMaxBytes: cap });
   expect(equivalentConfig({ engine: "claude", model: "opus", effort: "high", agentMemoryMaxBytes: cap }, "codex", { roleId: "architect" }))
     .toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "high", agentMemoryMaxBytes: cap });
   /* No cap stays no cap: the moved row carries no key the store would read as a change. */
@@ -26,10 +26,10 @@ test("an engine move keeps the row's memory cap, through an approved row target 
 });
 
 test("the GPT-6 models have Claude equivalents, and Sonnet no longer lands on a Terra the GPT-6 line lacks", () => {
-  expect(equivalentModel("gpt-6-sol", "claude")).toBe("opus");
-  expect(equivalentModel("gpt-6.1-sol", "claude")).toBe("opus");
-  expect(equivalentModel("gpt-6-astra", "claude")).toBe("opus");
-  expect(equivalentModel("gpt-6-luna", "claude")).toBe("sonnet");
+  expect(equivalentModel("gpt-6-sol", "claude")).toBe("claude-opus-5-6");
+  expect(equivalentModel("gpt-6.1-sol", "claude")).toBe("claude-opus-5-6");
+  expect(equivalentModel("gpt-6-astra", "claude")).toBe("claude-opus-5-6");
+  expect(equivalentModel("gpt-6-luna", "claude")).toBe("claude-sonnet-5-6");
   expect(equivalentModel("sonnet", "codex")).toBe("gpt-6.1-sol");
   expect(equivalentModel("claude-sonnet-5-5", "codex")).toBe("gpt-6.1-sol");
   expect(equivalentModel("opus", "codex")).toBe("gpt-6.1-sol");
@@ -112,6 +112,6 @@ test("with Claude out, the visual critic stays on its Claude runtime", () => {
 });
 
 test("GPT-6.2 Sol and Astra map to Opus without moving the reverse default", () => {
-  for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) expect(equivalentModel(model, "claude")).toBe("opus");
+  for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) expect(equivalentModel(model, "claude")).toBe("claude-opus-5-6");
   expect(equivalentModel("opus", "codex")).toBe("gpt-6.1-sol");
 });
