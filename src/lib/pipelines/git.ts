@@ -1872,12 +1872,21 @@ export async function currentPipelineRemoteBranchHead(pipeline: Pipeline, exec: 
   return { ok: true, sha: remote.sha };
 }
 
-/** Both heads must be single commits on the current delivery tip, or on the
- * pinned lane base when the delivery branch has yet to be published. */
-export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: string, exec: ExecPort): Promise<PipelineGitResult> {
+/** An amend replaces the refused commit. A squash must additionally preserve
+ * the exact tree of its single corrective child. */
+export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: string, exec: ExecPort, refused = pipeline.lastPassedCommit): Promise<PipelineGitResult> {
   const git = withLiteralGitObjects(exec);
-  const refused = pipeline.lastPassedCommit;
   const boundaryError = { ok: false as const, error: "the refused commit and acceptedSha must share the same single published parent or lane base" };
+  if (refused === accepted || !/^[0-9a-f]{40}$/.test(refused)) return boundaryError;
+  if (refused !== pipeline.lastPassedCommit) {
+    const proof = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%T %P",
+      pipeline.lastPassedCommit, accepted, "--"], pipeline.worktreeDir);
+    const [passed, replacement] = proof.stdout.trim().split("\n");
+    const tree = replacement?.split(" ")[0];
+    if (proof.code !== 0 || !tree || !/^[0-9a-f]{40}$/.test(tree) || passed !== `${tree} ${refused}`) {
+      return { ok: false, error: "the squash must preserve the tree of the single follow-up to the refused commit" };
+    }
+  }
   const commits = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%H %P", refused, accepted, "--"], pipeline.worktreeDir);
   const [refusedLine] = commits.stdout.trim().split("\n");
   const parent = refusedLine?.split(" ")[1];
@@ -2579,6 +2588,15 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           const refusal = "pre-push: privacy: refused\n";
           outputTail = refusal + publicationDiagnosticTail(outputTail, 4000 - refusal.length);
         }
+        const headRefused = rawPhase === "privacy" && publicationPrivacyCommitContent(rawOutput, request.acceptedSha);
+        let refusedParent: string | undefined;
+        if (rawPhase === "privacy" && !headRefused && rawOutput.includes("commit_content:")) {
+          // Resolve the scanner's short id only against the literal parent of
+          // this immutable push, before the diagnostic tail is clipped.
+          const parents = await fencedExec("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%P",
+            request.acceptedSha, "--"], cwd, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+          if (parents.code === 0 && publicationPrivacyCommitContent(rawOutput, parents.stdout.trim())) refusedParent = parents.stdout.trim();
+        }
         failureEvidence = { step: dependencyFailure ? "preparing publication dependencies" : "publishing the pipeline branch",
           code: executed.code, signal: executed.signal ?? null,
           durationMs: Math.max(0, Math.round(performance.now() - started)), outputTail,
@@ -2586,8 +2604,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           ...(deadlineKind === "admission" ? { admissionDeadline: true } : {}),
           ...(deadlineKind === "memory" ? { memoryAdmissionDeferred: true } : {}),
           ...(privacyConfigurationFault ? { privacyConfigurationFault: true } : {}),
-          ...(rawPhase === "privacy" && publicationPrivacyCommitContent(rawOutput, request.acceptedSha)
-            ? { privacyCommitContentRefused: true } : {}),
+          ...(headRefused ? { privacyCommitContentRefused: true } : {}),
+          ...(refusedParent ? { privacyRefusedParent: refusedParent } : {}),
           ...(!preparingDependencies && rawPhase !== "privacy" && publicationApp403(output) ? { retryableApp403: true, observedAt: now() } : {}),
           ...(timedOut ? { timedOutMs: Number(timedOut[1]) } : {}), ...(hookStop ? { hookBudgetMs: hookStop.ms, hookStoppedCheck: hookStop.check } : {}) };
       }

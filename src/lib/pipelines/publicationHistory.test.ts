@@ -250,6 +250,35 @@ function fixture() {
   return { pipeline, attempt };
 }
 
+test("a scanner refusal still excludes the commit when the push is interrupted", () => {
+  const { pipeline, attempt } = fixture();
+  const operation = pipeline.delivery!.operation!;
+  operation.result = { ok: false, error: "interrupted", failure: { step: "publishing the pipeline branch",
+    code: null, signal: "SIGTERM", durationMs: 1, outputTail: "pre-push: privacy", privacyCommitContentRefused: true } };
+  recordPublicationFailure(pipeline, attempt, { operationId: operation.id, epoch: operation.epoch,
+    at: "2026-12-15T08:00:00.000Z", cause: "interrupted", detail: "interrupted", recoverable: true }, DELAYS);
+  expect(pipeline.publicationRecovery?.[SHA]?.privacyCommitContentRefused).toBe(true);
+});
+
+test("a parent refusal survives retirement of the failed operation without counting another push", () => {
+  const { pipeline, attempt } = fixture();
+  const parent = "b".repeat(40);
+  const operation = pipeline.delivery!.operation!;
+  operation.result = { ok: false, error: "per-commit refusal", failure: { step: "publishing the pipeline branch",
+    code: 1, signal: null, durationMs: 1, outputTail: "pre-push: privacy", privacyRefusedParent: parent } };
+  const input = { operationId: operation.id, epoch: operation.epoch, at: "2026-12-15T08:00:00.000Z",
+    cause: "check-failure" as const, detail: "privacy", recoverable: false };
+  recordPublicationFailure(pipeline, attempt, input, DELAYS);
+  recordPublicationFailure(pipeline, attempt, input, DELAYS);
+  delete pipeline.delivery!.operation;
+  const reloaded = JSON.parse(JSON.stringify(pipeline));
+  expect(isStoredPipeline(reloaded)).toBe(true);
+  expect(reloaded.publicationRecovery[parent]).toMatchObject({ privacyCommitContentRefused: true, totalAttempts: 0 });
+  expect(reloaded.publicationRecovery[SHA]).toMatchObject({ totalAttempts: 1, history: [{ privacyRefusedSha: parent }] });
+  reloaded.publicationRecovery[SHA].history[0].privacyRefusedSha = parent.slice(0, 12);
+  expect(isStoredPipeline(reloaded)).toBe(false);
+});
+
 test("a decisive privacy content refusal survives JSON storage and delivery ownership merge", () => {
   const { pipeline } = fixture();
   pipeline.publicationRecovery = { [SHA]: { sha: SHA, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true } };

@@ -1333,6 +1333,115 @@ test("a privacy refusal of an unchanged head is never retried or bypassed: the p
   } finally { h.cleanup(); }
 });
 
+test("resolve-decision preserves a parent content refusal through a same-tree squash and explicit publication", async () => {
+  const h = fixture();
+  const launches = ["privacy-follow-up", "privacy-squash"];
+  try {
+    const ref = h.lane.delivery!.target.branch;
+    h.git("push", "-q", "origin", `${h.passed}:${ref}`);
+    h.git("reset", "-q", "--hard", h.passed);
+    const now = "2026-12-15T08:00:00.000Z";
+    const ports = { ...h.ports, now: () => now, scheduleTick: () => {} };
+    const tick = async () => { for (let n = 0; n < 3; n++) await tickPipelines([], ports); };
+    const commit = async (launch: string) => {
+      const guard = await prepareStageGitGuard(launch, h.repo, realExec, now, async () => {});
+      const identity = agentPublicationIdentityEnv({ ...process.env, ...guard });
+      return async (message: string) => {
+        const made = await realExec("git", ["commit", "-m", message], h.repo,
+          { ...identity, ...guard, GIT_AUTHOR_DATE: now, GIT_COMMITTER_DATE: now });
+        expect(made.code, made.stderr).toBe(0);
+        return h.git("rev-parse", "HEAD");
+      };
+    };
+    const original = await commit(launches[0]!);
+    const file = path.join(h.repo, "output.txt");
+    fs.writeFileSync(file, "fixture location\n"); h.git("add", "output.txt");
+    const refused = await original("add fixture");
+    fs.writeFileSync(file, "relative fixture\n"); h.git("add", "output.txt");
+    const corrected = await original("replace fixture");
+    fs.writeFileSync(h.hook, [
+      "#!/bin/sh",
+      "while read -r local_ref head remote_ref remote_head; do",
+      `  if git merge-base --is-ancestor '${refused}' "$head"; then`,
+      "    echo 'pre-push: privacy' >&2",
+      "    echo 'PRIVACY GATE: FAIL' >&2",
+      "    echo 'home_path: 1' >&2",
+      `    echo 'commit_content: ${refused.slice(0, 12)} file-sha256:${"f".repeat(64)}:1 home_path' >&2`,
+      "    exit 1",
+      "  fi",
+      "done",
+      "",
+    ].join("\n"), { mode: 0o700 });
+    h.lane.lastPassedCommit = corrected;
+    h.lane.state = "running"; h.lane.stateDetail = null;
+    Object.assign(h.lane.runs[0]!.attempts[0]!, { launchId: launches[0], startedAt: now, completedAt: now });
+    savePipelines([h.lane]);
+    await tick();
+    const parked = h.current();
+    expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: corrected });
+    expect(parked.delivery!.operation!.result).toMatchObject({ ok: false, failure: { privacyRefusedParent: refused } });
+    expect(h.pushes()).toBe(1);
+    const { pipelineRevision } = await import("./store");
+    const answer = await patchPipeline(parked.id, { action: "resolve-decision", clientRequestId: "squash-repair",
+      answer: "Squash the two unpublished commits without changing the final tree.", expectedStageId: "build",
+      expectedAttempt: 1, expectedRevision: pipelineRevision(parked) }, ports);
+    expect(answer.error).toBeUndefined();
+    const continuation = h.current();
+    expect(continuation.delivery!.operation).toBeUndefined();
+    expect(continuation.publicationRecovery?.[refused]?.privacyCommitContentRefused).toBe(true);
+    const squash = await commit(launches[1]!);
+    h.git("reset", "-q", "--soft", h.passed);
+    const rewritten = await squash("add relative fixture");
+    expect(h.git("rev-parse", "HEAD^{tree}")).toBe(h.git("rev-parse", `${corrected}^{tree}`));
+    continuation.cursor!.state = "committing";
+    const next = continuation.runs[0]!.attempts[1]!;
+    Object.assign(next, { launchId: launches[1], startedAt: now, state: "committing", verdict: { status: "pass" } });
+    savePipelines([continuation]);
+    await tick();
+    expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: corrected,
+      stateDetail: expect.stringContaining("dropped the attempt's starting history") });
+    // Both skip forms the seat tried on 15.12 refuse before any remote action,
+    // name the action that accepts the rewrite and leave its park intact.
+    const custodyPark = h.current().stateDetail;
+    for (const acceptedSha of [undefined, rewritten]) {
+      expect(await patchPipeline(parked.id, { action: "skip-stage", expectedStageId: "build", expectedAttempt: 2,
+        ...(acceptedSha ? { acceptedSha } : {}) }, ports)).toMatchObject({ status: 409,
+        error: expect.stringContaining("use publish with acceptedSha") });
+      await tick();
+      expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: corrected, stateDetail: custodyPark });
+      expect(h.current().remoteAction).toBeUndefined();
+    }
+    const publish = { action: "publish", acceptedSha: rewritten } as const;
+    expect(await patchPipeline(parked.id, publish, ports, { kind: "agent", role: "worker", conversationId: "other-lane" }))
+      .toMatchObject({ status: 403 });
+    const savedPark = h.current();
+    const stale = structuredClone(savedPark);
+    stale.publicationRecovery![corrected]!.history.at(-1)!.decisionAnswerId = "other-decision";
+    savePipelines([stale]);
+    expect(await patchPipeline(parked.id, publish, ports)).toMatchObject({ status: 409,
+      error: expect.stringContaining("not an ancestor") });
+    savePipelines([savedPark]);
+    fs.writeFileSync(file, "different output\n"); h.git("add", "output.txt");
+    h.git("commit", "-q", "--amend", "--no-edit");
+    expect(await patchPipeline(parked.id, { action: "publish", acceptedSha: h.git("rev-parse", "HEAD") }, ports))
+      .toMatchObject({ status: 409, error: expect.stringContaining("preserve the tree") });
+    h.git("reset", "-q", "--hard", rewritten);
+    expect(h.pushes()).toBe(1);
+    expect((await patchPipeline(parked.id, publish, ports)).error).toBeUndefined();
+    expect(h.current().delivery!.operation).toMatchObject({ state: "pending", sha: rewritten });
+    await tick();
+    expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: rewritten, publishedCommit: rewritten });
+    expect(h.git("ls-remote", "--heads", "origin", ref).split(/\s+/)[0]).toBe(rewritten);
+    for (const sha of [refused, corrected]) {
+      expect(spawnSync("git", ["--git-dir", h.remote, "cat-file", "-e", sha]).status).toBe(1);
+    }
+    expect(h.pushes()).toBe(2);
+  } finally {
+    h.cleanup();
+    for (const launch of launches) fs.rmSync(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+  }
+});
+
 test.each([
   { boundary: "published parent", producerReply: "blocked" },
   { boundary: "lane base", producerReply: "blocked" },

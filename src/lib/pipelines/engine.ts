@@ -52,7 +52,7 @@ import { resolveSendReceipt, SEND_LOST_REASON } from "@/lib/runtime/sendSettleme
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
-import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationPrivacyCommitContent, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, privacyRefusedSha, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
 import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
@@ -5752,10 +5752,10 @@ function settledPublicationRefusal(pipeline: Pipeline): RefusedPublication | nul
     ? { ok: false, error: result.detail, remote: "unreachable" } : null;
 }
 
-const PUBLICATION_REWRITE_ACTION = "Amend the refused commit on its published parent or lane base, then have the lane creator, project seat or operator review the clean worktree HEAD and use publish with acceptedSha set to that HEAD.";
+const PUBLICATION_REWRITE_ACTION = "Amend the refused commit or squash it with its corrective follow-up, preserving the follow-up tree. Keep the published parent or lane base. Have the lane creator, project seat or operator review the clean worktree HEAD and use publish with acceptedSha set to that HEAD.";
 const PUBLICATION_PRIVACY_RETRY_ACTION = "The commits this push carries were refused: correct their author, message or content on this branch, then retry-stage.";
 
-function publicationRewriteRefusal(pipeline: Pipeline): RefusedPublication | null {
+function publicationRewriteRefusal(pipeline: Pipeline): (RefusedPublication & { refusedSha: string }) | null {
   const delivery = pipeline.delivery;
   const operation = delivery?.operation;
   const refused = pipeline.lastPassedCommit;
@@ -5767,8 +5767,30 @@ function publicationRewriteRefusal(pipeline: Pipeline): RefusedPublication | nul
   if (!refusal || refusal.outcome || !failure || failure.step !== "publishing the pipeline branch"
     || failure.code !== 1 || failure.signal || failure.privacyConfigurationFault
     || recoverablePublication(refusal)) return null;
-  return failure.privacyCommitContentRefused === true || publicationPrivacyCommitContent(failure.outputTail, refused)
-    ? refusal : null;
+  const refusedSha = privacyRefusedSha(failure, refused);
+  return refusedSha ? { ...refusal, refusedSha } : null;
+}
+
+/** resolve-decision retires the settled operation. Only its immediate
+ * continuation can recover that refusal at a subsequent custody park. */
+function publicationRewriteSha(pipeline: Pipeline): string | null {
+  if (awaitingPassedPublication(pipeline)) return publicationRewriteRefusal(pipeline)?.refusedSha ?? null;
+  const delivery = pipeline.delivery;
+  const stageId = pipeline.cursor?.stageId;
+  const attempt = stageId && currentAttempt(pipeline, stageId);
+  if (!stageId || !attempt || !attempt.decisionAnswerId || pipeline.state !== "needs_decision"
+    || !passedStageCustodyPark(pipeline, attempt) || !delivery?.active || !delivery.target.remote
+    || !publishesRemoteBranch(pipeline) || delivery.operation || pipeline.remoteAction?.state === "pending"
+    || pipeline.publishedCommit === pipeline.lastPassedCommit) return null;
+  const decision = pipeline.decisionAnswers?.find(answer => answer.clientRequestId === attempt.decisionAnswerId
+    && answer.stageId === stageId && answer.nextAttempt === attempt.n && answer.attempt === attempt.n - 1);
+  const previous = decision && runFor(pipeline, stageId)?.attempts[decision.attempt - 1];
+  const history = pipeline.publicationRecovery;
+  const entry = history?.[pipeline.lastPassedCommit]?.history.at(-1);
+  if (!decision || previous?.verdict?.status !== "pass" || !previous.completedAt
+    || entry?.epoch !== delivery.epoch || entry.cause !== "check-failure") return null;
+  return entry.decisionAnswerId === decision.clientRequestId && entry.privacyRefusedSha
+    && history?.[entry.privacyRefusedSha]?.privacyCommitContentRefused ? entry.privacyRefusedSha : null;
 }
 
 function publicationRewriteRepairSettled(attempt: PipelineStageAttempt): boolean {
@@ -5886,9 +5908,6 @@ async function retryRefusedPublication(
     detail: (app403 ? APP_PUSH_WAIT_REASON : deadlineCause
       ?? (notLanded ? publicationInterruptionCause(failure) : failure ? publicationFailureCause(failure) : published.error)).slice(0, 400),
     recoverable }, notLanded && !failure ? [0, ...PUBLICATION_RETRY_DELAYS_MS.slice(1)] : PUBLICATION_RETRY_DELAYS_MS);
-  if (failure?.privacyCommitContentRefused === true) {
-    pipeline.publicationRecovery![operation.sha]!.privacyCommitContentRefused = true;
-  }
   if (!recoverable) return false;
   const recovery = pipeline.publicationRecovery![operation.sha]!;
   const appDeadline = operation.app403Deadline ? unixMs(operation.app403Deadline)
@@ -5934,9 +5953,6 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
       ?? (notLanded ? publicationInterruptionCause(failure) : failure ? publicationFailureCause(failure) : result.error)).slice(0, 400),
     recoverable: result.remote === "unreachable" || recoverablePublication(result) },
     notLanded && !failure ? [0, ...PUBLICATION_RETRY_DELAYS_MS.slice(1)] : PUBLICATION_RETRY_DELAYS_MS);
-  if (failure?.privacyCommitContentRefused === true || publicationPrivacyCommitContent(failure?.outputTail ?? "", operation.sha)) {
-    pipeline.publicationRecovery![operation.sha]!.privacyCommitContentRefused = true;
-  }
 }
 
 const PR_INSPECTION_RETRY_MS = [1_000, 5_000, 15_000];
@@ -6880,13 +6896,14 @@ async function settlePublicationRepairWithCustody(
     && !!worker?.attempt.conversationId
     && ports.conversationDeliveryOutstanding?.(worker.attempt.conversationId) !== true
     && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
-  if (publicationRewriteRefusal(pipeline) && completed && !declined) {
+  const rewrite = publicationRewriteRefusal(pipeline);
+  if (rewrite && completed && !declined) {
     // A producer's successful response cannot adopt or queue a replacement
     // for a privacy-refused commit. Keep its checkout for explicit review,
     // including histories that do not qualify for the one-commit amend path.
     repair.outcome = { status: "accepted" };
     repair.settledAt = ports.now();
-    attempt.error = PUBLICATION_REWRITE_ACTION;
+    attempt.error = passedPublicationParkDetail(pipeline, attempt, rewrite);
     await park(pipeline, attempt.error);
     await persist();
     return false;
@@ -7200,11 +7217,12 @@ async function settleRejectedPublicationRepair(
   // A clean unchanged head needs no discard. Preserve the original timeout
   // and delivery refusal records; their retry path still checks live producers.
   const clean = await currentPipelineBranchHead(pipeline, ports.exec);
-  if (clean.ok && clean.sha !== repair.sha && publicationRewriteRefusal(pipeline)) {
+  const refusal = publicationRewriteRefusal(pipeline);
+  if (clean.ok && clean.sha !== repair.sha && refusal) {
     // A producer can report that it is blocked after a clean amend already
     // exists. Preserve that externally created rewrite for the explicit
     // acceptedSha decision when it proves the same unpublished parent.
-    const rewrite = await verifyPublicationRewrite(pipeline, clean.sha, ports.exec);
+    const rewrite = await verifyPublicationRewrite(pipeline, clean.sha, ports.exec, refusal.refusedSha);
     if (rewrite.ok) {
       if (repair.rollback) repair.rollback.phase = "done";
       await persist();
@@ -17879,6 +17897,11 @@ async function resolveDecision(
   next.decisionAnswerId = decision.clientRequestId;
   if (publicationDecision && pipeline.delivery?.operation?.state === "settled") {
     recordSettledPublicationFailure(pipeline, attempt, ports);
+    const operation = pipeline.delivery.operation;
+    const entry = pipeline.publicationRecovery?.[operation.sha]?.history.at(-1);
+    if (entry?.operationId === operation.id && publicationRewriteRefusal(pipeline)) {
+      entry.decisionAnswerId = decision.clientRequestId;
+    }
     delete pipeline.delivery.operation;
   }
   pipeline.decisionAnswers = [...(pipeline.decisionAnswers ?? []), decision];
@@ -18321,7 +18344,7 @@ async function applyPipelinePatch(
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
-    const rewrite = awaitingPassedPublication(pipeline) && publicationRewriteRefusal(pipeline);
+    const rewrite = publicationRewriteSha(pipeline);
     const rewriteAuthorityError = "only the lane creator, project seat or operator can accept a rewrite after a commit-content privacy refusal";
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
@@ -18377,8 +18400,8 @@ async function applyPipelinePatch(
       const stage = currentStage(pipeline)!;
       const attempt = currentAttempt(pipeline, stage.id)!;
       if (!publicationRewriteRepairSettled(attempt)) return { error: "the producer repair must settle before accepting a rewrite", status: 409 };
-      if (attempt.publicationRepair) rewriteProducer = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
-      const verified = await verifyPublicationRewrite(pipeline, accepted, ports.exec);
+      if (attempt.publicationRepair || custodyAcceptance) rewriteProducer = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+      const verified = await verifyPublicationRewrite(pipeline, accepted, ports.exec, rewrite);
       if (!verified.ok) return { error: verified.error, status: 409 };
     } else if (moved && !custodyAcceptance) {
       const attempt = currentAttempt(pipeline, pipeline.cursor!.stageId)!;
@@ -18451,10 +18474,10 @@ async function applyPipelinePatch(
       }
       if (moved && rewrite) {
         if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: rewriteAuthorityError, status: 403 };
-        if (!attempt || !publicationRewriteRefusal(current) || current.publishedCommit !== pipeline.publishedCommit
+        if (!attempt || publicationRewriteSha(current) !== rewrite || current.publishedCommit !== pipeline.publishedCommit
           || current.baseRef !== pipeline.baseRef || current.repoDir !== pipeline.repoDir
           || !publicationRewriteRepairSettled(attempt)) return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
-        if (attempt.publicationRepair) {
+        if (attempt.publicationRepair || custodyAcceptance) {
           const refusal = publicationRepairProducerRefusal(current, attempt, rewriteProducer, ports);
           if (refusal) return { error: refusal, status: 409 };
           if ((rewriteProducer?.conversationId && ports.conversationDeliveryOutstanding?.(rewriteProducer.conversationId))
@@ -18463,7 +18486,7 @@ async function applyPipelinePatch(
           }
         }
         recordSettledPublicationFailure(current, attempt, ports);
-        deliveryJournal(current, "recovery", `accepted rewrite ${accepted} after commit-content privacy refusal of ${current.lastPassedCommit}`,
+        deliveryJournal(current, "recovery", `accepted rewrite ${accepted} after commit-content privacy refusal of ${rewrite}`,
           actor?.kind === "agent" ? actor.conversationId : null);
         // The rejected turn's checkout custody ended at the old head.
         delete attempt.publicationRepair;
@@ -19793,6 +19816,11 @@ async function applyPipelinePatch(
       if (survivorRefusal) return survivorRefusal;
       if (pipeline.state !== "needs_decision" || !stage || !attempt) return { error: "pipeline does not have a stage attempt awaiting a decision", status: 409 };
       if (!pipeline.lastPassedCommit) return { error: "pipeline worktree has not been provisioned", status: 409 };
+      // Any head a skip accepts still carries the privacy-refused commit, and a
+      // failed skip would overwrite the park that publish with acceptedSha reads.
+      if (publicationRewriteSha(pipeline)) {
+        return { error: `skip-stage cannot accept a privacy-refused commit or a rewrite of it. ${PUBLICATION_REWRITE_ACTION}`, status: 409 };
+      }
       if (pipeline.remoteAction?.state === "pending") {
         if (pipeline.remoteAction.action !== "skip-stage" || pipeline.remoteAction.acceptedSha !== acceptedSha
           || JSON.stringify(pipeline.remoteAction.actor) !== JSON.stringify(actor)) {
