@@ -66,7 +66,6 @@ import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
-import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, liveOwnerRelayRequest, liveOwnerRelayRunRecord, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
@@ -2650,6 +2649,11 @@ function operatorRequestRuleOf(dependencies: ViewerMcpDomainDependencies): Opera
   return project => {
     const caller = attributionOf(dependencies);
     if (caller.via) return null;
+    const oauth = currentMcpHttpCaller()?.oauthMember;
+    if (oauth) {
+      const member = existingTeamStore()?.member(oauth.memberId);
+      if (member?.status !== "active" || member.role !== "owner") return null;
+    }
     if (caller.kind === "gateway") return { markedBy: { kind: "operator" }, via: "seat-chat", quoteRequired: false, clearReasonRequired: false };
     const conversationId = caller.conversationId;
     if (!conversationId) return null;

@@ -330,3 +330,51 @@ test("a marked task closes only with a note, and lists show when and how without
     await p.close();
   }
 });
+
+test("OAuth members may edit tasks but only the owner may attribute requests to the operator", async () => {
+  const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+  const { createWorkspace } = await import("@/lib/team/workspaces");
+  const { runAsMcpHttpCaller } = await import("./callerContext");
+  const { withWorkspaceMcpFence } = await import("./workspaceFence");
+  const { productionDomainDependencies, viewerMcpToolPolicy } = await import("./bindings");
+  const { MemoryMcpReceiptStore } = await import("./server");
+  const store = teamStore();
+  try {
+    const project = "details-project";
+    const createdAt = REQUEST.askedAt;
+    const owner = { id: "m_owner", name: "Owner", role: "owner", status: "active", color: "teal",
+      telegram: null, createdAt, createdBy: "claim", revokedAt: null } as const;
+    const member = { ...owner, id: "m_member", name: "Member", role: "member" } as const;
+    store.insertMember(owner);
+    store.insertMember(member);
+    const { workspace } = createWorkspace(store, owner, { id: `w_${"d".repeat(32)}`, name: "Details", projects: [project] });
+    store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, createdAt);
+    const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(), new MemoryMcpReceiptStore(),
+      viewerMcpToolPolicy(productionDomainDependencies)), productionDomainDependencies);
+    let sequence = 0;
+    const call = (memberId: string, tool: string, args: Record<string, unknown>) =>
+      runAsMcpHttpCaller({ oauthMember: { memberId, grantId: `grant-${memberId}` } }, () =>
+        service.callTool(tool, { ...args, full: true, clientRequestId: `oauth-request-${++sequence}` }));
+    const refused = { ok: false, code: "TASK_INVALID_FIELD", details: { field: "operatorRequest" } };
+    const mark = { markedBy: { kind: "operator" }, via: "seat-chat" };
+    const before = loadTasks();
+    const input = withTaskDue({ project, text: "Member task" });
+    expect(await call(member.id, "create_task", { ...input, operatorRequest: REQUEST })).toMatchObject(refused);
+    expect(loadTasks()).toEqual(before);
+    expect(await call(member.id, "create_task", input)).toMatchObject({ ok: true });
+    const taskId = loadTasks().find(task => task.text === input.text)!.id;
+    expect(await call(member.id, "update_task", { taskId, details: "Member edit" })).toMatchObject({ ok: true });
+    const edited = stored(taskId);
+    expect(edited.details).toBe("Member edit");
+    expect(await call(member.id, "update_task", { taskId, details: "Rejected edit", operatorRequest: REQUEST })).toMatchObject(refused);
+    expect(stored(taskId)).toEqual(edited);
+
+    expect(await call(owner.id, "update_task", { taskId, operatorRequest: REQUEST })).toMatchObject({ ok: true });
+    expect(stored(taskId).operatorRequest).toMatchObject(mark);
+    const own = withTaskDue({ project, text: "Owner task", operatorRequest: REQUEST });
+    expect(await call(owner.id, "create_task", own)).toMatchObject({ ok: true });
+    expect(loadTasks().find(task => task.text === own.text)!.operatorRequest).toMatchObject(mark);
+  } finally {
+    resetTeamStoreForTests();
+  }
+});
