@@ -17388,3 +17388,57 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
   } finally { await browser.close(); stop(); }
   expect(failures).toEqual([]);
 }, 600_000);
+
+browserTest("folder picker above System on first open at 390 px", async () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "folder-picker");
+  fs.mkdirSync(out, { recursive: true });
+  const drives = ["/mnt/c", "/mnt/d"];
+  const server = await serveFixture({
+    "/api/projects/directories": { dirs: ["/projects/atlas"], wsl: { mountRoot: "/mnt/", distro: "Ubuntu", drives } },
+    "/api/resources": { sessions: [], system: {
+      ramTotal: 16 * 2 ** 30, ramAvailable: 8 * 2 ** 30, swapTotal: 0, swapUsed: 0,
+      loadAverage: 2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z",
+    } },
+  });
+  const sockets = ownedBrowserSocketEnvironment();
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+  try {
+    for (const lang of ["uk", "en"] as const) for (const theme of SCHEMES) {
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?scenario=folder-picker`,
+        { width: 390, height: 844 }, theme, lang, "reduce", true, 1, new Date("2026-11-30T10:00:01Z"));
+      try {
+        await page.locator('[data-mobile2-open="projects"]').first().click();
+        const sheet = page.locator('[data-mobile2-sheet="projects"]');
+        await sheet.locator("[data-resources-footer]").waitFor();
+        await sheet.locator("[data-mobile2-project-create]").click();
+        // In dark mode the list grows after the empty popup has opened.
+        if (theme === "dark") await page.route("**/api/projects/directories*", async route => {
+          await sheet.locator('[data-directory-picker="open"]').waitFor();
+          await route.continue();
+        });
+        await sheet.getByRole("button", { name: translate(lang, "rail.useExistingFolder"), exact: true }).click();
+        await sheet.locator("[data-directory-trigger]").click();
+        const group = sheet.locator("[data-directory-drives]");
+        await group.waitFor();
+        // A page screenshot leaves both the sheet and the list at their opening positions.
+        await page.screenshot({ path: path.join(out, `390-${lang}-${theme}-open.png`) });
+        expect(pageErrors).toEqual([]);
+        expect(await group.getByRole("option").evaluateAll(rows => rows.map(row => row.getAttribute("data-directory-option")))).toEqual(drives);
+        const reading = await group.evaluate(group => {
+          const list = group.closest('[role="listbox"]')!;
+          const popup = list.parentElement!.getBoundingClientRect();
+          const body = list.closest("[data-mobile2-sheet-body]")!.getBoundingClientRect();
+          const footer = list.closest("[data-mobile2-sheet]")!.querySelector("[data-resources-footer]")!.getBoundingClientRect();
+          return {
+            top: popup.top - Math.max(body.top, 0),
+            bottom: Math.min(body.bottom, footer.top, innerHeight) - popup.bottom,
+            overflow: list.scrollHeight - list.clientHeight,
+          };
+        });
+        expect(reading.top).toBeGreaterThanOrEqual(-0.5);
+        expect(reading.bottom).toBeGreaterThanOrEqual(-0.5);
+        expect(reading.overflow).toBe(0);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); sockets.close(); server.stop(); }
+}, 120_000);
