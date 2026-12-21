@@ -17177,6 +17177,14 @@ describe("account burndown chart on the phone", () => {
             if (phone) await page.touchscreen.tap(x, y);
             else await page.mouse.move(x, y);
           };
+          if (variant === 1) {
+            const end = hitBox.x + hitBox.width;
+            for (const [x, state] of [[end, "hit"], [(end + nextBox.x) / 2, "idle"], [nextBox.x, "ended"]] as const) {
+              await select(x);
+              await page.locator(`[data-burndown-window-popover][data-state="${state}"]`).waitFor({ timeout: 3000 });
+              if (state === "idle") await page.screenshot({ path: path.join(out, `${key}-idle.png`) });
+            }
+          }
           const gap = await page.locator("[data-burndown-nodata]").boundingBox();
           if (!gap) throw new Error("Missing no-readings span");
           await select(gap.x + gap.width / 2);

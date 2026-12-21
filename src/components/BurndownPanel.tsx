@@ -199,7 +199,7 @@ function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) =>
       {variant === 1 ? windows.map((segment, i) => {
         const on = selected === segment;
         const line = (t: number, edge: "start" | "end") => (
-          <line data-burndown-line={edge} x1={xScale(t)} y1={PAD.t} x2={xScale(t)} y2={PAD.t + PH} className={on ? "stroke-accent" : "stroke-border"} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+          <line shapeRendering="crispEdges" data-burndown-line={edge} x1={xScale(t)} y1={PAD.t} x2={xScale(t)} y2={PAD.t + PH} className={on ? "stroke-accent" : "stroke-muted"} strokeWidth={1} vectorEffect="non-scaling-stroke" />
         );
         return (
           <g key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={on ? "" : undefined}>
@@ -212,13 +212,9 @@ function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) =>
         const on = selected === segment;
         return (
           <g key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={on ? "" : undefined}>
-            <rect {...column(segment.from, segment.to)} y={PAD.t} height={PH} className={i % 2 === 0 ? "fill-sunken" : "fill-transparent"} opacity={0.6} />
-            {on ? (
-              <>
-                <line x1={xScale(segment.from)} y1={PAD.t} x2={xScale(segment.from)} y2={PAD.t + PH} className="stroke-accent" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-                <line x1={xScale(segment.to)} y1={PAD.t} x2={xScale(segment.to)} y2={PAD.t + PH} className="stroke-accent" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-              </>
-            ) : null}
+            <rect {...column(segment.from, segment.to)} y={PAD.t} height={PH}
+              className={on ? "fill-muted stroke-accent" : "fill-muted stroke-muted"} fillOpacity={i % 2 === 0 ? 0.22 : 0.1}
+              shapeRendering="crispEdges" strokeWidth={1} vectorEffect="non-scaling-stroke" />
           </g>
         );
       }) : null}
@@ -243,7 +239,8 @@ function GridOver({ grid, xScale, yZero, tint }: { grid: GridDrawing; xScale: (t
           ))}
           {segments.map((segment) => segment.kind === "window" ? (
             <rect key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={selected === segment ? "" : undefined}
-              {...strip(segment.from, segment.to)} fill={tint} fillOpacity={0.25 + 0.6 * segment.window.usedPercent / 100} />
+              {...strip(segment.from, segment.to)} className="stroke-muted" shapeRendering="crispEdges" strokeWidth={1} vectorEffect="non-scaling-stroke"
+              fill={tint} fillOpacity={0.25 + 0.6 * segment.window.usedPercent / 100} />
           ) : null)}
           {selected && selected.to > selected.from ? (
             <rect data-burndown-selected="" {...strip(selected.from, selected.to)} fill="none" className="stroke-accent" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
@@ -382,8 +379,8 @@ function GridKey({ kind, variant, tint, hatchId }: { kind: "window" | "nodata" |
           <line x1={12} y1={0} x2={12} y2={8} className="stroke-muted" strokeWidth={1} />
         </>
       ) : null}
-      {kind === "window" && variant === 2 ? <rect x={0} y={1} width={14} height={6} fill={tint} fillOpacity={0.6} /> : null}
-      {kind === "window" && variant === 3 ? <rect x={0.5} y={0.5} width={13} height={7} className="fill-sunken stroke-border" strokeWidth={1} /> : null}
+      {kind === "window" && variant === 2 ? <rect x={0.5} y={1} width={13} height={6} className="stroke-muted" fill={tint} fillOpacity={0.6} /> : null}
+      {kind === "window" && variant === 3 ? <rect x={0.5} y={0.5} width={13} height={7} className="fill-muted stroke-muted" fillOpacity={0.22} strokeWidth={1} /> : null}
     </svg>
   );
 }
@@ -549,9 +546,17 @@ export function BurndownPanel({
     const windowsDrawn = gridParts.flatMap((part, index) => (part.kind === "window" ? [{ from: part.from, to: part.to, index }] : []));
     const marks: { at: number; slop: number; index: number }[] = gridParts.flatMap((part, index) => (part.kind === "weekly-hit" ? [{ at: part.from, slop: DOT_SLOP_PX, index }] : []));
     if (gridVariant === 1) {
+      // Leave the middle half of even a narrow gap available for inspection.
+      const lineSlop = (end: number, start: number) => start > end
+        ? Math.min(LINE_SLOP_PX, (clientXOf(start) - clientXOf(end)) / 4)
+        : LINE_SLOP_PX;
       windowsDrawn.forEach((drawn, i) => {
-        marks.push({ at: drawn.to, slop: LINE_SLOP_PX, index: drawn.index });
-        if (drawsStartLine(windowsDrawn, i)) marks.push({ at: drawn.from, slop: LINE_SLOP_PX, index: drawn.index });
+        const next = windowsDrawn[i + 1];
+        const previous = windowsDrawn[i - 1];
+        marks.push({ at: drawn.to, slop: next ? lineSlop(drawn.to, next.from) : LINE_SLOP_PX, index: drawn.index });
+        if (drawsStartLine(windowsDrawn, i)) {
+          marks.push({ at: drawn.from, slop: previous ? lineSlop(previous.to, drawn.from) : LINE_SLOP_PX, index: drawn.index });
+        }
       });
     }
     let marked: { index: number; distance: number } | null = null;
