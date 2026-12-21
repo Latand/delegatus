@@ -270,7 +270,7 @@ export class OAuthRecords {
    * stored, atomically. A refresh token that was already spent is a replay:
    * the whole grant is revoked and the answer is `reused`.
    */
-  rotateRefresh(tokenHash: string, nowMs: number, issue: (token: OAuthToken, grant: OAuthGrant) => OAuthToken[] | { refused: string }):
+  rotateRefresh(tokenHash: string, nowMs: number, issue: (token: OAuthToken, grant: OAuthGrant) => { tokens: OAuthToken[]; scope: string } | { refused: string }):
     { outcome: "rotated"; grant: OAuthGrant } | { outcome: "unknown" } | { outcome: "reused"; grant: OAuthGrant | null } | { outcome: "refused"; reason: string; grant: OAuthGrant | null } {
     return this.transaction(() => {
       const row = this.db.query<Row, [string]>("SELECT * FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'").get(tokenHash);
@@ -283,11 +283,12 @@ export class OAuthRecords {
       }
       if (!grant) return { outcome: "refused" as const, reason: "grant_missing", grant: null };
       const issued = issue(token, grant);
-      if (!Array.isArray(issued)) return { outcome: "refused" as const, reason: issued.refused, grant };
+      if ("refused" in issued) return { outcome: "refused" as const, reason: issued.refused, grant };
       this.db.query("UPDATE oauth_tokens SET rotated_at = ? WHERE token_hash = ?").run(nowMs, tokenHash);
-      for (const next of issued) this.insertTokenInTransaction(next);
-      this.db.query("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?").run(nowMs, grant.id);
-      return { outcome: "rotated" as const, grant };
+      for (const next of issued.tokens) this.insertTokenInTransaction(next);
+      // The grant owns scope for every bearer, including older access tokens.
+      this.db.query("UPDATE oauth_grants SET last_used_at = ?, scope = ? WHERE id = ?").run(nowMs, issued.scope, grant.id);
+      return { outcome: "rotated" as const, grant: { ...grant, scope: issued.scope } };
     });
   }
 
