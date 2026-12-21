@@ -1,6 +1,6 @@
 /* What the build reads from the committed captions and how it names the
-   files it copies (landing/site/build.ts). */
-import path from "node:path";
+   files it copies (landing/site/build.ts). The Worker reads the names too
+   (landing/media.ts), so this module imports nothing from Node. */
 
 /* Cue texts of a WebVTT file with their start in seconds. */
 export function readCues(vtt: string): { start: number; text: string }[] {
@@ -27,6 +27,8 @@ export function chapterText(cues: { start: number; text: string }[], chapters: n
 }
 
 export function hashedName(file: string, digest: string): string {
-  const ext = path.extname(file);
-  return `${path.basename(file, ext)}.${digest.slice(0, 12)}${ext}`;
+  const base = file.slice(file.lastIndexOf("/") + 1);
+  const dot = base.lastIndexOf(".");
+  const [stem, ext] = dot > 0 ? [base.slice(0, dot), base.slice(dot)] : [base, ""];
+  return `${stem}.${digest.slice(0, 12)}${ext}`;
 }
