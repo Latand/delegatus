@@ -83,13 +83,13 @@ test.each(["done", "relaunched"])("a %s launch leaves both waiting projections w
   const evidence = () => ({ tasks: [task], pipelines: [], dismissals: readAttentionDismissals(undefined, now).records, reports: null, admissions: [], unavailable: [] });
   overlayAttentionDismissals(body.files);
   const hidden = needsYouAnswer(body, null, now.getTime() / 1000, file.project, evidence());
-  expect(hidden).toMatchObject({ count: 0, cleared: [{ kind: "launch", cleared: { by: record.by }, undo: { path: file.path } }] });
+  expect(hidden).toMatchObject({ count: 0, rowCount: 0, cleared: [{ kind: "launch", cleared: { by: record.by }, undo: { path: file.path } }] });
   expect(hidden.cleared).toHaveLength(1);
   expect(systemClearAttention(attentionSystemClears(body.files, now.getTime() / 1000, facts), now)).toEqual([]);
   await dismissAttention({ kind: "conversation", conversationId: file.conversationId, path: file.path, reasonId: `spawn:launch-settled:launch-failed` }, OPERATOR, { undo: true });
   expect(readAttentionDismissals(undefined, now).records[0]).toMatchObject({ subject: file.path, restoredAt: expect.any(String) });
   overlayAttentionDismissals(body.files);
-  expect(needsYouAnswer(body, null, now.getTime() / 1000, file.project, evidence())).toMatchObject({ count: 1 });
+  expect(needsYouAnswer(body, null, now.getTime() / 1000, file.project, evidence())).toMatchObject({ count: 0, rowCount: 1 });
   expect(systemClearAttention(attentionSystemClears(body.files, now.getTime() / 1000, facts), now)).toEqual([]);
 });
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { ArrowRightLeft, Bot, Boxes, ChevronRight, CornerDownRight, Crown, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
 
 import { useState } from "react";
@@ -8,6 +9,8 @@ import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
 import { navigateToFragment } from "@/lib/navigation/fragmentNavigation";
+import { seatRole } from "@/lib/roleFrames";
+import { seatKey } from "@/lib/seatWords";
 
 import type { SubagentBadge } from "../scheme/subagentBadgeModel";
 
@@ -136,7 +139,9 @@ export function MobileConversationMenu({
   const bits = chatStateBits(t, file, { seatWaiting, decisionWaiting });
   const badge = engineBadge(file);
   const controls = actions.caps.controls;
-  const title = cleanTitle(file.title, 90);
+  /* Legatus's own menu is headed as its bar is, by Legatus's name: the stored conversation title is
+     the English word in every language. */
+  const title = onOpenSeat && seatRole(file.project) === "legatus" ? t("legatus.title") : cleanTitle(file.title, 90);
   /* The meter fills with what REMAINS (§5); an unmeasurable window shows none. */
   const ctxLeft = file.ctx && file.ctx.pct !== null ? Math.max(0, 100 - file.ctx.pct) : null;
   const killHint = bits.key === "stalled"
@@ -222,8 +227,8 @@ export function MobileConversationMenu({
               rotation from here. */}
           {onOpenSeat ? (
             <MobileSheetRow
-              icon={<Bot className="h-[18px] w-[18px]" aria-hidden />}
-              label={t("mobile2.chat.menuSeat")}
+              icon={seatRole(file.project) === "legatus" ? <RoleAvatar role="legatus" size={18} /> : <Bot className="h-[18px] w-[18px]" aria-hidden />}
+              label={t(seatKey(file.project, "mobile2.chat.menuSeat"))}
               trailing={<ChevronRight className="h-4 w-4" aria-hidden />}
               onSelect={act(onOpenSeat)}
               testId="mobile-menu-seat"

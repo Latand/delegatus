@@ -93,7 +93,7 @@ describe("team install", () => {
       const read = get("/api/chatgpt-plan", headers);
       expect(proxy(read).headers.get("x-middleware-next")).toBe("1");
       const response = await chatgptPlanGET(read);
-      expect(await response.json()).toEqual({ state: "off_unconfigured" });
+      expect(await response.json()).toEqual({ state: "not_connected" });
 
       const write = (method: "POST" | "DELETE") => new NextRequest("https://dev.example.net/api/chatgpt-plan", {
         method, headers: { host: "dev.example.net", origin: "https://dev.example.net", ...headers,
@@ -510,5 +510,70 @@ describe("team install: no credential a teammate holds outlives the membership",
   test("the operator's key still reads, and a member holding it still writes", () => {
     expect(proxy(get("/api/artifact?path=~/.codex/auth.json", { authorization: `Bearer ${TOKEN}` })).headers.get("x-middleware-next")).toBe("1");
     expect(proxy(get("/api/files", { cookie: `llv_auth=${TOKEN}; ${MEMBER_COOKIE}=${ownerCookie}` }, "POST")).headers.get("x-middleware-next")).toBe("1");
+  });
+});
+
+/* The host alert route (src/lib/telegram/bot/alertRoute.ts): exactly its POST
+   passes the access key and the identity gate to the route's own guard, and
+   an alert key opens nothing else. */
+describe("host alert route", () => {
+  const ALERT_KEY = "a".repeat(43);
+  const ALERT = "/api/telegram/bot/notify";
+  const saved = { chat: process.env.LLV_ALERT_CHAT, digests: process.env.LLV_ALERT_KEY_SHA256 };
+  const passes = (request: NextRequest) => proxy(request).headers.get("x-middleware-next") === "1";
+  const bearer = { authorization: `Bearer ${ALERT_KEY}` };
+
+  beforeEach(() => {
+    process.env.LLV_ALERT_CHAT = "host-alerts";
+    process.env.LLV_ALERT_KEY_SHA256 = new Bun.CryptoHasher("sha256").update(ALERT_KEY).digest("hex");
+  });
+  afterEach(() => {
+    if (saved.chat === undefined) delete process.env.LLV_ALERT_CHAT;
+    else process.env.LLV_ALERT_CHAT = saved.chat;
+    if (saved.digests === undefined) delete process.env.LLV_ALERT_KEY_SHA256;
+    else process.env.LLV_ALERT_KEY_SHA256 = saved.digests;
+  });
+
+  /** Every other path a key-holding host could try, with the alert key and without. */
+  function otherPathsStayClosed(refusal: number) {
+    for (const [pathname, method] of [
+      ["/api/telegram/bot/agent", "POST"], [`${ALERT}/x`, "POST"], [`${ALERT}x`, "POST"], ["/api/telegram/bot", "POST"],
+      ["/api/tasks", "POST"], [ALERT, "GET"], ["/", "GET"],
+    ] as const) {
+      for (const headers of [{}, bearer]) {
+        const response = proxy(get(pathname, headers, method));
+        expect([pathname, method, response.headers.get("x-middleware-next")]).toEqual([pathname, method, null]);
+        if (pathname !== "/") expect([pathname, method, response.status]).toEqual([pathname, method, refusal]);
+      }
+    }
+  }
+
+  test("with the access key set, the alert POST reaches its handler without it, and nothing else does", () => {
+    expect(passes(get(ALERT, {}, "POST"))).toBe(true);
+    expect(passes(get(ALERT, bearer, "POST"))).toBe(true);
+    otherPathsStayClosed(403);
+  });
+
+  test("on a team install the alert POST passes without key or member, while a write with only the key stays refused", () => {
+    claimInstall(teamStore(), "Mira", DESKTOP);
+    expect(passes(get(ALERT, {}, "POST"))).toBe(true);
+    expect(proxy(get("/api/telegram/bot/agent", { authorization: `Bearer ${TOKEN}` }, "POST")).status).toBe(401);
+    expect(proxy(get("/api/tasks", { authorization: `Bearer ${TOKEN}` }, "POST")).status).toBe(401);
+    otherPathsStayClosed(401);
+    // A team install without an access key judges every other write by member alone.
+    delete process.env.LLV_TOKEN;
+    expect(passes(get(ALERT, {}, "POST"))).toBe(true);
+    expect(proxy(get("/api/telegram/bot/agent", bearer, "POST")).status).toBe(401);
+  });
+
+  test("the exemption needs both settings, and never covers a server action, a foreign Host or a cross-site write", () => {
+    expect(passes(get(ALERT, { "next-action": "x" }, "POST"))).toBe(false);
+    expect(proxy(new NextRequest(`https://attacker.example${ALERT}`, { method: "POST", headers: { host: "attacker.example" } })).status).toBe(403);
+    expect(proxy(get(ALERT, { origin: "https://attacker.example" }, "POST")).status).toBe(403);
+    delete process.env.LLV_ALERT_CHAT;
+    expect(proxy(get(ALERT, {}, "POST")).status).toBe(403);
+    process.env.LLV_ALERT_CHAT = "host-alerts";
+    process.env.LLV_ALERT_KEY_SHA256 = "";
+    expect(proxy(get(ALERT, {}, "POST")).status).toBe(403);
   });
 });

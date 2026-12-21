@@ -10,7 +10,7 @@ import { fmtAgeSeconds } from "@/components/utils";
 import { useLocale } from "@/lib/i18n";
 import type { TaskPriority } from "@/lib/tasks/types";
 
-import { cardStatePopover, cardStateText, type CardState } from "./cardState";
+import { cardCheckLane, cardStatePopover, cardStateText, type CardState } from "./cardState";
 import { progressLine, TaskProgressBar, type CardProgress } from "./TaskProgressBar";
 
 /*
@@ -203,7 +203,7 @@ export function CardStateLine({ state, nowMs, title, motion, priority, spend, on
   const age = text && !timed && state.sinceMs !== null ? fmtAgeSeconds(Math.max(0, (nowMs - state.sinceMs) / 1000)) : "";
   const prio = priority ? <PriorityMark priority={priority} /> : null;
   const sentence = text ? (
-    <span className="card-state-words" data-card-state-text="">
+    <span className="card-state-words" data-card-state-text="" data-check-lane={cardCheckLane(state) ?? undefined}>
       {text}
       {age ? <span className="card-state-age"> · {age}</span> : null}
     </span>

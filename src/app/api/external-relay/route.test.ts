@@ -413,3 +413,38 @@ test("recent answers and one exchange are read-only reads for the operator alone
     setCallerConversationResolverForTests(null);
   }
 });
+test("status offers each designated project as a relay target's project, by its name and without the Legatus seat", async () => {
+  const seats = await import("@/lib/orchestrator/seats");
+  const { legatusProjectKey } = await import("@/lib/projects/serviceProject");
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  expect(persistProjectAliases([
+    { source: "project-beacon", target: "project-beacon", displayName: "Beacon" },
+    { source: "project-atlas", target: "project-atlas", displayName: "Atlas" },
+  ])).toBe(true);
+  const seat = (project: string) => ({ project, conversationId: `conversation_${project}`, seatEpoch: 1 }) as unknown as ReturnType<typeof seats.activeOrchestratorSeats>[number];
+  const active = spyOn(seats, "activeOrchestratorSeats").mockReturnValue([seat("project-beacon"), seat("project-atlas"), seat(legatusProjectKey("install-fixture"))]);
+  try {
+    const response = await GET(new NextRequest(`${origin}/api/external-relay`, local()));
+    expect(response.status).toBe(200);
+    expect((await response.json()).projects).toEqual([
+      { project: "project-atlas", label: "Atlas" },
+      { project: "project-beacon", label: "Beacon" },
+    ]);
+  } finally { active.mockRestore(); }
+});
+test("status reads a target's stored project under the key the project has since moved to", async () => {
+  const { readRelayStore, updateRelayStore, newTargetSettings } = await import("@/lib/externalRelay/store");
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  expect(persistProjectAliases([{ source: "project-earlier", target: "project-moved", displayName: "Moved" }])).toBe(true);
+  const original = readRelayStore();
+  const settings = { ...newTargetSettings({ target_id: "moved_target", name: "Moved target", answered_by: "service", fallback: "service" }), project: "project-earlier" };
+  updateRelayStore(store => ({ ...store, pending: [], relays: [{ id: "moved_relay", origin, api_base: `${origin}/v1`, name: "Test", description: "",
+    credential: "secret_credential", owner: { namespace: "test", id: "owner", display_name: "Owner", handle: null }, pairedAt: "2026-11-30T09:00:00.000Z", paused: true,
+    limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 }, targets: [settings] }] }));
+  try {
+    const response = await GET(new NextRequest(`${origin}/api/external-relay`, local()));
+    expect(response.status).toBe(200);
+    expect((await response.json()).relays[0].targets).toMatchObject([{ id: "moved_target", project: "project-moved" }]);
+    expect(readRelayStore().relays[0]!.targets[0]!.project).toBe("project-earlier");
+  } finally { updateRelayStore(() => original); }
+});

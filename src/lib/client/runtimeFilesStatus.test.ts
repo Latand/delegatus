@@ -5,7 +5,7 @@ import type { RuntimeBusState } from "@/hooks/runtimeBus";
 import { createFilesClientCache } from "@/hooks/useFiles";
 import type { FileEntry } from "@/lib/types";
 import { catalogPositions, currentConversationFile, firstFileAtPath, indexedConversationFile, withoutArchivedPredecessors } from "@/lib/accounts/identity";
-import { createCatalogSelection } from "./catalogOverlay";
+import { createCatalogSelection, replacedRows } from "./catalogOverlay";
 
 import { createRuntimeFilesStatusProjection } from "./runtimeFilesStatus";
 
@@ -516,4 +516,56 @@ test("another project's settlement reads no row of the open project, and a neigh
     expect(open(current(project(raw, unannounced).files))).toBe(next);
     expect([...read]).toEqual([]);
   } finally { cache.dispose(); }
+});
+
+test("a file-only delta reuses the layout and settled neighbours without reading their turn histories", async () => {
+  const cache = await catalog();
+  try {
+    const state = runtime();
+    const project = createRuntimeFilesStatusProjection();
+    const source = cache.read();
+    let visits = 0;
+    const neighbour = { ...file, get lastTurn() { visits++; return file.lastTurn; } };
+    const changed = { ...file, conversationId: "conversation_foreign" as const, path: "/other", project: "other" };
+    const first = project({ ...source, files: [neighbour, changed] }, state);
+    visits = 0;
+    const next = project({ ...source, files: [neighbour, { ...changed, size: 20 }] }, state);
+    expect(visits).toBe(0);
+    expect(next.files[0]).toBe(first.files[0]);
+    expect(next.files[1]?.size).toBe(20);
+    expect(catalogPositions(next.files)).toBe(catalogPositions(first.files));
+    expect(replacedRows(first.files, next.files)).toEqual([1]);
+    const unmapped = project({ ...source, files: [neighbour, { ...changed, path: "/new" }] }, state);
+    expect(firstFileAtPath(unmapped.files, "/other")).toBeUndefined();
+    expect(firstFileAtPath(unmapped.files, "/new")).toBe(unmapped.files[1]);
+    expect(replacedRows(next.files, unmapped.files)).toBeNull();
+    const running = project({ ...source, files: [neighbour, changed] }, runtime({ turn: "running", activeTurnId: "next" }));
+    expect(running.files[0]).toBe(neighbour);
+    expect(running.files[0]?.activity).toBe("live");
+  } finally { cache.dispose(); }
+});
+
+test("a catalog replacement moves only its own activity expiry and retains a peer's earlier deadline", async () => {
+  const cache = await catalog();
+  const clock = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    const peer = { ...file, conversationId: "conversation_peer" as const, path: "/peer", mtime: 980 };
+    const raw = { ...cache.read(), files: [{ ...file, mtime: 950 }, peer] };
+    const state = runtime();
+    state.store!.sessions[peer.conversationId] = { ...session, conversationId: peer.conversationId, artifactPath: peer.path };
+    const project = createRuntimeFilesStatusProjection();
+    expect(project(raw, state).files.map(row => row.activity)).toEqual(["recent", "recent"]);
+    expect(project.nextExpiry()).toBe(1_850_000);
+    const next = { ...raw, files: [{ ...file, mtime: 990 }, peer] };
+    expect(project(next, state).files[0]?.mtime).toBe(990);
+    expect(project.nextExpiry()).toBe(1_880_000);
+    now = 1_880_000;
+    expect(project(next, state).files.map(row => row.activity)).toEqual(["recent", "idle"]);
+    expect(project.nextExpiry()).toBe(1_890_000);
+    now = 1_890_000;
+    expect(project(next, state).files.map(row => row.activity)).toEqual(["idle", "idle"]);
+    expect(project.nextExpiry()).toBe(Infinity);
+  } finally { Date.now = clock; cache.dispose(); }
 });

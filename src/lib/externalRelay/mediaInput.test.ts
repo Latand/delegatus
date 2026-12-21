@@ -116,7 +116,7 @@ test.each([
     expect(raw).toEqual(before);
     const prompt = answerPrompt(parsed);
     const history = JSON.parse(prompt.split("<conversation>\n")[1]!.split("\n</conversation>")[0]!);
-    expect(history).toEqual(parsed.input.conversation);
+    expect(history).toEqual(parsed.input.conversation.map(message => ({ ...message, sent_at_local: expect.any(String) })));
     for (const index of dropped) {
       expect(history[index]).not.toHaveProperty("media");
       expect(prompt).not.toContain(`media_${index}`);

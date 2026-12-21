@@ -204,7 +204,15 @@ retakes the README pictures. Asking before publication is on until the operator
 chooses «Випустити й більше не питати» or turns the checkbox off.
 
 1. Start the release branch at the verified cut. Keep it there; do not merge
-   or rebase newer product changes into it. Run `bun scripts/bootstrap-release-tools.ts`.
+   or rebase newer product changes into it. Refresh the bootstrap itself before running it, so older cuts also receive a
+   compatible capture driver, verifier and publication hook.
+
+   ```sh
+   git fetch --no-tags origin main
+   git restore --source=FETCH_HEAD -- scripts/bootstrap-release-tools.ts
+   bun scripts/bootstrap-release-tools.ts
+   ```
+
    Limit the release PR's own changes to `CHANGELOG.md`, `package.json`,
    `bun.lock`, `patches/**`, `README.md`, `docs/media/readme/**` and `scripts/**`.
 2. Write the changelog from `git log --first-parent <last-release-cut>..<cut>`, including
@@ -215,11 +223,15 @@ chooses «Випустити й більше не питати» or turns the ch
    `package.json` and open the release PR with a `Release-Cut: <full-cut-sha>`
    line in its body.
 3. Build and run `scripts/capture-readme-media.ts` under isolated state through
-   `scripts/gate-slot.sh`. Commit the eight vectors and their provenance. Have
-   the pictures checked visually, then have the complete release reviewed.
+   `scripts/gate-slot.sh`. Set `LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/readme"`
+   in the preparation lane to retain the original run record. Commit the eight vectors together with the generated
+   `capture-run.json` and `provenance.json`. Regenerate the full set to correct
+   any capture metadata. Have the pictures checked visually, then have the
+   complete release reviewed.
 4. The ordinary merge queue refreshes and merges the reviewed PR. The review
    and publish stages in the successor lane use the clean checkout at that
-   exact integrated commit. Both run
+   exact integrated commit. Both set `LLV_README_EVIDENCE_DIR` to the preparation
+   lane’s retained `readme` directory and run
    `bun scripts/release-verify.ts --preflight --cut <full-cut-sha> --tag vX.Y.Z --pr <number>`
    with the version from that commit's `package.json`. Preflight verifies the
    merged PR, current `origin/main`, ancestry from the cut and README provenance.
@@ -231,6 +243,11 @@ chooses «Випустити й більше не питати» or turns the ch
    remain eligible for the next changelog.
 5. Obtain the operator's go when the release setting requires it. Recheck
    release blockers and rerun the same preflight immediately before any push.
+   Before pushing a tag, dispatch `prepare-npm-inventory.yml` from `main` with
+   the exact integrated commit SHA and wait for its run to succeed. That run
+   packs the release revision, verifies its packaged revision, and retains the
+   path inventory as a workflow artifact. A missing, failed, or mismatched run
+   blocks the tag push.
    Follow its action:
 
    - `create-and-push` permits creating and pushing the annotated `vX.Y.Z` tag
@@ -244,7 +261,10 @@ chooses «Випустити й більше не питати» or turns the ch
    `Delegatus X.Y.Z` and uses that version's `CHANGELOG.md` section, including
    its reference links, as its notes. Only that job receives `contents: write`,
    using the repository's `GITHUB_TOKEN`; no additional secret is needed.
-   Each publication job reports its own result and runs even if the other fails.
+   The GitHub Release job downloads the successful exact-SHA workflow artifact
+   and attaches its inventory after the release appears. The npm job waits for
+   that asset before packing and publishes only after comparing the packed
+   paths with it.
    `macos-newcomer.yml` follows successful npm publication through
    [GitHub's workflow_run trigger](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
    It installs the exact version from the publisher's immutable receipt,
@@ -253,6 +273,54 @@ chooses «Випустити й більше не питати» or turns the ch
    for npm version/latest/integrity, all three Docker tags with amd64 and arm64
    on the same manifest, and successful macOS installation. It is read-only
    and safe to repeat after an interruption.
+
+### npm prepare archive inventory
+
+The managed release path runs `prepare-npm-inventory.yml` before the tag push.
+It checks out the integrated SHA, runs `npm pack`, verifies the packaged
+manifest revision, and saves only the tarball's package paths as the inventory.
+Its artifact name and inventory filename include that full SHA.
+
+For a manual recovery, run the same pack from a clean checkout of the exact
+integrated SHA. Verify the archive's packaged revision before naming the
+inventory.
+
+```bash
+set -euo pipefail
+release_revision="$(git rev-parse HEAD)"
+inventory_dir="$(mktemp -d)"
+inventory="$inventory_dir/npm-prepare-$release_revision.txt"
+package_dir="$inventory_dir/package"
+mkdir -p "$package_dir"
+npm pack --pack-destination "$package_dir"
+mapfile -t tarballs < <(find "$package_dir" -maxdepth 1 -type f -name '*.tgz' -print)
+test "${#tarballs[@]}" -eq 1
+PREPARE_ARCHIVE="${tarballs[0]}"
+tar -xOzf "$PREPARE_ARCHIVE" package/package.json > "$inventory_dir/package.json"
+node scripts/package-revision.mjs --verify "$inventory_dir/package.json" "$release_revision"
+tar -tzf "$PREPARE_ARCHIVE" > "$inventory"
+```
+
+Once the tag's GitHub Release exists, attach the inventory to that release.
+Set `RELEASE_TAG` to the verified tag. The normal publisher performs this
+upload from the retained workflow artifact; these commands are for recovery.
+
+```bash
+gh release upload "$RELEASE_TAG" "$inventory"
+```
+
+If the asset does not arrive during the npm job's wait, attach it and dispatch
+the workflow with the existing tag. CI accepts only packed paths present in the
+prepare inventory, plus one-for-one matches for generated Next filenames
+whose build IDs or chunk identifiers changed under `dist/standalone/.next/`.
+
+- `server/chunks/` JavaScript files with numeric webpack IDs.
+- `static/chunks/` JavaScript files with a 16-digit lowercase hexadecimal content hash.
+- `_buildManifest.js` and `_ssgManifest.js` under `static/<21-character Next build ID>/`.
+
+A path with a `.git` or `workflow-source` component fails even if the prepare
+archive contains it. The comparison checks paths. The package inspection still
+checks required entries and the packaged release revision.
 
 ### Recover a merged release without a tag
 

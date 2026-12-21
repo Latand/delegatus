@@ -8,7 +8,7 @@ import { statePath } from "@/lib/configDir";
 import { reportMediaRoot } from "@/lib/reportMedia/lookup";
 import { execFile } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
+import { attemptProcessScanComplete, attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
   RETAINED_CHECKOUT_BYTES_LIMIT, RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
 import { SWEEP_RECYCLE_RSS_BYTES, SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
@@ -24,6 +24,39 @@ const roots: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { removeKeepMarkers(); for (const cleanup of cleanups.splice(0)) await cleanup(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(reportMediaRoot(), { recursive: true, force: true }); });
 const root = () => { const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-filesystem-")); roots.push(directory); return directory; };
+
+test.skipIf(process.platform !== "linux")("only verified manager children in the expected service can be opaque", () => {
+  const proc = root(), uid = process.getuid!();
+  const service = "0::/user.slice/user-" + uid + ".slice/user@" + uid + ".service/";
+  function observe(pid: number, name: string, parent: number, session: number, group: string, args: string) {
+    const base = path.join(proc, String(pid));
+    fs.mkdirSync(base, { recursive: true });
+    const fields = ["S", parent, pid, session, ...Array(15).fill("0"), pid];
+    fs.writeFileSync(path.join(base, "stat"), pid + " (" + name + ") " + fields.join(" "));
+    fs.writeFileSync(path.join(base, "comm"), name);
+    fs.writeFileSync(path.join(base, "cmdline"), args);
+    fs.writeFileSync(path.join(base, "cgroup"), service + group);
+    return { pid, namespace: null, paths: [], stamped: false, uninspectable: name };
+  }
+  const manager = observe(10, "systemd", 1, 10, "init.scope", "/usr/lib/systemd/systemd\0--user\0");
+  const helper = observe(11, "(sd-pam)", 10, 10, "init.scope", "(sd-pam)\0");
+  const unit = "app.slice/gpg-agent.service";
+  const agent = observe(12, "gpg-agent", 10, 12, unit, "/usr/bin/gpg-agent\0--supervised\0");
+  const card = observe(13, "scdaemon", 12, 12, unit, "scdaemon\0--multi-server\0");
+  const sshUnit = "app.slice/gcr-ssh-agent.service";
+  observe(14, "gcr-ssh-agent", 10, 14, sshUnit, "/usr/lib/gcr-ssh-agent\0");
+  const ssh = observe(15, "ssh-agent", 14, 14, sshUnit, "/usr/bin/ssh-agent\0-D\0-a\0/run/user/" + uid + "/gcr/.ssh\0");
+  const scan = { ownNamespace: "fixture", processes: [manager, helper, agent, card, ssh] };
+  expect(attemptProcessScanComplete(scan, proc)).toBeTrue();
+  expect(attemptProcessScanComplete({ ...scan, unverified: true }, proc)).toBeFalse();
+  expect(attemptProcessScanComplete({ ...scan, processes: [{ ...ssh, stamped: true }] }, proc)).toBeFalse();
+  observe(15, "ssh-agent", 14, 14, sshUnit, "/other/ssh-agent\0");
+  expect(attemptProcessScanComplete(scan, proc)).toBeFalse();
+  observe(12, "gpg-agent", 10, 12, "app.slice/another.service", "/usr/bin/gpg-agent\0--supervised\0");
+  expect(attemptProcessScanComplete({ ...scan, processes: [card] }, proc)).toBeFalse();
+  observe(10, "systemd", 2, 10, "init.scope", "/usr/lib/systemd/systemd\0--user\0");
+  expect(attemptProcessScanComplete({ ...scan, processes: [helper] }, proc)).toBeFalse();
+});
 
 test.skipIf(process.platform === "win32")("a missing operand does not discard completed allocation measurements", async () => {
   const parent = root(), healthy = path.join(parent, "healthy"), missing = path.join(parent, "missing");
@@ -142,7 +175,7 @@ test.skipIf(process.platform !== "linux")("a consumer cwd that no longer exists 
   // A test run's cwd, already gone by the first discovery.
   const gone = consumer("gone"); fs.rmSync(path.join(parent, "gone"), { recursive: true });
   // Read from /proc: the namespace is what proves the process was there.
-  const scan = (pid: number, cwd: string): ProcessScan => ({ ownNamespace: null, processes: [{ pid, namespace: "mnt:[fixture]", stamped: false, paths: [cwd] }] });
+  const scan = (pid: number, cwd: string): ProcessScan => ({ ownNamespace: null, processes: [{ pid, namespace: "mnt:[fixture]", stamped: false, cwd, paths: [cwd] }] });
   expect(await attemptReferencesClear(directory, directory, scan(exited, gone), containers)).toBeTrue();
   expect(await attemptReferencesClear(directory, directory, scan(process.pid, gone), containers)).toBeTrue();
   // A cwd removed between the observation and the dispatch fence.
@@ -154,7 +187,7 @@ test.skipIf(process.platform !== "linux")("a consumer cwd that no longer exists 
     expect(inventory.unchangedAll()).toBe(unchanged);
   }
   // Without proof of exit the vanished cwd still names no checkout to read.
-  const synthetic: ProcessScan = { ownNamespace: null, processes: [{ pid: exited, namespace: null, stamped: false, paths: [gone] }] };
+  const synthetic: ProcessScan = { ownNamespace: null, processes: [{ pid: exited, namespace: null, stamped: false, cwd: gone, paths: [gone] }] };
   expect(await attemptReferencesClear(directory, directory, synthetic, containers)).toBeTrue();
 });
 
@@ -196,7 +229,7 @@ function repositoryProcesses(parent: string, count: number) {
   return Array.from({ length: count }, (_, n) => {
     const repository = path.join(parent, `repository-${n}`), cwd = path.join(repository, "work");
     fs.mkdirSync(path.join(repository, ".git"), { recursive: true }); fs.mkdirSync(cwd);
-    return { pid: 10_000 + n, namespace: null, stamped: false, paths: [cwd] };
+    return { pid: 10_000 + n, namespace: null, stamped: false, cwd, paths: [cwd] };
   });
 }
 
@@ -215,7 +248,7 @@ test("a missing process cwd names no checkout and leaves no cached discovery", a
   const repository = path.join(parent, "checkout"), cwd = path.join(repository, "work");
   fs.mkdirSync(path.join(repository, ".git"), { recursive: true }); fs.mkdirSync(cwd);
   const inventory = new RepositoryLinkInventory();
-  const scan = { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [cwd] }] };
+  const scan = { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, cwd, paths: [cwd] }] };
   fs.rmSync(cwd, { recursive: true });
   expect(await attemptReferencesClear(directory, directory, scan, async () => true, inventory)).toBeTrue();
   expect(inventory.walks).toHaveLength(0);
@@ -227,7 +260,7 @@ test("an unreadable process cwd cannot become a cached no-checkout result", asyn
   const repository = path.join(parent, "checkout"), cwd = path.join(repository, "work");
   fs.mkdirSync(path.join(repository, ".git"), { recursive: true }); fs.mkdirSync(cwd);
   const inventory = new RepositoryLinkInventory();
-  const scan = { ownNamespace: null, processes: [{ pid: 42, namespace: null, stamped: false, paths: [cwd] }] };
+  const scan = { ownNamespace: null, processes: [{ pid: 42, namespace: null, stamped: false, cwd, paths: [cwd] }] };
   fs.chmodSync(repository, 0);
   try {
     await expect(attemptReferencesClear(directory, directory, scan, async () => true, inventory)).rejects.toMatchObject({ code: "EACCES" });
@@ -284,7 +317,7 @@ test.each(["absent", "unreadable", "restored"] as const)("the final removal chec
           ? "closed" : "unknown";
       } catch { return "unknown"; }
     }, references, scan: () => ({ ownNamespace: null, processes }) });
-  const processes = [{ pid: 42, namespace: null, stamped: false, paths: [cwd] }];
+  const processes = [{ pid: 42, namespace: null, stamped: false, cwd, paths: [cwd] }];
   try {
     const result = await sweep(processes);
     expect(changed).toBeTrue();
@@ -663,7 +696,7 @@ test("a two-miss tick budget eventually proves checkouts beyond the cache cap an
   const late = path.join(repos.at(-1)!, "work", "late-link");
   fs.symlinkSync(protectedRoot, late, "dir");
   await new Promise(resolve => setTimeout(resolve, 25));
-  const processes = repos.map((repo, index) => ({ pid: 20_000 + index, namespace: null, stamped: false, paths: [path.join(repo, "work")] }));
+  const processes = repos.map((repo, index) => ({ pid: 20_000 + index, namespace: null, stamped: false, cwd: path.join(repo, "work"), paths: [path.join(repo, "work")] }));
   expect(await attemptReferencesClear(protectedRoot, protectedRoot, { ownNamespace: null, processes }, async () => true,
     new RepositoryLinkInventory({ retained, now: () => 24_000 }))).toBeFalse();
 });
@@ -875,7 +908,7 @@ test("a link created between directory enumeration and metadata capture cannot b
     return entries;
   });
   const inventory = new RepositoryLinkInventory();
-  const scan = { ownNamespace: null, processes: [{ pid: 7, namespace: null, stamped: false, paths: [cwd] }] };
+  const scan = { ownNamespace: null, processes: [{ pid: 7, namespace: null, stamped: false, cwd, paths: [cwd] }] };
   try {
     await expect(attemptReferencesClear(directory, directory, scan, async () => true, inventory)).rejects.toThrow("changed during link inventory");
     expect(await attemptReferencesClear(directory, directory, scan, async () => true, inventory)).toBeFalse();
@@ -902,7 +935,7 @@ test("a nested link added during a later directory read defers the real sweep", 
   const store = new AttemptTempStore(path.join(parent, "owners.sqlite"));
   store.register({ directory, pipelineId: "closed-lane", launchId: "fixture", retainUntilClose: false, createdAt: 1 });
   store.measure(directory, 4096); store.release(directory);
-  const scan = { ownNamespace: null, processes: [{ pid: 42, namespace: null, stamped: false, paths: [repository] }] };
+  const scan = { ownNamespace: null, processes: [{ pid: 42, namespace: null, stamped: false, cwd: repository, paths: [repository] }] };
   const inventory = new RepositoryLinkInventory();
   let now = 2;
   const sweep = () => sweepAttemptTemps(store, { now: () => now, maxRoots: 1, capBytes: 0,
@@ -933,7 +966,7 @@ test("a real sweep rechecks an external symlink alias before removing its target
   const alias = path.join(parent, "external-alias"); fs.symlinkSync(safe, alias, "dir");
   const repository = path.join(parent, "checkout"); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
   fs.symlinkSync(path.join(alias, "data"), path.join(repository, "dependency"));
-  const processScan = { ownNamespace: null, processes: [{ pid: 42, namespace: null, stamped: false, paths: [repository] }] };
+  const processScan = { ownNamespace: null, processes: [{ pid: 42, namespace: null, stamped: false, cwd: repository, paths: [repository] }] };
   const store = new AttemptTempStore(path.join(parent, "owners.sqlite"));
   store.register({ directory, pipelineId: "fixture", launchId: "fixture", retainUntilClose: false, createdAt: 1 });
   const inventory = new RepositoryLinkInventory();
@@ -1008,7 +1041,7 @@ test.skipIf(process.platform === "win32")("a large unrelated checkout allows rec
     const link = path.join(repository, "20", "dependency"); fs.symlinkSync(directory, link, "dir");
     const sweep = () => sweepAttemptTemps(store, { now: () => 2, maxRoots: 1, capBytes: 0, state: async () => "closed",
       references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true, inventory),
-      scan: () => ({ ownNamespace: null, processes: [{ pid: 999, namespace: null, stamped: false, paths: [repository] }] }) });
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 999, namespace: null, stamped: false, cwd: repository, paths: [repository] }] }) });
     // Reuse the full inventory through the real sweep's deletion boundaries.
     const inventory = new RepositoryLinkInventory();
     expect(await sweep()).toMatchObject({ removed: 0, held: 1, liveHeld: 1, errors: 0 });
@@ -1020,6 +1053,33 @@ test.skipIf(process.platform === "win32")("a large unrelated checkout allows rec
     expect(inventory.walks).toHaveLength(2);
   } finally { store.close(); await exec("rm", ["-rf", "--", parent], { timeout: 60_000 }); }
 }, 150_000);
+
+test.skipIf(process.platform === "win32")("a process with an open file under one scratch root and its cwd in a checkout holds only that root", async () => {
+  // The disk cleaner merges the release observer's rows into the full scan.
+  // Those rows carry only the paths under the observed root and no cwd, so
+  // the first path of one can be an open log. It must not be read as a cwd.
+  const parent = root();
+  const held = path.join(parent, "llv-stage-held"), unrelated = path.join(parent, "llv-stage-unrelated");
+  fs.mkdirSync(path.join(held, "tmp"), { recursive: true }); fs.mkdirSync(unrelated);
+  const log = path.join(held, "tmp", "remote.log"); fs.writeFileSync(log, "streamed output");
+  fs.writeFileSync(path.join(unrelated, "payload"), "finished attempt");
+  const checkout = path.join(parent, "lane-checkout"); fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  const full = { pid: 42, namespace: null, stamped: false, cwd: checkout, paths: [checkout, log], references: ["ssh"] };
+  const observer = { pid: 42, namespace: null, stamped: false, paths: [log], references: [] };
+  const scan: ProcessScan = { ownNamespace: null, processes: [full, observer] };
+  const reasons: string[] = [];
+  const clear = (directory: string) => attemptReferencesClear(directory, directory, scan, async () => true,
+    new RepositoryLinkInventory(), reason => reasons.push(reason));
+
+  expect(await clear(unrelated)).toBeTrue();
+  expect(await clear(held)).toBeFalse();
+  expect(reasons).toEqual(["process_reference"]);
+
+  // The recorded cwd still names the checkout whose links are read.
+  fs.symlinkSync(path.join(unrelated, "payload"), path.join(checkout, "dependency"));
+  expect(await clear(unrelated)).toBeFalse();
+  expect(reasons).toEqual(["process_reference", "checkout_link_reference"]);
+});
 
 test("an absent checkout is never a successful empty inventory", async () => {
   const inventory = new RepositoryLinkInventory();
@@ -1038,7 +1098,7 @@ test.each([1, 2, 3])("an absent consumer checkout keeps scratch at removal obser
   store.register({ directory, pipelineId: "closed-producer", launchId: "fixture", retainUntilClose: false, createdAt: 1 });
   let now = 1000, reads = 0, containers = 0;
   let inventory = new RepositoryLinkInventory({ now: () => now });
-  const processes = [{ pid: 42, namespace: null, stamped: false, paths: [cwd] }];
+  const processes = [{ pid: 42, namespace: null, stamped: false, cwd, paths: [cwd] }];
   const sweep = () => sweepAttemptTemps(store, { now: () => now, capBytes: 0, state: async () => "closed",
     scan: () => ({ ownNamespace: null, processes }),
     references: async (original, current, scan) => {
@@ -1270,7 +1330,7 @@ test.skipIf(process.platform !== "linux")("a closed lane's checkout link stops h
   const scan = () => {
     let cwd: string | undefined;
     try { cwd = fs.readlinkSync(`/proc/${child.pid}/cwd`); } catch { /* Exited consumer. */ }
-    return { ownNamespace: null, processes: cwd ? [{ pid: child.pid, namespace: null, stamped: false, paths: [cwd] }] : [] };
+    return { ownNamespace: null, processes: cwd ? [{ pid: child.pid, namespace: null, stamped: false, cwd, paths: [cwd] }] : [] };
   };
   const sweep = () => sweepAttemptTemps(store, { now: () => now, state: async () => "closed", scan,
     references: (original, current, observed) => attemptReferencesClear(original, current, observed, async () => true) });
@@ -1298,7 +1358,7 @@ test("a write beside a process cwd outside every checkout leaves the fence stand
   // state directory or a temp root, with no checkout above it.
   const busy = path.join(parent, "busy"), cwd = path.join(busy, "holder"); fs.mkdirSync(cwd, { recursive: true });
   const inventory = new RepositoryLinkInventory();
-  const scan = { ownNamespace: null, processes: [{ pid: 51, namespace: null, stamped: false, paths: [cwd] }] };
+  const scan = { ownNamespace: null, processes: [{ pid: 51, namespace: null, stamped: false, cwd, paths: [cwd] }] };
   expect(await attemptReferencesClear(directory, directory, scan, async () => true, inventory)).toBeTrue();
   await new Promise(resolve => setTimeout(resolve, 25));
   fs.writeFileSync(path.join(busy, "journal"), "entry");
@@ -1309,7 +1369,7 @@ test("a write beside a process cwd outside every checkout leaves the fence stand
   expect(inventory.unchangedAll()).toBeFalse();
 });
 
-const holder = (pid: number, cwd: string) => ({ ownNamespace: null, processes: [{ pid, namespace: null, stamped: false, paths: [cwd] }] });
+const holder = (pid: number, cwd: string) => ({ ownNamespace: null, processes: [{ pid, namespace: null, stamped: false, cwd, paths: [cwd] }] });
 const pause = (ms = 25) => new Promise(resolve => setTimeout(resolve, ms));
 
 test("a directory above a process cwd that is removed and made again fells the fence", async () => {

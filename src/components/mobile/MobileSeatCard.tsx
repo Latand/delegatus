@@ -3,10 +3,12 @@
 import { Bot, ChevronRight, LoaderCircle, RotateCw, SlidersHorizontal, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
+import { seatRole } from "@/lib/roleFrames";
 import { applySpawnedConversationSnapshot } from "@/hooks/useFiles";
 import { refreshRuntime } from "@/hooks/useRuntime";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { requestFilesRefresh } from "@/lib/filesEvents";
-import { useLocale } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
 import { derivedSpawnTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
@@ -25,7 +27,9 @@ import {
   newSeatRequestId,
   SEAT_BADGE_WORD,
   seatBadgeOf,
+  seatRecoveryLost,
   seatBindPending,
+  seatIncidentShows,
   seatRequestSettled,
   vacatedSeatReplacement,
   type SeatBadge as SeatBadgeKind,
@@ -38,7 +42,7 @@ import { seatMandateDelivery, useSeatConfirm } from "../orchestrator/useSeatConf
 import { incumbentHostLive } from "../orchestrator/incumbent";
 import { useSeatBindingFeedback } from "../orchestrator/useSeatBindingFeedback";
 import { useSeatFile } from "../orchestrator/useSeatFile";
-import { useSeatSurface } from "../orchestrator/useSeatSurface";
+import { useSeatHostClaimed, useSeatSurface } from "../orchestrator/useSeatSurface";
 import { MobileMeter } from "./MobileMeter";
 import { MobileOrchestratorSheet, SeatBadge, seatBadgeReading, type SeatConfirmPayload, type SeatRotateFlow, type SeatTickFlow } from "./MobileOrchestratorSheet";
 import { nowFragment } from "./mobileBoardModel";
@@ -48,6 +52,8 @@ import { seatCardView, type SeatBadgeTone } from "./orchestratorRowState";
 import { deputyAskLabel, DeputyTwin, liveSeatDeputy } from "../orchestrator/SeatDeputyChip";
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
 import { speedBody } from "@/components/ReasoningControls";
+import { SeatRecoveryAlarm } from "../orchestrator/SeatRecoveryAlarm";
+import { takeSeatReplaceRequest, useSeatReplaceRequest } from "../orchestrator/seatReplaceRequest";
 
 /**
  * Why the sheet is open. `handoff` arms the landing: the sheet was opened to
@@ -73,7 +79,9 @@ export interface LegatusCardSlots {
   facts: ReactNode;
   /** «Needs you N» as the card's action, on the left edge. */
   action: ReactNode;
-  /** The section under them: the incident when one exists, the load, the autonomy disclosure. */
+  /** The open incident's own section under the action; the card's state word and dot say it too. */
+  incident?: ReactNode;
+  /** The section under them: the load, the autonomy disclosure. */
   section: ReactNode;
 }
 
@@ -83,13 +91,14 @@ const STATE_DOT: Record<SeatBadgeTone, string> = {
 };
 /** The desktop seat header's tone for each of its words, on the phone's tone scale. */
 const SEAT_WORD_TONE: Record<SeatBadgeKind, SeatBadgeTone> = {
-  "needs-you": "warning", working: "success", waiting: "neutral", stalled: "warning",
+  "needs-you": "warning", working: "success", unresponsive: "danger", waiting: "neutral", stalled: "warning",
   resumable: "neutral", dead: "danger", resolving: "neutral", missing: "danger",
 };
 
 /** The seat's mark: the phone's one avatar-shaped element, and it stands for
     a role rather than for a person. */
-function SeatMark() {
+function SeatMark({ project }: { project: string }) {
+  if (seatRole(project) === "legatus") return <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={32} /></span>;
   return (
     <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-accent-soft text-accent" aria-hidden>
       <Bot className="h-[18px] w-[18px]" />
@@ -177,7 +186,7 @@ export function MobileSeatCard({
       card's action, and the section under it. */
   legatus?: LegatusCardSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const nav = useMobileNavStore();
   const navState = useMobileNav();
   const projectCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
@@ -241,18 +250,20 @@ export function MobileSeatCard({
 
   const seatConversationId = status?.seat?.conversationId ?? null;
   const seated = Boolean(seatConversationId && status?.seat);
-  /* The incumbent's wear and parameters are a question only while the sheet
-     is showing them or a rotate draft is about to prefill from them: the card
-     itself carries the board's own reading, so a phone that never opens the
-     sheet never pays for the slower status poll. */
-  const ownIncumbent = useOrchestratorIncumbent(incumbentRead ? null : project, !incumbentRead && seated && sheetOpen);
+  const seatPath = status?.seat?.path ?? null;
+  /* The incumbent's wear and parameters are a question while the sheet shows
+     them or a rotate draft is about to prefill from them. The closed card also
+     needs the read while the runtime snapshot claims a host: after a Viewer
+     restart that claim can outlive the engine, and only a fresh status read
+     can show the card the confirmed exit. */
+  const hostClaimed = useSeatHostClaimed({ files, conversationId: seatConversationId, seatPath });
+  const ownIncumbent = useOrchestratorIncumbent(incumbentRead ? null : project, !incumbentRead && seated && (sheetOpen || hostClaimed));
   const { incumbent: read, stale: readStale, refresh: refreshIncumbent } = incumbentRead ?? ownIncumbent;
   /* A reading is only about the conversation it names: right after a rotation
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor. */
   const incumbent = read && read.project === project && read.conversationId === seatConversationId ? read : null;
   const currentPath = incumbent?.transcriptPath ?? null;
-  const seatPath = status?.seat?.path ?? null;
   const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
     project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
     enabled: seated && sheetOpen,
@@ -289,6 +300,7 @@ export function MobileSeatCard({
     file,
     surface,
     incumbent,
+    incumbentFresh: !readStale,
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
     transcriptMissing,
@@ -463,6 +475,16 @@ export function MobileSeatCard({
     }
   }, [status?.seat?.conversationId, refreshIncumbent, nav, openSheet]);
 
+  /* «Replace Legatus» pressed on a project board opens this seat's draft
+     once, for the conversation it was pressed for. */
+  const replaceRequest = useSeatReplaceRequest();
+  const liveForRequest = state.kind === "live" && !rotating ? state.conversationId : null;
+  useEffect(() => {
+    if (!replaceRequest || !liveForRequest || !takeSeatReplaceRequest(project, liveForRequest)) return;
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- a Replace pressed on another screen opens this draft once */
+    void openRotate();
+  }, [replaceRequest, liveForRequest, project, openRotate]);
+
   const rotateFlow: SeatRotateFlow = {
     open: rotating,
     seat: rotatingLive && state.kind === "live" ? state.seat : rotatingVacant ? status?.seat ?? null : null,
@@ -524,8 +546,15 @@ export function MobileSeatCard({
   /* Legatus's card says the word its desktop seat header says, from the same
      derivation: its own turn, never the forms its «Needs you N» counts. */
   const legatusWord = legatus && state.kind === "live" ? seatBadgeOf(state) : null;
-  const badge = legatusWord
-    ? { tone: SEAT_WORD_TONE[legatusWord], text: t(SEAT_BADGE_WORD[legatusWord]) }
+  /* A project seat's word comes from its conversation row, so a standing loss
+     of response replaces it here too: «finished» above «has not responded
+     since …» contradicted the alarm under it. */
+  const lostWord = !legatusWord && state.kind === "live" && seatRecoveryLost(state.recoveryAlarm) ? "unresponsive" as const : null;
+  const word = legatusWord ?? lostWord;
+  const badge = seatIncidentShows(state, Boolean(legatus?.incident))
+    ? { tone: "danger" as const, text: t("legatus.incident.word") }
+    : word
+    ? { tone: SEAT_WORD_TONE[word], text: t(SEAT_BADGE_WORD[word]) }
     : seatBadgeReading(t, view, file, clock, decisionWaiting);
   /* What the seat is doing this minute, in its own words (README §10 P2-3):
      the plan step it published, else the goal it declared. Never a guess. */
@@ -613,8 +642,8 @@ export function MobileSeatCard({
         className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-[8px] px-0.5 py-1 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
       >
         <span className="relative inline-flex shrink-0">
-          {legatus ? legatus.mark : <SeatMark />}
-          {liveDeputy ? <DeputyTwin engine={file?.engine ?? "claude"} avatarPx={32} /> : null}
+          {legatus ? legatus.mark : <SeatMark project={project} />}
+          {liveDeputy ? <DeputyTwin project={project} engine={file?.engine ?? "claude"} avatarPx={32} /> : null}
         </span>
         {view.shape === "invitation" ? (
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -683,12 +712,18 @@ export function MobileSeatCard({
             : <LoaderCircle className="h-[18px] w-[18px] animate-spin text-accent" aria-hidden />}
         </button>
       ) : null}
+      {/* A blocked recovery, with its action beside it, before anything the card says about the seat. */}
+      {state.kind === "live" && !rotating && view.shape !== "invitation" && state.recoveryAlarm ? (
+        <SeatRecoveryAlarm framed touch alarm={state.recoveryAlarm} project={project} opening={rotateOpening}
+          onAcknowledged={refresh} onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
+      ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
-          the facts, the card's one action, then the section. */}
+          the facts, the card's one action, the incident when one is open, then the section. */}
       {legatus && view.shape !== "invitation" ? (
         <div data-mobile2-legatus-body="" className="flex basis-full flex-col gap-2 pb-1.5 pl-0.5 pr-2">
           {legatus.facts}
           {legatus.action}
+          {legatus.incident}
           {legatus.section}
         </div>
       ) : null}

@@ -1131,6 +1131,7 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
             "key": { "$ref": "#/$defs/Id" },
             "name": { "type": "string", "maxLength": 128 },
             "self": { "type": "boolean" },
+            "origin": { "enum": ["human", "bot", "business_bot"] },
             "tags": { "type": "array", "items": { "type": "string", "maxLength": 32 }, "maxItems": 4 }
           }
         },
@@ -1464,8 +1465,15 @@ For an action with an outcome declaration, the install supplies the final
 reply directly from its established outcome, including a named verification
 failure. It needs no further member-agent round. The same result replaces a
 contradictory owner-agent answer. Restricted service output is excluded from
-that fixed reply. The earlier reply-only uncertainty frame below remains the
-legacy path for actions without a declaration.
+that fixed reply. A done outcome whose result says `delivered: true` was
+already posted in the chat by the service, so it adds no line to the fixed
+reply. When every established outcome was announced that way, the answer is
+`ignore`. Guest delivery cannot ignore and keeps the fixed reply. A failure,
+an unknown outcome, a pending confirmation and a done outcome without
+`delivered` still produce it. An owner turn settles that `ignore` quietly,
+inside the service window and past it, so it never becomes a late answer.
+The call row records `delivered`. The earlier reply-only uncertainty frame
+below remains the legacy path for actions without a declaration.
 
 **[ra]** Every action is framed as real and possibly irreversible, and must
 be requested by the message in `<request>`. At most one action runs per round.
@@ -1493,8 +1501,8 @@ What `Input` carries:
 | `instructions` | the relay service | How to behave: persona frame, markup, language policy, when to ignore. |
 | `owner_instructions` | the target's owner | Text the owner set for this target, for example a persona. |
 | `documents` | the relay service | Context it retrieved before handing the request out. |
-| `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. |
-| `respond_to` | the relay service | The id of the message that triggered the request, or null. |
+| `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. The optional `author.origin` says who sent an item: `human`, `bot` for a known ordinary bot, or `business_bot` for a bot sending on behalf of a Telegram Business account, whose displayed author is the account owner. Older payloads omit it, and the install reads an omitted or unknown value as no recorded bot authorship. |
+| `respond_to` | the relay service | The id of the message that triggered the request, or null. When that item has `author.origin` `business_bot`, the install declines `invalid_request` with the detail "The triggering message is an automated Business reply sent from the owner's account; it carries no request." before it recognizes any requester or owner authority, builds a tool list or chooses a session. |
 | `request_text` | the requester | An explicit instruction (for example the text after a command), or null. |
 
 The relay service MUST NOT put platform user ids or chat ids into an answer
@@ -1526,11 +1534,31 @@ wording of the two frame paragraphs belongs to the install.
 </request>
 [frame: answer with one JSON object that matches the schema; "reply" posts
  text, "ignore" posts nothing; reply_to is an id from <conversation> or null;
- at most answer.max_chars characters. When answer.progress is "notes": first
- write one short line saying what you are about to do.]
+ at most answer.max_chars characters; text is only the message the chat
+ sees, never a note about the work. When answer.progress is "notes", the
+ relay has no progress steps and the round runs locally: before the JSON
+ answer, write one short line as its own message saying what you are about
+ to do; it is a progress note only and never goes into text.]
 ```
 
+The progress line is requested only where the install shows it and can
+remove it: progress steps never show the agent's text, so a relay with
+`progress_steps` gets no such request. A Codex Cloud round gets none either,
+member or owner: the Cloud transport skips commentary messages, so it has no
+note to show or remove. A member round that falls back from Cloud to a local
+run keeps the prompt it was composed with; a later local round of the same
+request asks for the line again. In a local run, the run's first streamed
+message is that progress line. When the answer's `text` opens with lines
+that repeat it, the install removes them (and moves `mentions` offsets with
+the text); a reply that held nothing else has empty `text` and fails the
+checks below, so narration is never posted.
+
 - The JSON sections escape `<` as `\u003c`, so no field can close a section.
+- An item whose `author.origin` is `bot` or `business_bot` carries a
+  `bot_reply` label in place of `origin`, in every prompt that shows chat
+  history (member, chained, owner and owner-intent turns). The
+  `business_bot` label also says that its displayed author did not write
+  it. An item with `human` or no origin renders as before.
 - The prompt reaches the child only on stdin. On a shared host another local
   account can read a process's command line, so chat text stays out of it.
 
@@ -1575,7 +1603,12 @@ For guest delivery, the service supplies the chat's context in
 `input.conversation`, including applicable Business history. `answerPrompt`
 adds that conversation and any supplied `input.short_term_memory` to the
 guest turn for either requester. An absent or null memory field adds no
-memory section. The same guest media policy applies to each requester.
+memory section. An owner guest turn also carries a bounded `chat_context`
+section: the message the owner's request replies to, with its author (its
+quoted part when the message is outside the supplied rows), and the last eight
+rows before the request, oldest first, each cut to 600 code points. It is
+built from the supplied conversation only; the install stores no Business
+history. The same guest media policy applies to each requester.
 The install returns `relay_guest_answers` and `requester_context` on every
 claim, including when the service descriptor omits them. Non-owner guest
 execution is ready on the same guest path as owner guest execution, with the

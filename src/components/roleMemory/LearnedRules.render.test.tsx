@@ -34,6 +34,7 @@ async function withWindow(options: { view: RoleMemoryProjectView; project?: stri
   const posts: unknown[] = [];
   let served = options.view;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    if (String(input).startsWith("/api/memory-profile")) return Response.json({ state: "none", profile: null, pausedBy: null });
     if (init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as { action: Parameters<typeof predictedRules>[1]; ruleId: string };
       posts.push(body);
@@ -528,7 +529,7 @@ test("the window is a modal: Tab wraps within it and Escape closes it once", asy
   await withWindow({ view: levelsView() }, async ({ dom, act, key, closed }) => {
     const frame = dom.document.querySelector("[data-rules-window]")!;
     const controls = ([...frame.querySelectorAll("button")] as unknown as HTMLButtonElement[]).filter(control => !control.disabled);
-    expect(controls[0]!.hasAttribute("data-rules-window-close")).toBe(true);
+    expect(controls[0]!.closest("header")).not.toBeNull();
     await act(async () => controls.at(-1)!.focus());
     await key("Tab");
     expect((dom.document.activeElement as unknown) === controls[0]).toBe(true);

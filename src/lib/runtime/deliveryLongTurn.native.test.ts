@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { startNativeCodexRuntime, type NativeCodexRuntime } from "./fixtures/nativeCodexRuntime";
 import { claudeHostColumns, codexHostColumns } from "./registry";
 import type { EngineHost } from "./engineHost";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { deliveryProgressStore } from "./deliveryProgress";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
+import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 
 // Installed CLIs, credential-free local providers, real admission/socket/journal/
 // controller/host/engine. Explicit opt-in also lets a clean checkout run without CLIs.
@@ -17,6 +18,12 @@ const native = process.env.LLV_NATIVE_LONG_TURN_TEST === "1" || codexBinary ? te
 const claudeNative = claudeBinary ? native : test.skip;
 const EPOCH = Date.parse("2026-11-01T12:00:00Z");
 afterEach(() => setSystemTime());
+/* The real interpreter refuses `app-server --disable` for a feature it does
+   not report, so its launches read its own inventory, never the preload's
+   fake one (codexSpawnPolicyTestFixtures.ts). */
+let restoreFeatureReader = () => {};
+beforeEach(() => { restoreFeatureReader = setCodexFeatureReaderForTest(undefined); });
+afterEach(() => restoreFeatureReader());
 async function until(check: () => boolean | Promise<boolean>): Promise<void> {
   const end = performance.now() + 25_000;
   while (!await check()) {

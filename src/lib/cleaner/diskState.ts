@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { diskCleanerMode } from "./mode";
-import { diskCleanerStateFile, type CleanerHold, type DiskCleanerClass } from "./diskJournal";
+import { diskCleanerStateFile, type CleanerErrorFallback, type CleanerHold, type DiskCleanerClass } from "./diskJournal";
 
 export type CleanerSpace = { volume: string; roles: string[]; freeBytes: number | null };
 export type DiskCleanerPass = {
@@ -11,6 +11,8 @@ export type DiskCleanerPass = {
   mode: "on" | "dry-run";
   startedAt: number;
   before: CleanerSpace[];
+  /** Only the automatic host-wide pass can bind other projects' scratch. */
+  scratchScope?: "installation";
   scratchCursor?: string;
   deferredAt?: number;
   evidenceSlices?: number;
@@ -20,7 +22,12 @@ export type DiskCleanerPass = {
   /** Walking time spent across deferred and resumed invocations. */
   activeMs?: number;
   kept?: CleanerHold[];
+  /** Candidates the protected-path list held, by class, across the pass. Each
+   * one and its reason is in that class's deletion plan ledger. */
+  skippedProtected?: Partial<Record<"release" | "evidence" | "attempt-temp", number>>;
   errors?: number;
+  errorFallback?: CleanerErrorFallback[];
+  journalUnavailable?: true;
   incomplete?: boolean;
   retainedFingerprint?: string;
   finished?: {
@@ -32,6 +39,10 @@ export type DiskCleanerPass = {
     uncertain: number;
     kept: CleanerHold[];
     errors: number;
+    missingErrorDetails?: number;
+    journalIssues?: string[];
+    journalReadFailed?: true;
+    journalHasErrorDetails?: true;
     incomplete: boolean;
     retained?: { fingerprint: string; stamp: string; retryAt: number };
     /** The pass stopped early because running processes could not be read. */
@@ -53,11 +64,11 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
   }
 }
 
-export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
+export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode" | "scratchScope">) {
   const currentMode = diskCleanerMode(process.env);
   if (!currentMode || !viewerReleaseOwnsTraffic()) return false;
   const pass = readDiskCleanerPass();
   return pass?.id === id && !pass.finished
     && pass.mode === currentMode
-    && (!expected || pass.project === expected.project && pass.mode === expected.mode);
+    && (!expected || pass.project === expected.project && pass.mode === expected.mode && pass.scratchScope === expected.scratchScope);
 }

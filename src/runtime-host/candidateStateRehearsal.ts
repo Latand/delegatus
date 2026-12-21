@@ -2,7 +2,10 @@ import { existsSync, mkdirSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import { candidateLoadSignals, startCandidateLoadSampler, type CandidateLoadSummary } from "./candidateLoadSampler";
-import { candidateTimingComparison, candidateTimingVector, type CandidateTiming } from "./candidatePerformanceMetrics";
+import {
+  CANDIDATE_CONFIRMATION_PAIRS, MAX_REHEARSAL_ATTEMPTS, candidateTimingComparison, candidateTimingVector,
+  type CandidateTiming, type CandidateTimingChange, type CandidateTimingPair,
+} from "./candidatePerformanceMetrics";
 
 export const CANDIDATE_REHEARSAL_ENTRY = "src/runtime-host/candidateStateRehearsal.ts";
 export const CANDIDATE_REHEARSAL_PREFIX = "[candidate real state] report ";
@@ -108,15 +111,36 @@ type Pair = { candidate: CandidateRehearsalReport; base: CandidateRehearsalRepor
 export interface CandidateRehearsalOutcome {
   storage: CandidateLocalCheck;
   board: CandidateLocalCheck | null;
-  timing: CandidateLocalCheck | null;
+  timing: (CandidateLocalCheck & { notes?: CandidateTimingChange[] }) | null;
   retryable: boolean;
   attempts: Pair[];
+}
+
+const REHEARSAL_MS = 420_000;
+const REPEAT_RESERVE_MS = 5_000;
+
+export function candidateRehearsalBudget(paired: boolean, ceiling: number, now = () => performance.now()) {
+  const started = now();
+  const ordinaryDeadline = Math.min(started + REHEARSAL_MS, ceiling);
+  // Preserve the first pair's full ordinary window. Confirmation is admitted
+  // afterward from the measured duration, so a healthy pair is never cut off
+  // merely to reserve time for a repeat it may not need.
+  let deadline = ordinaryDeadline;
+  return {
+    deadline: () => deadline,
+    repeatFits(durationMs: number, purpose: "retry" | "confirmation") {
+      const needed = now() + durationMs + REPEAT_RESERVE_MS;
+      if (needed > (purpose === "confirmation" ? ceiling : ordinaryDeadline)) return false;
+      deadline = Math.max(ordinaryDeadline, needed);
+      return true;
+    },
+  };
 }
 
 export async function compareCandidateRehearsal(
   paired: boolean,
   run: (order: readonly ("base" | "candidate")[]) => Promise<{ candidate: CandidateRehearsalRun; base: CandidateRehearsalRun | null }>,
-  repeatFits: (durationMs: number) => boolean,
+  repeatFits: (durationMs: number, purpose: "retry" | "confirmation") => boolean,
   now = () => performance.now(),
 ): Promise<CandidateRehearsalOutcome> {
   const attempts: Pair[] = [];
@@ -124,12 +148,18 @@ export async function compareCandidateRehearsal(
     attempts, storage: attempts.at(-1)?.candidate.storage ?? { ok: false, detail },
     board: attempts.at(-1)?.candidate.board ?? null, timing: { ok: false, detail }, retryable: true,
   });
-  let firstClean: Pair | null = null;
-  for (let index = 0; index < 2; index++) {
+  const cleanPairs: CandidateTimingPair[] = [];
+  let firstMetrics: CandidateTiming[] | undefined;
+  let retried = false;
+  for (let index = 0; index < MAX_REHEARSAL_ATTEMPTS; index++) {
     const started = now();
-    const runs = await run(paired ? index ? ["candidate", "base"] : ["base", "candidate"] : ["candidate"]);
+    const runs = await run(paired ? index % 2 ? ["candidate", "base"] : ["base", "candidate"] : ["candidate"]);
     if ("failed" in runs.candidate) {
-      if (runs.candidate.retryable && index === 0 && repeatFits(now() - started)) continue;
+      if (runs.candidate.retryable && !retried && repeatFits(now() - started, "retry")) {
+        retried = true;
+        continue;
+      }
+      if (runs.candidate.retryable && cleanPairs.length) return unavailable(runs.candidate.failed.detail ?? "local rehearsal confirmation did not report");
       return { attempts, storage: runs.candidate.failed, board: null, timing: null, retryable: runs.candidate.retryable };
     }
     const candidate = runs.candidate.report;
@@ -149,28 +179,32 @@ export async function compareCandidateRehearsal(
     if (signals.length) {
       pair.spoiled = true;
       pair.signals = [...new Set(signals)];
-      if (index === 0 && repeatFits(now() - started)) continue;
+      if (!retried && repeatFits(now() - started, "retry")) {
+        retried = true;
+        continue;
+      }
       return unavailable(`local rehearsal inconclusive: ${pair.signals.join(", ")}`);
     }
-    if (!base?.storage.ok || !base.board?.ok) return {
-      ...result, timing: { ok: true, detail: "local timing recorded without a usable serving baseline" },
-    };
+    if (!base?.storage.ok || !base.board?.ok) {
+      if (firstMetrics) return unavailable("local rehearsal inconclusive: confirmation lacks a usable serving baseline");
+      return { ...result, timing: { ok: true, detail: "local timing recorded without a usable serving baseline" } };
+    }
     const metrics = rehearsalTimings(candidate.timings);
-    const baseline = candidateTimingVector(rehearsalTimings(base.timings));
-    if (firstClean?.base) {
-      const initial = rehearsalTimings(firstClean.candidate.timings);
-      const initialBase = candidateTimingVector(rehearsalTimings(firstClean.base.timings));
-      const { regressions } = candidateTimingComparison(initial, initialBase, { base: baseline, candidate: candidateTimingVector(metrics) });
-      const repeated = regressions[0];
+    firstMetrics ??= metrics;
+    cleanPairs.push({ base: candidateTimingVector(rehearsalTimings(base.timings)), candidate: candidateTimingVector(metrics) });
+    const comparison = candidateTimingComparison(firstMetrics, cleanPairs[0]!.base, cleanPairs);
+    if (!comparison.flags.length) return { ...result, timing: { ok: true, notes: comparison.notes } };
+    if (cleanPairs.length === CANDIDATE_CONFIRMATION_PAIRS) {
+      const repeated = comparison.regressions[0];
       return repeated
         ? { ...result, timing: { ok: false, detail: `small-machine degradation: ${repeated.metric} ${repeated.candidate} ms against ${repeated.base} ms for the serving release` } }
-        : { ...result, timing: { ok: true, detail: "the timing flag cleared on repeat" } };
+        : { ...result, timing: { ok: true, detail: "the timing flag cleared on repeat", notes: comparison.notes } };
     }
-    if (!candidateTimingComparison(metrics, baseline).flags.length) return { ...result, timing: { ok: true } };
-    if (index === 1 || !repeatFits(now() - started)) return unavailable("local rehearsal inconclusive: a paired confirmation did not fit the budget");
-    firstClean = pair;
+    if (!repeatFits(now() - started, "confirmation")) {
+      return unavailable("local rehearsal inconclusive: the remaining budget could not cover a paired confirmation");
+    }
   }
-  return unavailable("local rehearsal inconclusive after two attempts");
+  return unavailable("local rehearsal inconclusive after retry");
 }
 
 if (import.meta.main) {

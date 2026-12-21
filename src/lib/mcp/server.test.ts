@@ -34,6 +34,94 @@ import {
 import { fixturePidAlive, ownFixtureChild, ownedFixturePids, reapFixtureChildren } from "./ownedFixtureChildren";
 
 const scratch: string[] = [];
+const paddedFileRequestId = ["\u00a0", "Cookie", ": ", "session", "=", "fixture".repeat(2)].join("");
+
+test("credential-shaped file-send IDs refuse before receipt admission and return no request ID", async () => {
+  const store = new MemoryMcpReceiptStore();
+  const claim = spyOn(store, "claim");
+  let dispatches = 0;
+  const bindings = {
+    telegram_bot_send_document: async () => { dispatches++; return {}; },
+    telegram_bot_send_media: async () => { dispatches++; return {}; },
+  } as unknown as McpToolBindings;
+  const service = createMcpToolService(bindings, store);
+  const requestIds = [
+    { value: ["gh", "p_", "Ab9".repeat(12)].join(""), secretClass: "api_token" },
+    { value: paddedFileRequestId, secretClass: "cookie_header" },
+  ];
+  const calls = [
+    ["telegram_bot_send_document", { chat: "reports", document: { path: "/handoff/report.txt" } }],
+    ["telegram_bot_send_media", { chat: "reports", images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+  ] as const;
+  for (const [tool, payload] of calls) {
+    for (const { value, secretClass } of requestIds) {
+      const answer = await service.callTool(tool, { ...payload, clientRequestId: value });
+      expect(answer).toMatchObject({ ok: false, code: "document_secret", clientRequestId: null,
+        details: { secretClass, line: 1, location: "clientRequestId" } });
+      expect(JSON.stringify(answer)).not.toContain(value.trim());
+      expect(store.lookup(`${tool}:${value.trim()}`)).toBeNull();
+    }
+  }
+  expect(claim).not.toHaveBeenCalled();
+  expect(dispatches).toBe(0);
+});
+
+test("the MCP SDK refuses credential-shaped file-send IDs before the adapter is called", async () => {
+  let dispatches = 0;
+  const server = createViewerMcpServer({
+    async callTool() {
+      dispatches++;
+      throw new Error("Unexpected adapter dispatch");
+    },
+  }, ["telegram_bot_send_document", "telegram_bot_send_media"]);
+  const client = new Client({ name: "file-key-test", version: "1" });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const common = { chat: "reports", clientRequestId: paddedFileRequestId };
+  try {
+    for (const [name, payload] of [
+      ["telegram_bot_send_document", { document: { path: "/handoff/report.txt" } }],
+      ["telegram_bot_send_media", { images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+    ] as const) {
+      const answer = await client.callTool({ name, arguments: { ...common, ...payload } });
+      expect(answer.structuredContent).toMatchObject({
+        ok: false, code: "document_secret", clientRequestId: null,
+        details: { secretClass: "cookie_header", line: 1, location: "clientRequestId" },
+      });
+      expect(JSON.stringify(answer)).not.toContain(paddedFileRequestId.trim());
+    }
+    expect(dispatches).toBe(0);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("legacy file-confirmation receipts replay as safe uncertain outcomes without dispatch", async () => {
+  const store = new MemoryMcpReceiptStore();
+  let dispatches = 0;
+  const bindings = {
+    telegram_bot_send_document: async () => {
+      dispatches++;
+      throw new McpToolRefusal("legacy confirmation prompt", {
+        code: "document_secret", retryable: false, confirmation: { url: "https://example.invalid/retired" },
+      });
+    },
+  } as unknown as McpToolBindings;
+  const args = { clientRequestId: "legacy-file-request", chat: "reports", document: { path: "/handoff/report.txt" } };
+  const legacyWriter = createMcpToolService(bindings, store);
+  expect(await legacyWriter.callTool("telegram_bot_send_document", args)).toMatchObject({ ok: false, code: "document_secret" });
+  expect(store.lookup("telegram_bot_send_document:legacy-file-request")?.result).toMatchObject({
+    error: "legacy confirmation prompt", details: { confirmation: { url: "https://example.invalid/retired" } },
+  });
+  const service = createMcpToolService(bindings, store);
+  const replay = await service.callTool("telegram_bot_send_document", args);
+  expect(replay).toMatchObject({ ok: false, code: "send_uncertain", clientRequestId: null, replayed: true, retryable: false,
+    details: { outcome: "unknown", nextAction: "inspect-destination" } });
+  expect(JSON.stringify(replay)).not.toContain("legacy confirmation prompt");
+  expect(JSON.stringify(replay)).not.toContain("example.invalid");
+  expect(dispatches).toBe(1);
+});
 
 test("generic MCP task replies suppress local review eviction evidence", async () => {
   const bindings = {
@@ -2001,6 +2089,7 @@ describe("MCP tool service", () => {
         "request_secret",
         "read_secret_request",
         "dismiss_attention",
+        "set_form_deadline",
         "bridge_report",
         "bridge_directive",
         "get_orchestrator",
@@ -3429,6 +3518,31 @@ test("hook transport proof is excluded from logical receipt arguments and downst
   expect(input).not.toHaveProperty("nativeCallerProof");
   expect(await harness.service.callTool("send_message", { ...SEND, nativeCallerProof: "y".repeat(43) })).toMatchObject({ ok: true, replayed: true });
   expect(harness.bindingCalls).toHaveLength(1);
+});
+
+test("cached prototype review replies scrub legacy Telegram prose without redispatch", async () => {
+  const legacy = { ok: true, rounds: [{ id: "pr_legacy", telegramPost: {
+    state: "failed", reason: "forbidden", reasonDetail: "Private provider response: synthetic-provider-detail",
+    sentBy: "bot-a", credit: { identity: "credit-a" },
+  } }] };
+  for (const [tool, args, reply] of [
+    ["read_prototype_review", { taskId: "task-a", clientRequestId: "legacy-prototype-read" }, legacy],
+    ["resend_prototype_review_telegram", { reviewId: "pr_legacy", clientRequestId: "legacy-prototype-resend" }, { ok: true, reviewId: "pr_legacy", telegramPost: legacy.rounds[0]!.telegramPost }],
+  ] as const) {
+    const store = new MemoryMcpReceiptStore();
+    let dispatches = 0;
+    const service = createMcpToolService({ [tool]: async () => { dispatches++; return reply; } } as unknown as McpToolBindings, store);
+    const first = await service.callTool(tool, args);
+    const replay = await service.callTool(tool, args);
+    for (const result of [first, replay]) {
+      expect(JSON.stringify(result)).not.toContain("synthetic-provider-detail");
+      expect(JSON.stringify(result)).toContain('"sentBy":"bot-a"');
+      expect(JSON.stringify(result)).toContain('"credit":{"identity":"credit-a"}');
+      expect(JSON.stringify(result)).toContain("TelegramBotError[forbidden]: Telegram refused permission to post");
+    }
+    expect(dispatches).toBe(1);
+    expect(replay).toMatchObject({ replayed: true });
+  }
 });
 
 

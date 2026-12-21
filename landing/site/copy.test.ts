@@ -50,7 +50,7 @@ for (const agent of ["claude", "codex"]) {
 test("desktop-specific advice names only the verified Codex bundle and Claude separate installer", () => {
   expect(installPrompt("claude")).toContain("Claude Desktop requires a separate Claude Code CLI");
   expect(installPrompt("codex")).toContain("/Applications/Codex.app/Contents/Resources/codex");
-  expect(installPrompt("codex")).toContain("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+  expect(installPrompt("codex")).toContain('curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null');
   expect(installPrompt("codex")).not.toContain("bun add -g @openai/codex");
 });
 
@@ -152,6 +152,27 @@ test("the new sections' fallback text is the English copy", () => {
   const { en } = strings();
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
   for (const key of Object.keys(en).filter((name) => /^(auto|mem|use)\.(title|c\d|tab\d|note)$/.test(name))) {
+    expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
+  }
+});
+
+test("both app downloads link to one official release and name their platform and file", () => {
+  const { en, uk } = strings();
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const links = Object.fromEntries([...html.matchAll(/data-download="(\w+)" href="([^"]+)"/g)].map((match) => [match[1]!, match[2]!]));
+  expect(Object.keys(links).sort()).toEqual(["deb", "mac"]);
+  const shown = /\/releases\/download\/v(\d+\.\d+\.\d+)\//.exec(links.mac ?? "")?.[1];
+  expect(shown).toMatch(/^\d+\.\d+\.\d+$/);
+  const release = `https://github.com/Latand/delegatus/releases/download/v${shown}/`;
+  /* The names publish.yml attaches; a copy of an installer elsewhere would break the prefix. */
+  expect(links.mac).toBe(`${release}Delegatus-${shown}-mac.dmg`);
+  expect(links.deb).toBe(`${release}delegatus_${shown}_all.deb`);
+  /* A no-break space keeps each format with its platform when the label wraps. */
+  expect(en["app.mac"]).toBe("Download for macOS\u00a0(.dmg)");
+  expect(en["app.deb"]).toBe("Download for Debian/Ubuntu\u00a0(.deb)");
+  expect(uk["app.mac"]).toEndWith(" macOS\u00a0(.dmg)");
+  expect(uk["app.deb"]).toEndWith(" Debian/Ubuntu\u00a0(.deb)");
+  for (const key of ["app.lead", "app.mac", "app.macNeeds", "app.deb", "app.debNeeds", "app.firstOpen"]) {
     expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
   }
 });

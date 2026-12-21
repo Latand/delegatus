@@ -106,6 +106,8 @@ const inputMediaSchema = z.object({
 }).strict();
 const claimMediaSchema = inputMediaSchema.extend({ byte_size: z.number().int().positive().safe().optional() });
 const mentionSchema = z.object({ author_key: id, offset: z.number().int().min(0).max(31999), length: z.number().int().min(1).max(128) }).strict();
+const messageOrigin = z.enum(["human", "bot", "business_bot"]);
+export type RelayMessageOrigin = z.infer<typeof messageOrigin>;
 const messageSchema = z.object({
   id,
   media: z.array(inputMediaSchema).max(MAX_INPUT_MEDIA_REFS).optional(),
@@ -113,6 +115,9 @@ const messageSchema = z.object({
     key: id,
     name: boundedString(128),
     self: z.boolean(),
+    // Who sent the item (relay.md §A.8). business_bot is a Telegram Business
+    // bot replying from the owner's account; absent on older payloads.
+    origin: messageOrigin.optional().catch(undefined),
     tags: z.array(boundedString(32)).max(4).optional(),
   }),
   sent_at: time,
@@ -145,9 +150,16 @@ type RequesterAnchor = {
   conversation: readonly z.infer<typeof messageSchema>[];
 };
 
+/** An automated Business reply is sent by a bot from the owner's account. It
+ * names the owner as its author and still carries no request from anyone. */
+export function automatedTrigger(input: Pick<RequesterAnchor, "respond_to" | "conversation">): boolean {
+  return input.respond_to !== null && input.conversation.some(message => message.id === input.respond_to
+    && message.author.origin === "business_bot");
+}
+
 /** A requester identifies the unique, human-authored trigger in this claim. */
 export function requesterTrigger(input: RequesterAnchor) {
-  if (!input.requester || input.respond_to === null) return null;
+  if (!input.requester || input.respond_to === null || automatedTrigger(input)) return null;
   const matches = input.conversation.filter(message => message.id === input.respond_to);
   const trigger = matches[0];
   return matches.length === 1 && trigger && !trigger.author.self && trigger.author.key === input.requester.key
@@ -159,6 +171,7 @@ export function ownerRequesterTrigger(input: RequesterAnchor) {
 }
 
 export const INVALID_REQUESTER_DETAIL = "Requester does not match the triggering author or the owner delivery context.";
+export const AUTOMATED_TRIGGER_DETAIL = "The triggering message is an automated Business reply sent from the owner's account; it carries no request.";
 const toolSchema = z.object({
   name: boundedString(64).refine((value) => value.length > 0),
   summary: boundedString(240),
@@ -227,6 +240,7 @@ export const inputSchema = z.object({
 });
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
+export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
 // The service gets chat.type from Telegram's chat on the trigger or callback.
@@ -363,7 +377,7 @@ export const requestSchema = z.preprocess((raw, context) => {
   const { input } = request;
   const { requester } = input;
   const choice = request.button_choice;
-  if (choice && (request.delivery === "guest" || !request.features?.includes(RELAY_DM_TASK_CHOICES)
+  if (choice && (request.delivery === "guest" || !request.features?.includes(RELAY_DM_TASK_CHOICES) || !request.features.includes("requester_context")
     || request.chat?.type !== "private" || request.chat.key !== choice.chat_key
     || requester?.key !== choice.sender_key || requester.is_anonymous_admin || !requesterTrigger(input)))
     context.addIssue({ code: "custom", path: ["button_choice"], message: "invalid private-chat button choice" });
@@ -372,7 +386,11 @@ export const requestSchema = z.preprocess((raw, context) => {
       || !requester.is_owner && (requester.is_admin || requester.can_restrict_members || requester.can_delete_messages)
     : requester && (!requesterTrigger(input) || requester.is_owner && requester.is_anonymous_admin
         || request.owner_delivery && !requester.is_owner);
-  if (invalidRequester)
+  // Before any requester or owner authority is recognized: an automated
+  // Business reply starts no work, whatever requester the claim names.
+  if (automatedTrigger(input))
+    context.addIssue({ code: "custom", path: ["input", "respond_to"], message: AUTOMATED_TRIGGER_DETAIL });
+  else if (invalidRequester)
     context.addIssue({ code: "custom", path: ["input", "requester"], message: INVALID_REQUESTER_DETAIL });
   if (request.delivery === "guest") {
     if (request.answer.progress !== "none" || request.owner_delivery || request.input.format || request.answer.attachments
@@ -499,12 +517,17 @@ export const offersHandoff = (request: ExternalRelayRequest) =>
 export type RelayMention = { author_key: string; offset: number; length: number };
 export type RelayUrlButton = { text: string; url: string };
 export type RelayAttachment = { attachment_id: string; kind: RelayMediaKind; caption?: string };
+export type RelayServiceStatus = {
+  code: "handoff_no_receipt" | "handoff_uncertain" | "no_answer" | "missing_outcome";
+  language: "en" | "uk" | null;
+};
 export type ExternalRelayAnswer = {
   format?: "plain" | "rich_markdown";
   buttons?: RelayUrlButton[][];
   choice_buttons?: z.infer<typeof relayChoiceButtonsSchema>;
   mentions?: RelayMention[];
   attachments?: RelayAttachment[];
+  service?: RelayServiceStatus;
   action: "reply" | "ignore";
   text: string;
   reply_to: string | null;
@@ -601,6 +624,21 @@ export const compactCompletionSchema = z.union([
 export const ownerHistoryGroupsSchema = z.object({ groups: z.array(z.object({
   chat_id: z.number().int(), title: z.string(),
 }).strict()) }).strict();
+const ownerHistoryFilterId = z.number().int().min(1).max(2147483647);
+export const ownerHistoryFiltersSchema = z.object({
+  since: time.max(32).regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/)
+    .refine(value => {
+      const utcYear = new Date(value).getUTCFullYear();
+      return !value.startsWith("0000-") && utcYear >= 1 && utcYear <= 9999;
+    }).optional().describe("Inclusive RFC 3339 send time with seconds, a UTC offset or Z, and up to six fractional digits. Excludes sinceMessageId."),
+  sinceMessageId: ownerHistoryFilterId.optional().describe("Exclusive lower bound by message ID. Excludes since."),
+  order: z.enum(["oldest-first", "newest-first"]).optional().describe("Traversal by message ID. Defaults to oldest-first."),
+  topicId: ownerHistoryFilterId.optional().describe("Exact forum topic ID."),
+}).refine(({ since, sinceMessageId }) => since === undefined || sinceMessageId === undefined);
+export const ownerHistoryFilterKeys = Object.keys(ownerHistoryFiltersSchema.shape) as Array<keyof z.infer<typeof ownerHistoryFiltersSchema>>;
+export const ownerHistoryDecimalCursor = z.string().regex(/^[1-9][0-9]{0,9}$/);
+// The relay emits a 59-character base64url body within the 62-character wire cap.
+export const ownerHistoryScopedCursor = z.string().regex(/^h1\.[A-Za-z0-9_-]{1,59}$/);
 export const ownerHistoryPageSchema = z.object({
   chat_id: z.number().int(), title: z.string(), timezone: z.string(), start: time, end: time,
   oldest_stored_at: z.iso.datetime().nullable(),
@@ -616,7 +654,7 @@ export const ownerHistoryPageSchema = z.object({
     }).strict().nullable(),
     truncated: z.boolean(),
   }).strict()).max(100),
-  next_cursor: z.string().regex(/^[1-9][0-9]{0,9}$/).nullable(),
+  next_cursor: z.union([ownerHistoryDecimalCursor, ownerHistoryScopedCursor]).nullable(),
 }).strict();
 export type OwnerHistoryGroups = z.infer<typeof ownerHistoryGroupsSchema>;
 export type OwnerHistoryPage = z.infer<typeof ownerHistoryPageSchema>;
@@ -624,7 +662,7 @@ export type OwnerHistoryPage = z.infer<typeof ownerHistoryPageSchema>;
 /** H4 never accepts arbitrary provider text as a refusal or filename path. */
 export const ownerMediaPreparingSchema = z.object({ status: z.literal("preparing"), retry_after_s: z.number().int().min(1).max(30) }).strict();
 export const ownerMediaRefusalSchema = z.object({ error: z.object({
-  code: z.enum(["no_media", "unsupported_kind", "protected", "too_large", "media_unavailable", "rate_limited"]),
+  code: z.enum(["no_media", "unsupported_kind", "protected", "too_large", "media_unavailable", "rate_limited", "not_in_owner_chat"]),
   message: z.string().optional(), retry_after_s: z.number().int().positive().optional(),
   limit_bytes: z.number().int().nonnegative().safe().optional(), size_bytes: z.number().int().nonnegative().safe().optional(),
 }).strict() }).strict();

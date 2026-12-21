@@ -4,6 +4,7 @@ import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Filter, 
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Z } from "@/components/layers";
 import { useSwapGuard } from "@/components/menuSwapGuard";
 import { useLocale } from "@/lib/i18n";
@@ -376,14 +377,16 @@ const SEAT_DOT_TONE: Record<string, string> = {
  * the tooltip. Tasks live on the kanban board itself; the old Tasks panel and
  * its segment left the bar on 2026-10-12.
  */
-export function BarPanelToggles({ orchestrator, tail }: {
+export function BarPanelToggles({ project, orchestrator, tail }: {
+  /** The project whose seat the toggle shows: its holder's name is the word. */
+  project?: string;
   /** The group's last segment: the recent agents' control. */
   tail?: ReactNode;
   /** `dot`: the collapsed seat's state (#1841), drawn on the icon so it stays
       readable with the seat out of view. */
   orchestrator: { open: boolean; onToggle: () => void; dot?: { tone: string; label: string } | null } | null;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   if (!orchestrator && !tail) return null;
   return (
     <div className="flex shrink-0 items-center" data-bar-group="panels">

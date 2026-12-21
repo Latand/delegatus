@@ -79,7 +79,7 @@ async function prepare(): Promise<void> {
     return containedDependencyExec(command === "bun" ? process.execPath : command, argv, cwd, env, options);
   };
   const completed = await prepareLockedDependencies(checkout, {
-    exec, repository, budgetMs,
+    exec, repository, budgetMs, privatePreparationFollows: true,
     payloadExec: async (...context) => {
       const result = await containedDependencyExec(...context);
       if (result.code === 0) await request("payloadScanComplete");
@@ -130,8 +130,10 @@ try {
     await recordProvisionFixtureEvent("bound-install-start");
     if (!members.every((fd, index) => fd === index + 5) || !restrictInstallWrites([3, 4, ...members])) process.exitCode = 77;
     else {
+      // Keep the scratch lease until the installer exits even if its worker dies.
+      const scratchFd = 5 + members.length;
       const child = spawn(process.execPath, ["--no-env-file", "install", "--frozen-lockfile", "--ignore-scripts", "--backend=copyfile"],
-        { cwd: process.cwd(), stdio: ["ignore", "inherit", "inherit"] });
+        { cwd: process.cwd(), stdio: ["ignore", "inherit", "inherit", scratchFd] });
       process.exitCode = await new Promise<number>((resolve, reject) => {
         child.once("error", reject);
         child.once("close", code => resolve(code ?? 1));

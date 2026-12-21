@@ -1,13 +1,14 @@
 "use client";
 
 /*
- * The player (design §7): one component for both shows. Caption and controls
- * over the stage on a wide step, caption / stage / controls stacked on a
- * narrow one. Back and Next, dots (wide) or a counter (narrow), Pause while it
- * plays by itself, Play again on the last slide, arrow keys and Home/End,
- * swipe on touch. Autoplay stops at the last slide and at the first
- * interaction, holds while hovered, focused or hidden. Under reduced motion
- * nothing plays and every slide shows its final picture.
+ * The player (design §9): one component for both shows. Caption and controls
+ * over the stage on a wide step, caption / stage / position / controls
+ * stacked on a narrow one. The position is the film's segmented line, one
+ * segment per slide, the current one filling while the show plays by itself.
+ * Back and Next, Pause while it plays by itself, Play again on the last slide,
+ * arrow keys and Home/End, swipe on touch. Autoplay stops at the last slide
+ * and at the first interaction, holds while hovered, focused or hidden. Under
+ * reduced motion nothing plays and every slide shows its final picture.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
@@ -16,7 +17,7 @@ import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from "lucide-react"
 import type { Locale } from "@/lib/i18n";
 
 import { Stage } from "./engine";
-import { sceneFor, type Layout, type Variant } from "./scenes";
+import { sceneFor, type Layout } from "./scenes";
 import { SLIDES, words, type Show } from "./strings";
 
 const HOLD_MS = 3000;
@@ -25,8 +26,13 @@ const NARROW_STAGE = 334;
 
 export type PlayerApi = { go: (slide: number) => void; play: () => void; pause: () => void };
 
-export function Player({ show, variant, lang, motion, autoplay, initialSlide = 1, register }: {
-  show: Show; variant: Variant; lang: Locale; motion: boolean;
+/** The one embedded file: two crops of the shared 02-tasks diagram, an SVG, in the shown language (design §7.2). */
+export const schemeImage = (lang: Locale) => `/brand/schemes/${lang === "uk" ? "uk" : "en"}/02-tasks.svg`;
+
+export function Player({ show, lang, motion, film, autoplay, initialSlide = 1, register }: {
+  show: Show; lang: Locale; motion: boolean;
+  /** The film's dark screen in both themes (design §8.1); false: the stage follows the page (question 1, option 2). */
+  film: boolean;
   /** "view": starts once when 60% of it is in view (Show A); "now": starts at once (Show B, opened by the person); "off". */
   autoplay: "view" | "now" | "off";
   initialSlide?: number;
@@ -56,8 +62,17 @@ export function Player({ show, variant, lang, motion, autoplay, initialSlide = 1
   const layout: Layout = width >= WIDE_FROM ? "wide" : "narrow";
   const stageW = layout === "wide" ? width : Math.min(NARROW_STAGE, width);
   const slide = index + 1;
-  const slideKey = `${variant}-${show}-${slide}-${layout}-${stageW}-${take}`;
-  const scene = useMemo(() => (width ? sceneFor(variant, show, slide, { L, layout, W: stageW }) : null), [variant, show, slide, L, layout, stageW, width]);
+  const slideKey = `${show}-${slide}-${layout}-${stageW}-${take}`;
+  const image = schemeImage(lang);
+  const scene = useMemo(() => (width ? sceneFor(show, slide, { L, layout, W: stageW, image }) : null), [show, slide, L, layout, stageW, width, image]);
+  /* The file loads when the player first draws A3, so A4 finds it in the cache; under reduced motion when A4 is shown. */
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (show !== "a" || loaded.current || slide < (motion ? 3 : 4)) return;
+    loaded.current = true;
+    const img = new Image();
+    img.src = image;
+  }, [show, slide, motion, image]);
 
   /* Autoplay: once per mount, never under reduced motion. */
   const start = useCallback(() => {
@@ -148,22 +163,37 @@ export function Player({ show, variant, lang, motion, autoplay, initialSlide = 1
       <button type="button" data-xp-back="" className={button} aria-label={L.w("back")} disabled={slide <= 1} onClick={back}>
         <ChevronLeft aria-hidden className="h-4 w-4" />
       </button>
-      {wide ? (
-        <span className="flex items-center" data-xp-dots="">
-          {Array.from({ length: total }, (_, i) => (
-            <button key={i} type="button" data-xp-dot={i + 1} aria-label={L.w("goto", { n: i + 1 })} aria-current={i === index ? "step" : undefined}
-              className="flex h-6 w-6 items-center justify-center rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-              onClick={() => { interact(); go(i + 1); }}>
-              <span aria-hidden className={`block h-1.5 rounded-full transition-[width,background-color] duration-[var(--motion-base)] ${i === index ? "w-4 bg-accent" : "w-1.5 bg-strong"}`} />
-            </button>
-          ))}
-        </span>
-      ) : (
-        <span data-xp-counter="" className="min-w-12 text-center text-ui font-semibold tabular-nums text-secondary">{slide} / {total}</span>
-      )}
       <button type="button" data-xp-next="" className={button} aria-label={lastSlide ? L.w("again") : L.w("next")} onClick={next}>
         {lastSlide ? <RotateCcw aria-hidden className="h-4 w-4" /> : <ChevronRight aria-hidden className="h-4 w-4" />}
       </button>
+    </div>
+  );
+
+  /* The film's segmented line: passed segments in the accent; the current one fills over movement and hold while
+     the show plays by itself (at once under reduced motion). Wide: each segment is a button with a 24 px target.
+     Segments ahead take the muted text tone, which keeps 3:1 against the band in both themes. */
+  const fill = scene ? scene.dur + HOLD_MS : 0;
+  const segments = (
+    <div data-xp-segments="" aria-hidden={wide ? undefined : true} className="flex w-full items-center gap-1" style={{ width: stageW }}>
+      {Array.from({ length: total }, (_, i) => {
+        const state = i < index ? "passed" : i === index ? "current" : "ahead";
+        const bar = (
+          <span className="relative block h-[3px] w-full overflow-hidden rounded-full bg-muted">
+            {state === "passed" ? <span className="absolute inset-0 bg-accent" /> : null}
+            {state === "current" ? (
+              <span key={`${slideKey}-${running}`} data-xp-fill="" className={`absolute inset-0 origin-left bg-accent ${running && motion ? "xp-fill" : ""}`}
+                style={running && motion ? { animationDuration: `${fill}ms`, animationPlayState: held ? "paused" : "running" } : undefined} />
+            ) : null}
+          </span>
+        );
+        return wide ? (
+          <button key={i} type="button" data-xp-segment={i + 1} aria-label={L.w("goto", { n: i + 1 })} aria-current={i === index ? "step" : undefined}
+            className="flex h-6 min-w-0 flex-1 items-center rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            onClick={() => { interact(); go(i + 1); }}>
+            {bar}
+          </button>
+        ) : <span key={i} data-xp-segment={i + 1} className="flex h-3 min-w-0 flex-1 items-center">{bar}</span>;
+      })}
     </div>
   );
 
@@ -171,7 +201,6 @@ export function Player({ show, variant, lang, motion, autoplay, initialSlide = 1
     <section
       ref={root}
       data-xp-player={show}
-      data-xp-variant={variant}
       data-xp-slide={slide}
       data-xp-layout={layout}
       data-xp-playing={running ? "" : undefined}
@@ -187,7 +216,7 @@ export function Player({ show, variant, lang, motion, autoplay, initialSlide = 1
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setHeld(false); }}
     >
       <div role="group" aria-roledescription={L.w("slide")} aria-label={L.w("of", { n: slide, total })} className={wide ? "flex items-start gap-3" : "flex flex-col gap-2"}>
-        <p data-xp-caption="" aria-live={manual ? "polite" : "off"} className={`min-w-0 flex-1 text-title font-semibold leading-[20px] text-primary ${wide ? "min-h-[40px]" : "min-h-[40px]"}`}>
+        <p data-xp-caption="" aria-live={manual ? "polite" : "off"} className="min-h-[40px] min-w-0 flex-1 text-title font-semibold leading-[20px] text-primary">
           {caption}
           <span className="sr-only"> {L.w(`${show}.${slide}.sr` as never)}</span>
         </p>
@@ -195,9 +224,10 @@ export function Player({ show, variant, lang, motion, autoplay, initialSlide = 1
       </div>
       {scene ? (
         <div onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { swipe.current = null; }} className="touch-pan-y">
-          <Stage scene={scene} width={stageW} motion={motion} variant={variant} slideKey={slideKey} restart={take} onSettled={onSettled} />
+          <Stage scene={scene} width={stageW} motion={motion} film={film} slideKey={slideKey} restart={take} onSettled={onSettled} />
         </div>
-      ) : <div style={{ height: 190 }} />}
+      ) : <div style={{ height: show === "a" ? 232 : 256 }} />}
+      <div className="mx-auto">{segments}</div>
       {wide ? null : controls}
     </section>
   );

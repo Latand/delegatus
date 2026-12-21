@@ -10,6 +10,7 @@ import { loadRoleDefinitionsOrDefaults } from "@/lib/roles/store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { hardenedRedact } from "@/lib/view/compactText";
 
+import { handoffTextPath, seatTextLink } from "./seatText";
 import { orchestratorMandateForDelivery } from "./prompt";
 
 /* Bounded rotation handoffs (issue #1067).
@@ -27,7 +28,7 @@ import { orchestratorMandateForDelivery } from "./prompt";
  * summarizer answers in time and a deterministic verbatim tail when it does
  * not — rotation never blocks on it. Whatever the history costs, the compose
  * step measures the delivered text against the envelope minus the launch
- * overhead and trims (history first, then the caller's notes) before the seat
+ * overhead and reserves a file link for any shortened notes before the seat
  * command creates any durable intent.
  */
 
@@ -48,7 +49,12 @@ export const HANDOFF_DIGEST_TIMEOUT_MS = 75_000;
 
 const DIGEST_EFFORT = "low";
 const TRUNCATION_SUFFIX = " …[truncated]";
-const NOTES_LABEL = "Notes from the caller:";
+const INLINE_NOTE_LIMIT = 2_000;
+
+function notesBlock(notes: string): string {
+  const lines = normalizeLineEndings(notes).split("\n").length;
+  return `Notes from the caller (${lines} ${lines === 1 ? "line" : "lines"}):\n${notes}`;
+}
 
 function byteLength(value: string): number {
   return Buffer.byteLength(value, "utf8");
@@ -93,8 +99,8 @@ export function normalizeLineEndings(value: string): string {
  * items before anything is rendered.
  *
  * This runs over every piece of the fresh block that is not composed here —
- * the digest, prior handoff bodies, the caller's notes and the board task
- * text — because all four are caller- or model-controlled and any of them can
+ * the digest, prior handoff bodies and board task text. Fresh notes have a
+ * line count instead, so headings in them survive verbatim. Any input can
  * contain a line reading `## Rotation history`. The core mandate is exempt on
  * purpose: it is the operator's own prose, its real headings must survive, and
  * `splitMandate` has already proved it holds neither reserved heading.
@@ -135,7 +141,17 @@ export function splitMandate(mandate: string): SplitMandate {
     }
     body = [];
   };
+  let noteLines = 0;
   for (const line of normalizeLineEndings(mandate).split("\n")) {
+    if (noteLines > 0) {
+      body.push(line);
+      noteLines--;
+      continue;
+    }
+    if (kind === "handoff") {
+      const count = /^Notes from the caller \((\d{1,4}) lines?\):$/.exec(line);
+      if (count) noteLines = Number(count[1]);
+    }
     if (line === HISTORY_HEADING || line === HANDOFF_HEADING) {
       close();
       kind = line === HISTORY_HEADING ? "history" : "handoff";
@@ -164,11 +180,14 @@ export const HANDOFF_BOARD_REPORT_POINTER = "The board maintenance report, a sep
     without re-deriving the rest. */
 export interface HandoffParts {
   header: string[];
+  /** Shorter predecessor instructions when the link needs the room. */
+  compactHeader?: string[];
   tasks: string | null;
   notes: string | null;
 }
 
 export interface ComposeInput {
+  project: string;
   core: string;
   /** Rendered digest or fallback body, already within HISTORY_BUDGET_BYTES. */
   history: string | null;
@@ -183,14 +202,12 @@ export type ComposeOutcome =
   | { kind: "fits"; mandate: string; bytes: number; historyDropped: boolean; notesTruncatedTo: number | null }
   | { kind: "too_large"; bytes: number; budgetBytes: number };
 
-/** Assembles the pieces verbatim. Every argument reaches here already
-    normalized by `composeSuccessorMandate`, which is the one entry point. */
 function renderMandate(core: string, history: string | null, handoff: HandoffParts, notes: string | null): string {
   const block = [
     HANDOFF_HEADING,
     ...handoff.header,
     ...(handoff.tasks ? [handoff.tasks] : []),
-    ...(notes ? [`${NOTES_LABEL}\n${notes}`] : []),
+    ...(notes ? [notesBlock(notes)] : []),
   ].join("\n\n");
   return [
     core,
@@ -199,64 +216,47 @@ function renderMandate(core: string, history: string | null, handoff: HandoffPar
   ].join("\n\n");
 }
 
-/**
- * Core + one history section + the fresh handoff, measured as delivered and
- * trimmed until it fits: history first (the successor can still read the
- * predecessor's transcript), then the caller's notes. The task list keeps its
- * existing caps and the predecessor pointer is never dropped — it is the
- * successor's only route back to the full record.
- */
+/** Measure what the successor receives. Drop history before shortening fresh
+ * notes. A preview is deliverable only together with its complete file link. */
 export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
-  /* Marker hygiene, applied ONCE up front. Everything the successor mandate
-     carries besides the operator's own core is caller-, board- or
-     model-controlled — the history body, the caller's handoff notes, the board
-     task text — and a single line reading `## Rotation history` inside any of
-     them would become a section boundary for the NEXT rotation's split.
-     Normalizing here rather than inside the render also keeps the notes trim
-     monotone: the search slices text whose heading markers are already gone,
-     so a longer slice never costs fewer bytes. */
   const core = normalizeLineEndings(input.core);
   const history = input.history === null ? null : normalizeMarkers(input.history);
-  const handoff: HandoffParts = {
+  const handoff = {
     header: input.handoff.header.map(normalizeMarkers),
     tasks: input.handoff.tasks === null ? null : normalizeMarkers(input.handoff.tasks),
-    notes: input.handoff.notes === null ? null : normalizeMarkers(input.handoff.notes),
+    notes: input.handoff.notes,
   };
-  const measure = (mandate: string): number => byteLength(input.deliver(mandate));
-  const full = renderMandate(core, history, handoff, handoff.notes);
-  const fullBytes = measure(full);
-  if (fullBytes <= input.budgetBytes) {
-    return { kind: "fits", mandate: full, bytes: fullBytes, historyDropped: false, notesTruncatedTo: null };
-  }
-  if (history !== null) {
-    const dropped = renderMandate(core, null, handoff, handoff.notes);
-    const droppedBytes = measure(dropped);
-    if (droppedBytes <= input.budgetBytes) {
-      return { kind: "fits", mandate: dropped, bytes: droppedBytes, historyDropped: true, notesTruncatedTo: null };
+  const measure = (historyBody: string | null, notes: string | null, kept: number | null): ComposeOutcome => {
+    const mandate = renderMandate(core, historyBody, handoff, notes);
+    const delivered = input.deliver(mandate);
+    const bytes = byteLength(delivered);
+    if (bytes > input.budgetBytes || (notes && !delivered.includes(notesBlock(notes)))) {
+      return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
     }
-  }
-  const historyDropped = history !== null;
-  const bare = renderMandate(core, null, handoff, null);
-  const bareBytes = measure(bare);
-  if (bareBytes > input.budgetBytes) return { kind: "too_large", bytes: bareBytes, budgetBytes: input.budgetBytes };
+    return { kind: "fits", mandate, bytes, historyDropped: history !== null && historyBody === null, notesTruncatedTo: kept };
+  };
   const notes = handoff.notes;
-  if (!notes) return { kind: "fits", mandate: bare, bytes: bareBytes, historyDropped, notesTruncatedTo: null };
-  const points = [...notes];
-  let best = { mandate: bare, bytes: bareBytes, kept: 0 };
-  let low = 1;
-  let high = points.length - 1;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = renderMandate(core, null, handoff, `${points.slice(0, middle).join("")}${TRUNCATION_SUFFIX}`);
-    const bytes = measure(candidate);
-    if (bytes <= input.budgetBytes) {
-      best = { mandate: candidate, bytes, kept: middle };
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
+  if (!notes || notes.length <= INLINE_NOTE_LIMIT) {
+    const full = measure(history, notes, null);
+    if (full.kind === "fits") return full;
+    const fresh = history === null ? full : measure(null, notes, null);
+    if (!notes || fresh.kind === "fits") return fresh;
   }
-  return { kind: "fits", mandate: best.mandate, bytes: best.bytes, historyDropped, notesTruncatedTo: best.kept };
+  const link = seatTextLink(handoffTextPath(input.project, notes));
+  if (input.handoff.compactHeader) handoff.header = input.handoff.compactHeader.map(normalizeMarkers);
+  const points = Array.from(notes.slice(0, 512)).slice(0, 256);
+  if (history && notes.length > INLINE_NOTE_LIMIT) {
+    const withHistory = measure(history, points.join("") + "…" + link, points.length);
+    if (withHistory.kind === "fits") return withHistory;
+  }
+  let preview: ComposeOutcome;
+  do {
+    preview = measure(null, points.join("") + "…" + link, points.length);
+    if (preview.kind === "fits") return preview;
+    // Leave room for the pointer even with a large role table or state path.
+    points.length = Math.floor(points.length / 2);
+  } while (points.length);
+  return preview;
 }
 
 /** Normalize and bound a digest body, so the history section costs the same

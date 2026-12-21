@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { withoutUnsupportedApiCredentialEntries } from "@/lib/environmentIsolation";
 
 import type { ViewerReleaseIdentity } from "@/lib/runtime/contracts";
 
 import { AGENT_REGISTRY_SQLITE_ENV, type AgentRegistryBackendMode } from "./candidateContainer";
+import { parkedActivationFile } from "./parkedActivation";
 import { SERVING_CONTAINER_PRIORITY } from "./containerPriority";
 import { DOCKER_NAMES, type DockerNameSpelling } from "./dockerNames";
 import { RUNTIME_HOST_FENCE_PARK_ENV, RUNTIME_HOST_FENCE_WAIT_ENV } from "./fenceWait";
@@ -23,6 +25,13 @@ const SUCCESSOR_FENCE_WAIT_MS = 10 * 60_000;
 const DOCKER_RESTART_POLICY_STABILITY_MS = 11_000;
 export const RUNTIME_HOST_SUCCESSOR_LABEL = "dev.live-log-viewer.runtime-host-successor";
 export const RUNTIME_HOST_PREDECESSOR_LABEL = "dev.live-log-viewer.runtime-host-predecessor";
+const COMPOSE_PROJECT_LABEL = "dev.live-log-viewer.compose-project";
+const COMPOSE_DIRECTORY_LABEL = "dev.live-log-viewer.compose-project-directory";
+const SERVICE_PROXY_KEYS_LABEL = "dev.live-log-viewer.service-proxy-keys";
+const dockerProxyKeys = new Set(["http", "https", "ftp", "no", "all"].flatMap(protocol => {
+  const key = `${protocol}_proxy`;
+  return [key, key.toUpperCase()];
+}));
 const RUNTIME_HOST_GENERATION_ENV = [
   RUNTIME_HOST_FENCE_WAIT_ENV,
   RUNTIME_HOST_FENCE_PARK_ENV,
@@ -88,6 +97,15 @@ export type RuntimeHostSuccessorFenceWait = "handoff-budget" | "parked";
 export interface RuntimeHostSuccessorOptions {
   registryBackendMode?: AgentRegistryBackendMode;
   fenceWait?: RuntimeHostSuccessorFenceWait;
+  /** Bootstrap's effective service environment, captured when rendering the plan. */
+  bootstrapEnvironment?: {
+    predecessorId: string;
+    entries: string[];
+    composeProjectName?: string;
+    clientProxies: string[];
+    recordFiles: string[];
+    restage?: boolean;
+  };
 }
 
 export interface RuntimeHostPredecessorIdentity {
@@ -151,13 +169,18 @@ export async function completeRuntimeHostHandoff(
 }
 
 interface PredecessorTopology {
+  pid: number;
   id: string;
   name: string;
   image: string;
   env: string[];
   cmd: string[];
+  imageId: string;
+  composeProjectDirectory?: string;
+  composeProjectName?: string;
   containerUser: string;
   workingDir: string;
+  mounts: ContainerMount[];
   binds: string[];
   groupAdd: string[];
   networkMode: string;
@@ -165,34 +188,102 @@ interface PredecessorTopology {
   privileged: boolean;
 }
 
+interface ContainerMount {
+  Type: string;
+  Source: string;
+  Destination: string;
+  RW: boolean;
+}
+
+/** Records are atomically replaced inside a directory shared with the host.
+    The deepest mount wins, including a private mount shadowing a shared one. */
+export function assertSharedRecordMounts(mounts: ContainerMount[], files: string[], copiedBinds?: string[]): void {
+  for (const file of files) {
+    const mount = mounts.filter(({ Destination }) => Destination === file || file.startsWith(path.join(Destination, "/")))
+      .sort((a, b) => b.Destination.length - a.Destination.length)[0];
+    if (!mount || mount.Type !== "bind" || !mount.RW || mount.Source !== mount.Destination || mount.Destination === file) {
+      throw new Error(`runtime-host record requires a shared writable directory bind for ${path.basename(file)}`);
+    }
+    // successorRunArgs replays HostConfig.Binds. An inspected mount created
+    // some other way on the predecessor does not establish a successor bind.
+    const spec = `${mount.Source}:${mount.Destination}`;
+    if (copiedBinds && !copiedBinds.some(bind => bind === spec || bind.startsWith(`${spec}:`))) {
+      throw new Error(`runtime-host record bind is not copied to the successor for ${path.basename(file)}`);
+    }
+  }
+}
+
 function stringArray(value: unknown): string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value as string[] : [];
+}
+
+export async function runtimeHostImageEnvironment(ports: Pick<RuntimeHostSuccessorPorts, "docker">, image: string): Promise<string[]> {
+  const raw = await ports.docker(["image", "inspect", "--format", "{{json .Config.Env}}", image]);
+  const entries: unknown = JSON.parse(raw);
+  if (entries === null) return [];
+  if (!Array.isArray(entries) || !entries.every(entry => typeof entry === "string")) {
+    throw new Error("candidate runtime-host image environment is unreadable");
+  }
+  return entries;
+}
+
+export function environmentMap(entries: readonly string[]): Map<string, string> {
+  return new Map(entries.map((entry): [string, string] => {
+    const separator = entry.indexOf("=");
+    return separator < 0 ? [entry, ""] : [entry.slice(0, separator), entry.slice(separator + 1)];
+  }));
+}
+
+export function runtimeHostFenceIdentity(environment: Map<string, string>, fallbackSocket?: string) {
+  const value = (key: string) => environment.get(key.replace("LLV_", "DELEGATUS_")) ?? environment.get(key);
+  const socket = value("LLV_RUNTIME_HOST_SOCKET") || fallbackSocket;
+  const fence = value("LLV_RUNTIME_HOST_FENCE")?.trim() || (socket ? `${socket}.lock` : undefined);
+  return { socket, fence };
+}
+
+export function changedEnvironmentKeys(before: string[], after: string[]): string[] {
+  const previous = environmentMap(before);
+  const next = environmentMap(after);
+  return [...new Set([...previous.keys(), ...next.keys()])].filter((key) => previous.get(key) !== next.get(key)).sort();
 }
 
 function isEnvironmentEntry(entry: string, key: string): boolean {
   return entry === key || entry.startsWith(`${key}=`);
 }
 
-function parseTopology(id: string, raw: string): PredecessorTopology {
+export function serviceEnvironmentEntries(entries: readonly string[]): string[] {
+  return withoutUnsupportedApiCredentialEntries(entries).filter((entry) =>
+    !RUNTIME_HOST_GENERATION_ENV.some((key) =>
+      isEnvironmentEntry(entry, key) || isEnvironmentEntry(entry, key.replace("LLV_", "DELEGATUS_"))));
+}
+
+function parseTopology(id: string, pid: number, raw: string): PredecessorTopology {
   const inspected = JSON.parse(raw) as Array<Record<string, unknown>>;
   const container = inspected[0] ?? {};
   const config = (container.Config ?? {}) as Record<string, unknown>;
   const hostConfig = (container.HostConfig ?? {}) as Record<string, unknown>;
+  const labels = (config.Labels ?? {}) as Record<string, unknown>;
+  const project = labels[COMPOSE_PROJECT_LABEL] ?? labels["com.docker.compose.project"];
+  const directory = labels[COMPOSE_DIRECTORY_LABEL] ?? labels["com.docker.compose.project.working_dir"];
   const cmd = stringArray(config.Cmd);
   if (cmd.length === 0) throw new Error("predecessor runtime-host command is unavailable");
   const name = typeof container.Name === "string" ? container.Name.replace(/^\//, "") : "";
   return {
     id,
     name: name || id,
+    pid,
+    imageId: typeof container.Image === "string" ? container.Image : "",
+    ...(typeof project === "string" && project ? { composeProjectName: project } : {}),
+    ...(typeof directory === "string" && directory.startsWith("/") ? { composeProjectDirectory: directory } : {}),
     image: typeof config.Image === "string" ? config.Image : "",
     /* PR #521: keep unsupported credentials and predecessor-owned generation
        markers outside the cloned environment. The successor appends one
        authoritative value for every reserved generation key below. */
-    env: withoutUnsupportedApiCredentialEntries(stringArray(config.Env))
-      .filter((entry) => !RUNTIME_HOST_GENERATION_ENV.some((key) => isEnvironmentEntry(entry, key))),
+    env: serviceEnvironmentEntries(stringArray(config.Env)),
     cmd,
     containerUser: typeof config.User === "string" ? config.User : "",
     workingDir: typeof config.WorkingDir === "string" ? config.WorkingDir : "",
+    mounts: Array.isArray(container.Mounts) ? container.Mounts : [],
     binds: stringArray(hostConfig.Binds),
     groupAdd: stringArray(hostConfig.GroupAdd),
     networkMode: typeof hostConfig.NetworkMode === "string" ? hostConfig.NetworkMode : "host",
@@ -211,7 +302,7 @@ async function findPredecessor(ports: PredecessorDiscoveryPorts): Promise<Predec
     const raw = await ports.docker(["container", "inspect", id]);
     const inspected = JSON.parse(raw) as Array<Record<string, unknown>>;
     const state = (inspected[0]?.State ?? {}) as Record<string, unknown>;
-    if (state.Pid === ownerPid) return parseTopology(id, raw);
+    if (state.Pid === ownerPid && ports.fenceOwnerPid() === ownerPid) return parseTopology(id, ownerPid, raw);
   }
   return null;
 }
@@ -221,11 +312,39 @@ async function findPredecessor(ports: PredecessorDiscoveryPorts): Promise<Predec
     (#1216). `null` means no running generation holds the fence. */
 export async function findRuntimeHostPredecessor(
   ports: PredecessorDiscoveryPorts,
-): Promise<RuntimeHostPredecessorIdentity | null> {
+): Promise<Pick<PredecessorTopology,
+  keyof RuntimeHostPredecessorIdentity | "env" | "imageId" | "mounts" | "binds" | "composeProjectDirectory" | "composeProjectName"
+> | null> {
   const predecessor = await findPredecessor(ports);
   return predecessor === null
     ? null
-    : { id: predecessor.id, name: predecessor.name, image: predecessor.image };
+    : {
+      id: predecessor.id, name: predecessor.name, image: predecessor.image, imageId: predecessor.imageId, env: predecessor.env,
+      mounts: predecessor.mounts, binds: predecessor.binds,
+      ...(predecessor.composeProjectName ? { composeProjectName: predecessor.composeProjectName } : {}),
+      ...(predecessor.composeProjectDirectory ? { composeProjectDirectory: predecessor.composeProjectDirectory } : {}),
+    };
+}
+
+function successorEnvironment(
+  name: string,
+  candidate: ViewerReleaseIdentity,
+  entries: string[],
+  options: RuntimeHostSuccessorOptions,
+): string[] {
+  const environment = serviceEnvironmentEntries(entries);
+  return [
+    ...(options.registryBackendMode === undefined ? environment : environment.filter((entry) =>
+      !isEnvironmentEntry(entry, AGENT_REGISTRY_SQLITE_ENV)
+      && !isEnvironmentEntry(entry, AGENT_REGISTRY_SQLITE_ENV.replace("LLV_", "DELEGATUS_")))),
+    ...(options.registryBackendMode === undefined ? [] : [`${AGENT_REGISTRY_SQLITE_ENV}=${options.registryBackendMode}`]),
+    options.fenceWait === "parked"
+      ? `${RUNTIME_HOST_FENCE_PARK_ENV}=1`
+      : `${RUNTIME_HOST_FENCE_WAIT_ENV}=${SUCCESSOR_FENCE_WAIT_MS}`,
+    `${RUNTIME_HOST_IMAGE_ENV}=${candidate.image}`,
+    `${RUNTIME_HOST_REVISION_ENV}=${candidate.revision}`,
+    `${RUNTIME_HOST_CONTAINER_ENV}=${name}`,
+  ];
 }
 
 function successorRunArgs(
@@ -234,9 +353,9 @@ function successorRunArgs(
   predecessor: PredecessorTopology,
   options: RuntimeHostSuccessorOptions,
 ): string[] {
-  const inheritedEnvironment = options.registryBackendMode === undefined
-    ? predecessor.env
-    : predecessor.env.filter((entry) => !isEnvironmentEntry(entry, AGENT_REGISTRY_SQLITE_ENV));
+  const environment = successorEnvironment(name, candidate, options.bootstrapEnvironment?.entries ?? predecessor.env, options);
+  const project = options.bootstrapEnvironment?.composeProjectName ?? predecessor.composeProjectName;
+  const proxyKeys = options.bootstrapEnvironment && [...environmentMap(environment).keys()].filter(key => dockerProxyKeys.has(key));
   return [
     "run", "-d",
     "--name", name,
@@ -253,6 +372,9 @@ function successorRunArgs(
     "--health-retries", "3",
     "--label", `${RUNTIME_HOST_SUCCESSOR_LABEL}=1`,
     "--label", `${RUNTIME_HOST_PREDECESSOR_LABEL}=${predecessor.id}`,
+    ...(project ? ["--label", `${COMPOSE_PROJECT_LABEL}=${project}`] : []),
+    ...(predecessor.composeProjectDirectory ? ["--label", `${COMPOSE_DIRECTORY_LABEL}=${predecessor.composeProjectDirectory}`] : []),
+    ...(proxyKeys ? ["--label", `${SERVICE_PROXY_KEYS_LABEL}=${proxyKeys.join(",")}`] : []),
     "--label", `dev.live-log-viewer.revision=${candidate.revision}`,
     "--network", predecessor.networkMode,
     "--pid", predecessor.pidMode,
@@ -261,16 +383,7 @@ function successorRunArgs(
     ...(predecessor.workingDir ? ["--workdir", predecessor.workingDir] : []),
     ...predecessor.groupAdd.flatMap((group) => ["--group-add", group]),
     ...predecessor.binds.flatMap((bind) => ["-v", bind]),
-    ...inheritedEnvironment.flatMap((entry) => ["-e", entry]),
-    ...(options.registryBackendMode === undefined
-      ? []
-      : ["-e", `${AGENT_REGISTRY_SQLITE_ENV}=${options.registryBackendMode}`]),
-    ...(options.fenceWait === "parked"
-      ? ["-e", `${RUNTIME_HOST_FENCE_PARK_ENV}=1`]
-      : ["-e", `${RUNTIME_HOST_FENCE_WAIT_ENV}=${SUCCESSOR_FENCE_WAIT_MS}`]),
-    "-e", `${RUNTIME_HOST_IMAGE_ENV}=${candidate.image}`,
-    "-e", `${RUNTIME_HOST_REVISION_ENV}=${candidate.revision}`,
-    "-e", `${RUNTIME_HOST_CONTAINER_ENV}=${name}`,
+    ...environment.flatMap((entry) => ["-e", entry]),
     candidate.image,
     ...predecessor.cmd,
   ];
@@ -386,6 +499,96 @@ async function resumeSuccessorContainer(
   ports: RuntimeHostSuccessorPorts,
   options: RuntimeHostSuccessorOptions,
 ): Promise<void> {
+  const bootstrap = options.bootstrapEnvironment;
+  if (bootstrap) {
+    let raw: string | undefined;
+    try {
+      raw = await ports.docker(["container", "inspect", name]);
+    } catch (error) {
+      // An interrupted restage can leave only the durable intent. Recreate
+      // its named successor while the original predecessor still owns the fence.
+      if (!bootstrap.restage || !(error instanceof Error && /no such (container|object)/i.test(error.message))) throw error;
+    }
+    let parkedId: string | undefined;
+    let stopped = false;
+    if (raw !== undefined) {
+      const [container] = JSON.parse(raw);
+      const actual = stringArray(container.Config?.Env);
+      if (!successorMatchesGeneration(raw, name, candidate, options)
+        || encodedPredecessorId(raw, name) !== bootstrap.predecessorId
+        || !actual.includes(`${RUNTIME_HOST_FENCE_PARK_ENV}=1`)
+        || typeof container.Id !== "string" || !container.Id || container.Id.startsWith(bootstrap.predecessorId)) {
+        throw new Error("staged runtime-host container does not match the planned parked generation");
+      }
+      const expected = successorEnvironment(name, candidate, bootstrap.entries, options);
+      const defaults = await runtimeHostImageEnvironment(ports, candidate.image);
+      const serviceKeys = environmentMap(expected);
+      const oldProxyKeys: string[] | undefined = container.Config.Labels[SERVICE_PROXY_KEYS_LABEL]?.split(",");
+      const changes = changedEnvironmentKeys([...defaults, ...bootstrap.clientProxies, ...expected], actual);
+      // A value can stay the same while ownership moves to or from the client.
+      // Recreate in that case too, so the immutable label describes the next resume.
+      if (oldProxyKeys) {
+        for (const key of dockerProxyKeys) {
+          if (oldProxyKeys.includes(key) !== serviceKeys.has(key) && !changes.includes(key)) changes.push(key);
+        }
+      }
+      if (!changes.length) {
+        await startSuccessorContainer(name, candidate, ports, options);
+        // An interrupted replacement may already have retired this exact
+        // container. Its immutable environment can match again after an edit.
+        const retired = await ports.docker(["exec", container.Id, "sh", "-c",
+          'if test -s "$1"; then echo retired; else echo available; fi', "sh", parkedActivationFile(name)]);
+        if (retired === "available") return;
+        if (retired !== "retired") throw new Error("parked runtime-host activation state is unreadable");
+        if (!bootstrap.restage) throw new Error("parked runtime host was retired; run --stage again");
+      }
+      if (!bootstrap.restage) {
+        throw new Error(`staged runtime-host environment differs from the bootstrap plan for keys: ${changes.join(", ")}; run --stage again`);
+      }
+      const held = environmentMap(actual);
+      const planned = environmentMap([...defaults, ...expected]);
+      const active = runtimeHostFenceIdentity(held);
+      const desired = runtimeHostFenceIdentity(planned);
+      if (!active.socket || !active.fence || active.socket !== desired.socket || active.fence !== desired.fence
+        || held.has(RUNTIME_HOST_FENCE_PARK_ENV.replace("LLV_", "DELEGATUS_"))) {
+        throw new Error("cannot replace a successor whose parked fence identity is unverified");
+      }
+      parkedId = container.Id;
+      stopped = changes.length > 0 && container.State?.Running === false && ["exited", "created"].includes(container.State?.Status);
+    }
+    const predecessor = await findPredecessor(ports);
+    if (!predecessor || predecessor.id !== bootstrap.predecessorId || ports.fenceOwnerPid() !== predecessor.pid) {
+      throw new Error("cannot restage after the serving predecessor changed");
+    }
+    // Until the replacement is running, the serving host is the only generation
+    // Docker can recover. The normal stability gate disables restart again.
+    await ports.docker(["container", "update", "--restart", "unless-stopped", predecessor.id]);
+    if (ports.fenceOwnerPid() !== predecessor.pid) throw new Error("runtime-host predecessor lost the fence before restaging");
+    if (parkedId) {
+      ports.reportPhase?.("replacing the parked runtime-host successor after a service environment change");
+      // The parked process takes the same lock before acquiring the fence
+      // and keeps it while serving. Once retired, even a restart cannot win.
+      if (stopped) {
+        // Docker itself rejects removal if this container starts in between.
+        await ports.docker(["container", "rm", parkedId]);
+      } else {
+        await ports.docker(["exec", parkedId, "bun-container", "/app/src/runtime-host/parkedActivation.ts", name]);
+        await ports.docker(["container", "rm", "-f", parkedId]);
+      }
+    }
+    if (ports.fenceOwnerPid() !== predecessor.pid) throw new Error("runtime-host predecessor lost the fence before restaging");
+    await ports.docker(successorRunArgs(name, candidate, predecessor, options));
+    return;
+  }
+  await startSuccessorContainer(name, candidate, ports, options);
+}
+
+async function startSuccessorContainer(
+  name: string,
+  candidate: ViewerReleaseIdentity,
+  ports: RuntimeHostSuccessorPorts,
+  options: RuntimeHostSuccessorOptions,
+): Promise<void> {
   try {
     await ports.docker(["container", "start", name]);
   } catch (error) {
@@ -422,6 +625,10 @@ async function observeStableSuccessor(
   const firstEvidence = await ports.docker(["container", "inspect", name]);
   if (!successorIsReady(firstEvidence, name, candidate, options)) {
     throw new Error(`runtime-host successor container failed its identity or running-state gate - ${runtimeHostSuccessorObservation(firstEvidence, name, candidate, options)}`);
+  }
+  if (options.bootstrapEnvironment) {
+    const [container] = JSON.parse(firstEvidence);
+    assertSharedRecordMounts(container.Mounts ?? [], options.bootstrapEnvironment.recordFiles);
   }
   ports.reportPhase?.(`observing runtime-host successor stability for ${Math.round(DOCKER_RESTART_POLICY_STABILITY_MS / 1_000)}s`);
   await (ports.wait ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))))(DOCKER_RESTART_POLICY_STABILITY_MS);
@@ -533,6 +740,10 @@ export async function stageRuntimeHostSuccessorContainer(
     && intent.revision === candidate.revision
     && intent.image === candidate.image
     && intent.successorContainer === name;
+  const plannedPredecessor = options.bootstrapEnvironment?.predecessorId;
+  if (exactIntent && plannedPredecessor && intent.predecessorId !== plannedPredecessor) {
+    throw new Error("recorded runtime-host predecessor differs from the bootstrap plan");
+  }
   if (intent && !exactIntent) {
     /* A completed handoff can still leave its intent behind: cleanup only
        clears the file when it runs from the matching successor generation, so
@@ -546,7 +757,7 @@ export async function stageRuntimeHostSuccessorContainer(
        Anything less than a running successor on the recorded image is left
        untouched and still refuses — an intent whose handoff did NOT complete
        must keep its claim, since clearing that one would strand a predecessor. */
-    if (!await recordedHandoffAlreadyCompleted(intent, ports)) {
+    if ((plannedPredecessor && intent.predecessorId === plannedPredecessor) || !await recordedHandoffAlreadyCompleted(intent, ports)) {
       throw new Error("runtime-host handoff intent is owned by another generation");
     }
     phase(`clearing an abandoned handoff intent for ${intent.revision}: its successor is already serving`);
@@ -573,6 +784,9 @@ export async function stageRuntimeHostSuccessorContainer(
   phase("locating the runtime-host predecessor container");
   const predecessor = await findPredecessor(ports);
   if (!predecessor) throw new Error("runtime-host predecessor container is unavailable for successor staging");
+  if (plannedPredecessor && predecessor.id !== plannedPredecessor) {
+    throw new Error("runtime-host predecessor changed after the bootstrap plan");
+  }
   let predecessorId = predecessor.id;
   const previousRelease = ports.readRelease();
   try {
@@ -590,6 +804,9 @@ export async function stageRuntimeHostSuccessorContainer(
     }
     const encoded = encodedPredecessorId(collision, name);
     if (!encoded) throw new Error("runtime-host successor container lacks durable predecessor identity");
+    if (plannedPredecessor && encoded !== plannedPredecessor) {
+      throw new Error("staged runtime-host predecessor differs from the bootstrap plan");
+    }
     predecessorId = encoded;
     phase("resuming a same-attempt runtime-host successor container");
     await resumeSuccessorContainer(name, candidate, ports, options);

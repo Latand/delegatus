@@ -734,13 +734,32 @@ The visibility check has two parts, and either one stops pushing with
 «Репозиторій публічний — синхронізацію зупинено»:
 
 1. **Can a stranger read it?** Delegatus runs `git ls-remote` against the
-   HTTPS form of the remote with every credential disabled (no credential
+   final transfer URL with every credential disabled (no credential
    helper, no prompt, no SSH key). Success means anyone can read the
-   repository. This works on any host that serves git over HTTPS.
+   repository. Probe, fetch and push share one Git directory and transport
+   environment for the entire sync, including TLS trust, proxy bypass and DNS
+   search settings. The anonymous read removes credential variables and Git
+   credential settings. The Git children share a temporary home so the anonymous
+   read cannot pick up implicit HTTP credentials. Configured Git helpers run
+   with their original credential home. The proxy
+   must be a plain HTTP or HTTPS endpoint without embedded credentials.
+   Other proxy settings, TLS failures and unrecognized transport errors stop
+   sync with `visibility_unknown`.
+   An access challenge, forbidden response or hidden repository proceeds
+   to the second check.
 2. **Does the forge say it is private?** For a GitHub remote, the
    authenticated repository read must answer `private: true`. For another
    host, where no such answer exists, the owner confirms once that they
    control who reads it; the confirmation is recorded with its time.
+
+Before contacting the remote, Delegatus resolves Git's fetch and push URLs
+and the wrapper's App rewrite. A rewrite to a different repository stops sync
+with `remote_rewritten`. An SSH binding rewritten to the App's HTTPS URL uses
+that URL for the visibility check, fetch and push. If the final URL still uses
+SSH, sync stops with `visibility_unknown` before any network read or write.
+Binding a forge alias or single-label host returns
+`remote_host_alias` or `remote_host_requires_domain`. Previously saved
+bindings report the same reason on sync and the owner can replace them.
 
 Observed read-only on 2026-12-01 at 12:48 UTC from this machine's existing
 GitHub credential: the authenticated repository read answered
@@ -841,9 +860,10 @@ The answer is untrusted. Each output rule must pass:
   level;
 - the publication gate, run on the written files in scratch with
   `--require-known-values --paths`, whose known values are this machine's
-  fingerprints plus every stored rule text and `why` line except the candidate
-  texts themselves. A candidate that repeats another rule or any `why` is
-  refused.
+  fingerprints, supplemented by profile-specific checks on the serialized files.
+  An unchanged source text is permitted only in its own rule body. A second
+  copy elsewhere, a stored reason, a project key or an install's repository
+  name (including a short one) is refused.
 
 A refused rule is removed and listed. The gate runs again on what remains
 until it passes or nothing remains.
@@ -867,14 +887,31 @@ since you reviewed it; clean again".
 
 - **File**: a bundle of the public copy, written by the browser.
 - **Public repository**: a URL different from the private profile's remote
-  (the route compares canonical remotes and refuses the same one). For a
-  GitHub target, the forge must report it public, so nobody mistakes a
-  private target for a publication. The commit uses the controller identity,
-  a fixed message with no install label, machine name or project name, and
+  (the route compares canonical remotes and refuses the same one). The
+  forge must confirm public visibility and repository
+  identity at review and immediately before the push. GitHub uses its
+  repository API. Other hosts must supply a GitLab-compatible project
+  response with the matching namespace and HTTPS clone URL. Missing evidence
+  stops publication. SSH-style inputs resolve to the verified HTTPS URL.
+  Publication uses HTTPS write credentials and disables Git redirects. The
+  commit uses the controller identity, a fixed message with no install label, machine name or project name, and
   author and committer dates in UTC (`+0000`), so the timestamp does not
   reveal the owner's time zone.
 - **Update**: a later cleaning run is diffed against the last published tree,
   so the owner reviews only changes.
+
+The owner page uses `/api/memory-profile/publication`. GET returns the
+available licenses, default levels, current review and publication receipts.
+POST with `action: "clean"` takes the license, a file or repository target
+and optional levels (`machine`, `globalRole`, `projectRole`, `project`).
+The response includes the review identifier, tree hash, manifest, row
+dispositions and changes since publication to that target. POST with
+`action: "drop"` takes the review identifier, hash and private row ids and
+returns the updated review. POST with `action: "publish"` takes the review
+identifier and hash from that response. Success returns the file bundle or
+the repository commit and consumes the approval. A stale approval returns
+HTTP 409 with `clean_again`. POST with `action: "stop"` discards the review
+and records the stop. Earlier public copies remain accessible.
 
 ## 9. The public catalog: minimum contract (later phase)
 
@@ -1083,6 +1120,25 @@ remote, save to file.
   service claim, a cross-origin request and a team member who is not the owner.
 - Commits carry the controller identity and nothing from the operator's git
   configuration.
+
+The interface of S1 is `src/components/roleMemory/ProfilePages.tsx`, opened
+from one row of the memory window and drawn as the prototype in
+`prototypes/memory-profiles/`. Four things follow from having no remote yet:
+
+- What a later slice brings stays in its place as a quiet row or a disabled
+  button marked «Coming later»: a git repository, joining, importing, restoring
+  to a commit, the public copy and the cleaner.
+- «Stop syncing this rule» says what S1 does: the rule leaves the profile with
+  the next recording, and earlier commits keep its text.
+- «Add to the profile» on the held-back page records at once, so one press
+  carries the ticked rules in.
+- The panel offers «Record changes» only while there is something to record,
+  and otherwise says when the last recording was.
+
+The `memory profile kept on this machine` block of `kanbanBoard.browser.test.tsx`
+renders every state at 390, 820 and 1440 in both languages and themes with the
+readings of the prototype's VISUAL.md §5, then walks the pages over the real
+routes and a real repository in an isolated state directory.
 
 **S2. A remote.** Binding a remote, fetch and push in a child process under
 a deadline, compare-and-swap ref updates, the two-part visibility check, sync

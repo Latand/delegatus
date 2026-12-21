@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { directoryContainsOpenCodeSource } from "./opencodeNative";
 import { claudeProjectRootFor, scanRootEntries } from "./roots";
 
 function companionDir(filePath: string): string | null {
@@ -29,7 +30,8 @@ async function pruneEmptyDirs(filePath: string): Promise<void> {
 }
 
 async function removeCompanionAndPrune(target: string, dir: string | null): Promise<void> {
-  if (dir) await fs.rm(dir, { recursive: true, force: true });
+  // An OPENCODE_DB override can put a read-only store inside a companion.
+  if (dir && !directoryContainsOpenCodeSource(dir)) await fs.rm(dir, { recursive: true, force: true });
   await pruneEmptyDirs(target);
 }
 

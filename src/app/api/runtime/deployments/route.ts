@@ -10,7 +10,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { readRetirementStatus } from "@/lib/runtime/structuredHostRetirementStatus";
 
 import { isCanonicalBranchRef } from "@/lib/runtime/canonicalRevision";
-import { parseViewerDeploymentListCursor, viewerDeploymentPage } from "@/lib/runtime/contracts";
+import { parseViewerDeploymentListCursor, VIEWER_DEPLOYMENT_CURSOR_RESTART, viewerDeploymentPage } from "@/lib/runtime/contracts";
 import { RuntimeHostUnavailableError, runtimeHostClient, runtimeHostRequestHealth } from "@/lib/runtime/client";
 import { DeploymentRuntimeUnavailableError, requestViewerDeployment } from "@/lib/runtime/deploymentRuntime";
 import { structuredStartupStatus } from "@/lib/runtime/startupStatus";
@@ -86,7 +86,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         error: error instanceof Error ? error.message : "runtime host is unavailable",
         runtimeHostRequests: runtimeHostRequestHealth(),
       },
-      { status: error instanceof Error && error.message === "deployment list cursor is invalid" ? 400 : 503 },
+      // A stale cursor is the caller's to restart; retrying it never succeeds.
+      { status: error instanceof Error && (error.message === "deployment list cursor is invalid" || error.message === VIEWER_DEPLOYMENT_CURSOR_RESTART) ? 400 : 503 },
     );
   }
 }
@@ -196,6 +197,12 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       });
       return NextResponse.json(receipt, { status: receipt.state === "accepted" ? 202 : 409 });
     }
+    if (body.approvedRevision !== undefined && body.reconcileOnly !== true
+      && !await service.updateGrantMayReplayOrAdmit(body.approvedRevision as string, body.idempotencyKey)) {
+      return NextResponse.json({ error: "the approved revision is no longer the newest verified update", code: "deploy_revision_refused",
+        outcome: "not-executed", evidence: "not-admitted", retryable: false }, { status: 422 });
+    }
+    authorize();
     const receipt = await requestViewerDeployment({ ...target, idempotencyKey: body.idempotencyKey, ...(body.reconcileOnly === true ? { reconcileOnly: true } : {}) }, authorize);
     await recordSeatDeploymentAdmission(body.idempotencyKey, receipt).catch(error => {
       console.error("[deploy admission] could not record the seat wake", error);

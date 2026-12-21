@@ -1,10 +1,12 @@
 "use client";
 
-import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Landmark, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
+import { projectNamesakePlaces } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -193,6 +195,7 @@ export function MobileProjectSheet({
     for (const [project, cwd] of Object.entries(projectCwds ?? {})) if (!known.has(project)) known.set(project, cwd);
     return known;
   }, [projectCatalog, projectCwds]);
+  const places = useMemo(() => projectNamesakePlaces(summaries, roots), [summaries, roots]);
   const menuSummary = menuFor ? summaries.find((summary) => summary.project === menuFor) ?? null : null;
   /* The long-press hint, once per browser: read when the list first opens, remembered at once. */
   const [hint, setHint] = useState(false);
@@ -214,6 +217,8 @@ export function MobileProjectSheet({
 
   const row = (summary: ProjectSummary, quiet = false) => {
     const current = summary.project === selected;
+    const place = places.get(summary.project);
+    const spokenName = place ? `${summary.displayName}, ${place}` : summary.displayName;
     const isCrowned = crownedProjects.has(summary.project);
     /* The open project's ⋯ stands on its row, in its check's place: a phone has no hover to show it later. */
     const door = canMenu && current;
@@ -221,9 +226,15 @@ export function MobileProjectSheet({
       <MobileSheetRow
         key={summary.project}
         icon={isCrowned ? <Crown className="h-[18px] w-[18px] fill-crown text-crown" aria-hidden /> : <Folder className="h-[18px] w-[18px]" aria-hidden />}
-        label={summary.displayName}
+        label={place ? (
+          /* Another project has this name (#37): the second line is the part of the path that tells them apart, whole. */
+          <span className="flex min-w-0 flex-col py-1.5">
+            <span className="truncate">{summary.displayName}</span>
+            <span data-mobile2-project-place="" className="whitespace-normal break-words text-label font-medium text-muted">{place}</span>
+          </span>
+        ) : summary.displayName}
         selected={current}
-        ariaLabel={t("mobile2.projects.select", { name: summary.displayName })}
+        ariaLabel={t("mobile2.projects.select", { name: spokenName })}
         attrs={{ "data-mobile2-project": summary.project, "data-mobile2-quiet": quiet ? "1" : undefined }}
         trailing={
           <>
@@ -250,7 +261,7 @@ export function MobileProjectSheet({
         onSelect={() => onSelect(summary.project)}
       />
     );
-    const label = t("rail.row.actions", { name: summary.displayName });
+    const label = t("rail.row.actions", { name: spokenName });
     return (
       <div key={summary.project} data-mobile2-project-row={summary.project}>
         <div className="relative">
@@ -339,7 +350,7 @@ export function MobileProjectSheet({
       {system ? (
         <>
           <MobileSheetRow
-            icon={<Landmark className="h-[18px] w-[18px]" aria-hidden />}
+            icon={<span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>}
             label={t("legatus.rail.row")}
             selected={system.legatusSelected}
             attrs={{ "data-mobile2-legatus": "" }}

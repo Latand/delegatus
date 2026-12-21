@@ -12,11 +12,13 @@
  *   - Show B sits behind a closed «How Legatus works» disclosure inside the
  *     Legatus switch's frame.
  *
- * Query: ?scenario=orchestrator-first&xv=1|2
+ * Query: ?scenario=orchestrator-first [&xstage=film|theme]
  *        [&xshow=a|b] [&xslide=n] [&xauto=0]
- * `xshow=b` opens the disclosure; `xslide` shows that slide paused;
- * `xauto=0` keeps Show A from playing by itself. Each frame prints its
- * variant's number and name on the band's top border (prototype only).
+ * `xstage=theme` draws question 1's second option, the stage following the
+ * page's theme, and prints that option on the band's top border, so its
+ * frames cannot pass for the design (prototype only); `xshow=b` opens the
+ * disclosure; `xslide` shows that slide paused; `xauto=0` keeps Show A from
+ * playing by itself.
  */
 
 import "@/components/kanban/issue1695Evidence.fixture";
@@ -28,9 +30,13 @@ import { ChevronDown, ChevronUp } from "lucide-react";
 
 import type { Locale } from "@/lib/i18n";
 
+import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+
 import { Player, type PlayerApi } from "./player";
-import type { Variant } from "./scenes";
 import { words, type Show } from "./strings";
+
+/* The root layout emits the dark role drawings (src/app/layout.tsx); the board fixture does not, so this page does. */
+document.head.append(Object.assign(document.createElement("style"), { textContent: roleAvatarDarkCss() }));
 
 /* The board fixture answers the Legatus switch only for its installer-guide scene; the step here reads and
    writes it the same way, so the row shows Off and can be switched (the shape of GET/PUT /api/operator/settings). */
@@ -47,7 +53,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 }) as typeof window.fetch;
 
 const params = new URLSearchParams(location.search);
-const VARIANT = ([1, 2] as const).find((n) => String(n) === params.get("xv")) ?? 1;
+const FILM = params.get("xstage") !== "theme";
 const SHOW: Show = params.get("xshow") === "b" ? "b" : "a";
 const SLIDE = Number(params.get("xslide") ?? "0") || 0;
 const AUTO = params.get("xauto") !== "0" && !SLIDE;
@@ -62,13 +68,8 @@ declare global {
   interface Window { xp?: { a?: PlayerApi; b?: PlayerApi; openB: () => void } }
 }
 
-function VariantNote({ variant, locale }: { variant: Variant; locale: Locale }) {
-  const L = words(locale);
-  return (
-    <p data-xp-variant-note="" className="text-label font-semibold leading-[14px] text-muted">
-      {L.w("variant", { n: variant })} · {L.variantName(variant)}
-    </p>
-  );
+function QuestionNote({ locale }: { locale: Locale }) {
+  return <p data-xp-question-note="" className="text-label font-semibold leading-[14px] text-muted">{words(locale).w("question1")}</p>;
 }
 
 function Explainers({ band, legatus }: { band: HTMLElement; legatus: HTMLElement }) {
@@ -86,8 +87,8 @@ function Explainers({ band, legatus }: { band: HTMLElement; legatus: HTMLElement
     <>
       {createPortal(
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-          <VariantNote variant={VARIANT} locale={locale} />
-          <Player show="a" variant={VARIANT} lang={locale} motion={motion} autoplay={AUTO && SHOW === "a" ? "view" : "off"} initialSlide={SHOW === "a" && SLIDE ? SLIDE : 1} register={registerA} />
+          {FILM ? null : <QuestionNote locale={locale} />}
+          <Player show="a" lang={locale} motion={motion} film={FILM} autoplay={AUTO && SHOW === "a" ? "view" : "off"} initialSlide={SHOW === "a" && SLIDE ? SLIDE : 1} register={registerA} />
         </div>,
         band,
       )}
@@ -106,7 +107,7 @@ function Explainers({ band, legatus }: { band: HTMLElement; legatus: HTMLElement
           </button>
           {open ? (
             <div id="xp-legatus-show" className="pb-1">
-              <Player show="b" variant={VARIANT} lang={locale} motion={motion} autoplay={SHOW === "b" && SLIDE ? "off" : "now"} initialSlide={SHOW === "b" && SLIDE ? SLIDE : 1} register={registerB} />
+              <Player show="b" lang={locale} motion={motion} film={FILM} autoplay={SHOW === "b" && SLIDE ? "off" : "now"} initialSlide={SHOW === "b" && SLIDE ? SLIDE : 1} register={registerB} />
             </div>
           ) : null}
         </div>,

@@ -107,6 +107,7 @@ export interface MessageRowActions {
   /** Takes a PROVEN-failed injection's words back to the composer's draft. */
   onEdit?: (id: string) => void;
   onCheck?: (entry: OutboxEntry) => void;
+  onInterruptQueue?: () => Promise<void>;
   /** Replay the ADMITTED operation from the journal's own recorded request. */
   onRetryOperation?: (entry: OutboxEntry) => void;
   /** End the admitted operation: the operator decides it must not arrive. */
@@ -177,12 +178,12 @@ export function ConversationMessageRow({
       aria-expanded={open}
       title={row.transport}
       onClick={() => setOpen((was) => !was)}
-      className={affordanceClass(coarse)}
+      className={row.uncertain ? `mt-1 text-caption text-warning ${ROW_ACTION}` : affordanceClass(coarse)}
     >
-      <Loader2
+      {row.uncertain ? t("composer.deliveryCheckEnded") : <Loader2
         className={`${coarse ? "h-4 w-4" : "h-3 w-3"} animate-spin motion-reduce:animate-none`}
         aria-hidden
-      />
+      />}
       {/* The row's ONE accessible status, and it does not change while the
           transport does: a reader is told the message is in and waiting for
           confirmation, once, instead of following the queue's bookkeeping. */}
@@ -381,9 +382,10 @@ export function ConversationMessageRow({
           {t(entry!.files ? "composer.attachmentsCount" : "composer.imagesCount", { count: attachments })}
         </span>
       ) : null}
-      action={action}
-      below={below || detail ? (
+      action={row?.uncertain ? undefined : action}
+      below={below || detail || row?.uncertain ? (
         <>
+          {row?.uncertain ? action : null}
           {below}
           {detail}
         </>
@@ -525,6 +527,7 @@ export function useOutboxRowActions(cardId: string, entries: readonly OutboxEntr
   const recovery = useMessageRowRecovery(cardId);
   return {
     sendBlockedReason,
+    onInterruptQueue: recovery?.interruptQueue,
     onCancel: (id) => cancelOutbox(cardId, id),
     onRetry: (id) => { if (!sendBlockedReason) retryOutbox(cardId, id); },
     /* The row goes and its words come back, appended to whatever the operator

@@ -1,0 +1,94 @@
+name: Browser drivers
+
+# The Chrome evidence drivers on a hosted runner, by dispatch only. Their
+# cases frame every state in both languages and themes and take most of an
+# hour per driver, with single cases of several minutes, so no pull request
+# or required check starts them: they would hold shared runners that the
+# required jobs queue behind. Run one driver against a branch, optionally
+# narrowed to the cases a change touches:
+#
+#   gh workflow run browser-drivers.yml --ref <branch> \
+#     -f driver=src/components/kanban/kanbanBoard.browser.test.tsx -f tests='<name pattern>'
+#
+# The base is the branch's merge base with main, which the conversation
+# driver's paired parser cases read. Paired composer timings need a base bundle
+# that only a local measurement supplies, so a hosted run checks the isolation
+# smoke cell instead.
+
+on:
+  workflow_dispatch:
+    inputs:
+      driver:
+        description: Driver to run
+        type: choice
+        options:
+          - src/components/kanban/kanbanBoard.browser.test.tsx
+          - src/components/conversation/conversationWindow.browser.test.tsx
+          - src/components/mobile/issue1671Evidence.browser.test.tsx
+      tests:
+        description: Optional test name pattern (bun test -t)
+        type: string
+        default: ""
+      budget_minutes:
+        description: Owned run budget in minutes, below the job's 180-minute limit
+        type: string
+        default: "170"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.driver }}
+  cancel-in-progress: true
+
+jobs:
+  browser-driver:
+    name: browser-driver (${{ inputs.driver }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch the merge base with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          merge_base="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...${head}?per_page=1" --jq .merge_base_commit.sha)"
+          [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$merge_base" != "$head" ]]; then
+            git fetch --no-tags --depth=1 origin "$merge_base"
+          fi
+          printf 'DRIVER_HEAD=%s\nDRIVER_BASE=%s\n' "$head" "$merge_base" >> "$GITHUB_ENV"
+
+      - name: Resolve the image's Bun pin
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pins < <(grep -oE 'npm install -g bun@[0-9]+\.[0-9]+\.[0-9]+' Dockerfile | sed 's/.*bun@//' | sort -u)
+          test "${#pins[@]}" -eq 1
+          printf 'version=%s\n' "${pins[0]}" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pin.outputs.version }}
+      - name: Install dependencies
+        run: node scripts/ci-install.mjs
+
+      - name: Run the browser driver
+        env:
+          DRIVER: ${{ inputs.driver }}
+          TESTS: ${{ inputs.tests }}
+          BUDGET: ${{ inputs.budget_minutes }}
+          LLV_GATE_RUNNER: "off"
+          DELEGATUS_AGENT_CPU: "off"
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=("$DRIVER_HEAD" "$DRIVER_BASE" --browser "$DRIVER" --budget-minutes "$BUDGET")
+          if [[ -n "$TESTS" ]]; then args+=(--tests "$TESTS"); fi
+          bun scripts/ci-pr-tests.ts "${args[@]}"
