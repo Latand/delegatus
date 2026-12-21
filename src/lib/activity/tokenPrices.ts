@@ -1,3 +1,4 @@
+import { CLAUDE_ALIAS_RELEASES, type ClaudeLaunchModel } from "@/lib/agent/models";
 import usageEstimates from "./usageEstimates.json";
 import { addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
 
@@ -47,8 +48,13 @@ export function priceTier(tier: string | null | undefined): PriceTier | null {
   }
 }
 
-/** A dated snapshot id (`claude-haiku-4-5-20251001`) prices as its model. */
-export const modelKey = (model: string) => model.trim().toLowerCase().replace(/-\d{8}$/, "");
+/** Only exact launch aliases and dated snapshots resolve to a release.
+ * An unfamiliar version must never inherit its family's current rate. */
+export function modelKey(model: string): string {
+  const id = model.trim().toLowerCase();
+  if (Object.hasOwn(CLAUDE_ALIAS_RELEASES, id)) return CLAUDE_ALIAS_RELEASES[id as ClaudeLaunchModel];
+  return id.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
+}
 
 const TIMELINES = new Map<string, Array<(typeof usageEstimates.prices)[number]>>();
 for (const row of usageEstimates.prices) {

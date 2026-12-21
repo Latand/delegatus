@@ -340,6 +340,26 @@ test("service text never carries a pending enrolment code into a read output or 
   } finally { await server.close(); }
 });
 
+for (const [label, reason, expected] of [
+  ["a reason", { reason_code: "target_is_admin", reason_text: "Bad Request: user is an administrator of the chat" },
+    { reason_code: "target_is_admin", reason_text: "Bad Request: user is an administrator of the chat" }],
+  ["no reason", {}, {}],
+  ["a malformed reason", { reason_code: "Not A Code", reason_text: 7 }, {}],
+] as const) test(`a failed action with ${label} reaches the model with exactly the reason the service sent`, async () => {
+  const { loop, server } = await actionLoopCase((_req, body) => {
+    const call = body as ReturnType<typeof callBody>;
+    return { body: { ...x1Results.action_ok, call_id: call.call_id, status: "error", output: "Action not performed.", ...reason } };
+  });
+  try {
+    await loop.runCalls([actionCall()], 1);
+    const result = loop.results[0]!;
+    expect(result).toMatchObject({ effect: "action", status: "error", output: "Action not performed." });
+    // Nothing is invented: without a reason from the service the model reads none.
+    expect({ reason_code: result.reason_code, reason_text: result.reason_text })
+      .toEqual({ reason_code: undefined, reason_text: undefined, ...expected });
+  } finally { await server.close(); }
+});
+
 test("an action over the cumulative output budget keeps status and code", async () => {
   const { loop, server } = await actionLoopCase((_req, body) => {
     const call = body as ReturnType<typeof callBody>;

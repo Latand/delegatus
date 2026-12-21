@@ -63,7 +63,7 @@ export function migrateUsage(db: Database): void {
       tokens INTEGER NOT NULL, unpriced_tokens INTEGER NOT NULL, weight REAL NOT NULL, rated_weight REAL NOT NULL,
       weekly_pp REAL, window_start INTEGER, window_pp REAL, session_start INTEGER, session_pp REAL,
       first_hour INTEGER NOT NULL, last_hour INTEGER NOT NULL, floor TEXT, computed_at INTEGER NOT NULL,
-      api_usd REAL, api_priced_tokens INTEGER NOT NULL DEFAULT 0, unpriced_models TEXT NOT NULL DEFAULT '[]',
+      model_totals TEXT NOT NULL DEFAULT '[]', api_usd REAL, api_priced_tokens INTEGER NOT NULL DEFAULT 0, unpriced_models TEXT NOT NULL DEFAULT '[]',
       api_expired_usd REAL, api_expired_priced_tokens INTEGER NOT NULL DEFAULT 0, api_history_missing INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(task, account)) WITHOUT ROWID`,
     "CREATE INDEX IF NOT EXISTS task_limit_spend_account ON task_limit_spend(account, task)",
@@ -103,6 +103,7 @@ export function migrateUsage(db: Database): void {
   if (!spendCols.has("estimate_version")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN estimate_version TEXT NOT NULL DEFAULT ''");
   if (!spendCols.has("estimate_cursor")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN estimate_cursor TEXT");
   const taskSpendCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(task_limit_spend)").all().map(r => r.name));
+  if (!taskSpendCols.has("model_totals")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN model_totals TEXT NOT NULL DEFAULT '[]'");
   if (!taskSpendCols.has("api_usd")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_usd REAL");
   if (!taskSpendCols.has("api_priced_tokens")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_priced_tokens INTEGER NOT NULL DEFAULT 0");
   if (!taskSpendCols.has("unpriced_models")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN unpriced_models TEXT NOT NULL DEFAULT '[]'");
