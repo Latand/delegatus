@@ -155,7 +155,7 @@ test("the pre-push hook takes owner evidence from the launcher and ignores check
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: address, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: address,
   } });
   writeFileSync(path.join(f.dir, ".env"), `LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding}'\n`);
-  const run = (owner?: string) => spawnSync("bash", [".githooks/pre-push"], { cwd: f.dir, encoding: "utf8", env: {
+  const run = (owner?: string, wrapper: string[] = []) => spawnSync("bash", [...wrapper, ".githooks/pre-push"], { cwd: f.dir, encoding: "utf8", env: {
     ...f.env, LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: owner,
     LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
     ...scanner,
@@ -166,7 +166,14 @@ test("the pre-push hook takes owner evidence from the launcher and ignores check
   const launcher = run(binding);
   expect(launcher.status, launcher.stdout + launcher.stderr).toBe(0);
   expect(launcher.stdout + launcher.stderr).toContain("PRIVACY GATE: PASS");
-}, 60_000);
+  // The slot wrapper starts Bun in the checkout before it reaches the hook.
+  const wrapper = ["scripts/gate-slot.sh", "bash"];
+  const wrapped = run(undefined, wrapper);
+  expect(wrapped.status).toBe(1);
+  expect(wrapped.stdout + wrapped.stderr).toContain("author identity contains known_value");
+  const wrappedLauncher = run(binding, wrapper);
+  expect(wrappedLauncher.status, wrappedLauncher.stdout + wrappedLauncher.stderr).toBe(0);
+}, 120_000);
 
 test.skipIf(process.platform !== "linux")("legacy publication preparation uses the publisher's owner evidence and issues a usable receipt", () => {
   const f = hookFixture();
@@ -429,7 +436,7 @@ test("the admitted hook credits its caller's completed admission instead of the 
 });
 
 test("shared gate cache and hook fixture changes select every verification consumer", () => {
-  const tests = ["scripts/local-gate.runtime.test.ts", "scripts/local-gate.execution.test.ts", "scripts/local-gate.groups.test.ts", "scripts/local-gate.invalidation.test.ts", "scripts/local-gate.test.ts", "scripts/local-gate.hooks.test.ts", "scripts/local-gate.git.test.ts", "scripts/local-gate.lint.test.ts", "scripts/local-gate.native.test.ts", "scripts/local-gate.binding.test.ts", "scripts/local-gate.publication.test.ts", "scripts/local-gate.transport.native.test.ts", "scripts/local-gate.transport.budget.test.ts", "scripts/local-gate.transport.custody.test.ts", "scripts/local-gate.receipts.test.ts", "scripts/local-gate-tests.test.ts", "scripts/eslint-changes.test.ts", "scripts/gate-cache.test.ts"];
+  const tests = ["scripts/local-gate.runtime.test.ts", "scripts/local-gate.execution.test.ts", "scripts/local-gate.groups.test.ts", "scripts/local-gate.invalidation.test.ts", "scripts/local-gate.test.ts", "scripts/local-gate.hooks.test.ts", "scripts/local-gate.git.test.ts", "scripts/local-gate.lint.test.ts", "scripts/local-gate.lint.merge.test.ts", "scripts/local-gate.native.test.ts", "scripts/local-gate.native.cold.test.ts", "scripts/local-gate.binding.test.ts", "scripts/local-gate.binding.operation.test.ts", "scripts/local-gate.publication.test.ts", "scripts/local-gate.transport.native.test.ts", "scripts/local-gate.transport.budget.test.ts", "scripts/local-gate.transport.custody.test.ts", "scripts/local-gate.receipts.test.ts", "scripts/local-gate-tests.test.ts", "scripts/eslint-changes.test.ts", "scripts/gate-cache.test.ts"];
   for (const file of ["scripts/gate-cache.ts", "scripts/local-gate.fixture.ts", "scripts/gateTest.fixture.ts", "scripts/publicationHook.fixture.ts"]) {
     const steps = plan("pre-push", [file], context({ existing: new Set([file]), tests }));
     expect(steps.find(step => step.name === "touched tests")?.command.slice(4)).toEqual(tests.map(test => `./${test}`));

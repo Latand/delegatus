@@ -9,7 +9,9 @@ done
 for name in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$name"; done
 if [[ -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   /usr/local/bin/bun-container scripts/prepare-stage-dependencies.ts
-  exec /usr/local/bin/bun-container scripts/local-gate.ts pre-commit
+  BUN_OPTIONS="${BUN_OPTIONS:+$BUN_OPTIONS }--no-env-file" exec /usr/local/bin/bun-container scripts/local-gate.ts pre-commit
 fi
 bun scripts/prepare-stage-dependencies.ts
-exec bun scripts/local-gate.ts pre-commit
+# A routed lint step scans the lane's commits before it sends them, with the
+# launcher's owner evidence and never the checkout's dotenv.
+BUN_OPTIONS="${BUN_OPTIONS:+$BUN_OPTIONS }--no-env-file" exec bun scripts/local-gate.ts pre-commit

@@ -36,7 +36,12 @@ test("every launch alias is priced as the release the installed CLI runs for it"
   /* Claude Code 2.1.321 resolves `fable` to Fable 5.2; 2.1.318 resolved it to Fable 5.1, which keeps its own higher rates. */
   expect(tokenRate(CLAUDE_ALIAS_RELEASES.fable, "standard")?.input).toBe(8);
   expect(tokenRate("claude-fable-5-1", "standard")?.input).toBe(10);
-  for (const release of Object.values(CLAUDE_ALIAS_RELEASES)) expect(tokenRate(release, "standard")).not.toBeNull();
+  for (const [alias, release] of Object.entries(CLAUDE_ALIAS_RELEASES)) {
+    const rate = tokenRate(release, "standard", "2026-12-20");
+    expect(rate).not.toBeNull();
+    expect(tokenRate(alias, "standard", "2026-12-20")).toEqual(rate);
+  }
+  expect(tokenRate("claude-opus-99", "standard")).toBeNull();
 });
 
 test("reasoning is part of output and never priced twice", () => {
@@ -74,6 +79,31 @@ test("dated snapshot ids price as their model; unknown and synthetic models read
   expect(tokenCost("claude-haiku-4-5-20251001", "standard", million({ input: 1e6 }))).toBe(1);
   expect(tokenCost("unknown", "standard", million({ input: 1e6 }))).toBeNull();
   expect(tokenCost("fixture-model", "standard", million({ input: 1e6 }))).toBeNull();
+});
+
+test("December API rates cover Codex releases, including both cache write durations", () => {
+  const day = "2026-12-20";
+  const counts = million({ input: 1e6, cacheRead: 1e6, cacheWrite: 2e6, cacheWrite1h: 1e6, output: 1e6 });
+  for (const [model, input, cacheRead, output, cacheWrite, cacheWrite1h] of [
+    ["gpt-6.3-astra", 8, 0.4, 40, 10, 20],
+    ["gpt-6.1-terra", 1, 0.05, 5, 1.25, 2.5],
+    ["gpt-6-astra", 10, 1, 50, 12.5, 25],
+    ["gpt-6-sol", 2, 0.2, 10, 2.5, 5],
+    ["gpt-6-luna", 0.1, 0.01, 0.5, 0.125, 0.25],
+    ["gpt-5.6-sol", 5, 0.5, 30, 6.25, 12.5],
+    ["gpt-5.6-terra", 2, 0.2, 12, 2.5, 5],
+    ["gpt-5.6-luna", 0.2, 0.02, 1.2, 0.25, 0.5],
+  ] as const) {
+    expect(tokenRate(model, "default", day)).toEqual({ input, cacheRead, output, cacheWrite, cacheWrite1h });
+    const usd = input + cacheRead + output + cacheWrite + cacheWrite1h;
+    expect(tokenCost(model, "priority", counts, day)).toBeCloseTo(2 * usd, 9);
+    if (model !== "gpt-6.3-astra") expect(tokenCost(model, "flex", counts, day)).toBeCloseTo(usd / 2, 9);
+  }
+  expect(tokenCost("gpt-6-astra", "ultrafast", counts, day)).toBe(591);
+  expect(tokenRate("gpt-6.3-astra", "standard", "2026-12-19")).toBeNull();
+  expect(tokenRate("gpt-5.6-sol", "standard", "2026-12-19")?.input).toBe(4);
+  expect(tokenRate("gpt-6.3-astra-2026-12-20", "fast", day)?.input).toBe(16);
+  for (const tier of ["flex", "ultrafast"]) expect(tokenCost("gpt-6.3-astra", tier, counts, day)).toBeNull();
 });
 
 test("Codex cache writes and Flex Terra have their published API equivalents; expired promotions use no rate", () => {

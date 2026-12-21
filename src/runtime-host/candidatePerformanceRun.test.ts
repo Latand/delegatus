@@ -65,7 +65,22 @@ test.skipIf(process.env.LLV_CANDIDATE_PERFORMANCE_FULL !== "1")("the candidate g
 }, 600_000);
 
 test("an induced slow candidate is refused and keeps duration observations as warnings", async () => {
-  const { code, report } = await runGate(["--scale", "0.1", "--induce-slow-ms", "600"]);
+  const { code, report, stdout } = await runGate(
+    ["--scale", "0.1", "--induce-slow-ms", "600"], { LLV_CANDIDATE_PERFORMANCE_PROGRESS: "1" },
+  );
+  const lines = stdout.split("\n");
+  const census = lines.indexOf("[candidate performance] phase pre-upgrade delivery census");
+  const startup = lines.indexOf("[candidate performance] phase start runtime host");
+  expect(census).toBeGreaterThan(0);
+  expect(startup).toBeGreaterThan(census);
+  const prefix = "[candidate performance] partial load ";
+  const checkpoint = lines[census + 1]!;
+  expect(checkpoint).toStartWith(prefix);
+  const load = JSON.parse(checkpoint.slice(prefix.length)) as { partial: boolean; samples: number };
+  expect(load.partial).toBe(true);
+  expect(report.load).toBeDefined();
+  expect(report.load).not.toHaveProperty("partial");
+  expect(report.load!.samples).toBeGreaterThan(load.samples);
   expect(code).toBe(1);
   expect(report.ok).toBe(false);
   expect(report.inducedDelayMs).toBe(600);
@@ -147,8 +162,8 @@ test("a live worker killed after the hand-over is refused", async () => {
   expectEvidenceIntact(report);
 }, 400_000);
 
-/* The reviewer's reproduction of a stalled runtime host: calls on reused
-   connections go unanswered through warm operation. The client's own
+/* The reviewer's reproduction of a stalled runtime host: an attributable
+   production-client call goes unanswered through warm operation. The client's own
    deadlines time them out, and the gate counts each one. The host-command
    adapter reads the verdict and the coordinator retires the candidate while
    the serving release keeps serving. */
@@ -161,6 +176,7 @@ test("a runtime host that stops answering is refused through the adapter and the
   expect(measured.runtimeRpc.timeouts).toBeGreaterThan(0);
   expect(measured.runtimeTimeouts).toBe(measured.runtimeRpc.timeouts);
   expect(measured.runtimeRpc.hostAlive).toBe(true);
+  expect(measured.runtimeRpc.requests).toBeGreaterThan(0);
   const timeouts = `${measured.runtimeTimeouts} runtime timeout(s)`;
   expect(report.breaches).toContain(timeouts);
   expectEvidenceIntact(report);

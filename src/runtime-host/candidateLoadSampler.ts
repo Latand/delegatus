@@ -76,7 +76,7 @@ async function systemPageBytes(): Promise<number> {
   return 4_096;
 }
 
-export async function startCandidateLoadSampler(ports?: LoadPorts): Promise<() => CandidateLoadSummary> {
+export async function startCandidateLoadSampler(ports?: LoadPorts): Promise<(mode?: "checkpoint") => CandidateLoadSummary> {
   const source = ports ?? { read: file => readFileSync(file, "utf8"), now: () => performance.now(), pageBytes: await systemPageBytes() };
   let samples = 0;
   let incomplete = false;
@@ -97,8 +97,9 @@ export async function startCandidateLoadSampler(ports?: LoadPorts): Promise<() =
   const start = sample();
   const timer = setInterval(sample, 1_000);
   timer.unref();
-  return () => {
-    clearInterval(timer);
+  return mode => {
+    // A checkpoint keeps the sampler running until the final reading.
+    if (mode !== "checkpoint") clearInterval(timer);
     const end = sample();
     const durationMs = Math.max(0, end.at - start.at);
     const usec = delta(end.containerUsec, start.containerUsec);

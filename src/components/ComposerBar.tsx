@@ -9,6 +9,7 @@ import type { LucideIcon } from "lucide-react";
 import { useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
+import { composeLiveField } from "@/lib/composerLiveOverlay";
 import { useLocale } from "@/lib/i18n";
 import { watchTypingLatency } from "@/lib/typingLatencyBeacon";
 import type { UseComposerReturn } from "@/hooks/useComposer";
@@ -30,13 +31,15 @@ import { Z } from "@/components/layers";
  * the field remounts — which it does whenever the bar moves between the card and
  * the floating PiP document. Realtime dictation overlays its in-flight
  * transcript on the draft here, and the grow-and-pin measurement runs beside
- * the text it measures.
+ * the text it measures. The draft before that transcript stays editable
+ * (`setFieldText` maps the edited value back to the draft).
  */
 function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "defaultValue" | "ref"> & { composer: UseComposerReturn }) {
   const { subscribeText, getText, attachInput, autosize, dictation } = composer;
   const draft = useSyncExternalStore(subscribeText, getText, getText);
-  const value = dictation.liveText ? (draft ? draft.trimEnd() + " " : "") + dictation.liveText : draft;
+  const value = composeLiveField(draft, dictation.liveText);
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
+  const liveShown = useRef(false);
   const focusWatch = useRef<{ document: Document; stop: () => void } | null>(null);
   const attach = useCallback((el: HTMLTextAreaElement | null) => {
     fieldRef.current = el;
@@ -53,8 +56,17 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
   // History, restored drafts and dictation still synchronize before paint.
   useLayoutEffect(() => {
     const el = fieldRef.current;
-    if (el && el.value !== value) el.value = value;
-  }, [value, autosize.field]);
+    const live = Boolean(dictation.liveText) || liveShown.current;
+    liveShown.current = Boolean(dictation.liveText);
+    if (!el || el.value === value) return;
+    // Unfinished dictated words change while the operator may be editing the
+    // draft in front of them: a caret inside the text both values share stays put.
+    const keep = live && el.ownerDocument.activeElement === el
+      && Math.max(el.selectionStart, el.selectionEnd) <= sharedPrefix(el.value, value)
+      ? [el.selectionStart, el.selectionEnd] as const : null;
+    el.value = value;
+    if (keep) el.setSelectionRange(keep[0], keep[1]);
+  }, [value, dictation.liveText, autosize.field]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
     const view = el?.ownerDocument.defaultView;
@@ -67,6 +79,11 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
   }, [autosize.field]);
   useAutosizePinned(fieldRef, value, autosize);
   return <textarea ref={attach} data-composer-field="" {...props} />;
+}
+function sharedPrefix(a: string, b: string): number {
+  let at = 0;
+  while (at < a.length && at < b.length && a[at] === b[at]) at++;
+  return at;
 }
 
 export interface SendMenuAction {
@@ -196,6 +213,7 @@ export interface ComposerBarProps {
       The reason also renders as inline status text (issue #499): a phone has
       no hover, so a tooltip-only explanation leaves the blocked action mute. */
   sendDisabledReason?: string;
+  sendBlockOnMessage?: boolean;
   /** Recovery route for a blocked Send (issue #499): rendered as a Re-check
       action beside the inline reason (e.g. force a runtime snapshot refresh
       while the host is unresolved/offline). */
@@ -401,6 +419,7 @@ export function ComposerBar({
   imageDisabled = false,
   imageDisabledReason,
   sendDisabledReason,
+  sendBlockOnMessage,
   onSendBlockedRecover,
   sendBlockedRecoverLabel,
   sendPayloadAvailable = false,
@@ -425,6 +444,7 @@ export function ComposerBar({
     inputRef,
     dictation,
     setText,
+    setFieldText,
     attachments,
     voiceSending,
     insertSpoken,
@@ -774,7 +794,7 @@ export function ComposerBar({
      and the row below it is scrolled to inside the panel rather than shown
      cut across its controls. Decided from the region's own height, which the
      floors do not change while the region is squeezed, so it does not flip. */
-  const lineBelowField = Boolean(status);
+  const lineBelowField = Boolean(status) || Boolean(dictation.stored);
   const controlsFloorWanted = receiptsListHoldsRoom && !isMobile && lineBelowField;
   const [queueControlsWhole, setQueueControlsWhole] = useState(false);
   const hasQueuePanel = Boolean(queuePanel);
@@ -909,10 +929,19 @@ export function ComposerBar({
             /* Native spelling can block Chromium's renderer on pasted transcripts. */
             spellCheck={false}
             rows={1}
-            readOnly={Boolean(dictation.liveText)}
             onChange={(event) => {
+              const field = event.target;
+              /* While dictation overlays its unfinished words, an edit of the
+                 draft in front of them is kept and an edit of the words
+                 themselves is undone, with the caret back at the draft's end. */
+              if (!setFieldText(field.value)) {
+                const shown = composeLiveField(composer.textRef.current, dictation.liveText);
+                const end = shown.length - dictation.liveText.length;
+                field.value = shown;
+                field.setSelectionRange(end, end);
+                return;
+              }
               setHistoryIndex(-1);
-              setText(event.target.value);
             }}
             /* Focusing the composer often precedes a dictation; minting the live
                token here hides its round-trip from the eventual mic press. */
@@ -1067,7 +1096,7 @@ export function ComposerBar({
       {/* A blocked Send explains itself inline (issue #499): the tooltip is
           unreachable on a phone, so the reason renders as visible status text
           with the caller's recovery route beside it. */}
-      {sendBlocked ? (
+      {sendBlocked && !sendBlockOnMessage ? (
         <span
           data-testid="composer-send-blocked"
           role="status"
@@ -1114,6 +1143,40 @@ export function ComposerBar({
           className={`block max-h-24 shrink-0 overflow-y-auto whitespace-pre-line break-words text-caption font-semibold ${status.kind === "ok" ? "text-success" : status.kind === "info" ? "text-warning" : "text-danger"}`}
         >
           {status.text}
+        </span>
+      ) : null}
+      {/* A recording no transcription accounted for: its audio is kept in this
+          browser, the notice says exactly what is kept, and the retry is here. */}
+      {dictation.stored ? (
+        <span
+          data-testid="dictation-stored"
+          role="status"
+          aria-live="assertive"
+          className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption font-semibold text-danger"
+        >
+          <span className="min-w-0">{dictation.stored.message}</span>
+          <span className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              data-dictation-retry
+              disabled={dictation.retrying}
+              onClick={() => void dictation.retryStored()}
+              className={`inline-flex ${isMobile ? "min-h-11" : "min-h-8"} shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`}
+            >
+              {dictation.retrying ? <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
+              {dictation.retrying ? t("dictation.retrying") : t("dictation.retry")}
+            </button>
+            <button
+              type="button"
+              aria-label={t("dictation.discardStored")}
+              title={t("dictation.discardStored")}
+              disabled={dictation.retrying}
+              onClick={dictation.dismissStored}
+              className={`inline-flex ${isMobile ? "h-11 w-11" : "h-8 w-8"} shrink-0 items-center justify-center rounded-control text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          </span>
         </span>
       ) : null}
       {imageDisabled && imageDisabledReason ? (

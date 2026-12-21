@@ -14,9 +14,9 @@ async function fixture() {
   let now = cloneMethodsNow, calls = 0, descriptors = 0, held: Promise<void> | undefined;
   let entered!: () => void;
   const rightsStarted = new Promise<void>(resolve => { entered = resolve; });
-  let rights: unknown = cloneMethodRights(), features = ["clone_send_methods"], api: string | undefined;
+  let rights: unknown = cloneMethodRights(), features = ["clone_send_methods"], api: string | undefined, descriptorStatus = 200;
   const server = await startTestRelay(async req => {
-    if (req.url === "/.well-known/delegatus-relay.json") { descriptors++; return { body: { ...cloneMethodDescriptor(server.origin), features,
+    if (req.url === "/.well-known/delegatus-relay.json") { descriptors++; return { status: descriptorStatus, body: { ...cloneMethodDescriptor(server.origin), features,
       ...(!features.includes("clone_send_methods") ? { limits: undefined } : {}), ...(api ? { api_base: api } : {}) } }; }
     calls++; entered(); await held;
     expect(req.url).toMatch(/\/chats\?include=rights&limit=25/);
@@ -27,7 +27,8 @@ async function fixture() {
   const directory = new CloneCapabilitiesDirectory(file, () => [relay], () => now);
   return { root, directory, relay, file, rightsStarted, origin: server.origin, now: () => now, calls: () => calls, descriptors: () => descriptors,
     advance: (ms: number) => { now += ms; }, rights: (value: unknown) => { rights = value; }, features: (value: string[]) => { features = value; },
-    api: (value: string) => { api = value; }, hold: (value: Promise<void>) => { held = value; } };
+    api: (value: string) => { api = value; }, hold: (value: Promise<void>) => { held = value; },
+    descriptorStatus: (value: number) => { descriptorStatus = value; } };
 }
 const chat = "-1000000000101";
 test("rights expire independently of coverage; failed or absent rights never confer file permission", async () => {
@@ -61,6 +62,26 @@ test("a descriptor that omits file methods is recorded as verified absence", asy
   expect(f.directory.peek(f.relay, "fixture-clone", chat)).toBeNull();
   expect(f.directory.descriptorHasNoFileMethods(f.relay)).toBe(true);
   expect(f.descriptors()).toBe(1); expect(f.calls()).toBe(0);
+});
+test("a failed owner descriptor refresh shares one attempt and rich capability recovers after expiry", async () => {
+  const f = await fixture();
+  const target = "fixture-clone";
+  const refresh = () => f.directory.refresh(f.relay, target, { descriptorOnly: true });
+  await refresh();
+  expect(f.directory.peek(f.relay, target, f.relay.owner.id)?.limits.methods).toContain("sendRichMessage");
+  f.advance(60_000);
+  f.descriptorStatus(503);
+  await Promise.all([refresh(), refresh()]);
+  expect(f.directory.peek(f.relay, target, f.relay.owner.id)).toBeNull();
+  expect(f.descriptors()).toBe(2);
+  f.descriptorStatus(200);
+  await refresh();
+  expect(f.descriptors()).toBe(2);
+  f.advance(60_000);
+  await refresh();
+  expect(f.directory.peek(f.relay, target, f.relay.owner.id)?.limits.methods).toContain("sendRichMessage");
+  expect(f.descriptors()).toBe(3);
+  expect(f.calls()).toBe(0);
 });
 test("background publication evidence leaves file capabilities alone and rejects an older descriptor after withdrawal", async () => {
   const f = await fixture();

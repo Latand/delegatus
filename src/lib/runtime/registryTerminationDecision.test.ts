@@ -7,6 +7,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { AgentRegistry, type StructuredHostClaimDecision, type StructuredTerminationDecisionContext } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { stopTerminalStructuredOrphan } from "./registry";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 const ref = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
 const fixture = path.join(import.meta.dir, "fixtures/claudeSuccession.ts");
@@ -84,7 +85,7 @@ for (const [caller, recordedCaller] of [["adoption", "claude-adoption"], ["demot
     expect(processIdentityStatus(s.child)).toBe("alive");
     expect(JSON.parse(fs.readFileSync(path.join(s.directory, "runtime-host.sock.lock"), "utf8")).acquisitionId)
       .toBe("00000000-0000-0000-0000-000000000002");
-    process.kill(s.native.pid, "SIGKILL");
+    signalFixtureIdentity(s.native, "SIGKILL");
     await until(() => processIdentityStatus(s.native) === "dead");
     fs.writeFileSync(path.join(s.directory, "recover-successor"), "recover");
     expect(await settled(successor), await error).toBe(0);
@@ -148,7 +149,7 @@ test("planned succession preserves the job and delivers its result once", async 
 test("a descendant of a proven-dead Claude host is still stopped with its refusal recorded", async () => scenario(async s => {
   fs.writeFileSync(path.join(s.directory, "exit-owner"), "exit");
   await settled(s.owner);
-  process.kill(s.native.pid, "SIGKILL");
+  signalFixtureIdentity(s.native, "SIGKILL");
   await until(() => processIdentityStatus(s.native) === "dead");
   s.registry.recordStructuredTerminationSurvivors(key, s.native, [s.child]);
   const decision: StructuredHostClaimDecision = { refusal: null };
@@ -179,7 +180,7 @@ test("malformed persisted row values produce a bounded decision and complete ado
   expect(processIdentityStatus(s.native)).toBe("alive");
   expect(processIdentityStatus(s.child)).toBe("alive");
   expect(s.registry.recordStructuredTerminationSurvivors(key, s.native, [s.child])).toBe(true);
-  process.kill(s.native.pid, "SIGKILL");
+  signalFixtureIdentity(s.native, "SIGKILL");
   await until(() => processIdentityStatus(s.native) === "dead");
   expect(processIdentityStatus(s.child)).toBe("alive");
   const filename = path.join(s.directory, "registry.json");

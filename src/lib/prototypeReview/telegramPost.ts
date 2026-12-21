@@ -16,6 +16,9 @@ import crypto from "node:crypto";
 import sharp from "sharp";
 import { taskFeedSource } from "@/lib/tasks/store";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
+import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
+import { isTelegramBotError } from "@/lib/telegram/bot/http";
+import { isTelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { prototypeRoot, storedMediaPath, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
@@ -23,7 +26,7 @@ import { withFileTransaction } from "@/lib/state/fileTransaction";
 import type { OwnerDestinationFailure } from "@/lib/externalRelay/ownerDestination";
 import type { CloneSendLimits } from "@/lib/externalRelay/cloneMethods";
 import type { PrototypeTelegramPost } from "./types";
-import { readSelf } from "@/lib/links/self";
+import { backgroundPublicOrigin } from "@/lib/links/self";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { prototypeCopyLine, prototypeReference } from "./telegramAnswer";
 import type { PrototypeFrame, PrototypeReviewRound } from "./types";
@@ -34,7 +37,9 @@ const attribute = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 export interface PrototypeSlide { id: string; variantNumber: number; caption: string; blob: Blob }
 
 export function prototypeTelegramLink(round: PrototypeReviewRound): string {
-  const url = new URL(readSelf()?.publicUrl ?? `http://localhost:${publicEntry().port}`);
+  // Telegram opens it on the owner's phone: the public origin when one is
+  // configured or saved; a local install keeps its own entry.
+  const url = new URL(backgroundPublicOrigin() ?? `http://localhost:${publicEntry().port}`);
   if (round.taskId) url.searchParams.set("prototypeTask", round.taskId);
   url.searchParams.set("prototypeReview", round.id);
   url.searchParams.set("project", round.project);
@@ -279,10 +284,17 @@ function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[]
   const reference = prototypeReference(round);
   const link = prototypeTelegramLink(round);
   const reply = "Дайте текстову відповідь на це повідомлення або надішліть відповідь із форми.";
-  const frames = slides.map(slide => `![](tg://photo?id=${slide.id} ${JSON.stringify(shorten(slide.caption.replace(/[\r\n]/g, " "), 300))})`);
-  return { markdown: [`# ${inline(title)}`, reference, "", "<tg-slideshow>", ...frames, "</tg-slideshow>", "", reply,
-    ...(part === parts ? [`[Повне рев’ю у Delegatus](<${link}>)`] : [])].join("\n"),
-    plainText: [title, reference, reply, ...slides.map(slide => slide.caption), ...(part === parts ? [link] : [])].join("\n"),
+  const markdown = [`# ${inline(title)}\n${reference}`];
+  const plain = [`${title}\n${reference}`];
+  for (const number of new Set(slides.map(slide => slide.variantNumber))) {
+    const group = slides.filter(slide => slide.variantNumber === number);
+    const frames = group.map(slide => `![](tg://photo?id=${slide.id} ${JSON.stringify(shorten(slide.caption.replace(/[\r\n]/g, " "), 300))})`);
+    markdown.push(["<tg-slideshow>", ...frames, "</tg-slideshow>"].join("\n"));
+    plain.push(group.map(slide => slide.caption).join("\n"));
+  }
+  markdown.push([reply, ...(part === parts ? [`[Повне рев’ю у Delegatus](<${link}>)`] : [])].join("\n"));
+  plain.push([reply, ...(part === parts ? [link] : [])].join("\n"));
+  return { markdown: markdown.join("\n\n---\n\n"), plainText: plain.join("\n\n────────\n\n"),
     images: slides.map(({ id, blob }) => ({ id, blob })) };
 }
 
@@ -291,14 +303,19 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
   const reference = prototypeReference(round);
   const lines = [`# 🧪 ${inline(title)}`, reference, `<p>Проєкт: <b>${escapeText(projectName)}</b></p>`, "",
     ...(taskTitle ? [`${inline(taskTitle)}`, ""] : [])];
-  const plain = [`🧪 ${title}`, reference, `Проєкт: ${projectName}`, "", ...(taskTitle ? [taskTitle, ""] : []), ""];
+  const plain = [`🧪 ${title}`, reference, `Проєкт: ${projectName}`, "", ...(taskTitle ? [taskTitle, ""] : [])];
   if (sample) {
     const notice = "Це зразок нового повідомлення для перегляду на телефоні.";
     lines.push(notice, "");
     plain.push(notice, "");
   }
+  const divide = () => {
+    lines.push("---", "");
+    plain.push("────────", "");
+  };
   const questions = round.questions ?? [];
   for (const [i, question] of questions.entries()) {
+    divide();
     const heading = `Питання ${i + 1}/${questions.length} · ${question.text.replace(/\s+/g, " ")}${question.multiple ? " (можна кілька)" : ""}`;
     const options = question.options.map((option, j) => `${String.fromCharCode(97 + j)}) ${shortenHashesInText(option.label).replace(/\s+/g, " ")}${option.recommended ? " ✅" : ""}`);
     if (question.other) options.push("+ Інше — у коментарі");
@@ -311,6 +328,7 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
   }
   const variants = [...round.variants].sort((a, b) => a.number - b.number);
   for (const variant of variants) {
+    divide();
     lines.push(`**${variant.number} · ${inline(variant.name)}**`, "");
     if (variant.description) lines.push(inline(variant.description), "");
     const frames = slides.filter(slide => slide.variantNumber === variant.number);
@@ -320,6 +338,7 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
     if (variant.description) plain.push(variant.description);
     plain.push(...frames.map(s => s.caption), "");
   }
+  divide();
   const link = prototypeTelegramLink(round);
   const count = variants.reduce((n, v) => n + v.frames.length, 0);
   const frames = count ? `${compact ? "Скорочене рев’ю · " : ""}Кадри: ${slides.length}/${count}. ` : "";
@@ -361,9 +380,15 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     // reconciles it under this same key without issuing a duplicate send.
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
       && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
-    const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"]) => {
-      const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(), ...(reason ? { reason } : {}),
-        ...(destinationDetail ? { destinationDetail } : {}) };
+    const priorReceiptMayBeUnresolved = !(current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited");
+    const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"], reasonDetail?: string) => {
+      const reconcileClientRequestId = current.telegramPost?.reconcileClientRequestId
+        ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined);
+      const needsFailureId = (state === "failed" || state === "uncertain") && !isTelegramDestinationConfigurationReason(reason);
+      const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(),
+        ...(reconcileClientRequestId ? { reconcileClientRequestId } : {}), ...(reason ? { reason } : {}),
+        ...(needsFailureId ? { failureId: crypto.randomUUID() } : {}),
+        ...(destinationDetail ? { destinationDetail } : {}), ...(reasonDetail ? { reasonDetail } : {}) };
       await withPrototypeState(() => mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost = post; }));
       return post;
     };
@@ -375,16 +400,28 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       const fallback = renderBounded({ ...copy, slides: [] });
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",
+        reconcileClientRequestId: current.telegramPost?.reconcileClientRequestId
+          ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined),
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
+        plainReview: () => ({ link: prototypeTelegramLink(current),
+          text: renderReview({ ...copy, slides: [] }, true, false, false).plainText ?? "" }),
         limitFallback: renderCompact(copy, true), cloneParts: (limits, fitsMarked) => renderRelayReview(copy, limits, fitsMarked) },
         failure => { unavailable = failure; });
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {
-      // Never log a task title, Telegram description, path or destination.
-      const reason = error instanceof TelegramBotError ? error.code : "unavailable";
-      console.warn("prototype Telegram post refused", reason);
-      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason);
+      let reason = "unavailable";
+      try {
+        if (error instanceof TelegramBotError || isTelegramBotError(error)) {
+          // Structural checks can invoke getters. Validate the captured value
+          // that will enter the receipt, even if an earlier read was valid.
+          const code: unknown = error.code;
+          if (isTelegramBotErrorCode(code)) reason = code;
+        }
+      } catch { /* An uninspectable refusal must still settle the pending receipt. */ }
+      const detail = telegramPostFailureDetail(reason);
+      console.warn("prototype Telegram post refused", reason, detail);
+      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason, undefined, detail);
     }
   });
 }

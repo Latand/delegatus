@@ -2,8 +2,8 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { agentHistoryGuardEnv, type AgentEnvironment } from "./agentHistoryGuard";
 import { agentForgeWriteEnv } from "./agentForgeCredentials";
 import { agentLessonPublicationEnv } from "@/lib/memory/roleStore";
-import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
-import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress, validRepositoryAuthorName } from "./forgeCommitAccount";
+import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
+import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress } from "./forgeCommitAccount";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV } from "../runtime/gateCheckRecord";
 import type { GateCheckRoot } from "../runtime/gateCheckTool";
 import { installedGateAdmissionEnv } from "../runtime/agentSignalSandbox";
@@ -15,7 +15,7 @@ import { appDirIn } from "../../../bin/appDir.mjs";
     identity. Invalid settings refuse the launch without logging their values. */
 export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<string, string | undefined> {
   let repository: RepositoryCommitIdentity | undefined;
-  if (source[REPOSITORY_IDENTITY] !== undefined) {
+  if (source[REPOSITORY_IDENTITY]) {
     try { repository = JSON.parse(source[REPOSITORY_IDENTITY]!); }
     catch { throw new Error("Invalid repository Git identity (values withheld)"); }
     const name = repository?.env?.GIT_AUTHOR_NAME, email = repository?.env?.GIT_AUTHOR_EMAIL;

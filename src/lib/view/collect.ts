@@ -47,7 +47,7 @@ export async function collectSnapshot(
 ): Promise<Awaited<ReturnType<typeof composeSnapshot>>> {
   const started = Date.now();
   let phaseStartedAt = performance.now();
-  const scan = await dependencies.completedFileScan({ signal: dependencies.signal ?? null });
+  const scan = await dependencies.completedFileScan({ signal: dependencies.signal ?? null, allowStaleOnCap: true });
   const files = scan.snapshot.files;
   observePhase(dependencies.observePhase, "completed-scan", phaseStartedAt, { files: files.length });
   // Custom session titles (issue #33) are the last word on `title` for the agent
@@ -67,6 +67,7 @@ export async function collectSnapshot(
     snapshotSpawns: dependencies.snapshotSpawns ?? ((launchIds) => agentRegistry().snapshotSpawns(launchIds)),
     scannerDurationMs: scan.lastScan?.durationMs ?? Date.now() - started,
     scannerScannedAt: scan.refreshedAt ?? Date.now(),
+    scannerWarning: scan.warning,
   });
   observePhase(dependencies.observePhase, "compose", phaseStartedAt, {
     scopePaths: snapshot.scope.totalPaths,

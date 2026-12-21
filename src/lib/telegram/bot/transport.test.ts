@@ -28,9 +28,9 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-test("token never serialised: the transport exposes only call, and stringifies to nothing", () => {
+test("token never serialised: the transport exposes only call and download, and stringifies to nothing", () => {
   const transport = createBotApiTransport(TOKEN, async () => jsonResponse({ ok: true, result: true }));
-  expect(Object.keys(transport)).toEqual(["call"]);
+  expect(Object.keys(transport)).toEqual(["call", "download"]);
   expect(JSON.stringify(transport)).toBe("{}");
   const inspected = util.inspect(transport, { depth: 10, showHidden: true });
   expect(inspected).not.toContain(TOKEN_TAIL);
@@ -47,6 +47,54 @@ test("the token reaches only the request URL, and a successful answer passes thr
   const result = await transport.call("getMe", { probe: 1 });
   expect(result).toEqual({ ok: true, result: { id: 4242424, is_bot: true } });
   expect(seen).toEqual([{ url: `https://api.telegram.org/bot${TOKEN}/getMe`, body: { probe: 1 } }]);
+});
+
+test("a file download reaches the file endpoint with the token only in the URL and returns the bytes", async () => {
+  const seen: Array<{ url: string; method: string | undefined }> = [];
+  const bytes = Uint8Array.from([0xff, 0xd8, 0xff, 1, 2, 3]);
+  const transport = createBotApiTransport(TOKEN, async (url, init) => {
+    seen.push({ url, method: init.method });
+    return new Response(bytes, { headers: { "content-type": "image/jpeg" } });
+  });
+  const result = await transport.download!("profile_photos/file_7.jpg", { maxBytes: 1024 });
+  expect(result).toEqual({ ok: true, bytes, contentType: "image/jpeg" });
+  expect(seen).toEqual([{ url: `https://api.telegram.org/file/bot${TOKEN}/profile_photos/file_7.jpg`, method: "GET" }]);
+  expect(JSON.stringify(result)).not.toContain(TOKEN_TAIL);
+});
+
+test("a file download refuses a path that could leave the file root, without a request", async () => {
+  let requests = 0;
+  const transport = createBotApiTransport(TOKEN, async () => { requests += 1; return new Response("x"); });
+  for (const filePath of ["../getMe", "photos/../../x.jpg", "https://example.test/x.jpg", "photos/x.jpg?y=1", "", "/photos/x.jpg", "photos//x.jpg"]) {
+    expect(await transport.download!(filePath, { maxBytes: 1024 })).toEqual({ ok: false, kind: "http", status: 400 });
+  }
+  expect(requests).toBe(0);
+});
+
+test("a file download over its byte bound stops reading, by declared length or by the stream itself", async () => {
+  let cancelled = false;
+  const declared = createBotApiTransport(TOKEN, async () => new Response(new Uint8Array(10), { headers: { "content-length": "4096" } }));
+  expect(await declared.download!("photos/a.jpg", { maxBytes: 1024 })).toEqual({ ok: false, kind: "too_large", status: 200 });
+  const streamed = createBotApiTransport(TOKEN, async () => new Response(new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(512)); },
+    cancel() { cancelled = true; },
+  })));
+  expect(await streamed.download!("photos/a.jpg", { maxBytes: 1024 })).toEqual({ ok: false, kind: "too_large", status: 200 });
+  expect(cancelled).toBe(true);
+});
+
+test("a refused or failed file download comes back as a status or a bare code, never the URL", async () => {
+  const refusedDownload = createBotApiTransport(TOKEN, async () => new Response("Not Found", { status: 404 }));
+  expect(await refusedDownload.download!("photos/a.jpg", { maxBytes: 1024 })).toEqual({ ok: false, kind: "http", status: 404 });
+  const thrown = createBotApiTransport(TOKEN, async (url) => { throw Object.assign(new Error(`fetch failed for ${url}`), { code: "ECONNRESET" }); });
+  const failed = await thrown.download!("photos/a.jpg", { maxBytes: 1024 });
+  expect(failed).toEqual({ ok: false, kind: "network_failed", status: null });
+  const unreachable = createBotApiTransport(TOKEN, async (url) => { throw Object.assign(new Error(`fetch failed for ${url}`), { code: "ENOTFOUND" }); });
+  expect(await unreachable.download!("photos/a.jpg", { maxBytes: 1024 })).toEqual({ ok: false, kind: "unreachable", status: null });
+  const slow = createBotApiTransport(TOKEN, (_url, init) => new Promise((_resolve, reject) => {
+    init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  }));
+  expect(await slow.download!("photos/a.jpg", { maxBytes: 1024, timeoutMs: 5 })).toEqual({ ok: false, kind: "timed_out", status: null });
 });
 
 test("photo uploads use multipart form data with attach names and JSON fields", async () => {

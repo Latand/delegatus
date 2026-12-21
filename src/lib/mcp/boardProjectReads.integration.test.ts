@@ -957,6 +957,84 @@ test.each(["bootstrap", "journal replay"] as const)(
   },
 );
 
+/** Model a retained upsert of one active pipeline row, with its row and
+ * journal revisions, the way an older writer left it on disk. */
+function writeRetainedActiveRow(filename: string, record: object & { id: string }) {
+  const writer = new Database(filename);
+  try {
+    writer.transaction(() => {
+      const revision = writer.query<{ revision: number }, []>(
+        "SELECT revision FROM state_collections WHERE collection='pipelines'",
+      ).get()!.revision + 1;
+      const order = writer.query<{ next: number }, []>(
+        "SELECT COALESCE(MAX(row_order),-1)+1 AS next FROM state_rows WHERE collection='pipelines'",
+      ).get()!.next;
+      writer.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+        VALUES ('pipelines',?,?,?,?,0) ON CONFLICT(collection,row_key) DO UPDATE SET value_json=excluded.value_json,row_revision=excluded.row_revision`)
+        .run(record.id, JSON.stringify(record), order, revision);
+      writer.query("UPDATE state_collections SET revision=? WHERE collection='pipelines'").run(revision);
+      writer.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES ('pipelines',?,?,'upsert')")
+        .run(revision, record.id);
+    })();
+  } finally { writer.close(); }
+}
+
+test.each(["bootstrap", "journal replay"] as const)(
+  "includeClosed lists keep an archived lane whose same-id active row has duplicate taskIds during %s",
+  async phase => {
+    const h = await harness();
+    h.mode("agent"); h.seat(null);
+    const healthy = activeBoardLane(h.folder, { id: "shadow-healthy", project: OWN, offset: 0 });
+    const shadowed = activeBoardLane(h.folder, { id: "shadow-archived", project: OWN, offset: 1, taskIds: ["task_0"] });
+    const orphan = activeBoardLane(h.folder, { id: "shadow-orphan", project: OWN, offset: 2, taskIds: ["task_0"] });
+    shadowed.state = "completed"; shadowed.closedAt = AT; shadowed.cursor = null;
+    savePipelines([healthy, shadowed]);
+    expect(await archiveSettledPipelines(Date.parse(AT) + 4 * 24 * 60 * 60 * 1000)).toBe(1);
+    // An identical retained active row the record reader rejects, beside one
+    // with no archived fallback at all.
+    const rejected = { ...shadowed, taskIds: ["task_0", "task_0"] };
+    const rejectedOrphan = { ...orphan, taskIds: ["task_0", "task_0"] };
+    h.domain.pipelineSelectionSource = productionDomainDependencies.pipelineSelectionSource;
+    const source = h.domain.pipelineSelectionSource!(true)!;
+    const index = boardSelection(source.filename, "pipelines", true);
+    const listed = { project: OWN, includeClosed: true, full: false };
+    if (phase === "bootstrap") {
+      writeRetainedActiveRow(source.filename, rejected);
+      writeRetainedActiveRow(source.filename, rejectedOrphan);
+    } else {
+      expect(await h.call("list_pipelines", listed)).toMatchObject({ ok: true, total: 2,
+        pipelines: [{ id: shadowed.id, state: "completed" }, { id: healthy.id }] });
+      writeRetainedActiveRow(source.filename, rejected);
+      writeRetainedActiveRow(source.filename, rejectedOrphan);
+    }
+    // The by-id reader falls back to the archive for the rejected active row.
+    expect(source.read(shadowed.id)).toMatchObject({ id: shadowed.id, state: "completed" });
+    expect(source.read(orphan.id)).toBeNull();
+
+    const expected = { ok: true, total: 2, count: 2, remainingCount: 0, hasMore: false, nextCursor: null,
+      pipelines: [{ id: shadowed.id, state: "completed" }, { id: healthy.id, state: "running" }] };
+    expect(await h.call("list_pipelines", listed)).toMatchObject(expected);
+    // Replay resolves the changed ids without rebuilding the index.
+    expect(index.work.rebuilds).toBe(1);
+    expect(await h.call("list_pipelines", { project: OWN, ids: [shadowed.id, orphan.id], full: false }))
+      .toMatchObject({ ok: true, total: 1, count: 1, pipelines: [{ id: shadowed.id, state: "completed" }] });
+    expect(await h.call("list_pipelines", { project: OWN, full: false }))
+      .toMatchObject({ ok: true, total: 1, count: 1, pipelines: [{ id: healthy.id }] });
+    // An unscoped read rebuilds the archive index and admits the same rows.
+    expect(await h.call("list_pipelines", { includeClosed: true, full: false })).toMatchObject(expected);
+    expect(index.work.rebuilds).toBe(2);
+
+    // A repaired active row takes precedence again through the journal.
+    expect(await h.call("list_pipelines", listed)).toMatchObject(expected);
+    const rebuilds = index.work.rebuilds;
+    const repaired = { ...shadowed, state: "running" as const, closedAt: null };
+    writeRetainedActiveRow(source.filename, repaired);
+    expect(await h.call("list_pipelines", listed)).toMatchObject({ ok: true, total: 2, count: 2,
+      pipelines: [{ id: shadowed.id, state: "running" }, { id: healthy.id }] });
+    expect(index.work.rebuilds).toBe(rebuilds);
+  },
+);
+
 test("warmed same-project pipeline reads report filtered and unfiltered latency on a multi-project board", async () => {
   const h = await harness(); h.indexed();
   const projectLaneCount = 20, foreignLaneCount = 1200, matchingProjectLanes = 10;

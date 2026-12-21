@@ -36,7 +36,7 @@ async function sweepWith(writer: "none" | "checkout-file" | "state-row") {
   }) as typeof fs.lstatSync);
   try {
     const report = await sweepAttemptTemps(store, { now: () => Date.parse("2030-01-20T00:00:00Z"), maxRoots: 1, state: async () => "expired",
-      scan: () => ({ ownNamespace: null, processes: [{ pid: 1, namespace: null, stamped: false, paths: [consumer] }] }) });
+      scan: () => ({ ownNamespace: null, processes: [{ pid: 1, namespace: null, stamped: false, cwd: consumer, paths: [consumer] }] }) });
     const result = { writer, writes, removed: report.removed, inventoryWalks: report.inventoryWalks,
       outcomes: report.outcomes.map(row => [row.disposition, row.reason.slice(-90)]), rootExists: fs.existsSync(directory) };
     console.log(JSON.stringify(result));

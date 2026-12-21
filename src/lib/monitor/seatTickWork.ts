@@ -7,6 +7,35 @@ import { SeatTickTimings } from "./seatTickTiming";
 
 const currentWork = new AsyncLocalStorage<SeatTickWork>();
 
+/* Sources a project's previous check cut for budget, keyed by project. A
+ * source in this set runs with precedence on the project's next check, so a
+ * source cut on one check is read on the next one instead of losing the same
+ * race again (the cut is mostly a wait in the queue the seat sources share with
+ * board builds). One entry per project with a cut source; a read that completes
+ * removes it. The cause lives in this process (its worker queue and file scan),
+ * so a restarted process starts with no debt. */
+const owedHost = globalThis as typeof globalThis & { __llvSeatTickOwedSources?: Map<string, ReadonlySet<string>> };
+
+/** The sources a project's previous check in this process cut for budget. */
+export function seatTickOwedSources(project: string): ReadonlySet<string> {
+  return owedHost.__llvSeatTickOwedSources?.get(project) ?? new Set();
+}
+
+/** After a check: what it cut stays owed, and what it owed but never reached
+ * (an overflow, a branch that did not ask) stays owed too. */
+export function settleSeatTickOwedSources(work: SeatTickWork): void {
+  const next = new Set(work.skippedSources);
+  for (const name of work.owedSources) if (!work.completedSources.has(name)) next.add(name);
+  const owed = owedHost.__llvSeatTickOwedSources ??= new Map();
+  if (next.size) owed.set(work.project, next);
+  else owed.delete(work.project);
+}
+
+export function clearSeatTickOwedSources(): void { owedHost.__llvSeatTickOwedSources?.clear(); }
+
+/** A gap between a project's checks longer than this many intervals is reported. */
+const INTERVAL_STRETCH_FACTOR = 1.5;
+
 /** One deadline covers preparation, evidence, retries and dispatch. The scope
  * also fences continuations of a source which cannot cancel its own I/O. */
 export class SeatTickWork {
@@ -18,6 +47,12 @@ export class SeatTickWork {
   private readonly deadline;
   private readonly sourceSpent = new Map<string, number>();
   readonly skippedSources = new Set<string>();
+  readonly completedSources = new Set<string>();
+  /** Sources the previous check cut; see {@link seatTickOwedSources}. */
+  owedSources: ReadonlySet<string> = new Set();
+  /** Set on a source's own scope when that source is owed from the previous check. */
+  owedRead = false;
+  intervalNote: string | null = null;
   readonly timings: SeatTickTimings;
 
   constructor(readonly project: string, readonly budgetMs: number,
@@ -30,22 +65,31 @@ export class SeatTickWork {
   /** Each optional source gets at most an eighth of the check, capped at five
    * seconds, across ALL its calls. Repeated liveness reads cannot spend the
    * other sources' shares or the time reserved for dispatch. No stale liveness
-   * verdict is reused as recovery authority. */
+   * verdict is reused as recovery authority.
+   *
+   * A source the previous check cut is owed: it gets a quarter of the check
+   * with no five-second cap, and its worker read is not deferred behind
+   * abandoned answers. So a cut source is read within two checks while a source
+   * that never answers still costs at most a quarter of every other check. */
   async source<T>(name: string, read: () => PromiseLike<T> | T, fallback: T): Promise<T> {
     this.assert();
-    const share = Math.min(5_000, this.budgetMs / 8);
+    const owed = this.owedSources.has(name);
+    const share = owed ? this.budgetMs / 4 : Math.min(5_000, this.budgetMs / 8);
     const remaining = Math.min(share - (this.sourceSpent.get(name) ?? 0), this.remainingMs / 2);
     if (remaining <= 0) {
       this.skippedSources.add(name);
       return fallback;
     }
     const child = new SeatTickWork(this.project, remaining, this.clock, this.scheduler);
+    child.owedRead = owed;
     const cancel = () => child.close();
     this.signal.addEventListener("abort", cancel, { once: true });
     this.phase = `check.sources.${name}`;
     let exhausted = false;
     try {
-      return await child.run(() => child.wait(this.phase, Promise.resolve().then(read)));
+      const value = await child.run(() => child.wait(this.phase, Promise.resolve().then(read)));
+      this.completedSources.add(name);
+      return value;
     } catch (error) {
       this.assert();
       if (!child.signal.aborted && child.remainingMs > 0 && !(error instanceof DeadlineExceededError)
@@ -58,6 +102,17 @@ export class SeatTickWork {
       this.signal.removeEventListener("abort", cancel);
       child.close();
     }
+  }
+
+  /** Report a gap since the project's previous check longer than the interval
+   * allows, so a stretched schedule shows on the check's own journal line. */
+  noteInterval(previousCheckAt: string | null | undefined, intervalMs: number, now: number): void {
+    const previous = previousCheckAt ? Date.parse(previousCheckAt) : Number.NaN;
+    if (!Number.isFinite(previous) || !(intervalMs > 0)) return;
+    const gap = now - previous;
+    if (gap <= intervalMs * INTERVAL_STRETCH_FACTOR) return;
+    this.intervalNote = `Check interval stretched: ${Math.round(gap / 1000)} s since this project's previous check, interval ${Math.round(intervalMs / 1000)} s`;
+    console.error(`[seat tick] interval-stretched; project=${this.project}; gapMs=${Math.round(gap)}; intervalMs=${Math.round(intervalMs)}`);
   }
 
   get signal(): AbortSignal { return this.deadline.signal; }
@@ -143,6 +198,12 @@ export function seatTickSkippedSources(): string | null {
   const names = [...(currentWork.getStore()?.skippedSources ?? [])];
   return names.length ? `Skipped sources (budget): ${names.join(", ")}; retry next check.` : null;
 }
+export function noteSeatTickInterval(previousCheckAt: string | null | undefined, intervalMs: number, now: number): void {
+  currentWork.getStore()?.noteInterval(previousCheckAt, intervalMs, now);
+}
+export function seatTickIntervalNote(): string | null { return currentWork.getStore()?.intervalNote ?? null; }
+/** True inside the scope of a source owed from the previous check. */
+export function seatTickSourceOwed(): boolean { return currentWork.getStore()?.owedRead === true; }
 export function assertSeatTickWork(): void { currentWork.getStore()?.assert(); }
 export function guardedSeatTickPort<T extends object>(port: T, label: string): T {
   return currentWork.getStore()?.ports(port, label) ?? port;

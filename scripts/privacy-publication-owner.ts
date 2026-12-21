@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { withoutUnsupportedApiCredentials } from "../src/lib/environmentIsolation";
-import { isOwnerNoreplyAddress, ownerNoreplyAddress, readCachedForgeCommitAccount, validRepositoryAuthorName } from "../src/lib/git/forgeCommitAccount";
+import { isOwnerNoreplyAddress, ownerNoreplyAddress, readCachedForgeCommitAccount, validRepositoryAuthorName } from "../src/lib/privacy/ownerIdentity";
 
 type Environment = Record<string, string | undefined>;
 export type PublicationOwner = { name: string; address: string };
@@ -8,6 +8,13 @@ export type PublicationOwner = { name: string; address: string };
 export function ownerEnvironmentIsInherited(args: readonly string[] = process.execArgv): boolean {
   // Bun loads explicitly requested env files even with --no-env-file.
   return args.includes("--no-env-file") && !args.some(arg => arg === "--env-file" || arg.startsWith("--env-file="));
+}
+
+/** This process's environment with the owner evidence only its launcher can
+ * have set. A Bun started without the option has already merged the checkout's
+ * dotenv, so its evidence is dropped and nothing is exempt. */
+export function inheritedOwnerEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return ownerEnvironmentIsInherited() ? source : { ...source, ...publicationOwnerEnvironment() } as NodeJS.ProcessEnv;
 }
 
 /** Callers establish these inputs before Bun can read any checkout dotenv. */

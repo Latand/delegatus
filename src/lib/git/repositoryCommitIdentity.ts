@@ -2,8 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 import { readOperatorSettings } from "@/lib/operator/settings";
-import { COMMIT_ACCOUNT_REFUSAL, ownerNoreplyAddress, resolveForgeCommitAccount, validRepositoryAuthorName } from "./forgeCommitAccount";
+import { validRepositoryAuthorName } from "@/lib/privacy/ownerIdentity";
+import { COMMIT_ACCOUNT_REFUSAL, ownerNoreplyAddress, resolveForgeCommitAccount } from "./forgeCommitAccount";
 import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
+
+export { validRepositoryAuthorName };
 
 export const DELEGATUS_COAUTHOR = "Co-Authored-By: Delegatus <" + ["noreply", "delegatus.invalid"].join("@") + ">";
 export const REPOSITORY_IDENTITY = "LLV_REPOSITORY_PUBLICATION_IDENTITY";

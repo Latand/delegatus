@@ -95,6 +95,8 @@ jobs:
             const supporting = [
               ".githooks/pre-push", "AGENTS.md", "scripts/gate-slot.sh", "scripts/local-gate.ts", "scripts/local-gate.hooks.test.ts",
               "scripts/gate-runner/client.ts", "scripts/gate-runner/env-classes.ts", "scripts/gate-runner/remotePrivacy.test.ts",
+              "scripts/gate-runner/remoteRecord.test.ts", "scripts/gate-runner/remoteScanReuse.test.ts", "scripts/dg-run-step.ts",
+              ".githooks/pre-commit", "scripts/local-gate.lint.test.ts", "scripts/local-gate.runner.test.ts", "docs/design/remote-gate-runner.md", "next.config.ts", "src/lib/git/repositoryCommitIdentity.test.ts",
               "src/lib/git/agentPublicationIdentity.ts", "src/lib/git/forgeCommitAccount.ts",
               "src/lib/git/repositoryCommitIdentity.ts", "src/lib/pipelines/git.ts",
             ];

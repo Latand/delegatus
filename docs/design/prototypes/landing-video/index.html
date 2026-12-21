@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Put agents to work on your code. · Delegatus</title>
+  <link rel="icon" href="assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="assets/en/captions.js"></script>
+  <script defer src="prototype.js"></script>
+</head>
+<body id="top" class="film">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast wrap">
+    <a class="brand" href="#top"><img src="assets/delegatus-mark.svg" alt="" width="32" height="32">Delegatus</a>
+    <nav aria-label="Main navigation"><a href="#story">Story</a>
+      <div class="languages" aria-label="Language"><a href="index.html" lang="en" hreflang="en" aria-current="page">EN</a><a href="index-uk.html" lang="uk" hreflang="uk">UK</a></div></nav>
+  </header>
+  <main id="main">
+  <section class="premiere">
+    <div class="wrap hero-grid">
+      <div><h1>Put agents to work on your code.</h1>
+        <p class="lede">In Delegatus, a project orchestrator runs coding agents. In the film, it takes a request for store search through development and review.</p>
+        <a class="action" href="#install">Install Delegatus <span aria-hidden="true">↓</span></a>
+      </div>
+      <figure class="player" id="film">
+        <div class="screen">
+          <video aria-label="Watch the film" poster="assets/en/poster.svg" preload="none" playsinline></video>
+          <button type="button" class="play" aria-label="Watch the film · English · 1:21"><span aria-hidden="true">▶</span> Watch the film</button>
+          <!-- The offline prototype opens the selected local film in the native player. -->
+          <input type="file" accept="video/mp4" hidden>
+        </div>
+        <figcaption><span>Store search</span><span class="runtime">English · 1:21</span></figcaption>
+      </figure>
+    </div>
+  </section>
+  <div id="story" class="reel wrap">
+    <section id="scene-project" class="chapter">
+        <div class="chapter-copy"><p class="stamp"><a href="#film" data-seek>0:00</a> <span>Project</span></p><h2>Give the project an orchestrator.</h2><p>Connect your account and open the store’s code folder. Create an orchestrator there. It will coordinate the agents working on this project.</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/en/01-project.svg" alt="Setup checklist beside a store project folder with an online orchestrator." width="1440" height="660">
+      </section>
+      <section id="scene-tasks" class="chapter">
+        <div class="chapter-copy"><p class="stamp"><a href="#film" data-seek>0:11</a> <span>Board</span></p><h2>One request becomes two tasks.</h2><p>The store needs a search field. The catalog needs to find matching products. The orchestrator puts both tasks on the board.</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/en/02-tasks.svg" alt="The two task cards beside a storefront selling a lamp and a chair." width="1440" height="660">
+      </section>
+      <section id="scene-legat" class="chapter">
+        <div class="chapter-copy"><p class="stamp"><a href="#film" data-seek>0:21</a> <span>Decision</span></p><h2>Legatus remembers your choice.</h2><p>You can answer the orchestrator yourself. With your permission, Legatus, your assistant across projects, recalls an earlier decision and answers “names only.”</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/en/03-legat.svg" alt="The question branches to you and Legatus. An earlier choice points to product names." width="1440" height="660">
+      </section>
+      <section id="scene-review" class="chapter">
+        <div class="chapter-copy"><p class="stamp"><a href="#film" data-seek>0:37</a> <span>Review</span></p><h2>A shopper types “Lamp”.</h2><p>The developer builds search in a separate copy of the code. An independent reviewer tries a capital L and gets zero matches. The developer fixes the comparison. A fresh reviewer repeats the search and finds the lamp.</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/en/04-review.svg" alt="The fix converts both names to lowercase. The new reviewer sees one lamp." width="1440" height="660">
+      </section>
+      <section id="scene-ticker" class="chapter">
+        <div class="chapter-copy"><p class="stamp"><a href="#film" data-seek>0:57</a> <span>Ticker</span></p><h2>Who notices the report is due?</h2><p>The ticker checks the project periodically. It sees that review has passed and the report is still pending, then wakes the orchestrator.</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/en/05-ticker.svg" alt="A clock beside a project log with review passed and report pending." width="1440" height="660">
+      </section>
+      <section id="scene-orchestrator-map" class="chapter">
+        <div class="chapter-copy"><p class="stamp"><a href="#film" data-seek>1:09</a> <span>Report</span></p><h2>The merge is yours.</h2><p>The orchestrator sends a report linking to the reviewed, open pull request. You decide when to merge. You can enable automatic merging separately.</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/en/06-orchestrator-map.svg" alt="The request travels from you to the orchestrator, board, developer and reviewer. The report returns to you." width="1440" height="660">
+      </section>
+  </div>
+  <section class="wrap lower" id="views">
+    <h2>Inside Delegatus</h2>
+    <div class="views">
+        <details name="view" open><summary>Pipeline</summary>
+          <div class="view-sample"><h3>Catalog matching</h3><dl><div><dt>Build</dt><dd>Search field ready</dd></div><div><dt>Review</dt><dd>Capital L missed</dd></div><div><dt>Fix</dt><dd>Ignore case</dd></div><div><dt>Fresh review</dt><dd>One lamp found</dd></div></dl></div></details>
+        <details name="view"><summary>Autonomy</summary>
+          <div class="view-sample"><h3>Project settings</h3><dl><div><dt>Full autonomy</dt><dd>Off</dd></div><div><dt>Merge after review</dt><dd>Ask me</dd></div></dl></div></details>
+        <details name="view"><summary>Learned rules</summary>
+          <div class="view-sample"><h3>Project memory</h3><dl><div><dt>Scope</dt><dd>Store project</dd></div><div><dt>Review rule</dt><dd>Try a capital letter</dd></div></dl></div></details>
+        <details name="view"><summary>Conversations</summary>
+          <div class="view-sample"><h3>Search the project history</h3><dl><div><dt>Query</dt><dd>Product names</dd></div><div><dt>Decision</dt><dd>Search titles only</dd></div></dl></div></details>
+        <details name="view"><summary>Usage</summary>
+          <div class="view-sample"><h3>Estimated share of weekly limits</h3><dl><div><dt>Search field</dt><dd>Claude Code · 2%</dd></div><div><dt>Catalog matching</dt><dd>Codex · 1%</dd></div></dl></div></details>
+        <details name="view"><summary>Reports</summary>
+          <div class="view-sample"><h3>Ready to merge</h3><dl><div><dt>Review</dt><dd>Passed</dd></div><div><dt>Pull request</dt><dd>Open</dd></div></dl></div></details>
+    </div>
+  </section>
+  <section class="wrap lower" id="faq">
+    <h2>Questions</h2>
+    <div class="faq">
+        <details><summary>Does it merge pull requests by itself?</summary><p>Only when you turn that on. Merging on a passed review is off by default: a pipeline ends with its pull request open, and the orchestrator tells you it is ready.</p></details>
+        <details><summary>Do I need both Claude Code and Codex?</summary><p>No. Either one runs the orchestrator and the builders. With both, one engine builds and the other reviews. GitHub Copilot can run single agents too.</p></details>
+        <details><summary>What leaves my machine?</summary><p>The board and every conversation stay on your machine, and the agents talk to their providers as they always do. Delegatus itself sends one anonymous install ping a day: a random id, the version, OS, architecture and install kind. Turn it off in Settings or with DELEGATUS_TELEMETRY=0.</p></details>
+        <details><summary>What does it cost?</summary><p>Delegatus is free and open source under the MIT license. The agents run on your own Claude, Codex and Copilot accounts, within the plans you already have.</p></details>
+        <details><summary>Does it get around Anthropic’s or OpenAI’s terms?</summary><p>No. Delegatus starts the official Claude Code and Codex CLIs, signed in with your own accounts, the way you would start them in a terminal. It does not share or resell access. Your provider’s terms and limits apply as always.</p></details>
+        <details><summary>Is it Claude Code with a new face?</summary><p>Claude Code and Codex do the work inside it. Delegatus adds what sits around them: an orchestrator that keeps a board of tasks, a worktree for each task, a fresh read-only reviewer for every round, decisions that wait for you on their card, and every conversation open and searchable.</p></details>
+    </div>
+  </section>
+  <section id="install" class="wrap install">
+    <div><h2>Install Delegatus</h2><p>Free and open source. Run the official CLIs on your machine with your own logins.</p><p>Install the CLI with Bun, then run <code>delegatus</code>.</p></div>
+    <div class="command"><code>bun add -g delegatus-cli</code><button type="button" data-copy data-done="Copied">Copy</button></div>
+  </section>
+  </main>
+  <footer class="wrap foot"><a class="brand" href="#top">Delegatus ↑</a>
+    <nav aria-label="Resources"><a href="https://ghub.io/delegatus-cli">GitHub</a>
+      <a href="../../../guide/README.md">Docs</a></nav></footer>
+</body>
+</html>

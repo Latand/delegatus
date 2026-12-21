@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,7 +6,11 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { MIGRATION_INTENT_PROGRESS_TIMEOUT_MS } from "@/lib/accounts/migration/intentLiveness";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { approveFixture, preservation, RETIREMENT_NOW } from "@/lib/agent/registryArchiveRetirement.fixture";
+import { RETIREMENT_GRACE_MS, retirementDiagnostics, retirementSampleSequence } from "@/lib/agent/registryArchiveRetirement";
+import { buildMigrationStopFixture } from "@/lib/agent/registry.migrationStop.fixture";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
 import type { FileEntry } from "@/lib/types";
 
@@ -93,60 +97,103 @@ test("a sticky owner-authored verdict prevents later full transcript rescans (is
   }
 });
 
-test("stale migration convergence scales linearly with a production-shaped registry", async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-migration-scale-"));
-  const filename = path.join(directory, "agent-registry.json");
-  const registry = new AgentRegistry(filename);
-  const conversation = registry.ensureConversation("codex", "/registry-scale-0.jsonl", "source");
-  const intent = registry.commitMigrationIntent({
-    engine: "codex",
-    targetId: "target",
-    origin: "manual",
-    requestId: "registry-scale",
-    expectedRevision: registry.engineRouting("codex").revision,
+test("approved reaper cycles observe and retire receipt history with intervening peer writes", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),"reaper-approved-"));
+  process.env.LLV_STATE_DIR = directory;
+  delete process.env.LLV_REAPER_ENABLED;
+  let now = RETIREMENT_NOW;
+  const seed = () => {
+    const clock = spyOn(Date,"now").mockReturnValue(RETIREMENT_NOW);
+    try {
+      return buildRegistryPerformanceDataset(directory,{
+        ...scaledRegistryPerformanceShape(0.1),receipts:2500,activeEntries:0,workers:0,
+        outstandingReceipts:0,uncertainDeliveries:0,hotTerminalRows:0,
+      });
+    } finally { clock.mockRestore(); }
+  };
+  const { filename } = seed();
+  const registry = new AgentRegistry(path.join(directory,"agent-registry.json"),undefined,undefined,{
+    sqliteMode:"sqlite",sqliteFilename:filename,now:() => now,
   });
-  const delivery = registry.holdDelivery(conversation.id, "fixture", "registry-scale-0");
-  registry.recordDeliveryOutcome(delivery.id, "delivered");
-
-  try {
-    const snapshot = registry.snapshot() as any;
-    const conversationTemplate = snapshot.conversations[conversation.id];
-    const deliveryTemplate = snapshot.heldDeliveries[delivery.id];
-    for (let index = 1; index < 2_500; index += 1) {
-      const conversationId = `conversation_10000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
-      const generationId = `native_10000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
-      snapshot.conversations[conversationId] = {
-        ...structuredClone(conversationTemplate),
-        id: conversationId,
-        generations: [{
-          ...structuredClone(conversationTemplate.generations[0]),
-          id: generationId,
-          path: `/registry-scale-${index}.jsonl`,
-        }],
-        migration: null,
-      };
-      const deliveryId = `held_registry_scale_${index}`;
-      snapshot.heldDeliveries[deliveryId] = {
-        ...structuredClone(deliveryTemplate),
-        id: deliveryId,
-        conversationId,
-        clientMessageId: `registry-scale-${index}`,
-      };
+  const peer = new Database(filename);
+  const original = registry.deliveryWrite.bind(registry);
+  let peerCommits = 0;
+  const admission = spyOn(registry,"deliveryWrite").mockImplementation(async (label,write,correlate) => {
+    const result = await original(label,write,correlate);
+    if (label.label==="registry.retire" && result.acquired) {
+      peer.transaction(() => {
+        const row = peer.query("SELECT value_json FROM registry_records WHERE collection='receipts' AND row_key=?").get(`performance-launch-${peerCommits}`);
+        if (!row) throw new Error("peer lost a reachable receipt");
+        peer.run("INSERT OR REPLACE INTO registry_archive_retirement_state VALUES ('peer',?)",[++peerCommits]);
+      }).immediate();
     }
-    fs.writeFileSync(filename, JSON.stringify(snapshot));
-    const seeded = new AgentRegistry(filename);
-    const startedAt = performance.now();
+    return result;
+  });
+  try {
+    peer.run(`INSERT INTO registry_archive(collection,row_key,value_json,row_order)
+      SELECT collection,row_key,json_set(value_json,'$.older',1),row_order FROM registry_rows
+      WHERE collection='receipts' ORDER BY row_order LIMIT 1200`);
+    const before = preservation(peer);
+    const replay = () => registry.spawnReceiptForClientAttempt("performance-attempt-12");
+    const receipt = replay();
+    expect(receipt).toBeTruthy();
+    approveFixture(filename);
+    for (const [phase,expected] of [["observe",0],["due",1000],["tail",200],["exhausted",0]] as const) {
+      const prior = retirementSampleSequence();
+      const started = performance.now();
+      await runReaperCycle({ registry,files:[],now,actuation:{
+        runtimeClient:() => null,terminalizeStaleSpawns:async () => ({examined:0,terminalized:[],recovered:[]}),
+      } });
+      const ms = performance.now()-started;
+      const samples = retirementDiagnostics(prior);
+      console.log(JSON.stringify({ probe:"approved-reaper",phase,ms,peerCommits,samples }));
+      expect(samples.dropped).toBe(0);
+      expect(samples.records.every(row => !row.failed)).toBe(true);
+      expect(samples.records.reduce((n,row) => n+row.retired,0)).toBe(expected);
+      if (phase==="observe") expect(samples.records[0]?.observed).toBe(1200);
+      if (phase==="exhausted") expect(samples.records).toHaveLength(0);
+      now += RETIREMENT_GRACE_MS;
+    }
+    expect(peerCommits).toBe(6);
+    expect(preservation(peer)).toEqual(before);
+    expect(replay()).toEqual(receipt);
+  } finally {
+    admission.mockRestore();
+    peer.close();
+    registry.close();
+    fs.rmSync(directory,{recursive:true,force:true});
+  }
+},120_000);
 
-    await terminalizeStaleUndeliverableHeldDeliveries(seeded, Date.now() + 6 * 60_000);
+test("a hygiene pass converges a stale migration in a production-shaped SQLite registry", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-migration-scale-"));
+  try {
+    const fixture = buildMigrationStopFixture(directory, {
+      sourceConversations: 2_500,
+      targetConversations: 20,
+      otherEngineConversations: 10,
+      deliveredDeliveries: 2_500,
+    });
+    const registry = new AgentRegistry(fixture.filename, undefined, undefined, { sqliteMode: "sqlite" });
+    try {
+      const staleAt = Date.parse(fixture.intentUpdatedAt) + MIGRATION_INTENT_PROGRESS_TIMEOUT_MS;
+      const startedAt = performance.now();
+      await terminalizeStaleUndeliverableHeldDeliveries(registry, staleAt);
+      console.log(JSON.stringify({ probe: "stale-migration-convergence-2500", ms: Math.round(performance.now() - startedAt) }));
 
-    /* A benchmark: the measurement is reported, and how fast a shared runner
-       happened to be is not asserted (#1761). */
-    console.log(JSON.stringify({ probe: "stale-migration-convergence-2500", ms: Math.round(performance.now() - startedAt) }));
-    expect(seeded.snapshot().migrationIntents[intent.id]?.state).toBe("stopped");
+      const settled = registry.readOnlySnapshot();
+      expect(settled.migrationIntents[fixture.intentId]?.state).toBe("stopped");
+      expect(settled.migrationIntents[fixture.intentId]?.stopSweep).toBeUndefined();
+      for (const { heldDeliveryId } of fixture.requested) {
+        expect(settled.heldDeliveries[heldDeliveryId]).toMatchObject({ state: "failed", attempts: 0 });
+      }
+    } finally {
+      registry.close();
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
-}, 15_000);
+}, 120_000);
 
 test("a hygiene pass with nothing to converge reads no archived history again, whatever the intent count", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-idle-hygiene-"));

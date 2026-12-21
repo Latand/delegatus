@@ -269,6 +269,11 @@ test.each([["malformed", "malformed private value"], ["null", "null"], ["forged"
 });
 
 
+test("the empty identity binding the gate wrapper sets means no binding", () => {
+  // scripts/gate-slot.sh sets the variable before any Bun can read it from a dotenv.
+  expect(agentPublicationIdentityEnv({ [REPOSITORY_IDENTITY]: "" })).toEqual(agentPublicationIdentityEnv({}));
+});
+
 test("terminal publication preserves literal identity text through shell and inline engine settings", async () => {
   const f = await fixture();
   try {

@@ -1,6 +1,7 @@
 // ship() and privacy(): the scan reads what was captured, never the live
 // checkout or export (T27). No runner is contacted.
 import { afterEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { reviewExport } from "../review-export";
@@ -31,6 +32,37 @@ test.if(linux)("the same shipment is rescanned when the trusted owner changes", 
     ok: false, line: `merge_boundary: ${captured.head!.slice(0, 12)} author identity contains known_value (value withheld)`,
   });
   expect(await scan(name)).toEqual({ ok: true });
+}, TIMEOUT);
+
+// docs/design/remote-gate-runner.md §8.15: a routed publication step scans the
+// lane's commits before it sends anything.
+test.if(linux)("a routed step takes owner evidence from its launcher and never from the checkout's dotenv", () => {
+  const h = harness();
+  const name = `Fixture ${Bun.hash("routed owner").toString(16)}`;
+  const address = ["4242+fixture-routed", "users.noreply.github.com"].join("@");
+  git(h.fixture, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership");
+  const binding = publicationOwnerEnvironment({ name, address }).LLV_REPOSITORY_PUBLICATION_IDENTITY!;
+  fs.writeFileSync(path.join(h.fixture, ".env"), `LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding}'\n`);
+  const sent = path.join(h.root, "dg-run.log"), dgRun = path.join(h.root, "dg-run"), report = path.join(h.root, "report.json");
+  fs.writeFileSync(sent, "");
+  fs.writeFileSync(dgRun, `#!/bin/bash\necho "$*" >> ${JSON.stringify(sent)}\nexit 125\n`, { mode: 0o755 });
+  const step = (options: string[], owner?: string) => {
+    const result = spawnSync(process.execPath, [...options, path.join(h.fixture, "scripts", "dg-run-step.ts"),
+      "--dg-run", dgRun, "--project", "fixture", "--pauses", "0", "--report", report, "--", "true"], {
+      cwd: h.fixture, encoding: "utf8", env: h.env({ BUN_OPTIONS: undefined, LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: owner,
+        LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain" }),
+    });
+    return { code: result.status, output: result.stdout + result.stderr, receipt: JSON.parse(fs.readFileSync(report, "utf8")) as { privacy?: string } };
+  };
+  for (const refused of [step([]), step([], binding), step(["--no-env-file"])]) {
+    expect(refused.code, refused.output).toBe(1);
+    expect(refused.receipt.privacy).toContain("author identity contains known_value");
+  }
+  expect(fs.readFileSync(sent, "utf8")).toBe("");
+  // The refusals above are cached for no owner; the launcher's pair is scanned anew.
+  const launched = step(["--no-env-file"], binding);
+  expect(launched.receipt.privacy, launched.output).toBeUndefined();
+  expect(fs.readFileSync(sent, "utf8")).toContain("--tracked-only --list");
 }, TIMEOUT);
 
 // T27
@@ -98,7 +130,7 @@ ${original}`);
   let scratches = 0;
   const scratch = () => { const dir = path.join(h.root, `ship-${scratches++}`); fs.mkdirSync(dir); return dir; };
   const captured = ship(checkout, scratch(), h.base);
-  expect(await privacy(checkout, captured, h.env({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "10000" }))).toEqual({ ok: false, line: "it did not finish within 10 s", unfinished: true });
+  expect(await privacy(checkout, captured, h.env({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "10000" }))).toEqual({ ok: false, line: "it did not finish within 10 s (LLV_GATE_RUNNER_SCAN_TIMEOUT_MS)", unfinished: true });
   // The gate was stopped at its bound, never waited out: it started, it is
   // still held, and its process is gone.
   const started = fs.readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number);

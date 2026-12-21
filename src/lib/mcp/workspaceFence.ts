@@ -14,8 +14,9 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
+import { actionGrantActive } from "@/lib/oauth/actionAuthority";
 import { existingTeamStore } from "@/lib/team/store";
-import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
 import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
@@ -65,10 +66,28 @@ const SEAT_TELEGRAM_TOOLS = new Set([
 // These reach a Viewer route that applies the workspace fence itself to the
 // caller's forwarded capability, so the route judges their arguments.
 const ROUTE_FENCED_TOOLS = new Set(["publish_prototype_review", "read_prototype_review"]);
+// Tools that start or designate an agent. A launch from a conversation inherits
+// that conversation's reach; a person on the external OAuth endpoint has no
+// conversation to pass it on, so a member held to workspaces cannot launch
+// through these. `create_pipeline` carries the member to the pipeline instead.
+const OAUTH_MEMBER_LAUNCH_TOOLS = new Set(["spawn_agent", "create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "conversation_migration"]);
 const COLLECTIONS = new Set(["list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
 const CONVERSATIONS = new Set(["conversationId", "expectedConversationId", "sourceConversationId", "srcConversationId", "seatConversationId", "parentConversationId", "launcherConversationId", "parent", "supersedes", "reviews", "src", "srcPath", "transcriptPath", "path", "paths", "voiceFor"]);
 const TASKS = new Set(["taskId", "taskIds", "parentTaskId", "sourceTaskId", "finishesTask"]);
 const PIPELINES = new Set(["pipelineId", "sourcePipelineId"]);
+
+/**
+ * The reach of a person on the external OAuth endpoint, read from the team
+ * store on every check: null (installation-wide) for the active owner, every
+ * workspace the member can act in for anyone else. A member who is no longer
+ * active is refused.
+ */
+function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, memberId: string): WorkspacePrincipal | null {
+  if (!team) denied("team-store");
+  const member = team.member(memberId);
+  if (member?.status !== "active") denied("member");
+  return member.role === "owner" ? null : { memberId, workspaceId: MEMBER_WORKSPACE_SET };
+}
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
 export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string): McpToolBindings {
@@ -120,10 +139,17 @@ export function withWorkspaceMcpFence(
         return Object.hasOwn(current.conversations, id) ? current.conversations[id]!
           : Object.values(current.conversations).find(row => row.generations.some(generation => generation.path === id) || row.continuityPaths?.includes(id)) ?? null;
       });
-      const legatus = currentLegatusSeat(callerId);
-      const resolvePrincipal = (team = existingTeamStore()) => conversationWorkspacePrincipal(lookup, callerId, team)
-        ?? currentLegatusSeat(callerId)?.workspace ?? null;
-      const principal = resolvePrincipal(store);
+      const external = currentMcpHttpCaller()?.oauthMember ?? null;
+      const legatus = external ? null : currentLegatusSeat(callerId);
+      const resolvePrincipal = (team = existingTeamStore()) => external ? oauthMemberPrincipal(team, external.memberId)
+        : conversationWorkspacePrincipal(lookup, callerId, team) ?? currentLegatusSeat(callerId)?.workspace ?? null;
+      // A Legatus seat and a person on the OAuth endpoint act across every
+      // project their principal reaches, with no project of their own.
+      const spanning = Boolean(legatus || external);
+      // Even an owner must retain the action grant through receipt replay
+      // and the locked write. MEMBER_WORKSPACE_SET calls canAct for both roles.
+      const principal = external?.action ? { memberId: external.memberId, workspaceId: MEMBER_WORKSPACE_SET } : resolvePrincipal(store);
+      if (external?.action && !actionGrantActive(store, external)) denied("action-grant");
       const principalIdentity = JSON.stringify(principal);
       const conversationProject = (id: string): string | null => {
         if (dependencies.workspaceProject) return dependencies.workspaceProject(id);
@@ -159,7 +185,7 @@ export function withWorkspaceMcpFence(
         assertLegatusCaller();
         if (principal) {
           const currentAccess = liveAccess(principal);
-          if ((!legatus && !currentAccess(project)) || !responseProjects.every(currentAccess)) denied("board-project");
+          if ((!spanning && !currentAccess(project)) || !responseProjects.every(currentAccess)) denied("board-project");
         }
         boardCaller?.assert();
       });
@@ -186,9 +212,18 @@ export function withWorkspaceMcpFence(
         return result;
       }
       if (!store) denied("team-store");
+      if (external) {
+        if (OAUTH_MEMBER_LAUNCH_TOOLS.has(tool)) denied("member-launch");
+        // Their routes judge the caller by a launch capability this caller lacks.
+        if (ROUTE_FENCED_TOOLS.has(tool)) denied("route-fenced");
+        if (COLLECTIONS.has(tool) && !(typeof input.project === "string" && input.project.trim())) denied("project-required");
+      }
       const seatTelegram = SEAT_TELEGRAM_TOOLS.has(tool);
       const recordedRead = tool === "recorded_check" && input.action === "read";
-      if (!recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
+      const unconfirmedDelivery = tool === "dismiss_attention"
+        && (input.target as { kind?: unknown } | undefined)?.kind === "unconfirmed-delivery";
+      // The binding checks the caller's exact current seat before exposing or clearing its rows.
+      if (!unconfirmedDelivery && !recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
       if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
       let allowed = liveAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
@@ -197,7 +232,7 @@ export function withWorkspaceMcpFence(
       const granted = () => { if (seatTelegram && !seatHoldsTelegramGrant(callerId, store, lookup)) denied("telegram-grant"); };
       granted();
       const workspaces = workspaceDirectory(store).workspaces;
-      const allowedProjects = legatus ? [...new Set(workspaces.flatMap(workspace => workspace.projects))].filter(allowed)
+      const allowedProjects = spanning ? [...new Set(workspaces.flatMap(workspace => workspace.projects))].filter(allowed)
         : workspaces.find(workspace => workspace.id === principal.workspaceId)?.projects ?? [];
       const args = { ...input };
       const named = typeof input.project === "string" ? input.project.trim() : "";
@@ -236,7 +271,7 @@ export function withWorkspaceMcpFence(
       const ownSettings = tool === "seat_tick_settings" && legatus ? legatus.project : null;
       const allowsRead = (target: string | null | undefined) => allowed(target);
       const allowsTarget = (target: string | null | undefined) => Boolean(ownSettings && target === ownSettings) || allowsRead(target);
-      const checks: { name: string; project: () => string | null | undefined }[] = legatus ? [] : [{ name: "caller-project", project: () => project }];
+      const checks: { name: string; project: () => string | null | undefined }[] = spanning ? [] : [{ name: "caller-project", project: () => project }];
       const add = (name: string, project: () => string | null | undefined) => checks.push({ name, project });
       const task = (id: string) => {
         const source = dependencies.taskSelectionSource?.();
@@ -322,6 +357,7 @@ export function withWorkspaceMcpFence(
         return { project: owner, projectText };
       };
       const assert = () => {
+        if (external?.action && !actionGrantActive(existingTeamStore(), external)) denied("action-grant");
         assertTranscriptReader();
         assertLegatusCaller();
         if (historyRead && existingTeamStore()?.workspaceAccessRevision() !== workspaceRevision) denied("transcript-access-changed");
@@ -349,7 +385,7 @@ export function withWorkspaceMcpFence(
         }
       };
       assert();
-      if (legatus || historyRead) retainResponseAuthority(context ?? {}, assert);
+      if (spanning || historyRead) retainResponseAuthority(context ?? {}, assert);
       const searchRows = new Map<number, Partial<TranscriptSearchItem> & { title?: string }>();
       let answerProjects: string[] = [];
       const answerProject = (value: string): boolean => {
@@ -375,7 +411,8 @@ export function withWorkspaceMcpFence(
       /* A restricted caller attaches the stored images of the projects it
          reaches, and its own uploads under the name its capability gets on the
          upload routes. */
-      const images = { uploader: composerUploadOwner({ kind: "agent", conversationId: callerId! }), allows: (project: string) => allowed(project) };
+      const images = { uploader: composerUploadOwner(external ? { kind: "member", memberId: external.memberId } : { kind: "agent", conversationId: callerId! }),
+        allows: (project: string) => allowed(project) };
       return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowsTarget(project)) denied("execution-project"); }, images, async () => {
         const result = await service.callTool(tool, args, { ...context,
           ...(historyRead ? { workspaceTranscript: projectTranscript } : {}),

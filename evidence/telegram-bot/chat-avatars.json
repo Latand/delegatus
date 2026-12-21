@@ -1,0 +1,945 @@
+{
+  "results": [
+    {
+      "key": "desktop-1440-light-en",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "scheme": "light",
+      "lang": "en",
+      "size": 28,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "desktop-1440-light-uk",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "scheme": "light",
+      "lang": "uk",
+      "size": 28,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "desktop-1440-dark-en",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "scheme": "dark",
+      "lang": "en",
+      "size": 28,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "desktop-1440-dark-uk",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "scheme": "dark",
+      "lang": "uk",
+      "size": 28,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 276,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 329,
+            "height": 47,
+            "width": 314
+          },
+          "avatar": {
+            "width": 28,
+            "height": 28,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "phone-390-light-en",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "scheme": "light",
+      "lang": "en",
+      "size": 32,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "phone-390-light-uk",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "scheme": "light",
+      "lang": "uk",
+      "size": 32,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "phone-390-dark-en",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "scheme": "dark",
+      "lang": "en",
+      "size": 32,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    },
+    {
+      "key": "phone-390-dark-uk",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "scheme": "dark",
+      "lang": "uk",
+      "size": 32,
+      "loading": [
+        {
+          "chat": "team-reports",
+          "state": "loading",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "T",
+            "background": "rgb(124, 179, 66)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "loading",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": false,
+            "naturalWidth": 0,
+            "opacity": "0",
+            "fit": "cover"
+          },
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ],
+      "settled": [
+        {
+          "chat": "team-reports",
+          "state": "photo",
+          "row": {
+            "top": 415.3,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": {
+            "complete": true,
+            "naturalWidth": 160,
+            "opacity": "1",
+            "fit": "cover"
+          },
+          "letter": null,
+          "name": "Team Reports\nteam-reports"
+        },
+        {
+          "chat": "atlas-design-release",
+          "state": "placeholder",
+          "row": {
+            "top": 473.8,
+            "height": 52.5,
+            "width": 358
+          },
+          "avatar": {
+            "width": 32,
+            "height": 32,
+            "radius": "3.35544e+07px",
+            "centreOffset": 0
+          },
+          "order": true,
+          "img": null,
+          "letter": {
+            "text": "R",
+            "background": "rgb(217, 164, 0)",
+            "ink": "rgb(31, 35, 40)"
+          },
+          "name": "Release notes\natlas-design-release"
+        }
+      ]
+    }
+  ],
+  "requested": [
+    "atlas-design-release",
+    "team-reports"
+  ],
+  "failures": []
+}

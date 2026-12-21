@@ -33,6 +33,7 @@ export interface MessageRowRecovery {
    * offer a second send instead.
    */
   check: (key: string) => void;
+  interruptQueue?: () => Promise<void>;
   /** Restore a failed context row with its task chips before removing it. */
   editContext?: (key: string) => void;
   /** Return proven-unsent words and task chips together from a parked row. */
