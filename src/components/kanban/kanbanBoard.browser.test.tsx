@@ -43099,30 +43099,24 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               return boxes;
             };
             // Include native placeholder areas and the whole action beside each input.
-            const rows = (controls: string) => [
+            const rows = () => [
               ...labels(pane),
-              ...[...pane.querySelectorAll(controls)].map((control) => ({
+              ...[...pane.querySelectorAll("input, textarea, button")].map((control) => ({
                 text: control.getAttribute("placeholder") || control.tagName, box: control.getBoundingClientRect(),
               })),
             ].filter(({ box }) => box.height > 0);
             const crosses = (box: DOMRect, edge: number) => box.top < edge && box.bottom > edge;
-            const limit = Math.min(pane.scrollHeight - pane.clientHeight - pane.scrollTop,
-              pane === list ? bottom - top : root.getBoundingClientRect().top - top);
-            // In a short list the edge may have to pass through button padding.
-            // Always keep text, inputs and the adjacent Answer button whole.
-            const required = "input, textarea, [data-decision-send]";
-            for (const controls of [required + ", button", required]) {
-              const before = rows(controls);
-              let dy = 0;
-              while (dy <= limit && before.some(({ box }) => crosses(box, top + dy) || crosses(box, bottom + dy))) dy++;
-              if (dy > limit) continue;
-              pane.scrollTop += dy;
-              break;
-            }
+            // Search the full list on desktop. On phones the explanation scrolls with it.
+            const remaining = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+            const limit = pane === list ? remaining : Math.min(remaining, root.getBoundingClientRect().top - top);
+            const before = rows();
+            let dy = 0;
+            while (dy <= limit && before.some(({ box }) => crosses(box, top + dy) || crosses(box, bottom + dy))) dy++;
+            if (dy <= limit) pane.scrollTop += dy;
             // Read back actual positions after browser scroll clamping and rounding.
             const rootBox = root.getBoundingClientRect();
             const cut: string[] = [];
-            for (const { text, box } of rows(required)) {
+            for (const { text, box } of rows()) {
               if (crosses(box, top) || crosses(box, bottom)) cut.push(text);
             }
             for (const element of [root, tab]) {
@@ -43142,6 +43136,10 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               answers: root.querySelectorAll("[data-legatus-answer]").length,
               text: root.textContent ?? "",
               cut, frame: { top, bottom, scrollTop: pane.scrollTop },
+              skipRows: [...list.querySelectorAll("[data-prototype-question-skip]")].map((row) => {
+                const { top, bottom } = row.getBoundingClientRect();
+                return { top, bottom };
+              }),
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
             };
