@@ -1730,7 +1730,7 @@ test("curation shows an interrupted run and its committed work", async () => {
   getAnswer = curatorRecord({ lastRun: { id: "curate_partial", state: "partial", claimedAt: ago(65), endedAt: ago(5),
     conversationId: null, failure: null,
     counts: { calls: 2, changed: 1, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "curation");
   const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
   expect(last.textContent).toContain("partial, resumable");
   expect(last.textContent).toContain("2 calls");
