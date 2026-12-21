@@ -18,6 +18,7 @@ import { seatTickReminders, seatTickStoppedLanes, taskIsOverdue, reminderDeliver
 import { TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_MOVE } from "@/lib/tasks/dueStep";
 import type { EffectiveSeatTickSettings } from "./seatTickSettings";
 import {
+  laneAnnouncementKey,
   SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT,
   SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT,
   SEAT_TICK_REPORTED_STALLS_LIMIT,
@@ -400,6 +401,9 @@ function dischargedThrough(input: SeatTickCheckInput, cursor: number | null): nu
  */
 export const AUTO_ROTATE_COOLDOWN_MS = 60 * 60_000;
 export const AUTO_ROTATE_NUDGE_AFTER_MS = 15 * 60_000;
+/** Below a compaction point Claude is known to use, the rotation trigger sits at
+    this share of it, so a seat between ticks still rotates before Claude compacts. */
+export const AUTO_ROTATE_COMPACTION_MARGIN = 0.9;
 
 export function seatTurnProgressing(seat: SeatTickSeatInput): boolean {
   if (seat.turn !== "busy") return false;
@@ -1413,7 +1417,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const verifiedIdleDue = verifiedIdleWakeDue(input);
   const lastWake = instant(input.state.lastWakeAt);
   if (wakeDue || laneEvents.some(event => Date.parse(event.at) > lastWake)
-    || ownLanes.some(lane => instant(lane.updatedAt) > lastWake)) {
+    || ownLanes.some(lane => lane.settled === "needs_decision" || instant(lane.updatedAt) > lastWake)) {
     /* Fresh lane events are due on the next check. Routine progress never
        wakes on its own, and recent merges remain owed after their lane finishes.
 
@@ -1971,9 +1975,8 @@ export function seatTickOwedOutcomes(items: readonly SeatTickItem[]): { key: str
       continue;
     }
     if (!item.laneAnnouncement) continue;
-    const split = item.laneAnnouncement.lastIndexOf(":");
-    const laneId = item.laneAnnouncement.slice(0, split);
-    const state = OWED_LANE_STATES[item.laneAnnouncement.slice(split + 1) as SeatTickOwnLaneInput["settled"]];
+    const [laneId, settlement] = item.laneAnnouncement.split(":", 2);
+    const state = OWED_LANE_STATES[settlement as SeatTickOwnLaneInput["settled"]];
     if (!laneId || !state) continue;
     add(`lane:${laneId}:${state}`, `lane ${laneId.slice(0, 8)} ${state}`);
   }
@@ -2202,7 +2205,7 @@ function wakeItems(context: {
       occurredAt: lane?.updatedAt ?? pullRequest.updatedAt,
       id: `#${pullRequest.number}`,
       label: `${pullRequest.title} — open pull request from ${pullRequest.pipelineTitle}, unmerged since that lane finished${pullRequest.lastFixUnreviewed ? "; last fix not re-reviewed" : ""}${pullRequest.mergeBlocked ? `; merge stopped: ${pullRequest.mergeBlocked}` : ""}${taskWaitNote(pullRequest.taskWaits)}`,
-      ...(lane ? { laneAnnouncement: `${lane.id}:${lane.settled}` } : {}),
+      ...(lane ? { laneAnnouncement: laneAnnouncementKey(lane) } : {}),
     });
   }
   /* A lane whose open pull request is already on the agenda is that pull
@@ -2217,7 +2220,7 @@ function wakeItems(context: {
        special: it rides the same reason, the same agenda order and the same
        per-wake bound as every other own-lane line, and the bound cutting it is
        what leaves it unannounced and offerable next time. */
-    items.push({ kind: lane.settled === "provisioned" ? "provisioning" : "pipeline", id: lane.id, occurredAt: lane.updatedAt, label: ownLaneLabel(lane), laneAnnouncement: `${lane.id}:${lane.settled}` });
+    items.push({ kind: lane.settled === "provisioned" ? "provisioning" : "pipeline", id: lane.id, occurredAt: lane.updatedAt, label: ownLaneLabel(lane), laneAnnouncement: laneAnnouncementKey(lane) });
   }
   for (const event of context.laneEvents) {
     items.push({ kind: "event", id: event.pipelineId ?? event.type, occurredAt: event.at, label: `${event.type}: ${event.summary}`,
@@ -2267,6 +2270,9 @@ function wakeItems(context: {
     if (existing) {
       existing.stallToken = laneStallToken(entry.pipeline);
       existing.label += `; ${entry.reason}`;
+      const decisionVersion = existing.laneAnnouncement && decisionAnnouncementScope(existing.laneAnnouncement)
+        ? `decision:${existing.laneAnnouncement}` : null;
+      if (decisionVersion) existing.creditVersions = [...new Set([...(existing.creditVersions ?? []), decisionVersion])];
       return;
     }
     items.push({ kind: "pipeline", id: entry.pipeline.id, label: `${entry.pipeline.title} — ${entry.reason}`, stallToken: laneStallToken(entry.pipeline) });
@@ -2295,8 +2301,14 @@ function wakeItems(context: {
   for (const reminder of context.reminders) {
     const existing = items.find(item => item.kind === reminder.kind && item.id === reminder.id);
     if (existing) {
+      const decisionLabel = existing.laneAnnouncement && decisionAnnouncementScope(existing.laneAnnouncement)
+        ? existing.label : null;
       const fulfilled = agendaVersion(existing, input);
       Object.assign(existing, reminder);
+      /* A pause reminder may replace this item's label, while its decision
+         token still earns delivery credit. Keep the decision visible in the
+         merged line so the proof matches what the seat can read. */
+      if (decisionLabel) existing.label = `${existing.label}; ${decisionLabel}`;
       if (fulfilled) existing.creditVersions = [...new Set([...(existing.creditVersions ?? []), fulfilled])];
     }
     else items.push(reminder);
@@ -2587,7 +2599,7 @@ export function seatTickWakeCommit(
     ...telegramFailuresLanded(state, commit, agendaVersions),
     ...(formPageAfter ? { formPageAfter } : {}),
     itemsShown: mergeAgendaVersions(state.itemsShown ?? [], agendaVersions.map(version => reminderDeliveredVersion(version, now)), commit.activeStallTokens, now),
-    announcedLanes: announced(state.announcedLanes ?? [], commit.announcedLanes ?? []),
+    announcedLanes: laneAnnouncements(state.announcedLanes ?? [], commit.announcedLanes ?? []),
     announcedMaintenance: maintenanceAnnouncements(state.announcedMaintenance ?? [], commit.announcedMaintenance ?? []),
     announcedDeploys: announced(state.announcedDeploys ?? [], commit.announcedDeploys ?? [], SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT),
     ...(commit.deployResumeThrough && Number.isFinite(Date.parse(commit.deployResumeThrough)) ? { deployResumeThrough: new Date(Math.max(
@@ -2613,8 +2625,19 @@ function telegramFailuresLanded(state: SeatTickProjectState, commit: SeatTickWak
   return { telegramFailuresShown: [...kept, ...landed.map(id => ({ id, ...recipient }))].slice(-SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT) };
 }
 
-/** Keep each lane announcement until source eligibility expires. Deployments
-    retain their separate bounded history. */
+/** Keep the latest landed decision for each eligible lane, clearing any
+ * unversioned credit for that decision when the new proof lands. */
+function laneAnnouncements(before: readonly string[], landed: readonly string[]): string[] {
+  const decided = new Set(landed.map(decisionAnnouncementScope).filter(scope => scope !== null));
+  const retained = decided.size ? before.filter(token => !decided.has(token.split(":", 2).join(":"))) : before;
+  return announced(retained, landed);
+}
+
+function decisionAnnouncementScope(token: string): string | null {
+  const [laneId, settlement, stageId] = token.split(":", 3);
+  return settlement === "needs_decision" && stageId ? `${laneId}:${settlement}` : null;
+}
+
 function announced(before: readonly string[], landed: readonly string[], limit?: number): string[] {
   const merged = [...new Set([...before.filter((id) => !landed.includes(id)), ...landed])];
   return limit === undefined ? merged : merged.slice(-limit);
@@ -2683,7 +2706,8 @@ function agendaVersion(item: SeatTickItem, input: SeatTickCheckInput): string | 
   const resumeAfter = pipeline?.pausedBy === "seat"
     ? seatSettledDeploys(input).at(-1)?.deploymentId ?? input.state.announcedDeploys?.at(-1) ?? null
     : null;
-  return `${hash([kind, item.id])}@${hash([source, resumeAfter])}`;
+  const decision = item.laneAnnouncement && decisionAnnouncementScope(item.laneAnnouncement) ? [item.laneAnnouncement] : [];
+  return `${hash([kind, item.id])}@${hash([source, resumeAfter, ...decision])}`;
 }
 
 /** Replace the prior version of an item; retain a bounded recent history.
@@ -2758,6 +2782,7 @@ function visibleWakeAcknowledgments(state: SeatTickProjectState, commit: SeatTic
       case "child": return named("child", id);
       case "shown": return named("child", id.slice(0, id.lastIndexOf("@")));
       case "lane": {
+        if (decisionAnnouncementScope(id)) return false;
         const lane = id.slice(0, id.lastIndexOf(":"));
         return named("pipeline", lane) || named("provisioning", lane);
       }

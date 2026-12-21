@@ -7,6 +7,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { deliveryPullRequestRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalRepository } from "@/lib/forge/resolve";
+import { isReviewGate } from "@/lib/roles/sizing";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
@@ -43,8 +44,30 @@ function recheckResult(attempt: PipelineStageAttempt): string {
   return `**Last fix re-checked with ${findings.length} findings left${severities.length ? ` (${severities.join(", ")})` : ""}.**`;
 }
 
+function passedReviewOfHead(pipeline: Pipeline, attempt: PipelineStageAttempt, head: string): boolean {
+  if (attempt.historical || attempt.verdict?.status !== "pass" || attempt.verdict.blocked || attempt.verdict.findings?.length
+    || (attempt.reviewHeadSha ?? attempt.reviewedHead ?? attempt.report?.provenance.head) !== head) return false;
+  const stage = pipeline.stages.find(candidate => candidate.id === pipeline.cursor?.stageId);
+  const role = attempt.effectiveRole.roleId;
+  return stage !== undefined && pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1) === attempt
+    && (isReviewGate(stage) || role === "reviewer" || role === "visual-critic");
+}
+
 const RESULT_START = "<!-- delegatus:latest-pipeline-result -->";
 const RESULT_END = "<!-- /delegatus:latest-pipeline-result -->";
+const REVIEW_PASSED = "Review passed with no findings on this head.";
+
+function replaceStaleReviewResult(body: string, head: string): string | undefined {
+  const start = body.indexOf(RESULT_START);
+  if (start < 0) return;
+  const content = start + RESULT_START.length;
+  const end = body.indexOf(RESULT_END, content);
+  if (end < 0) return;
+  const previous = /^\r?\n## Latest pipeline result\r?\n\r?\nHead: `([0-9a-f]{40})`\r?\n/i.exec(body.slice(content, end))?.[1];
+  if (!previous || previous.toLowerCase() === head.toLowerCase()) return;
+  return body.slice(0, content) + `\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${REVIEW_PASSED}**\n` + body.slice(end);
+}
+
 function replaceLatestResult(body: string, update: string, legacyReports: string[]): string {
   const start = body.indexOf(RESULT_START);
   const end = start < 0 ? -1 : body.indexOf(RESULT_END, start);
@@ -192,7 +215,10 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
   const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
   const recheck = terminalRecheck(pipeline, acceptedHead);
-  const refresh = isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh);
+  const budgetRefresh = pendingRefresh?.kind !== "review-pass"
+    && (isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh));
+  const reviewRefresh = pendingRefresh?.kind === "review-pass" || (!budgetRefresh && passedReviewOfHead(pipeline, attempt, acceptedHead));
+  const refresh = budgetRefresh || reviewRefresh;
   // Summary/output are internal reports. Deferred refreshes also derive the
   // public result from the durable producer, including records from old controllers.
   const publicResult = (producer = stagePullRequestProducer(pipeline, attempt)) =>
@@ -306,7 +332,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       return found;
     }));
   };
-  const findWithGitEvidence = async (): Promise<Found> => {
+  const findWithGitEvidence = async (verifiedNumber?: number): Promise<Found> => {
     const found = await find();
     if (found.ok) return found;
     if (!ownsPublication()) return found;
@@ -353,12 +379,12 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       // No forge writes on this path. Retain the linked PR (or the validated
       // discovery), and re-read the forge on the next settlement. The attempt
       // keeps the advisory across storage/restart without changing its verdict.
-      const number = found.retryHead ? found.number! : delivery.target.pr ?? null;
+      const number = found.number ?? verifiedNumber ?? delivery.target.pr ?? null;
       if (refresh && number !== null) {
-        const summary = publicResult();
+        const summary = reviewRefresh ? REVIEW_PASSED : publicResult();
         if (summary.length > 60 * 1024) return refused("body", "size", "size");
         delivery.pendingPullRequestRefresh = { epoch: delivery.epoch, sha: acceptedHead, number,
-          summary };
+          summary, ...(reviewRefresh ? { kind: "review-pass" } : {}) };
       }
       attempt.error = found.retryHead
         ? "publication verified by Git; the pull request head is an older ancestor; forge confirmation deferred"
@@ -372,7 +398,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     if (!found.ok) return { ok: false, error: found.error, ...(found.privacy ? { privacy: found.privacy } : {}) };
     if (found.gitEvidence) {
       if (found.number !== null) delivery.target.pr = found.number;
-      else if (!refresh && pipeline.cursor?.stageId && attempt.n > 0) {
+      else if (!budgetRefresh && pipeline.cursor?.stageId && attempt.n > 0) {
         const pending = delivery.pendingFirstPullRequest;
         delivery.pendingFirstPullRequest = pending?.epoch === delivery.epoch && pending.sha === acceptedHead
           ? pending
@@ -388,11 +414,15 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     if (attempt.error?.startsWith("publication verified by Git;")) attempt.error = null;
     let number = found.number;
     if (number !== null && attempt.pullRequestInspection) attempt.error = attempt.pullRequestInspection.detail;
-    if (number === null || refresh) {
+    const incomplete = refresh && number !== null && (found.body === undefined || found.title === undefined);
+    if (pendingRefresh && incomplete) return { ok: false, error: "the deferred pull request body refresh needs a complete PR body and title read" };
+    const reviewBody = reviewRefresh && found.body !== undefined ? replaceStaleReviewResult(found.body, acceptedHead) : undefined;
+    const writeRefresh = budgetRefresh || reviewBody !== undefined;
+    if (number === null || writeRefresh) {
       const producer = stagePullRequestProducer(pipeline, attempt);
       const rawSummary = producer.report?.summary?.trim() || producer.output?.trim() || "";
       const rawResult = publicResult(producer);
-      const summary = refresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
+      const summary = reviewBody !== undefined ? REVIEW_PASSED : budgetRefresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
       const result = publicationSummary(rawResult);
       const update = `${RESULT_START}\n## Latest pipeline result\n\nHead: \`${acceptedHead}\`\n\n`
         + (recheck ? result : `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${result}`)
@@ -403,12 +433,9 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         .map(a => a.report?.summary?.trim() || a.output?.trim() || "");
       if (pendingRefresh) legacyReports.push(pendingRefresh.summary);
       // Older publication code could normalize the report before writing it.
-      const updatedBody = replaceLatestResult(found.body ?? "", update,
-        legacyReports.flatMap(report => [report, publicationSummary(report)]));
-      const alreadyUpdated = refresh && number !== null && found.body === updatedBody;
-      const incomplete = refresh && number !== null && (typeof found.body !== "string" || typeof found.title !== "string");
-      if (pendingRefresh && incomplete) return { ok: false, error: "the deferred pull request body refresh needs a complete PR body and title read" };
-      const body = alreadyUpdated ? found.body! : refresh ? updatedBody : publicationSummary(summary);
+      const body = reviewBody ?? (budgetRefresh ? replaceLatestResult(found.body ?? "", update,
+        legacyReports.flatMap(report => [report, publicationSummary(report)])) : publicationSummary(summary));
+      const alreadyUpdated = writeRefresh && number !== null && found.body === body;
       const title = found.title ?? publicationTitle(pipeline.task, summary, pipeline.prTitle);
       const hints = [...publicationLanguageHints("title", title), ...publicationLanguageHints("body", body),
         ...publicationLanguageHints("body", rawSummary), ...publicationLanguageHints("body", summary)];
@@ -491,9 +518,9 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         pipeline.worktreeDir, engineForgeWriteEnv(), { timeoutMs: 60_000 });
         // A timeout/status is no proof of whether a write landed. Read the
         // branch and, for a refresh, the body before accepting or retrying.
-        const recovered = await findWithGitEvidence();
+        const recovered = await findWithGitEvidence(reviewBody !== undefined ? number ?? undefined : undefined);
         if (!recovered.ok) return { ok: false, error: recovered.error };
-        if (recovered.gitEvidence && !refresh) {
+        if (recovered.gitEvidence && (!writeRefresh || reviewRefresh)) {
           if (recovered.number !== null) delivery.target.pr = recovered.number;
           else if (pipeline.cursor?.stageId && attempt.n > 0) {
             const pending = delivery.pendingFirstPullRequest;
@@ -507,9 +534,8 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         number = recovered.number;
         if (number === null) return { ok: false, error: written.code === 0
           ? "the forge answered without a linked delivery pull request" : "the delivery pull request could not be opened" };
-        if (refresh && recovered.body !== body)
+        if (writeRefresh && recovered.body !== body)
           return { ok: false, error: "the delivery pull request body refresh could not be verified; the stage cannot pass without it" };
-        if (refresh) delete delivery.pendingPullRequestRefresh;
       } finally { await fs.rm(directory, { recursive: true, force: true }); }
     }
     delivery.target.pr = number;

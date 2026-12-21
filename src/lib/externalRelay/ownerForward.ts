@@ -44,16 +44,19 @@ export function ownerForwardContext(request: ExternalRelayRequest, owner: OwnerI
     if (error.details.code === "unknown_project") project = spokenForwardProject(named, directory);
   }
   if (!project || isLegatusProject(project)) return;
+  return { project, messages: forwardedChatMessages(request, trigger) };
+}
 
+export function forwardedChatMessages(request: ExternalRelayRequest, trigger: NonNullable<ReturnType<typeof ownerRequesterTrigger>>): string[] {
   // The service supplies this one permitted window oldest first. Quote and
   // external reply metadata never contribute message text or sender identity.
   const prior = request.input.conversation.slice(0, request.input.conversation.indexOf(trigger));
   const boundary = prior.findLastIndex(row => !row.author.self && row.author.key === trigger.author.key);
-  if (boundary < 0) return { project, messages: [] };
+  if (boundary < 0) return [];
   const rows = prior.slice(boundary + 1);
   const speaker = (row: typeof trigger) => row.author.self ? null : row.author.key;
   const parent = rows.find(row => row.id === trigger.reply_to);
   const speakers = new Set(rows.map(speaker));
   const other = parent ? speaker(parent) : speakers.size === 1 ? speakers.values().next().value : undefined;
-  return { project, messages: rows.filter(row => speaker(row) === other && row.text.trim()).map(row => row.text) };
+  return rows.filter(row => speaker(row) === other && row.text.trim()).map(row => row.text);
 }

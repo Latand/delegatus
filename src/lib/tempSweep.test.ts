@@ -10,6 +10,7 @@ import { procBackend } from "@/lib/proc";
 import { mappedFileIdentity } from "@/lib/processFileIdentity";
 import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { plantKeepMarker, removeKeepMarkers } from "./runtime/keepMarker.testSupport";
+import { SWEEP_RSS_CAP_BYTES } from "./maintenance/limits";
 
 import {
   isOwnedTempConsumerName,
@@ -40,6 +41,7 @@ import {
   provenanceIdentity,
   strayTempPolicy,
   type TempProvenanceRow,
+  seedRetainedLinks,
 } from "./tempSweep";
 import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
 import { attemptProcessReferencesClear, attemptReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
@@ -1877,7 +1879,7 @@ test("the paths a refusing process names never stand in for its working director
   expect(attemptProcessReferencesClear(attempt, attempt, scan)).toBeTrue();
   expect(await warmCheckoutInventory(scan, new RepositoryLinkInventory())).toEqual({ checkouts: 0, incomplete: 0 });
   // The same paths read as a working directory would hold the tree and read the checkout.
-  const inspected: ProcessScan = { ownNamespace: null, processes: [{ ...refused, uninspectable: undefined }] };
+  const inspected: ProcessScan = { ownNamespace: null, processes: [{ ...refused, uninspectable: undefined, cwd: checkout }] };
   expect(attemptProcessReferencesClear(attempt, attempt, inspected)).toBeFalse();
   expect(await warmCheckoutInventory(inspected, new RepositoryLinkInventory())).toMatchObject({ checkouts: 1 });
 });
@@ -2381,3 +2383,87 @@ test("a temp sweep asked to pause inside its walk removes nothing on partial evi
   } finally { opendir.mockRestore(); }
   expect(fs.existsSync(path.join(candidate, "node_modules/pkg/index.js"))).toBeTrue();
 });
+
+test("retained-link seeding walks each physical checkout once with its own visited set and keeps only hard links", async () => {
+  // One shared visited set across every retained checkout held millions of
+  // identities and crossed the helper's memory cap; only link identities may
+  // outlive a walk.
+  const root = tempRoot(), first = path.join(root, "first"), second = path.join(root, "second"), alias = path.join(root, "alias");
+  fs.mkdirSync(first); fs.mkdirSync(second); fs.symlinkSync(first, alias);
+  for (let index = 0; index < 64; index++) fs.writeFileSync(path.join(first, `plain-${index}`), "plain");
+  fs.writeFileSync(path.join(first, "shared"), "shared"); fs.linkSync(path.join(first, "shared"), path.join(second, "shared"));
+  const sharedStat = fs.statSync(path.join(first, "shared"));
+  const walks: { directory: string; seenAtStart: number }[] = [];
+  let peakSeen = 0;
+  const measure = async (directory: string, seen: Set<string>, _includeRoot: boolean, _excluded: readonly string[], links: Set<string>) => {
+    walks.push({ directory, seenAtStart: seen.size });
+    for (const name of fs.readdirSync(directory)) {
+      const stat = fs.lstatSync(path.join(directory, name)), identity = `${stat.dev}:${stat.ino}`;
+      seen.add(identity);
+      if (stat.isFile() && stat.nlink > 1) links.add(identity);
+    }
+    peakSeen = Math.max(peakSeen, seen.size);
+    return 0;
+  };
+  const roots = [{ via: "", anchor: { pid: process.pid, namespace: "fixture" }, path: "/" }];
+  const linked = new Set<string>();
+  expect(await seedRetainedLinks(roots, [first, alias, second, path.join(root, "absent")], measure, linked)).toBe(2);
+  expect(walks.map(walk => walk.directory)).toEqual([first, second]);
+  expect(walks.every(walk => walk.seenAtStart === 0)).toBe(true);
+  expect(peakSeen).toBe(65);
+  expect([...linked]).toEqual([`${sharedStat.dev}:${sharedStat.ino}`]);
+  const hidden = new Set<string>();
+  await seedRetainedLinks(roots, [first], measure, hidden, () => false);
+  expect(hidden.size).toBe(0);
+});
+
+test("an installation-sized temp sweep over hundreds of hard-linked retained checkouts finishes in successive slices under the helper's memory cap", async () => {
+  // 300 retained checkouts share a package store by hard links, the way
+  // dependency installs leave them; 40 expired exports link into it too.
+  const root = tempRoot(), retained = tempRoot(), store = path.join(retained, "store");
+  fs.mkdirSync(store);
+  for (let index = 0; index < 200; index++) fs.writeFileSync(path.join(store, `f-${index}.js`), "x".repeat(4096));
+  const checkouts: string[] = [];
+  for (let index = 0; index < 300; index++) {
+    const checkout = path.join(retained, `checkout-${index}`);
+    fs.mkdirSync(path.join(checkout, "node_modules"), { recursive: true }); fs.mkdirSync(path.join(checkout, "src"));
+    for (let file = 0; file < 200; file++) fs.linkSync(path.join(store, `f-${file}.js`), path.join(checkout, "node_modules", `f-${file}.js`));
+    for (let file = 0; file < 30; file++) fs.writeFileSync(path.join(checkout, "src", `s-${file}.ts`), `export const value = ${file};`);
+    checkouts.push(checkout);
+  }
+  for (let index = 0; index < 40; index++) {
+    const directory = path.join(root, `llv-export-${index}`);
+    fs.mkdirSync(path.join(directory, "node_modules"), { recursive: true });
+    for (let file = 0; file < 50; file++) fs.linkSync(path.join(store, `f-${file}.js`), path.join(directory, "node_modules", `f-${file}.js`));
+    fs.writeFileSync(path.join(directory, "file.txt"), "export");
+  }
+  // Each pass runs as production runs it: its own helper process, the real
+  // measure, eight removals a slice, until no expired export is left.
+  const script = path.join(retained, "slice.ts"), list = path.join(retained, "checkouts.json");
+  fs.writeFileSync(list, JSON.stringify(checkouts));
+  fs.writeFileSync(script, `import fs from "node:fs";
+    import { sweepStaleTempDirs } from ${JSON.stringify(path.join(import.meta.dir, "tempSweep.ts"))};
+    const [root, list] = process.argv.slice(2);
+    const checkouts = JSON.parse(fs.readFileSync(list, "utf8"));
+    const report = await sweepStaleTempDirs({ maxAgeMs: 86_400_000, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+      worktrees: checkouts, accountedWorktrees: checkouts, maxRemovals: 8, containerMounts: async () => [],
+      // Directory change times cannot be set back; the sweep reads them three days on.
+      now: () => Date.now() + 3 * 86_400_000 });
+    console.log(JSON.stringify({ removed: report.removed.length, kept: report.kept, held: (report.held ?? []).slice(0, 3).map(row => row.reason),
+      errors: report.errors, peakRss: Number(/^VmHWM:\\s+(\\d+) kB/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? process.resourceUsage().maxRSS) * 1024 }));`);
+  const slices: { removed: number; kept: { deferred: number }; errors: string[]; peakRss: number }[] = [];
+  for (let slice = 0; slice < 10; slice++) {
+    const child = Bun.spawn([process.execPath, script, root, list], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited, error).toBe(0);
+    slices.push(JSON.parse(out.trim().split("\n").at(-1)!));
+    if (!slices.at(-1)!.kept.deferred) break;
+  }
+  const result = { slices: slices.length, removed: slices.reduce((sum, row) => sum + row.removed, 0), peakRss: Math.max(...slices.map(row => row.peakRss)) };
+  console.log(`temp sweep, installation-sized: ${JSON.stringify(result)} ${JSON.stringify(slices)}`);
+  expect(slices.flatMap(row => row.errors)).toEqual([]);
+  expect(result).toMatchObject({ slices: 5, removed: 40 });
+  expect(fs.readdirSync(root)).toEqual([]);
+  expect(checkouts.every(checkout => fs.existsSync(path.join(checkout, "node_modules", "f-0.js")))).toBeTrue();
+  expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+}, 240_000);

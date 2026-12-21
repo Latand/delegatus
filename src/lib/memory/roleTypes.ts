@@ -11,6 +11,8 @@ export type RulePrivacyHint = StaticFindingClass | "email_address";
 export const ROLE_MEMORY_BOUND = 15_000;
 export const CURATION_NEW_LESSONS = 10;
 export const CURATION_INTERVAL_MS = 6 * 60 * 60_000;
+/** A scheduled curator may use its read continuations throughout this turn. */
+export const CURATION_TURN_LIMIT_MS = 60 * 60_000;
 export const RULE_MAX_CHARS = 300;
 export const WHY_MAX_CHARS = 160;
 export const PROBLEM_MAX_CHARS = 300;
@@ -145,6 +147,8 @@ export interface RoleMemoryRule {
   mergedInto?: string;
   /** When this rule was merged; split descendants ignore merges added afterward. */
   mergedAt?: string;
+  /** Evidence retained when restoring a lesson that arrived as a correction duplicate. */
+  originalCorrectionMerge?: { into: string; at: string };
   hints: RulePrivacyHint[];
   source: RuleSource;
   createdAt: string;
@@ -152,6 +156,8 @@ export interface RoleMemoryRule {
   /** Every archive of this rule, oldest first; absent on rules that never left
       and on departures recorded before the log existed. */
   departures?: RuleDeparture[];
+  /** Review of this exact archived version during the one-time sweep. */
+  sweepReviewedAt?: string;
   versionOf?: string;
   /** Digest of the displaced wording, used for exact citation receipt lookups. */
   snapshotHash?: string;
@@ -199,7 +205,8 @@ export interface ScopeHistoryEntry {
   revertedAt?: string;
   undoSkipped?: string[];
   added: string[];
-  merged: { from: string; into: string }[];
+  /** Agent merges record whether the incoming lesson carried a correction. */
+  merged: { from: string; into: string; operatorCorrection?: boolean }[];
   archived: string[];
   restored?: string[];
   rewritten?: { id: string; version: string }[];
@@ -208,6 +215,8 @@ export interface ScopeHistoryEntry {
 }
 
 export interface RoleMemoryScopeRow {
+  /** Written in the same transaction as the partition and its undo receipt. */
+  curationCheckpoint?: { pass: string; revision: number; archiveRound: number; at: string };
   kind: "scope";
   scope: string;
   revision: number;
@@ -302,6 +311,8 @@ export interface RuleView {
 }
 
 export interface ScopeView {
+  /** Only the curator projection needs this progress marker. */
+  curationCheckpoint?: RoleMemoryScopeRow["curationCheckpoint"];
   scope: string;
   kind: ScopeKind;
   roleId: string | null;
@@ -336,7 +347,7 @@ export interface StageLessonView {
 
 export interface CuratorPassView {
   id: string;
-  state: "claimed" | "launching" | "running" | "succeeded" | "failed";
+  state: "claimed" | "launching" | "running" | "partial" | "succeeded" | "failed";
   claimedAt: string;
   endedAt: string | null;
   failure: string | null;

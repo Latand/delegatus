@@ -181,6 +181,7 @@ function bootInstrumentation(fenceWaitMs: number) {
       LLV_STATE_DIR: directory,
       LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
       LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+      LLV_ACCOUNT_QUOTA_DISABLED: "1",
       LLV_HOT_STATE_FENCE_WAIT_MS: String(fenceWaitMs),
       NEXT_RUNTIME: "nodejs",
       PORT: port,

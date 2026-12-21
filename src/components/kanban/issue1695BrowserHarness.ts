@@ -2502,123 +2502,6 @@ export async function capturePrototypeAlignment(page: Page, scope: string) {
 }
 
 
-/** Fish Audio model choices in the real message controls, without provider calls. */
-export async function captureFishAudioMenu(browser: Browser, mobile: boolean): Promise<void> {
-  const { expect } = await import("bun:test");
-  const os = await import("node:os");
-  const out = path.join(os.homedir(), "Pictures/delegatus-review/fish-audio");
-  fs.mkdirSync(out, { recursive: true });
-  const fish = { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeUntil: "2026-11-30", freeEnded: false };
-  const speech = { backend: "fishaudio", lockedByEnv: false, options: [
-    { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
-    { id: "elevenlabs", available: false, keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: "default", cap: 4000 },
-    { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 }, fish,
-  ] };
-  const server = await serveEvidenceFixture(path.resolve(".artifacts/fish-audio", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, { "/api/tts/backend": speech });
-  const readings: unknown[] = [];
-  try {
-    for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
-      const height = width === 320 ? 640 : mobile ? 844 : width === 1000 ? 700 : 900;
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${mobile ? "fast-tts=1&runtime=structured#c=conversation_running" : "scenario=fast-tts#c=conversation_export-impl"}`, { width, height }, scheme, locale, "reduce", mobile);
-      try {
-        const current = structuredClone(speech);
-        const saves: unknown[] = [];
-        await page.route("**/api/tts/backend", async (route) => {
-          if (route.request().method() === "POST") {
-            const body = route.request().postDataJSON(); saves.push(body);
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: body.model } : option);
-          }
-          await route.fulfill({ json: current });
-        });
-        await page.route("**/api/tts/voices?*", async (route) => route.fulfill({ json: { backend: "fishaudio", voices: [], truncated: false, selected: { id: "default", name: null, known: true } } }));
-        await page.route("**/api/tts", async (route) => {
-          if (route.request().method() !== "POST") { await route.fallback(); return; }
-          await route.fulfill({ status: 403, json: { error: "provider refused", code: "fishaudio-free-refused" } });
-        });
-        const control = page.locator(mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
-        await control.waitFor({ timeout: 20000 });
-        // The first navigation may already have read the fixture response; the menu refresh is authoritative.
-        await control.click({ button: "right" });
-        const menu = page.locator("[data-tts-menu]"); await menu.waitFor();
-        const group = menu.getByRole("group").filter({ hasNot: page.locator("input") });
-        expect(await group.getByRole("menuitemradio").count()).toBe(2);
-        expect(await menu.locator("[data-tts-provider]").count()).toBe(4);
-        expect(await menu.textContent()).toContain(locale === "en" ? "free until" : "безкоштовно до");
-        expect(await menu.textContent()).not.toMatch(/left click|лівий клік/);
-        expect(await menu.getByRole("menuitemradio").filter({ hasText: "Fish Audio" }).first().textContent()).toBe("Fish Audio");
-        const prefix = `${mobile ? "phone" : "desktop"}-${width}-${locale}-${scheme}`;
-        const readGeometry = () => menu.evaluate((node) => {
-          const menu = node.getBoundingClientRect();
-          const controls = [...node.querySelectorAll<HTMLButtonElement>("button")].map((button) => { const box = button.getBoundingClientRect(); return { label: button.textContent?.trim(), left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height, width: box.width }; });
-          return { left: menu.left, right: menu.right, top: menu.top, bottom: menu.bottom, background: getComputedStyle(node).backgroundColor, sideways: node.scrollWidth > node.clientWidth, controls };
-        });
-        for (const state of ["free", "paid", "ended"] as const) {
-          const models = group.getByRole("menuitemradio");
-          if (state === "paid") {
-            await models.nth(1).click(); await menu.waitFor({ state: "hidden" });
-            expect(saves).toEqual([{ backend: "fishaudio", model: "s2.1-pro" }]);
-            await control.click({ button: "right" }); await menu.waitFor();
-            expect(await models.nth(1).getAttribute("aria-checked")).toBe("true");
-            expect(await menu.textContent()).toContain(locale === "en" ? "Cyrillic letters cost about twice" : "вдвічі дорожче");
-            expect(await menu.textContent()).not.toContain("UTF-8");
-          }
-          if (state === "ended") {
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: "s2.1-pro-free", freeEnded: true } : option);
-            await page.keyboard.press("Escape"); await control.click({ button: "right" }); await menu.waitFor();
-            await page.waitForFunction((label) => document.querySelector("[data-tts-menu]")?.textContent?.includes(label), locale === "en" ? "free period ended" : "безкоштовний період закінчився");
-          }
-          await models.nth(1).scrollIntoViewIfNeeded();
-          const geometry = await readGeometry();
-          expect(geometry.left).toBeGreaterThanOrEqual(0); expect(geometry.right).toBeLessThanOrEqual(width);
-          expect(geometry.top).toBeGreaterThanOrEqual(0); expect(geometry.bottom).toBeLessThanOrEqual(height);
-          expect(geometry.sideways).toBe(false); expect(geometry.background).not.toBe("rgba(0, 0, 0, 0)");
-          const modelBoxes = geometry.controls.slice(-2);
-          expect(modelBoxes[0]!.bottom).toBeLessThanOrEqual(modelBoxes[1]!.top);
-          expect(modelBoxes[1]!.bottom).toBeLessThanOrEqual(geometry.bottom);
-          if (mobile) for (const box of modelBoxes) { expect(box.height).toBeGreaterThanOrEqual(44); expect(box.width).toBeGreaterThanOrEqual(44); }
-          await page.screenshot({ path: path.join(out, `${prefix}-${state}.png`) });
-          const text = (await menu.textContent()) ?? "";
-          // The selection is marked on the chosen model row only, the ended state promises no free read, and the provider has one name.
-          expect(text).not.toMatch(/\.\./); expect(text).not.toContain("fishaudio ·");
-          expect(await menu.getByRole("menuitemradio").first().evaluate((node) => node.className.includes("bg-accent/10"))).toBe(false);
-          if (state === "ended") { expect(text).not.toMatch(/No charge|Без оплати/); expect(text).not.toMatch(/Right-click|правою кнопкою/); }
-          const alertFrame = state === "free" ? "alert-refused" : state === "ended" ? "alert-ended" : null;
-          let alertReading: unknown = null;
-          if (alertFrame) {
-            await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-            await control.click();
-            const alert = page.locator("[data-tts-alert]"); await alert.first().waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-            expect(await alert.count()).toBe(1);
-            const words = await alert.evaluate((node) => ({ text: node.textContent ?? "", wordBreak: getComputedStyle(node).wordBreak, overflowWrap: getComputedStyle(node).overflowWrap, sideways: node.scrollWidth > node.clientWidth }));
-            expect(words.wordBreak).not.toBe("break-all"); expect(words.sideways).toBe(false); expect(words.text).not.toMatch(/HTTP|\.\./);
-            expect(words.text).toMatch(mobile ? /Press and hold|Затисніть/ : /Right-click|правою кнопкою/);
-            if (mobile) expect(words.text).not.toMatch(/Right-click|правою кнопкою/);
-            await page.screenshot({ path: path.join(out, `${prefix}-${alertFrame}.png`) });
-            alertReading = words;
-            await page.keyboard.press("Escape"); await alert.waitFor({ state: "detached" });
-            if (state === "free") { await control.click({ button: "right" }); await menu.waitFor(); }
-          }
-          readings.push({ width, height, locale, scheme, state, geometry, alert: alertReading });
-        }
-        if (mobile) {
-          current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, available: false } : option);
-          const prefix = `phone-${width}-${locale}-${scheme}`;
-          await control.click({ button: "right" }); await menu.waitFor();
-          await page.waitForFunction(() => /Fish Audio API|API-ключ Fish Audio/.test(document.querySelector("[data-tts-menu]")?.textContent ?? ""));
-          await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-          await control.click();
-          const alert = page.locator("[data-tts-alert]"); await alert.waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-          expect(await alert.count()).toBe(1); expect(await alert.textContent()).toContain("fishaudio-api-key");
-          await page.screenshot({ path: path.join(out, `${prefix}-alert-missing.png`) });
-        }
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    }
-    fs.mkdirSync("evidence/fish-audio", { recursive: true });
-    fs.writeFileSync(`evidence/fish-audio/${mobile ? "phone" : "desktop"}.json`, JSON.stringify({ driver: mobile ? "src/components/mobile/issue1671Evidence.browser.test.tsx" : "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
-  } finally { server.stop(); }
-}
-
 /** Read-aloud provider voice choices, rendered by both existing surface drivers. */
 export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolean): Promise<void> {
   const { expect } = await import("bun:test");
@@ -2627,7 +2510,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(path.resolve(".artifacts/read-aloud-voice", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined);
   const readings: unknown[] = [];
-  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "fish-jarvis", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
+  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
   try {
     for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
       const height = mobile ? (width === 320 ? 640 : 844) : width === 1000 ? 700 : 900;
@@ -2638,11 +2521,10 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
       let listCalls = 0; let synthesisCalls = 0; const saves: unknown[] = [];
       let release: (() => void) | undefined;
       let controlsReachable: { provider: boolean; voiceInput: boolean } | undefined;
-      const speech = () => ({ backend: state === "fish-jarvis" ? "fishaudio" : "elevenlabs", lockedByEnv: false, options: [
+      const speech = () => ({ backend: "elevenlabs", lockedByEnv: false, options: [
         { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
         { id: "elevenlabs", available: state !== "unconfigured", keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: state === "selected-unknown" || state === "alert-voice-not-found" ? "unknown-voice" : "voice-0", voiceLockedByEnv: state === "locked", cap: 4000 },
         { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 },
-        { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro", voice: "public-jarvis", cap: 4000 },
       ] });
       try {
         await page.route("**/api/tts/backend", async (route) => {
@@ -2653,8 +2535,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           listCalls++;
           if (state === "loading") await new Promise<void>((resolve) => { release = resolve; });
           if (state === "failed") { await route.fulfill({ status: 502, json: { error: "Missing voices_read permission", code: "provider-refused" } }); return; }
-          const fish = state === "fish-jarvis";
-          await route.fulfill({ json: { backend: fish ? "fishaudio" : "elevenlabs", voices: fish ? [{ id: "public-jarvis", name: "Jarvis", own: false }] : voices(), truncated: false, selected: { id: fish ? "public-jarvis" : state === "selected-unknown" ? "unknown-voice" : "voice-0", name: fish ? "Jarvis" : state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
+          await route.fulfill({ json: { backend: "elevenlabs", voices: voices(), truncated: false, selected: { id: state === "selected-unknown" ? "unknown-voice" : "voice-0", name: state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
         });
         await page.route("**/api/tts", async (route) => {
           if (route.request().method() !== "POST") { await route.fallback(); return; }
@@ -2729,7 +2610,6 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           }
           if (state === "unconfigured") expect(listCalls).toBe(beforeCalls);
           if (state === "locked") expect(await input.count()).toBe(0);
-          if (state === "fish-jarvis") { expect(await menu.textContent()).toContain("s2.1-pro · Jarvis"); expect(reading.providerRows.join(" ")).not.toContain("voice-0"); }
           if (state === "loaded") expect(reading.providerRows.join(" ")).not.toContain("Delegatus ·");
           if (state === "selected-unknown") expect(await group.getByRole("alert").textContent()).toContain("unknown-voice");
           await page.screenshot({ path: path.join(out, `${prefix}.png`) });
@@ -3240,6 +3120,11 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
   { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },
+  /* Storing a group's messages through its paired clone: off, on with its last read, refused, and refused at the switch. */
+  { surface: "telegram", name: "chat-intake-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=false]" },
+  { surface: "telegram", name: "chat-intake-on", scene: "telegram-intake", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=true]", absent: /intake_|rate_limited/ },
+  { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
+  { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
   { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
@@ -6940,4 +6825,60 @@ export async function captureOlderSheetFrames(browser: Browser, out: string) {
   } finally { server.stop(); }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
+}
+
+/**
+ * The answer timer's folded rows (docs/design/legatus/build-plan.md, slice 6),
+ * read inside the page for the kanban and phone drivers alike: every folded
+ * row under `scope` that carries a timer chip, with its whole title and chip
+ * measured from text ranges against the row, the scope and the visible band
+ * (under the phone's pinned bar when there is one). Self-contained, so
+ * `page.evaluate` can ship it.
+ */
+export function readTimerFoldedRows(scope: string) {
+  const root = document.querySelector<HTMLElement>(scope);
+  const frame = root?.getBoundingClientRect();
+  const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+  const top = Math.max(0, bar?.bottom ?? 0, frame?.top ?? 0);
+  const bottom = Math.min(innerHeight, frame?.bottom ?? innerHeight);
+  const rects = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+  const inside = (rect: DOMRect, box: { left: number; right: number; top: number; bottom: number }) =>
+    rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+  const rows = [...(root?.querySelectorAll<HTMLElement>("[data-decision-row]") ?? [])].filter((row) => row.querySelector("[data-timer-chip]"));
+  return rows.map((row) => {
+    const box = row.getBoundingClientRect();
+    const title = row.querySelector<HTMLElement>("[data-decision-row-title]");
+    const chip = row.querySelector<HTMLElement>("[data-timer-chip]")!;
+    const titleRects = title ? rects(title) : [];
+    const chipRects = rects(chip);
+    const band = { left: frame?.left ?? 0, right: frame?.right ?? innerWidth, top, bottom };
+    return {
+      title: title?.textContent ?? "",
+      chip: chip.textContent?.trim() ?? "",
+      tone: chip.getAttribute("data-timer-chip"),
+      lines: new Set(titleRects.map((rect) => Math.round(rect.top))).size,
+      /* A one-line clamp leaves scrollWidth past clientWidth; an ellipsis is drawn, never in the text. */
+      clipped: Boolean(title && (title.scrollWidth > title.clientWidth + 0.5 || title.scrollHeight > title.clientHeight + 0.5)),
+      titleWhole: titleRects.length > 0 && titleRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      chipWhole: chipRects.length > 0 && chipRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      overlap: titleRects.some((a) => chipRects.some((b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5)),
+      pulsing: getComputedStyle(chip.querySelector("[data-timer-ring]") ?? chip).animationName !== "none",
+    };
+  });
+}
+
+/** Whether every text range of `selector`'s element sits on one line (their vertical
+    centres agree, so a smaller badge on the same line still counts), and inside the viewport. */
+export function readOneLine(selector: string) {
+  const node = document.querySelector<HTMLElement>(selector);
+  if (!node) return null;
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+  const centres = rects.map((rect) => (rect.top + rect.bottom) / 2);
+  return {
+    text: node.textContent?.trim() ?? "",
+    oneLine: rects.length > 0 && Math.max(...centres) - Math.min(...centres) < 3,
+    inView: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+  };
 }

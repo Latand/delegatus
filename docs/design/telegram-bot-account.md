@@ -148,7 +148,9 @@ requirement's "existing credential file pattern" option is the one that exists.
   untouched.
 - The token lives in one module, `src/lib/telegram/bot/transport.ts`, which
   reads the file and holds the token in a closure. Everything else receives a
-  `BotTransport` whose only method is `call(method, params, signal)`. It exposes
+  `BotTransport` whose methods are `call(method, params, signal)` and
+  `download(filePath, { maxBytes })`, which reads a `getFile` path from the
+  Bot API's file endpoint under a byte bound. It exposes
   no property, getter or `toJSON` that can reach the token, so
   `JSON.stringify(transport)` and `util.inspect(transport)` show nothing.
 - **The URL is the leak.** The Bot API puts the token in the request path, so
@@ -502,6 +504,36 @@ Reusing the request ID after a successful send returns its receipt. A legacy
 receipt containing the retired confirmation prompt returns an uncertain outcome
 and directs the caller to inspect the destination before starting a new send.
 
+#### A secret the operator ordered
+
+The operator may order a secret delivered to them as a file. The order once
+met `document_secret` on every path, so `telegram_bot_send_document` takes an
+optional `operatorOrder` `{quote, via}`: the quoted order (which may not itself
+carry a secret) and whether it reached the caller directly or through the owner
+relay. Three server-side checks hold the path narrow:
+
+- The agent route binds the order to the caller's verified identity
+  (`src/lib/telegram/bot/secretOrder.ts`): the operator's browser session or
+  operator token, the operator's own spawn capability or root session, or a
+  project's current seat. These are the identities the relay clone tools
+  accept. A worker, a stage or a member-bound conversation answers
+  `secret_order_refused`, and a sender named in the arguments is ignored.
+- The service sends only to the paired owner's private chat, the chat the
+  current relay pairing names for owner reviews. It checks this at admission
+  and again before the file leaves. A group, another person's private chat, or
+  a missing pairing answers `secret_order_chat_refused`. That check stands in
+  for the allowlist, and the file goes as a document.
+- The content scan reports its class instead of refusing. Paths, the shown
+  filename and the caption are screened as before.
+
+Each ordered send writes a `secret_deliveries` row in the bot store before
+the file leaves. The row names who ordered, the quote and its route, who
+sent, the secret class, the chat and, once Telegram confirms, the message id
+and time. A definite refusal marks it refused, and an unconfirmed send leaves
+it pending. The row never holds the value, the path or a digest of either.
+Without `operatorOrder`, every chat and caller keeps the `document_secret`
+refusal unchanged.
+
 ## Decision 7 — Viewer routes
 
 - **`/api/telegram/bot`**, the operator surface for the panel. `GET` returns a
@@ -525,6 +557,42 @@ and directs the caller to inspect the destination before starting a new send.
   `GET ?op=chats`, `GET ?op=messages&chat=…`, and `POST {op:"send", …}` for the
   send, attributed with `callerConversationId(request)`. It returns the answer
   bodies above.
+
+### Host alerts
+
+`POST /api/telegram/bot/notify` lets a server's health script post to one
+chat without the Viewer's access key, which would open every operator action,
+and on a team install without a member session, which no script has
+(`src/app/api/telegram/bot/notify/route.ts`, `src/lib/telegram/bot/alertRoute.ts`).
+
+- **Settings.** `LLV_ALERT_CHAT` names the one chat; it must also be
+  allowlisted for posting. `LLV_ALERT_KEY_SHA256` lists the hex SHA-256
+  digests of the alert keys, one per sending host. Each also reads under its
+  `DELEGATUS_` name. Without both the route answers 404 and the proxy treats
+  the path like any other.
+- **Proxy.** Only a `POST` to exactly that path, on an install with both
+  settings and without a `Next-Action` header, passes the access key and the
+  identity gate, as the peer routes do. The Host pin, the write-origin rule
+  and the restart handoff still apply. An alert key presented anywhere else is
+  an unknown bearer.
+- **Guard.** The handler pins Host, refuses any request with `Origin` or
+  `Sec-Fetch-Site`, then hashes the bearer key and compares the digest with
+  every configured one in constant time; a miss answers 401 `forbidden` before
+  the body is read. The body is at most 16 KiB: `text` (1 to 3500 characters of
+  plain text, else 400 `text_too_long`), `clientRequestId` (1 to 128 printable characters) and an
+  optional `chat` that must equal the alert chat (else 403
+  `chat_not_allowed`). Other fields, such as `op`, are ignored.
+- **Send.** `sendAlert` posts under the caller key `alert:<first 8 hex of the
+  digest>`, so the existing `sends` claim deduplicates per key and request id
+  and never meets an agent's keys. Before claiming a new row it counts the
+  key's rows opened in the last hour (`sendsSince`); at 20 it answers 429
+  `rate_limited` with `Retry-After`. The count lives in `bot.sqlite`, so a
+  restart does not reset it, and the count and the claim run with no await
+  between them. A replay of a settled request id answers its receipt and is
+  not counted. Posts are stored as unidentified, like any key-only post; the
+  sending key is on the `sends` row. The answer is the send receipt, with
+  `attributedTo: { alert: <key id> }` in place of the unidentified
+  attribution.
 
 ## Decision 8 — the panel
 

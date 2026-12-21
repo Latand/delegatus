@@ -292,7 +292,9 @@ class ParkedRetry extends Error {
 }
 
 function equalValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  // The board protocol preserves untouched subtrees. Even a one-row patch
+  // otherwise serializes the entire launch map twice on the input thread.
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 function patchRows<T>(previous: readonly T[], incoming: readonly T[], keyOf: (value: T) => string): T[] {
@@ -1209,6 +1211,7 @@ export function createFilesClientCache(
     ...(Array.isArray(parsed.pipelines) ? { pipelines: data.pipelines } : {}),
     ...(Array.isArray(parsed.workflows) ? { workflows: data.workflows } : {}),
     ...(Array.isArray(parsed.tasks) ? { tasks: data.tasks } : {}),
+    ...(parsed.launchRoutes ? { launchRoutes: data.launchRoutes } : {}),
   });
 
   const legacyScopes = new Set<string>();

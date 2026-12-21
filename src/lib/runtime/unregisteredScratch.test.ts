@@ -71,7 +71,8 @@ const empty: ProcessScan = { ownNamespace: null, processes: [] };
 const unreadableHolder: ProcessScan = { ownNamespace: null, processes: [
   { pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "ssh-agent" },
 ] };
-const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false, paths, references });
+const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false,
+  ...(paths[0] ? { cwd: paths[0] } : {}), paths, references });
 /** Real reference observer and admission; fixed container, lane and custody observations. */
 const ports = (over: Partial<UnregisteredScratchPorts> = {}): UnregisteredScratchPorts => ({
   mode: "on", now: () => NOW, scan: () => empty, containers: async () => true, availableBytes: () => 400e9,
@@ -233,7 +234,7 @@ test("a container that mounts an ancestor at another path holds the roots: a pro
   const aliased = [bind(w.root, "/workspace")];
   const used = make(w, "llv-stage-ALIASD"), idle = make(w, "llv-stage-ALIAS2");
   // The process reports its cwd in its own mount namespace, /workspace for this home.
-  const inside: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, paths: ["/workspace/state/scratch/llv-stage-ALIASD"], references: [] }] };
+  const inside: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, cwd: "/workspace/state/scratch/llv-stage-ALIASD", paths: ["/workspace/state/scratch/llv-stage-ALIASD"], references: [] }] };
   const report = (await runUnregisteredScratchPass(w.store, { ...real, containerMounts: async () => aliased, scan: () => inside }))!;
   expect(report).toMatchObject({ removed: 0, examined: 2 });
   expect(report.kept.reference_container_reference_observer_hold).toBe(2);
@@ -244,7 +245,7 @@ test("a container that mounts an ancestor at another path holds the roots: a pro
   expect(fs.existsSync(used) && fs.existsSync(idle)).toBeTrue();
   // The same mount at the same path holds nothing, and the idle root goes while the used one stays through the scan.
   const samePath = { ...real, containerMounts: async () => [bind(w.root)] };
-  const live: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, paths: [used], references: [] }] };
+  const live: ProcessScan = { ownNamespace: "host-ns", processes: [{ pid: process.pid, namespace: "container-ns", stamped: false, cwd: used, paths: [used], references: [] }] };
   const same = (await runUnregisteredScratchPass(w.store, { ...samePath, scan: () => live, now: () => NOW + 24 * MINUTE }))!;
   expect(same).toMatchObject({ removed: 1, examined: 2 });
   expect(names(w)).toEqual(["llv-stage-ALIASD"]);

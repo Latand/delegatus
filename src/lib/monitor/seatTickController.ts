@@ -11,7 +11,7 @@ import { structuredDeliveryMcpObservation } from "@/lib/runtime/structuredDelive
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindResumedSeatTick } from "./resumedSeatTick";
 import { seatTickCheckErrorAlarm, seatTickDeliveryAlarm } from "./seatTickWatchdog";
-import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, assertSeatTickWork, guardedSeatTickPort, seatTickYield as yieldToRuntime } from "./seatTickWork";
+import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, seatTickIntervalNote, noteSeatTickInterval, seatTickOwedSources, settleSeatTickOwedSources, clearSeatTickOwedSources, assertSeatTickWork, guardedSeatTickPort, seatTickYield as yieldToRuntime } from "./seatTickWork";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
@@ -31,7 +31,8 @@ import {
   hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
   type SeatHostRecovery, type SeatHostRecoveryAlarm, type SeatHostRecoveryPorts,
 } from "./seatHostRecovery";
-import { reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
+import { closeRotatedPredecessorDeliveries, reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
+import { rotationPredecessorsOf } from "@/lib/orchestrator/authority";
 import { seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
@@ -120,6 +121,17 @@ import type {
   SeatTickVerdict,
   SeatTickVerdictKind,
 } from "./types";
+
+/* Predecessor deliveries close a day after admission, so an hourly look is
+   enough; a restart looks again at its first check. One entry per project. */
+const ROTATED_CLOSE_INTERVAL_MS = 60 * 60_000;
+const rotatedCloseRanAt = new Map<string, number>();
+function rotatedCloseDue(project: string, now: number): boolean {
+  const last = rotatedCloseRanAt.get(project);
+  if (last !== undefined && now - last < ROTATED_CLOSE_INTERVAL_MS && now >= last) return false;
+  if (rotatedCloseRanAt.size >= 512 && last === undefined) rotatedCloseRanAt.delete(rotatedCloseRanAt.keys().next().value!);
+  return true;
+}
 
 /**
  * The seat tick controller (issue #1245).
@@ -1543,6 +1555,7 @@ async function runSeatTickCheckWithJournal(
   project = canonicalOrchestratorProject(project);
   const work = new SeatTickWork(project, Math.min(dependencies.workBudgetMs ?? policy.checkIntervalMs / 4, policy.checkIntervalMs / 4),
     dependencies.workClock, dependencies.workScheduler);
+  work.owedSources = seatTickOwedSources(project);
   dependencies.workStarted?.(work);
   let journaled = true;
   const writeRecord = dependencies.appendRecord ?? (async (row: SeatTickRunRecord) => {
@@ -1626,10 +1639,10 @@ async function runSeatTickCheckWithJournal(
   } catch (error) {
     record = { schemaVersion: 1, at: new Date().toISOString(), project,
       seatEpoch: null, verdict: "error", reasons: [], items: 0, deferred: 0, eventsThrough: 0, delivery: null,
-      detail: `the check overflowed or was canceled: ${work.detail()}; ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}; retry within one interval` };
+      detail: `the check overflowed or was canceled: ${work.detail()}; ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}; retry within one interval${work.intervalNote ? `; ${work.intervalNote}` : ""}` };
     console.error(`[seat tick] ${record.detail}`);
     append(record);
-  } finally { work.close(); flushRecord(); await journalWrites; }
+  } finally { work.close(); settleSeatTickOwedSources(work); flushRecord(); await journalWrites; }
   // An alarm needs the check's complete journal history, which may still be
   // queued. The check result itself is already in the pending journal.
   if (record && journaled) {
@@ -1694,7 +1707,10 @@ async function runSeatTickAttempt(
   const canonical = canonicalOrchestratorProject(project);
 
   try {
-    await seatTickMutation("state.open", () => (dependencies.readState ?? readSeatTickState)(canonical));
+    const opened = await seatTickMutation("state.open", () => (dependencies.readState ?? readSeatTickState)(canonical));
+    /* The roster runs one project at a time; when it outgrows the interval a
+       project's checks drift apart. Say so on the check's own line. */
+    noteSeatTickInterval(opened?.lastCheckAt, policy.checkIntervalMs, dependencies.sources?.now() ?? Date.now());
     try { return await withViewerOperation("seat-tick.check", () => check(canonical, policy, dependencies, appendRecord)); }
     finally { resumeAfterLegatusTick(canonical); }
   } catch (error) {
@@ -1918,6 +1934,17 @@ async function check(
   };
   // Host loss, MCP health and delivery progress are separate observations.
   // Bind the bounded host probe to the seat and registry identity across I/O.
+  /** The registry's reason this session's resume is refused until the
+      machine restarts, or null when a later attempt may still succeed. */
+  const resumeFenceFor = (conversationId: string): string | null => {
+    try {
+      const registry = sources.registry();
+      const conversation = registry.conversation(conversationId as never);
+      const generation = conversation?.generations.at(-1);
+      return conversation && generation
+        ? registry.resumeFencedUntilReboot({ engine: conversation.engine, sessionId: generation.id }) : null;
+    } catch { return null; } // An unreadable registry proves no fence.
+  };
   const hostReachabilityFor = async (seat: { conversationId: string; seatEpoch: number }, observed = recoveryIdentity(seat.conversationId)) => {
     let deadHost = false;
     let live = false;
@@ -1950,8 +1977,13 @@ async function check(
           const generation = conversation?.generations.at(-1);
           const domain = generation && conversation ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id })
             ?.structuredHost?.signalDomain : undefined;
-          deadHost = row?.verified === true && row.reason === "host_gone_turn_settled" && domain?.retired === true
+          const settled = row?.verified === true && row.reason === "host_gone_turn_settled";
+          deadHost = settled && domain?.retired === true
             && !!exit?.process.bootEpoch && sameRecordedProcessIdentity(domain.native, exit.process);
+          /* A resume claimed this writer after the reap, so the reaped host no
+             longer describes the seat; that resume failed with every process
+             it recorded gone, and its fence lasts until the machine restarts. */
+          if (!deadHost && settled && resumeFenceFor(seat.conversationId)) deadHost = true;
           if (!deadHost) detail = "orphan reap lacks verified retirement evidence for this host";
         }
       }
@@ -2213,7 +2245,23 @@ async function check(
     const id = seatHostRecoveryKey(canonical, seat.seatEpoch, `host-loss:${seat.conversationId}`);
     const now = sources.now();
     const same = previous?.id === id ? previous : null;
+    /* A refusal that lasts until the machine restarts is no failure to back
+       off from: no later attempt of this boot can take the writer claim. The
+       seat is replaced now, and the rotation carries its undelivered work to
+       the successor. A rotation that did not start leaves the ordinary
+       unrevived record and its backoff. */
+    const rotateFencedSeat = async (): Promise<boolean> => {
+      const fence = resumeFenceFor(seat.conversationId);
+      if (!fence) return false;
+      const rotationId = seatHostRecoveryKey(canonical, seat.seatEpoch, seat.conversationId);
+      const before = JSON.stringify(readState(canonical).hostRecovery ?? null);
+      await rotateLostSeat(seat, null, `seat host revival impossible: ${fence}`);
+      const after = readState(canonical).hostRecovery;
+      return after?.id === rotationId && JSON.stringify(after) !== before;
+    };
     if (same?.retryAt && Date.parse(same.retryAt) > now) {
+      // A fence that appeared after the backed-off attempt is not waited out.
+      if (same.state === "unrevived" && await rotateFencedSeat()) return;
       recoveryDetail = `seat host revival: ${same.state}; next attempt ${same.retryAt}`;
       return;
     }
@@ -2258,6 +2306,7 @@ async function check(
       detail = error instanceof Error ? error.message : "host revival failed";
     }
     if (!stillDesignated()) return;
+    if (state === "unrevived" && await rotateFencedSeat()) return;
     const at = new Date(sources.now()).toISOString();
     const record: SeatHostRecovery = { id, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, at, state,
       detail: redactMonitorText(detail).slice(0, 500), told: false, attempts, ...(lost ? { lost } : {}),
@@ -2457,7 +2506,7 @@ async function check(
     if (!seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? []))
       throw new DeliveryAdmissionRefusedError(sender ? LEGATUS_ACCESS_CHANGED : "legatus-project-scope-changed");
   };
-  const reconcileResponse = async () => {
+  const reconcileResponse = async (phase: "opening" | "landed") => {
     const row = readState(canonical).wakeResponse;
     if (!row || !sources.wakeResponse) return;
     const active = sources.seatFor(canonical).active;
@@ -2522,8 +2571,7 @@ async function check(
       || evidence.scan && JSON.stringify(evidence.scan) !== JSON.stringify(row.scan))
       await persist({ ...row, progressAt: progress, ...(evidence.turnId ? { turnId: evidence.turnId } : {}), ...(evidence.generationId ? { generationId: evidence.generationId } : {}),
         ...(evidence.scan ? { scan: evidence.scan } : {}) });
-    if (!same() || sources.now() - Date.parse(progress) < row.boundMs) return;
-    responseHeld = true;
+    if (phase === "landed" || !same() || sources.now() - Date.parse(progress) < row.boundMs) return;
     let detail = evidence.wait;
     const quota = readSeatQuotaObligation(canonical);
     if (quota && ["owed", "submitted"].includes(quota.state) && quota.seat.conversationId === row.conversationId
@@ -2602,7 +2650,7 @@ async function check(
       card(`Delivered wake recovery nudge: ${outcome.ok ? "delivered or retained under its original key" : "not confirmed; same key retained for reconciliation"}.`);
     };
   };
-  await reconcileResponse();
+  await reconcileResponse("opening");
   // Quota retains the original send, while accounting for earlier deliveries
   // still proceeds below. An incremental verification is a visible hold.
   let quotaHeld = false;
@@ -2685,6 +2733,22 @@ async function check(
       await seatTickMutation("delivery.reconcile-unconfirmed", () =>
         reconcileSeatUnconfirmedDeliveries(sources.registry(), openingSeat.conversationId as `conversation_${string}`, current));
     } catch { /* An unreadable transcript or busy writer leaves the alarm standing for the next check. */ }
+    if (sources.rotationRecord && rotatedCloseDue(canonical, sources.now())) {
+      const rotationRecord = sources.rotationRecord;
+      try {
+        await seatTickMutation("delivery.close-rotated", () => {
+          const registry = sources.registry();
+          const seat = { project: openingSeat.project, conversationId: openingSeat.conversationId! };
+          // Aliases resolve inside the one registry read that supplied them.
+          const predecessors = registry.withConversationAliases(resolve => {
+            const record = rotationRecord(resolve);
+            return record ? rotationPredecessorsOf(seat, record) : null;
+          });
+          return closeRotatedPredecessorDeliveries(registry, seat.conversationId, predecessors, sources.now(), current);
+        });
+        rotatedCloseRanAt.set(canonical, sources.now());
+      } catch { /* A busy writer or unreadable seat store retries at the next check. */ }
+    }
   }
   await reconcileHostRecoveryAlarm(openingSeat, openingReachability?.observation ?? null);
   opened = seatTickStateForEpoch(readState(canonical), openingSeat?.seatEpoch ?? null);
@@ -2821,6 +2885,14 @@ async function check(
     settled = { ...settled, quotaAlarm: undefined };
   }
 
+  // A queued delivery can land after the opening response check. Observe its
+  // answer before preparing another ordinary wake, or admission will refuse
+  // that wake and leave a second outstanding dispatch. Recovery still goes
+  // through the opening quota and control checks on the next pass.
+  if (sources.wakeResponse && !opened.wakeResponse && settled.wakeResponse) {
+    await reconcileResponse("landed");
+    settled = readState(canonical);
+  }
   let incomingRecoveryRecord: SeatHostRecovery | undefined;
   // Keep the host-only attempt and its backoff when a reaped host cannot yet
   // be resumed. Original delivery receipts keep their own settlement fences.
@@ -3203,7 +3275,7 @@ async function check(
     deferred: verdict.kind === "wake" ? verdict.deferred : 0,
     eventsThrough: state.eventsThrough ?? 0,
     delivery,
-    detail: [alarm?.detail, rollbackDetail, authDetail, autoRotateDetail, recoveryDetail, admissionDetail, verdictDetail(verdict), fenceDetail, sendDetail, ...maintenanceDetails, seatTickSkippedSources()].filter((part): part is string => !!part).join("; ") || null,
+    detail: [alarm?.detail, rollbackDetail, authDetail, autoRotateDetail, recoveryDetail, admissionDetail, verdictDetail(verdict), fenceDetail, sendDetail, ...maintenanceDetails, seatTickSkippedSources(), seatTickIntervalNote()].filter((part): part is string => !!part).join("; ") || null,
   };
   appendRecord(record);
   return record;
@@ -3692,6 +3764,7 @@ export function stopSeatTick(): void {
   tickHost.__llvSeatTickQueueNext = 0;
   tickHost.__llvSeatTickProjects?.clear();
   tickHost.__llvSeatTickPasses?.clear();
+  clearSeatTickOwedSources();
   const timer = tickHost.__llvSeatTickTimer;
   if (timer) clearInterval(timer);
   tickHost.__llvSeatTickTimer = undefined;

@@ -11,6 +11,7 @@ import { messageTextAttachmentFromText } from "@/lib/messageTextAttachment";
 import { resolveLink } from "@/lib/artifact/linkTarget";
 import { artifactContentUrl } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
+import { useFileGrant } from "./fileGrant";
 
 import { ChevronUp, FileText, Layers } from "../icons";
 import { stripTaskReferencePrelude, taskReferencesFromText } from "@/lib/selection/selectedContext";
@@ -35,7 +36,8 @@ import { tr } from "./parse";
  * width, opacity, padding, type size, markdown, the long-message disclosure
  * and the action gutter are written once.
  *
- * The row is a column: the message line, which is identical in every state,
+ * Projected messages keep their actions in the bubble. For other rows,
+ * the row is a column: the message line, which is identical in every state,
  * and an optional slot under it that only a proven failure fills. The action
  * gutter is a fixed-size box — the copy control's own geometry — so swapping
  * the pending affordance for the copy control moves nothing. The row places
@@ -76,9 +78,12 @@ export function UserMessageRow({
 }) {
   const isMobile = useIsMobile();
   const delivery = useContext(MessageDeliveryPresentation);
+  /* A delivered message carries no indicator: it is drawn like every other
+     delivered row, the copy control beside it; only its marker stays. */
+  const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
     action = undefined;
-    below = delivery.below;
+    below = undefined;
     sender = delivery.sender ?? sender;
     rowAttributes = {
       ...rowAttributes,
@@ -94,13 +99,14 @@ export function UserMessageRow({
   const body = tasks?.length ? stripTaskReferencePrelude(rawText, tasks).replace(/^\n+/, "") : rawText;
   const attachment = messageTextAttachmentFromText(body);
   const attachmentTarget = attachment ? resolveLink(attachment.path) : null;
+  const grant = useFileGrant();
   /* A message that went as a file shows the operator's own opening words; the
      footer names the file beside the count of their other attachments. */
   const text = attachment ? attachment.excerpt ?? "" : body;
   const long = !attachment && text.length > LONG_MESSAGE;
   const gutter = action ?? <CopyButton text={copyText ?? body} label={tr("feed.copyMd")} className={MESSAGE_ACTION} />;
   return (
-    <div className="my-3 flex flex-col items-end" {...rowAttributes}>
+    <div className="my-3 flex flex-col items-end" data-message-row-root="" {...rowAttributes}>
       {sender ? <SenderLine sender={sender} mobile={isMobile} /> : null}
       {tone === "context" ? (
         <span data-message-context-chip className="mb-0.5 inline-flex items-center gap-1 text-caption font-semibold text-info">
@@ -112,11 +118,13 @@ export function UserMessageRow({
         className="group/msg flex w-full items-start justify-end gap-1.5"
         data-mobile-message={isMobile ? "user" : undefined}
       >
-        {isMobile ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
+        {isMobile || indicated ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
         {/* Mobile v2 (#1439, lane 4): the user keeps the bubble, at 86% and
             15 px on the phone (README §2.6). */}
         <div
           data-user-bubble
+          style={indicated ? { position: "relative", paddingRight: isMobile ? 44 : 36, minHeight: isMobile ? 44 : 36 }
+            : delivery ? { position: "relative" } : undefined}
           className={`${isMobile
             ? "max-w-[86%] whitespace-pre-wrap break-words rounded-surface bg-user px-3 py-[9px] text-title leading-[1.45]"
             : `${BUBBLE_MEASURE} whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5`}${tone === "context" ? " border border-dashed border-info/45" : ""}`}
@@ -151,12 +159,12 @@ export function UserMessageRow({
                   {tr("composer.attachmentsCount", { count: attachment.operatorPaths.length })}
                 </span>
               ) : null)}
-              <a data-text-attachment href={artifactContentUrl(attachment.path)}
+              <a data-text-attachment href={artifactContentUrl(attachment.path, { grant })}
                 onClick={(event) => {
                   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
                     || attachmentTarget?.kind !== "file") return;
                   event.preventDefault();
-                  openArtifactPreview(attachment.path, attachmentTarget);
+                  openArtifactPreview(attachment.path, attachmentTarget, { grant });
                 }}
                 className="inline-flex items-center gap-1 rounded border border-border bg-sunken px-2 py-1 text-caption font-semibold text-muted transition-[border-color,color] duration-150 hover:border-accent/50 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
                 <FileText className="h-3 w-3" aria-hidden />
@@ -164,11 +172,15 @@ export function UserMessageRow({
               </a>
             </span>
           ) : bubbleFooter}
+          {delivery?.controls(copyText ?? body)}
         </div>
       </div>
+      {/* The room the open menu stands in when nothing beside its indicator is
+          clear (`MessageDeliveryMenu`); empty otherwise. */}
+      {indicated && !isMobile ? <div data-message-menu-room="" aria-hidden className="w-full shrink-0" /> : null}
       {/* The 44 px target keeps its size; the negative margins hand the part
           of it past the text back to the gaps around the row. */}
-      {isMobile ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
+      {isMobile && !indicated ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
       {below}
     </div>
   );

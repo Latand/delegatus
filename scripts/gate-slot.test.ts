@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { admitPortableTestRunner } from "../src/lib/testing/portableTestAdmission";
@@ -35,6 +35,35 @@ function fixture(systemd: boolean) {
   const run = (script: string) => spawnSync("/bin/bash", [join(import.meta.dir, "gate-slot.sh"), "/bin/bash", "-c", script], { env, encoding: "utf8", timeout: 10_000 });
   return { root, run, env };
 }
+test.skipIf(process.platform !== "linux")("relative lock directories are refused from either checkout before admission", () => {
+  const { root, env } = fixture(false);
+  const wrapper = join(import.meta.dir, "gate-slot.sh");
+  env.LLV_GATE_LOCK_DIR = "locks";
+  for (const checkout of ["first", "second"]) {
+    const cwd = join(root, checkout);
+    mkdirSync(cwd);
+    const run = spawnSync("/bin/bash", [wrapper, "/bin/true"], { cwd, env, encoding: "utf8", timeout: 10_000 });
+    expect(run.status).toBe(2);
+    expect(run.stderr.trim()).toBe("gate-slot: LLV_GATE_LOCK_DIR must be an absolute path");
+    expect(existsSync(join(cwd, "locks"))).toBeFalse();
+  }
+});
+test.skipIf(process.platform !== "linux")("an unset lock directory uses the existing host pool", () => {
+  const { root, env, run } = fixture(false);
+  delete env.LLV_GATE_LOCK_DIR;
+  const mkdir = join(root, "mkdir");
+  unlinkSync(mkdir);
+  writeFileSync(mkdir, '#!/bin/bash\nprintf "%s\\n" "$@"\nexit 41\n', { mode: 0o755 });
+  const result = run("exit 0");
+  expect(result.status).toBe(41);
+  expect(result.stdout.trim().split("\n")).toEqual(["-p", "/var/tmp"]);
+});
+test.skipIf(process.platform !== "linux")("an unset slot count uses the six-slot cap", () => {
+  const { root, env, run } = fixture(true);
+  delete env.LLV_GATE_SLOTS;
+  expect(run("exit 0").status).toBe(0);
+  expect(existsSync(join(root, "llv-heavy-gate.slot1.cap6.lock"))).toBeTrue();
+});
 test.skipIf(process.platform !== "linux")("a Linux gate without systemd uses the explicit portable fallback", () => {
   const f = fixture(false); const run = f.run('echo "$NODE_OPTIONS"; exit 37');
   expect(run.status).toBe(37); expect(run.stderr).toContain("portable cleanup on linux is best effort");

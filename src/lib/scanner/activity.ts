@@ -51,6 +51,16 @@ const tailCache = globalCache<CachedTailRecords>(
   "source-utf16",
 );
 const TAIL_CACHE_CAP = 64;
+/* The weight is `sourceBytes`, the decoded tail's UTF-16 size. It is a payload
+   estimate for the budget and telemetry, not a resident-memory measurement.
+   A default 128 KiB window decodes to at most 131 072 code units, so it weighs
+   at most 256 KiB; 64 of them fit in 16 MiB. The widest production read (the
+   spawn notice's 8 MiB + 128 KiB tail) weighs at most 16.25 MiB, the per-entry
+   cap, so one settled child polled repeatedly still hits. The total leaves room
+   for two such windows beside a full set of default ones. */
+const TAIL_NORMAL_ENTRY_BYTES = 2 * 131_072;
+const TAIL_ENTRY_BYTE_CAP = 2 * (8 * 1_048_576 + 128 * 1_024);
+const TAIL_CACHE_BYTE_CAP = TAIL_CACHE_CAP * TAIL_NORMAL_ENTRY_BYTES + 2 * TAIL_ENTRY_BYTE_CAP;
 type CachedHeadRecords = {
   size: number;
   mtimeMs: number;
@@ -375,9 +385,11 @@ export function tailRecordsResult(pathname: string, size: number, mtimeMs: numbe
   }
   const result = readTail(pathname, size, nbytes);
   if (!result.complete) return result;
-  if (tailCache.size >= TAIL_CACHE_CAP && !tailCache.has(pathname)) {
-    const oldest = tailCache.keys().next().value;
-    if (oldest !== undefined) tailCache.delete(oldest);
+  if (result.sourceBytes === undefined || !admitTailEntry(pathname, result.sourceBytes)) {
+    /* Returned whole and never retained. An entry of an older revision of this
+       file can never hit again, so it goes; another window of this revision stays. */
+    if (cached && (cached.size !== size || cached.mtimeMs !== mtimeMs)) tailCache.delete(pathname);
+    return { records: result.records, complete: true, prefixTruncated: result.prefixTruncated };
   }
   tailCache.set(pathname, {
     size,
@@ -390,6 +402,41 @@ export function tailRecordsResult(pathname: string, size: number, mtimeMs: numbe
   /* Hand out a fresh copy every call: consumers reverse() the result in place,
      which must never reorder the shared cached array under the next consumer. */
   return { records: result.records.slice(), complete: true, prefixTruncated: result.prefixTruncated };
+}
+
+/** Makes room for `pathname` at `weight` and says whether it may be cached.
+    The count and the total weight are both bounded. Pressure evicts the oldest
+    entries above the default-window weight first, so a wide read never pushes
+    out a default window of another file; a wide read that would need to is
+    refused instead. A default window may then evict the oldest default window,
+    as the count-only cache did. The entry being replaced is not charged. */
+function admitTailEntry(pathname: string, weight: number): boolean {
+  if (!(weight >= 0 && weight <= TAIL_ENTRY_BYTE_CAP)) return false;
+  const isNormal = (bytes: number) => bytes <= TAIL_NORMAL_ENTRY_BYTES;
+  // An entry a hot reload kept from before weights were recorded counts as the widest.
+  const weightOf = (entry: CachedTailRecords) => Number.isFinite(entry.sourceBytes) ? entry.sourceBytes : TAIL_ENTRY_BYTE_CAP;
+  let count = 1;
+  let bytes = weight;
+  let normalCount = 0;
+  for (const [key, entry] of tailCache) {
+    if (key === pathname) continue;
+    count++;
+    bytes += weightOf(entry);
+    if (isNormal(weightOf(entry))) normalCount++;
+  }
+  const wide = !isNormal(weight);
+  if (wide && normalCount >= TAIL_CACHE_CAP) return false;
+  const over = () => count > TAIL_CACHE_CAP || bytes > TAIL_CACHE_BYTE_CAP;
+  for (const evictNormal of wide ? [false] : [false, true]) {
+    for (const [key, entry] of tailCache) {
+      if (!over()) return true;
+      if (key === pathname || isNormal(weightOf(entry)) !== evictNormal) continue;
+      tailCache.delete(key);
+      count--;
+      bytes -= weightOf(entry);
+    }
+  }
+  return !over();
 }
 
 export function tailRecords(pathname: string, size: number, mtimeMs: number, nbytes = 131_072): Record<string, unknown>[] {

@@ -415,6 +415,22 @@ describe("the server's own rotation recommendation is what the panel says (#978)
       .toMatchObject({ rotation: { level: "recommend", reasons: ["dead"], source: "client" } });
   });
 
+  test("a gone engine outranks an old hosted snapshot only for the current seat and transcript", () => {
+    const gone = incumbent({ liveness: { lifecycle: "gone", hostState: "gone", silentForMs: 0 } });
+    const cut = file({ lastTurn: { startedAt: 1_000, endedAt: null } });
+    const input = { incumbent: gone, file: cut, surface: "structured" as const, incumbentFresh: true };
+    expect(live(input)).toMatchObject({ liveness: "dead" });
+    expect(live({ ...input, surface: "unresolved" })).toMatchObject({ liveness: "dead" });
+    expect(live({ ...input, surface: "resume" })).toMatchObject({ liveness: "resumable" });
+    for (const change of [
+      { incumbentFresh: false },
+      { incumbent: { ...gone, conversationId: "conversation_previous" } },
+      { incumbent: { ...gone, transcriptPath: "previous.jsonl" } },
+      { file: file({ proc: "running" }) },
+      { file: file({ controlHost: { conversationId: cut.conversationId!, transport: "structured" } }) },
+    ]) expect(live({ ...input, ...change })).toMatchObject({ liveness: "live" });
+  });
+
   /**
    * AN IDLE PROCESS IS NOT AN ACTIVELY WORKING TURN (operator directive,
    * 2026-09-10).

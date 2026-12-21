@@ -52,7 +52,8 @@ import { attentionReason } from "../attention";
 import { takeRequestedLane } from "./taskLaneRequest";
 import { requestPipelineStage } from "./pipelineStageRequest";
 import { TaskChronology } from "@/components/kanban/TaskChronology";
-import { laneState } from "@/components/kanban/cardState";
+import { cardState, laneState } from "@/components/kanban/cardState";
+import { CardStateLine } from "@/components/kanban/CardStateLine";
 import { progressLine } from "@/components/kanban/TaskProgressBar";
 import { laneAnswerItems, stopLinkAnswers } from "@/components/kanban/laneAnswerMenu";
 import { hasTaskMeta, TaskMeta } from "@/components/kanban/TaskMeta";
@@ -572,6 +573,9 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const card = useMemo(() => cardOfTask(model, taskId), [model, taskId]);
   const status: TaskStatus = card?.status ?? statuses.get(taskId) ?? task?.status ?? "inbox";
   const nowMs = now * 1000;
+  /* The head's status when a lane waits on the operator's answer or launches with it (#5088). */
+  const headState = card ? cardState(card, now) : null;
+  const answerHead = headState?.subject.kind === "lane" && headState.subject.lane.answer ? headState : null;
 
   const lane = usePhonePipelineActs({ ports: props.ports ?? browserPipelinePorts, acts: props.acts ?? pendingPipelineActs });
 
@@ -851,6 +855,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
             density="screen"
             embedded
             nowMs={nowMs}
+            ports={props.ports}
             taskId={taskId}
             acting={lane.acting(pipeline)}
             onOpenStage={openStage}
@@ -874,6 +879,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
           summary={summary}
           density="task"
           nowMs={nowMs}
+          ports={props.ports}
           taskTitle={pendingTitle ? null : title}
           taskId={taskId}
           acting={lane.acting(pipeline)}
@@ -1281,13 +1287,16 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                 </button></h1>
               )}
               {card ? <>
-                <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
+                {/* A lane's question waiting on the operator, or their accepted
+                    answer waiting for its launch (#5088), is the screen's status:
+                    the card's own line says it, in place of the motion. */}
+                {answerHead ? <CardStateLine state={answerHead} nowMs={now * 1000} title={title} phone motion={null} /> : <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
                   onOpenTask={task?.hold?.kind === "task" && task.hold.ref ? () => nav.push({ kind: "task", id: task.hold!.ref! }) : undefined}
                   referenceUrl={task?.hold && ["pr", "issue"].includes(task.hold.kind)
                     ? taskLinks?.links.find(link => String(link.number) === task.hold!.ref && link.kind === task.hold!.kind)?.url
                       ?? (taskLinks?.repository && /^\d+$/.test(task.hold.ref ?? "") ? workLinkUrl(taskLinks.repository, Number(task.hold.ref), task.hold.kind as "pr" | "issue") : null)
                     : null}
-                />
+                />}
                 {task && hasTaskMeta(task) ? <span className="card-meta-line phone"><TaskMeta task={task} nowMs={now * 1000} /></span> : null}
                 {/* The card's bar prints no number: its value, age and author are said here. */}
                 {task?.progress ? <span className="card-meta-line phone" data-phone-task-progress={task.progress.value}>{progressLine(t, task.progress, now * 1000)}</span> : null}

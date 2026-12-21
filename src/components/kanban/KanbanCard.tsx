@@ -493,6 +493,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const state = cardState(card, nowMs / 1000);
   const checkLane = cardCheckLane(state);
   const answers = collapsed && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
+  /* A stage's question is answered in the lane's own form, which the open card shows (#5088). */
+  const askedHere = state?.subject.kind === "lane" && state.subject.lane.answer === "question";
   /* What is happening now, never a status, at the foot of the open card: who
      is working, and how many conversations it holds or that nothing is on it.
      Why it needs the operator, and who cleared it, the state line and the
@@ -552,6 +554,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       density="task"
       checksInHeader={checkLane === summary.pipeline.id}
       nowMs={nowMs}
+      ports={props.pipelinePorts}
       taskTitle={card.titlePending ? null : card.title}
       taskId={card.task?.id ?? null}
       selected={selectedStages(summary.pipeline, readerKeys, openDrafts)}
@@ -748,9 +751,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             type="button"
             className="btn card-answer"
             data-card-answer={state.subject.kind}
-            aria-haspopup={state.subject.kind === "lane" ? "menu" : undefined}
+            aria-haspopup={state.subject.kind === "lane" && !askedHere ? "menu" : undefined}
             aria-label={t("cardState.answerAria", { title })}
-            onClick={(event) => answers(card, state, event.currentTarget)}
+            onClick={(event) => (askedHere ? props.onToggleCollapsed(card.id) : answers(card, state, event.currentTarget))}
           >
             {t("cardState.answer")}
           </button>
