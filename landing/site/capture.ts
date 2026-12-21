@@ -1293,7 +1293,11 @@ if (process.argv.includes("--check-film")) {
   result.failures = failures;
   fs.writeFileSync(path.join(out, "film-check.json"), `${JSON.stringify(result, null, 2)}\n`);
   for (const failure of failures) console.error(failure);
-  console.log(failures.length ? `${failures.length} failure(s)` : `the film holds: nothing loads before a click, it plays with sound and captions, seeks, replays, goes full screen and follows the language; renders in ${out}`);
+  const withoutFilm = Object.values(result).some((entry) => typeof entry === "object" && entry !== null && "noFilm" in entry);
+  const held = withoutFilm
+    ? "a build without films: the poster stands with no player, the chapters read and nothing loads"
+    : "the film holds: nothing loads before a click, it plays with sound and captions, seeks, replays, goes full screen and follows the language";
+  console.log(failures.length ? `${failures.length} failure(s)` : `${held}; renders in ${out}`);
   process.exit(failures.length ? 1 : 0);
 }
 for (const lang of ["en", "uk"] as Locale[]) {
