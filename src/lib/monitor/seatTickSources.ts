@@ -30,6 +30,7 @@ import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
+import { readPassState } from "@/lib/maintenance/passLedger";
 import { attemptTempSweepStatus, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
@@ -576,7 +577,7 @@ export interface SeatTickSources {
   /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
   memoryPressure?: () => MemoryPressure | null;
   /** The last temp sweep's stray counts, for the machine line. */
-  tempSweep?: () => ReturnType<typeof tempSweepStatus>;
+  tempSweep?: () => SeatTempSweep | Promise<SeatTempSweep>;
   attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
@@ -893,7 +894,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     deployment: (deploymentId) => ledgerDeployment(deploymentId),
     diskPressure: () => readDiskPressure(),
     memoryPressure: () => currentMemoryPressure(),
-    tempSweep: () => tempSweepStatus(),
+    tempSweep: latestTempSweep,
     attemptTempSweep: () => attemptTempSweepStatus(),
     retirementReport: () => {
       const report = readJsonCache(statePath("host-retirement-report.json"));
@@ -1818,15 +1819,31 @@ function memoryPressureOf(sources: SeatTickSources): MemoryPressure | null {
   try { return sources.memoryPressure?.() ?? null; } catch { return null; }
 }
 
+type SeatTempSweep = Pick<NonNullable<ReturnType<typeof tempSweepStatus>>, "at" | "stray" | "failed" | "failureReason"> | null;
+
+async function latestTempSweep(): Promise<SeatTempSweep> {
+  const { last } = await readPassState("temp");
+  const report = tempSweepStatus();
+  // A helper stopped by the supervisor leaves the preceding report in place.
+  if (!last || last.outcome === "done" || (report && Date.parse(report.at) > Date.parse(last.at))) return report;
+  const fallback = last.outcome === "memory-cap" ? "memory cap exceeded"
+    : last.outcome === "time-cap" ? "time limit exceeded"
+    : last.termination ? `worker ended by ${last.termination}` : report?.failed ? report.failureReason : last.outcome;
+  return { at: last.at, failed: true, failureReason: last.reason || fallback };
+}
+
 /** The wake's machine line: memory, swap, the tmpfs /tmp, and what the last
     temp sweep removed from /tmp and /var/tmp, and the minute scratch worker's results. */
-export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | undefined,
+export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: SeatTempSweep | undefined,
   scratch?: ReturnType<typeof attemptTempSweepStatus>): string | null {
-  if (!pressure && !scratch) return null;
+  if (!pressure && !scratch && !sweep?.failed) return null;
   const stray = sweep?.stray;
   const lines: string[] = [];
   if (pressure) lines.push(memoryPressureLine(pressure));
-  if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
+  if (sweep?.failed) {
+    const reason = sweep.failureReason?.replace(/\s+/g, " ").trim().slice(0, 200) || "unknown error";
+    lines.push(`Last temp sweep failed at ${sweep.at}: ${reason}`);
+  } else if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
   if (scratch) lines.push(`Last stage scratch sweep at ${scratch.at}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
   return lines.join(" ");
 }
@@ -3748,8 +3765,8 @@ async function gatherSeatTickInputWork(
 
   await yieldToRuntime();
   const memory = memoryPressureOf(sources);
-  let sweep: ReturnType<typeof tempSweepStatus> = null;
-  try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
+  let sweep: SeatTempSweep = null;
+  try { sweep = await sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);

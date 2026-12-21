@@ -12,12 +12,12 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import { STRUCTURED_HOST_STAMP_ENV } from "@/lib/scanner/process";
-import { writeJsonDurably } from "@/lib/state/durableJson";
+import { writeJsonDurably, writeTextDurably } from "@/lib/state/durableJson";
 import { OWNED_TEMP_PREFIX } from "@/lib/tempDirs";
 import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
 import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
-import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
+import { PendingTree, identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
 import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { protectedPathHold, skippedProtectedReason, type ProtectedPathHold } from "@/lib/maintenance/protectedPaths";
@@ -813,10 +813,9 @@ export function inspectTree(directory: string, options: {
     const root = stat(directory);
     if (!root.isDirectory() || root.dev !== stat(path.dirname(directory)).dev
       || options.mounts?.length) return { ...result, hold: "mount-boundary" };
-    const pending = [directory];
-    while (pending.length) {
+    const pending = new PendingTree();
+    for (let current: string | undefined = directory; current !== undefined; current = pending.next()) {
       if (options.checkpoint?.()) return { ...result, interrupted: true };
-      const current = pending.pop()!;
       const own = stat(current);
       if (++result.entries > (options.limit ?? TREE_INSPECTION_ENTRY_LIMIT)) return { ...result, hold: "entry-limit" };
       if (own.dev !== root.dev) return { ...result, hold: "mount-boundary" };
@@ -839,10 +838,7 @@ export function inspectTree(directory: string, options: {
         if (options.git !== "linked" && names.includes("objects") && ["HEAD", "config", "refs"].some(name => names.includes(name)))
           return { ...result, hold: "git-checkout" };
       }
-      for (let index = 0; index < names.length; index++) {
-        if (index % 256 === 0 && options.checkpoint?.()) return { ...result, interrupted: true };
-        pending.push(path.join(current, names[index]!));
-      }
+      pending.push(current, names);
     }
   } catch (error) {
     result.hold = (error as NodeJS.ErrnoException).code === "ENOENT" ? "changed-during-inspection" : "unreadable-tree";
@@ -880,9 +876,11 @@ export async function removeTreeViaTrash(directory: string, options: {
   const uid = original.uid;
   const identity = `${original.dev}:${original.ino}`;
   const snapshot = options.disposable ? null : snapshotTree(directory);
-  writeJsonDurably(options.journal, { directory, trash, uid, identity, snapshot, ...(options.disposable ? { disposable: true } : {}),
+  const intent = { directory, trash, uid, identity, ...(options.disposable ? { disposable: true } : {}),
     ...(Number.isFinite(options.idleRequiredMs) && options.idleRequiredMs! > 0 ? { idleRequiredMs: options.idleRequiredMs } : {}),
-    ...(options.stray ? { stray: true } : {}), ...(options.context ? { context: options.context } : {}), ...(options.cleaner ? { cleaner: options.cleaner } : {}) });
+    ...(options.stray ? { stray: true } : {}), ...(options.context ? { context: options.context } : {}), ...(options.cleaner ? { cleaner: options.cleaner } : {}) };
+  if (snapshot) writeTextDurably(options.journal, journalChunks(intent, snapshot));
+  else writeJsonDurably(options.journal, { ...intent, snapshot });
   fs.renameSync(directory, trash);
   const moved = fs.lstatSync(trash);
   let holdError: unknown;
@@ -1003,29 +1001,62 @@ function claimedTrashForJournal(row: { directory: string; trash: string; identit
 }
 
 type TreeSnapshot = { entries: Record<string, { kind: "directory" | "file" | "symlink" | "other"; dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; mode: number }>; count: number };
-function snapshotTree(directory: string): TreeSnapshot {
-  const root = fs.lstatSync(directory); const entries: TreeSnapshot["entries"] = {}; const pending = [directory]; let count = 0;
-  while (pending.length) {
-    const current = pending.pop()!; const stat = fs.lstatSync(current); const relative = path.relative(directory, current);
-    if (++count > TREE_INSPECTION_ENTRY_LIMIT || stat.dev !== root.dev) throw new Error("tree snapshot is uncertain or over the inspection limit");
-    entries[relative] = { kind: stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "symlink" : "other",
-      dev: stat.dev, ino: stat.ino, size: stat.isDirectory() ? 0 : stat.size, mtimeMs: stat.isDirectory() ? 0 : stat.mtimeMs,
-      ctimeMs: stat.isDirectory() ? 0 : stat.ctimeMs, mode: stat.mode };
-    if (stat.isDirectory()) for (const name of fs.readdirSync(current)) pending.push(path.join(current, name));
+
+/** Keep the existing recovery format and atomic write, bounding the serialized
+ * copy of a wide tree to a batch of entries alongside the live snapshot. */
+function* journalChunks(intent: object, snapshot: TreeSnapshot) {
+  yield JSON.stringify(intent).slice(0, -1) + ',"snapshot":{"count":' + snapshot.count + ',"entries":{';
+  let batch = "";
+  let index = 0;
+  for (const relative in snapshot.entries) {
+    if (index++) batch += ",";
+    batch += JSON.stringify(relative) + ":" + JSON.stringify(snapshot.entries[relative]);
+    if (batch.length >= 64 * 1024) {
+      yield batch;
+      batch = "";
+    }
   }
-  return { entries, count };
+  yield batch + "}}}\n";
+}
+
+/** The journal needs one complete snapshot. Compare the quarantine against
+ * it entry by entry so neither a second snapshot nor an array of pairs lives
+ * alongside the journal. Both walks enforce the same device and entry limits. */
+function visitSnapshot(directory: string, visit: (relative: string, entry: TreeSnapshot["entries"][string]) => boolean) {
+  const root = fs.lstatSync(directory);
+  const pending = new PendingTree();
+  let count = 0;
+  for (let current: string | undefined = directory; current !== undefined; current = pending.next()) {
+    const stat = fs.lstatSync(current);
+    if (++count > TREE_INSPECTION_ENTRY_LIMIT || stat.dev !== root.dev) throw new Error("tree snapshot is uncertain or over the inspection limit");
+    if (!visit(path.relative(directory, current), {
+      kind: stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "symlink" : "other",
+      dev: stat.dev, ino: stat.ino, size: stat.isDirectory() ? 0 : stat.size, mtimeMs: stat.isDirectory() ? 0 : stat.mtimeMs,
+      ctimeMs: stat.isDirectory() ? 0 : stat.ctimeMs, mode: stat.mode,
+    })) return false;
+    if (stat.isDirectory()) pending.push(current, fs.readdirSync(current));
+  }
+  return true;
+}
+
+function snapshotTree(directory: string): TreeSnapshot {
+  const snapshot: TreeSnapshot = { entries: Object.create(null), count: 0 };
+  visitSnapshot(directory, (relative, entry) => {
+    snapshot.entries[relative] = entry;
+    snapshot.count++;
+    return true;
+  });
+  return snapshot;
 }
 
 /** Missing paths are allowed after an interrupted recursive remove; additions and changed extant files are held. */
 export function matchesSnapshot(directory: string, snapshot: TreeSnapshot): boolean {
   try {
-    const current = snapshotTree(directory);
-    for (const [relative, entry] of Object.entries(current.entries)) {
+    return visitSnapshot(directory, (relative, entry) => {
       const before = snapshot.entries[relative];
-      if (!before || before.kind !== entry.kind || before.dev !== entry.dev || before.ino !== entry.ino || before.size !== entry.size
-        || before.mtimeMs !== entry.mtimeMs || before.ctimeMs !== entry.ctimeMs || before.mode !== entry.mode) return false;
-    }
-    return true;
+      return !!before && before.kind === entry.kind && before.dev === entry.dev && before.ino === entry.ino && before.size === entry.size
+        && before.mtimeMs === entry.mtimeMs && before.ctimeMs === entry.ctimeMs && before.mode === entry.mode;
+    });
   } catch { return false; }
 }
 
@@ -1853,10 +1884,10 @@ export function tempSweepStatus(report: TempSweepReport | null = readTempSweepRe
     "container_inventory_unknown", "shared-access"]
     .some(reason => heldCounts[reason]) ? "by safety checks" : "for Git preservation or tree inspection";
   return {
-    at: report.at, ...(report.failed ? { failed: true } : {}), mode: report.mode ?? "on", trashFinished: report.trashFinished ?? 0, removed: report.removed.length, removedBytes: report.removedBytes,
+    at: report.at, ...(report.failed ? { failed: true, failureReason: report.errors[0] } : {}), mode: report.mode ?? "on", trashFinished: report.trashFinished ?? 0, removed: report.removed.length, removedBytes: report.removedBytes,
     kept: { ...report.kept }, keptBytes: report.keptBytes ? { ...report.keptBytes } : null, heldCounts, heldBytes, errors: report.errors.length,
     ...(report.stray ? { stray: { ...report.stray } } : {}),
-    summary: `[temp sweep] ${report.mode === "dry-run" ? "would remove" : "removed"} ${report.removed.length} directories (${megabytes(report.removedBytes)}); held ${(report.held ?? []).length} ${heldFor}; ${report.errors.length} error(s)`
+    summary: report.failed ? `[temp sweep] failed: ${report.errors[0] || "unknown error"}` : `[temp sweep] ${report.mode === "dry-run" ? "would remove" : "removed"} ${report.removed.length} directories (${megabytes(report.removedBytes)}); held ${(report.held ?? []).length} ${heldFor}; ${report.errors.length} error(s)`
       + (report.stray ? `; strays older than ${report.stray.maxAgeHours} h in /tmp and /var/tmp: ${report.stray.removed} removed (${megabytes(report.stray.removedBytes)}), ${report.stray.deferred} deferred` : ""),
   };
 }

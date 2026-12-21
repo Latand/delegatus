@@ -1316,14 +1316,38 @@ test("dry-run reports what it would remove and renames nothing", async () => {
   expect(fs.existsSync(directory)).toBeTrue();
 });
 
-test("an interrupted removal leaves only a trash name, finished next sweep", async () => {
+test("a failed journal chunk leaves the original inode and no partial intent", async () => {
+  const { root, directory } = boundedFixture();
+  const journal = path.join(root, ".delegatus-sweep-test.json");
+  const original = fs.statSync(directory);
+  const write = fs.writeFileSync;
+  let chunks = 0;
+  const spy = spyOn(fs, "writeFileSync").mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
+    if (typeof args[0] === "number" && ++chunks === 2) throw new Error("journal write refused");
+    write(...args);
+  });
+  try {
+    await expect(removeTreeViaTrash(directory, { journal, held: () => false })).rejects.toThrow("journal write refused");
+  } finally { spy.mockRestore(); }
+  expect(fs.readdirSync(root)).toEqual([path.basename(directory)]);
+  expect(fs.statSync(directory).ino).toBe(original.ino);
+  expect(fs.readFileSync(path.join(directory, "file.txt"), "utf8")).toBe("export");
+});
+
+test("an interrupted removal replays a multi-batch snapshot on the next sweep", async () => {
   const { root, directory, options } = boundedFixture();
+  options.now = () => Date.UTC(2035, 0);
+  for (let index = 0; index < 1200; index++) fs.writeFileSync(path.join(directory, `data-λ-${index}`), "");
   const report = await sweepStaleTempDirs({ ...options, remove: async (_directory, mutationStarted) => {
     mutationStarted(); throw new Error("interrupted");
   } });
   expect(report.errors).toHaveLength(1);
   expect(fs.existsSync(directory)).toBeFalse();
   expect(fs.readdirSync(root).some(name => name.startsWith(".delegatus-trash-"))).toBeTrue();
+  const journal = fs.readdirSync(root).find(name => name.startsWith(".delegatus-sweep-"))!;
+  const { snapshot } = JSON.parse(fs.readFileSync(path.join(root, journal), "utf8"));
+  expect(Object.keys(snapshot.entries)).toHaveLength(snapshot.count);
+  expect(snapshot.entries["data-λ-1199"].kind).toBe("file");
   const resumed = await sweepStaleTempDirs(options);
   expect(resumed.trashFinished).toBe(1);
   expect(fs.readdirSync(root)).toEqual([]);
@@ -2466,4 +2490,32 @@ test("an installation-sized temp sweep over hundreds of hard-linked retained che
   expect(fs.readdirSync(root)).toEqual([]);
   expect(checkouts.every(checkout => fs.existsSync(path.join(checkout, "node_modules", "f-0.js")))).toBeTrue();
   expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+}, 240_000);
+
+test.skipIf(process.platform !== "linux")("a sweep removes two wide stale trees under the helper RSS cap", async () => {
+  const root = tempRoot();
+  // Each tree fits the per-tree inspection policy. Long shared prefixes make
+  // a queue of fully expanded paths and redundant snapshots expensive.
+  for (const name of ["llv-wide-a", "llv-wide-b"]) {
+    const directory = path.join(root, name, "p".repeat(220));
+    fs.mkdirSync(directory, { recursive: true });
+    for (let index = 0; index < 190_000; index++) fs.writeFileSync(path.join(directory, `file-${index}`), "");
+  }
+  const script = path.join(tempRoot(), "wide.ts");
+  fs.writeFileSync(script, `
+    import { sweepStaleTempDirs } from ${JSON.stringify(path.join(import.meta.dir, "tempSweep.ts"))};
+    const report = await sweepStaleTempDirs({ roots: [{ path: process.argv[2], via: "" }],
+      now: () => Date.UTC(2035, 0), maxAgeMs: 86400000, scan: { processes: [], ownNamespace: null },
+      containerMounts: async () => [] });
+    console.log(JSON.stringify({ removed: report.removed.length, errors: report.errors,
+      peakRss: process.resourceUsage().maxRSS * 1024 }));`);
+  const child = Bun.spawn([process.execPath, script, root], { stdout: "pipe", stderr: "pipe" });
+  const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  expect(await child.exited, error).toBe(0);
+  const result = JSON.parse(out.trim().split("\n").at(-1)!);
+  console.log("Wide temp sweep", result);
+  expect(result).toMatchObject({ removed: 2, errors: [] });
+  expect(result.peakRss).toBeGreaterThan(0);
+  expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
+  expect(fs.readdirSync(root)).toEqual([]);
 }, 240_000);

@@ -422,7 +422,7 @@ const shared = globalThis as typeof globalThis & {
 };
 function worker() { return shared.__delegatusWorktreeSweepWorker ??= new WorktreeSweepWorker(); }
 
-type Tally = Pick<PassResult, "removed" | "errors" | "deferred" | "termination">;
+type Tally = Pick<PassResult, "removed" | "errors" | "deferred" | "termination" | "reason">;
 /**
  * The scheduled sweeps. A job waiting out its back-off is not started; a pass
  * that removed nothing and failed, or was ended at a cap, starts the next
@@ -458,9 +458,13 @@ export async function scheduledSweep<T>(kind: MaintenancePassKind, run: () => Pr
       if (error.reason !== "backoff") recordWaiting(kind, error.reason, new Date(now()).toISOString());
     } else if ((ports.ownsRelease ?? viewerReleaseOwnsTraffic)()
       && !(error instanceof Error && /already running|worker stopped/.test(error.message))) {
+      // A killed temp helper cannot write its own report. Keep its diagnostic
+      // with the terminal result, including across a Viewer restart.
+      const failure = { removed: 0, errors: 1, ...(kind === "temp"
+        ? { reason: (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]?.trim().slice(0, 200) } : {}) };
       if (error instanceof SweepMemoryCapExceeded) {
-        record({ removed: 0, errors: 1, termination: error.termination }, error.termination === "rss" ? "memory-cap" : "failed");
-      } else record({ removed: 0, errors: 1 }, error instanceof SweepTimeCapExceeded ? "time-cap" : "failed");
+        record({ ...failure, termination: error.termination }, error.termination === "rss" ? "memory-cap" : "failed");
+      } else record(failure, error instanceof SweepTimeCapExceeded ? "time-cap" : "failed");
     }
     throw error;
   }
