@@ -31,7 +31,7 @@ import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequest
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import { stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
 import { prepareStageGitGuard, retireStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
-import { buildReleaseTagPolicy } from "./releaseTagPolicy";
+import { buildReleaseTagPolicy, isReleasePublishStage, RELEASE_REVIEW_REQUIRED } from "./releaseTagPolicy";
 import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelected, controllerReferences, controllerCloseBudget, controllerRuns, controllerTickFingerprint, controllerOffWindowGuard, controllerAssignmentAttached, controllerSettledAttempt, controllerOffWindowWorkingHost, withControllerPipelineScope } from "./controllerScope";
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
 import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
@@ -5764,6 +5764,14 @@ function currentTerminalReviewPending(pipeline: Pipeline, pending = pipeline.rev
   return pending?.terminalRecheck === true
     && pipeline.cursor?.stageId === pending.stageId
     && currentAttempt(pipeline, pending.stageId)?.n === pending.attempt;
+}
+
+function releaseReviewSkipRefusal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): PipelinePatchResult | null {
+  if (stage.effectiveRole.roleId !== "reviewer") return null;
+  const { next } = passSuccessor(pipeline, stage, attempt);
+  const target = pipeline.stages.find(candidate => candidate.id === next);
+  if (!target || !isReleasePublishStage(target)) return null;
+  return { error: `Cannot skip this review. The ${RELEASE_REVIEW_REQUIRED}. Retry the review or use accept-head when available.`, status: 409 };
 }
 
 /** A settled legacy re-check can be accepted as-is. Transport failures and
@@ -14691,14 +14699,19 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
       const proactive = proactivePipelineExecutionError(pipeline, "prepare");
       if (proactive) return { error: proactive, status: 403 };
       const stage = currentStage(pipeline);
-      const skipRefusal = action.action === "skip-stage" ? visualCriticSkipRefusal(stage, stage ? currentAttempt(pipeline, stage.id) : null,
+      const attempt = stage && currentAttempt(pipeline, stage.id);
+      const skipRefusal = action.action === "skip-stage" ? visualCriticSkipRefusal(stage, attempt,
         action.operatorCriticSkip ? action.actor : null) : null;
       if (skipRefusal) return { error: skipRefusal, status: 403 };
+      if (action.action === "skip-stage" && stage && attempt) {
+        const refusal = releaseReviewSkipRefusal(pipeline, stage, attempt);
+        if (refusal) return refusal;
+      }
       if (action.acceptedSha !== undefined) {
         const survivor = pipelineSurvivorRefusal(pipeline);
         if (survivor) return survivor;
       }
-      return terminalBudgetDecisionRefusal(stage ? currentAttempt(pipeline, stage.id) : null, action.action === "retry-stage");
+      return terminalBudgetDecisionRefusal(attempt, action.action === "retry-stage");
     };
     const receiptMatches = () => {
       if (!action.retryReceipt) return true;
@@ -19962,6 +19975,8 @@ async function applyPipelinePatch(
       const survivorRefusal = pipelineSurvivorRefusal(pipeline);
       if (survivorRefusal) return survivorRefusal;
       if (pipeline.state !== "needs_decision" || !stage || !attempt) return { error: "pipeline does not have a stage attempt awaiting a decision", status: 409 };
+      const releaseRefusal = releaseReviewSkipRefusal(pipeline, stage, attempt);
+      if (releaseRefusal) return releaseRefusal;
       if (!pipeline.lastPassedCommit) return { error: "pipeline worktree has not been provisioned", status: 409 };
       if (pipeline.remoteAction?.state === "pending") {
         if (pipeline.remoteAction.action !== "skip-stage" || pipeline.remoteAction.acceptedSha !== acceptedSha

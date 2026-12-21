@@ -1,3 +1,4 @@
+import { pipelineRoleLookup } from "./roles";
 import { expect, spyOn, test, spawn, spawnSync, fs, os, path, Database, selectProjectAccount, CONTROLLER_ARTIFACT_GIT_PATHS, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, durableStageTurnEvidence, edgeRoundsUsed, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, exhaustVerdictRecovery, provisionRetryClock, STAGE_HEAD, PASS_TEXT, runningStructuredStage, networkDown, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, LIMITED_ACCOUNT_LABEL, stageTranscript, limitInterruptedTranscript, codexUsageLimitTranscript, readFixtures, stampPipelinePrompt, severedToolTranscript, truncatedMidTurnTranscript, usageLimitPorts, usageLimitStage } from "./engine.fixture";
 import type { AgentRegistryType, DurableQuotaObservation, PipelinePorts } from "./engine.fixture";
 
@@ -334,6 +335,31 @@ test("a retried attempt whose predecessor never reserved a conversation records 
   await patchPipeline(pipeline.id, { action: "retry-stage" }, h.ports);
   await tickPipelines([], h.ports);
   expect(h.calls).toContain(`spawn:pipeline_${pipeline.id}_plan_2:supersedes=none`);
+});
+
+test("skip-stage cannot send a failed review to release publication, even with an accepted SHA", async () => {
+  const h = harness();
+  h.ports.roleLookup = pipelineRoleLookup;
+  const pipeline = await create(h.ports, [
+    { id: "review", kind: "run", role: { roleId: "reviewer" }, prompt: "Review", next: "publish" },
+    { id: "publish", kind: "run", role: { roleId: "deployer", params: { mode: "release" } }, prompt: "Publish", next: null },
+  ] as never, REMOTE_BRANCH);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  await tickPipelines([h.finish("/codex/stage-1.jsonl", "fail", "changes required")], h.ports);
+
+  const parked = loadPipelines()[0]!;
+  expect(parked.state).toBe("needs_decision");
+  for (const acceptedSha of [undefined, parked.lastPassedCommit]) {
+    const result = await engineModule.patchPipeline(pipeline.id, { action: "skip-stage", acceptedSha }, h.ports);
+    expect(result.status).toBe(409);
+    expect(result.error).toMatch(/accepted review checkpoint for the exact published head.*Retry the review.*accept-head/);
+  }
+  await tickPipelines([], h.ports);
+  const after = loadPipelines()[0]!;
+  expect(after.cursor?.stageId).toBe("review");
+  expect(after.remoteAction).toEqual(parked.remoteAction);
+  expect(after.runs).toEqual(parked.runs);
 });
 
 test("skip-stage advances from the current clean head without cleaning", async () => {

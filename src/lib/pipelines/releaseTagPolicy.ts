@@ -5,6 +5,8 @@ export function isReleasePublishStage(stage: PipelineStage, role: EffectivePipel
     && stage.role.params?.mode === "release" && role.access === "read-write";
 }
 
+export const RELEASE_REVIEW_REQUIRED = "release tag requires an accepted review checkpoint for the exact published head";
+
 export type ReleaseTagPolicy = { head: string; remote: string; branch: string } | { refused: string };
 
 /** Controller-owned inputs. The version is read from this exact Git tree by
@@ -35,7 +37,7 @@ export function buildReleaseTagPolicy(pipeline: Pipeline | null | undefined, sta
   // A successful fix after an exhausted review carries no review or explicit
   // acceptance of the fix's resulting head.
   if (!passed && !accepted) {
-    return { refused: "release tag requires an accepted review checkpoint for the exact published head" };
+    return { refused: RELEASE_REVIEW_REQUIRED };
   }
   return { head: pipeline.lastPassedCommit, remote: delivery.target.remote, branch: delivery.target.branch };
 }
