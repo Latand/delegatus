@@ -324,6 +324,7 @@ export function MicButtonView({
   maxSeconds,
   remaining,
   reconnecting,
+  recognizing,
   offline,
   capStopped,
   srMessage,
@@ -365,7 +366,7 @@ export function MicButtonView({
     /* A lost connection keeps recording: the chip turns neutral and says so,
        and the timer keeps running because no audio is dropped. A long outage
        records into this browser's storage, which the chip says instead. */
-    const away = reconnecting || offline;
+    const away = reconnecting || offline || recognizing;
     const tone = away
       ? "border-border bg-card text-muted focus-visible:ring-accent/40"
       : warn
@@ -377,8 +378,9 @@ export function MicButtonView({
         <button
           type="button"
           aria-label={t("mic.stopRecognize")}
-          title={offline ? t("dictation.offline") : reconnecting ? t("dictation.reconnecting") : warn ? t("mic.timeLeft", { time: fmtElapsed(remaining) }) : undefined}
+          title={offline ? t("dictation.offline") : recognizing ? t("mic.recognizing") : reconnecting ? t("dictation.reconnecting") : warn ? t("mic.timeLeft", { time: fmtElapsed(remaining) }) : undefined}
           onClick={handleMain}
+          data-mic-recognizing={recognizing || undefined}
           data-mic-reconnecting={reconnecting || undefined}
           data-mic-offline={offline || undefined}
           className={`flex items-center gap-1.5 rounded-control border px-2 text-label font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 ${
@@ -390,10 +392,10 @@ export function MicButtonView({
           {warn ? `−${fmtElapsed(remaining)}` : fmtElapsed(elapsed)}
           {offline ? (
             <span className="font-semibold">{t("mic.offline")}</span>
-          ) : reconnecting ? (
+          ) : recognizing || reconnecting ? (
             <span className="flex items-center gap-1 font-semibold">
               <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
-              {t("mic.reconnecting")}
+              {recognizing ? t("mic.recognizing") : t("mic.reconnecting")}
             </span>
           ) : null}
         </button>

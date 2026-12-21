@@ -7680,11 +7680,12 @@ describe("dictation recovery status", () => {
     const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "offline"] as const;
+      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
       const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
         translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
       const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
         : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
+          : issue === "recognizing" ? translate(lang, "mic.recognizing")
           : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
@@ -7692,9 +7693,9 @@ describe("dictation recovery status", () => {
           const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
           const field = page.locator("textarea");
-          if (issue === "reconnecting" || issue === "offline") {
+          if (issue === "recognizing" || issue === "reconnecting" || issue === "offline") {
             // Recording continues: the stop control and its running timer stay beside the notice, inside the row.
-            const chip = page.locator(issue === "offline" ? "[data-mic-offline]" : "[data-mic-reconnecting]");
+            const chip = page.locator(`[data-mic-${issue}]`);
             expect(await chip.getAttribute("aria-label")).toBe(translate(lang, "mic.stopRecognize"));
             expect(await chip.innerText()).toContain("1:13");
             if (issue === "offline") expect(await chip.getAttribute("title")).toBe(translate(lang, "dictation.offline"));

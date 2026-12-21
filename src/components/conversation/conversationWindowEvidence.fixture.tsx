@@ -2790,10 +2790,10 @@ function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: 
   const seeded = issue === "stored" || issue === "retried";
   const composer = useComposer({ initialText: () => seeded || issue === "unsaved" ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
     dictationScope: seeded ? DICTATION_SCOPE : undefined });
-  const recording = issue === "reconnecting" || issue === "offline";
+  const recording = issue === "recognizing" || issue === "reconnecting" || issue === "offline";
   const status = recording || seeded ? composer.status : { kind: "err" as const, text: issue === "buffer" ? t("dictation.bufferLimit")
     : [t("dictation.notRecognized", { seconds: 14 }), t("dictation.shownKept"), t("dictation.audioNotSaved")].join(" ") };
-  const dictation = recording ? { ...composer.dictation, phase: "rec" as const, reconnecting: issue === "reconnecting", offline: issue === "offline", elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
+  const dictation = recording ? { ...composer.dictation, phase: "rec" as const, recognizing: issue === "recognizing", reconnecting: issue === "reconnecting", offline: issue === "offline", elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
     <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: recording || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
       textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
