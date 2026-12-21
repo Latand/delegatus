@@ -69,6 +69,37 @@ Bun uses `--frozen-lockfile`, npm uses `ci`, and pinned pnpm and Yarn use their
 respective frozen or immutable mode. No lockfile means no dependency install.
 Conflicting lockfile families and unpinned pnpm or Yarn also refuse readiness.
 
+The same setup provisions the rest of a polyglot repository from its root
+declarations; each value is checked against an allowlist before it reaches the
+script, and every step is verified like the Bun step under `env -i`:
+
+- **Rust.** `rust-toolchain.toml` or `rust-toolchain` (channel, `minimal` or
+  `default` profile, components, targets) and `.tool-versions` `rust`. A channel
+  is `stable`, `X.Y`, `X.Y.Z` or `nightly-YYYY-MM-DD`; undated `beta` and
+  `nightly`, a `path` toolchain and conflicting files refuse readiness. A root
+  `Cargo.toml` with no pin installs `stable`, the one place a floating release
+  is accepted. rustup installs into `/usr/local/rustup` and the toolchain's
+  binaries are linked into `/usr/local/bin`, so a task needs no rustup home.
+  A C linker must already exist.
+- **Python.** `.python-version` (one `X.Y` or `X.Y.Z` line) and `.tool-versions`
+  `python`, installed with `uv python install` into `/usr/local/share/uv/python`
+  and linked as `python`, `python3` and `python3.X`. `uv` is taken from the image.
+- **Other `.tool-versions` entries** are not read; only bun, nodejs, python and
+  rust are. This is deferred, not refused.
+- **Lockfiles in subdirectories.** One recursive tree read, only when the root
+  has directories, finds lockfiles one or two directories deep (not under
+  `node_modules`, `vendor`, `third_party`, build output or fixture directories,
+  and not dot directories). Each runs its frozen install in its own directory,
+  at most eight; more refuse readiness. An incomplete listing adds none. Nested
+  Bun needs the root Bun pin, and pnpm or Yarn need the root `packageManager`.
+- **System packages.** `.delegatus/apt-packages` lists Debian package names, one
+  per line with `#` comments, at most 32. They install with `apt-get` before
+  the toolchains and each is checked with `dpkg-query`. Versions are the
+  distribution's; there is no pin.
+
+A hand-written script is still preserved and
+still blocks readiness: an operator-approved custom script mode is deferred.
+
 Matching ready environments are checked for the same generated setup before
 they can be reused. Empty setup and intact generated setup are repaired in
 place: create a draft, read its base version and revision, PATCH only its

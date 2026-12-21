@@ -75,6 +75,25 @@ test("creation sends the derived setup and approves its exact draft", async () =
   expect(f.backend.calls.some(call => call.path.endsWith("approve/complete"))).toBe(true);
 });
 
+test("a polyglot repository's creation and approval carry its Rust, Python, package and nested installs", async () => {
+  const setupFiles = { "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\n', ".python-version": "3.14\n", ".delegatus/apt-packages": "postgresql-client\n",
+    ".bun-version": "1.4.0", "web/bun.lock": "" };
+  const f = fixture({ create: true, setupFiles });
+  expect(await f.prepare()).toMatchObject({ state: "ready" });
+  const script = String(f.backend.calls.find(call => call.path === "/v1/environment-configs" && call.method === "POST")!.body.install_script);
+  for (const part of ["--default-toolchain 1.85.0", "python install 3.14", "postgresql-client", '(cd "web" && bun install --frozen-lockfile)']) expect(script).toContain(part);
+  expect(f.backend.calls.filter(call => call.path.endsWith("approve/complete"))).toHaveLength(1);
+});
+
+test("an intact generated script from before a toolchain was declared is repaired in place", async () => {
+  const bunOnly = deriveRepositorySetup({ ".bun-version": "1.4.0" }).installScript;
+  const setupFiles = { ".bun-version": "1.4.0", "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\n' };
+  const f = fixture({ installScript: bunOnly, setupFiles });
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId: "asenvcfg_account-a" });
+  expect(String(f.backend.configs.get("asenvcfg_account-a")!.install_script)).toContain("--default-toolchain 1.85.0");
+  expect(f.backend.calls.filter(call => call.method === "PATCH")).toHaveLength(1);
+});
+
 test("a completion refusal after promotion publishes readiness without another approval", async () => {
   const setupFiles = { ".bun-version": "1.4.0", "bun.lock": "" };
   const f = fixture({ create: true, setupFiles });

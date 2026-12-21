@@ -3,8 +3,24 @@ import { createHash } from "node:crypto";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 
 export type RepositorySetupFiles = Record<string, string>;
-const manifests = new Set(["package.json", "Dockerfile", ".bun-version", ".node-version", ".nvmrc", ".tool-versions"]);
+const manifests = new Set(["package.json", "Dockerfile", ".bun-version", ".node-version", ".nvmrc", ".tool-versions",
+  "rust-toolchain.toml", "rust-toolchain", ".python-version"]);
 const locks = new Set(["bun.lock", "bun.lockb", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"]);
+/** Files whose presence alone matters; their bodies are never read. */
+const markers = new Set(["Cargo.toml"]);
+/** Distribution packages the repository asks for, one Debian name per line. */
+export const packageListFile = ".delegatus/apt-packages";
+const maxNestedLockfiles = 8, maxPackages = 32;
+const directoryName = /^[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,63}$/;
+// Directories whose lockfiles belong to somebody else's tree or to test data.
+const nestedSkip = new Set(["node_modules", "vendor", "third_party", "target", "dist", "build", "fixtures", "testdata", "__fixtures__"]);
+/** A lockfile one or two directories below the root, or null. Anything else is out of bounds. */
+function nestedLockfile(entry: { path?: unknown; type?: unknown; mode?: unknown }): string | null {
+  if (typeof entry.path !== "string" || entry.type !== "blob" || !["100644", "100755"].includes(String(entry.mode))) return null;
+  const parts = entry.path.split("/");
+  if (parts.length < 2 || parts.length > 3 || !locks.has(parts.at(-1)!)) return null;
+  return parts.slice(0, -1).every(part => directoryName.test(part) && !nestedSkip.has(part.toLowerCase())) ? entry.path : null;
+}
 const exact = (value: unknown) => typeof value === "string" && value.length <= 64 ? /^(?:v|=)?(\d+\.\d+\.\d+)$/.exec(value.trim())?.[1] : undefined;
 /** Read the complete delimiter word, removing shell quotes and escapes without
  * expanding repository text. An incomplete word makes the remaining file opaque. */
@@ -122,16 +138,94 @@ export async function readRepositorySetup(repository: string, ref: string, guard
   const tree = await read(`repos/${repository}/git/trees/${commit.sha}`);
   if (tree.truncated || !Array.isArray(tree.tree) || tree.tree.length > 2000) throw new Error("repository snapshot incomplete");
   const files: RepositorySetupFiles = {};
-  for (const entry of tree.tree) {
-    if (!manifests.has(entry.path) && !locks.has(entry.path)) continue;
-    if (entry.type !== "blob" || !["100644", "100755"].includes(entry.mode) || !/^[a-f0-9]{40}$/.test(entry.sha)) throw new Error("invalid setup file");
-    if (locks.has(entry.path)) { files[entry.path] = ""; continue; }
-    if (!Number.isSafeInteger(entry.size) || entry.size > 65536) throw new Error("setup file too large");
+  const blobText = async (entry: Record<string, unknown>) => {
+    if (entry.type !== "blob" || !["100644", "100755"].includes(String(entry.mode)) || !/^[a-f0-9]{40}$/.test(String(entry.sha))) throw new Error("invalid setup file");
+    if (!Number.isSafeInteger(entry.size) || Number(entry.size) > 65536) throw new Error("setup file too large");
     const blob = await read(`repos/${repository}/git/blobs/${entry.sha}`);
     if (blob.encoding !== "base64" || typeof blob.content !== "string" || blob.content.length > 100000) throw new Error("invalid setup file");
-    files[entry.path] = Buffer.from(blob.content, "base64").toString("utf8");
+    return Buffer.from(blob.content, "base64").toString("utf8");
+  };
+  let packageTree: string | null = null, hasDirectories = false;
+  for (const entry of tree.tree) {
+    if (entry.type === "tree") hasDirectories = true;
+    if (entry.path === packageListFile.split("/")[0] && entry.type === "tree") {
+      if (!/^[a-f0-9]{40}$/.test(entry.sha)) throw new Error("invalid setup file");
+      packageTree = entry.sha; continue;
+    }
+    if (!manifests.has(entry.path) && !locks.has(entry.path) && !markers.has(entry.path)) continue;
+    if (entry.type !== "blob" || !["100644", "100755"].includes(entry.mode) || !/^[a-f0-9]{40}$/.test(entry.sha)) throw new Error("invalid setup file");
+    if (locks.has(entry.path) || markers.has(entry.path)) { files[entry.path] = ""; continue; }
+    files[entry.path] = await blobText(entry);
+  }
+  if (packageTree) {
+    const directory = await read(`repos/${repository}/git/trees/${packageTree}`);
+    if (directory.truncated || !Array.isArray(directory.tree) || directory.tree.length > 200) throw new Error("repository snapshot incomplete");
+    const list = directory.tree.find((entry: Record<string, unknown>) => entry.path === packageListFile.split("/")[1]);
+    if (list) files[packageListFile] = await blobText(list);
+  }
+  // Nested lockfiles are best effort and bounded: one recursive listing, only
+  // when the root has directories, and an incomplete listing adds nothing.
+  if (hasDirectories) {
+    try {
+      const all = await read(`repos/${repository}/git/trees/${commit.sha}?recursive=1`);
+      if (!all.truncated && Array.isArray(all.tree)) {
+        let found = 0;
+        for (const entry of all.tree) {
+          const nested = nestedLockfile(entry);
+          if (nested && ++found <= 64) files[nested] = "";
+        }
+      }
+    } catch { guard(); }
   }
   return files;
+}
+
+function nestedCommand(family: "bun" | "npm" | "pnpm" | "yarn", managerVersion?: string): string {
+  return family === "bun" ? "bun install --frozen-lockfile" : family === "npm" ? "npm ci" : family === "yarn" && managerVersion?.startsWith("1.") ? "yarn install --frozen-lockfile" : family === "yarn" ? "yarn install --immutable" : "pnpm install --frozen-lockfile";
+}
+type RustSpec = { channel?: string; profile: "minimal" | "default"; components: string[]; targets: string[] };
+const rustChannel = (value: string) => /^(?:stable|\d+\.\d+(?:\.\d+)?|nightly-\d{4}-\d{2}-\d{2})$/.test(value) ? value : undefined;
+const pythonVersion = (value: string) => /^\d+\.\d+(?:\.\d+)?$/.test(value) ? value : undefined;
+/** Read the toolchain a rust-toolchain file names. Every value that reaches the
+ * script is an allowlisted word; repository text is never interpolated. */
+function rustSpec(text: string, toml: boolean, issues: string[]): RustSpec {
+  const spec: RustSpec = { profile: "minimal", components: [], targets: [] };
+  const lines = text.split(/\r?\n/);
+  if (!toml && !lines.some(line => /^\s*\[toolchain\]\s*$/.test(line))) {
+    const named = lines.map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+    const channel = named.length === 1 ? rustChannel(named[0]!) : undefined;
+    if (channel) spec.channel = channel; else issues.push("Repository rust-toolchain declares no exact Rust channel");
+    return spec;
+  }
+  const start = lines.findIndex(line => /^\s*\[toolchain\]\s*$/.test(line));
+  if (start < 0) { issues.push("Repository rust-toolchain.toml has no [toolchain] table"); return spec; }
+  const rest = lines.slice(start + 1), end = rest.findIndex(line => /^\s*\[/.test(line));
+  const section = (end < 0 ? rest : rest.slice(0, end)).join("\n");
+  if (/^\s*path\s*=/m.test(section)) issues.push("Repository rust-toolchain.toml selects a toolchain by path, which cannot be reproduced");
+  const text1 = (key: string) => new RegExp(`^\\s*${key}\\s*=\\s*(["'])([^"'\\n]*)\\1\\s*(?:#.*)?$`, "m").exec(section)?.[2];
+  const array = (key: string) => {
+    const body = new RegExp(`^\\s*${key}\\s*=\\s*\\[([^\\]]*)\\]`, "m").exec(section)?.[1];
+    if (body === undefined) return [];
+    const values = [...body.matchAll(/(["'])([^"'\n]*)\1/g)].map(match => match[2]!);
+    if (values.length > 16 || values.some(value => !/^[A-Za-z0-9_.-]{1,64}$/.test(value))) issues.push(`Repository rust-toolchain.toml has an unsupported ${key} list`);
+    return values.filter(value => /^[A-Za-z0-9_.-]{1,64}$/.test(value)).slice(0, 16);
+  };
+  const channel = text1("channel");
+  if (channel !== undefined) {
+    const exactChannel = rustChannel(channel);
+    if (exactChannel) spec.channel = exactChannel; else issues.push("Repository declares no exact Rust channel pin");
+  }
+  const profile = text1("profile");
+  if (profile === "minimal" || profile === "default") spec.profile = profile;
+  else if (profile !== undefined) issues.push("Repository rust-toolchain.toml names an unsupported profile");
+  spec.components = array("components"); spec.targets = array("targets");
+  return spec;
+}
+/** The shell test that proves the installed compiler is the pinned channel. */
+function rustVersionPattern(channel: string): string {
+  if (channel === "stable") return '"rustc "*';
+  if (channel.startsWith("nightly-")) return '"rustc "*"-nightly"*';
+  return /^\d+\.\d+\.\d+$/.test(channel) ? `"rustc ${channel} "*` : `"rustc ${channel}."*`;
 }
 
 export function deriveRepositorySetup(files: RepositorySetupFiles): { installScript: string; reason: string | null; steps: string[] } {
@@ -146,8 +240,41 @@ export function deriveRepositorySetup(files: RepositorySetupFiles): { installScr
   const volta = pkg.volta as Record<string, unknown> | undefined;
   for (const tool of ["bun", "node"] as const) { add(tool, engines?.[tool]); add(tool, volta?.[tool]); }
   add("bun", files[".bun-version"]); add("node", files[".node-version"]); add("node", files[".nvmrc"]);
+  const python = new Set<string>(), rustChannels = new Set<string>();
+  let pythonDeclared = false;
+  let rustNeeded = Object.hasOwn(files, "Cargo.toml");
   for (const line of (files[".tool-versions"] ?? "").split(/\r?\n/)) {
-    const match = /^\s*(bun|nodejs)\s+(\S+)/.exec(line); if (match) add(match[1] === "bun" ? "bun" : "node", match[2]);
+    const match = /^\s*(bun|nodejs|python|rust)\s+(\S+)/.exec(line); if (!match) continue;
+    if (match[1] === "python") {
+      pythonDeclared = true; const pin = pythonVersion(match[2]!);
+      if (pin) python.add(pin); else issues.push("Repository declares no exact Python version pin");
+    } else if (match[1] === "rust") {
+      rustNeeded = true; const pin = rustChannel(match[2]!);
+      if (pin) rustChannels.add(pin); else issues.push("Repository declares no exact Rust channel pin");
+    } else add(match[1] === "bun" ? "bun" : "node", match[2]);
+  }
+  if (files[".python-version"] !== undefined) {
+    pythonDeclared = true;
+    const named = files[".python-version"].split(/\r?\n/).map(line => line.replace(/#.*/, "").trim()).filter(Boolean);
+    const pin = named.length === 1 ? pythonVersion(named[0]!) : undefined;
+    if (pin) python.add(pin);
+    else issues.push(named.length > 1 ? "Repository .python-version names more than one Python version" : "Repository declares no exact Python version pin");
+  }
+  const rustFiles = ["rust-toolchain.toml", "rust-toolchain"].filter(file => files[file] !== undefined);
+  const rustSpecs = rustFiles.map(file => rustSpec(files[file]!, file.endsWith(".toml"), issues));
+  if (rustFiles.length) rustNeeded = true;
+  if (rustSpecs.length > 1 && JSON.stringify(rustSpecs[0]) !== JSON.stringify(rustSpecs[1])) issues.push("Repository has conflicting rust-toolchain and rust-toolchain.toml files");
+  const rust = rustSpecs[0] ?? { profile: "minimal" as const, components: [], targets: [] };
+  if (rust.channel) rustChannels.add(rust.channel);
+  const packages: string[] = [];
+  if (files[packageListFile] !== undefined) {
+    for (const line of files[packageListFile].split(/\r?\n/)) {
+      const name = line.replace(/#.*/, "").trim(); if (!name) continue;
+      if (/^[a-z0-9][a-z0-9+.-]{1,63}$/.test(name)) { if (!packages.includes(name)) packages.push(name); }
+      else issues.push(`${packageListFile} names an invalid package`);
+    }
+    if (packages.length > maxPackages) { issues.push(`${packageListFile} names more than ${maxPackages} packages`); packages.length = maxPackages; }
+    packages.sort();
   }
   const docker = dockerInstructions(files.Dockerfile ?? "");
   for (const instruction of docker) {
@@ -170,14 +297,40 @@ export function deriveRepositorySetup(files: RepositorySetupFiles): { installScr
   const presentLocks = [...locks].filter(file => Object.hasOwn(files, file));
   if (presentLocks.some(file => file.startsWith("bun.lock"))) needed.add("bun");
   if (presentLocks.some(file => !file.startsWith("bun.lock"))) needed.add("node");
+  // Lockfiles in subdirectories, each with its own frozen install.
+  const nested = new Map<string, Set<"bun" | "npm" | "pnpm" | "yarn">>();
+  const familyOf = (file: string) => file.startsWith("bun.lock") ? "bun" as const : file === "pnpm-lock.yaml" ? "pnpm" as const : file === "yarn.lock" ? "yarn" as const : "npm" as const;
+  for (const file of Object.keys(files)) {
+    const cut = file.lastIndexOf("/");
+    if (cut < 0 || !locks.has(file.slice(cut + 1)) || !nestedLockfile({ path: file, type: "blob", mode: "100644" })) continue;
+    const directory = file.slice(0, cut), families = nested.get(directory) ?? new Set();
+    families.add(familyOf(file.slice(cut + 1))); nested.set(directory, families);
+  }
+  if (nested.size > maxNestedLockfiles) issues.push(`Repository has lockfiles in more than ${maxNestedLockfiles} subdirectories`);
+  const nestedInstalls: { directory: string; family: "bun" | "npm" | "pnpm" | "yarn" }[] = [];
+  for (const [directory, families] of [...nested].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, maxNestedLockfiles)) {
+    if (families.size > 1) { issues.push(`Repository has conflicting package-manager lockfiles in ${directory}`); continue; }
+    const family = [...families][0]!;
+    needed.add(family === "bun" ? "bun" : "node");
+    if ((family === "pnpm" || family === "yarn") && manager?.[1] !== family) { issues.push(`Repository declares no exact ${family} packageManager pin for ${directory}`); continue; }
+    nestedInstalls.push({ directory, family });
+  }
   if (pkg.packageManager !== undefined && !manager) issues.push("Repository declares no supported exact packageManager version pin");
-  if (!needed.size) issues.push("Repository declares no exact Bun or Node toolchain pin");
+  if (!needed.size && !rustNeeded && !pythonDeclared && !packages.length) issues.push("Repository declares no exact Bun, Node, Rust or Python toolchain pin");
+  if (rustChannels.size > 1) issues.push("Repository declares conflicting Rust channel pins");
+  if (python.size > 1) issues.push("Repository declares conflicting Python version pins");
   for (const tool of needed) {
     if (!pins[tool].size) issues.push(`Repository declares no exact ${tool === "bun" ? "Bun" : "Node"} version pin`);
     if (pins[tool].size > 1) issues.push(`Repository declares conflicting ${tool === "bun" ? "Bun" : "Node"} version pins`);
   }
   const steps: string[] = [];
-  const lines = ["set -eu", "export PATH=/usr/local/bin:/usr/bin:/bin", "setup_tmp=$(mktemp -d)", "trap 'rm -rf \"$setup_tmp\"' EXIT", "cd \"$(git rev-parse --show-toplevel)\""];
+  const lines = ["set -eu", ...python.size === 1 ? ['uv_bin=$(command -v uv || true)'] : [], "export PATH=/usr/local/bin:/usr/bin:/bin", "setup_tmp=$(mktemp -d)", "trap 'rm -rf \"$setup_tmp\"' EXIT", "cd \"$(git rev-parse --show-toplevel)\""];
+  if (packages.length) {
+    const list = packages.join(" ");
+    steps.push(`System packages: ${list}`);
+    lines.push("export DEBIAN_FRONTEND=noninteractive", "apt-get update -qq", `apt-get install -y -qq --no-install-recommends ${list}`,
+      `for apt_package in ${list}; do test "$(dpkg-query -W -f='\${db:Status-Abbrev}' "$apt_package" 2>/dev/null)" = "ii " || { echo "Package $apt_package was not installed" >&2; exit 1; }; done`);
+  }
   if (pins.node.size === 1) {
     const version = [...pins.node][0]!; steps.push(`Node ${version} on the system PATH`);
     lines.push('case "$(uname -m)" in x86_64) node_arch=x64 ;; aarch64|arm64) node_arch=arm64 ;; *) echo "Unsupported Node architecture" >&2; exit 1 ;; esac',
@@ -193,6 +346,32 @@ export function deriveRepositorySetup(files: RepositorySetupFiles): { installScr
       'install -m 0755 "$setup_tmp/bun-linux-$bun_arch/bun" /usr/local/bin/bun',
       'ln -sf /usr/local/bin/bun /usr/local/bin/bunx',
       `test "$(env -i PATH=/usr/local/bin:/usr/bin:/bin bun --version)" = "${version}"`);
+  }
+  if (rustNeeded && rustChannels.size <= 1) {
+    const channel = [...rustChannels][0] ?? "stable";
+    const extras = [...rust.components.map(component => `-c ${component}`), ...rust.targets.map(target => `-t ${target}`)].join(" ");
+    steps.push(`Rust ${channel}${rustChannels.size ? "" : " (no pin declared)"}${rust.components.length ? ` with ${rust.components.join(", ")}` : ""} on the system PATH`);
+    lines.push('case "$(uname -m)" in x86_64) rust_triple=x86_64-unknown-linux-gnu ;; aarch64|arm64) rust_triple=aarch64-unknown-linux-gnu ;; *) echo "Unsupported Rust architecture" >&2; exit 1 ;; esac',
+      'command -v cc >/dev/null 2>&1 || { echo "Rust builds need a C linker" >&2; exit 1; }',
+      'curl -fsSL "https://static.rust-lang.org/rustup/dist/$rust_triple/rustup-init" -o "$setup_tmp/rustup-init"',
+      'chmod 0755 "$setup_tmp/rustup-init"',
+      `RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo "$setup_tmp/rustup-init" -y --no-modify-path --profile ${rust.profile} --default-toolchain ${channel}${extras ? " " + extras : ""}`,
+      'rust_bin=$(dirname "$(RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /usr/local/cargo/bin/rustup which rustc)")',
+      'for rust_tool in "$rust_bin"/*; do ln -sf "$rust_tool" /usr/local/bin/; done',
+      `case "$(env -i PATH=/usr/local/bin:/usr/bin:/bin rustc --version)" in ${rustVersionPattern(channel)}) ;; *) echo "Rust version mismatch" >&2; exit 1 ;; esac`,
+      "env -i PATH=/usr/local/bin:/usr/bin:/bin cargo --version >/dev/null");
+    if (rust.components.includes("clippy") || rust.profile === "default") lines.push("env -i PATH=/usr/local/bin:/usr/bin:/bin cargo clippy --version >/dev/null");
+    if (rust.components.includes("rustfmt") || rust.profile === "default") lines.push("env -i PATH=/usr/local/bin:/usr/bin:/bin rustfmt --version >/dev/null");
+  }
+  if (python.size === 1) {
+    const version = [...python][0]!, minor = /^(\d+\.\d+)/.exec(version)![1]!;
+    steps.push(`Python ${version} on the system PATH`);
+    lines.push('test -n "$uv_bin" || { echo "uv is required to install Python" >&2; exit 1; }',
+      "export UV_PYTHON_INSTALL_DIR=/usr/local/share/uv/python UV_PYTHON_PREFERENCE=only-managed",
+      `"$uv_bin" python install ${version}`,
+      `python_exe=$("$uv_bin" python find ${version})`,
+      `for python_name in python python3 python${minor}; do ln -sf "$python_exe" "/usr/local/bin/$python_name"; done`,
+      `case "$(env -i PATH=/usr/local/bin:/usr/bin:/bin python3 --version)" in "Python ${/^\d+\.\d+\.\d+$/.test(version) ? version : version + "."}"*) ;; *) echo "Python version mismatch" >&2; exit 1 ;; esac`);
   }
   if (manager && manager[1] !== "bun") {
     const tool = manager[1]!, version = manager[2]!;
@@ -210,8 +389,12 @@ export function deriveRepositorySetup(files: RepositorySetupFiles): { installScr
     if (family === "pnpm" || family === "yarn") {
       if (!manager || manager[1] !== family) issues.push(`Repository declares no exact ${family} packageManager pin`);
     }
-    const command = family === "bun" ? "bun install --frozen-lockfile" : family === "npm" ? "npm ci" : family === "yarn" && manager?.[2]?.startsWith("1.") ? "yarn install --frozen-lockfile" : family === "yarn" ? "yarn install --immutable" : "pnpm install --frozen-lockfile";
+    const command = nestedCommand(family, manager?.[2]);
     lines.push(command); steps.push(command);
+  }
+  for (const { directory, family } of nestedInstalls) {
+    const command = nestedCommand(family, manager?.[2]);
+    lines.push(`(cd "${directory}" && ${command})`); steps.push(`${command} (${directory})`);
   }
   const body = lines.join("\n") + "\n";
   return { installScript: `${setupMarker}\n# sha256:${hash(body)}\n${body}`, reason: boundedReasons(issues), steps };
