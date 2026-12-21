@@ -131,9 +131,9 @@ function offScript(conversationId: unknown, text: string, atMs: number) {
   setTimeout(() => {
     aside.reply = toSeat && step === 0
       ? L("This demo plays a script, so I can't run that one. Send the request waiting in the composer and I'll show you the rest.",
-        "Це демо грає за сценарієм, тож цього я не виконаю. Надішли запит, що чекає в полі вводу, і я покажу решту.")
+        "Це демо грає за сценарієм, тож цього я не виконаю. Надішліть запит, що чекає в полі вводу, і я покажу решту.")
       : L("This demo plays a script, so I can't act on that here. Install Delegatus and I will.",
-        "Це демо грає за сценарієм, тож тут я цього не виконаю. Встанови Delegatus, і виконаю.");
+        "Це демо грає за сценарієм, тож тут я цього не виконаю. Встановіть Delegatus, і виконаю.");
     refresh();
     if (toSeat && step === 0) setTimeout(() => prefill(true), 400);
   }, FIRST_REPLY_MS);
