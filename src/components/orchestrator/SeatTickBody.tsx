@@ -1312,7 +1312,7 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
         <div className={`flex min-w-0 items-baseline gap-2 ${phone ? "min-h-6" : ""}`}>
           <span className="shrink-0 text-caption text-muted">{t("seatTick.maintenance.row.last")}</span>
           <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{run
-            ? t(run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
+            ? t(run.state === "partial" ? "seatTick.curation.partial" : run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
             : t(value.runsError ? "seatTick.unknown" : "seatTick.curation.never")}</span>
         </div>
         {counts ? <span data-seat-tick-curation-counts className="break-words text-right text-caption text-secondary">{counts}</span> : null}
