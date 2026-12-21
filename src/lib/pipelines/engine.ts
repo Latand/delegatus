@@ -25,7 +25,7 @@ import { HostedCloudError } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { restoreMissingLaneWorktree } from "./missingWorktree";
+import { laneCheckoutPresent, restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
@@ -477,7 +477,7 @@ export interface PipelinePorts {
   monotonicNow(): number;
   /** Whether the pipeline worktree is still on disk. A checkout removed after a
       merge is a tidy close, not an unreadable worktree. */
-  worktreePresent(dir: string, activation?: boolean): boolean;
+  worktreePresent(dir: string, activation?: Pipeline): boolean;
   conversationAgentActive(conversationId: string): Promise<boolean | null>;
   /** False means the durable registry has never registered this conversation. */
   conversationRegistered?(conversationId: string): boolean;
@@ -2786,9 +2786,7 @@ export function defaultPipelinePorts(
     },
     monotonicNow: () => Date.now(),
     worktreePresent: (dir, activation) => Boolean(dir) && (activation
-      ? fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true
-        && fs.lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile() === true
-      : fs.existsSync(dir)),
+      ? laneCheckoutPresent(dir, activation) : fs.existsSync(dir)),
     conversationAgentActive: async (conversationId) => {
       const client = runtimeHostClient();
       if (!client) return null;
@@ -9527,7 +9525,7 @@ async function spawnCorrelatedRunStage(
       try { assertSetupCurrent(); } catch (error) { setupAbort.abort(error); }
     }, 100) : null;
     try {
-      if (!ports.worktreePresent(pipeline.worktreeDir, true)) {
+      if (!ports.worktreePresent(pipeline.worktreeDir, pipeline)) {
         await restoreMissingLaneWorktree(pipeline, ports.exec, assertSetupCurrent, setupAbort.signal);
       }
       assertSetupCurrent();

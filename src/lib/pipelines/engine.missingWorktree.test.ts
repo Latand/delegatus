@@ -1,6 +1,6 @@
 import { defaultPipelinePorts, expect, test, fs, path, spawn, stopFixtureProcess, realWorktreeLane, tickPipelines, loadPipelines, savePipelines, patchPipeline } from "./engine.fixture";
 
-test.each(["deleted", "removed", "resume", "retry", "occupied", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "reappeared", "reappeared-at-refusal", "symlink-reappeared", "present-dirty", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"] as const)(
+test.each(["deleted", "removed", "resume", "retry", "occupied", "peer", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "reappeared", "reappeared-at-refusal", "symlink-reappeared", "present-dirty", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"] as const)(
   "activation handles a %s lane checkout before dependency setup", async shape => {
     const f = await realWorktreeLane("missing-checkout", [
       { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null },
@@ -29,12 +29,13 @@ test.each(["deleted", "removed", "resume", "retry", "occupied", "missing-ref", "
       fs.mkdirSync(path.join(f.repo, "node_modules"));
       if (shape === "present-dirty") {
         fs.writeFileSync(path.join(f.worktree, "retained.txt"), "dirty work\n");
-      } else if (["removed", "resume", "retry", "occupied", "held-branch", "missing-ref"].includes(shape)) {
+      } else if (["removed", "resume", "retry", "occupied", "peer", "held-branch", "missing-ref"].includes(shape)) {
         await f.git(f.repo, "worktree", "remove", f.worktree);
       } else {
         fs.rmSync(f.worktree, { recursive: true });
       }
       if (shape === "occupied") fs.mkdirSync(f.worktree);
+      if (shape === "peer") await f.git(f.repo, "worktree", "add", "-b", "other-owner", f.worktree, lane.baseRef);
       const holder = path.join(f.root, "holder");
       let peerGitDir: string | undefined;
       let peerIndex: Buffer | undefined;
@@ -111,7 +112,7 @@ test.each(["deleted", "removed", "resume", "retry", "occupied", "missing-ref", "
       }
       await tickPipelines([], f.h.ports);
       const current = loadPipelines()[0]!;
-      if (["deleted", "occupied", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "symlink-reappeared", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"].includes(shape)) {
+      if (["deleted", "occupied", "peer", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "symlink-reappeared", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"].includes(shape)) {
         expect(current.state).toBe("needs_decision");
         expect(current.stateDetail).toContain(`lane worktree is missing at ${f.worktree}`);
         expect(current.stateDetail).toContain(shape === "deleted" ? "restore the registered checkout"
@@ -122,7 +123,8 @@ test.each(["deleted", "removed", "resume", "retry", "occupied", "missing-ref", "
         expect(current.stateDetail).not.toContain("check ignored");
         expect(f.h.spawnInputs).toHaveLength(before);
         if (shape === "occupied") expect(fs.readdirSync(f.worktree)).toEqual([]);
-        expect(fs.existsSync(f.worktree)).toBe(shape === "occupied" || shape.startsWith("wrong-") || shape === "foreign-at-refusal" || shape === "held-reappeared" || shape === "locked-reappeared" || shape === "symlink-reappeared");
+        if (shape === "peer") expect(await f.git(f.worktree, "branch", "--show-current")).toBe("other-owner");
+        expect(fs.existsSync(f.worktree)).toBe(shape === "peer" || shape === "occupied" || shape.startsWith("wrong-") || shape === "foreign-at-refusal" || shape === "held-reappeared" || shape === "locked-reappeared" || shape === "symlink-reappeared");
         if (shape === "symlink-reappeared") {
           expect(fs.lstatSync(f.worktree).isSymbolicLink()).toBe(true);
           expect(peerIndex).toEqual(fs.readFileSync(path.join(peerGitDir!, "index")));
@@ -141,7 +143,8 @@ test.each(["deleted", "removed", "resume", "retry", "occupied", "missing-ref", "
         }
         if (shape === "held-branch" || shape === "held-at-refusal") expect(await f.git(holder, "rev-parse", "HEAD")).toBe(head);
       } else {
-        expect(current.stateDetail || null).toBe(null);
+        expect(current.state).toBe("running");
+        expect(current.stateDetail || null).toBe(shape === "resume" ? "resumed by operator" : null);
         expect(current.runs[0]!.attempts.at(-1)!.state).toBe("running");
         expect(f.h.spawnInputs).toHaveLength(before + 1);
         expect(await f.git(f.worktree, "branch", "--show-current")).toBe(lane.branch);
@@ -161,7 +164,7 @@ test.each(["deleted", "removed", "resume", "retry", "occupied", "missing-ref", "
   }, 30_000,
 );
 
-test.each(["identity", "ref", "listing"] as const)(
+test.each(["identity", "ref", "listing", "add", "staged-listing"] as const)(
   "pausing activation after recovery %s retains custody without dispatch", async boundary => {
     const f = await realWorktreeLane("recovery-paused", [
       { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null },
@@ -180,11 +183,13 @@ test.each(["identity", "ref", "listing"] as const)(
       const exec = f.h.ports.exec;
       const before = f.h.spawnInputs.length;
       let paused = false;
+      let listings = 0;
       f.h.ports.exec = async (...input) => {
         const result = await exec(...input);
         const args = input[1];
         const matches = boundary === "identity" ? args[0] === "-C" : boundary === "ref" ? args[0] === "rev-parse" && args[1] === "--verify"
-          : args[0] === "worktree" && args[1] === "list";
+          : boundary === "add" ? args[0] === "worktree" && args[1] === "add"
+          : args[0] === "worktree" && args[1] === "list" && ++listings === (boundary === "listing" ? 1 : 2);
         if (!paused && matches) {
           paused = true;
           const current = loadPipelines()[0]!;
@@ -196,6 +201,7 @@ test.each(["identity", "ref", "listing"] as const)(
       };
       await tickPipelines([], f.h.ports);
       expect(paused).toBe(true);
+      expect(await f.git(f.repo, "worktree", "list", "--porcelain")).not.toContain(".lane-recovery-");
       expect(loadPipelines()[0]!.state).toBe("paused");
       expect(f.h.spawnInputs).toHaveLength(before);
       expect(fs.existsSync(f.worktree)).toBe(false);
