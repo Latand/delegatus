@@ -672,7 +672,7 @@ test("minified SQLite wrappers leave the same caller as a direct native call", a
   const js = await transform(await readFile(filename, "utf8"), {
     filename, jsc: { parser: { syntax: "typescript" }, target: "es2022" }, module: { type: "es6" },
   });
-  const code = js.code.replace(/from "([.][^"]+)"/g, (_, specifier: string) =>
+  const code = js.code.replace(/from "([.][^"]+)"/g, (_match: string, specifier: string) =>
     `from ${JSON.stringify(path.resolve(import.meta.dir, specifier))}`);
   const compiled = await minify(code, { module: true, compress: { inline: 2 }, mangle: true });
   const dir = await mkdtemp(path.join(tmpdir(), "sqlite-frames-"));
