@@ -1643,6 +1643,8 @@ export const en = {
   "composer.deliveryFailed": "Not delivered",
   "composer.deliveryCheckingDetail": "Another status check will not send a second message.",
   "composer.deliveryCheckEnded": "Delivery unconfirmed",
+  "composer.unconfirmed.actions": "Message actions",
+  "composer.unconfirmed.counterAria": "Messages without delivery confirmation: {count}. Open the oldest",
   "composer.deliveryCheckEndedAt": "Unconfirmed · {time}",
   "composer.deliveryCheckEndedDetail": "Retry won't duplicate a delivered message. Discard clears this card and stops attempts.",
   "composer.relayLabel": "Agent relay · {project}",
