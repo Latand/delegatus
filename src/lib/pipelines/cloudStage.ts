@@ -71,6 +71,10 @@ export type CloudStageAttempt = {
   environmentId: string;
   branch: string;
   headSha: string;
+  /** Set when the attempt starts from a published, unreviewed head of an
+      earlier attempt of this stage instead of the accepted head. `parentSha`
+      is the accepted head the lane must still hold when the result settles. */
+  continuedFrom?: { sha: string; parentSha: string; attempt: number };
   deadlineAt: string;
   nextPollAt: string;
   polls: number;
@@ -169,6 +173,10 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
   return ["reserved", "submitting", "polling", "completed", "failed"].includes(String(row.phase))
     && typeof row.environmentId === "string" && typeof row.branch === "string"
     && typeof row.headSha === "string" && /^[a-f0-9]{40}$/i.test(row.headSha)
+    && (row.continuedFrom === undefined || (/^[a-f0-9]{40}$/i.test(String(record(row.continuedFrom).sha))
+      && /^[a-f0-9]{40}$/i.test(String(record(row.continuedFrom).parentSha))
+      && Number.isSafeInteger(record(row.continuedFrom).attempt) && Number(record(row.continuedFrom).attempt) > 0
+      && String(record(row.continuedFrom).sha).toLowerCase() === row.headSha.toLowerCase()))
     && typeof row.deadlineAt === "string" && Number.isFinite(Date.parse(row.deadlineAt))
     && typeof row.nextPollAt === "string" && Number.isFinite(Date.parse(row.nextPollAt))
     && Number.isSafeInteger(row.polls) && Number(row.polls) >= 0

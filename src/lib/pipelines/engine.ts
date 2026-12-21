@@ -5892,6 +5892,37 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
       || detail?.startsWith("stage push refused:") === true);
 }
 
+/** The parked stage attempt whose committed head can be published as the
+    start of a cloud retry. Only a stage that did not pass qualifies: a pass
+    (or a head already accepted for review) takes the passed-stage routes, and
+    nothing here changes `lastPassedCommit` or the attempt's verdict. */
+function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
+  const stage = currentStage(pipeline);
+  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  if (!stage || !attempt || pipeline.state !== "needs_decision" || !pipeline.delivery) return null;
+  if (pipeline.cursor?.state === "committing" || awaitingPassedPublication(pipeline)) return null;
+  if (attempt.state !== "failed" && attempt.state !== "needs_decision") return null;
+  if (attempt.verdict?.status === "pass" || attempt.acceptedForReview === true) return null;
+  return attempt;
+}
+
+const FAILED_HEAD_CONTINUATION_WAY = "To continue a failed stage's committed work in Cloud, publish its clean worktree HEAD with pipeline_action publish and acceptedSha set to that commit (the lane's creator, its project's seat or the operator), wait for the publication to settle, then retry-stage.";
+
+/** The accepted-head start a new Cloud attempt takes: the head an authorized
+    requester published for this stage after a failed attempt, while the lane
+    still holds the accepted head it was built on and the worktree sits on it.
+    Anything else starts from the accepted head as before. */
+function cloudContinuationOf(pipeline: Pipeline, stage: PipelineStage, currentHead: string | null): NonNullable<CloudStageAttempt["continuedFrom"]> | null {
+  const attempts = runFor(pipeline, stage.id)?.attempts ?? [];
+  for (let index = attempts.length - 1; index >= 0; index--) {
+    const continuation = attempts[index]!.headContinuation;
+    if (!continuation) continue;
+    if (continuation.parentSha !== pipeline.lastPassedCommit || continuation.sha === pipeline.lastPassedCommit) return null;
+    return currentHead === continuation.sha ? { sha: continuation.sha, parentSha: continuation.parentSha, attempt: attempts[index]!.n } : null;
+  }
+  return null;
+}
+
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
   const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
   return pipeline.cursor?.state === "committing" && attempt?.verdict?.status === "pass"
@@ -11106,7 +11137,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           remote = await currentPipelineRemoteBranchHead(pipeline, execute);
         }
         if (!head.ok || head.sha !== cloud.headSha || !remote.ok || remote.sha !== cloud.headSha) {
-          throw new Error(`${label} requires the clean accepted head on the published lane branch`);
+          throw new Error(`${label} requires the clean accepted head on the published lane branch. ${FAILED_HEAD_CONTINUATION_WAY}`);
         }
         if (abort.signal.aborted) throw new Error(`${label} operation timed out`);
         if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) return;
@@ -11403,6 +11434,11 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   }
   if (!attempt.cloud) {
     if (await holdStageLaunchForUpdate(pipeline, ports, persist)) return;
+    // An earlier attempt of this stage may have left a published, unreviewed
+    // head for this one to continue; the preflight still requires the clean
+    // worktree and the remote lane branch to sit on exactly that commit.
+    const localHead = await currentPipelineBranchHead(pipeline, ports.exec);
+    const continuedFrom = cloudContinuationOf(pipeline, stage, localHead.ok ? localHead.sha : null);
     bindAttemptDefinition(stage, attempt, ports);
     // Hosted tiers are unverified. Role defaults are preferences; record the
     // ordinary fallback so the attempt never claims an unapplied tier.
@@ -11414,7 +11450,8 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     attempt.state = "running"; attempt.startedAt = ports.now();
     if (attempt.accounting) attempt.accounting.startedAt ??= attempt.startedAt;
     attempt.cloud = { phase: "reserved", environmentId,
-      branch: pipeline.delivery.target.branch.replace(/^refs\/heads\//, ""), headSha: pipeline.lastPassedCommit,
+      branch: pipeline.delivery.target.branch.replace(/^refs\/heads\//, ""), headSha: continuedFrom?.sha ?? pipeline.lastPassedCommit,
+      ...(continuedFrom ? { continuedFrom } : {}),
       deadlineAt: new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString(),
       nextPollAt: ports.now(), polls: 0, taskId: null, taskUrl: null, model: null };
     setCursorState(pipeline, stage.id, "running");
@@ -11428,7 +11465,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   }
   if (cloud.phase === "failed") return cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed) ? fallback(cloud.error ?? `${label} task failed`) : reject(cloud.error ?? `${label} task failed`);
   if (cloud.phase === "completed" && cloud.result) {
-    if (pipeline.lastPassedCommit !== cloud.headSha) return reject(`${label} reviewed head moved before settlement`);
+    if (pipeline.lastPassedCommit !== (cloud.continuedFrom?.parentSha ?? cloud.headSha)) return reject(`${label} reviewed head moved before settlement`);
     if (bound.effectiveRole.access === "read-write" && !("failureReason" in cloud.result)) {
       if (!cloud.patch) return reject(`${label} builder result is missing its diff receipt`);
       if (await holdForPriorStageWriters(pipeline, stage, attempt, ports, persist)) return;
@@ -18546,12 +18583,19 @@ async function applyPipelinePatch(
     // naming that head accepts it the same way.
     const custodyAcceptance = req.acceptedSha !== undefined && pipeline.state === "needs_decision"
       && passedStageCustodyPark(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null);
+    // A stage that did not pass: its clean committed head is published as the
+    // start of a Cloud retry, never accepted as passed or reviewed.
+    const failedContinuation = moved && req.acceptedSha !== undefined && !custodyAcceptance
+      ? failedStageContinuationAttempt(pipeline) : null;
     if (moved || custodyAcceptance) {
-      if (!custodyAcceptance && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
-        return { error: "accepting a moved head requires a parked passed stage in committing", status: 409 };
+      if (!custodyAcceptance && !failedContinuation && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
+        return { error: `accepting a moved head requires a parked passed stage in committing. ${FAILED_HEAD_CONTINUATION_WAY}`, status: 409 };
       }
       if (custodyAcceptance && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
         return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
+      }
+      if (failedContinuation && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+        return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can publish the head of a stage that did not pass", status: 403 };
       }
       if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
@@ -18561,7 +18605,7 @@ async function applyPipelinePatch(
       if (ancestor.code !== 0) return { error: ancestor.code === 1
         ? "the previously passed commit is not an ancestor of acceptedSha"
         : "could not verify the previously passed commit is an ancestor of acceptedSha", status: 409 };
-      if (custodyAcceptance) {
+      if (custodyAcceptance || failedContinuation) {
         // The stage committer never ran; nothing uncommitted may be left behind.
         const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
         if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
@@ -18569,7 +18613,7 @@ async function applyPipelinePatch(
           : "could not verify the lane worktree is clean", status: 409 };
       }
     }
-    if (moved && !custodyAcceptance) {
+    if (moved && !custodyAcceptance && !failedContinuation) {
       const attempt = currentAttempt(pipeline, pipeline.cursor!.stageId)!;
       const boundary = attempt.publicationIntegration?.acceptedSha === pipeline.lastPassedCommit
         ? attempt.publicationIntegration.passedSha : pipeline.lastPassedCommit;
@@ -18594,6 +18638,26 @@ async function applyPipelinePatch(
       if (moved && current.delivery?.operation?.state === "running") return { error: "publisher is still in flight; reconcile before accepting a moved head", status: 409 };
       const ownerError = current.delivery && deliveryOwnerError(current, pipelineDeliveryLookup({ ...current.delivery.target, active: true }));
       if (ownerError) return { error: ownerError, status: 409 };
+      if (failedContinuation) {
+        const stageAttempt = failedStageContinuationAttempt(current);
+        if (!stageAttempt || stageAttempt.n !== failedContinuation.n || stageAttempt.launchId !== failedContinuation.launchId
+          || current.lastPassedCommit !== pipeline.lastPassedCommit || !current.delivery) {
+          return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
+        }
+        if (current.delivery.operation?.state === "pending") return { error: "another publication is already reserved for this lane; wait for it to settle", status: 409 };
+        // Custody of the head, not acceptance: the verdict, lastPassedCommit
+        // and the parked state stay as they are, and the provenance is recorded.
+        stageAttempt.headContinuation = { sha: accepted, parentSha: current.lastPassedCommit, at: ports.now(),
+          by: actor?.kind === "agent" ? "agent" : "operator", ...(actor?.kind === "agent" && actor.conversationId ? { conversationId: actor.conversationId } : {}) };
+        current.stateDetail = "publication accepted; remote verification pending";
+        deliveryJournal(current, "recovery", `publishing the head ${accepted} of stage attempt ${stageAttempt.n} that did not pass, as the start of a Cloud retry; it is not accepted or reviewed and the accepted head stays ${current.lastPassedCommit}`,
+          actor?.kind === "agent" ? actor.conversationId : null);
+        const queued = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted }, true);
+        if (!queued.ok) return { error: queued.error, status: 409 };
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      }
       if (movedHead) {
         const passed = refusedPassedPublicationAttempt(current);
         if (!passed || remoteActionFence(current) !== publicationFence) {

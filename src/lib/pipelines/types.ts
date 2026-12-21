@@ -550,6 +550,11 @@ export type PipelineStageAttempt = {
   /** Publication accepted only clean main integrations after this passed SHA.
       The review's exact-head fields continue to name what was reviewed. */
   publicationIntegration?: { passedSha: string; acceptedSha: string; mainSha: string };
+  /** A failed or unfinished attempt's clean committed head that an authorized
+      requester asked to publish so a cloud retry can start from it. It is
+      continuation custody only: the stage did not pass, `lastPassedCommit`
+      stays at `parentSha`, and nothing here counts as reviewed. */
+  headContinuation?: { sha: string; parentSha: string; at: string; by: "operator" | "agent"; conversationId?: string };
   /** Automatic retries of a publication the stage cannot have caused to fail:
       a refusal of an unchanged head, or a push interrupted before it landed.
       Each failed operation is counted once; `exhausted` waits for an explicit

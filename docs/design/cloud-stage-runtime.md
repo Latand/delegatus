@@ -192,6 +192,35 @@ performance gain. The clean accepted head must match the published branch before
 submission and completion. Internal, released or moved lanes fail. A first Cloud stage publishes the
 accepted base through the existing publication journal before remote checkout.
 
+### Continuing a stage that ended partial
+
+A Cloud builder that ends with a fail verdict lands its exported diff as staged
+changes in the local lane worktree and publishes nothing, so the remote lane
+branch stays on the accepted head and a Cloud retry cannot start from the
+committed work. The supported route is explicit:
+
+1. Commit the staged work in the lane worktree and leave it clean.
+2. Call `pipeline_action` `publish` with `acceptedSha` set to that worktree HEAD.
+   The lane's creator, its project's seat or the operator may ask. The lane must
+   be parked on a stage attempt that did not pass; the HEAD must equal the SHA
+   and descend from the accepted head; the worktree must have no uncommitted
+   change. The head goes through the same publication gate as any other (a fast
+   forward only, privacy and the repository's pre-push checks) and the request
+   is journaled as not accepted or reviewed.
+3. When the publication has settled, call `retry-stage`. The new Cloud attempt
+   starts from the published head and records `cloud.continuedFrom`.
+
+The publication changes custody of a head and nothing else. `lastPassedCommit`,
+the attempt's fail verdict and the parked state stay as they were, and the head
+is recorded on that attempt as `headContinuation` (SHA, the accepted head it was
+built on, time, requester kind). A later pass still commits on top of the head
+and is accepted and reviewed on its own verdict. If the worktree no longer sits
+on the recorded head, or the accepted head changed, the next Cloud attempt
+starts from the accepted head and the preflight refuses until the lane branch
+matches. A publication the gate refuses leaves the lane parked with the reason;
+asking again retries it. A passed stage keeps its own routes (a parked passed
+stage in committing accepts a moved head; a refused push accepts its clean head).
+
 The existing verdict parser and settlement path normalize findings and handle
 pass, fail, decision requests and fail edges into local or Cloud fix stages.
 Confirmed failed Codex Cloud turns, missing environments, Cloud limits and

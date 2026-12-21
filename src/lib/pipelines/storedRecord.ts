@@ -223,6 +223,17 @@ function isSuspensionHold(value: unknown): boolean {
     && (hold.observedAt === null || typeof hold.observedAt === "string" && Number.isFinite(Date.parse(hold.observedAt)));
 }
 
+/** The continuation custody a failed attempt records when its head is published. */
+function isHeadContinuation(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return ["sha", "parentSha"].every(key => typeof row[key] === "string" && /^[0-9a-f]{40}$/i.test(row[key] as string))
+    && typeof row.at === "string" && Number.isFinite(Date.parse(row.at))
+    && (row.by === "operator" || row.by === "agent")
+    && (row.conversationId === undefined || typeof row.conversationId === "string");
+}
+
 /** New optional cleanup checkpoints keep legacy repair rows readable. */
 function isPublicationRepairCheckpoint(value: unknown): boolean {
   if (value === undefined) return true;
@@ -344,6 +355,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && ["passedSha", "acceptedSha", "mainSha"].every((key) => typeof (attempt.publicationIntegration as Record<string, unknown>)[key] === "string"
         && /^[0-9a-f]{40}$/i.test((attempt.publicationIntegration as Record<string, string>)[key]))
     )) &&
+    isHeadContinuation(attempt.headContinuation) &&
     isPublicationRepairCheckpoint(attempt.publicationRepair) &&
     isPublicationTextRepair(attempt.publicationTextRepair) &&
     isTerminalOutputPublication(attempt.terminalOutputPublication) &&
