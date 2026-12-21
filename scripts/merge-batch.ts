@@ -511,12 +511,18 @@ function gateCannotRun(gate: Gate, result: CommandResult): boolean {
 
 export const commandRunner: CommandRunner = (cwd, args, env = process.env) => new Promise((done, reject) => {
   const child = spawn(args[0]!, args.slice(1), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  const append = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-1024 * 1024); };
-  child.stdout.on("data", append);
-  child.stderr.on("data", append);
+  let output = "", stdout = "";
+  const append = (current: string, chunk: Buffer) => (current + chunk.toString()).slice(-1024 * 1024);
+  // Keep the combined log for failures and gates. A gh warning can split
+  // even a single URL or JSON document across stdout chunks.
+  const github = args[0] === "gh";
+  child.stdout.on("data", chunk => {
+    output = append(output, chunk);
+    if (github) stdout = append(stdout, chunk);
+  });
+  child.stderr.on("data", chunk => { output = append(output, chunk); });
   child.on("error", reject);
-  child.on("close", (code) => done({ code: code ?? 1, output }));
+  child.on("close", code => done({ code: code ?? 1, output: github && code === 0 ? stdout : output }));
 });
 
 /** Every gate command runs inside one machine-wide slot, CPU-pressure
@@ -564,6 +570,15 @@ function prepareCorpusPath(cwd: string, path: string, createdDirectories: string
     }
   }
   return current;
+}
+
+function batchReference(repository: string, url: string) {
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  const number = Number(match?.[2]);
+  if (match?.[1]?.toLowerCase() !== repository.toLowerCase() || !Number.isSafeInteger(number)) {
+    throw new Error("Invalid batch PR URL");
+  }
+  return { number, url: `https://github.com/${repository}/pull/${number}` };
 }
 
 const PR_FIELDS = "number,title,body,state,isDraft,baseRefName,headRefOid,headRefName,headRepository,reviewDecision";
@@ -1700,6 +1715,22 @@ export class MergeBatch {
     }
   }
 
+  private async existingBatch(state: RunState, repository: string) {
+    const rows = JSON.parse(await this.gh(["pr", "list", "--repo", repository, "--head", state.branch,
+      "--base", "main", "--state", "open", "--limit", "2",
+      "--json", "number,url,state,baseRefName,headRefName,headRefOid,isCrossRepository"]));
+    if (Array.isArray(rows) && rows.length === 0) return null;
+    const pr = rows?.[0];
+    if (!Array.isArray(rows) || rows.length !== 1 || pr?.state !== "OPEN" || pr.isCrossRepository !== false
+      || pr.baseRefName !== "main" || pr.headRefName !== state.branch || pr.headRefOid !== state.tip
+      || typeof pr.url !== "string") {
+      throw new Error("Cannot verify existing batch PR");
+    }
+    const reference = batchReference(repository, pr.url);
+    if (pr.number !== reference.number) throw new Error("Cannot verify existing batch PR");
+    return reference;
+  }
+
   private async publish(state: RunState, repository: string): Promise<boolean> {
     this.assertCandidate(state);
     this.requireGate(state);
@@ -1718,6 +1749,7 @@ export class MergeBatch {
     await this.checkSelected(state, repository);
     this.requireGate(state);
     this.assertTip(state);
+    const recovering = !!state.published && !state.batch;
     const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
       "origin", `${state.tip}:refs/heads/${state.branch}`];
     // Main's trusted scanner has already checked the exact candidate and body.
@@ -1727,12 +1759,15 @@ export class MergeBatch {
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
-    if (!state.batch) {
-      const url = (await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile])).trim();
-      if (!/^https:\/\/[^\s]+\/pull\/[1-9]\d*$/.test(url)) throw new Error("Invalid batch PR URL");
-      state.batch = { number: Number(url.split("/").at(-1)), url };
-    } else {
+    // A previous create may have succeeded before its response was saved.
+    if (recovering) state.batch = await this.existingBatch(state, repository);
+    if (state.batch) {
       await this.gh(["pr", "edit", String(state.batch.number), "--title", title, "--body-file", bodyFile]);
+    } else {
+      const output = await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile]);
+      const urls = output.split("\n").map(line => line.trim()).filter(line => /^https?:\/\//i.test(line));
+      if (urls.length !== 1) throw new Error("Invalid batch PR URL");
+      state.batch = batchReference(repository, urls[0]!);
     }
     this.save(state);
     return true;
