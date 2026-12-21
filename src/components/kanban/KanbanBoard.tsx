@@ -139,6 +139,10 @@ export interface KanbanBoardProps {
   project: string;
   /** Cross-project Overview (#1820); absent on a project's own board. */
   overview?: KanbanOverviewScope | null;
+  /** What an empty column says in place of its own copy, told whether another
+      column has work, as the phone board is told: the Overview's permanent
+      narrowing to live work (#1820). A search keeps its own copy. */
+  emptyCopy?: ((status: TaskStatus, elsewhere: boolean) => { title: string; body: string }) | null;
   groups: BranchGroup[];
   manual: FileEntry[];
   files: FileEntry[];
@@ -2851,11 +2855,11 @@ export function KanbanBoard(props: KanbanBoardProps) {
      the operator typed is advice about the search, the Overview's permanent
      filter is not (#696 — a filtered-out board and a fruitless search must not
      render the same screen). Null leaves the column its own empty copy. */
-  const emptyFiltered = searching
+  const drawsCards = (status: TaskStatus) => model.columns[status].shown.length > 0
+    || (status === "inbox" && model.unlinkedShown.length > 0);
+  const emptyFiltered = (status: TaskStatus) => searching
     ? { title: t("kanban.noMatch"), body: t("kanban.noMatchHint") }
-    : props.overview
-      ? { title: t("overview.noneWorking"), body: t("overview.noneWorkingHint") }
-      : null;
+    : props.emptyCopy?.(status, KANBAN_STATUSES.some((other) => other !== status && drawsCards(other))) ?? null;
   const openMenu = menuFor();
   const trayOpen = menu.open?.value.kind === "tray" ? menu.open : null;
   const linkOpen = menu.open?.value.kind === "link" ? menu.open : null;
@@ -3052,7 +3056,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       mode={mode}
       activeTab={tab}
       filtering={filtering}
-      emptyFiltered={emptyFiltered}
+      emptyFiltered={emptyFiltered(status)}
       collapsed={collapsed}
       nowMs={modelNow * 1000}
       remoteAgents={remoteAgents}
