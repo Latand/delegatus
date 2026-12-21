@@ -906,12 +906,14 @@ process.exit(1);
     lane.publishedCommit = HEAD;
     savePipelines([lane]);
     const ports = { now: () => iso(T0 + 1) } as never;
-    const retry = { action: "retry-merge" } as const;
+    const retry = { action: "retry-merge", admitBeforeSetting: true } as const;
     expect((await patchPipeline(lane.id, retry, ports)).error).toContain("setting is off");
     setMergeOnReview(PROJECT, true, "operator", iso(T0));
     expect(mergeAdmission(lane, T0)).toEqual({ reason: "lane did not complete after the merge setting was enabled" });
     const impostor = { kind: "agent", conversationId: "conversation_other", role: "orchestrator", designatedSeat: true } as const;
-    expect((await patchPipeline(lane.id, retry, ports, impostor)).status).toBe(409);
+    expect((await patchPipeline(lane.id, retry, ports, impostor)).status).toBe(403);
+    expect((await patchPipeline(lane.id, { ...retry, admitBeforeSetting: "true" } as never, ports)).status).toBe(400);
+    expect((await patchPipeline(lane.id, retry, ports, { kind: "operator" }, undefined, "member")).status).toBe(403);
     expect(loadPipelines()[0]!.merge).toBeUndefined();
     expect((await patchPipeline(lane.id, retry, ports, { kind: "operator" })).error).toBeUndefined();
     expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", policyChangedAt: iso(T0),
@@ -943,6 +945,13 @@ process.exit(1);
     expect((await patchPipeline(lane.id, req, ports)).status).toBe(409);
     answer(HEAD, "pass");
     expect((await patchPipeline(lane.id, req, ports, null)).status).toBe(403);
+    const changed = await patchPipeline(lane.id, req, { ...ports, durableTurnEvidence: async (...args) => {
+      const current = await ports.durableTurnEvidence(...args);
+      answer(HEAD, "needs_decision");
+      return current;
+    } });
+    expect(changed.status).toBe(409);
+    answer(HEAD, "pass");
     for (const mismatch of [{ project: "other" }, { build: "conversation_other" }]) {
       expect((await patchPipeline(lane.id, req, { ...ports, separateReview: () => ({ ...source, ...mismatch }) })).status).toBe(409);
     }

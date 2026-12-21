@@ -1634,6 +1634,7 @@ export const PIPELINE_ACTIONS = [
 export type PipelineAction = (typeof PIPELINE_ACTIONS)[number];
 
 export type PatchPipelineRequest = {
+  admitBeforeSetting?: boolean;
   reviewConversationId?: string;
   repeatReason?: import("./accounting").RepeatReason;
   /** Required for resolve-decision, continue-review and accept-head, preserved as its durable receipt key. */

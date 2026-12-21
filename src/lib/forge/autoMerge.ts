@@ -789,7 +789,8 @@ function draftPublication(lane: Pipeline) {
   const operation = lane.delivery?.operation;
   return lane.state === "completed" && operation?.state === "settled" && operation.passedStage
     && operation.epoch === lane.delivery?.epoch && operation.sha === lane.lastPassedCommit
-    && operation.result?.ok && operation.result.remote === "published" && operation.result.sha === operation.sha
+    && operation.result?.ok && !operation.result.uncertain && !operation.result.outcome
+    && operation.result.remote === "published" && operation.result.sha === operation.sha
     ? operation.sha : null;
 }
 
@@ -1720,7 +1721,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     decision = decideMerge(merge, view, required, now);
     // Admission may have advanced the tip after this pass read draft status.
     // Persist the proof and yield to reconciliation on the next pass.
-    if (decision.kind === "block" && decision.reason === MERGE_REASONS.draft && merge.chain.length > 1
+    if (decision.kind === "block" && decision.reason === MERGE_REASONS.draft && merge.chain.length > read.merge!.chain.length
       && canReconcileDraft(read, indexMergeSuccessors(ports.loadPipelines(), true))
       && draftTip({ ...read, merge }, merge.repository, merge.prNumber) === view.headRefOid) {
       decision = { kind: "wait", state: "checking", reason: "waiting for merge readiness poll" };
@@ -2231,13 +2232,15 @@ function refreshCapacityReason(ports: AutoMergePorts, repository: string): strin
     : null;
 }
 
+export type ExplicitMergeAdmission = Pick<MergeAdmissionAudit, "actor" | "review"> & { admitBeforeSetting: boolean };
+
 type MergeAdmissionPorts = Pick<AutoMergePorts, "setting" | "pullRequestOf" | "hasPublishedPrototype">;
 
 /** Shared by the sweep and retry-merge. Call again against the live lane under
  * its write lock: a pre-lock observation grants no admission authority. */
 export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmissionPorts = {
   setting: mergeOnReviewSetting, pullRequestOf: lanePullRequest, hasPublishedPrototype,
-}, explicit?: Pick<MergeAdmissionAudit, "actor" | "review">): { merge: PipelineMerge } | { reason: string } {
+}, explicit?: ExplicitMergeAdmission): { merge: PipelineMerge } | { reason: string } {
   const proactiveError = proactivePipelineExecutionError(pipeline);
   if (proactiveError) return { reason: proactiveError };
   if (pipeline.state !== "completed") return { reason: "only a completed pipeline can queue its merge" };
@@ -2248,7 +2251,7 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   const completed = Date.parse(pipeline.closedAt ?? "");
   const enabled = Date.parse(setting.changedAt ?? "");
   const beforeSetting = completed < enabled;
-  if (!Number.isFinite(completed) || !Number.isFinite(enabled) || (beforeSetting && !explicit))
+  if (!Number.isFinite(completed) || !Number.isFinite(enabled) || (beforeSetting && !explicit?.admitBeforeSetting))
     return { reason: "lane did not complete after the merge setting was enabled" };
   if (!pipeline.lastPassedCommit) return { reason: "lane has no passed commit" };
   const pr = ports.pullRequestOf(pipeline);
@@ -2262,7 +2265,8 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   if (!repository) return { reason: "lane has no resolved repository" };
   const merge = newMerge(pipeline, { repository, number: gitOnly ? null : pr?.number ?? null }, setting, now);
   if (explicit && (beforeSetting || explicit.review)) {
-    merge.explicitAdmission = { ...explicit, at: iso(now), beforeSetting };
+    merge.explicitAdmission = { actor: explicit.actor, at: iso(now), beforeSetting,
+      ...(explicit.review ? { review: explicit.review } : {}) };
     if (!mergeEligible({ ...pipeline, merge })) return { reason: "review does not cover this lane and published head" };
   }
   if (gitOnly) merge.gitOnly = true;
@@ -2443,7 +2447,9 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
           const current = mergeAdmission(live, ports.now(), ports);
           if ("reason" in current) { reason = current.reason; return false; }
           const draft = drafts.get(live.id);
-          if (draft && (deliveryProof(live) !== deliveryProof(pipeline) || draftPublication(live) !== draftPublication(pipeline))) return false;
+          if ((draft || draftPublication(pipeline) && pipeline.delivery?.target.pr)
+            && (deliveryProof(live) !== deliveryProof(pipeline) || draftPublication(live) !== draftPublication(pipeline)
+              || live.baseBranch !== pipeline.baseBranch || live.lastPassedCommit !== pipeline.lastPassedCommit)) return false;
           live.merge = current.merge;
           if (draft) block(live.merge, draft, ports.now());
           if (live.merge.reason) ports.log?.(`[auto merge] ${pipeline.id}: admission blocked: ${live.merge.reason}`);
