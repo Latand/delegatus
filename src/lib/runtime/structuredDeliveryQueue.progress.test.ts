@@ -858,6 +858,7 @@ function injectJournal() {
       payload: {
         kind: "inject",
         operationId: "op-inject",
+        turnId: null,
         conversationId: "conversation-a",
         text,
         contentDigest: structuredContent(text, []).contentDigest,

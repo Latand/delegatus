@@ -302,7 +302,7 @@ interface SendEffect {
   roleMemoryRevision?: string;
   turnId?: string | null;
   onlyIfIdle?: import("./contracts").RuntimeIdleKillFence;
-  policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "interrupt-active";
+  policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "idle-only" | "replace-turn" | "interrupt-active";
   kind: "send" | "steer";
   runtime?: RuntimeSendSettings;
   /** #844: the selected-card reference the operator submitted with. Replayed
@@ -318,6 +318,7 @@ interface SendSettlementContext {
   priorDeliveryUnverified: boolean;
   steerOrQueue: boolean;
   steersIntoTurn: boolean;
+  usedSteerRpc: boolean;
   steerByInterrupt: boolean;
   activeTurnRef: string | null;
   interruptedTurnId: string | null;
@@ -491,6 +492,7 @@ function sendEffect(effect: StructuredDeliveryEffect): SendEffect | null {
     : undefined;
   const policy = effect.payload.policy === "queue"
     || effect.payload.policy === "context-or-queue"
+    || effect.payload.policy === "idle-only" || effect.payload.policy === "replace-turn"
     || effect.payload.policy === "steer-if-active"
     || effect.payload.policy === "steer-or-queue"
     || effect.payload.policy === "interrupt-active"
@@ -828,7 +830,7 @@ function isMessageEffect(effect: DeliveryEffect): effect is SendEffect | InjectE
 }
 
 function mayRetrySendTurn(effect: SendEffect, steerByInterrupt: boolean): boolean {
-  return typeof effect.turnId !== "string"
+  return effect.policy !== "idle-only" && typeof effect.turnId !== "string"
     && ((effect.kind === "send" && effect.policy !== "steer-if-active") || steerByInterrupt);
 }
 
@@ -1537,7 +1539,7 @@ export class StructuredDeliveryQueue {
           operationId: effect.operationId,
           phase: reason,
           since: this.timing.now(),
-          replacesTurn: message && effect.kind !== "inject" && effect.policy === "interrupt-active",
+          replacesTurn: message && effect.kind !== "inject" && (effect.policy === "interrupt-active" || effect.policy === "replace-turn"),
         };
       }
     }
@@ -1594,7 +1596,7 @@ export class StructuredDeliveryQueue {
       operationId: effect.operationId,
       phase: "checking",
       since: this.timing.now(),
-      replacesTurn: message && effect.kind !== "inject" && effect.policy === "interrupt-active",
+      replacesTurn: message && effect.kind !== "inject" && (effect.policy === "interrupt-active" || effect.policy === "replace-turn"),
       step: { effect, detail, recorded: false },
     };
     lane.current = mine;
@@ -1941,10 +1943,7 @@ export class StructuredDeliveryQueue {
         continue;
       }
       durableStatuses.set(effect.operationId, durable.value);
-      // Effects persisted before the turn was stamped into their payload
-      // still have their original live-turn binding on the admission receipt.
-      openEffects.push(effect.kind === "inject" && effect.turnId === undefined && typeof durable.value?.turnId === "string"
-        ? { ...effect, turnId: durable.value.turnId } : effect);
+      openEffects.push(effect);
     }
     // An unreadable native receipt retains the message/switch barrier, while
     // interrupt/answer/kill can still use their independently readable receipts.
@@ -2155,7 +2154,7 @@ export class StructuredDeliveryQueue {
       /* The lane is on this message now; a phase it records below replaces this. */
       if (lane && isMessageEffect(effect) && lane.current?.operationId !== effect.operationId) {
         lane.current = { operationId: effect.operationId, phase: "conversation-busy", since: this.timing.now(),
-          replacesTurn: effect.kind !== "inject" && effect.policy === "interrupt-active" };
+          replacesTurn: effect.kind !== "inject" && (effect.policy === "interrupt-active" || effect.policy === "replace-turn") };
       }
       if (this.port.handoffHeld?.()) { blockRest("update-handoff"); this.noteWait(effect, "update-handoff"); return true; }
       const seat = !isControlEffect(effect) && !isReconfigureEffect(effect)
@@ -2393,7 +2392,9 @@ export class StructuredDeliveryQueue {
         const arrived = this.port.confirmedDelivery ? await readEvidenceWithin(
           () => this.port.confirmedDelivery!(effect.operationId), this.timing.reconcileReadMs,
           "host delivery evidence is unavailable") : null;
-        if (arrived?.readable && arrived.value) {
+        const needsTarget = effect.kind === "inject" || effect.kind === "steer" || effect.policy === "steer-if-active";
+        if (arrived?.readable && arrived.value && (!needsTarget || effect.turnId === null
+          || (typeof arrived.value === "object" && !!effect.turnId && arrived.value.turnId === effect.turnId))) {
           await this.transitionUnlessSettled(effect.operationId, "delivered", confirmationDetails(arrived.value),
             effect.kind === "inject" ? { fromStatuses: ["delivering"] } : { confirmedDelivery: true });
         } else {
@@ -2481,13 +2482,8 @@ export class StructuredDeliveryQueue {
         this.noteWait(effect, "awaiting-host", { lane });
         return true;
       }
-      /* #1560: injection leaves the group here, before a single line of the
-         steer/interrupt machinery below can look at it. That machinery decides
-         between ending the running turn and joining it; injection does neither,
-         so running it through those branches is how a "do not interrupt" action
-         would quietly acquire an interrupt. Any state the host can take the
-         write in — active, attention, idle — is a state injection can be
-         executed in, because it does not contend for the turn. */
+      // Explicit context owns its placement and its receipt. It cannot
+      // fall through to interrupt, ordinary send or native queue policies.
       if (effect.kind === "inject") {
         if (!await this.executeInjection(effect, host, health, lane)) return true;
         continue;
@@ -2516,6 +2512,24 @@ export class StructuredDeliveryQueue {
           if (effect.roleMemoryRevision && roleMemoryRevisionToken() !== effect.roleMemoryRevision)
             throw new StructuredSendRefusedError(ROLE_MEMORY_CHANGED_MESSAGE);
         })) return true;
+        continue;
+      }
+      const strictSteer = hostSupportsInject(host) && (effect.kind === "steer" || effect.policy === "steer-if-active");
+      const replace = effect.policy === "replace-turn";
+      const awaitingReplacement = replace && durable?.reason === "interrupt-requested";
+      // A replacement may cross only the idle boundary its own interrupt
+      // requested. A later turn never becomes a new target, even on restart.
+      if ((strictSteer && (!effect.turnId || effect.turnId !== health.turnId || health.status !== "active"))
+        || (effect.policy === "idle-only" && (effect.turnId !== null || !health.idle))
+        || (replace && (!effect.turnId || !(awaitingReplacement && health.idle)
+          && (health.turnId !== effect.turnId || health.status !== "active")))
+        || (hostSupportsInject(host) && effect.origin?.kind === "operator" && effect.kind === "send"
+          && (!effect.policy || effect.policy === "interrupt-active"))) {
+        await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-turn" });
+        continue;
+      }
+      if (strictSteer && (!host.steer || host.supportsSteer !== true)) {
+        await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "unsupported-steering" });
         continue;
       }
       const steerOrQueue = effect.policy === "steer-or-queue";
@@ -2548,11 +2562,11 @@ export class StructuredDeliveryQueue {
          next turn's input: it waits for the turn, and never interrupts it. */
       const waitsForTurn = (effect.policy === "context-or-queue" && host.supportsActiveTurnInject === false
         || (effect.policy === "interrupt-active" && !steerByInterrupt && host.sendWaitsForRunningTurn === true));
-      const replacesTurn = (effect.policy === "interrupt-active" && !waitsForTurn) || steerByInterrupt;
+      const replacesTurn = replace || (effect.policy === "interrupt-active" && !waitsForTurn) || steerByInterrupt;
       const replacementIsActive = replacesTurn
         && (health.status === "active" || health.status === "attention")
         && Boolean(health.turnId);
-      const shouldInterrupt = replacementIsActive
+      const shouldInterrupt = replacementIsActive && !awaitingReplacement
         && (effect.turnId === undefined || effect.turnId === health.turnId)
         && !this.interruptAcknowledged.has(effect.operationId);
       const steersIntoTurn = maySteer && !steerByInterrupt;
@@ -2609,7 +2623,7 @@ export class StructuredDeliveryQueue {
       const laterOperatorReplacement = effects.slice(index + 1).some(later => {
         const status = durableStatuses.get(later.operationId)?.status;
         return later.kind === "send" && later.conversationId === effect.conversationId
-          && later.policy === "interrupt-active" && later.origin?.kind === "operator"
+          && (later.policy === "interrupt-active" || later.policy === "replace-turn") && later.origin?.kind === "operator"
           && (status === "queued" || status === "pending");
       });
       if (effect.kind === "send" && (effect.policy === "queue" || steerOrQueue)
@@ -2623,6 +2637,10 @@ export class StructuredDeliveryQueue {
         continue;
       }
       if (!health.idle && !steersIntoTurn && !shouldInterrupt && !queuesDuringTurn) {
+        if (awaitingReplacement) {
+          this.noteWait(effect, "interrupting", { lane, wake: "event" });
+          return true;
+        }
         if (health.turnId) this.port.progress?.deadline(effect.operationId,
           new Date(this.timing.now() + SEND_SETTLEMENT_WINDOW_MS).toISOString(), "turn-boundary");
         const interrupted = replacementIsActive && this.interruptAcknowledged.has(effect.operationId);
@@ -2769,6 +2787,10 @@ export class StructuredDeliveryQueue {
         } catch (error) {
           this.interruptAcknowledged.delete(effect.operationId);
           const reason = failureReason(error);
+          if (replace) {
+            await this.transitionUnlessSettled(effect.operationId, "failed", { reason });
+            continue;
+          }
           /* Nothing was handed to the engine yet — the interrupt that would
              have cleared the way for it is what failed — so both branches only
              put the message back in the queue it came from, and an unreadable
@@ -2803,6 +2825,10 @@ export class StructuredDeliveryQueue {
         if (afterInterrupt.status === "dead" || afterInterrupt.status === "unhosted") {
           this.interruptAcknowledged.delete(effect.operationId);
           this.interruptIssuedAt.delete(effect.operationId);
+          if (replace) {
+            await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "dead-host" });
+            continue;
+          }
           if (!await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
           this.noteWait(effect, "awaiting-host");
           return true;
@@ -2819,6 +2845,7 @@ export class StructuredDeliveryQueue {
          recorded before this message went back to the queue. */
       const settlement: SendSettlementContext = {
         priorDeliveryUnverified,
+        usedSteerRpc: false,
         steerOrQueue, steersIntoTurn, steerByInterrupt, activeTurnRef: health.turnId, clearedRoute,
         interruptedTurnId: routedTurnId
           ?? (recordsRoute && durable?.delivery === "interrupt-then-turn-started" ? durable.interruptedTurnId ?? null : null),
@@ -2898,6 +2925,7 @@ export class StructuredDeliveryQueue {
         this.firstDispatches.delete(effect.operationId);
         if (steersIntoTurn && host.steer) {
           authorize();
+          settlement.usedSteerRpc = true;
           const outcome = await host.steer(entry, firstDispatch, authorize);
           const settling = this.settleObservedSteer(effect, outcome).finally(() => {
             this.activeSteers.delete(effect.operationId);
@@ -3024,7 +3052,10 @@ export class StructuredDeliveryQueue {
       const hostIsGone = !afterFailure.readable
         || afterFailure.value.status === "dead"
         || afterFailure.value.status === "unhosted";
-      if (!hostIsGone && isThreadReadTimeout(error)) {
+      // Older hosts can join a running turn through sendWithReadRetry.
+      // Never replay a steer RPC or a targeted input after a timeout.
+      if (!hostIsGone && !context.usedSteerRpc && (!context.steersIntoTurn || effect.turnId === undefined)
+        && effect.policy !== "replace-turn" && isThreadReadTimeout(error)) {
         /* The one resend this path issues, and the host dedupes it by
            queue-entry id: it reads the thread back and returns the confirmed
            receipt rather than writing a second message. Its own operation is
@@ -3064,7 +3095,7 @@ export class StructuredDeliveryQueue {
       if (receipt.reason === "stale-turn") {
         // The journal can stamp the running turn onto ordinary sends. A host
         // can refuse that same turn as backpressure and accept on the next pass.
-        if ((effect.kind === "send" && effect.policy !== "steer-if-active") || context.steerByInterrupt) {
+        if ((effect.kind === "send" && effect.policy !== "steer-if-active" && effect.policy !== "idle-only" && effect.policy !== "replace-turn") || context.steerByInterrupt) {
           await this.transitionUnlessSettled(effect.operationId, "queued", { reason: refusal });
           const evidenceUnresolved = receipt.refusal?.startsWith("claude-native-broker/admission: native-evidence-uncertain");
           this.noteWait(effect, evidenceUnresolved ? "evidence-unreadable" : "awaiting-turn",
@@ -3132,7 +3163,7 @@ export class StructuredDeliveryQueue {
 
   private async settleObservedSteer(effect: SendEffect, outcome: RuntimeSteerOutcome): Promise<void> {
     let observed: "landed" | "dropped" | "unknown";
-    try { observed = await outcome.observe(); }
+    try { observed = effect.turnId && effect.turnId !== outcome.turnId ? "unknown" : await outcome.observe(); }
     catch { observed = "unknown"; }
     if (observed === "landed") {
       await this.transitionUnlessSettled(effect.operationId, "delivered", { turnId: outcome.turnId });
@@ -3595,7 +3626,7 @@ export class StructuredDeliveryQueue {
        pass. `null` asks for the idle placement and a running turn refuses it;
        a named turn must still be the one running. Refused BEFORE `delivering`,
        so a stale fence costs no durable actuation record at all. */
-    if (effect.turnId !== undefined && effect.turnId !== health.turnId) {
+    if (effect.turnId === null ? !health.idle : !effect.turnId || effect.turnId !== health.turnId || health.status !== "active") {
       await transitionAttempt("failed", { reason: "stale-turn" });
       releaseAttempt();
       return true;
@@ -3745,7 +3776,7 @@ export class StructuredDeliveryQueue {
       );
       return;
     }
-    if (!observed) {
+    if (!observed || outcome.turnId !== effect.turnId || (outcome.placement === "pending-input") !== !!effect.turnId) {
       await this.terminalizeUnverified(effect.operationId, INJECTION_ACKNOWLEDGED_BUT_UNOBSERVED);
       return;
     }

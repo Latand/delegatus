@@ -149,3 +149,24 @@ test("a completed upload reference survives recovery and cannot be omitted from 
   const recovered = new ComposerSubmissionPayloads("llv-composer-streamed-upload");
   expect((await recovered.restore(ref))?.submission.files[0]?.upload).toEqual(upload);
 });
+
+test.each([
+  { policy: "idle-only", turnId: null },
+  { policy: "steer-if-active", turnId: "turn-A" },
+  { policy: "replace-turn", turnId: "turn-A" },
+] as const)("an attachment retains the original $policy target through storage and reload", async target => {
+  const name = "llv-turn-" + target.policy;
+  const store = new ComposerSubmissionPayloads(name);
+  const ref = await store.retain({ conversationId: CONVERSATION, key: KEY }, {
+    text: "note", images: [], files: [{ id: "doc", name: "note.txt", mime: "text/plain", base64: "bm90ZQ==" }], ...target,
+  });
+  const body = { conversationId: CONVERSATION, idempotencyKey: KEY, text: "note",
+    files: [{ name: "note.txt", base64: "bm90ZQ==" }], ...target };
+  for (const turnId of [undefined, "turn-B"]) {
+    await expect(store.seal(ref, { route: "runtime", body: { ...body, turnId } })).rejects.toThrow();
+  }
+  await store.seal(ref, { route: "runtime", body });
+  const restored = await new ComposerSubmissionPayloads(name).restore(ref);
+  expect(restored?.submission).toMatchObject(target);
+  expect(restored?.envelope).toEqual({ route: "runtime", body });
+});

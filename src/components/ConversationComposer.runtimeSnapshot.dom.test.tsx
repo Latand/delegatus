@@ -72,6 +72,7 @@ const structuredView: RuntimeSessionView = {
     conversationId: "conv-snapshot",
     sessionKey: { engine: "codex", sessionId: "snapshot-session" },
     turn: "idle",
+    activeTurnId: null,
     revision: 1,
     attentionIds: [],
     hostKind: "codex-app-server",

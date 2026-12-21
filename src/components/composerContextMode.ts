@@ -6,7 +6,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
  * The composer's context mode for Codex (docs/design/composer-context-mode.md).
  *
  * In context mode the draft is added to the thread's context instead of being
- * sent as a message that interrupts the running turn. By default the mode
+ * sent as a message that interrupts the running turn. With auto enabled the mode
  * follows the host's turn axis, and three named windows keep it from
  * flickering. The rules are a pure reducer so they can be read and tested with
  * a clock in hand; {@link ContextModeController} owns the timer.
@@ -144,6 +144,7 @@ export function nextContextDeadline(state: ContextModeState, inputs: ContextMode
 export interface ContextModeSnapshot {
   shown: ContextMode;
   autoEnabled: boolean;
+  storageUnavailable: boolean;
   /** Auto is deciding the mode right now (no manual override in force). */
   followsAgent: boolean;
   /** The last automatic change, for a polite live region; null after a press. */
@@ -153,20 +154,23 @@ export interface ContextModeSnapshot {
 export const CONTEXT_AUTO_STORAGE_KEY = "llv_composer_context_auto";
 const modeStorageKey = (cardId: string) => `llv_composer_context_mode:${cardId}`;
 
-function readAutoEnabled(): boolean {
-  try {
-    return localStorage.getItem(CONTEXT_AUTO_STORAGE_KEY) !== "0";
-  } catch {
-    return true;
-  }
+// A page choice still applies to every mounted card when storage denies a
+// write. Reload gets a fresh page and can only recover a persisted choice.
+interface PageChoice {
+  unsavedAuto?: boolean;
+  choice?: boolean;
+  manual: Map<string, ContextMode>;
+  listeners: Set<(enabled: boolean, failed: boolean) => void>;
 }
-
-function readManualMode(cardId: string): ContextMode {
-  try {
-    return sessionStorage.getItem(modeStorageKey(cardId)) === "context" ? "context" : "normal";
-  } catch {
-    return "normal";
+const pages = new WeakMap<object, PageChoice>();
+function pageChoice(): PageChoice {
+  const page = typeof window === "undefined" ? globalThis : window;
+  let choice = pages.get(page);
+  if (!choice) {
+    choice = { manual: new Map(), listeners: new Set() };
+    pages.set(page, choice);
   }
+  return choice;
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -186,13 +190,16 @@ interface ControllerOptions {
 export class ContextModeController {
   private state = initialContextModeState();
   private inputs: ContextModeInputs = {
-    reading: "unknown", supported: false, autoEnabled: true,
+    reading: "unknown", supported: false, autoEnabled: false,
     lastEditAt: null, composing: false, dictating: false, inFlight: false,
   };
   private cardId: string | null = null;
   private timer: Timer | null = null;
   private announcement: "on" | "off" | null = null;
-  private snapshot: ContextModeSnapshot = { shown: "normal", autoEnabled: true, followsAgent: true, announcement: null };
+  private autoFailed = false;
+  private manualFailed = false;
+  private page?: PageChoice;
+  private snapshot: ContextModeSnapshot = { shown: "normal", autoEnabled: false, followsAgent: false, announcement: null, storageUnavailable: false };
   private readonly listeners = new Set<() => void>();
   private readonly now: () => number;
   private readonly setTimer: NonNullable<ControllerOptions["setTimer"]>;
@@ -215,9 +222,20 @@ export class ContextModeController {
 
   /** Start over for a conversation: the machine resets, and `manual` is read
       from that conversation's own key. */
-  reset(cardId: string, autoEnabled: boolean = readAutoEnabled()): void {
+  reset(cardId: string, autoEnabled?: boolean): void {
     this.cardId = cardId;
-    this.state = initialContextModeState(readManualMode(cardId));
+    this.page?.listeners.delete(this.applyAuto);
+    const page = this.page = pageChoice();
+    page.listeners.add(this.applyAuto);
+    this.autoFailed = page.unsavedAuto !== undefined;
+    autoEnabled ??= page.unsavedAuto;
+    try { autoEnabled ??= localStorage.getItem(CONTEXT_AUTO_STORAGE_KEY) === "1"; }
+    catch { this.autoFailed = true; autoEnabled = page.choice ?? false; }
+    let manual = page.manual.get(cardId);
+    this.manualFailed = manual !== undefined;
+    try { manual ??= sessionStorage.getItem(modeStorageKey(cardId)) === "context" ? "context" : "normal"; }
+    catch { this.manualFailed = true; }
+    this.state = initialContextModeState(manual);
     this.inputs = { ...this.inputs, autoEnabled, lastEditAt: null, composing: false };
     this.announcement = null;
     this.evaluate();
@@ -251,18 +269,25 @@ export class ContextModeController {
   }
 
   setAuto(autoEnabled: boolean): void {
-    if (autoEnabled === this.inputs.autoEnabled) return;
+    const page = pageChoice();
+    page.choice = autoEnabled;
     try {
-      if (autoEnabled) localStorage.removeItem(CONTEXT_AUTO_STORAGE_KEY);
-      else localStorage.setItem(CONTEXT_AUTO_STORAGE_KEY, "0");
-    } catch { /* storage unavailable: the choice lasts for this page */ }
+      localStorage.setItem(CONTEXT_AUTO_STORAGE_KEY, autoEnabled ? "1" : "0");
+      delete page.unsavedAuto;
+    } catch { page.unsavedAuto = autoEnabled; }
+    for (const listener of page.listeners) listener(autoEnabled, page.unsavedAuto !== undefined);
+  }
+
+  private applyAuto = (autoEnabled: boolean, failed: boolean) => {
+    this.autoFailed = failed;
     this.state = setContextAuto(this.state, autoEnabled);
     this.inputs = { ...this.inputs, autoEnabled };
     this.persistManual();
     this.evaluate(true);
-  }
+  };
 
   dispose(): void {
+    this.page?.listeners.delete(this.applyAuto);
     if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
     this.listeners.clear();
@@ -273,7 +298,14 @@ export class ContextModeController {
     try {
       if (this.state.manual === "context") sessionStorage.setItem(modeStorageKey(this.cardId), "context");
       else sessionStorage.removeItem(modeStorageKey(this.cardId));
-    } catch { /* storage unavailable */ }
+      this.manualFailed = false;
+      this.page?.manual.delete(this.cardId);
+    } catch {
+      this.manualFailed = true;
+      const manual = pageChoice().manual;
+      manual.set(this.cardId, this.state.manual);
+      if (manual.size > 256) manual.delete(manual.keys().next().value!);
+    }
   }
 
   private evaluate(manualChange = false): void {
@@ -295,9 +327,10 @@ export class ContextModeController {
       autoEnabled: this.inputs.autoEnabled,
       followsAgent: this.inputs.autoEnabled && this.state.override === null,
       announcement: this.announcement,
+      storageUnavailable: this.autoFailed || this.manualFailed,
     };
     const prev = this.snapshot;
-    if (prev.shown === next.shown && prev.autoEnabled === next.autoEnabled
+    if (prev.storageUnavailable === next.storageUnavailable && prev.shown === next.shown && prev.autoEnabled === next.autoEnabled
       && prev.followsAgent === next.followsAgent && prev.announcement === next.announcement) return;
     this.snapshot = next;
     for (const listener of [...this.listeners]) listener();

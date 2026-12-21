@@ -16,8 +16,8 @@ import { normalizeNativeQueueObservation } from "./nativeQueueContent";
 import { agentCodexPublicationPolicy } from "@/lib/git/agentPublicationIdentity";
 import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
 import type { NativeQueueInput } from "./nativeCodexQueue";
-import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
-import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
+import { StructuredAnswerError, StructuredDispatchDeferredError, StructuredSendRefusedError } from "./engineHost";
+import type { RuntimeSteerOutcome, DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
 import { basename } from "node:path";
 import os from "node:os";
 import { videoAttachmentRoots, videoDigestRoot } from "./videoAttachmentIntake";
@@ -1390,6 +1390,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     text: string | null;
     contentDigest: string | null;
   }>();
+  // A client id in history alone cannot prove which RPC was acknowledged.
+  private readonly steerAttempts = new Map<string, {
+    turnId: string; digest: string; result: Promise<RuntimeSteerOutcome>;
+  }>();
   private readonly pendingSteers = new Map<string, {
     entry: QueueEntry;
     turnId: string;
@@ -1426,8 +1430,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     digest: string;
     promise: Promise<{ deliveryId: string; acknowledged: true }>;
   }>();
-  readonly supportsSteer = true;
+  get supportsSteer(): boolean {
+    return this.protocol.hasRequestField("turn/steer", "expectedTurnId")
+      && this.protocol.hasRequestField("turn/steer", "clientUserMessageId");
+  }
+  // Unaddressed context-or-queue traffic retains its history-only contract.
   readonly supportsActiveTurnInject = false;
+  private get canInjectHere(): boolean {
+    return this.injectCapability === "supported" && (!this.activeTurnId || this.supportsSteer);
+  }
   nativeQueue?: NativeQueueHost;
   private nativeQueueRevision = 0;
   private readonly selectedExecutable: string;
@@ -2332,16 +2343,38 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       throw new StructuredSendRefusedError("dead-host");
     }
     const normalized = normalizeQueueEntry(entry);
+    const target = normalized.expectedTurnId;
+    if (!this.supportsSteer) throw new StructuredSendRefusedError("unsupported-steering");
+    if (!target?.trim()) throw new StructuredSendRefusedError("stale-turn");
+    const prior = this.steerAttempts.get(entry.id);
+    if (prior) {
+      if (prior.turnId !== target || prior.digest !== normalized.contentDigest) {
+        throw new Error("Codex steer identity conflict");
+      }
+      return prior.result;
+    }
+    const result: Promise<RuntimeSteerOutcome> = this.steerOnce(normalized, target, firstDispatch, authorizeDispatch).catch(error => {
+      // A handoff can defer the same operation before the first write.
+      if (error instanceof StructuredDispatchDeferredError && this.steerAttempts.get(entry.id)?.result === result) {
+        this.steerAttempts.delete(entry.id);
+      }
+      throw error;
+    });
+    this.steerAttempts.set(entry.id, { turnId: target, digest: normalized.contentDigest, result });
+    boundMap(this.steerAttempts, CONFIRMED_DELIVERY_MEMORY);
+    return result;
+  }
+
+  private async steerOnce(normalized: ReturnType<typeof normalizeQueueEntry>, currentTurn: string,
+    firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void): Promise<RuntimeSteerOutcome> {
     if (normalized.content.images.length && this.imageInputSupport === "unknown") await this.refreshImageInputSupport();
-    entry = this.prepareDelivery(normalized);
+    const entry = this.prepareDelivery(normalized);
     const confirmed = await this.confirmedDelivery(entry, firstDispatch?.firstDispatch === true
       && firstDispatch.operationId === entry.id && Boolean(firstDispatch.writerClaim));
-    if (confirmed && "turnId" in confirmed) return { turnId: confirmed.turnId, observe: async () => "landed" as const };
-    const currentTurn = this.activeTurnId;
-    if (!currentTurn) throw new StructuredSendRefusedError("no active turn to steer");
-    if (entry.expectedTurnId !== undefined && entry.expectedTurnId !== currentTurn) {
-      throw new StructuredSendRefusedError("stale-turn");
-    }
+    // Recovery can establish that a previous attempt owns the input. Without
+    // its acknowledgement we can neither repeat it nor claim delivery.
+    if (confirmed) return { turnId: currentTurn, observe: async () => "unknown" };
+    if (currentTurn !== this.activeTurnId) throw new StructuredSendRefusedError("stale-turn");
     if (this.hasBlockingAttention()) throw new StructuredSendRefusedError("blocking attention must be answered before steering");
     const video = await this.videoInputItems(normalized.content.text);
     const input = [
@@ -2360,19 +2393,31 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const result = await this.rpc("turn/steer", {
       threadId: this.identity.threadId, expectedTurnId: currentTurn, input, clientUserMessageId: entry.id,
     });
-    const turnId = turnIdFromResult(result, "turn/steer");
+    const turnId = stringField(result, "turnId");
+    if (turnId !== currentTurn || !this.writerFenceAllowsActuation() || this.dead || this.releasing || this.released) {
+      return { turnId: currentTurn, observe: async () => "unknown" };
+    }
     const observed = this.confirmedDeliveries.get(entry.id);
     if (observed) {
-      this.confirmedReceipt(entry, observed);
+      const receipt = this.confirmedReceipt(entry, observed);
+      if (!("turnId" in receipt) || receipt.turnId !== turnId) {
+        return { turnId, observe: async () => "unknown" };
+      }
       observed.receipt = { outcome: "steered", turnId };
       return { turnId, observe: async () => "landed" as const };
     }
     let resolve!: (value: "landed" | "dropped" | "unknown") => void;
     const promise = new Promise<"landed" | "dropped" | "unknown">(r => { resolve = r; });
-    this.pendingSteers.set(entry.id, { entry, turnId, promise, resolve });
+    const timer = setTimeout(() => {
+      if (this.pendingSteers.get(entry.id)?.promise !== promise) return;
+      this.pendingSteers.delete(entry.id);
+      resolve("unknown");
+    }, this.injectObservationTimeoutMs);
+    this.pendingSteers.set(entry.id, { entry, turnId, promise, resolve: value => { clearTimeout(timer); resolve(value); } });
     // Notifications may have preceded the acknowledgement on the same stream.
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       this.pendingSteers.delete(entry.id);
+      clearTimeout(timer);
       resolve("unknown");
     } else if (this.terminatedTurnIds.has(turnId)) {
       void this.settleEndedSteers(turnId);
@@ -2386,7 +2431,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       let outcome: "landed" | "dropped" | "unknown" = "unknown";
       try {
         if (!this.dead && !this.releasing && !this.released && this.writerFenceAllowsActuation()) {
-          outcome = await rolloutConfirmedDelivery(this.identity.path, pending.entry) ? "landed" : "dropped";
+          // A legacy rollout marker carries no authoritative turn identity.
+          // Only a native item with the matching client id can prove arrival.
+          const thread = await this.readThreadForDelivery(id, "latest", this.requestTimeoutMs);
+          this.rememberConfirmedDeliveries(thread);
+          if (!await rolloutConfirmedDelivery(this.identity.path, pending.entry)) outcome = "dropped";
         }
       } catch { /* An unreadable history proves neither delivery nor absence. */ }
       if (this.pendingSteers.get(id) !== pending) continue;
@@ -2482,9 +2531,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           clientUserMessageId: entry.id,
         });
         mark("codex-rpc-end");
+        if (stringField(result, "turnId") !== currentTurn) throw new Error("Codex steer response identity conflict");
         return this.awaitDeliveryConfirmation(entry, {
           outcome: "steered",
-          turnId: turnIdFromResult(result, "turn/steer"),
+          turnId: currentTurn,
         });
       } catch (error) {
         if (/expectedTurnId|active turn|stale/i.test(safeError(error))) {
@@ -2640,30 +2690,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       : { state: "absent", reason: "Codex app-server did not read back the confirmed first message" };
   }
 
-  /**
-   * Native history injection (#1560): `thread/inject_items`, the one
-   * app-server write that appends model-visible input to a thread WITHOUT
-   * interrupting the running turn and without starting a new one.
-   *
-   * Idle history placement is supported. The app-server RPC has no turn fence,
-   * so a request while a turn is running is refused before the write rather
-   * than claiming placement the writer cannot bind to that turn.
-   *
-   * Three properties make this safe to run as a durable operation:
-   *
-   * - **The engine does not deduplicate.** A repeated request writes a second
-   *   record, which the prior probe observed directly. So the canonical
-   *   transcript is scanned for this operation's dedup marker BEFORE the
-   *   mutating request, and a hit returns that insertion instead of making
-   *   another one.
-   * - **The acknowledgement is empty.** `{}` proves the idle history request
-   *   was accepted and nothing more. The insertion has to be read back out of
-   *   canonical history before it is called observed.
-   * - **Injection is not a send.** Nothing here falls back to `turn/steer`,
-   *   `turn/start` or `turn/interrupt`. A host that cannot inject says so and
-   *   the operation fails with that reason; it is never quietly delivered as
-   *   something the operator did not ask for.
-   */
+  /** Explicit context has two disjoint placements. A named turn takes
+   * additional user input through the receiver-fenced RPC. Idle history uses
+   * thread/inject_items. Neither placement can fall back to another action. */
   async inject(request: RuntimeInjectRequest, authorizeDispatch?: () => void): Promise<RuntimeInjectOutcome> {
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       throw new StructuredInjectError("Codex app-server host is unavailable", "refused");
@@ -2679,10 +2708,23 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.hasBlockingAttention()) {
       throw new StructuredInjectError("blocking attention must be answered before injecting context", "refused");
     }
-    /* The caller's fence, re-evaluated at actuation because the turn axis can
-       move between admission and here. `undefined` accepts either placement. */
-    if (request.expectedTurnId !== undefined && request.expectedTurnId !== this.activeTurnId) {
-      throw new StructuredInjectError("stale-turn", "refused");
+    if (!request.operationId.trim() || request.expectedTurnId === undefined
+      || request.expectedTurnId !== this.activeTurnId) throw new StructuredInjectError("stale-turn", "refused");
+    if (request.expectedTurnId !== null) {
+      if (!this.canInjectHere) throw new StructuredInjectError(LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, "refused");
+      try {
+        const outcome = await this.steer({
+          id: request.operationId, text: request.text, contentDigest: request.contentDigest,
+          expectedTurnId: request.expectedTurnId, selectedContext: request.selectedContext,
+          origin: request.origin ?? { kind: "operator" },
+        }, undefined, authorizeDispatch);
+        return { placement: "pending-input", turnId: outcome.turnId,
+          observe: async () => (await outcome.observe()) === "landed" };
+      } catch (error) {
+        if (error instanceof StructuredSendRefusedError || error instanceof StructuredInjectError
+          || error instanceof StructuredDispatchDeferredError) throw error;
+        throw new StructuredInjectError(safeError(error), injectionRefusalIsProven(error) ? "refused" : "unverified");
+      }
     }
     const dedup = codexDeliveryDedup(request.operationId);
     const entry: QueueEntry = { id: request.operationId, text: request.text, contentDigest: request.contentDigest };
@@ -3728,7 +3770,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   agentControlState() {
     const facts = hostControlFacts(this.identity.threadId,
       this.dead ? "dead" : this.released ? "unhosted" : this.engineStatus,
-      this.activeTurnId, this.hasBlockingAttention(), this.attentions.size > 0, [...this.activeFlags, ...(this.injectCapability === "supported" ? [NATIVE_INJECT_CAPABILITY] : []), ...(this.nativeQueue ? [NATIVE_QUEUE_CAPABILITY] : [])]);
+      this.activeTurnId, this.hasBlockingAttention(), this.attentions.size > 0, [...this.activeFlags, ...(this.canInjectHere ? [NATIVE_INJECT_CAPABILITY] : []), ...(this.nativeQueue ? [NATIVE_QUEUE_CAPABILITY] : [])]);
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: this.child instanceof CodexSocketTransport ? this.child.endpoint : `stdio:${pid}` } : null };
@@ -3761,7 +3803,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       pendingAttention: [...this.attentions].filter(([, attention]) => attention.params.tool !== gateCheckTool.name).map(([id]) => id),
       nativeQueueRevision: this.nativeQueueRevision,
       ...memoryField(this.memoryCell),
-      activeFlags: [...this.activeFlags, ...(this.nativeQueue ? [NATIVE_QUEUE_CAPABILITY] : []), ...(this.injectCapability === "supported" ? [NATIVE_INJECT_CAPABILITY] : []), ...(this.protocol.hasRequestField("turn/start", "model") && this.protocol.hasRequestField("turn/start", "effort") && Array.isArray(record(this.modelCatalog)?.data) ? [NATIVE_TURN_PROFILE_CAPABILITY] : [])],
+      activeFlags: [...this.activeFlags, ...(this.nativeQueue ? [NATIVE_QUEUE_CAPABILITY] : []), ...(this.canInjectHere ? [NATIVE_INJECT_CAPABILITY] : []), ...(this.protocol.hasRequestField("turn/start", "model") && this.protocol.hasRequestField("turn/start", "effort") && Array.isArray(record(this.modelCatalog)?.data) ? [NATIVE_TURN_PROFILE_CAPABILITY] : [])],
       account: this.account,
       diagnostics: { executable: this.selectedExecutable, version: this.protocolVersion === null ? null : this.protocol.cliVersion, nativeQueue: !!this.nativeQueue, queueCapability: this.queueCapability, injectCapability: this.injectCapability, authRecovery: this.authRecovery,
         protocol: normalizeCodexProtocolReceipt({ schemaVersion: this.protocol.version, schemaDigest: this.protocol.schemaDigest, experimentalApi: this.experimentalApi, unpinnedCli: this.protocol.unpinned,
@@ -4413,6 +4455,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private rememberConfirmedDeliveries(result: unknown): void {
+    const threadId = stringField(record(result)?.thread, "id");
+    if (threadId && threadId !== this.identity.threadId) throw new Error("Codex returned a different thread");
     for (const turn of resumedTurns(result)) {
       const turnId = stringField(turn, "id");
       if (!turnId || !Array.isArray(turn.items)) continue;
@@ -4450,7 +4494,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private awaitDeliveryConfirmation(entry: QueueEntry, receipt: DeliveryReceipt): Promise<DeliveryReceipt> {
     const confirmed = this.confirmedDeliveries.get(entry.id);
     if (confirmed) {
-      this.confirmedReceipt(entry, confirmed);
+      const observed = this.confirmedReceipt(entry, confirmed);
+      if (receipt.outcome === "steered" && (!("turnId" in observed) || observed.turnId !== receipt.turnId)) {
+        throw new Error("Codex steer item identity conflict");
+      }
       confirmed.receipt = receipt;
       return Promise.resolve(receipt);
     }
@@ -4514,7 +4561,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     /* A digest proves the payload by itself, so the text is kept only for a
        message without one. Equal digests mean equal text. */
     const conflicting = previous !== undefined
-      && (previous.contentDigest !== contentDigest || (contentDigest === null && previous.text !== text));
+      && (!("turnId" in previous.receipt) || previous.receipt.turnId !== turnId || previous.contentDigest !== contentDigest || (contentDigest === null && previous.text !== text));
     const confirmed = {
       receipt: previous?.receipt ?? pending?.receipt ?? (steer ? { outcome: "steered" as const, turnId } : { outcome: "turn-started" as const, turnId }),
       text: conflicting || contentDigest !== null ? null : text,
@@ -4525,13 +4572,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     boundMap(this.confirmedDeliveries, CONFIRMED_DELIVERY_MEMORY);
     if (steer) {
       this.pendingSteers.delete(clientId);
-      try { this.confirmedReceipt(steer.entry, confirmed); steer.resolve(this.writerFenceAllowsActuation() ? "landed" : "unknown"); }
+      try { this.confirmedReceipt(steer.entry, confirmed); steer.resolve(steer.turnId === turnId && this.writerFenceAllowsActuation() ? "landed" : "unknown"); }
       catch { steer.resolve("unknown"); }
     }
     if (!pending) return;
     this.pendingDeliveries.delete(clientId);
     clearTimeout(pending.timer);
     try {
+      if (pending.receipt.outcome === "steered" && pending.receipt.turnId !== turnId) throw new Error("Codex steer item identity conflict");
       pending.resolve(this.confirmedReceipt({
         id: clientId,
         text: pending.text,
@@ -5339,7 +5387,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if ((method === "item/started" || method === "item/completed") && "item" in params) {
-      if (method === "item/completed" && turnId) this.rememberConfirmedDelivery(turnId, params.item);
+      if (method === "item/completed" && turnId && stringField(params, "threadId") === this.identity.threadId) {
+        this.rememberConfirmedDelivery(turnId, params.item);
+      }
       const eventTurnId = turnId ?? this.activeTurnId;
       const phase = method === "item/started" ? "started" : "completed";
       const native = record(params.item);

@@ -2664,17 +2664,25 @@ describe("an injection into the thread's context (composer context mode)", () =>
     expect(readOutbox(CARD).find((entry) => entry.id === "ctx-2")!.heldForSwitch).toBe(true);
   });
 
-  test("a reloaded row is never dispatchable: an unanswered one reads unconfirmed, an answered one keeps its state", () => {
+  test("reloaded context stays unconfirmed until a receipt arrives and cannot dispatch again", () => {
     inject("ctx-lost");
     inject("ctx-named");
     updateOutbox(CARD, "ctx-named", { operationId: "op-9" });
+    inject("ctx-ack");
+    updateOutbox(CARD, "ctx-ack", { operationId: "op-10", deliveryReceipt: {
+      operationId: "op-10", conversationId: CARD, idempotencyKey: "ctx-ack", kind: "inject",
+      status: "pending", at: "2026-09-05T08:00:00.000Z", revision: 1,
+    } });
     resetOutboxForTests();
     const reloaded = readOutbox(CARD);
     const lost = reloaded.find((entry) => entry.id === "ctx-lost")!;
     const named = reloaded.find((entry) => entry.id === "ctx-named")!;
     expect(lost).toMatchObject({ state: "delivering", deliveryUncertain: true, text: "the schema is in db/schema.sql" });
     expect(named).toMatchObject({ state: "delivering", operationId: "op-9" });
-    expect(named.deliveryUncertain).toBeUndefined();
+    expect(named.deliveryUncertain).toBe(true);
+    const acknowledged = reloaded.find(entry => entry.id === "ctx-ack")!;
+    expect(acknowledged.deliveryReceipt?.operationId).toBe("op-10");
+    expect(acknowledged.deliveryUncertain).toBeUndefined();
     expect(nextDispatch(reloaded)).toBeNull();
   });
 

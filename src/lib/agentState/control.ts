@@ -53,6 +53,19 @@ export function checkpointControlFacts(host: StructuredHostColumns | null | unde
   };
 }
 
+/** A reclaimed session has no live turn to address. Only an ordinary send
+ * with an explicit idle fence may wait for its host to come back. */
+export function canRecoverIdleCodexSend(
+  session: Pick<RuntimeSession, "sessionKey" | "activeTurnId" | "hostKind" | "host" | "turn"> | null | undefined,
+): boolean {
+  if (session?.sessionKey?.engine !== "codex" || session.activeTurnId !== null) return false;
+  if (session.hostKind === "unhosted") {
+    return session.host === "unhosted" && (session.turn === "unknown" || session.turn === "idle");
+  }
+  return session.hostKind === "codex-app-server" && session.turn === "idle"
+    && (session.host === "dead" || session.host === "unhosted");
+}
+
 /** Journal turn events and reconciled session-status publications share this
  * fold. Native turn claims remain separate operation custody. */
 export function runtimeControlFacts(session: RuntimeSession | RuntimeWriterStatus) {

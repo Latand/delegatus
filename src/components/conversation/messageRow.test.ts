@@ -263,12 +263,14 @@ const contextEntry = (overrides: Partial<OutboxEntry>): OutboxEntry =>
   entry({ intent: "context", state: "delivering", contextTurn: "running", ...overrides });
 
 test("a context row names its own progress instead of a send's", () => {
+  const deliveryReceipt = { operationId: "op-1", conversationId: "conversation", idempotencyKey: "key",
+    kind: "inject", status: "delivering", at: new Date(AT).toISOString(), revision: 1 } as const;
   const cases: Array<[Partial<OutboxEntry>, "en" | "uk", MessageKey]> = [
     [{}, "en", "inject.submitting"],
-    [{ operationId: "op-1" }, "en", "outbox.context.waitingStep"],
-    [{ operationId: "op-1", contextTurn: "idle" }, "en", "outbox.context.stored"],
-    [{ operationId: "op-1" }, "uk", "outbox.context.waitingStep"],
-    [{ operationId: "op-1", contextTurn: "idle" }, "uk", "outbox.context.stored"],
+    [{ operationId: "op-1", deliveryReceipt }, "en", "outbox.context.waitingStep"],
+    [{ operationId: "op-1", deliveryReceipt, contextTurn: "idle" }, "en", "outbox.context.stored"],
+    [{ operationId: "op-1", deliveryReceipt }, "uk", "outbox.context.waitingStep"],
+    [{ operationId: "op-1", deliveryReceipt, contextTurn: "idle" }, "uk", "outbox.context.stored"],
   ];
   for (const [overrides, locale, key] of cases) {
     const row = messageRowModel(t(locale), contextEntry(overrides), { nowMs: AT + 1_000 });
@@ -289,7 +291,8 @@ test("a delivered context row reads in the agent's context", () => {
 });
 
 test("an unconfirmed context row offers Check status only and never a failure", () => {
-  for (const overrides of [{ deliveryUncertain: true as const }, { state: "failed" as const, deliveryUncertain: true as const }]) {
+  for (const overrides of [{ operationId: "op-1" }, { operationId: "op-1", deliveryUncertain: true as const },
+    { deliveryUncertain: true as const }, { state: "failed" as const, deliveryUncertain: true as const }]) {
     for (const locale of ["en", "uk"] as const) {
       const row = messageRowModel(t(locale), contextEntry(overrides));
       expect(row.phase).toBe("pending");
