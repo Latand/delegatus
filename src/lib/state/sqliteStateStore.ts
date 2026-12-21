@@ -2998,6 +2998,19 @@ export class SqliteStateCollection<T> {
     return decoded === null ? null : this.options.clone(decoded);
   }
 
+  /** undefined means the caller's row revision still matches. Check the
+   * database identity before supplying a revision obtained on an earlier read. */
+  readRowIfChanged(rowKey: string, knownRevision?: number): { revision: number; value: T | null; bytes: number } | null | undefined {
+    const row = this.readDb.query<{ row_revision: number; value_json: string | null }, [number | null, string, string]>(`
+      SELECT row_revision, CASE WHEN row_revision IS ? THEN NULL ELSE value_json END AS value_json
+      FROM state_rows WHERE collection = ? AND row_key = ?
+    `).get(knownRevision ?? null, this.options.collection, rowKey);
+    if (!row) return null;
+    if (row.value_json === null) return undefined;
+    // The decoded value belongs to the caller, which can retain it immutably.
+    return { revision: row.row_revision, value: this.decodeRow(row.value_json), bytes: Buffer.byteLength(row.value_json) };
+  }
+
   /** A synchronous guard needs a fresh snapshot but only a few facts from each
    * row. Stream one statement, never load the full history into the list cache.
    * An opaque row may still own a checkout, so reject the entire projection. */

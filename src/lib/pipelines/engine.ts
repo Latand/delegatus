@@ -48,7 +48,7 @@ import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermin
 import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTerminationProof";
 import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome } from "./runtimeSwitch";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { resolveSendReceipt, SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
+import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
@@ -419,6 +419,11 @@ export interface PipelinePorts {
   unpublishedLaunchRetrySafe?(launchId: string, signal?: AbortSignal): Promise<boolean>;
   retireInterruptedStageLaunch?(launchId: string, failure: string, eligible: () => boolean, signal: AbortSignal): Promise<string | null>;
   fencedFirstMessageRetrySafe?(launchId: string, conversationId: string, eligible: () => boolean): Promise<boolean>;
+  /** The durable delivery record of a launch's first message
+      (`spawn_message_<launchId>`): the record `message_receipt` answers from.
+      The spawn receipt can settle `failed` after that message was delivered,
+      so retirement and recovery read this record, never the receipt alone. */
+  firstMessageDelivery?(launchId: string): SendReceipt | null;
   drainHold?(): DrainLease | null;
   /** A held stage start waits in the shared bounded CPU queue; null admits. */
   cpuPressureHold?(key?: string, priority?: CpuPrioritySource, urgentStage?: UrgentStagePoll): CpuPressureHold | null;
@@ -2595,6 +2600,10 @@ export function defaultPipelinePorts(
         delivery.command.operationId === messageId
           && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(deliveryEvidence, delivery)));
     },
+    firstMessageDelivery: (launchId) => {
+      const operationId = `spawn_message_${launchId}`;
+      return sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
+    },
     fencedFirstMessageRetrySafe: (launchId, conversationId, eligible) => withViewerOperation("pipelines.evidence", async () => {
       const before = registry.spawnReceipt(launchId);
       if (before?.state !== "failed" || before.conversationId !== conversationId || before.error !== SEND_LOST_REASON) return false;
@@ -3444,12 +3453,21 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
         || (projected?.roleMemoryRetrySafe === true || stopped) && JSON.stringify(ports.spawnReceipt(receipt.launchId)) !== JSON.stringify(projected)) {
         return "stage launch recovery cannot prove no dispatch began: evidence changed during reconciliation; original operations retained";
       }
-      const safelyRetired = receipt.state === "failed" && (claimed
+      // The spawn receipt's `failed` can postdate a delivered first message.
+      // The delivery record is the authority for what reached the agent.
+      const firstMessage = firstMessageBound(ports, receipt.launchId);
+      const safelyRetired = firstMessage.kind !== "arrived" && receipt.state === "failed" && (claimed
           || bound && receipt.launchId === attempt.launchId && !receipt.retryClaim && !projected?.retryClaimId)
         && projected?.state === "failed" && projected.launchId === receipt.launchId
         && projected.conversationId === receipt.conversationId && nonExecution;
       if (!safelyRetired) {
         if (!attempt.launchId) bindStageReservation(attempt, receipt);
+        if (firstMessage.kind === "arrived" || firstMessage.kind === "uncertain" && !journalProofRequired) {
+          const reason = `stage launch recovery cannot prove no dispatch began: ${deliveredLaunchParkDetail(receipt.launchId, firstMessage.receipt!)}`;
+          attempt.error = reason;
+          pipeline.stateDetail = reason;
+          return reason;
+        }
         if (interruptedStageLaunch(receipt.error ?? "")) {
           const refusal = unstartedStageLaunchRefusal(registry.readOnlySnapshot(), receipt, receipt.error!);
           return `stage launch recovery cannot prove no dispatch began: ${refusal ?? "the original launch and first-message journal could not prove a safe retirement"}; original launch retained`;
@@ -3525,6 +3543,196 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
     return `stage launch recovery cannot prove no dispatch began: durable spawn receipts could not be read (${cause}); retry-stage with the original launch ID when registry and journal reads recover`;
   }
   return null;
+}
+
+/**
+ * A launch whose first message the delivery record answers as possibly
+ * received (`arrived`, or `uncertain` outside a failure class with its own
+ * journal proof). Its agent may have run, so no-dispatch recovery can never
+ * replace it inside the attempt.
+ */
+function firstMessageMayHaveRun(ports: PipelinePorts, launchId: string, failure: string | null | undefined): FirstMessageBound | null {
+  const bound = firstMessageBound(ports, launchId);
+  if (bound.kind === "arrived") return bound;
+  const journalProof = failure === SEND_LOST_REASON || isPrepublicationSpawnFailure(failure ?? "")
+    || isUnverifiedDeliverySpawnFailure(failure ?? "");
+  return bound.kind === "uncertain" && !journalProof ? bound : null;
+}
+
+export const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was delivered";
+
+/**
+ * The supported release of an attempt whose launch delivered its first
+ * message and whose agent then stopped. A delivered launch can never prove
+ * that no dispatch began, so the no-dispatch recovery refuses it forever. This
+ * path instead closes the attempt as failed, keeps the worktree as it is and
+ * starts a fresh attempt under new launch identities: the old agent is proven
+ * dead, so nothing can run twice.
+ *
+ * Applies only when some launch of this attempt settled failed or conflicted
+ * while its delivery record answers that its first message may have arrived. Each launch the attempt ever
+ * reserved must then have no pending delivery and no recorded check holding
+ * custody. A launch that staged a host must also have its host proven gone
+ * with no host tree, a released writer claim and a transcript idle for the
+ * quiet bound; a launch that failed before staging any host needs none of
+ * those, since no host of it can exist. The decision is the creator's, the
+ * project seat's or the operator's. Returns null when the path does not apply.
+ */
+async function releaseDeliveredStageAttempt(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts,
+  actor: PauseResumeActor | null, repeatReason: RepeatReason | undefined,
+  persist: (records?: readonly Pipeline[], withCommit?: (commit: () => void, stateFilename: string) => void) => Promise<void>,
+  assertAuthority?: () => void,
+): Promise<PipelinePatchResult | null> {
+  if (stage.kind !== "run" || pipeline.state !== "needs_decision" || attempt.report || attempt.verdict
+    || attempt.historical || attempt.cloud) return null;
+  const ids = new Set<string>();
+  if (attempt.launchId) ids.add(attempt.launchId);
+  for (const retired of attempt.retiredLaunches ?? []) if (retired.launchId) ids.add(retired.launchId);
+  // Every reservation the attempt made, including those never bound to it.
+  let historyError: string | null = null;
+  try {
+    for (const receipt of agentRegistry().pipelineSpawnHistory(clientAttemptId(pipeline, stage, attempt))) ids.add(receipt.launchId);
+  } catch (error) {
+    historyError = redactBounded(error instanceof Error ? error.message : String(error), 200);
+  }
+  // Only the defect's shape: the spawn receipt settled failed while the
+  // delivery record says its first message may have reached the agent. A
+  // launch that completed normally keeps the ordinary retry paths.
+  const arrived = [...ids].flatMap(id => {
+    const receipt = ports.spawnReceipt(id);
+    if (receipt?.state !== "failed" && receipt?.state !== "conflicted") return [];
+    const bound = firstMessageMayHaveRun(ports, id, receipt.error);
+    return bound ? [{ id, bound }] : [];
+  });
+  if (!arrived.length) return null;
+  const refuse = (error: string, status = 409): PipelinePatchResult => ({ error: `delivered stage launch release refused: ${error}`, status });
+  if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+    return refuse("only the lane creator, the project's current seat or the operator can release an attempt whose first message was delivered", 403);
+  }
+  if (attempt.activation || openRuntimeSwitch(attempt)) return refuse("the attempt's activation or runtime switch is still reconciling");
+  if (!pipeline.lastPassedCommit || !pipeline.worktreeDir || !ports.worktreePresent(pipeline.worktreeDir)) {
+    return refuse("the lane worktree is not present, so the delivered agent's work cannot be preserved");
+  }
+  if (historyError) return refuse(`the attempt's launch history could not be read (${historyError})`);
+  if (ids.size > 128) return refuse("the attempt's launch history exceeds 128 launches");
+  const launches = [...ids].map(id => {
+    const receipt = ports.spawnReceipt(id);
+    const retired = attempt.retiredLaunches?.find(row => row.launchId === id);
+    const conversationId = receipt?.conversationId ?? retired?.conversationId ?? (id === attempt.launchId ? attempt.conversationId : null);
+    const artifactPath = receipt?.transcript ?? receipt?.stagedTranscript ?? (id === attempt.launchId ? attempt.agentPath : null);
+    return { id, receipt, conversationId, artifactPath };
+  });
+  const stamp = () => JSON.stringify(launches.map(({ id }) => [ports.spawnReceipt(id), firstMessageBound(ports, id).receipt?.state ?? null]));
+  const before = stamp();
+  const evidenceFloor = attemptEvidenceFloor(attempt);
+  /* A launch whose spawn failed before it staged any host: no session
+     identity, transcript or pane on its receipt, its conversation never
+     registered (so no generation or native entry exists for a host to run
+     under), and no first-message record that could have reached an agent.
+     Host process evidence can never exist for it, so the strict proof below
+     would refuse it forever; nothing of it can run. */
+  const neverStaged = (launch: typeof launches[number], mayHaveRun: boolean) => {
+    const receipt = ports.spawnReceipt(launch.id);
+    return !mayHaveRun && !!launch.conversationId && (receipt?.state === "failed" || receipt?.state === "conflicted")
+      && receipt.staged !== true && !receipt.stagedTranscript && !receipt.transcript && !receipt.sessionId && !receipt.paneId
+      && !launch.artifactPath && ports.conversationRegistered?.(launch.conversationId) === false
+      && firstMessageBound(ports, launch.id).kind === "clear";
+  };
+  /* The old agent's custody beyond its host: a recorded check it handed off
+     keeps running and writing in the worktree after the host exits, and a
+     native writer claim can publish a new host or generation. The suspended
+     attempt release refuses on both; so does this one. */
+  const staged = new Set<string>();
+  for (const launch of launches) {
+    const mayHaveRun = arrived.some(item => item.id === launch.id);
+    if (firstMessageBound(ports, launch.id).receipt?.state === "in-flight") {
+      return refuse(`the first message of launch ${launch.id} is still in flight; retry once that delivery settles`);
+    }
+    if (launch.receipt?.state === "starting") return refuse(`launch ${launch.id} is still starting`);
+    if (!launch.conversationId) {
+      if (mayHaveRun || launch.receipt) return refuse(`launch ${launch.id} has no recorded conversation to prove stopped`);
+      continue;
+    }
+    const conversationId = launch.conversationId;
+    if (ports.conversationDeliveryOutstanding?.(conversationId) !== false) {
+      return refuse(`conversation ${conversationId} may still have a pending delivery; retry once it settles`);
+    }
+    if (recordedHostHeld(conversationId)) {
+      return refuse(`a recorded check of launch ${launch.id} still holds custody; retry once it settles`);
+    }
+    if (neverStaged(launch, mayHaveRun)) continue;
+    staged.add(launch.id);
+    if (ports.spawnReceipt(launch.id)?.writerClaimReleased !== true) {
+      return refuse(`launch ${launch.id} has unresolved registry writer custody; retry once it settles`);
+    }
+    let host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
+    // A row without a recorded process identity still proves the exit when
+    // this exact launch durably recorded it and the row reads the host gone.
+    if (host?.state === "unknown" && ports.conversationHostExited?.(conversationId, launch.id) === true) {
+      host = await ports.conversationHostProcess?.(conversationId);
+    }
+    if (host?.state !== "gone") {
+      return refuse(host?.state === "alive"
+        ? `the agent of launch ${launch.id} is still running; it owns this attempt, so stop it or let it report first`
+        : `the host of launch ${launch.id} is not proven stopped`);
+    }
+    const tree = ports.stageHostTreeStillRunning?.([conversationId]);
+    if (tree) return refuse(`a process of launch ${launch.id} is still running (${redactBounded(tree, 200)})`);
+    if (!launch.artifactPath) {
+      if (mayHaveRun) return refuse(`launch ${launch.id} has no transcript to prove its agent idle`);
+      continue;
+    }
+    const evidence = await ports.durableTurnEvidence(attempt.effectiveRole.engine, launch.artifactPath, undefined, evidenceFloor);
+    if (!evidence) return refuse(`the transcript of launch ${launch.id} could not be read to prove its agent idle`);
+    if (liveBackgroundTasks(evidence.backgroundTasks ?? [], unixMs(ports.now())).length > 0) {
+      return refuse(`the agent of launch ${launch.id} still has live background work`);
+    }
+    if (!idleTurnSilent(evidence, ports)) {
+      return refuse(`the transcript of launch ${launch.id} is not idle yet; retry after ${Math.round(IDLE_TURN_QUIET_MS / 60_000)} quiet minutes`);
+    }
+  }
+  assertAuthority?.();
+  if (stamp() !== before || attempt.report || attempt.verdict) return refuse("launch or delivery evidence changed while it was read");
+  const now = ports.now();
+  const first = arrived[0]!;
+  attempt.state = "failed";
+  attempt.completedAt ??= now;
+  attempt.error = `released by retry-stage: launch ${first.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
+  for (const launch of launches) await retireStageGitGuard(launch.id);
+  if (attempt.effectiveRole.access === "read-write" && pipeline.cursor) {
+    pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n, DELIVERED_RELEASE_REASON);
+  }
+  resetStageForRetry(pipeline, stage);
+  if (pipeline.cursor) pipeline.cursor.admittedAt = now;
+  recordHandLaunch(pipeline, actor, now);
+  await newAttempt(pipeline, stage, now, repeatReason ?? "unknown");
+  const changed = new Error("delivered launch evidence changed before the retry committed");
+  const unavailable = new Error("the registry writer was unavailable to fence the release");
+  try {
+    await persist([pipeline], (commit, stateFilename) => {
+      // Registry writes are fenced through the commit: a host, delivery or
+      // receipt that moved since the proof keeps the original attempt.
+      if (!ports.withRetryRegistryWriter?.(stateFilename, () => {
+        assertAuthority?.();
+        if (stamp() !== before) throw changed;
+        for (const launch of launches) {
+          if (!launch.conversationId) continue;
+          if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
+            || ports.stageHostTreeStillRunning?.([launch.conversationId])
+            || recordedHostHeld(launch.conversationId)) throw changed;
+          if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
+            : !neverStaged(launch, false)) throw changed;
+        }
+      }, commit)) throw unavailable;
+    });
+  } catch (error) {
+    if (error === changed) return refuse(changed.message);
+    if (error === unavailable) return refuse(unavailable.message);
+    throw error;
+  }
+  requestPipelineTick();
+  return { pipeline };
 }
 
 function currentStage(pipeline: Pipeline): PipelineStage | null {
@@ -13400,6 +13608,38 @@ function isRuntimeHostUnavailableSpawnFailure(failure: string): boolean {
 }
 
 /**
+ * What the durable delivery record says about a launch's first message, read
+ * from the same record `message_receipt` answers from. The spawn receipt can
+ * settle `failed` (for example on write-lock contention) after the message was
+ * delivered, so its state alone never proves that no agent ran.
+ *
+ * `arrived`: delivered, or still open and able to arrive. Nothing may retire,
+ * relaunch or count that launch as unstarted inside its attempt.
+ * `uncertain`: settled failed with duplicate risk. Only a failure class whose
+ * own journal proof establishes non-execution may replace it.
+ * `clear`: no record, or a failure the record proves never executed.
+ */
+type FirstMessageBound = { kind: "arrived" | "uncertain" | "clear"; receipt: SendReceipt | null };
+
+function firstMessageBound(ports: PipelinePorts, launchId: string): FirstMessageBound {
+  const receipt = ports.firstMessageDelivery?.(launchId) ?? null;
+  if (!receipt) return { kind: "clear", receipt };
+  if (receipt.state === "delivered" || receipt.state === "in-flight") return { kind: "arrived", receipt };
+  return { kind: receipt.duplicateRisk ? "uncertain" : "clear", receipt };
+}
+
+function firstMessageDeliveryLabel(receipt: SendReceipt): string {
+  return receipt.state === "failed" ? "failed with duplicate risk" : receipt.state;
+}
+
+/** The park a launch keeps when its first message may have reached its agent. */
+function deliveredLaunchParkDetail(launchId: string, receipt: SendReceipt): string {
+  return `stage first message may have reached its agent: delivery record for spawn_message_${launchId} answers ${firstMessageDeliveryLabel(receipt)}; `
+    + "the launch is retained and never relaunched inside this attempt. Once that agent has stopped, "
+    + "retry-stage (by the lane creator, the project seat or the operator) starts a fresh attempt on the preserved worktree; no resend";
+}
+
+/**
  * Retires a launch whose receipt settled `failed` and books the bounded wait
  * before the same attempt reserves a fresh one (#1678). The receipt is the only
  * authority consulted: it is the spawn layer's own retry-safe verdict, written
@@ -13427,6 +13667,23 @@ async function deferRetiredLaunchRetry(
 ): Promise<"waiting" | "exhausted" | "settled" | "delivered"> {
   const failure = receipt.error ?? `stage spawn cannot recover from receipt state ${receipt.state}`;
   const fencedFirstMessage = failure === SEND_LOST_REASON;
+  const prepublicationInterruption = isPrepublicationSpawnFailure(failure);
+  const unverifiedDelivery = isUnverifiedDeliverySpawnFailure(failure);
+  /* The delivery record decides before any stop, claim or retirement, and
+     again after every await. A failure class with its own journal proof of
+     non-execution may still replace an uncertain record; nothing replaces a
+     delivered or open one. */
+  const arrivedBound = (): FirstMessageBound | null => {
+    const bound = firstMessageBound(ports, receipt.launchId);
+    return bound.kind === "arrived"
+      || bound.kind === "uncertain" && !fencedFirstMessage && !prepublicationInterruption && !unverifiedDelivery ? bound : null;
+  };
+  const keepArrived = async (bound: FirstMessageBound): Promise<"waiting"> => {
+    await park(pipeline, deliveredLaunchParkDetail(receipt.launchId, bound.receipt!), attempt);
+    return "waiting";
+  };
+  const arrivedFirst = arrivedBound();
+  if (arrivedFirst) return keepArrived(arrivedFirst);
   const claimId = `${pipeline.id}:${stage.id}:${receipt.launchId}`;
   const control = activationFence(findPipelineRecord(pipeline.id) ?? pipeline);
   const eligible = () => {
@@ -13451,12 +13708,10 @@ async function deferRetiredLaunchRetry(
     if (!await fencedRetrySafe()) return "delivered";
     if ((attempt.fencedMessageRetries ?? 0) >= FENCED_MESSAGE_RETRY_DELAYS_MS.length) return "exhausted";
   }
-  const prepublicationInterruption = isPrepublicationSpawnFailure(failure);
   const writerRefusal = isLaunchWriterRefusal(failure);
   if (writerRefusal && (attempt.spawnWriterRetried || attempt.retiredLaunches?.some(launch => isLaunchWriterRefusal(launch.error)))) {
     return "exhausted";
   }
-  const unverifiedDelivery = isUnverifiedDeliverySpawnFailure(failure);
   const safeToReplace = async () => {
     try { return eligible() && await ports.unpublishedLaunchRetrySafe?.(receipt.launchId) === true && eligible(); }
     catch (error) {
@@ -13485,6 +13740,8 @@ async function deferRetiredLaunchRetry(
     return "waiting";
   }
   if (claim !== "claimed" || !eligible()) return "settled";
+  const arrivedAfterClaim = arrivedBound();
+  if (arrivedAfterClaim) return keepArrived(arrivedAfterClaim);
   if (fencedFirstMessage && !await fencedRetrySafe()) return "delivered";
   const currentReceipt = ports.spawnReceipt(receipt.launchId);
   if (!currentReceipt || currentReceipt.state !== "failed" || currentReceipt.launchId !== receipt.launchId
@@ -13565,6 +13822,10 @@ async function deferRetiredLaunchRetry(
       return "waiting";
     }
   }
+  // Final guard after the last await: a delivery that landed while the host
+  // was stopped or the history was reconciled keeps the launch.
+  const arrivedBeforeRetirement = arrivedBound();
+  if (arrivedBeforeRetirement) return keepArrived(arrivedBeforeRetirement);
   const retired = attempt.retiredLaunches ?? [];
   if (!retired.some(launch => launch.launchId === receipt.launchId)) retired.push({
     launchId: receipt.launchId,
@@ -19083,6 +19344,12 @@ async function applyPipelinePatch(
           return { error: `stage launch recovery could not bind the original reservation: ${redactBounded(error instanceof Error ? error.message : String(error), 200)}`, status: 409 };
         }
         if (attempt.launchId) await persist();
+      }
+      if (stage && attempt) {
+        // Before every no-dispatch path: a delivered launch can never prove
+        // that no dispatch began, so only this release can retry it.
+        const released = await releaseDeliveredStageAttempt(pipeline, stage, attempt, ports, actor, req.repeatReason, persist, assertAuthority);
+        if (released) return released;
       }
       const launchToRetry = stage?.kind === "run" && attempt?.launchId && pipeline.state === "needs_decision"
         ? ports.spawnReceipt(attempt.launchId) : null;
