@@ -10,7 +10,7 @@ import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { FileEntry } from "@/lib/types";
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
-import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
+import { conversationComposerRuntimeDependencies, setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
 import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 
 const dom = new Window();
@@ -50,8 +50,8 @@ function publishReceipts(next: RuntimeReceipt[]): void {
   busReceipts = next;
   for (const listener of receiptListeners) listener();
 }
-import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
-import { enqueueOutbox, readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
+import { appendComposerDraft, ConversationComposer, writePendingDeliveries } from "./ConversationComposer";
+import { enqueueOutbox, readOutbox, retryOutbox, resetOutboxForTests, updateOutbox } from "./conversation/outbox";
 import { MOBILE_STAGED_STRIP_PX, mobileComposerCeiling } from "@/lib/composerScroll";
 import { getLocale, setLocale, translate } from "@/lib/i18n";
 
@@ -403,5 +403,108 @@ test("staged pictures on the phone grow the composer box by their row and leave 
     host.remove();
     if (original) Object.defineProperty(proto, "scrollHeight", original);
     else Reflect.deleteProperty(proto, "scrollHeight");
+  }
+});
+
+test("remount keeps the first possible dispatch fenced and sends both waiting pictures once in order", async () => {
+  const conversationId = "conv-mid-turn-images";
+  const sent: { key: string; text: string; images: number }[] = [];
+  const keys = ["picture-one", "picture-two", "picture-three"];
+  const images = twoPictures.slice(0, 1);
+  const at = Date.parse("2026-12-20T12:04:00Z");
+  for (const [index, key] of keys.entries()) {
+    const ref = await composerSubmissionPayloads.retain({ conversationId, key }, {
+      text: key, images, files: [], policy: "interrupt-active",
+    });
+    await composerSubmissionPayloads.seal(ref, { route: "legacy", body: {
+      text: key, images, idempotencyKey: key, clientMessageId: key,
+      path: `/${conversationId}.jsonl`, origin: { kind: "operator" },
+    } });
+    expect(await composerSubmissionPayloads.beginAttempt(ref)).toBe(true);
+    enqueueOutbox(conversationId, { id: key, text: key, images: 1, at: at + index });
+    if (index === 0) {
+      expect(composerSubmissionPayloads.consumeAttempt(ref)).toBe(true);
+      updateOutbox(conversationId, key, { state: "delivering", dispatchedAt: at });
+    }
+  }
+  writePendingDeliveries(conversationId, keys.map(key => ({
+    key, text: key, images, payloadConversationId: conversationId,
+  })));
+  let refuse!: () => void;
+  const proof = new Promise<void>(resolve => { refuse = resolve; });
+  setConversationComposerRuntimeDependenciesForTests({
+    ...conversationComposerRuntimeDependencies(),
+    lookupRuntimeAdmission: async (_, key) => {
+      if (key !== keys[0]) return { outcome: "unknown" };
+      await proof;
+      return { outcome: "not-executed" };
+    },
+  });
+  const { host, root } = await mountForeignDispatcher(conversationId, sent);
+  try {
+    for (let attempt = 0; attempt < 200 && sent.length < 2; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    expect(readOutbox(conversationId)[0]).toMatchObject({ id: keys[0], deliveryUncertain: true });
+    expect(sent).toEqual(keys.slice(1).map(key => ({ key, text: key, images: 1 })));
+    for (const key of keys.slice(1)) {
+      for (let attempt = 0; attempt < 200 && await composerSubmissionPayloads.restore({ conversationId, key }); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 2));
+      }
+      expect(readOutbox(conversationId).find(row => row.id === key)?.state).toBe("delivered");
+    }
+    const first = keys[0]!;
+    flushSync(() => retryOutbox(conversationId, first));
+    expect(readOutbox(conversationId)[0]?.deliveryUncertain).toBe(true);
+    refuse();
+    for (let attempt = 0; attempt < 200 && readOutbox(conversationId)[0]?.deliveryUncertain; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    const refused = readOutbox(conversationId)[0]!;
+    expect(refused.state).toBe("failed");
+    expect(refused.dispatchedAt).toBeUndefined();
+    expect(sent).toHaveLength(2);
+    flushSync(() => retryOutbox(conversationId, first));
+    for (let attempt = 0; attempt < 200 && await composerSubmissionPayloads.restore({ conversationId, key: first }); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    expect(sent.map(item => item.key)).toEqual([...keys.slice(1), first]);
+    expect(readOutbox(conversationId)[0]?.state).toBe("delivered");
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+  }
+});
+
+test("leaving during picture preparation releases the sealed row to the next composer", async () => {
+  const conversationId = "conv-preparing-picture";
+  const sent: { key: string; text: string; images: number }[] = [];
+  sessionStorage.setItem("llvDraft:" + conversationId, "inspect this");
+  sessionStorage.setItem("llvDraftImages:" + conversationId, JSON.stringify(twoPictures.slice(0, 1)));
+  const first = await mountForeignDispatcher(conversationId, sent);
+  try {
+    flushSync(() => first.host.querySelector("form")!.dispatchEvent(
+      new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
+    expect(readOutbox(conversationId)[0]?.preparing).toBe(true);
+  } finally {
+    flushSync(() => first.root.unmount());
+    first.host.remove();
+  }
+  const key = readOutbox(conversationId)[0]!.id;
+  for (let attempt = 0; attempt < 200 && readOutbox(conversationId)[0]?.preparing; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  expect(readOutbox(conversationId)[0]?.preparing).toBeUndefined();
+  const next = await mountForeignDispatcher(conversationId, sent);
+  try {
+    for (let attempt = 0; attempt < 200 && await composerSubmissionPayloads.restore({ conversationId, key }); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    expect(sent).toEqual([{ key, text: "inspect this", images: 1 }]);
+    expect(next.host.querySelector("textarea")!.value).toBe("");
+    expect(next.host.querySelectorAll("img")).toHaveLength(0);
+  } finally {
+    flushSync(() => next.root.unmount());
+    next.host.remove();
   }
 });

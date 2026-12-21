@@ -275,19 +275,30 @@ body {
   }
 }
 
-/* Full autonomy: the selected snake, four seconds per lap. */
-.seat-tick-autonomy { --autonomy: var(--tick-3); --autonomy-lap: 4s; }
-.seat-tick-autonomy rect { fill: none; stroke: var(--autonomy); stroke-width: 2; stroke-linecap: round; }
+/* Full autonomy: the selected snake, four seconds per lap. Its pieces are
+   placed and timed by `seatTickSnake.ts` and moved by `transform` alone, which
+   the compositor runs off the main thread. Each box is whole pixels and
+   centred on its own origin, so the keyframes' translate puts its centre on
+   the outline and nothing about it is snapped; a bead's length is the
+   transform's `scaleX` of the 8 px box. With less motion asked for there are
+   no pieces, only the still ring. */
+.seat-tick-autonomy { --autonomy: var(--tick-3); }
 .seat-tick-autonomy-snake {
-  stroke-opacity: 0.08;
-  animation: seat-tick-autonomy-crawl var(--autonomy-lap) linear infinite;
+  position: absolute;
+  left: -4px;
+  top: -1px;
+  width: 8px;
+  height: 2px;
+  background: var(--autonomy);
 }
-@keyframes seat-tick-autonomy-crawl { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
-.seat-tick-autonomy-solid { display: none; }
+.seat-tick-autonomy-snake[data-seat-tick-snake-piece="cap"] {
+  left: -1px;
+  width: 2px;
+  border-radius: 1px;
+}
+.seat-tick-autonomy rect { fill: none; stroke: var(--autonomy); stroke-width: 2; stroke-linecap: round; }
 @media (prefers-reduced-motion: reduce) {
   .seat-tick-autonomy-snakes { display: none; }
-  .seat-tick-autonomy .seat-tick-autonomy-snake { animation: none; }
-  .seat-tick-autonomy-solid { display: inline; }
 }
 
 /* Attention border: two soft comets orbiting the card edge in the state's
