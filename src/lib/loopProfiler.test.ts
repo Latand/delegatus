@@ -664,6 +664,48 @@ test("SQLite JSON parsing is credited to the row reader through instrumentation"
   ]);
 });
 
+test("minified SQLite wrappers leave the same caller as a direct native call", async () => {
+  const { Database } = await import("bun:sqlite");
+  const { loadBindings, transform, minify } = await import("next/dist/build/swc");
+  await loadBindings();
+  const filename = path.join(import.meta.dir, "sqliteReadAttribution.ts");
+  const js = await transform(await readFile(filename, "utf8"), {
+    filename, jsc: { parser: { syntax: "typescript" }, target: "es2022" }, module: { type: "es6" },
+  });
+  const code = js.code.replace(/from "([.][^"]+)"/g, (_, specifier: string) =>
+    `from ${JSON.stringify(path.resolve(import.meta.dir, specifier))}`);
+  const compiled = await minify(code, { module: true, compress: { inline: 2 }, mangle: true });
+  const dir = await mkdtemp(path.join(tmpdir(), "sqlite-frames-"));
+  const db = new Database(":memory:");
+  try {
+    const file = path.join(dir, "sqlite.mjs");
+    await writeFile(file, compiled.code);
+    const sqlite: typeof import("./sqliteReadAttribution") = await import(file);
+    sqlite.observeSqlite(db, "registry");
+    db.run("CREATE TABLE rows (value_json TEXT)");
+    const insert = db.prepare("INSERT INTO rows VALUES (?)");
+    insert.run("42");
+    const rows = db.query<{ value_json: string }, []>("SELECT value_json FROM rows");
+    expect(sqlite.parseSqliteJson(rows.get()!.value_json, db)).toBe(42);
+    expect(rows.all()).toHaveLength(1);
+
+    // A real application function can have the same short name as a former wrapper.
+    const app = { ...caller(1, 900), name: "q" };
+    for (const [name, wrapper] of [["parse", sqlite.parseSqliteJson], ["all", rows.all],
+      ["get", rows.get], ["run", insert.run], ["run", db.run]] as const) {
+      const categories = categorizeLoopProfile({ traces: [
+        { frames: [native(name), { ...caller(1, 100), name: readForward },
+          { ...caller(1, 200), name: wrapper.name }, app] },
+        { frames: [native(name), app] },
+      ] }, root);
+      expect(categories.callers).toEqual([{ native: name, positions: [[".next/server/chunks/57539.js:1:900", 2]] }]);
+    }
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("SWC SQLite samples cross forwarding calls and keep the bookkeeping caller", () => {
   const emitted = (name: string, column: number) => ({ ...caller(58, column), name,
     sourceURL: path.join(root, ".next/server/stallReviewSWC.js") });
