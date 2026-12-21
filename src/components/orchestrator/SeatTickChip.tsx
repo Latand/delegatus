@@ -1,7 +1,7 @@
 "use client";
 
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
@@ -35,7 +35,10 @@ import { Z } from "@/components/layers";
 
 const POPOVER_WIDTH = 320;
 
-export function SeatTickChip({ project, projectName, className = "", carried = null, onOpenChange, face = "switch" }: {
+/* Memoised: the header row it rides in re-renders on every transcript update
+   of the seat conversation, and none of that reaches this control's props. It
+   re-renders on its own reads (a poll each minute) and its own state. */
+export const SeatTickChip = memo(function SeatTickChip({ project, projectName, className = "", carried = null, onOpenChange, face = "switch" }: {
   project: string;
   projectName: string;
   className?: string;
@@ -134,7 +137,7 @@ export function SeatTickChip({ project, projectName, className = "", carried = n
       ) : null}
     </>
   );
-}
+});
 
 function SeatTickPopover({ anchorRef, project, projectName, read, onClose }: {
   anchorRef: React.RefObject<HTMLElement | null>;

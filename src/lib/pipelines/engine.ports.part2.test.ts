@@ -982,11 +982,17 @@ test("pipeline account admission retains reserved custody without parking or con
   let locking: Promise<void> | undefined;
   let ticking: ReturnType<typeof tickPipelines> | undefined;
   let lock: ReturnType<typeof spyOn<typeof mutation, "withAccountMutationLockAsync">> | undefined;
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  const binary = path.join(gitDirectory, "fixture-codex");
   try {
-    await create(h.ports); await tickPipelines([], h.ports);
+    fs.writeFileSync(binary, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+    process.env.LLV_CODEX_BINARY = binary;
+    await create(h.ports);
+    // The provisioning tick can launch immediately. Hold admission before it starts.
     locking = nativeLock(async () => { entered(); await gate; }); await acquired;
     lock = spyOn(mutation, "withAccountMutationLockAsync").mockImplementation((...args) => { queued(); return nativeLock(...args); });
-    ticking = tickPipelines([], h.ports); await waiting;
+    ticking = tickPipelines([], h.ports);
+    await Promise.race([waiting, ticking.then(() => { throw new Error("tick ended before account admission"); })]);
     drain.writeDrain(drain.drainFile(), { id: "legacy-admission", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
     resume(); await locking; await ticking;
     expect(spawn).not.toHaveBeenCalled();
@@ -1008,9 +1014,12 @@ test("pipeline account admission retains reserved custody without parking or con
     expect(keys).toHaveLength(2); expect(keys[1]).toBe(keys[0]);
     expect(Object.values(registry.readOnlySnapshot().receipts)).toHaveLength(1);
   } finally {
-    resume?.(); await locking; await ticking;
+    resume();
+    await Promise.allSettled([locking, ticking]);
     lock?.mockRestore(); resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); gitHead.mockRestore();
     drain.releaseDrain(drain.drainFile(), "legacy-admission"); setAgentRegistryForTests(null);
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
   }
 });
 

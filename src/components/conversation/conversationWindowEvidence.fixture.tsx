@@ -28,7 +28,7 @@ import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
  * the driver is `conversationWindow.browser.test.tsx`.
  */
 
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { setLocale, useLocale, type Locale } from "@/lib/i18n";
@@ -36,6 +36,7 @@ import type { FileEntry } from "@/lib/types";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { LogTailState } from "@/hooks/useLogTail";
 import { useComposer } from "@/hooks/useComposer";
+import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 
 import { BranchPane } from "@/components/BranchPane";
 import { RuntimePill } from "@/components/RuntimePill";
@@ -76,7 +77,9 @@ import { projectNativeQueue } from "@/components/nativeQueueView";
 import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
 
 import { OWN_STEPS_TOTAL, ownStepsArrival, ownStepsTranscript, type OwnStepsArrival } from "./fixtures/ownMessageStepsTranscript";
-import { readStepState } from "./OwnMessageSteps";
+import { OwnMessageStepControl, readStepState, type OwnSteps } from "./OwnMessageSteps";
+import { UnconfirmedMessageRows } from "./UnconfirmedMessageRows";
+import { UnconfirmedCounter } from "./UnconfirmedCounter";
 import { LiveTurnRows } from "./LiveTurnRows";
 import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
@@ -136,6 +139,7 @@ export type ConversationWindowCase =
   | "delivery-check-card"
   | "consumed-delivery"
   | "unconfirmed-acknowledged"
+  | "unconfirmed-delivery"
   | "runtime-model-face"
   | "runtime-model-face-headers"
   | "lifecycle"
@@ -1863,6 +1867,195 @@ function UnconfirmedAcknowledgedFixture() {
   );
 }
 
+/* Messages whose delivery nobody could confirm, and one waiting for the
+   current turn, in the conversation itself (variant 1, chosen 2026-12-19):
+   history rows, the waiting message as the production `OperatorMessageRow`
+   over a stubbed delivery read, the unconfirmed messages painted by the
+   feed's own `UnconfirmedMessageRows` from the production receipt list, and
+   the production composer bar with the counter beside the own-message
+   navigator. `?count=0|1|3` owes none, one or three. Retry answers the way
+   the server's check under the original key does when the message had
+   arrived: it is delivered once and joins the history. Discard ends it. The
+   interrupt releases the waiting message. Each action is counted on the root
+   so the driver can prove it ran once. */
+const UNCONFIRMED_CONVERSATION = "conversation_unconfirmed_delivery";
+const UNCONFIRMED_COPY = {
+  en: {
+    history: [
+      ["user", "Check the build before the release."],
+      ["prose", "The build is checked: 214 tests passed, two were skipped because they need a browser. The release notes are ready."],
+      ["user", "Good. Update the notes and show me what changed."],
+      ["prose", "I updated the storage migration section and removed the duplicate about settings. Publish now or wait for review?"],
+    ],
+    waiting: "Wait for the review, then publish.",
+    owed: [
+      "Publish after review and add a line about the migration for those who skipped a version.",
+      "And check whether the settings page broke on the phone.",
+      "Leave the nightly check schedule as it is.",
+    ],
+  },
+  uk: {
+    history: [
+      ["user", "Перевір збірку перед релізом."],
+      ["prose", "Збірку перевірено: 214 тестів пройшли, два пропущено, бо їм потрібен браузер. Примітки до релізу готові."],
+      ["user", "Добре. Онови примітки й покажи, що змінилося."],
+      ["prose", "Оновив розділ про міграцію сховища й прибрав дубль про налаштування. Публікувати зараз чи чекаємо на рев’ю?"],
+    ],
+    waiting: "Дочекайся рев’ю, тоді публікуй.",
+    owed: [
+      "Публікуй після рев’ю і додай рядок про міграцію для тих, хто пропустив версію.",
+      "І глянь, чи не зламалася сторінка налаштувань на телефоні.",
+      "Розклад нічних перевірок лиши як є.",
+    ],
+  },
+} as const;
+const UNCONFIRMED_AT = "2026-12-18T21:30:00.000Z";
+const WAITING_KEY = "waiting-key";
+
+/** The navigator at the place it holds in the composer's row, on the newest of `total` own messages. */
+function ownStepsAt(total: number): OwnSteps {
+  const state = { position: total, total, olderUnloaded: false, canPrev: total > 1, canNext: false };
+  return { shown: true, step: () => undefined, release: () => undefined, subscribe: () => () => undefined, read: () => state };
+}
+
+function bump(name: string, id: string) {
+  const root = document.getElementById("root")!;
+  const counts = JSON.parse(root.dataset[name] ?? "{}") as Record<string, number>;
+  counts[id] = (counts[id] ?? 0) + 1;
+  root.dataset[name] = JSON.stringify(counts);
+}
+
+function UnconfirmedDeliveryFixture() {
+  const { t, locale } = useLocale();
+  const copy = UNCONFIRMED_COPY[locale === "uk" ? "uk" : "en"];
+  const isMobile = useIsMobile();
+  const composer = useComposer({ initialText: () => "", persistText: () => undefined, submit: () => undefined, holdInputWhileBusy: false });
+  const [chipSlot, setChipSlot] = useState<HTMLElement | null>(null);
+  const [receiptsOpen, setReceiptsOpen] = useState(false);
+  const [receiptsDrawn, setReceiptsDrawn] = useState(false);
+  const owedCount = Math.min(3, Math.max(0, Number(params.get("count") ?? "3")));
+  const [receipts, setReceipts] = useState<RuntimeReceipt[]>(() => copy.owed.slice(0, owedCount).map((text, index) => ({
+    operationId: `unconfirmed-m${index + 1}`, idempotencyKey: `unconfirmed-m${index + 1}-key`, conversationId: UNCONFIRMED_CONVERSATION,
+    kind: "send", status: "failed", text, revision: 3,
+    at: new Date(Date.parse(UNCONFIRMED_AT) + index * 60_000).toISOString(),
+    reason: "delivery was started by an earlier executor; whether it reached the recipient is unverified", resend: "verify-first",
+  })));
+  const [delivered, setDelivered] = useState<string[]>([]);
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
+  const scroller = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  /* The conversation opens at its newest row and follows it while the
+     reader stays there, as the feed does: the unconfirmed rows arrive a
+     render after the history. */
+  useLayoutEffect(() => {
+    const box = scroller.current, inner = content.current;
+    if (!box || !inner) return;
+    let atTail = true;
+    const onScroll = () => { atTail = box.scrollHeight - box.scrollTop - box.clientHeight < 4; };
+    const follow = () => { if (atTail) box.scrollTop = box.scrollHeight; };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(inner);
+    box.addEventListener("scroll", onScroll, { passive: true });
+    return () => { observer.disconnect(); box.removeEventListener("scroll", onScroll); };
+  }, []);
+  const settle = (receipt: RuntimeReceipt, next: Partial<RuntimeReceipt>) =>
+    setReceipts((current) => current.map((candidate) => candidate.operationId === receipt.operationId
+      ? { ...candidate, ...next, revision: candidate.revision + 1 } : candidate));
+  /* `?long=1` repeats the earlier history, so the feed overflows at every
+     width and the counter has to scroll to the message it opens. */
+  const earlier = params.get("long") === "1" ? [...copy.history, ...copy.history, ...copy.history] : copy.history;
+  const history = [...earlier.map(([kind, text]) => ({ kind, text })), ...delivered.map((text) => ({ kind: "user" as const, text }))];
+  const owed = receipts.filter((receipt) => receipt.status !== "delivered" && receipt.reason !== "delivery-discarded").length;
+  const steps = ownStepsAt(history.filter((row) => row.kind === "user").length + owed + 1);
+  return (
+    <div data-evidence-case="unconfirmed-delivery" data-owed={owed} className="flex h-dvh min-h-0 flex-col bg-canvas text-primary">
+      <div ref={scroller} data-log-feed-scroller="" className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div ref={content} className={`mx-auto w-full ${isMobile ? "px-3 py-2" : "max-w-[60rem] px-6 py-4"}`}>
+          {history.map((row, index) => (
+            <div key={index} data-feed-key={`history-${index}`} data-feed-kind={row.kind} data-own-message={row.kind === "user" ? "" : undefined}>
+              <FeedItem item={row.kind === "prose"
+                ? { kind: "prose", ts: UNCONFIRMED_AT, text: row.text, engine: "claude" }
+                : { kind: "user", ts: UNCONFIRMED_AT, text: row.text }} />
+            </div>
+          ))}
+          <div data-feed-key="msg:waiting" data-feed-kind="user" data-own-message="">
+            <OperatorMessageRow conversationId={UNCONFIRMED_CONVERSATION} submissionId={WAITING_KEY} menuScope={UNCONFIRMED_CONVERSATION}
+              entry={{ id: WAITING_KEY, text: copy.waiting, at: Date.parse(UNCONFIRMED_AT) + 5 * 60_000, images: 0,
+                operationId: "waiting-op", state: "delivered" }}
+              canonical={null}
+              actions={{ onCancel() {}, onRetry() {}, async onInterruptQueue() {
+                bump("interrupts", WAITING_KEY);
+                waitingRecord.current = { state: "confirmed", proof: "claude-input" };
+              } }} />
+          </div>
+          <UnconfirmedMessageRows conversation={UNCONFIRMED_CONVERSATION} />
+        </div>
+      </div>
+      <div className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 ${isMobile ? "py-1.5" : "py-2"}`}>
+        <ComposerBar
+          composer={composer}
+          placeholder={t("composer.placeholderSend")}
+          textareaAriaLabel={t("composer.sendStructuredAria")}
+          imageAriaLabel={t("composer.addAttachments")}
+          leftSlot={null}
+          sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
+          sendLabelIdle={t("composer.sendToAgent")}
+          sendLabelRecording={t("composer.sendToAgent")}
+          sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+          showImage
+          rowControls={isMobile ? undefined : (
+            <span className="flex min-w-0 items-center gap-1">
+              <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
+              <UnconfirmedCounter cardId={UNCONFIRMED_CONVERSATION} />
+              <OwnMessageStepControl steps={steps} phone={false} />
+            </span>
+          )}
+          statusLine={isMobile ? (
+            <div data-composer-status-line="" hidden={receiptsOpen} className="flex min-h-11 min-w-0 items-center gap-1">
+              <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
+              <span className="ml-auto flex min-w-0 shrink-0 items-center">
+                <UnconfirmedCounter cardId={UNCONFIRMED_CONVERSATION} />
+                <OwnMessageStepControl steps={steps} phone />
+              </span>
+            </div>
+          ) : undefined}
+          receiptsHidden={!receiptsDrawn}
+          receipts={<RuntimeComposerReceipts receipts={receipts} feedConversation={UNCONFIRMED_CONVERSATION}
+            onRetry={(receipt, mode) => {
+              /* Only the check under the original operation is allowed here. */
+              bump(mode === "uncertain" ? "retries" : "resends", receipt.operationId);
+              settle(receipt, { status: "delivered", resend: undefined });
+              setDelivered((current) => [...current, receipt.text ?? ""]);
+            }}
+            onEdit={() => {}}
+            onDiscard={(receipt) => {
+              bump("discards", receipt.operationId);
+              settle(receipt, { reason: "delivery-discarded" });
+              setDismissed((current) => new Set([...current, receipt.operationId]));
+            }}
+            dismissed={dismissed}
+            chipMount={chipSlot} onOpenChange={setReceiptsOpen} onRegionChange={setReceiptsDrawn} />}
+        />
+      </div>
+    </div>
+  );
+}
+
+/* The waiting message's delivery record, as the stubbed read answers it. */
+const waitingRecord: { current: Record<string, string> } = { current: { state: "accepted", wait: "awaiting-turn" } };
+
+function installWaitingRead() {
+  const transport = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    const keys = url.searchParams.getAll("submissionId");
+    return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId: UNCONFIRMED_CONVERSATION, submissionId,
+      operationId: url.searchParams.getAll("operationId")[i], ...waitingRecord.current })) });
+  }) as typeof fetch;
+}
+
 /** What the transcript and the launch have told the pill, per fixture file. */
 const MODEL_FACE_FILES: Record<string, Partial<FileEntry>> = {
   /* A stage launched on Luna that the board has not scanned yet: no observed model, the launch's own. */
@@ -2608,18 +2801,27 @@ else if (root && requested === "operator-delivery") {
       ...records[Number(submissionId.slice(5))] })) });
   }) as typeof fetch;
   const texts = params.get("lang") === "uk"
-    ? ["Перевір чергу", "Покажи звіт", "Підсумуй зміни", "Перевір збірку"]
-    : ["Check the queue", "Show the report", "Summarize changes", "Check the build"];
+    ? ["Перевір чергу", "Покажи звіт", "Перевір, будь ласка, чому зникла кнопка зупинки. Додаю скриншот із телефона.", "Перевір збірку"]
+    : ["Check the queue", "Show the report", "Please check why the stop button disappeared. I attached a screenshot from my phone.", "Check the build"];
   createRoot(root).render(<main className="flex min-h-dvh flex-col gap-4 bg-canvas p-4 text-primary">
     {texts.map((text, index) => {
       const id = "item-" + index;
       return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
-        entry={index === 1 ? null : { id, text, at: 1, images: 0, operationId: id, state: index === 3 ? "failed" : "delivered",
+        entry={index === 1 ? null : { id, text, at: 1, images: index === 2 ? 1 : 0, operationId: id, state: index === 3 ? "failed" : "delivered",
           deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
             revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
-        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {} }} />;
+        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {},
+          async onInterruptQueue() {
+            root.dataset.interrupted = id;
+            records[0] = { state: "confirmed", proof: "claude-input" };
+          },
+        }} />;
     })}
   </main>);
+}
+else if (root && requested === "unconfirmed-delivery") {
+  installWaitingRead();
+  createRoot(root).render(<UnconfirmedDeliveryFixture />);
 }
 else if (root && requested === "delivery-stalled") {
   const startedAt = Date.now();
@@ -2750,19 +2952,51 @@ function mountMemberAccounts(root: HTMLElement) {
   );
 }
 
-/** Existing composer error surface with the preserved draft, in each failure outcome, and the
-    recording that keeps running while its connection is re-established. */
+/** Existing composer error surface after dictation lost words, in each outcome, and the recording
+    that keeps running while its connection is re-established or after it went offline. `stored`
+    and `retried` drive the real hook over this browser's IndexedDB: a recording whose final
+    transcription failed is seeded through the real store, as a reload finds it, and `retried`
+    answers the retry from the batch route. */
+const DICTATION_SCOPE = "dictation-evidence";
+const DICTATION_DRAFT = "Confirmed opening words remain in the draft.";
+const DICTATION_SHOWN = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" } as const;
+const DICTATION_RECOVERED = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." } as const;
 function DictationStatusFixture() {
-  const { t } = useLocale();
-  const composer = useComposer({ initialText: () => "Confirmed opening words remain in the draft.", persistText() {}, submit() {} });
   const issue = params.get("issue");
-  const reconnecting = issue === "reconnecting";
-  const status = reconnecting ? composer.status : { kind: "err" as const, text: issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: 90 })
-    : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: 90 })
-      : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
-  const dictation = reconnecting ? { ...composer.dictation, phase: "rec" as const, reconnecting: true, elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
+  const lang = params.get("lang") === "uk" ? "uk" : "en";
+  const seeded = issue === "stored" || issue === "retried";
+  const [ready, setReady] = useState(!seeded);
+  useEffect(() => {
+    if (!seeded) return;
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input instanceof Request ? input.url : input), location.href).pathname === "/api/transcribe") {
+        return Response.json({ text: DICTATION_RECOVERED[lang] });
+      }
+      return realFetch(input, init);
+    }) as typeof window.fetch;
+    void (async () => {
+      const store = dictationAudioStore()!;
+      await store.remove("dictation-evidence-recording");
+      await store.begin({ id: "dictation-evidence-recording", scope: DICTATION_SCOPE, sampleRate: 16_000, language: lang, startedAt: Date.now() });
+      store.append("dictation-evidence-recording", new Int16Array(16_000 * 14).fill(900), 0);
+      await store.fail("dictation-evidence-recording", DICTATION_SHOWN[lang]);
+      setReady(true);
+    })();
+  }, [seeded, lang]);
+  return ready ? <DictationStatusComposer issue={issue} lang={lang} /> : null;
+}
+function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: "en" | "uk" }) {
+  const { t } = useLocale();
+  const seeded = issue === "stored" || issue === "retried";
+  const composer = useComposer({ initialText: () => seeded || issue === "unsaved" ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
+    dictationScope: seeded ? DICTATION_SCOPE : undefined });
+  const recording = issue === "recognizing" || issue === "reconnecting" || issue === "offline";
+  const status = recording || seeded ? composer.status : { kind: "err" as const, text: issue === "buffer" ? t("dictation.bufferLimit")
+    : [t("dictation.notRecognized", { seconds: 14 }), t("dictation.shownKept"), t("dictation.audioNotSaved")].join(" ") };
+  const dictation = recording ? { ...composer.dictation, phase: "rec" as const, recognizing: issue === "recognizing", reconnecting: issue === "reconnecting", offline: issue === "offline", elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
-    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: reconnecting || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
+    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: recording || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
       textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
       leftSlot={null} sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
       sendLabelIdle={t("composer.sendToAgent")} sendLabelRecording={t("composer.sendToAgent")}

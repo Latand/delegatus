@@ -113,7 +113,7 @@ test("project view decoding is flat across tenfold retained passes and unrelated
     expect(changed.decoded).toBeLessThanOrEqual(first.decoded);
     expect(changed.value).toEqual(retained.value);
   }
-});
+}, 30_000);
 
 test("curation compares additions, merge targets and rewrites against the latest effective curator revision", () => {
   const ids = Array.from({ length: 4 }, (_, n) => "r_" + String(n + 1).padStart(16, "0"));

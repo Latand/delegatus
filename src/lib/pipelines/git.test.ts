@@ -23,7 +23,7 @@ import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationP
 import { recoverablePublication } from "./publicationHistory";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
 import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
-import { gateAdmissionInterpreter } from "../runtime/gateAdmissionLauncher";
+import * as admission from "../runtime/gateAdmissionLauncher";
 import { PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../runtime/cpuAdmission";
 
 test("compiled publication preparation recognizes only the resolved canonical entry invocation", () => {
@@ -2059,6 +2059,29 @@ test.each([
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
+test("read-only settlement stages new and changed reports alongside staged and unstaged deletions", async () => {
+  const box = await isolatedIdentityRepo();
+  try {
+    const reports = path.join(box.repo, "reports");
+    fs.mkdirSync(reports);
+    for (const file of ["edited", "removed", "staged"]) fs.writeFileSync(path.join(reports, file), "old\n");
+    await box.run("add", "reports");
+    await box.run("-c", "user.name=Fixture", "-c", ["user.email=noreply", "example.invalid"].join("@"), "commit", "-m", "seed reports");
+    const subject = pipeline();
+    subject.worktreeDir = box.repo;
+    subject.lastPassedCommit = await box.run("rev-parse", "HEAD");
+    await box.run("rm", "reports/staged");
+    fs.unlinkSync(path.join(reports, "removed"));
+    fs.writeFileSync(path.join(reports, "edited"), "updated\n");
+    fs.writeFileSync(path.join(reports, "new"), "new report\n");
+
+    expect(await commitPipelineStage(subject, "audit", false, box.exec, ["reports"])).toMatchObject({ ok: true });
+    expect(await box.run("ls-tree", "-r", "--name-only", "HEAD", "reports")).toBe("reports/edited\nreports/new");
+    expect(await box.run("show", "HEAD:reports/edited")).toBe("updated");
+    expect(await box.run("show", "HEAD:reports/new")).toBe("new report");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test("a declared output directory leaves ignored descendants alone", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-output-directory-"));
   try {
@@ -2564,6 +2587,11 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
   const inheritedReceipt = process.env.LLV_GATE_PUBLICATION_RECEIPT;
   const inheritedBun = process.env.LLV_GATE_BUN;
   const containerRuntime = "/usr/local/bin/bun-container";
+  // The simulated image has bun-container. The host running this test
+  // only needs its own Bun for other interpreter lookups.
+  const resolve = admission.resolveGateAdmissionBun;
+  const resolver = spyOn(admission, "resolveGateAdmissionBun").mockImplementation((requested, searchPath) =>
+    requested === containerRuntime ? containerRuntime : resolve(requested, searchPath));
   try {
     delete process.env.CI;
     process.env.LLV_GATE_LOCK_DIR = path.join(box.root, "locks");
@@ -2592,7 +2620,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
         expect(installs).toEqual([runtime]);
         preparations.push(command);
         if (capability === 3 && process.platform === "linux") {
-          expect(gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
+          expect(admission.gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
           expect(fs.readFileSync(env!.LLV_GATE_BUN!, "utf8")).toContain(`exec '${containerRuntime}'`);
         }
         if (acquireSlot) {
@@ -2625,6 +2653,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     expect(pushes).toEqual([(capability === 3 ? PUBLICATION_TRANSPORT_HOOK_MS : PUBLICATION_TRANSPORT_MS) + PUBLICATION_PACK_MARGIN_MS]);
     expect(await box.originHead()).toBe(head);
   } finally {
+    resolver.mockRestore();
     watcher?.close();
     owner?.release();
     for (const [name, value] of Object.entries({ CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS })) {

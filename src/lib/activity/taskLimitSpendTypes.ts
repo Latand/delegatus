@@ -20,7 +20,15 @@ export interface TaskSpendAccount {
   week: { usedPercent: number; taskPp: number | null } | null;
   sessionPp: number | null;
 }
+export interface TaskSpendModel {
+  model: string;
+  tokens: number;
+  apiUsd: number | null;
+  apiPricedTokens: number;
+}
 export interface TaskSpendProvider {
+  /** Older aggregates may only have provider totals. */
+  models?: TaskSpendModel[];
   engine: SpendEngine;
   weeklyPp: number;
   tokens: number;
