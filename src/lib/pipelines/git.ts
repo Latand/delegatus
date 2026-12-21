@@ -366,11 +366,16 @@ export async function planPipelineCheckout(pipeline: Pipeline, exec: ProvisionEx
     && owner.worktreeDir === pipeline.worktreeDir && owner.repoDir === pipeline.repoDir
     && owner.delivery?.target.remote === pipeline.delivery?.target.remote
     && deliveryOwnerError(pipeline, owner) === null;
+  const integration = pipeline.merge?.integration;
+  const preparedIntegration = Boolean(integration?.integratedHead && pipeline.cursor?.stageId === "integration-review"
+    && integration.integratedHead === integration.expectedRemoteHead && integration.expectedRemoteHead === pipeline.baseRef
+    && integration.ownerEpoch === pipeline.delivery?.epoch && pipeline.baseRefPinned);
+  if (preparedIntegration && !sameOwner) return { ok: false, error: "mechanical integration delivery ownership changed" };
   const operation = sameOwner ? owner?.delivery?.operation : undefined;
   const resumesPublication = !!operation && operation.epoch === pipeline.delivery?.epoch
     && operation.sha === localSha && (operation.state === "pending" || operation.state === "running");
   let ownsCheckout = false;
-  if (deliveryBranch !== pipeline.branch) {
+  if (deliveryBranch !== pipeline.branch || preparedIntegration) {
     const listing = await exec("git", ["worktree", "list", "--porcelain", "-z"], pipeline.repoDir, signal);
     if (listing.code !== 0) return failure("checking ownership of the existing pipeline branch", listing);
     const entries = listing.stdout.split("\0\0").map((record) => record.split("\0"));
@@ -403,13 +408,15 @@ export async function planPipelineCheckout(pipeline: Pipeline, exec: ProvisionEx
     }
   }
   let remoteSha: string | null = null;
-  if (deliveryBranch !== pipeline.branch && pipeline.delivery?.target.remote) {
+  if ((deliveryBranch !== pipeline.branch || preparedIntegration) && pipeline.delivery?.target.remote) {
     const remote = pipeline.delivery.target.remote;
     const ref = pipeline.delivery.target.branch;
     const probe = await exec("git", ["ls-remote", "--heads", remote, ref], pipeline.repoDir, signal);
     if (probe.code !== 0) return failure("checking the delivery branch before checkout", probe);
     remoteSha = probe.stdout.trim().split(/\s+/)[0] || null;
     if (remoteSha && !/^[0-9a-f]{40}$/i.test(remoteSha)) return { ok: false, error: "the delivery branch has no exact commit SHA" };
+    if (preparedIntegration && remoteSha !== integration!.expectedRemoteHead)
+      return { ok: false, error: "mechanical integration delivery head changed before checkout" };
     if (remoteSha && remoteSha !== localSha) {
       const fetched = await exec("git", ["fetch", "--no-tags", remote, ref], pipeline.repoDir, signal);
       if (fetched.code !== 0) return failure("fetching the delivery branch before checkout", fetched);
@@ -535,6 +542,12 @@ export async function ensurePipelineCheckout(pipeline: Pipeline, plan: PipelineC
   }
   if (signal?.aborted) return { ok: false, error: "pipeline provisioning cancelled" };
   if (expectedHead !== start && (inspected?.state !== "ready" || inspected.sha !== expectedHead)) {
+    if (pipeline.merge?.integration && pipeline.delivery) {
+      const { remote, branch } = pipeline.delivery.target;
+      const latest = await exec("git", ["ls-remote", "--heads", remote, branch], pipeline.repoDir, signal);
+      if (latest.code !== 0 || latest.stdout.trim().split(/\s+/)[0] !== expectedHead)
+        return { ok: false, error: "integration delivery head changed before fast-forward" };
+    }
     const merged = await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", expectedHead], pipeline.worktreeDir, signal);
     if (merged.code !== 0) return failure("fast-forwarding the delivery branch before production", merged);
   }
@@ -3031,11 +3044,11 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
     }
   }
   if (push.code === null) return { ok: true, sha: acceptedSha, remote: "unreachable", uncertain: true, detail: "remote write was interrupted; reconcile its outcome", phaseTimings };
-  if (push.code !== 0) return { ...failure("publishing the pipeline branch", push), phaseTimings };
   const confirm = (await readRemotePipelineBranch(pipeline, exec, "confirming the published pipeline branch"));
   if (!confirm.ok) return { ok: true, sha: acceptedSha, remote: "unreachable", detail: confirm.error, uncertain: true, phaseTimings };
   const publishedHead = confirm.sha;
   if (publishedHead !== acceptedSha) {
+    if (push.code !== 0) return { ...failure("publishing the pipeline branch", push), phaseTimings };
     return { ok: false, error: `publishing the pipeline branch did not land: origin/${pipeline.branch} is ${shortId(publishedHead || "absent")}, expected ${shortId(acceptedSha)}`, phaseTimings };
   }
   return { ok: true, sha: acceptedSha, remote: "published", phaseTimings };

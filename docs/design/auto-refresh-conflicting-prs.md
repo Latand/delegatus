@@ -1,5 +1,8 @@
 # Delegatus refreshes a reviewed PR whose merge stopped on a conflict
 
+The successor workflow below describes legacy refresh lanes. New base updates
+follow [durable PR integration](durable-pr-integration.md) in the original outcome.
+
 Design, 2026-10-12. It builds on `docs/design/merge-policy-and-task-finishing.md`
 (#2187), whose §4.4 sends every conflict to the operator and whose §9 deferred
 "a successor lane that merges main and pushes". The operator has now asked for

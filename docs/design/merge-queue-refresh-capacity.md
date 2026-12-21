@@ -1,5 +1,8 @@
 # Merge queue: a finished refresh releases its slot, and a trivial base update needs no agent lane
 
+The successor workflow below describes legacy refresh lanes. New base updates
+follow [durable PR integration](durable-pr-integration.md) in the original outcome.
+
 Design, 2026-10-31. Architect stage of the lane for the task «Merge queue
 refresh capacity: a parked refresh releases its slot and ready PRs behind base
 do not wait in single file». It builds on

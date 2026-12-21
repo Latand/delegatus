@@ -1,3 +1,4 @@
+import { creationRequestDigest } from "./integration";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
@@ -45,7 +46,7 @@ export function pipelineRevision(pipeline: Pipeline): string {
 
 /** Older registries are migrated in memory on load; the file is rewritten in
     the current shape by the next successful mutation, never by a read. */
-const MIGRATABLE_SCHEMA_VERSIONS = new Set([2, 3, 4, PIPELINES_SCHEMA_VERSION]);
+const MIGRATABLE_SCHEMA_VERSIONS = new Set([2, 3, 4, 5, PIPELINES_SCHEMA_VERSION]);
 const pipelinesFile = () => statePath("pipelines.json");
 const pipelinesArchiveFile = () => statePath("pipelines-archive.json");
 const stateDatabaseFile = () => statePath("state.sqlite");
@@ -149,6 +150,8 @@ function migrateReviewLoopFailEdges(raw: unknown): unknown {
   return {
     ...pipeline,
     ...(pipeline.delivery ? { delivery: structuredClone(pipeline.delivery) } : {}),
+    ...(pipeline.adoptedCreationRequest ? { adoptedCreationRequest: { ...pipeline.adoptedCreationRequest } } : {}),
+    ...(pipeline.adoptedCreationRequests ? { adoptedCreationRequests: structuredClone(pipeline.adoptedCreationRequests) } : {}),
     ...(pipeline.creationRequest ? { creationRequest: { ...pipeline.creationRequest } } : {}),
     stages: pipeline.stages.map((stage) => {
       if (!stage || typeof stage !== "object" || Array.isArray(stage)) return stage;
@@ -1170,6 +1173,11 @@ export function hasLaterArchivedDeliveryOwner(target: PipelineDeliveryTarget, ep
   return pipelineStore().hasLaterArchivedDeliveryOwner(target.repository, target.branch, epoch, matches);
 }
 
+/** Indexed same-repository resolver candidates used to gate resumed dispatch across batches. */
+export function pipelineIntegrationResolverCandidates(repository: string): Pipeline[] {
+  return pipelineStore().pipelineIntegrationResolverCandidates(repository);
+}
+
 export function unclaimedPipelinePublications(): Pipeline[] {
   return pipelineStore().unclaimedPipelinePublications();
 }
@@ -1285,7 +1293,7 @@ export async function createPipelineWithDelivery(pipeline: Pipeline, target: Pip
       const existing = tx.pipelineLookup({ requestKey: pipeline.creationRequest.key });
       if (existing) {
         options.admitReplay?.(existing);
-        if (existing.creationRequest?.digest !== pipeline.creationRequest.digest) throw new Error("idempotency_conflict: creation arguments changed");
+        if (creationRequestDigest(existing, pipeline.creationRequest.key) !== pipeline.creationRequest.digest) throw new Error("idempotency_conflict: creation arguments changed");
         options.onReplay?.();
         return existing;
       }
@@ -1558,6 +1566,40 @@ export function pipelineRecordReader(pipelineId: string) {
     version: active.pipelineRecordVersionReader(pipelineId, authority),
     read: () => active.get(pipelineId) ?? archive.get(pipelineId),
   };
+}
+
+/** Publication checks can run against the serving installation before its
+ * upgrade. Read an intact collection pair without starting a migration. */
+export function findPipelineRecordForChecks(pipelineId: string): Pipeline | null {
+  const filename = stateDatabaseFile(), seeds = pipelineStateCollectionSeeds();
+  const revisions = readStateCollectionRevisions(filename, seeds.map(seed => seed.collection));
+  if ([...revisions.values()].every(revision => revision === null)) {
+    for (const file of [pipelinesFile(), pipelinesArchiveFile()]) {
+      const raw = parsePipelinesFile(file, true).find(row => registryRecordKey(row) === pipelineId);
+      if (raw !== undefined) {
+        const decoded = decodePipeline(raw);
+        if (!decoded) throw new PipelineStoreError("invalid pipeline check record");
+        return cloneLoadedPipeline(decoded);
+      }
+    }
+    return null;
+  }
+  if (![5, 6].some(schemaVersion => stateCollectionsInitialized(filename,
+    seeds.map(seed => ({ ...seed, schemaVersion, compatibleSchemaVersions: undefined }))))) {
+    throw new PipelineStoreError("pipeline checks require a complete recognized format five or six pair");
+  }
+  for (const seed of seeds) {
+    const collection = new SqliteStateCollection<Pipeline>(filename, {
+      collection: seed.collection, schemaVersion: 5, compatibleSchemaVersions: [6], readOnlyOpen: true,
+      key: pipeline => pipeline.id, decode: value => decodePipeline(value, seed.collection),
+      clone: cloneLoadedPipeline, strictDecode: true, busyMessage: "pipeline check state is busy",
+    });
+    try {
+      const record = collection.get(pipelineId);
+      if (record) return record;
+    } finally { collection.close(); }
+  }
+  return null;
 }
 
 /** Full-record read by id: the hot registry first, then the archive. */

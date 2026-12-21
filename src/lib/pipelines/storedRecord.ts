@@ -1,3 +1,4 @@
+import { isPipelineIntegration, INTEGRATION_STAGES } from "./integration";
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
 import { isHostTerminationProgress } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
@@ -19,7 +20,7 @@ import { MAX_DECISION_ANSWER_CHARS, PIPELINE_FAIL_EDGE_EXHAUSTIONS } from "./typ
 import type { EffectivePipelineRole, Pipeline, PipelineCreationIntent, PipelineEdgeActivation, PipelineStage, PipelineStageAttempt, PipelineTerminalReap, PipelineUnconfirmedHost } from "./types";
 import { stageVerdictFrom } from "./verdict";
 
-export const PIPELINES_SCHEMA_VERSION = 5;
+export const PIPELINES_SCHEMA_VERSION = 6;
 export const PIPELINE_ROLE_IDS = ["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "deployer", "merger", "visual-critic"] as const;
 
 export function isEffectiveRole(value: unknown): value is EffectivePipelineRole {
@@ -989,6 +990,8 @@ export function isPipelineMerge(value: unknown): boolean {
       && typeof retry.head === "string" && Number.isSafeInteger(retry.attempt)))
     && (merge.effectUncertain === undefined || typeof merge.effectUncertain === "boolean")
     && (merge.gitOnly === undefined || merge.gitOnly === true)
+    && (merge.targetBranch === undefined || typeof merge.targetBranch === "string" && !!merge.targetBranch)
+    && (merge.integration === undefined || isPipelineIntegration(merge.integration))
     && (merge.refresh === undefined || isMergeRefresh(merge.refresh))
     && (merge.state !== "refreshing" || merge.refresh !== undefined)
     && (merge.by === null || merge.by === "auto-merge" || merge.by === "outside")
@@ -1082,6 +1085,13 @@ function isPipelineShape(value: unknown): value is Pipeline {
     (pipeline.delivery === undefined || (isDelivery(pipeline.delivery) && (!pipeline.delivery.active || pipeline.delivery.ownerId === pipeline.id))) &&
     isPublicationRecovery(pipeline.publicationRecovery) &&
     (pipeline.creationRequest === undefined || (typeof pipeline.creationRequest.key === "string" && !!pipeline.creationRequest.key && typeof pipeline.creationRequest.digest === "string")) &&
+    (pipeline.adoptedCreationRequest === undefined || !!pipeline.adoptedCreationRequest
+      && typeof pipeline.adoptedCreationRequest.key === "string" && !!pipeline.adoptedCreationRequest.key
+      && typeof pipeline.adoptedCreationRequest.digest === "string" && !!pipeline.adoptedCreationRequest.digest) &&
+    (pipeline.adoptedCreationRequests === undefined || Array.isArray(pipeline.adoptedCreationRequests)
+      && pipeline.adoptedCreationRequests.every(receipt => !!receipt && typeof receipt.key === "string" && !!receipt.key
+        && typeof receipt.digest === "string" && !!receipt.digest)
+      && new Set(pipeline.adoptedCreationRequests.map(receipt => receipt.key)).size === pipeline.adoptedCreationRequests.length) &&
     (pipeline.refreshOf === undefined || isRefreshOf(pipeline.refreshOf)) &&
     typeof pipeline.task === "string" &&
     (pipeline.prTitle === undefined || typeof pipeline.prTitle === "string" && !!pipeline.prTitle.trim() && pipeline.prTitle.length <= 120 && !/[\r\n]/.test(pipeline.prTitle)) &&
@@ -1177,7 +1187,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
      (#1789). Every other state keeps the 1–8 invariant (#353: the minimum
      started graph is one implement conversation). */
   const minStages = pipeline.state === "draft" || pipeline.state === "closed" ? 0 : 1;
-  if (stages.length < minStages || stages.length > MAX_PIPELINE_STAGES || runs.length !== stages.length) return false;
+  if (stages.length < minStages || stages.length > MAX_PIPELINE_STAGES + (pipeline.merge?.integration ? INTEGRATION_STAGES.length : 0) || runs.length !== stages.length) return false;
   const ids = stages.map((stage) => stage.id);
   if (new Set(ids).size !== ids.length) return false;
   if (pipelineGraphError(stages, { legacyReachability: false }) !== null) return false;

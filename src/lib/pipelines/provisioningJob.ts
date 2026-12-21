@@ -12,6 +12,7 @@ import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { hotStateSqliteWriterReady, hotStateWriterRevision, readHotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { realExec } from "@/lib/workflows/provision";
 import { reportProvisioningPhase } from "./controllerJobs";
+import { integrationAuthorityRefusal } from "./integrationAuthority";
 import { requestPipelineTick } from "./controllerSignal";
 import {
   ensurePipelineCheckout, planPipelineCheckout, prepareProvisionedPipeline, realProvisionExec, resolvePipelineBaseAsync,
@@ -181,7 +182,7 @@ function planSubject(row: Pipeline): string {
   const { delivery } = row;
   return hash([row.id, row.createdAt, row.repoDir, row.worktreeDir, row.branch, row.baseBranch,
     row.baseRef, row.baseRefPinned, row.lastPassedCommit, delivery?.ownerId, delivery?.epoch,
-    delivery?.active, delivery?.target]);
+    delivery?.active, delivery?.target, ...(row.merge?.integration ? [row.merge.integration, row.workspace, row.task, row.spec, row.taskIds, row.decisionAnswers] : [])]);
 }
 
 function eligible(row: Pipeline): boolean {
@@ -837,6 +838,8 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     try {
       read();
       if (add) await recordProvisionFixtureEvent("worktree-add", { pipelineId: id });
+      const refusal = integrationAuthorityRefusal(row!, clock.wallMs());
+      if (refusal) throw new Error(refusal);
       // The fetch keeps its own Git timeout; the step watchdog aborts the signal at stopAt.
       const timeoutMs = fetch && options?.timeoutMs !== undefined ? options.timeoutMs
         : Math.min(options?.timeoutMs ?? Infinity, Math.max(1, Math.floor(stopAt - clock.monotonicMs())));
@@ -1042,6 +1045,10 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
         const journal = preserved ? `${preserved.unpublishedCommits} unpublished commit(s) preserved at ${preserved.ref}; checkout excludes this local tip` : null;
         if (journal && current.delivery && !current.delivery.journal.some(entry => entry.reason === journal)) deliveryJournal(current, "recovery", journal);
         delete current.provisioningWait;
+        const refusal = integrationAuthorityRefusal(current, clock.wallMs());
+        if (refusal) throw new Error(refusal);
+        if (current.merge?.integration && result.sha !== current.merge.integration.expectedRemoteHead)
+          throw new Error("integration head changed during provisioning");
         current.lastPassedCommit = result.sha;
         current.state = "running";
         current.stateDetail = journal;

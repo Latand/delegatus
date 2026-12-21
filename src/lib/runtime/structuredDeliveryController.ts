@@ -23,7 +23,7 @@ import { spawnDiagnosticErrorForRegistry } from "@/lib/agent/spawnDiagnostics";
 import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { assertPipelineTurnAllowed, enforceAccountCreditGuard, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
+import { assertPipelineTurnAllowed, enforceAccountCreditGuard, pipelineRequiresReaderUpgrade, pipelineRequiresDispatchGuard, type PipelineDispatchContext } from "./accountCreditGuard";
 import { assertProactiveTaskExecution, proactiveConversationContext, proactiveConversationTaskIds, proactiveTasksRequireDispatchGuard, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
@@ -988,7 +988,7 @@ export async function bindStructuredDeliveryQueue(
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
       id => lookup.canonicalConversationId(id as ViewerConversationId));
   };
-  const authorizeAccountDispatch = (conversationId: string) => {
+  const authorizeAccountDispatch = (conversationId: string, dispatch: PipelineDispatchContext) => {
     const guard = startupRecipientGuards.get(conversationId);
     if (guard) {
       try { guard.check(); guard.stale = false; }
@@ -997,7 +997,7 @@ export async function bindStructuredDeliveryQueue(
         throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
       }
     }
-    assertPipelineTurnAllowed(conversationId, registry);
+    assertPipelineTurnAllowed(conversationId, registry, { ...dispatch, now: nativeNow() });
     const conversation = registry.conversation(conversationId as ViewerConversationId);
     try {
       assertProactiveTaskExecution(proactiveConversationTaskIds([conversationId], registry), undefined,
@@ -1024,14 +1024,15 @@ export async function bindStructuredDeliveryQueue(
     client,
     writerClaim: currentHostClaim,
     requiresDispatchGuard: (conversationId, origin) => (origin?.role === "legatus" && !!origin.project)
+      || pipelineRequiresDispatchGuard(conversationId, registry)
       || pipelineRequiresReaderUpgrade(conversationId, registry)
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
-    authorizeDispatch: (conversationId, operationId, origin) => {
+    authorizeDispatch: (conversationId, operationId, origin, dispatch) => {
       const verdict = seatRecipient(conversationId);
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
-      authorizeAccountDispatch(conversationId);
+      authorizeAccountDispatch(conversationId, dispatch ?? { operationId, origin });
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
       if (reason !== LEGATUS_ACCESS_CHANGED) return;
@@ -1369,7 +1370,7 @@ export async function bindStructuredDeliveryQueue(
             throw new StructuredDispatchDeferredError("seat-mcp-unavailable");
           }
         }
-        authorizeAccountDispatch(conversationId);
+        authorizeAccountDispatch(conversationId, { operationId, origin });
         const clientMessageId = origin?.kind === "agent" && origin.role === "owner-relay"
           ? registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.clientMessageId ?? undefined : undefined;
         if (!ownerRelayOperationAuthorized(operationId, conversationId, clientMessageId))

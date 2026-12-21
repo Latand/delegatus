@@ -737,6 +737,11 @@ const stateSchema = [
     ON state_rows(collection, json_extract(value_json, '$.adoptedCreationRequest.key'))
     WHERE collection IN ('pipelines', 'pipelines_archive') AND json_valid(value_json)
       AND json_extract(value_json, '$.adoptedCreationRequest.key') IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS pipeline_repository_resolver_capacity
+    ON state_rows(json_extract(value_json, '$.delivery.target.repository'), json_extract(value_json, '$.cursor.stageId'))
+    WHERE collection = 'pipelines' AND json_valid(value_json)
+      AND json_extract(value_json, '$.state') IN ('running', 'provisioning')
+      AND (json_extract(value_json, '$.merge.integration') IS NOT NULL OR json_extract(value_json, '$.refreshOf') IS NOT NULL)`,
   `CREATE TRIGGER IF NOT EXISTS pipeline_request_receipt_insert AFTER INSERT ON state_rows
     WHEN NEW.collection IN ('pipelines', 'pipelines_archive') AND json_valid(NEW.value_json)
     BEGIN
@@ -1184,6 +1189,64 @@ function insertSeed<T>(db: Database, seed: StateCollectionSeed<T>): void {
   });
 }
 
+/** The format-six writer changes only this recognized, complete pair. SQLite
+ * remains authoritative; legacy mirrors and retained row bytes are never read
+ * as replacement input. The caller already owns the SQLite writer transaction. */
+function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: readonly StateCollectionSeed<unknown>[]): void {
+  const expected = new Map([["pipelines", "pipelines-json-v1"], ["pipelines_archive", "pipelines-archive-json-v1"]]);
+  const declarations = seeds.filter(seed => expected.has(seed.collection));
+  if (declarations.length !== 2 || [...expected].some(([collection, migration]) =>
+    !declarations.some(seed => seed.collection === collection && seed.schemaVersion === 6 && seed.migrationId === migration))) return;
+  const statements: Array<{ finalize(): void }> = [];
+  const prepare = <Row = unknown, Bindings extends SQLQueryBindings[] = SQLQueryBindings[]>(sql: string) => {
+    const statement = db.prepare<Row, Bindings>(sql);
+    statements.push(statement);
+    return statement;
+  };
+  try {
+    const markers = prepare<{ collection: string; schema_version: number; migration_id: string }, []>(
+      "SELECT collection,schema_version,migration_id FROM state_collections WHERE collection IN ('pipelines','pipelines_archive')",
+    ).all();
+    if (!markers.some(marker => marker.schema_version === 5)) return;
+    if (markers.length !== 2) throw new Error("pipeline format upgrade requires both retained collections");
+    if (markers.some(marker => marker.schema_version !== 5)) throw new Error("pipeline format upgrade refuses mixed collection versions");
+    if (markers.some(marker => marker.migration_id !== expected.get(marker.collection))) {
+      throw new Error("pipeline format upgrade refuses an unknown migration identity");
+    }
+    const directory = path.dirname(filename);
+    assertSqliteInitializationAuthority(filename);
+    assertStateStartupMutation(directory, "pipeline format six migration");
+    const leases = prepare<LeaseRow, []>(
+      "SELECT * FROM state_leases WHERE collection IN ('pipelines','pipelines_archive')",
+    ).all();
+    if (leases.some(lease => stateLeaseOwnerAlive({ pid: lease.owner_pid, startIdentity: lease.owner_start_identity }))) {
+      throw new FileTransactionBusyError("pipeline format upgrade is waiting for a collection writer");
+    }
+    const names = ["pipeline_request_receipts", "pipeline_request_receipt_key", "pipeline_request_receipt_insert",
+      "pipeline_request_receipt_update", "pipeline_request_receipt_delete", "pipeline_adopted_creation_request",
+      "pipeline_integration_format", "pipeline_repository_resolver_capacity"];
+    const installed = new Map(prepare<{ name: string; sql: string | null }, SQLQueryBindings[]>(
+      `SELECT name,sql FROM sqlite_master WHERE name IN (${names.map(() => "?").join(",")})`,
+    ).all(...names).map(row => [row.name, row.sql]));
+    const normalize = (sql: string) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ").trim();
+    for (const name of names) {
+      const declared = stateSchema.find(sql => sql.includes("IF NOT EXISTS " + name + " ") || sql.includes("IF NOT EXISTS " + name + "\n")), current = installed.get(name);
+      if (!declared || !current || normalize(current) !== normalize(declared)) {
+        throw new Error(`pipeline format upgrade requires the verified ${name} schema`);
+      }
+    }
+    backfillPipelineRequestReceipts(db);
+    assertSqliteInitializationAuthority(filename);
+    assertStateStartupMutation(directory, "pipeline format six publication");
+    const changed = prepare("UPDATE state_collections SET schema_version=6 WHERE collection IN ('pipelines','pipelines_archive') AND schema_version=5").run();
+    if (changed.changes !== 2) throw new Error("pipeline format upgrade lost its collection pair");
+    assertSqliteInitializationAuthority(filename);
+    assertStateStartupMutation(directory, "pipeline format six publication");
+  } finally {
+    for (const statement of statements) statement.finalize();
+  }
+}
+
 /** Import one or more legacy collections in one durable first-boot transaction. */
 export function initializeStateCollections(
   filename: string,
@@ -1219,6 +1282,7 @@ export function initializeStateCollections(
     }
     withImmediateTransaction(db, "state migration is busy", () => {
       assertSqliteInitializationAuthority(filename, allowFencedExisting);
+      if (!options.reimportExisting) upgradePipelineCollectionsToSix(db, filename, seeds);
       if (options.reimportExisting && !collectionMarkersMatch(db, seeds)) {
         const removeLease = db.query("DELETE FROM state_leases WHERE collection = ?");
         const removeCollection = db.query("DELETE FROM state_collections WHERE collection = ?");
@@ -3505,6 +3569,21 @@ export class SqliteStateCollection<T> {
       const decoded = this.decodeRow(row.value_json, db);
       if (!decoded) throw new Error("invalid indexed pipeline owner");
       return matches(decoded);
+    });
+  }
+
+  pipelineIntegrationResolverCandidates(repository: string): T[] {
+    if (this.options.collection !== "pipelines") throw new Error("integration resolver lookup requires the pipeline collection");
+    const rows = this.readDb.query<{ value_json: string }, [string]>(`SELECT value_json FROM state_rows INDEXED BY pipeline_repository_resolver_capacity
+      WHERE collection = 'pipelines' AND json_valid(value_json)
+        AND json_extract(value_json, '$.state') IN ('running', 'provisioning')
+        AND (json_extract(value_json, '$.merge.integration') IS NOT NULL OR json_extract(value_json, '$.refreshOf') IS NOT NULL)
+        AND json_extract(value_json, '$.delivery.target.repository') = ?
+        AND json_extract(value_json, '$.cursor.stageId') IN ('integration-resolve', 'integration-fix', 'refresh', 'fix')`).all(repository);
+    return rows.map(row => {
+      const decoded = this.decodeRow(row.value_json, this.readDb);
+      if (!decoded) throw new Error("invalid indexed integration resolver row");
+      return this.options.clone(decoded);
     });
   }
 
