@@ -40,7 +40,11 @@ export function OperatorMessageRow({ conversationId, submissionId, ...props }: C
         {copy.detail && <span data-delivery-evidence> · {copy.detail}</span>}
       </span>
       {delivery.state === "unknown" && (
-        <button type="button" className={ROW_ACTION} data-outbox-check={key} onClick={check}>{t("outbox.action.checkStatus")}</button>
+        <button type="button" className={ROW_ACTION} data-outbox-check={key} onClick={() => {
+          // A projection refresh alone cannot settle the composer's sealed attempt.
+          if (!readOnly && !canonical && entry?.deliveryUncertain) actions?.onCheck?.(entry);
+          check();
+        }}>{t("outbox.action.checkStatus")}</button>
       )}
       {!readOnly && entry && delivery.state === "lost" && actions && (
         row?.failure?.action === "retry-operation" && actions.onRetryOperation ? (

@@ -1,6 +1,6 @@
 // How each environment variable reaches a remote gate run
 // (docs/design/remote-gate-runner.md §8.5). Every name the four browser drivers
-// and scripts/local-gate*.ts read has a class; env-classes.test.ts fails on a
+// and scripts/local-gate*.ts read has a class; client.test.ts fails on a
 // name without one.
 //
 // pass        sent as is; an absolute value must stay inside the tree
