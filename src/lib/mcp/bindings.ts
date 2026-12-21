@@ -5578,6 +5578,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const conversation = registry.conversation(active.conversationId as `conversation_${string}`);
   const generation = conversation?.generations.at(-1);
   const transcriptPath = generation?.path ?? active.path;
+  const seat = { ...active, path: transcriptPath };
   /* During the boot window the spawn receipt already exists while the registry
      conversation still has no settled generation. The seat intent carries the
      receipt's client key, so the same registry source supplies the launch
@@ -5642,7 +5643,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   return redactPayload({
     ...base,
     designated: true,
-    seat: full ? active : compactOrchestratorSeat(active),
+    seat: full ? seat : compactOrchestratorSeat(seat),
     seatEpoch: active.seatEpoch,
     conversationId: active.conversationId,
     ...(deputies.length ? { deputies } : {}),
