@@ -793,7 +793,7 @@ export function completeOrchestratorSeatIntent(input: {
     if (!pending || pending.seatEpoch !== observed?.seatEpoch || pending.intent.clientRequestId !== input.clientRequestId) return { write: false, result: { kind: "missing" } };
     const now = input.now ?? new Date().toISOString();
     let revoked: OrchestratorRevocation | null = null;
-    if (active && active.conversationId && active.conversationId !== input.conversationId) {
+    if (active?.conversationId) {
       revoked = {
         project,
         conversationId: active.conversationId,
@@ -994,6 +994,7 @@ export function abandonStillbornOrchestratorSeat(input: {
            the old epoch would designate a conversation that still reads as
            revoked. */
         seatEpoch: file.nextSeatEpoch,
+        restoredFromEpoch: predecessor.restoredFromEpoch ?? predecessor.seatEpoch,
         state: "active",
         activatedAt: now,
       };

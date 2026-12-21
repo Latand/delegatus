@@ -1635,9 +1635,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     try {
       options.assertCurrent?.();
       features = options.socketOwner || options.allowSubagents === true ? [] : readCodexFeatures(binary, options.env ?? process.env);
-      cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
+      cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome, options.env);
       if (!options.socketOwner && options.operatorDecisionForms) {
-        questionPolicy = codexOperatorQuestionPolicy(options.codexHome);
+        questionPolicy = codexOperatorQuestionPolicy(options.codexHome, options.env);
         cleanupArgs.push(...questionPolicy.args);
       }
     }
@@ -1660,7 +1660,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...featureArgs.config,
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
-      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
+      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome, options.env)).hooks.state) : []),
       ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
       ...(options.permissionProfile && options.permissionProfileConfig
         ? [
@@ -1791,7 +1791,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       // A reconnected listener keeps its verified launch root across Viewer restarts.
       config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy,
         options.env ?? process.env, provisional.gateCheckRoot);
-      const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
+      const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome, options.env);
       if (questionPolicy) config.tools = questionPolicy.tools;
       Object.assign(config.features as Record<string, unknown>, cleanup.features);
       if (options.ownerRelayHandoffOnly) Object.assign(config.features as Record<string, unknown>, OWNER_HANDOFF_DISABLED_FEATURES);

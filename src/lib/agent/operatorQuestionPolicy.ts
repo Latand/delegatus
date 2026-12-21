@@ -9,8 +9,8 @@ const QUESTION_DENIAL = "Orchestrator operator decisions require a Delegatus for
  * 0.163.0 removes every question tool from the surface with that setting; the
  * hook stays for the older pins.
  * Compose with the existing cleanup hook so neither policy replaces the other. */
-export function codexOperatorQuestionPolicy(home?: string) {
-  const config = codexProcessCleanupConfig(home);
+export function codexOperatorQuestionPolicy(home?: string, env?: NodeJS.ProcessEnv) {
+  const config = codexProcessCleanupConfig(home, env);
   const command = `printf '%s\\n' '${QUESTION_DENIAL.replaceAll("'", "'\\''")}' >&2; exit 2`;
   const handler = { async: false, command, timeout: 10, type: "command" };
   const group = { hooks: [handler], matcher: QUESTION_MATCHER };

@@ -76,33 +76,10 @@ const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 
 export function installMemoryHook(home: string, env: NodeJS.ProcessEnv = process.env, queue: string | null = null, prefix = "shared-memory") {
   if (!env.LLV_SPAWN_CAPABILITY) return null;
-  const endpoint = env.LLV_VIEWER_PORT ? `http://127.0.0.1:${Number(env.LLV_VIEWER_PORT)}` : viewerControlOrigin(env);
+  const { endpoint, credentials } = hostHookConnection(home, env);
   const suffix = crypto.createHash("sha256").update(endpoint + (queue ?? "")).digest("hex").slice(0, 12);
   const file = path.join(home, ".llv", "hooks", `${prefix}-${suffix}.mjs`);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const credentials = viewerControlCredentialFiles(env, endpoint);
-  // An environment-only install has no existing credential file for the host
-  // to read after the agent environment is scrubbed. Keep that credential in
-  // protected Delegatus state, subject to the control client's origin policy.
-  const explicit = env.LLV_VIEWER_CONTROL_TOKEN || env.LLV_TOKEN ? viewerControlToken(env, endpoint) : null;
-  if (explicit) {
-    const state = viewerMcpStateContext(env, path.join(os.homedir(), ".config")).stateDirectory;
-    assertStateStartupMutation(state, "memory hook credential", env);
-    const directory = path.join(state, "memory-hook-credentials");
-    const inside = (root: string, target: string) => {
-      const relative = path.relative(root, target);
-      return relative === "" || relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
-    };
-    const refusal = "memory hook credentials require Delegatus state outside the engine home";
-    if (inside(path.resolve(home), path.resolve(directory))) throw new Error(refusal);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (inside(fs.realpathSync(home), fs.realpathSync(directory))) throw new Error(refusal);
-    const file = path.join(directory, crypto.createHash("sha256").update(endpoint).digest("hex").slice(0, 12));
-    const temporary = `${file}.${crypto.randomUUID()}.tmp`;
-    try { fs.writeFileSync(temporary, explicit, { mode: 0o600 }); fs.renameSync(temporary, file); }
-    finally { fs.rmSync(temporary, { force: true }); }
-    credentials.unshift({ path: file, format: "text" });
-  }
   const source = memoryHookSource(endpoint, credentials, queue);
   if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== source) {
     const temporary = `${file}.${crypto.randomUUID()}.tmp`;
@@ -134,4 +111,32 @@ export function codexMemoryHookArgs(hook: NonNullable<ReturnType<typeof installC
     `hooks.UserPromptSubmit=[{hooks=[{type="command",command=${JSON.stringify(hook.command)},timeout=2,additionalContextLimit=40000}]}]`,
     "-c", `hooks.state={${Object.entries({ ...existingState, ...config.state }).map(([key, state]) => `${JSON.stringify(key)}={enabled=${state.enabled},trusted_hash=${JSON.stringify(state.trusted_hash)}}`).join(",")}}`,
   ];
+}
+
+export function hostHookConnection(home: string, env: NodeJS.ProcessEnv) {
+  const endpoint = env.LLV_VIEWER_PORT ? `http://127.0.0.1:${Number(env.LLV_VIEWER_PORT)}` : viewerControlOrigin(env);
+  const credentials = viewerControlCredentialFiles(env, endpoint);
+  // An environment-only install has no existing credential file for the host
+  // to read after the agent environment is scrubbed. Keep that credential in
+  // protected Delegatus state, subject to the control client's origin policy.
+  const explicit = env.LLV_VIEWER_CONTROL_TOKEN || env.LLV_TOKEN ? viewerControlToken(env, endpoint) : null;
+  if (explicit) {
+    const state = viewerMcpStateContext(env, path.join(os.homedir(), ".config")).stateDirectory;
+    assertStateStartupMutation(state, "memory hook credential", env);
+    const directory = path.join(state, "memory-hook-credentials");
+    const inside = (root: string, target: string) => {
+      const relative = path.relative(root, target);
+      return relative === "" || relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+    };
+    const refusal = "memory hook credentials require Delegatus state outside the engine home";
+    if (inside(path.resolve(home), path.resolve(directory))) throw new Error(refusal);
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (inside(fs.realpathSync(home), fs.realpathSync(directory))) throw new Error(refusal);
+    const file = path.join(directory, crypto.createHash("sha256").update(endpoint).digest("hex").slice(0, 12));
+    const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+    try { fs.writeFileSync(temporary, explicit, { mode: 0o600 }); fs.renameSync(temporary, file); }
+    finally { fs.rmSync(temporary, { force: true }); }
+    credentials.unshift({ path: file, format: "text" });
+  }
+  return { endpoint, credentials };
 }

@@ -22,7 +22,7 @@ import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
-import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
+import { McpToolRefusal, retainResponseAuthority, type McpToolCallContext, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
@@ -90,9 +90,10 @@ function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, member
 }
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
-export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string): McpToolBindings {
+export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string, beforeDispatch?: (name: keyof McpToolBindings, context?: McpToolCallContext) => void): McpToolBindings {
   return Object.fromEntries(Object.entries(bindings).map(([name, binding]) => [name, Object.assign((...args: Parameters<typeof binding>) => {
     assertWorkspaceMcpCall();
+    beforeDispatch?.(name as keyof McpToolBindings, args[1]);
     return binding(...args);
   }, binding, { receiptIdentity })])) as McpToolBindings;
 }

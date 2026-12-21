@@ -140,6 +140,8 @@ export interface OrchestratorSeat {
   intent: OrchestratorSeatIntent;
   designatedAt: string;
   activatedAt: string | null;
+  /** Original execution restored after a provisional activation failed. */
+  restoredFromEpoch?: number;
 }
 
 /** A designation attempt that ended — never deleted. The full seat snapshot
@@ -306,6 +308,8 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
     },
     designatedAt: seat.designatedAt,
     activatedAt: seat.activatedAt ?? null,
+    ...(typeof seat.restoredFromEpoch === "number" && Number.isSafeInteger(seat.restoredFromEpoch)
+      && seat.restoredFromEpoch > 0 && seat.restoredFromEpoch < seat.seatEpoch ? { restoredFromEpoch: seat.restoredFromEpoch } : {}),
   };
 }
 

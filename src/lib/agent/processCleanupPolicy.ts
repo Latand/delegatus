@@ -1,3 +1,4 @@
+import { hostHookConnection } from "@/lib/memory/hook";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -205,15 +206,45 @@ export function forbiddenProcessCleanup(command: string, expansionsOnly = false,
   return inspect(words);
 }
 
-export function installProcessCleanupHook(home: string): string {
-  const file = path.join(home, ".llv", "hooks", "deny-process-cleanup.mjs");
+// Serialized for execution outside the Viewer image. Never send the tool
+// input or embed a bearer or launch capability in shared account settings.
+async function admitNativeTool({ endpoint, credentials }: ReturnType<typeof hostHookConnection>) {
+  const capability = process.env.LLV_SPAWN_CAPABILITY;
+  if (!capability) throw new Error();
+  let token: string | undefined;
+  for (const credential of credentials) {
+    try {
+      const raw = process.getBuiltinModule("fs").readFileSync(credential.path, "utf8");
+      const value = credential.format === "compose" ? JSON.parse(raw)?.services?.viewer?.environment?.LLV_TOKEN : raw;
+      if (typeof value === "string" && value.trim()) { token = value.trim(); break; }
+    } catch { /* try the next installation credential */ }
+  }
+  const response = await fetch(endpoint + "/api/orchestrator/admission", {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(4000),
+    headers: { "x-llv-spawn-capability": capability, ...(token ? { Authorization: "Bearer " + token } : {}) },
+  });
+  const body = await response.json();
+  if (!response.ok || body.admitted !== true) {
+    if (response.status === 409 && typeof body.error === "string") console.error(body.error);
+    throw new Error();
+  }
+}
+
+export function installProcessCleanupHook(home: string, env: NodeJS.ProcessEnv = process.env): string {
+  const connection = env.LLV_SPAWN_CAPABILITY ? hostHookConnection(home, env) : null;
+  const suffix = connection ? "-" + crypto.createHash("sha256").update(JSON.stringify(connection)).digest("hex").slice(0, 16) : "";
+  const file = path.join(home, ".llv", "hooks", "deny-process-cleanup" + suffix + ".mjs");
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const script = `const forbidden = ${forbiddenProcessCleanup.toString()};
 const message = ${JSON.stringify(PROCESS_CLEANUP_DENY_MESSAGE)};
 try {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  const input = JSON.parse(raw).tool_input;
+  const event = JSON.parse(raw);
+  const input = event.tool_input;
+  ${connection ? `try { await (${admitNativeTool.toString()})(${JSON.stringify(connection)}); }
+  catch { console.error("Native tool admission refused or unavailable"); process.exit(2); }
+  if (event.tool_name && !["Bash", "shell", "shell_command", "exec_command"].includes(event.tool_name)) process.exit(0);` : ""}
   const command = input?.cmd ?? input?.command;
   const text = Array.isArray(command) ? command.map(value => "'" + String(value).replaceAll("'", "'\\\\''") + "'").join(" ") : command;
   if (typeof text !== "string" || forbidden(text)) { console.error(message); process.exitCode = 2; }
@@ -230,10 +261,10 @@ try {
 /** Session flags carry both the declaration and its trust; account config and
  * hooks.json are untouched. Hash/key format follows Codex's hook discovery in
  * rust-v0.154.0 and rust-v0.159.0 and is exercised with the native interpreter. */
-export function codexProcessCleanupConfig(home: string = path.join(os.homedir(), ".codex")) {
-  const command = installProcessCleanupHook(home);
+export function codexProcessCleanupConfig(home: string = path.join(os.homedir(), ".codex"), env: NodeJS.ProcessEnv = process.env) {
+  const command = installProcessCleanupHook(home, env);
   const handler = { async: false, command, timeout: 10, type: "command" };
-  const group = { hooks: [handler], matcher: "Bash|shell|shell_command|exec_command" };
+  const group = { hooks: [handler], matcher: env.LLV_SPAWN_CAPABILITY ? "Bash|shell|shell_command|exec_command|apply_patch|write_stdin" : "Bash|shell|shell_command|exec_command" };
   const hash = "sha256:" + crypto.createHash("sha256").update(JSON.stringify({ event_name: "pre_tool_use", ...group })).digest("hex");
   const key = "/<session-flags>/config.toml:pre_tool_use:0:0";
   return { features: { hooks: true, codex_hooks: true }, hooks: {
@@ -242,8 +273,8 @@ export function codexProcessCleanupConfig(home: string = path.join(os.homedir(),
   } };
 }
 
-export function codexProcessCleanupArgs(home: string = path.join(os.homedir(), ".codex")): string[] {
-  const config = codexProcessCleanupConfig(home);
+export function codexProcessCleanupArgs(home: string = path.join(os.homedir(), ".codex"), env: NodeJS.ProcessEnv = process.env): string[] {
+  const config = codexProcessCleanupConfig(home, env);
   // TOML inline tables omit nulls; discovery restores those optional fields.
   const group = config.hooks.PreToolUse[0];
   const command = group.hooks[0].command;

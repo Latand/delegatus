@@ -216,21 +216,25 @@ export function withSpawnCapability(spec: ResumeSpec, capability: string, source
   const publicationEnv = { ...source, LLV_SPAWN_CAPABILITY: capability };
   let command = spec.command;
   let mcpAccess = "";
-  try {
-    if (spec.claudeTerminalPolicy) {
-      const policy = spec.claudeTerminalPolicy;
-      applyClaudeSpawnPolicy(policy.home, { ...policy.options, publicationEnv });
+  if (spec.claudeTerminalPolicy) {
+    const policy = spec.claudeTerminalPolicy;
+    applyClaudeSpawnPolicy(policy.home, { ...policy.options, publicationEnv });
+  }
+  if (spec.codexPublication) {
+    const input = spec.codexPublication;
+    // The credential only exists now. Replace the session flags together
+    // with their trust hashes, including clean-memory launches and resume.
+    const flags = codexProcessCleanupArgs(input.home, publicationEnv);
+    const questions = input.operatorDecisionForms ? codexOperatorQuestionPolicy(input.home, publicationEnv) : null;
+    if (questions) flags.push(...questions.args);
+    if (!spec.launchProfile?.cleanMemory) {
+      try {
+        const hook = installCodexMemoryHook(input.home, publicationEnv);
+        if (hook) flags.push(...codexMemoryHookArgs(hook, (questions?.config ?? codexProcessCleanupConfig(input.home, publicationEnv)).hooks.state));
+      } catch { /* optional memory setup cannot stop terminal launch */ }
     }
-    if (spec.codexPublication && !spec.launchProfile?.cleanMemory) {
-      const input = spec.codexPublication;
-      const hook = installCodexMemoryHook(input.home, publicationEnv);
-      if (hook) {
-        const policy = input.operatorDecisionForms ? codexOperatorQuestionPolicy(input.home).config : codexProcessCleanupConfig(input.home);
-        const args = codexMemoryHookArgs(hook, policy.hooks.state).map(shellQuote).join(" ");
-        command = command.replace(input.command, `${input.command} ${args}`);
-      }
-    }
-  } catch { /* optional memory setup cannot stop terminal launch */ }
+    command = command.replace(input.command, () => `${input.command} ${flags.map(shellQuote).join(" ")}`);
+  }
   if (spec.codexPublication?.viewerMcpArgs) {
     // Terminal HTTP remains opt-in. Select only after the receipt capability
     // exists, using the same access-gate check as structured hosts. Existing

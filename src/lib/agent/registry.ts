@@ -1,3 +1,4 @@
+import { generationRetirementCursor, seatExecutionRefusal } from "@/lib/orchestrator/seatExecution";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { proveSetupExit, validSetupScope, type SetupExitProof, type SetupScope } from "./setupTreeProof";
@@ -378,9 +379,11 @@ export interface SpawnReceipt {
   admissionOwner: ProcessIdentity | null;
   /** One-way binding for the caller credential injected into this worker. */
   spawnCapabilityDigest: string | null;
+  /** Highest retirement already committed when this capability was minted. */
+  seatRetirementCursor?: number;
   /** A migration host can identify itself while its predecessor still serves.
       Promoted only in the transaction that commits this operation. */
-  pendingSpawnCapability?: { operationId: string; digest: string } | null;
+  pendingSpawnCapability?: { operationId: string; digest: string; seatRetirementCursor?: number } | null;
   /** Viewer MCP transport selected for this launch, after HTTP admission. */
   viewerMcpTransport?: "stdio" | "http" | null;
   /** Reserved at receipt birth so path discovery cannot choose the identity. */
@@ -3876,6 +3879,10 @@ export function deliveryRequestDigest(
   return heldDeliveryRequestDigest(conversationId, text, canonicalHeldDeliveryCommand(commandInput, "direct-admission"));
 }
 
+function retirementCursor(epoch: unknown) {
+  return typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch > 0 ? { seatRetirementCursor: epoch } : {};
+}
+
 /** Reverse alias traversal uses the value index, including aliases of aliases. */
 function conversationIdentities(file: RegistryFile, id: ViewerConversationId): ViewerConversationId[] {
   const canonicalId = resolveConversationAlias(file, id);
@@ -5617,10 +5624,11 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     spawnCapabilityDigest: typeof value.spawnCapabilityDigest === "string" && /^[0-9a-f]{64}$/.test(value.spawnCapabilityDigest)
       ? value.spawnCapabilityDigest
       : null,
+    ...retirementCursor(value.seatRetirementCursor),
     pendingSpawnCapability: value.pendingSpawnCapability
       && typeof value.pendingSpawnCapability.operationId === "string" && value.pendingSpawnCapability.operationId.length > 0
       && typeof value.pendingSpawnCapability.digest === "string" && /^[0-9a-f]{64}$/.test(value.pendingSpawnCapability.digest)
-      ? { operationId: value.pendingSpawnCapability.operationId, digest: value.pendingSpawnCapability.digest }
+      ? { operationId: value.pendingSpawnCapability.operationId, digest: value.pendingSpawnCapability.digest, ...retirementCursor(value.pendingSpawnCapability.seatRetirementCursor) }
       : null,
     viewerMcpTransport: value.viewerMcpTransport === "http" || value.viewerMcpTransport === "stdio"
       ? value.viewerMcpTransport : null,
@@ -8566,6 +8574,18 @@ export class AgentRegistry {
     }
   }
 
+  /** Resolve the executing generation, never the newest launch for its alias. */
+  executionRefusal(id: string, digest?: string): string | null {
+    return this.readKeyed(file => {
+      const ids = conversationIdentities(file, id as ViewerConversationId);
+      const current = digest && registryRowsMatching(file, "receipts", "spawnCapabilityDigest", digest)[0];
+      const pending = digest && !current && registryRowsMatching(file, "receipts", "pendingSpawnCapability.digest", digest)[0];
+      const receipt = current || pending;
+      if (digest && (!receipt || !ids.includes(receipt.conversationId))) return "execution generation is no longer current";
+      return seatExecutionRefusal(ids, current ? current.seatRetirementCursor : pending ? pending.pendingSpawnCapability?.seatRetirementCursor : undefined);
+    }, { skipColdKeyInitialization: true });
+  }
+
   conversationIdForSpawnCapabilityDigest(digest: string): ViewerConversationId | null {
     if (!/^[0-9a-f]{64}$/.test(digest)) return null;
     return this.readKeyed(file => {
@@ -9452,6 +9472,7 @@ export class AgentRegistry {
         receipt.pendingSpawnCapability = null;
       }
       target.spawnCapabilityDigest = digest;
+      target.seatRetirementCursor = generationRetirementCursor(conversationIdentities(file, conversationId)) || undefined;
       return capability;
     });
   }
@@ -9484,7 +9505,7 @@ export class AgentRegistry {
       const current = receipts[0];
       if (!current) return null;
       for (const receipt of receipts) receipt.pendingSpawnCapability = null;
-      current.pendingSpawnCapability = { operationId, digest };
+      current.pendingSpawnCapability = { operationId, digest, ...retirementCursor(generationRetirementCursor(conversationIdentities(file, owner))) };
       return { capability, digest };
     });
   }
@@ -9535,6 +9556,7 @@ export class AgentRegistry {
         receipt.pendingSpawnCapability = null;
       }
       current.spawnCapabilityDigest = digest;
+      current.seatRetirementCursor = generationRetirementCursor(conversationIdentities(file, conversationId)) || undefined;
       return { capability, digest };
     });
   }
@@ -10056,6 +10078,7 @@ export class AgentRegistry {
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
         requestDigest: input.requestDigest ?? null,
         pendingOrchestratorSeatIdentity: null,
+        ...(input.spawnCapabilityDigest && conversationId ? retirementCursor(generationRetirementCursor(conversationIdentities(file, conversationId))) : {}),
         transport: input.transport ?? null,
         admissionOwner: input.transport === "structured" || input.ownStartingActuation === true
           ? captureProcessIdentity(process.pid)
@@ -14169,6 +14192,7 @@ export class AgentRegistry {
       // A rollback successor can publish without HTTP identity; its archived predecessor still loses access at commit.
       for (const receipt of receipts) {
         receipt.spawnCapabilityDigest = receipt === pending ? digest : null;
+        receipt.seatRetirementCursor = receipt === pending ? pending.pendingSpawnCapability?.seatRetirementCursor : undefined;
         receipt.pendingSpawnCapability = null;
       }
       conversation.updatedAt = now();
