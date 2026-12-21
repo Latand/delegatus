@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { RelayConversation } from "./conversations";
 import { callableTools, PAGE_READ_TOOL } from "./toolLoop";
 import { readRelaySwitches } from "./switches";
-import { isOwnerTool, offersHandoff, visibleRelayTools, type ExternalRelayRequest } from "./protocol";
+import { isOwnerTool, offersHandoff, visibleRelayTools, type ExternalRelayRequest, type RelayMessageOrigin } from "./protocol";
 import { restrictedSearchGuidance } from "./searchGuidance";
 import { effectiveRequester } from "./profile";
 import { relayClock, relayClockSection, relayLocalTime, type RelayClock } from "./relayClock";
@@ -18,9 +18,24 @@ export function promptReplyContext({ quote, external_reply_context }: Pick<Conve
   };
 }
 
+/** How a row names a message a bot sent automatically. A Business bot writes
+ * under its account owner's name, so its row says who really sent it. */
+export const BOT_REPLY_LABELS = {
+  bot: "automated reply sent by a bot",
+  business_bot: "automated Business reply a bot sent from this account; its displayed author did not write it",
+} as const satisfies Partial<Record<RelayMessageOrigin, string>>;
+
+/** The wire origin becomes a bot_reply label; a human or unrecorded origin renders as before. */
+function promptAuthorship(message: ConversationMessage): ConversationMessage & { bot_reply?: string } {
+  const { origin, ...author } = message.author;
+  if (origin === undefined) return message;
+  const label = origin === "human" ? undefined : BOT_REPLY_LABELS[origin];
+  return { ...message, author, ...(label ? { bot_reply: label } : {}) };
+}
+
 /** A row as the model reads it. With a clock, sent_at_local follows sent_at: the same moment in the owner's zone. */
 export function promptConversationMessage(message: ConversationMessage, clock?: RelayClock) {
-  const { quote, external_reply_context, ...stored } = message;
+  const { quote, external_reply_context, ...stored } = promptAuthorship(message);
   const local = clock ? relayLocalTime(stored.sent_at, clock) : undefined;
   const row: typeof stored & { sent_at_local?: string } = local === undefined ? stored
     : Object.fromEntries(Object.entries(stored).flatMap(([key, value]) => key === "sent_at" ? [[key, value], ["sent_at_local", local]] : [[key, value]])) as typeof stored;

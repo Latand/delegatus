@@ -1131,6 +1131,7 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
             "key": { "$ref": "#/$defs/Id" },
             "name": { "type": "string", "maxLength": 128 },
             "self": { "type": "boolean" },
+            "origin": { "enum": ["human", "bot", "business_bot"] },
             "tags": { "type": "array", "items": { "type": "string", "maxLength": 32 }, "maxItems": 4 }
           }
         },
@@ -1500,8 +1501,8 @@ What `Input` carries:
 | `instructions` | the relay service | How to behave: persona frame, markup, language policy, when to ignore. |
 | `owner_instructions` | the target's owner | Text the owner set for this target, for example a persona. |
 | `documents` | the relay service | Context it retrieved before handing the request out. |
-| `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. |
-| `respond_to` | the relay service | The id of the message that triggered the request, or null. |
+| `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. The optional `author.origin` says who sent an item: `human`, `bot` for a known ordinary bot, or `business_bot` for a bot sending on behalf of a Telegram Business account, whose displayed author is the account owner. Older payloads omit it, and the install reads an omitted or unknown value as no recorded bot authorship. |
+| `respond_to` | the relay service | The id of the message that triggered the request, or null. When that item has `author.origin` `business_bot`, the install declines `invalid_request` with the detail "The triggering message is an automated Business reply sent from the owner's account; it carries no request." before it recognizes any requester or owner authority, builds a tool list or chooses a session. |
 | `request_text` | the requester | An explicit instruction (for example the text after a command), or null. |
 
 The relay service MUST NOT put platform user ids or chat ids into an answer
@@ -1553,6 +1554,11 @@ the text); a reply that held nothing else has empty `text` and fails the
 checks below, so narration is never posted.
 
 - The JSON sections escape `<` as `\u003c`, so no field can close a section.
+- An item whose `author.origin` is `bot` or `business_bot` carries a
+  `bot_reply` label in place of `origin`, in every prompt that shows chat
+  history (member, chained, owner and owner-intent turns). The
+  `business_bot` label also says that its displayed author did not write
+  it. An item with `human` or no origin renders as before.
 - The prompt reaches the child only on stdin. On a shared host another local
   account can read a process's command line, so chat text stays out of it.
 

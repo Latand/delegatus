@@ -3678,23 +3678,11 @@ async function gatherSeatTickInputWork(
   } catch { /* The release controller journals store failures; other seat work still wakes. */ }
 
 
-  /* The open set spans EVERY project, not this one's lanes: an event is history
-     because its own lane finished, and reading a lane from another project as
-     terminal because it is not in this project's slice would be the same claim
-     made about the wrong pipeline. */
-  const openPipelineIds = openSeatPipelineIds(hotLanes);
-  /* The projection writes stage, verdict and deploy events into the journal;
-     nothing else runs it on a schedule, so the tick runs it before it reads. */
-  try {
-    sources.refreshLifecycle?.(hotLanes);
-  } catch (error) {
-    console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
-  }
-  const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
-  await yieldToRuntime();
-  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* An unreadable board costs this check its routed asks, never the check:
-     the waits stay routed and the next check reads them again. */
+     the waits stay routed and the next check reads them again. Routed asks are
+     read before the lifecycle projection and the children ledger, whose cost
+     grows with the project's history, so a busy seat's asks are not left the
+     last of the check's time. */
   let workerAsks: readonly SeatTickWorkerAskInput[] = [];
   let workerAsksObserved = true;
   let decisionForms: SeatTickCheckInput["decisionForms"];
@@ -3717,6 +3705,21 @@ async function gatherSeatTickInputWork(
       console.error("[seat tick] routed asks unavailable", error instanceof Error ? error.name : "unknown");
     }
   }
+  /* The open set spans EVERY project, not this one's lanes: an event is history
+     because its own lane finished, and reading a lane from another project as
+     terminal because it is not in this project's slice would be the same claim
+     made about the wrong pipeline. */
+  const openPipelineIds = openSeatPipelineIds(hotLanes);
+  /* The projection writes stage, verdict and deploy events into the journal;
+     nothing else runs it on a schedule, so the tick runs it before it reads. */
+  try {
+    sources.refreshLifecycle?.(hotLanes);
+  } catch (error) {
+    console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
+  }
+  const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
+  await yieldToRuntime();
+  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* The children source's run of failures (#1465), kept exactly as the
      pull-request source's: advanced by a check that could not account for
      every child, cleared by one that could, and reported once by the decision
