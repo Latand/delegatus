@@ -476,12 +476,49 @@ test("a committed SQLite mutation patches the read-only snapshot and parsed-row 
   }, false);
   const second = store.readOnlySnapshot();
 
+  /* The parse cache keeps recent rows only, so the first write to an older row
+     parses that one row again. The other 2,000 stay as the view holds them. */
   expect(receiptPayloadReads).toBe(1);
-  expect(receiptPayloadParses).toBe(0);
+  expect(receiptPayloadParses).toBe(1);
   expect(snapshotLoads).toBe(0);
   expect(second.revision).toBe(first.revision + 1);
   expect(second.file.receipts[targetLaunchId]?.error).toBe("updated");
+  expect(second.file.receipts["row-cache-0999"]).toBe(first.file.receipts["row-cache-0999"]!);
   expect(first.file.receipts[targetLaunchId]?.error).toBeNull();
+
+  /* The commit left the row's new parse in the cache: the next write to it
+     reads the committed value and parses nothing. */
+  receiptPayloadReads = 0;
+  receiptPayloadParses = 0;
+  store.mutate((file) => {
+    expect(file.receipts[targetLaunchId]!.error).toBe("updated");
+    file.receipts[targetLaunchId]!.error = "updated again";
+  }, false);
+  expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated again");
+  expect(receiptPayloadReads).toBe(1);
+  expect(receiptPayloadParses).toBe(0);
+  expect(snapshotLoads).toBe(0);
+  expect(second.file.receipts[targetLaunchId]?.error).toBe("updated");
+
+  /* Another connection's commit makes the cached parse stale. Neither the next
+     read nor the next write may return it. */
+  const external = new SqliteAgentRegistryStore(path.join(directory, "agent-registry.sqlite"), {
+    initialSnapshot: initial,
+    normalize: normalizeRegistry,
+  });
+  external.mutate((file) => {
+    file.receipts[targetLaunchId]!.error = "external";
+  }, false);
+  expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("external");
+  external.mutate((file) => {
+    file.receipts[targetLaunchId]!.error = "external again";
+  }, false);
+  store.mutate((file) => {
+    expect(file.receipts[targetLaunchId]!.error).toBe("external again");
+    file.receipts[targetLaunchId]!.error = "updated";
+  }, false);
+  expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated");
+  expect(snapshotLoads).toBe(0);
 
   expect(() => store.mutate((file) => {
     file.receipts[targetLaunchId]!.error = "rolled back";
@@ -2078,8 +2115,9 @@ test("production-sized SQLite registry admits every ten-lane write beside a conc
   /* A benchmark: the p95s above are the evidence and are not asserted, because
      they measure the runner as much as the store (#1761). What must hold on any
      machine is asserted inside measure(): every lane exits cleanly and the
-     revision advances by exactly the 140 admitted writes. */
-}, 60_000);
+     revision advances by exactly the 140 admitted writes. The limit allows for
+     eleven processes sharing two busy cores. */
+}, 180_000);
 
 test("seat child discovery uses its parent index and bounded payload reads across a large unrelated registry", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-seat-page-"));
