@@ -47,8 +47,10 @@ let accountsAnswer: () => Response = () => Response.json({}, { status: 404 });
 const AGY_MISSING = () => Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
 let agyAnswer: () => Response = AGY_MISSING;
 const agyProbes: string[] = [];
+let yearReads = 0;
 globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   const url = String(input);
+  if (url.endsWith("/api/activity/year")) yearReads++;
   if (url.endsWith("/api/stop-all")) {
     stopPosts.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
     return stopAnswer();
@@ -274,6 +276,14 @@ test("Help and learning opens in place under its own row", async () => {
   expect(host.querySelector("[data-rail-menu-setup-guide]")).toBeNull();
   await click(help);
   expect(help.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelector("[data-rail-menu-year]")).toBeNull();
+  expect(help.textContent).toEndWith("2");
+  act(() => setTeamViewForTests({ mode: "solo" } as Parameters<typeof setTeamViewForTests>[0]));
+  expect(help.textContent).toEndWith("3");
+  const year = host.querySelector("[data-rail-menu-year]")!;
+  expect(year.getAttribute("href")).toBe("/year");
+  expect(year.previousElementSibling?.hasAttribute("data-rail-menu-interface-walk")).toBe(true);
+  expect(yearReads).toBe(0);
   expect(host.querySelector("[data-header-menu-cells]")).not.toBeNull();
   expect(host.querySelector("[data-rail-menu-setup-guide]")!.textContent).toBe(translate("en", "onboarding.menu.guide"));
   expect(host.querySelector("[data-rail-menu-interface-walk]")!.textContent).toBe(translate("en", "onboarding.menu.walk"));
@@ -297,7 +307,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: «Keys» is a section w
   await act(async () => { openSettings("keys"); });
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   const rows = [...document.querySelectorAll("[data-keys-row]")].map((row) => [row.getAttribute("data-keys-row"), row.getAttribute("data-keys-source")]);
-  expect(rows).toEqual([["openrouter", "file"], ["openai", "env"], ["elevenlabs", "missing"], ["soniox", "missing"], ["fishaudio", "missing"], ["telegram", "missing"]]);
+  expect(rows).toEqual([["openrouter", "file"], ["openai", "env"], ["chatgpt-plan", null], ["elevenlabs", "missing"], ["soniox", "missing"], ["fishaudio", "missing"], ["telegram", "missing"]]);
   await click(document.querySelector("[data-keys-open-import]"));
   expect(inWindow("[data-header-menu-page='keys-import'] [data-keys-import-text]")).not.toBeNull();
   expect(inWindow("[data-settings-back]")!.textContent).toBe(`${translate(lang, "keys.title")}·${translate(lang, "keys.import")}`);
@@ -480,6 +490,10 @@ test("on a team install only the owner is offered Stop Delegatus", async () => {
   setTeamViewForTests(view("member"));
   let host = await mount(<HeaderMenuPanel project="atlas" onClose={() => {}} />);
   expect(host.querySelector("[data-rail-menu-stop-all]")).toBeNull();
+  await click(host.querySelector("[data-rail-menu-help]"));
+  expect(host.querySelector("[data-rail-menu-year]")).toBeNull();
+  act(() => setTeamViewForTests(view("owner")));
+  expect(host.querySelector("[data-rail-menu-year]")).not.toBeNull();
   act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
   setTeamViewForTests(view("owner"));
   host = await mount(<HeaderMenuPanel project="atlas" onClose={() => {}} />);
@@ -753,4 +767,21 @@ test("the mapping in Settings runs the one automatic check on an agy with no rec
   expect(inWindow("[data-mapping-accounts]")).toBeNull();
   /* Codex, confirmed signed out, still says so. */
   expect(inWindow("[data-engine-state-dot='codex']")).not.toBeNull();
+});
+
+test("phone overview resolves Help for the owner and leaves for the year without loading the report", async () => {
+  const links: string[] = [];
+  const nav = { leave: (url: string) => links.push(url) } as unknown as MobileNav;
+  await mount(<HeaderMenuSheet title="Board" project={null} nav={nav} board={[]} onClose={() => {}} />);
+  const row = (key: string) => document.querySelector(`[data-mobile2-menu-row='${key}']`);
+  const view = (role: string) => ({ mode: "team", me: { role } }) as Parameters<typeof setTeamViewForTests>[0];
+  act(() => setTeamViewForTests(view("member")));
+  expect(row("help")?.textContent).toEndWith("2");
+  await click(row("help"));
+  expect(row("year")).toBeNull();
+  act(() => setTeamViewForTests(view("owner")));
+  expect(row("year")?.previousElementSibling).toBe(row("interface-walk"));
+  await click(row("year"));
+  expect(links).toEqual(["/year"]);
+  expect(yearReads).toBe(0);
 });
