@@ -1,3 +1,4 @@
+import { publicationChallenge } from "@/lib/pipelines/publicationGrant";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { briefWarningAnswer, briefWarnings } from "@/lib/pipelines/briefWarnings";
 import { assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
@@ -73,7 +74,7 @@ function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor }
 async function workspaceGET(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> },
-): Promise<NextResponse<{ ok: true; pipeline: Pipeline; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
+): Promise<NextResponse<{ ok: true; pipeline: Pipeline; publicationRetryChallenge?: string; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
   const { id } = await ctx.params;
   try {
     let pipeline = getPipeline(id);
@@ -95,7 +96,7 @@ async function workspaceGET(
        whole plan's for add-stage, remove-stage and reorder-stage. */
     assertWorkspaceReadProject(req, pipeline.project);
     const warnings = briefWarnings(pipeline);
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), publicationRetryChallenge: publicationChallenge(pipeline), ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
   } catch (error) {
     if (error instanceof WorkspaceRefusal) throw error;
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
@@ -130,7 +131,7 @@ async function workspacePATCH(
     if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
   }
   try {
-    // publish needs its caller only to accept a head whose commit custody was refused.
+    // A gated retry also requires an authenticated decision maker.
     // An omitted capability proves no operator waiver. Capabilities were
     // authenticated above; a capability-free skip needs direct user authority.
     let skipActor = body.action === "skip-stage" && !req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) && !directOperatorActivityAuthority(req).ok ? null : admission.actor;
@@ -145,8 +146,8 @@ async function workspacePATCH(
     }
     const actor = body.action === "skip-stage" ? skipActor
       : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
-      || body.action === "publish"
       ? admission.actor
+      : body.action === "publish" ? (req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) || directOperatorActivityAuthority(req).ok ? admission.actor : null)
       : undefined;
     const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined);
     if (!result.pipeline) return NextResponse.json({

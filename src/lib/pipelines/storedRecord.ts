@@ -833,10 +833,21 @@ function isPublicationCommand(value: unknown): boolean {
     && typeof command.waitRoot === "string" && command.waitRoot.length > 0;
 }
 
+function isPublicationOrigin(origin: import("./types").PublicationOrigin | undefined): boolean {
+  if (origin === undefined) return true;
+  if (!origin || typeof origin !== "object") return false;
+  if (origin.source === "automatic-recovery") return origin.decisionId === null;
+  return origin.source === "owner-action" && isActor(origin.actor)
+    && typeof origin.decisionId === "string" && !!origin.decisionId
+    && (origin.memberId === undefined || typeof origin.memberId === "string" && !!origin.memberId)
+    && (origin.retry === undefined || Boolean(origin.retry && typeof origin.retry.after === "string"
+      && origin.retry.after && typeof origin.retry.challenge === "string" && /^[0-9a-f]{64}$/.test(origin.retry.challenge)));
+}
+
 function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> {
   if (!value || typeof value !== "object") return false;
   const delivery = value as NonNullable<Pipeline["delivery"]>;
-  if (!isPublicationCommand(delivery.operation?.executor?.command)) return false;
+  if (!isPublicationOrigin(delivery.operation?.origin) || !isPublicationCommand(delivery.operation?.executor?.command)) return false;
   const runLock = delivery.operation?.executor?.runLock;
   if (runLock !== undefined && (!runLock || typeof runLock.path !== "string" || !runLock.path
     || typeof runLock.identity !== "string" || !/^\d+:\d+$/.test(runLock.identity))) return false;
@@ -1080,6 +1091,9 @@ function isPipelineShape(value: unknown): value is Pipeline {
     isCloseCustody(pipeline) &&
     (pipeline.activationCloseRequested === undefined || typeof pipeline.activationCloseRequested === "boolean") &&
     (pipeline.delivery === undefined || (isDelivery(pipeline.delivery) && (!pipeline.delivery.active || pipeline.delivery.ownerId === pipeline.id))) &&
+    (pipeline.publicationRetryGate === undefined || (pipeline.publicationRetryGate !== null
+      && typeof pipeline.publicationRetryGate === "object" && !Array.isArray(pipeline.publicationRetryGate)
+      && (pipeline.publicationRetryGate.after === undefined || typeof pipeline.publicationRetryGate.after === "string" && !!pipeline.publicationRetryGate.after))) &&
     isPublicationRecovery(pipeline.publicationRecovery) &&
     (pipeline.creationRequest === undefined || (typeof pipeline.creationRequest.key === "string" && !!pipeline.creationRequest.key && typeof pipeline.creationRequest.digest === "string")) &&
     (pipeline.refreshOf === undefined || isRefreshOf(pipeline.refreshOf)) &&
@@ -1142,6 +1156,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
       && pipeline.legacyReviewConversions.length <= MAX_LEGACY_REVIEW_CONVERSIONS && pipeline.legacyReviewConversions.every(isLegacyReviewConversion))) &&
     (pipeline.graphEdits === undefined || (Array.isArray(pipeline.graphEdits) && pipeline.graphEdits.length <= MAX_PIPELINE_GRAPH_EDITS && pipeline.graphEdits.every(isGraphEdit))) &&
     (pipeline.publicationAdmission === undefined || (Boolean(pipeline.publicationAdmission && typeof pipeline.publicationAdmission === "object")
+      && isPublicationOrigin(pipeline.publicationAdmission.origin)
       && typeof pipeline.publicationAdmission.id === "string" && /^[0-9a-f]{40}$/i.test(pipeline.publicationAdmission.sha)
       && /^[0-9a-f]{64}$/.test(pipeline.publicationAdmission.fence) && ["pending", "settled"].includes(pipeline.publicationAdmission.state)
       && (pipeline.publicationAdmission.error === undefined || typeof pipeline.publicationAdmission.error === "string"))) &&
