@@ -6,7 +6,9 @@ import type { CloudEnvironmentDependencies } from "@/lib/projects/codexCloudEnvi
 type Row = Record<string, unknown>;
 /** HTTP and WebSocket provider substitute. Only the injected transport can
  * reach it; every HTTP request is remapped to this owned loopback listener. */
-export function stubCloudBackend(options: { create?: boolean; missingConnector?: boolean; pending?: boolean; failedApprovals?: number; operationPhaseFailed?: boolean;
+export function stubCloudBackend(options: { create?: boolean;
+  /** A created configuration already reports its first version ready, before any approval ran. */
+  readyOnCreate?: boolean; missingConnector?: boolean; pending?: boolean; failedApprovals?: number; operationPhaseFailed?: boolean;
   runtimeStatus?: "missing" | "error" | "invalid" | "foreign"; repository?: string; ref?: string;
   setupFiles?: RepositorySetupFiles; installScript?: string; draftInstallScript?: string;
   /** Whole reply frames (`{ error }` or `{ result }`) replacing the default answer. */
@@ -49,7 +51,7 @@ export function stubCloudBackend(options: { create?: boolean; missingConnector?:
         value.name = body.name;
         value.repositories = body.repositories;
         for (const key of ["install_script", "start_skill", "network_policy"]) if (body[key] !== undefined) value[key] = body[key];
-        Object.assign(value, { version_id: "version-one", latest_ready_version_id: null, version_revision: 1 });
+        Object.assign(value, { version_id: "version-one", latest_ready_version_id: options.readyOnCreate ? "version-one" : null, version_revision: 1 });
         return Response.json(value);
       }
       const targetId = url.pathname.split("/")[3] ?? "";

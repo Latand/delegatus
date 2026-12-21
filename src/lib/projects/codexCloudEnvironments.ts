@@ -22,6 +22,10 @@ const id = z.string().regex(/^[A-Za-z0-9_~-]{1,200}$/);
 const instant = z.number().finite().nonnegative();
 const receiptSchema = z.object({ intent: id, configId: id.optional(), draftId: id.optional(), environmentId: id.optional(), operationId: id.optional(),
   scriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** Hash of the generated script whose approval operation Delegatus saw SUCCEED and whose result it read back. */
+  approvedScriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** A ready version carried the generated script without a recorded run; readiness waits for an approval. */
+  approvalRequired: z.boolean().optional(),
   approvalAttempt: z.number().int().nonnegative().optional(), failedOperationId: id.optional(),
   draftRevision: z.number().int().nonnegative().optional(), configurationRevision: z.number().int().nonnegative().optional(),
   createDispatched: z.boolean().optional(), draftDispatched: z.boolean().optional() }).strict();
@@ -301,7 +305,9 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
   let backend: Awaited<ReturnType<typeof openCloudEnvironmentBackend>> | undefined;
   let setupSteps: string[] = [];
   try {
-    if (saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3)) throw new CloudEnvironmentError("setup_deadline_exceeded");
+    if (saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3)) {
+      throw new CloudEnvironmentError(saved.setup.approvalRequired ? "setup_unverified" : "setup_deadline_exceeded");
+    }
     let files: RepositorySetupFiles;
     try { files = await (dependencies?.repositorySetup ?? readRepositorySetup)(repository, ref, guard); }
     catch { guard(); throw new CloudEnvironmentError("repository_setup_unavailable"); }
@@ -323,8 +329,20 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     }
     if (!saved.principal) await checkpoint({ principal: backend.principal });
     const matches = async (config: EnvironmentConfiguration) => config.ref === ref && (await backend!.repository(config.repositoryId)).name === repository;
+    const scriptHash = digest(derived.installScript);
+    // The provider's ready flag only says that a version exists. For a
+    // configuration Delegatus created, the approval operation that ran this
+    // exact script is the only evidence that the setup ran; an explicit
+    // selection or an adopted configuration has only the provider's word.
+    const ownConfiguration = () => !choice.environmentId && saved.setup.createDispatched === true;
+    const evidenced = () => saved.setup.approvedScriptHash === scriptHash
+      // A row written before evidence was recorded: its completed approval operation is the evidence.
+      || !saved.setup.approvalRequired && saved.setup.operationId !== undefined && saved.setup.scriptHash === scriptHash;
+    const recordApproval = () => checkpoint({ setup: { ...saved.setup, approvedScriptHash: scriptHash, approvalRequired: undefined } });
     const ready = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation> => {
-      guard(); await checkpoint({ environmentId: config.id, state: "ready", code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
+      guard();
+      if (ownConfiguration() && !evidenced()) throw new CloudEnvironmentError("setup_unverified");
+      await checkpoint({ environmentId: config.id, state: "ready", code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
         template: templateSchema.parse({ ...(config.installScript ? { installScript: config.installScript } : {}), ...(config.startSkill ? { startSkill: config.startSkill } : {}),
           ...(config.networkPolicy ? { networkPolicy: config.networkPolicy } : {}) }),
         setup: { ...saved.setup, configId: config.id, configurationRevision: config.revision, scriptHash: digest(derived.installScript) } });
@@ -346,11 +364,21 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
           await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0,
             deadlineAt: now() + 10 * 60_000, retries: 0, code: null,
             setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, derived.installScript])), configId: config.id,
-              scriptHash: digest(derived.installScript) } });
+              scriptHash: digest(derived.installScript), ...(saved.setup.createDispatched ? { createDispatched: true } : {}) } });
         }
         return null;
       }
-      return config.ready ? ready(config) : null;
+      if (!config.ready) return null;
+      if (!ownConfiguration() || evidenced()) return ready(config);
+      // A ready version holds the script, yet no approval of it was observed:
+      // run one so the provider executes the setup before readiness is published.
+      if (!saved.setup.operationId) {
+        await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0,
+          deadlineAt: now() + 10 * 60_000, retries: 0, code: null,
+          setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, "verify", derived.installScript])), configId: config.id,
+            scriptHash, createDispatched: true, approvalRequired: true } });
+      }
+      return null;
     };
     if (choice.environmentId) {
       const config = await backend.detail(choice.environmentId);
@@ -458,12 +486,14 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
         const approved = await backend.detail(configId).catch(() => null);
         if (!approved?.ready || approved.installScript !== derived.installScript
           || !await matches(approved).catch(() => false)) throw error;
+        await recordApproval();
         return await ready(approved);
       }
       guard();
       const approved = await backend.detail(configId);
       if (approved.ready && await matches(approved)) {
         if (approved.installScript !== derived.installScript) await checkpoint({ setup: { ...saved.setup, operationId: undefined } });
+        else await recordApproval();
         const result = await consider(approved); if (result) return result;
       }
     }
@@ -488,7 +518,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     await checkpoint({ setup, state: "unavailable", code: safe.code, retries,
       ...(safe.code !== "setup_pin_missing" && safe.code !== "setup_script_missing" ? { setupReason: undefined } : {}),
       ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: `Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}` } : {}),
-      retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
+      retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" || safe.code === "setup_unverified" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
     return { state: "unavailable", reason: setupFailureReason(saved) ?? safe.message };
   } finally { backend?.close(); }
 }

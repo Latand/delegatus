@@ -82,6 +82,28 @@ Explicit environment selections remain authoritative and require their owner
 to supply missing setup. Approval failures retain their existing typed reason
 and never establish readiness.
 
+### What readiness proves
+
+The provider reports a version as ready (`latest_ready_version_id` equals
+`version_id`) without saying that its setup ran: a configuration created with
+an install script can already read ready before any approval. For a
+configuration Delegatus created, readiness therefore needs the receipt to
+record an approval operation that reported `SUCCEEDED` for the exact generated
+script, followed by a read-back that shows that script on a ready version
+(`approvedScriptHash`). A ready version that carries the script without such a
+record starts one approval (`approvalRequired`) and stays unpublished until it
+succeeds. A failed approval keeps `approval_failed`; an approval that never
+finishes within the window ends as `setup_unverified`, which says that the
+pinned toolchain is unproven. Rows written before this record existed count as
+proven when their own completed approval operation produced the current script.
+
+Not observable through the provider interface: the setup log, the filesystem a
+task receives, the user and `PATH` a task runs with, and whether a task starts
+from a container cached before the approved version. An explicit environment
+selection and a configuration Delegatus adopted rather than created carry only
+the provider's own ready flag, because Delegatus cannot run their approval. A
+task-start probe that runs the generated version tests is deferred.
+
 ### Preparation callers
 
 `prepareCloudEnvironment` in `src/lib/projects/codexCloudEnvironments.ts` is the
