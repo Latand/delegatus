@@ -1211,13 +1211,12 @@ export class TelegramBotService {
         const selection = this.selection(chat, caller, key, "canPost", { owner: () => {
           if (signal.aborted || this.storedBotId() !== botId) throw new TelegramBotError("chat_not_allowed", "the sign-in source changed");
         } });
-        const body = plainTelegramText(reply);
-        const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, ...body }, { signal });
+        const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, text: reply }, { signal });
         if (!sent.ok) {
           if (sent.kind !== "network_failed" && sent.kind !== "timed_out") await store.failSendAsync(caller, key, sendFailure(sent).code, []);
           continue;
         }
-        await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? body.text, { ...publication, target: selection.target });
+        await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? reply, { ...publication, target: selection.target });
         await outboundState(store.filename, true, db => {
           db.query("UPDATE sends SET state='sent', message_ids=?, parts=1, sent_at=? WHERE caller_key=? AND client_request_id=?")
             .run(JSON.stringify([sent.result.message_id]), this.deps.now().toISOString(), caller, key);
