@@ -30,6 +30,7 @@ export const WORKSPACE_ROUTES = {
   "/api/accounts/install/[operationId]": "owner",
   "/api/activity": "collection",
   "/api/activity/tokens": "collection",
+  "/api/activity/year": "owner",
   "/api/agent": "owner",
   "/api/agent/snapshot": "owner",
   "/api/artifact": "project",

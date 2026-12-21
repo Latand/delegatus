@@ -29,7 +29,7 @@ export interface McpHttpCaller {
       it verified the bearer, the grant and the member; never by a header. The
       call runs with that member's authority: the owner's is installation-wide,
       another member's is held to their workspaces by `withWorkspaceMcpFence`. */
-  oauthMember?: { memberId: string; grantId: string };
+  oauthMember?: { memberId: string; grantId: string; action?: never } | import("@/lib/oauth/actionAuthority").ActionCaller;
 }
 
 const STORE_KEY = Symbol.for("llv.mcp.httpCaller");
