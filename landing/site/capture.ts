@@ -4,9 +4,9 @@
  *   bun landing/site/build.ts && CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts
  *
  * At 1440×900 and 390×844, in English and Ukrainian: the full page, the first
- * screen, each section, the hero's film as its poster, playing, paused and
- * ended and its chapter list open, the other views of each frame, and the
- * legacy-install joke. PNGs go to
+ * screen, each section (the FAQ with every answer open), the hero's film as
+ * its poster, playing, paused and ended and its chapter list open, the other
+ * views of each frame, and the legacy-install joke. PNGs go to
  * LANDING_RENDER_DIR (default ~/Pictures/delegatus-review/landing/final/),
  * which is never committed. Page errors and the requests each frame left
  * unanswered, keyed by frame, are written beside them in report.json.
@@ -1399,9 +1399,23 @@ for (const lang of ["en", "uk"] as Locale[]) {
     await shoot(page, ".sec-open", `${key}-3-open.png`);
     await shoot(page, ".sec-use", `${key}-3a-use.png`);
     await shoot(page, ".sec-reach", `${key}-4-reach.png`);
-    await page.locator(".sec-faq details").first().evaluate((item) => { (item as HTMLDetailsElement).open = true; });
+    /* Every answer open, each measured from its text so a fractional cut shows. */
+    await page.locator(".sec-faq details").evaluateAll((items) => { for (const item of items) (item as HTMLDetailsElement).open = true; });
+    await settle(page, 300);
+    const faq = await page.locator(".sec-faq details > p").evaluateAll((answers) => answers.map((answer) => {
+      const range = document.createRange();
+      range.selectNodeContents(answer);
+      const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+      const box = answer.getBoundingClientRect();
+      return {
+        key: answer.getAttribute("data-i18n"),
+        overflowX: answer.scrollWidth - answer.clientWidth,
+        overflowY: answer.scrollHeight - answer.clientHeight,
+        cut: rects.some((rect) => rect.left < Math.max(0, box.left) - 0.5 || rect.right > Math.min(document.documentElement.clientWidth, box.right) + 0.5),
+      };
+    }));
     await shoot(page, ".sec-faq", `${key}-5-faq.png`);
-    await page.locator(".sec-faq details").first().evaluate((item) => { (item as HTMLDetailsElement).open = false; });
+    await page.locator(".sec-faq details").evaluateAll((items) => { for (const item of items) (item as HTMLDetailsElement).open = false; });
     await shoot(page, ".start", `${key}-6-install.png`);
     await shoot(page, ".band", `${key}-7-footer.png`);
 
@@ -1473,6 +1487,7 @@ for (const lang of ["en", "uk"] as Locale[]) {
     report[key] = {
       errors,
       unanswered,
+      faq,
       overflowX: await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
     };
     await context.close();
