@@ -1,24 +1,40 @@
 # The Delegatus landing (delegatus.org)
 
 Source for the published landing, reviewed against `main`.
-The hero is a demo that plays by itself: the board drawn in the product's own
-look over invented data, with a pointer that creates the orchestrator, sends
-it a request and watches the board fill (`boardDemo.js`). Every picture of the
-product below it is the product: Delegatus's own interface, bundled for the
-browser and running over invented data, in an iframe the visitor can click
-through.
+The top of the page is the approved round-3 design
+(`docs/design/prototypes/landing-video/round-3/`): a header, the hero with a
+short voiced film behind its poster, the film's seven chapters, «What you can
+leave to Delegatus» and the Board picture. Every picture of the product below
+it is the product: Delegatus's own interface, bundled for the browser and
+running over invented data, in an iframe the visitor can click through. The
+page ends with the install section and the footer. It follows the browser's
+colour scheme; the film, the frames and the install box stay dark in both.
 
 ## Build and open
 
 ```
-bun landing/site/build.ts          # → landing/site/dist/, a static site
-bunx serve landing/site/dist       # any static host serves it the same way
+LANDING_MEDIA_DIR=/path/to/films bun landing/site/build.ts   # → landing/site/dist/
+bun landing/site/build.ts --no-films                         # the same page without the films
+bunx serve landing/site/dist
 ```
+
+The two films (about 17 MB each) stay out of git. `media/film.json` names
+each language's file, its SHA-256, size, length and chapter starts. The build
+reads the files from `LANDING_MEDIA_DIR`, checks size and hash, and copies them
+to `dist/media/film-<lang>.<first 12 hex of the hash>.mp4`. A name that changes
+with the bytes lets the Worker cache them for a year. A missing folder, a
+missing file or a mismatch stops the build with what to do. `--no-films`
+builds without them, for tests and CI: the poster stands with no Watch button
+and the chapter list still reads. The captions come from the committed
+`media/captions-<lang>.vtt` and get the same hashed names; the build writes
+`dist/film-data.js` with each language's film, captions, length, chapter
+starts and the narration of each chapter, read from the captions.
 
 The demo is an ES module that answers the interface's requests inside the
 page, so the site has to be served over HTTP; a `file://` page cannot load it.
 `?lang=uk` or `?lang=en` picks the language; the switch in the header
-remembers the choice, and so does the switch inside the demo.
+remembers the choice, and so does the switch inside the demo. The switch also
+swaps the film, its poster, captions and chapter times.
 
 Renders for review (never committed):
 
@@ -27,41 +43,34 @@ flock /var/tmp/llv-heavy-gate.lock bun landing/site/capture.ts
 ```
 
 It takes 1440×900 and 390×844 in English and Ukrainian: the full page, the
-first screen, each section (the FAQ with its first answer open), the hero's
-demo held at each of its six steps, every tab of every frame, and the legacy
-install. `report.json` beside the PNGs lists page errors, requests
-the demo left unanswered, and sideways overflow. `--scheme=light` renders with
-the browser asking for a light colour scheme; the page and the demo pin dark,
-so the PNGs should match the default run.
+first screen, each section (the FAQ with its first answer open, «What you
+can leave to Delegatus» with and without its comparison), the hero's film as
+its poster, with its chapter list open, playing, paused and ended, every tab
+of every frame, and the legacy install. `report.json` beside the PNGs lists
+page errors, requests the demo left unanswered, and sideways overflow.
+`--scheme=light` renders with the browser asking for a light colour scheme.
 
 ```
-LANDING_RENDER_DIR="$HOME/Projects/delegatus-wt/handoff/<task>/demo" \
-LANDING_BEFORE_DIR=/path/to/an/earlier/dist \
-  flock /var/tmp/llv-heavy-gate.lock bun landing/site/capture.ts --check-demo
+flock /var/tmp/llv-heavy-gate.lock bun landing/site/capture.ts --check-film
 ```
 
-measures the hero's demo. At 1440×900 and 390×844 under a 4× CPU throttle it
-traces one full loop playing in view and reads, from Chrome's frame reporter,
-the frames presented and dropped, and every main-thread task over 50 ms. It
-loads the page cold five times (cache off, same throttle, alternating with the
-build in `LANDING_BEFORE_DIR` when it is set) and reports the median LCP, the
-layout shift, and the bytes and requests that arrive without scrolling. It
-checks that the demo plays only in view, stops on its pause button, in a
-hidden tab, off screen and scrolled on with 40% of it showing, plays with no
-scroll on a 1440×900 and a 1440×780 first screen, keeps its pointer inside the
-stage through the loop, starts on an empty board and leaves nothing flying
-on the finished one, and stands still under reduced motion with every caption
-shown. Unthrottled, it writes a PNG every half second of one loop in both
-languages and a screen recording of the loop at each width. It fails on a long
-task during the loop, on more than 1% dropped frames, or on any of the holds.
-`--no-frames` skips the PNGs and the recordings. Everything goes to
-`LANDING_RENDER_DIR`, outside the tree.
+drives the film at 1440×900 and 390×844 in both languages, served as the
+Worker serves it. It fails unless a cold load and a scroll through the whole
+page request no film (the captions, under 6 KB, do load); a click plays it
+from the start with sound and captions on; a chapter seeks to its start; a
+byte range of the film answers 206; Space on the player pauses and resumes
+it; it goes full screen with captions; it plays again after its end; reduced
+motion starts nothing and moves nothing in the hero; a language switch
+stops it and swaps film, captions and chapter times; and Enter on Watch
+starts it. On a `--no-films` build it checks that the poster stands with no
+player. `film-check.json` lists every request for `/media/` with its range,
+status and bytes.
 
 ```
 CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-prompt
 ```
 
-expands the Claude Code and Codex install prompts in the hero and the footer,
+expands the Claude Code and Codex install prompts in the install section,
 in both languages and widths, and fails unless the whole prompt can be read to
 its last line, with nothing clipped by the prompt's box or a container around it.
 
@@ -81,22 +90,26 @@ position comes back. PNGs go to `/tmp/landing-fullscreen-renders/`.
 
 | file | what it holds |
 | --- | --- |
-| `index.html` | the hero and the seven sections below it (run, full autonomy, learned rules, open, limits, reach, FAQ), the footer band and the install-box template |
-| `styles.css` | the page: type, the product's dark tokens, the frames around the demo |
-| `copy.js` | every visible string of the page and of the hero's demo in English and Ukrainian, and the two install prompts |
-| `boardDemo.js` | the hero's demo: the drawn board and phone screens, its one timeline, and when it plays |
-| `mascot.js` | the mascot's three poses (unchanged from A) |
+| `index.html` | the header, the hero with the film and its chapters, «What you can leave to Delegatus», the Board, the seven sections of live frames (run, full autonomy, learned rules, open, limits, reach, FAQ), the install section, the footer and the install-box template |
+| `styles.css` | the page: type, the light and dark tokens, the film and its poster, the frames around the demo |
+| `copy.js` | every visible string of the page in English and Ukrainian, and the two install prompts. The strings of the approved page are copied verbatim from the round-3 prototype |
+| `film.js` | the hero's film: the poster until a click, then the browser's own player with captions; the chapter list; the language switch |
+| `filmData.ts` | reads the captions for the build: cue times and each chapter's narration |
+| `media/film.json` | each film's name, SHA-256, size, length and chapter starts |
+| `media/captions-*.vtt` | the films' captions |
+| `media/board-*.svg` | the Board section's picture, light and dark in one file |
+| `mascot.js` | the mascot's two poses (unchanged from A) |
 | `main.js` | language, install boxes, the phone's send-the-link action, the legacy giggle, the release line, and the controller of the live frames |
 | `demo/demo.tsx` | the demo: the real `Viewer`, the answers to its requests, the scripted steps, the views |
 | `demo/world.ts` | the invented harbor-api world at each step, in both languages, and beside it the seat tick's autonomy episode, the learned rules and their curator, each task's limit spend and the accounts' limit history |
 | `demo/taskIcons.json` | the lucide drawings of the demo's task icons, written by the build |
-| `build.ts` | bundles the demo, compiles the product stylesheet, assembles `dist/` |
+| `build.ts` | bundles the demo, compiles the product stylesheet, checks and copies the films, assembles `dist/` |
 | `audioAssets.ts` | the cue files the demo's Viewer requests at the site root, copied from `public/audio/cues/` into `dist/audio/cues/`; the build fails when one is missing. The 5 MB music bed is left out: the demo bundle loads a loop-asset module with no asset, so the sound menu omits the loop controls |
 | `capture.ts` | the render driver |
 
 ## The app downloads
 
-The footer band, the page's install section, offers the Mac disk image and the
+The install section at the end of the page offers the Mac disk image and the
 Debian/Ubuntu package beside the prompt. Each button links straight to the
 asset on one GitHub release (`index.html`, `data-download`); the site keeps no
 copy of an installer. The release is pinned, because a link is published only
@@ -110,10 +123,10 @@ each, and only then change the tag and both file names together.
 CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-downloads
 ```
 
-renders the band at 1440, 900 and 390 wide in both languages and colour
+renders the install section at 1440, 900 and 390 wide in both languages and colour
 schemes, and fails unless every button and line reads whole in the page's
 language, links to a release asset, is at least 44 px tall and reaches 4.5:1,
-and the first-open link matches the band's «I still use a terminal» link in
+and the first-open link matches the section's «I still use a terminal» link in
 size, colour, underline and height.
 
 ## Worker configuration and publication
@@ -122,7 +135,16 @@ size, colour, underline and height.
 configuration. It retains the compatibility date, the two custom domains,
 `workers_dev: false` and static 404 handling of the existing deployment.
 Assets come from `landing/site/dist/`. The Worker handles `/api/*` and
-`/stats` (including subpaths) before the `ASSETS` fallback. Wrangler
+`/stats` (including subpaths) before the `ASSETS` fallback.
+
+`/media/*` also runs the Worker first. Workers static assets answer a
+`Range` request with the whole file and no `Accept-Ranges` header
+([Cloudflare docs](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/)),
+and Safari needs byte ranges to play and seek a video. `landing/media.ts`
+fetches the file from `ASSETS` and answers a single range with 206 and
+`Content-Range`, an unsatisfiable one with 416, and everything else with the
+whole file. The hashed names get a one-year immutable cache. `landing/entry.ts`
+wraps `landing/worker.ts` with it, so the event and stats handler is unchanged. Wrangler
 creates the SQLite-backed `STATS` binding through the first migration and
 provides the `STATS_VERSION` deployment identifier. Install and event
 writes and signed-in page reads use the object.
@@ -146,10 +168,11 @@ See [the private stats rollout](../../docs/design/stats-private-login.md#5-rollo
 
 The page uses `navigator.sendBeacon` to POST JSON to `/api/event` on these
 actions. Copy events count button clicks, including attempts where clipboard
-access fails. A demo start counts once per page load, when the hero's demo
-first plays on screen (most of it in view, the tab visible, motion allowed);
-loading an iframe, scrolling past the demo again or pausing it do not count.
-Opening any frame full screen counts once, including the Safari overlay.
+access fails. Opening any frame full screen counts once, including the Safari
+overlay. The page no longer sends `demo_start`: it counted the hero's demo,
+which the film replaced, and starting the film, a chapter or the chapter list
+sends nothing. The Worker still accepts the event and `/stats` still shows
+its history.
 
 | `event` | Required fields besides `event` |
 | --- | --- |
@@ -181,10 +204,9 @@ LANDING_RENDER_DIR="$HOME/Pictures/delegatus-review/site-metrics" \
 
 `--check-events` exercises the real page and handler at both widths and in
 both languages with a local recording binding; it writes no Cloudflare data.
-It checks both install boxes and agents, legacy copies, the demo's start (on
-load where the first screen already shows most of it, otherwise when it is
-scrolled to), full-screen open/close, no events on load or unrelated controls,
-and unavailable analytics.
+It checks the install box and both agents, legacy copies, that the film and
+its chapters send nothing, full-screen open/close, no events on load or
+unrelated controls, and unavailable analytics.
 
 ### Analytics Engine permissions
 
@@ -220,87 +242,18 @@ To create its separate read-only token in the Cloudflare dashboard:
    script within minutes. If Cloudflare requests Analytics Engine activation,
    the operator enables it for the account before the deployer retries.
 
-## How the hero's demo works
+## How the hero's film works
 
-`boardDemo.js` builds the board once, in the product's dark tokens, and every
-part of it copies a product component (the table below names the file of each).
-It lays the stage out at 1280×384 and scales it to the column, so positions are
-read once, in the stage's own pixels. On a computer the stage is the board's
-one header row, the seat's pane docked at the side (its creation draft first,
-then its head, chat and composer) and the four columns Inbox, In progress,
-Waiting and Done, with the calm task cards, the model glyphs on the stage chain
-and the orchestrator's wires. On a phone (360×606) it is the product's own phone
-screens: the bar, the seat row, the column tabs and one column of cards, the dock,
-and the chat as a screen of its own that slides in; a fingertip taps the
-seat row, the dock and the tabs. The desktop stage is that short so the request
-being typed, the steps and their caption all sit on a 1440×900 first screen under
-the headline; on a computer the bird perches on the install box to leave that
-room. A card changes face with its work (Inbox: the head; In progress: the state
-line and the stage chain; Done: the merge), so each face is a card of its own
-and the move between columns is a glide with a cross-fade, never a resize: the
-loop does no layout. The orchestrator's costume avatar is not copied: `build.ts`
-writes `dist/brand/role-orchestrator.svg` from `costumeSvg("orchestrator")`, so
-it follows the product on every build.
-
-When the product's look changes, refresh the hero by walking this table: open the
-product file, compare the drawing, fix `boardDemo.js` and `styles.css`.
-
-| Drawn element | Product file it copies |
-| --- | --- |
-| Header row (name, working count, find, +, Orchestrator, history, ⋯, Needs you) | `src/components/ProjectBar.tsx`, `src/components/kanban/KanbanBoard.tsx` |
-| Seat draft («Create the orchestrator for …», Runs on, the cream button) | `src/components/orchestrator/OrchestratorPanel.tsx`, `RunsOnRow.tsx` |
-| Seat head (costume avatar, dot and word, role tab, chips) | `OrchestratorPanel.tsx`, `IncumbentHeader.tsx`, `src/components/brand/RoleAvatar.tsx` |
-| Chat rows, tool rows, «Worked for», the turn line | `src/components/feed/FeedItem.tsx`, `UserMessageRow.tsx`, `cards/ToolCard.tsx` |
-| Composer (placeholder, mic, send, footer row) | `src/components/ConversationComposer.tsx` |
-| Phone composer (one box, field above the tools row: model chip, attach, dictate, send) | `src/components/ComposerBar.tsx` (`unitTools`) |
-| Phone seat badge and chat state line | `src/components/mobile/MobileOrchestratorSheet.tsx` (`SeatBadge`), `MobileBoard.tsx` (`statePhrase`), `MobileFocusView.tsx` |
-| Columns, strips, empty boxes, counts | `src/components/kanban/KanbanBoard.tsx`, `kanbanLayout.ts`, `kanbanBoard.css` |
-| Calm card (stripe, state line, chain, ended line) | `KanbanCard.tsx`, `CardStateLine.tsx`, `src/components/pipelines/PipelineBlock.tsx` |
-| Model glyphs and their badges | `src/components/kanban/StageGlyph.tsx`, `modelGlyph.css` |
-| Wires (rounded bends, ports, pulse) | `src/components/kanban/orchestratorWires.ts`, `kanbanBoard.css` (`.oa-*`) |
-| Phone bar, seat row, tabs, empty tab, dock | `src/components/mobile/MobileShell.tsx`, `MobileSeatCard.tsx`, `MobileKanban.tsx`, `MobileBoard.tsx` |
-| Phone chat screen | `src/components/mobile/MobileFocusView.tsx` |
-
-Where the hero departs from the product, on purpose:
-
-- The phone's seat row and chat header carry the product's words with a fixed age
-  («finished the turn · 1m», «working»), because the stage runs no clock; the
-  seat row leaves out the context meter and the «now» line, and the chat header
-  leaves out the model chip and the stage count that follow the state word.
-- Inbox and Done stay open while empty, with the product's empty-box words. The
-  product shrinks an empty shelf to a 48 px strip and opens it when a card
-  arrives; animating column widths would lay out during the loop.
-- The seat head's third row (Reports, the tick switch, Rotate, Stop host), the
-  draft's intro paragraph and «Its instructions» row, the column jump strip and
-  the phone's «other tabs» chip are left out: the stage has no room for them, and
-  the hero never draws a stand-in.
-- The tool rows say «Створюю задачу:» in Ukrainian. The product prints them in
-  English in both languages (`src/lib/mcp/presentation.ts`); an English line in
-  the Ukrainian hero would read as a landing defect.
-- The Ukrainian words are the product's own (formal «Створіть»), not the
-  landing's «ти».
-
-The flow is one timeline of 24 s. Every element that moves gets one Web
-Animation of that length, on `transform` and `opacity` only, repeating forever,
-so the compositor plays the whole loop and it has no seam: each track ends on
-its first frame, what moved fades out with the board and comes back unseen.
-The pointer creates the orchestrator, focuses the composer, the request types
-itself and is sent; the orchestrator answers with three tasks, each flies to
-Inbox and lands as a card; two move to In progress, the orchestrator's wires
-draw to them (the board's own idiom: a line down the gutter into a port on the
-card, a pulse when it acts), Build, Review and Verify pass on the first card,
-the PR merges and the card moves to Done, then the finished board holds.
-Under the stage, six chips light and fill with the step that plays and one
-line says what is happening; the next line replaces it at once, so a caption
-shows at every moment. Screen readers get the six steps as a list.
-
-It plays only with most of it on screen and the tab visible, and stops on its
-pause button. Under reduced motion it is built at the finished board, never
-plays, and the rail writes out all six steps. It is built after the first
-paint, inside a box that already has the stage's proportions. Elements a
-layout hides get no animation: an animation on an undrawn element ticks on the
-main thread every frame. `window.DLG.demo` lets the capture driver hold the
-loop at a moment (`seek`) and let it go (`release`).
+`film.js` keeps the poster until a click. The `<video>` has `preload="none"`
+and no `src` until then, so a visit that never plays it fetches none of the
+film; the captions track (a few KB) is attached with `default` and loads with
+the page. Watch, or a chapter, sets the language's film, seeks to the start,
+turns the captions on and plays it with sound; the poster leaves and the
+browser's own controls take over, with captions, full screen and the keyboard.
+The poster is HTML and CSS drawn over the brand's sprite sheet
+(`public/brand/schemes/<lang>/06-orchestrator-map.svg`), so it follows the
+colour scheme and stands alone on a build without films. Opening the chapter
+list pauses the film; a language switch stops it and stands the poster again.
 
 ## How the live frames work
 
@@ -374,16 +327,13 @@ Where these frames depart from a real install, on purpose:
 - **Frames, not captures.** The product in an iframe keeps its own layout,
   styles and language, and it is clickable; the page scales a frame only when
   the column is narrower than the width the product needs.
-- **The hero is drawn, the rest is the product.** The operator asked for a
-  hero that plays one flow by itself, with a visible pointer and no
-  interaction, smooth under a slow CPU (prototype review, 2026-10-09). The
-  real Viewer re-renders the whole board for every step and its bundle is
-  4.3 MB; the drawn board animates on the compositor only and weighs 27 KB.
-  The frames below keep the clickable product.
-- **On a phone** every frame runs the product's phone interface at 390 px,
-  and the hero's demo its own phone layout. The hero leads with sending the
-  page to a computer (the share sheet, or a copied link), since Delegatus runs
-  there; the prompt is the second choice.
+- **The hero is a film, the rest is the product.** The approved round-3
+  page puts a voiced film with chapters in the hero. The frames below keep
+  the clickable product.
+- **On a phone** every frame runs the product's phone interface at 390 px.
+  The install section leads with sending the page to a computer (the share
+  sheet, or a copied link), since Delegatus runs there; the prompt is the
+  second choice.
 - **One message, one row.** The composer keeps its own copy of a sent message
   until the transcript moves 2 s past the delivery, so the demo dates the
   request at the exact moment of the send and the answer at least 2.5 s
@@ -395,8 +345,6 @@ Where these frames depart from a real install, on purpose:
 - **Panels fill the frame.** A pipeline's stages and a conversation opened
   full take the whole frame, and the accounts panel takes the board's place
   beside the rail, so nothing half-covered shows at their edges.
-- **The hero is readable at its size.** The drawn stage is 1280 px wide, so
-  at 1440 it shows at scale 1.0 (the frame it replaced showed at 0.70).
 - **A frame is also a still picture.** Transcripts fade in at their top edge,
   so a pane scrolled to its tail never starts on half a line; a conversation
   opened full wears the plain reader border instead of the builder's amber
@@ -455,7 +403,7 @@ retry without acknowledging readiness, and retry must recover three results
 in the same iframe. Acknowledgements are checked against the rendered DOM.
 `--search-failure-only` isolates the empty-response and retry check.
 
-To check phone swipes, run `CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-swipe=after` after building. It drives touch gestures at DPR 3 at 390×844 and 375×667 in both languages: a vertical swipe in each direction and a diagonal one over the hero's demo, the install prompt, the conversation composer, each demo frame and plain text. It sets up no nested scroll area, so a frame that takes any of the gesture shows. The page must move within 4 px of what it moves over plain text, in the same direction, with no backwards step in a per-frame `scrollY` trace, and no scroll area inside a frame may change its position. It also checks who may touch a frame: `pointer-events` is `none` on every frame at both phone sizes, in a phone turned sideways, and on the touch tablet's handset; `auto` at 1440×900 and in a 600 px mouse window, and on every tablet frame but the handset. A tap on the landing tab under each frame still switches its screen, and the run frame takes touch in full screen only. The check writes `swipe-after.json` to `LANDING_RENDER_DIR`. Use `--check-swipe=before` to record an unchanged or published baseline without asserting it.
+To check phone swipes, run `CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-swipe=after` after building. It drives touch gestures at DPR 3 at 390×844 and 375×667 in both languages: a vertical swipe in each direction and a diagonal one over the hero's film, the install prompt, the conversation composer, each demo frame and plain text. It sets up no nested scroll area, so a frame that takes any of the gesture shows. The page must move within 4 px of what it moves over plain text, in the same direction, with no backwards step in a per-frame `scrollY` trace, and no scroll area inside a frame may change its position. It also checks who may touch a frame: `pointer-events` is `none` on every frame at both phone sizes, in a phone turned sideways, and on the touch tablet's handset; `auto` at 1440×900 and in a 600 px mouse window, and on every tablet frame but the handset. A tap on the landing tab under each frame still switches its screen, and the run frame takes touch in full screen only. The check writes `swipe-after.json` to `LANDING_RENDER_DIR`. Use `--check-swipe=before` to record an unchanged or published baseline without asserting it.
 
 The driver records load, tabs and repeated
 EN/UK switches after visiting the lower sections. Chrome traces record script
