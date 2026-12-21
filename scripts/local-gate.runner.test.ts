@@ -570,7 +570,7 @@ test("runtime and native steps take their tools, slots, projects and build hand-
   const callerEnv: Record<string, string> = { HOME: "/caller/home" };
   const base = "b".repeat(40);
   const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json", base };
-  const flags = (routed: { command: string[] } | undefined) => routed!.command.slice(2, routed!.command.indexOf("--report"));
+  const flags = (routed: { command: string[] } | undefined) => routed!.command.slice(3, routed!.command.indexOf("--report"));
   const tail = (routed: { command: string[] } | undefined) => routed!.command.slice(routed!.command.indexOf("--") + 1);
   const token = "0123456789abcdef";
   // The build gets its production settings and names its own copy for the
@@ -624,7 +624,7 @@ function remoteStep(dir: string, repo: string, step: string, command: string[], 
   const routed = dgRunRoute(step, command, { TMPDIR: dir }, { ...process.env, STUB_DG_CALLS: calls, STUB_DG_MODE: "remote", STUB_REMOTE_BIN: path.join(dir, "remote-bin"),
     STUB_PRIVACY: "pass", DG_RUN_GATE_STORE: store, LLV_VIEWER_CONTROL_URL: undefined },
   { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: path.join(dir, "dg-run"), report, root: repo }, path.join(dir, "entry.ts"), process.execPath, needs)!;
-  const result = spawnSync(routed.command[0]!, [...routed.command.slice(1, 2), "--pauses", "0,0", ...routed.command.slice(2)], { cwd: repo, env: routed.env, encoding: "utf8", timeout: 60_000 });
+  const result = spawnSync(routed.command[0]!, [...routed.command.slice(1, 3), "--pauses", "0,0", ...routed.command.slice(3)], { cwd: repo, env: routed.env, encoding: "utf8", timeout: 60_000 });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, receipt: JSON.parse(readFileSync(report, "utf8")) as { exit?: number; kind?: string; cause?: string } };
 }
 const STUB_NPM = `#!/bin/sh
