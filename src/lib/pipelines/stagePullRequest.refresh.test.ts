@@ -31,6 +31,98 @@ const reviewPrefix = "Operator introduction.  \r\n<!-- delegatus:latest-pipeline
 const reviewSuffix = "<!-- /delegatus:latest-pipeline-result -->\n\n\nProducer notes.  \r\n";
 const reviewBody = (head: string, outcome: string) => `${reviewPrefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${outcome}**\n${reviewSuffix}`;
 
+const ordinarySuffix = "<!-- /delegatus:latest-pipeline-result -->  \r\nAuthor notes.  \r\n";
+const ordinaryBody = (head: string, result: string) =>
+  `${reviewPrefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n${result}\n${ordinarySuffix}`;
+
+async function ordinaryFixFixture() {
+  const f = await fixture(undefined, true);
+  try {
+    const lane = loadPipelines().find(row => row.id === f.id)!;
+    lane.stages.find(stage => stage.id === "review")!.onFail!.maxRounds = 3;
+    savePipelines([lane]);
+    await f.commit();
+    const first = await f.finish();
+    expect(first.cursor?.stageId).toBe("review");
+    f.setBody(ordinaryBody(first.publishedCommit!, "**No findings. Tests skipped.**"));
+    await tickPipelines([], f.h.ports);
+    expect((await f.finish("Internal rejection.", 2, "fail")).cursor?.stageId).toBe("build");
+    await tickPipelines([], f.h.ports);
+    await f.commit();
+    return f;
+  } catch (error) { f.close(); throw error; }
+}
+
+test("two ordinary fixes and verification refresh the same PR, including the same-head verdict", async () => {
+  const f = await ordinaryFixFixture();
+  try {
+    const first = await f.finish("Private fix notes.", 3, "pass", "8 tests passed.");
+    expect(first.cursor?.stageId).toBe("review");
+    expect(f.body()).toBe(ordinaryBody(first.publishedCommit!,
+      "**Awaiting verification. Previous review: 1 finding left (P2: 1).**\n\nFix result: 8 tests passed."));
+    await tickPipelines([], f.h.ports);
+    const rejected = await f.finish("Internal rejection.", 4, "fail", "Checks failed.", [
+      { severity: "P1", text: "Internal finding." }, { severity: "P1", text: "Another finding." },
+    ]);
+    expect(rejected.cursor?.stageId).toBe("build");
+    await tickPipelines([], f.h.ports);
+    await f.commit();
+    f.setLost();
+    const second = await f.finish("More private notes.", 5, "pass", "10 tests passed.");
+    expect(second.cursor?.stageId).toBe("review");
+    expect(second.publishedCommit).not.toBe(first.publishedCommit);
+    expect(f.body()).toBe(ordinaryBody(second.publishedCommit!,
+      "**Awaiting verification. Previous review: 2 findings left (P1: 2).**\n\nFix result: 10 tests passed."));
+    await tickPipelines([], f.h.ports);
+    const verified = await f.finish("Internal review.", 6, "pass", "Typecheck passed.");
+    expect(verified.state, verified.stateDetail ?? undefined).toBe("completed");
+    expect(verified.delivery!.target.pr).toBe(17);
+    expect(f.body()).toBe(ordinaryBody(second.publishedCommit!,
+      "**Review passed with no findings on this head.**\n\nFix result: 10 tests passed.\n\nVerification result: Typecheck passed."));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(3);
+    expect(f.calls.filter(args => args[1] === "create")).toHaveLength(1);
+  } finally { f.close(); }
+}, 30_000);
+
+test("deferred verification retains its own public results when recovery receives the fix producer", async () => {
+  const f = await ordinaryFixFixture();
+  try {
+    f.setBody("Unmarked author notes.  \r\n");
+    const exec = f.h.ports.exec;
+    f.h.ports.exec = async (...input) => input[0] === "gh" && input[1][1] === "view"
+      ? { code: 1, stdout: "", stderr: "unavailable" } : exec(...input);
+    const fixed = await f.finish("Private notes.", 3, "pass", "Tests passed.");
+    expect(fixed.delivery!.pendingPullRequestRefresh?.kind).toBe("fix-review");
+    await tickPipelines([], f.h.ports);
+    const lane = await f.finish("Internal review.", 4, "pass", "Typecheck passed.");
+    expect(lane.state).toBe("completed");
+    expect(lane.delivery!.pendingPullRequestRefresh?.summary).toContain("Typecheck passed.");
+    const producer = lane.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
+    expect(await ensureStagePullRequest(lane, producer, exec, lane.publishedCommit!, undefined,
+      { allowTerminalRefresh: true })).toEqual({ ok: true });
+    expect(lane.delivery!.pendingPullRequestRefresh).toBeUndefined();
+    expect(f.body()).toContain(`Head: \`${lane.publishedCommit}\``);
+    expect(f.body()).toContain("Review passed with no findings on this head.");
+    expect(f.body()).toContain("Fix result: Tests passed.");
+    expect(f.body()).toContain("Verification result: Typecheck passed.");
+    expect(f.body()).not.toContain("Awaiting verification");
+    expect(f.body().endsWith("Unmarked author notes.  \r\n")).toBe(true);
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(1);
+  } finally { f.close(); }
+}, 30_000);
+
+test("ordinary fixes refuse private results before editing the PR", async () => {
+  const f = await ordinaryFixFixture();
+  try {
+    const before = f.body();
+    const lane = await f.finish("Internal notes.", 3, "pass", unsafeSummary);
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.stateDetail).toContain("privacy");
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+    expect(f.body()).toBe(before);
+  } finally { f.close(); }
+}, 30_000);
+
 test("the successor's first review pass replaces the previous head's marked result", async () => {
   const f = await successorReviewFixture(head => reviewBody(head, "Last fix re-checked with 1 findings left (P1: 1)."));
   try {

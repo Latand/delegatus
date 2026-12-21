@@ -35,18 +35,56 @@ function terminalRecheck(pipeline: Pipeline, head: string): PipelineStageAttempt
 
 function recheckResult(attempt: PipelineStageAttempt): string {
   if (attempt.verdict?.status === "pass") return "**Last fix re-checked and passed.**";
+  return `**Last fix re-checked with ${findingCounts(attempt)}.**`;
+}
+
+function findingCounts(attempt: PipelineStageAttempt): string {
   const findings = attempt.verdict?.findings ?? [];
   const counts = ["P0", "P1", "P2", "P3"].map(severity =>
     [severity, findings.filter(finding => new RegExp(`^${severity}\\b`).test(finding)).length] as const);
   const classified = counts.reduce((sum, [, count]) => sum + count, 0);
   const severities = counts.filter(([, count]) => count).map(([severity, count]) => `${severity}: ${count}`);
   if (classified < findings.length) severities.push(`unspecified severity: ${findings.length - classified}`);
-  return `**Last fix re-checked with ${findings.length} findings left${severities.length ? ` (${severities.join(", ")})` : ""}.**`;
+  return `${findings.length} ${findings.length === 1 ? "finding" : "findings"} left${severities.length ? ` (${severities.join(", ")})` : ""}`;
+}
+
+// Follow the exact fail and pass edges. Timestamps can tie, and a different
+// stage may have reviewed a different revision in the same lane.
+function ordinaryFixResult(pipeline: Pipeline, attempt: PipelineStageAttempt, head: string): string | undefined {
+  const source = (target: PipelineStageAttempt) => {
+    const edge = target.activatedBy;
+    return edge && pipeline.runs.find(run => run.stageId === edge.stageId)?.attempts
+      .find(candidate => candidate.n === edge.attempt && !candidate.historical);
+  };
+  if (attempt.historical || attempt.activatedBy?.budgetRecheck) return;
+  const verification = attempt.activatedBy?.edge === "pass" ? attempt : undefined;
+  const fix = verification ? source(verification) : attempt;
+  if (!fix || fix.activatedBy?.edge !== "fail" || isFinalBudgetFix(fix) || fix.effectiveRole.access === "read-only") return;
+  const rejected = source(fix);
+  if (!rejected?.verdict || rejected.verdict.blocked || rejected.verdict.status === "pass") return;
+  const lines = [];
+  if (verification) {
+    if (!isCurrentReview(pipeline, verification) || !verification.verdict || verification.verdict.blocked
+      || (verification.reviewHeadSha ?? verification.reviewedHead ?? verification.report?.provenance.head) !== head) return;
+    lines.push(verification.verdict.status === "pass" && !verification.verdict.findings?.length
+      ? `**${REVIEW_PASSED}**` : `**Verification: ${findingCounts(verification)}.**`);
+  } else {
+    lines.push(`**Awaiting verification. Previous review: ${findingCounts(rejected)}.**`);
+  }
+  for (const [label, stage] of [["Fix", fix], ["Verification", verification]] as const) {
+    const result = stage?.report?.result?.trim();
+    if (result) lines.push(`${label} result: ${publicationSummary(result)}`);
+  }
+  return lines.join("\n\n");
 }
 
 function passedReviewOfHead(pipeline: Pipeline, attempt: PipelineStageAttempt, head: string): boolean {
   if (attempt.historical || attempt.verdict?.status !== "pass" || attempt.verdict.blocked || attempt.verdict.findings?.length
     || (attempt.reviewHeadSha ?? attempt.reviewedHead ?? attempt.report?.provenance.head) !== head) return false;
+  return isCurrentReview(pipeline, attempt);
+}
+
+function isCurrentReview(pipeline: Pipeline, attempt: PipelineStageAttempt): boolean {
   const stage = pipeline.stages.find(candidate => candidate.id === pipeline.cursor?.stageId);
   const role = attempt.effectiveRole.roleId;
   return stage !== undefined && pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1) === attempt
@@ -71,16 +109,17 @@ function replaceStaleReviewResult(body: string, head: string): string | undefine
 function replaceLatestResult(body: string, update: string, legacyReports: string[]): string {
   const start = body.indexOf(RESULT_START);
   const end = start < 0 ? -1 : body.indexOf(RESULT_END, start);
-  if (end >= 0) return body.slice(0, start) + update + body.slice(end + RESULT_END.length + (body.startsWith("\n\n", end + RESULT_END.length) ? 2 : 0));
+  if (end >= 0) return body.slice(0, start) + update + body.slice(end + RESULT_END.length);
+  const prefixUpdate = update + "\n\n";
   // Recover an unmarked block only when its complete persisted report matches.
   const legacy = /## Latest pipeline result\n\nHead: `[0-9a-f]{40}`\n\n\*\*Last fix was not re-reviewed: review budget spent\.\*\*\n\nFix stage report \(supersedes earlier head, checks and review-status statements\):\n\n/.exec(body);
   if (legacy) {
     for (const report of legacyReports) {
       const prefix = legacy[0] + report + "\n\n---\n\n";
-      if (body.startsWith(prefix, legacy.index)) return body.slice(0, legacy.index) + update + body.slice(legacy.index + prefix.length);
+      if (body.startsWith(prefix, legacy.index)) return body.slice(0, legacy.index) + prefixUpdate + body.slice(legacy.index + prefix.length);
     }
   }
-  return update + body;
+  return prefixUpdate + body;
 }
 
 export function stagePullRequestProducer(pipeline: Pipeline, attempt: PipelineStageAttempt): PipelineStageAttempt {
@@ -215,14 +254,19 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
   const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
   const recheck = terminalRecheck(pipeline, acceptedHead);
-  const budgetRefresh = pendingRefresh?.kind !== "review-pass"
+  const ordinary = !recheck && !isFinalBudgetFix(attempt)
+    ? (terminalRefresh ? undefined : ordinaryFixResult(pipeline, attempt, acceptedHead))
+      ?? (pendingRefresh?.kind === "fix-review" ? pendingRefresh.summary : undefined)
+    : undefined;
+  const budgetRefresh = !ordinary && pendingRefresh?.kind !== "review-pass"
     && (isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh));
-  const reviewRefresh = pendingRefresh?.kind === "review-pass" || (!budgetRefresh && passedReviewOfHead(pipeline, attempt, acceptedHead));
-  const refresh = budgetRefresh || reviewRefresh;
-  // Summary/output are internal reports. Deferred refreshes also derive the
-  // public result from the durable producer, including records from old controllers.
+  const reviewRefresh = !ordinary && (pendingRefresh?.kind === "review-pass" || (!budgetRefresh && passedReviewOfHead(pipeline, attempt, acceptedHead)));
+  const resultRefresh = budgetRefresh || Boolean(ordinary);
+  const refresh = resultRefresh || reviewRefresh;
+  // Older deferred records may contain internal reports. Only fix-review
+  // stores the rendered public result for a later same-head verification.
   const publicResult = (producer = stagePullRequestProducer(pipeline, attempt)) =>
-    recheck ? recheckResult(recheck) : producer.report?.result?.trim() || "Fix stage passed.";
+    ordinary ?? (recheck ? recheckResult(recheck) : producer.report?.result?.trim() || "Fix stage passed.");
   // Only this attempt's accepted publication can explain a temporarily stale
   // PR head. Other settlements skip backoff and need fresh Git proof below.
   const operation = delivery.operation;
@@ -384,7 +428,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         const summary = reviewRefresh ? REVIEW_PASSED : publicResult();
         if (summary.length > 60 * 1024) return refused("body", "size", "size");
         delivery.pendingPullRequestRefresh = { epoch: delivery.epoch, sha: acceptedHead, number,
-          summary, ...(reviewRefresh ? { kind: "review-pass" } : {}) };
+          summary, ...(reviewRefresh ? { kind: "review-pass" } : ordinary ? { kind: "fix-review" } : {}) };
       }
       attempt.error = found.retryHead
         ? "publication verified by Git; the pull request head is an older ancestor; forge confirmation deferred"
@@ -415,25 +459,25 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     let number = found.number;
     if (number !== null && attempt.pullRequestInspection) attempt.error = attempt.pullRequestInspection.detail;
     const incomplete = refresh && number !== null && (found.body === undefined || found.title === undefined);
-    if (pendingRefresh && incomplete) return { ok: false, error: "the deferred pull request body refresh needs a complete PR body and title read" };
+    if ((pendingRefresh || ordinary) && incomplete) return { ok: false, error: "the deferred pull request body refresh needs a complete PR body and title read" };
     const reviewBody = reviewRefresh && found.body !== undefined ? replaceStaleReviewResult(found.body, acceptedHead) : undefined;
-    const writeRefresh = budgetRefresh || reviewBody !== undefined;
+    const writeRefresh = resultRefresh || reviewBody !== undefined;
     if (number === null || writeRefresh) {
       const producer = stagePullRequestProducer(pipeline, attempt);
       const rawSummary = producer.report?.summary?.trim() || producer.output?.trim() || "";
       const rawResult = publicResult(producer);
-      const summary = reviewBody !== undefined ? REVIEW_PASSED : budgetRefresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
+      const summary = reviewBody !== undefined ? REVIEW_PASSED : resultRefresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
       const result = publicationSummary(rawResult);
       const update = `${RESULT_START}\n## Latest pipeline result\n\nHead: \`${acceptedHead}\`\n\n`
-        + (recheck ? result : `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${result}`)
-        + `\n${RESULT_END}\n\n`;
+        + (ordinary ?? (recheck ? result : `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${result}`))
+        + `\n${RESULT_END}`;
       // Preserve the producer's description and attribution footer byte for
       // byte. Comparing the whole body also recovers a lost edit acknowledgement.
       const legacyReports = pipeline.runs.flatMap(run => run.attempts).filter(isFinalBudgetFix)
         .map(a => a.report?.summary?.trim() || a.output?.trim() || "");
       if (pendingRefresh) legacyReports.push(pendingRefresh.summary);
       // Older publication code could normalize the report before writing it.
-      const body = reviewBody ?? (budgetRefresh ? replaceLatestResult(found.body ?? "", update,
+      const body = reviewBody ?? (resultRefresh ? replaceLatestResult(found.body ?? "", update,
         legacyReports.flatMap(report => [report, publicationSummary(report)])) : publicationSummary(summary));
       const alreadyUpdated = writeRefresh && number !== null && found.body === body;
       const title = found.title ?? publicationTitle(pipeline.task, summary, pipeline.prTitle);
@@ -518,9 +562,9 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         pipeline.worktreeDir, engineForgeWriteEnv(), { timeoutMs: 60_000 });
         // A timeout/status is no proof of whether a write landed. Read the
         // branch and, for a refresh, the body before accepting or retrying.
-        const recovered = await findWithGitEvidence(reviewBody !== undefined ? number ?? undefined : undefined);
+        const recovered = await findWithGitEvidence(reviewBody !== undefined || ordinary ? number ?? undefined : undefined);
         if (!recovered.ok) return { ok: false, error: recovered.error };
-        if (recovered.gitEvidence && (!writeRefresh || reviewRefresh)) {
+        if (recovered.gitEvidence && (!writeRefresh || reviewRefresh || ordinary)) {
           if (recovered.number !== null) delivery.target.pr = recovered.number;
           else if (pipeline.cursor?.stageId && attempt.n > 0) {
             const pending = delivery.pendingFirstPullRequest;
