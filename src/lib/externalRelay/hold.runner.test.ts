@@ -7,7 +7,7 @@ import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain, releaseDrain } from "@/lib/selfUpdate/drain";
-import { runClaimedRequest, runningCount, advertisedSlots } from "./runner";
+import { runClaimedRequest, runningCount, advertisedSlots, UPDATE_BUSY_DETAIL } from "./runner";
 import { reserveRun, dropRun, readRunLedger, externalRelayFile, updateRelayStore, type PairedRelay } from "./store";
 import { reserveChainConversation, releaseConversation } from "./conversations";
 import { capacityWaiters, declineHeldRelayRequests } from "./hold";
@@ -121,7 +121,7 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
       if (release) clear();
       const result = await pending;
       if (release) expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done" } });
-      else { expect(result).toMatchObject({ outcome: "declined", reason: "busy", detail: cause === "chat" ? "chat busy" : null });
+      else { expect(result).toMatchObject({ outcome: "declined", reason: "busy", detail: cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null });
         expect(performance.now() - start).toBeGreaterThanOrEqual(3900); expect(performance.now() - start).toBeLessThan(5000); }
       expect(completions).toHaveLength(1);
       expect(readRunLedger().runs.length).toBeLessThanOrEqual(relay.targets[0]!.concurrency);
