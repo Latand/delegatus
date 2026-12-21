@@ -1,3 +1,4 @@
+import { fsyncPath } from "./durableJson";
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { operatorDecisionSchema, operatorDecisionSchemaNames } from "@/lib/decisions/schema";
@@ -975,6 +976,63 @@ function backfillRuleSnapshotHashes(db: Database): void {
   }
 }
 
+const pipelineMigrations = new Map([["pipelines", "pipelines-json-v1"], ["pipelines_archive", "pipelines-archive-json-v1"]]);
+
+/** Existing rows are authoritative even when this release needs to upgrade them. */
+function pipelineFormat(db: Database): number | null {
+  const markers = db.query<{ collection: string; schema_version: number; migration_id: string }, []>(
+    "SELECT collection,schema_version,migration_id FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') ORDER BY collection",
+  ).all();
+  if (!markers.length) return null;
+  if (markers.length !== 2) throw new Error("pipeline format upgrade requires both retained collections");
+  const version = markers[0]!.schema_version;
+  if (markers[1]!.schema_version !== version) throw new Error("pipeline format upgrade refuses mixed collection versions");
+  if (version !== 5 && version !== 6) throw new Error(`unsupported pipelines SQLite schema: ${version}`);
+  if (markers.some(marker => marker.migration_id !== pipelineMigrations.get(marker.collection))) {
+    throw new Error("unsupported pipelines SQLite migration: unknown migration identity");
+  }
+  return version;
+}
+
+export function hasRetainedPipelineState(filename: string): boolean {
+  if (!fs.existsSync(filename)) return false;
+  const db = sharedStateReadonlyDatabase(filename);
+  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_collections'").get()
+    && pipelineFormat(db) !== null;
+}
+
+/** VACUUM reads a consistent snapshot including committed WAL pages. Keep the
+ * first verified copy through retries, including a failed marker transaction. */
+function backupFormatFive(filename: string): void {
+  const target = filename + ".pre-format-six";
+  const temporary = target + "." + crypto.randomUUID();
+  const existing = fs.existsSync(target);
+  if (existing && !fs.lstatSync(target).isFile()) throw new Error("invalid pipeline format five backup");
+  const copy = existing ? target : temporary;
+  const directory = path.dirname(filename);
+  assertSqliteInitializationAuthority(filename);
+  assertStateStartupMutation(directory, "pipeline format six backup");
+  try {
+    if (!existing) {
+      fs.closeSync(fs.openSync(temporary, "wx", 0o600));
+      const source = connectRawReadonlyDatabase(filename);
+      try { source.query("VACUUM INTO ?").run(temporary); } finally { source.close(); }
+    }
+    const backup = connectRawReadonlyDatabase(copy);
+    try {
+      if (backup.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok"
+        || pipelineFormat(backup) !== 5) throw new Error("invalid pipeline format five backup");
+    } finally { backup.close(); }
+    fsyncPath(copy);
+    assertSqliteInitializationAuthority(filename);
+    if (!existing) fs.linkSync(temporary, target);
+    fsyncPath(directory);
+    assertSqliteInitializationAuthority(filename);
+  } finally {
+    if (!existing) fs.rmSync(temporary, { force: true });
+  }
+}
+
 function openRawDatabase(filename: string): Database {
   const db = connectRawDatabase(filename);
   try {
@@ -984,10 +1042,10 @@ function openRawDatabase(filename: string): Database {
         // Missing schema still follows the fenced initialization path below.
         const objects = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')").all();
         const names = new Set(objects.map(row => row.name));
+        const format = names.has("state_collections") ? pipelineFormat(db) : null;
         const indexDefinition = db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type='index' AND name=?");
         const outdatedTaskList = Object.values(taskListIndex).filter(name => !taskListIndexCurrent(name, indexDefinition.get(name)?.sql));
-        if (names.has("state_collections") && !names.has("pipeline_request_receipts")
-          && db.query("SELECT 1 FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') AND schema_version = 6 LIMIT 1").get()) {
+        if (format === 6 && !names.has("pipeline_request_receipts")) {
           throw new Error("pipeline format six receipt index is missing; repair required");
         }
         if ([...stateSchemaNames,
@@ -1013,9 +1071,11 @@ function openRawDatabase(filename: string): Database {
         // repaired by the release that currently owns SQLite writes.
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema");
+        if (format === 5) backupFormatFive(filename);
         db.exec("PRAGMA journal_mode = WAL");
         db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         db.exec("BEGIN IMMEDIATE");
+        if (names.has("state_collections") && pipelineFormat(db) !== format) throw new Error("pipeline format changed during schema installation");
         db.exec("DROP INDEX IF EXISTS state_rows_interruption_recipient_v2");
         db.exec("DROP INDEX IF EXISTS legatus_capacity_queue");
         if (names.has("state_rows")) installTaskTimes(db);
@@ -1193,9 +1253,8 @@ function insertSeed<T>(db: Database, seed: StateCollectionSeed<T>): void {
  * remains authoritative; legacy mirrors and retained row bytes are never read
  * as replacement input. The caller already owns the SQLite writer transaction. */
 function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: readonly StateCollectionSeed<unknown>[]): void {
-  const expected = new Map([["pipelines", "pipelines-json-v1"], ["pipelines_archive", "pipelines-archive-json-v1"]]);
-  const declarations = seeds.filter(seed => expected.has(seed.collection));
-  if (declarations.length !== 2 || [...expected].some(([collection, migration]) =>
+  const declarations = seeds.filter(seed => pipelineMigrations.has(seed.collection));
+  if (declarations.length !== 2 || [...pipelineMigrations].some(([collection, migration]) =>
     !declarations.some(seed => seed.collection === collection && seed.schemaVersion === 6 && seed.migrationId === migration))) return;
   const statements: Array<{ finalize(): void }> = [];
   const prepare = <Row = unknown, Bindings extends SQLQueryBindings[] = SQLQueryBindings[]>(sql: string) => {
@@ -1204,15 +1263,7 @@ function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: 
     return statement;
   };
   try {
-    const markers = prepare<{ collection: string; schema_version: number; migration_id: string }, []>(
-      "SELECT collection,schema_version,migration_id FROM state_collections WHERE collection IN ('pipelines','pipelines_archive')",
-    ).all();
-    if (!markers.some(marker => marker.schema_version === 5)) return;
-    if (markers.length !== 2) throw new Error("pipeline format upgrade requires both retained collections");
-    if (markers.some(marker => marker.schema_version !== 5)) throw new Error("pipeline format upgrade refuses mixed collection versions");
-    if (markers.some(marker => marker.migration_id !== expected.get(marker.collection))) {
-      throw new Error("pipeline format upgrade refuses an unknown migration identity");
-    }
+    if (pipelineFormat(db) !== 5) return;
     const directory = path.dirname(filename);
     assertSqliteInitializationAuthority(filename);
     assertStateStartupMutation(directory, "pipeline format six migration");
@@ -1222,6 +1273,7 @@ function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: 
     if (leases.some(lease => stateLeaseOwnerAlive({ pid: lease.owner_pid, startIdentity: lease.owner_start_identity }))) {
       throw new FileTransactionBusyError("pipeline format upgrade is waiting for a collection writer");
     }
+    backupFormatFive(filename);
     const names = ["pipeline_request_receipts", "pipeline_request_receipt_key", "pipeline_request_receipt_insert",
       "pipeline_request_receipt_update", "pipeline_request_receipt_delete", "pipeline_adopted_creation_request",
       "pipeline_integration_format", "pipeline_repository_resolver_capacity"];
@@ -1282,8 +1334,11 @@ export function initializeStateCollections(
     }
     withImmediateTransaction(db, "state migration is busy", () => {
       assertSqliteInitializationAuthority(filename, allowFencedExisting);
-      if (!options.reimportExisting) upgradePipelineCollectionsToSix(db, filename, seeds);
-      if (options.reimportExisting && !collectionMarkersMatch(db, seeds)) {
+      // A promotion decision can predate another writer's committed import.
+      // Keep every existing hot collection and seed only the missing ones.
+      const hotImport = seeds.some(seed => pipelineMigrations.has(seed.collection));
+      upgradePipelineCollectionsToSix(db, filename, seeds);
+      if (options.reimportExisting && !hotImport && !collectionMarkersMatch(db, seeds)) {
         const removeLease = db.query("DELETE FROM state_leases WHERE collection = ?");
         const removeCollection = db.query("DELETE FROM state_collections WHERE collection = ?");
         for (const seed of seeds) {
@@ -4611,7 +4666,16 @@ export class SqliteStateCollection<T> {
     return true;
   }
 
+  private assertWriterSchema(db: Database): void {
+    if (!pipelineMigrations.has(this.options.collection)) return;
+    const version = pipelineFormat(db);
+    if (version === null || !acceptsCollectionSchema(version, this.options)) {
+      throw new Error(`unsupported ${this.options.collection} SQLite schema: ${version}`);
+    }
+  }
+
   private assertLease(db: Database, ownerToken: string): void {
+    this.assertWriterSchema(db);
     const lease = db.query<Pick<LeaseRow, "owner_token">, [string]>(
       "SELECT owner_token FROM state_leases WHERE collection = ?",
     ).get(this.options.collection);
@@ -4638,6 +4702,7 @@ export class SqliteStateCollection<T> {
     assertOperationLease();
     try {
       db.exec("BEGIN IMMEDIATE");
+      this.assertWriterSchema(db);
       const held = db.query<LeaseRow, [string]>(`
         SELECT owner_token, owner_pid, owner_start_identity, acquired_at
         FROM state_leases WHERE collection = ?

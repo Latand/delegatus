@@ -1,8 +1,8 @@
 import { statePath } from "@/lib/configDir";
-import { flowStateCollectionSeed, planFlowStateMigration } from "@/lib/flows/store";
-import { pipelineStateCollectionSeeds, planPipelineStateMigration } from "@/lib/pipelines/store";
-import { stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
-import { planWorkflowStateMigration, workflowStateCollectionSeed } from "@/lib/workflows/store";
+import { planFlowStateMigration } from "@/lib/flows/store";
+import { planPipelineStateMigration } from "@/lib/pipelines/store";
+import { hasRetainedPipelineState } from "@/lib/state/sqliteStateStore";
+import { planWorkflowStateMigration } from "@/lib/workflows/store";
 
 export interface HotStateMigrationPlan {
   flows: { records: number; keys: string[] };
@@ -22,13 +22,10 @@ function validateMigrationPlan(collection: string, plan: CollectionMigrationPlan
   return plan;
 }
 
-/** A complete marker set is the durable, idempotent migration guard. */
+/** A retained pair already owns its rows. Startup initializes missing peers
+ * independently and upgrades the pair in place under the writer fence. */
 export function hotStateMigrationApplied(): boolean {
-  return stateCollectionsInitialized(statePath("state.sqlite"), [
-    flowStateCollectionSeed(),
-    ...pipelineStateCollectionSeeds(),
-    workflowStateCollectionSeed(),
-  ]);
+  return hasRetainedPipelineState(statePath("state.sqlite"));
 }
 
 /** Parse and normalize every legacy source without opening the SQLite database. */

@@ -40,3 +40,26 @@ database and retries the original reservation in a fresh process. For rollback
 after format-six writes, use the verified compatibility reader or a newer
 release that understands those records. A format-five-only release cannot
 safely resume them.
+
+## Offline restore before format six
+
+Before schema repair or the joint upgrade of an existing format-five pair,
+the startup owner saves a consistent SQLite snapshot including committed WAL
+pages in `state.sqlite.pre-format-six` beside the database. It checks integrity
+and both collection markers and flushes the file and directory. A failed
+backup stops the upgrade. A retry verifies and keeps the original snapshot.
+
+For an offline restore, fence all writers, stop the services and preserve
+the current database with its WAL and SHM files. Reconcile any work accepted
+since the snapshot before replacing state. Copy the snapshot to a clean
+directory as `state.sqlite`, check that `PRAGMA integrity_check` returns
+`ok` and that the following query returns both collections at version five.
+
+```sql
+SELECT collection, schema_version FROM state_collections
+WHERE collection IN ('pipelines', 'pipelines_archive');
+```
+
+Install the verified copy without the newer database's sidecars, retain the
+original backup and start a compatible release. Use the compatibility reader
+on the current database if newer accepted writes still need reconciliation.

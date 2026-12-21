@@ -1068,7 +1068,12 @@ async function readMergeReadiness(repository: string, prNumber: number, run: Git
   return { view: { ...view, checks: rollupChecksWithIdentity(entries) }, baseTip };
 }
 
-async function verifyMergePolicy(merge: PipelineMerge, expected: PullRequestView, policy: RequiredPolicy, ports: AutoMergePorts): Promise<MergePolicyRefusal | undefined> {
+async function verifyLandingBase(repository: string, branch: string, proven: string, ports: AutoMergePorts, observed?: string): Promise<MergePolicyRefusal | undefined> {
+  const tip = observed ?? (await ports.run(["api", `repos/${repository}/branches/${encodeURIComponent(branch)}`, "--jq", ".commit.sha"])).trim();
+  if (tip !== proven) return { reason: "base changed before landing; integration must run again", retry: true };
+}
+
+async function verifyMergePolicy(merge: PipelineMerge, expected: PullRequestView, policy: RequiredPolicy, ports: AutoMergePorts, provenBase: string | null): Promise<MergePolicyRefusal | undefined> {
   const { repository, prNumber } = merge;
   if (prNumber === null) return { reason: MERGE_REASONS.noPr, retry: false };
   const verified = await requiredPolicy(repository, expected.baseRefName, ports, policy);
@@ -1091,6 +1096,7 @@ async function verifyMergePolicy(merge: PipelineMerge, expected: PullRequestView
   if (decision.kind === "block" || decision.kind === "wait") return decision.reason
     ? { reason: `${changedReadiness.reason}: ${decision.reason}`, retry: true } : changedReadiness;
   if (decision.kind !== "merge") return changedReadiness;
+  if (provenBase) return verifyLandingBase(repository, current.baseRefName, provenBase, ports, snapshot?.baseTip);
   return undefined;
 }
 
@@ -1194,7 +1200,10 @@ async function admitUpdateHead(merge: PipelineMerge, head: string, ports: AutoMe
   const raw = await ports.run(["api", `repos/${merge.repository}/commits/${head}`, "--jq", "{parents: [.parents[].sha], committer: .committer.login}"]);
   const commit = JSON.parse(raw) as { parents?: unknown; committer?: unknown };
   const parents = Array.isArray(commit.parents) ? commit.parents : [];
-  if (parents.length !== 2 || parents[0] !== merge.chain.at(-1) || commit.committer !== "web-flow") return false;
+  if (parents.length !== 2 || parents[0] !== merge.chain.at(-1) || commit.committer !== "web-flow"
+    || typeof parents[1] !== "string" || !/^[a-f0-9]{40}$/i.test(parents[1])) return false;
+  outstanding.commit = head;
+  outstanding.base = parents[1];
   merge.chain = [...merge.chain, head];
   outstanding.head = head;
   return true;
@@ -1699,10 +1708,16 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     let preparedHead: string | null = null;
     const viewHead = view.headRefOid;
     const blockedReason = decision.kind === "block" ? decision.reason : null;
+    const landedUpdate = merge.updates.findLast(update => update.head === viewHead);
+    if (ports.startIntegration && view.state === "OPEN" && landedUpdate && read.merge?.integration?.reviewedHead !== viewHead
+      && (landedUpdate.commit !== viewHead || !landedUpdate.base)) {
+      await commit(ports, read, live => block(live, "Legacy base update requires reconciliation before integration review", now));
+      return;
+    }
     const mechanical = ports.startIntegration && view.state === "OPEN"
       && read.merge?.integration?.reviewedHead !== viewHead
       && (blockedReason === null || view.checks.some(check => check.verdict === "red" && blockedReason === checkFailedReason(check.name)))
-      ? merge.updates.findLast(update => update.commit === viewHead && update.head === viewHead) : undefined;
+      ? landedUpdate : undefined;
     if (ports.startIntegration && view.state === "OPEN" && (decision.kind !== "block" || mechanical)
       || unknownBaseProbe) {
       const baseBranch = await refreshBaseBranch(read, view.baseRefName, ports);
@@ -1712,7 +1727,9 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       // Soft branch protection can report CLEAN on an outdated base. The old
       // feature diff and mocked checks convey no review of new base contracts.
       if (ancestor !== base) decision = { kind: "refresh" };
-      else if (mechanical?.base === base) {
+      else if (mechanical && mechanical.base !== base) {
+        decision = { kind: "block", reason: "Base update does not match the current integration base" };
+      } else if (mechanical) {
         preparedHead = view.headRefOid;
         decision = { kind: "refresh" };
       }
@@ -1954,10 +1971,12 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     await commit(ports, read, live => { bookkeeping(live); block(live, reason, now); });
     return;
   }
+  let provenBase: string | null = null;
   if (ports.startIntegration) {
     try {
       const latestBase = (await ports.run(["api", `repos/${merge.repository}/branches/${encodeURIComponent(view.baseRefName)}`, "--jq", ".commit.sha"])).trim();
       const ancestor = (await ports.run(["api", `repos/${merge.repository}/compare/${latestBase}...${view.headRefOid}`, "--jq", ".merge_base_commit.sha"])).trim();
+      provenBase = latestBase;
       if (!/^[a-f0-9]{40}$/i.test(latestBase) || ancestor !== latestBase) {
         await commit(ports, read, live => { live.state = "checking"; live.reason = "base changed before landing; integration must run again"; live.nextReadAt = iso(now + MERGE_POLL_MS); });
         return;
@@ -2050,7 +2069,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       args.push("--match-head-commit", view.headRefOid);
       try {
         if (retry) view.reviews = await readReviews(merge.repository, merge.prNumber, ports.run);
-        remoteRefusal = await verifyMergePolicy(merge, view, policy, ports);
+        remoteRefusal = await verifyMergePolicy(merge, view, policy, ports, provenBase);
       } catch (error) {
         remoteReadFailure = { error };
         throw error;
@@ -2060,6 +2079,16 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       if (retry) {
         if (!await reserve()) return;
         beforeDispatch();
+        if (provenBase) {
+          try {
+            remoteRefusal = await verifyLandingBase(merge.repository, view.baseRefName, provenBase, ports);
+          } catch (error) {
+            remoteReadFailure = { error };
+            throw error;
+          }
+          if (remoteRefusal) throw new Error(remoteRefusal.reason);
+          beforeDispatch();
+        }
       }
       try {
         if (prepared) await prepared(args, markDispatch);

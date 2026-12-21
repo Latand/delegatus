@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { buildPipeline, loadPipelines, loadArchivedPipelines, pipelineDeliveryLookup, pipelineStateCollectionSeeds } from "./store";
 
@@ -114,6 +114,7 @@ test("a fault during the joint marker update rolls back backfill and both marker
   const before = snapshot(root);
   expect(loadPipelines).toThrow("fixture marker fault");
   expect(snapshot(root)).toEqual(before);
+  const original = fs.readFileSync(filename + ".pre-format-six");
   const repair = new Database(filename);
   try { repair.exec("DROP TRIGGER reject_archive_format"); } finally { repair.close(); }
   expect(loadPipelines().map(p => p.id)).toEqual(["active"]);
@@ -121,6 +122,11 @@ test("a fault during the joint marker update rolls back backfill and both marker
   expect(pipelineDeliveryLookup({ requestKey: "adopted-active" })?.id).toBe("active");
   expect(snapshot(root).rows).toEqual(before.rows);
   expect(snapshot(root).metadata).toEqual(before.metadata);
+  expect(fs.readFileSync(filename + ".pre-format-six")).toEqual(original);
+  const restored = path.join(root, "restore");
+  fs.mkdirSync(restored);
+  fs.copyFileSync(filename + ".pre-format-six", path.join(restored, "state.sqlite"));
+  expect(snapshot(restored)).toEqual(before);
 }));
 
 test.each(["non-owner", "after-marks"] as const)("format upgrade retains all evidence when startup authority is lost: %s", async mode => isolated(root => {
@@ -182,5 +188,53 @@ test.skipIf(process.platform !== "linux")("a proven reused PID lease stays byte-
   expect(loadPipelines().map(p => p.id)).toEqual(["active"]);
   const after = snapshot(root);
   expect(after.markers.every(marker => marker.schema_version === 6)).toBe(true);
+  expect({ ...after, markers: before.markers }).toEqual(before);
+}));
+
+test.each(["backup", "future"])("refuses %s before installing missing schema through another collection", async mode => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  const db = new Database(filename);
+  try {
+    db.exec("DROP INDEX pipeline_repository_resolver_capacity");
+    if (mode === "future") db.exec("UPDATE state_collections SET schema_version=7");
+    else fs.mkdirSync(filename + ".pre-format-six");
+    const schema = () => db.query("SELECT name,sql FROM sqlite_master ORDER BY name").all();
+    const before = snapshot(root), objects = schema();
+    expect(() => initializeStateCollections(filename, [{ collection: "other", schemaVersion: 1,
+      migrationId: "other", key: String, loadRecords: () => [] }])).toThrow(mode === "future" ? /unsupported pipelines/ : /invalid pipeline format five backup/);
+    expect(schema()).toEqual(objects);
+    expect(snapshot(root)).toEqual(before);
+  } finally { db.close(); }
+}));
+
+test("a strict five writer held across a child upgrade cannot erase the new receipt", async () => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  const strict = () => new SqliteStateCollection<{ id: string }>(filename, {
+    collection: "pipelines", schemaVersion: 5, busyMessage: "busy", key: row => row.id,
+    decode: value => value as { id: string }, clone: row => structuredClone(row),
+  });
+  const held = strict(), stale = held.snapshot();
+  const result = spawnSync(process.execPath, ["-e", `
+    import { loadPipelines, savePipelines } from "./src/lib/pipelines/store.ts";
+    const rows = loadPipelines();
+    rows[0].adoptedCreationRequests.push({ key: "after-cutover", digest: "new" });
+    savePipelines(rows);
+  `], { env: process.env, encoding: "utf8", timeout: 20000 });
+  expect(result.status, result.stderr).toBe(0);
+  const after = snapshot(root);
+  expect(after.receipts).toContainEqual(expect.objectContaining({ request_key: "after-cutover" }));
+  expect(strict).toThrow("unsupported pipelines SQLite schema: 6");
+  expect(() => held.replaceSync(stale)).toThrow("unsupported pipelines SQLite schema: 6");
+  expect(snapshot(root)).toEqual(after);
+}));
+
+test("a stale reimport decision still upgrades retained rows in place", async () => isolated(root => {
+  oldState(root);
+  const before = snapshot(root);
+  initializeStateCollections(path.join(root, "state.sqlite"), pipelineStateCollectionSeeds(), { reimportExisting: true });
+  const after = snapshot(root);
+  expect(after.markers.map(marker => marker.schema_version)).toEqual([6, 6]);
   expect({ ...after, markers: before.markers }).toEqual(before);
 }));

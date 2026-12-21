@@ -774,6 +774,63 @@ test("complete durable markers let a later cutover bypass damaged JSON mirrors",
   }
 });
 
+test.each(["missing", "stale"])("promotion upgrades all retained collections with %s mirrors", async mode => {
+  const previous = process.env.LLV_STATE_DIR;
+  const previousPort = process.env.PORT;
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-hot-state-marker-guard-"));
+  const revision = "f".repeat(40);
+  process.env.LLV_STATE_DIR = sandbox;
+  process.env.PORT = "19008";
+  try {
+    fs.writeFileSync(path.join(sandbox, "flows.json"), JSON.stringify({ flows: [] }));
+    fs.writeFileSync(path.join(sandbox, "pipelines.json"), JSON.stringify({ schemaVersion: 4, pipelines: [] }));
+    fs.writeFileSync(path.join(sandbox, "pipelines-archive.json"), JSON.stringify({ schemaVersion: 4, pipelines: [] }));
+    fs.writeFileSync(path.join(sandbox, "workflows.json"), JSON.stringify({ workflows: [] }));
+    await initializeHotStateStoresAtStartup();
+    saveFlows([sampleFlow("sqlite-durable", "newer-than-json")]);
+
+    const db = new Database(path.join(sandbox, "state.sqlite"));
+    const rows = () => db.query("SELECT * FROM state_rows ORDER BY collection,row_key").all();
+    db.exec("UPDATE state_collections SET schema_version=5 WHERE collection IN ('pipelines','pipelines_archive')");
+    for (const name of ["pipelines", "pipelines_archive", "workflows"]) {
+      db.query("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES (?,?,?,0,1,0)")
+        .run(name, "retained", JSON.stringify({ id: "retained", state: "future" }));
+    }
+    const before = rows();
+    expect(before).toHaveLength(4);
+    db.close();
+    if (mode === "missing") {
+      for (const file of ["flows", "pipelines", "pipelines-archive", "workflows"]) fs.rmSync(path.join(sandbox, file + ".json"), { force: true });
+    }
+    fs.writeFileSync(path.join(sandbox, "viewer-release.json"), JSON.stringify({
+      endpoint: "http://127.0.0.1:19008",
+      revision,
+      hotStateBackend: HOT_STATE_BACKEND,
+    }));
+    const boundary = await establishHotStateCutoverBoundary(() => true, {
+      pollMs: 0,
+      stablePolls: 1,
+      maxPolls: 2,
+      schedule: (callback) => { callback(); return { unref() {} }; },
+    });
+    expect(boundary.reimportLegacy).toBe(false);
+
+    await initializeHotStateStoresAtStartup(boundary);
+    const upgraded = new Database(path.join(sandbox, "state.sqlite"), { readonly: true });
+    try {
+      expect(upgraded.query("SELECT * FROM state_rows ORDER BY collection,row_key").all()).toEqual(before);
+      expect(upgraded.query("SELECT schema_version FROM state_collections WHERE collection LIKE 'pipelines%'").all())
+        .toEqual([{ schema_version: 6 }, { schema_version: 6 }]);
+    } finally { upgraded.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    if (previousPort === undefined) delete process.env.PORT;
+    else process.env.PORT = previousPort;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
 test.each([
   { collection: "flows", load: loadFlows },
   { collection: "workflows", load: loadWorkflows },

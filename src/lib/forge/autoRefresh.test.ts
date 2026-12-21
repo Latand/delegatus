@@ -3784,3 +3784,47 @@ test("durable integration recovers a newly outdated UNKNOWN head after its old c
   expect(h.pipeline("queued-0").cursor?.stageId).toBe("integration-resolve");
   expect(h.merge("queued-0")?.integration).toMatchObject({ desiredBase: MAIN_2, reviewedHead: null });
 });
+
+test.each([false, true])("a base move during merge preparation requeues the reviewed outcome, retry=%s", async retry => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()], mergeBase: MAIN_1 });
+  h.enableIntegration();
+  await h.sweep();
+  completeIntegration(h, "finished", HEAD_B);
+  Object.assign(h.prs.get(11)!, openPr(11, { head: HEAD_B }));
+  const merge = h.merge("finished")!;
+  if (retry) merge.authorRetry = { repository: merge.repository, prNumber: 11, head: HEAD_B, attempt: merge.attempts };
+  let prepared = false;
+  Object.assign(h.ports.write, { prepare: async () => {
+    prepared = true;
+    h.setBase(MAIN_2);
+    return h.ports.write;
+  } });
+  await h.run(8 * MERGE_POLL_MS, () => prepared);
+  expect(prepared).toBe(true);
+  expect(h.writes).toEqual([]);
+  expect(h.merge("finished")!.state).toBe("queued");
+  expect(h.merge("finished")!.reason).toContain("base changed");
+  expect(h.merge("finished")!.effectUncertain).toBeUndefined();
+  await h.run(4 * MERGE_POLL_MS);
+  expect(h.merge("finished")!.integration).toMatchObject({ outcomeId: "finished", desiredBase: MAIN_2, cycles: 2 });
+  expect(h.writes).toEqual([]);
+});
+
+test("retained web flow update requires review after restart", async () => {
+  await mergeOwnerRestart("retained web flow update requires review after restart", async () => {
+    const h = harness({ lanes: [finished()], prs: [openPr(11)] });
+    await h.sweep();
+    const merge = h.merge("finished")!;
+    merge.updates.push({ requestedAt: iso(T0), head: null });
+    Object.assign(merge, { state: "updating", head: null, headSeenAt: null, nextReadAt: null });
+    h.prs.get(11)!.head = HEAD_B;
+    return h;
+  }, async h => {
+    h.enableIntegration();
+    h.commits.set(HEAD_B, { parents: [HEAD_A, MAIN_1], committer: "web-flow" });
+    await h.run(6 * MERGE_POLL_MS);
+    expect(h.writes).toEqual([]);
+    expect(h.pipeline("finished").cursor?.stageId).toBe("integration-review");
+    expect(h.merge("finished")!.integration).toMatchObject({ integratedHead: HEAD_B, reviewedHead: null });
+  });
+});
