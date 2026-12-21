@@ -14,7 +14,7 @@ import { mailboxPattern } from "@/lib/privacy/mailbox";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 import { pipelinePublicationTextSafe } from "./git";
 import { finalVisualPass, FIX_FIXTURES, ownsScreenshotSection, prepareFrames, removeFrameRef, screenshotBody } from "./pullRequestFrames";
-import { pipelineArtifactsDir } from "./store";
+import { findPipelineRecord, loadPipelinesForList, pipelineArtifactsDir } from "./store";
 import { settledPublicationForHead } from "./publicationEvidence";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -25,13 +25,19 @@ function isFinalBudgetFix(attempt: PipelineStageAttempt): boolean {
   return attempt.activatedBy?.edge === "fail" && attempt.activatedBy.budgetSpent === true;
 }
 
-function terminalRecheck(pipeline: Pipeline, head: string): PipelineStageAttempt | undefined {
-  return pipeline.runs.flatMap(run => run.attempts)
-    .filter(a => !a.historical && a.activatedBy?.budgetRecheck
-      && (a.reviewHeadSha ?? a.reviewedHead ?? a.report?.provenance.head) === head
-      && a.completedAt && a.verdict && !a.verdict.blocked
-      && ["passed", "failed", "needs_decision"].includes(a.state))
-    .sort((a, b) => b.completedAt!.localeCompare(a.completedAt!))[0];
+// Discover visual work in the existing recheck scan. A head lookup alone
+// needs neither a stage graph nor a second traversal of the attempt history.
+function publicationReview(pipeline: Pipeline, head: string) {
+  let recheck: PipelineStageAttempt | undefined;
+  let visualCandidate = false;
+  for (const run of pipeline.runs) for (const a of run.attempts) {
+    if (a.historical) continue;
+    if (a.verdict?.status === "pass" && (a.verdict.frames || a.effectiveRole.roleId === "visual-critic")) visualCandidate = true;
+    if (a.activatedBy?.budgetRecheck && (a.reviewHeadSha ?? a.reviewedHead ?? a.report?.provenance.head) === head
+      && a.completedAt && a.verdict && !a.verdict.blocked && ["passed", "failed", "needs_decision"].includes(a.state)
+      && (!recheck || a.completedAt.localeCompare(recheck.completedAt!) > 0)) recheck = a;
+  }
+  return { recheck, visualCandidate };
 }
 
 function recheckResult(attempt: PipelineStageAttempt): string {
@@ -218,13 +224,17 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   const crossRepository = repository !== pushRepository;
   if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
   const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
-  const recheck = terminalRecheck(pipeline, acceptedHead);
+  const { recheck, visualCandidate } = publicationReview(pipeline, acceptedHead);
   const budgetRefresh = !observed && pendingRefresh?.kind !== "review-pass"
     && (isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh));
   const reviewRefresh = !observed && (pendingRefresh?.kind === "review-pass" || (!budgetRefresh && passedReviewOfHead(pipeline, attempt, acceptedHead)));
   let visual: ReturnType<typeof finalVisualPass>;
-  try { visual = finalVisualPass(pipeline, attempt); }
-  catch { return { ok: false, error: FIX_FIXTURES }; }
+  // Deferred result edits own only the result block. The independent
+  // screenshot poll handles head changes against its own receipt.
+  if (observed || (visualCandidate && !terminalRefresh)) {
+    try { visual = finalVisualPass(pipeline, attempt); }
+    catch { return { ok: false, error: FIX_FIXTURES }; }
+  }
   if (observed && (!visual || !pipeline.pullRequestFrames || !recovery.authorize
     || delivery.target.pr !== pipeline.pullRequestFrames.number || !/^[a-f0-9]{40}$/.test(observed))) return { ok: false, error: "No verified screenshot delivery" };
   const refresh = budgetRefresh || reviewRefresh || !!visual;
@@ -446,7 +456,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       // Older publication code could normalize the report before writing it.
       const initialBody = reviewBody ?? (budgetRefresh ? replaceLatestResult(found.body ?? "", update,
         legacyReports.flatMap(report => [report, publicationSummary(report)])) : number !== null && visual ? found.body! : publicationSummary(summary));
-      await fs.mkdir(pipelineArtifactsDir(pipeline.id), { recursive: true, mode: 0o700 });
+      if (visual) await fs.mkdir(pipelineArtifactsDir(pipeline.id), { recursive: true, mode: 0o700 });
       const directory = await fs.mkdtemp(path.join(pipelineArtifactsDir(pipeline.id), "pull-request-"));
       try {
         let body = initialBody;
@@ -525,7 +535,9 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         }
         if (prepared) {
           const unchanged = async () => {
-            const row = await find();
+            // A changed head invalidates this snapshot immediately. Do not
+            // restart the publication retry clock for a screenshot fence.
+            const row = await readOnce(30_000);
             return row.ok && row.number === number && row.body === found.body && row.title === title && ownsPublication();
           };
           if (!await unchanged()) return { ok: false, error: "The PR changed during screenshot inspection" };
@@ -602,14 +614,17 @@ export async function sweepPullRequestFrames(rows: readonly Pipeline[],
     .sort((a, b) => (a.pullRequestFrames!.nextCheckAt ?? "").localeCompare(b.pullRequestFrames!.nextCheckAt ?? "")).slice(0, 4);
   for (const row of due) {
     const receipt = row.pullRequestFrames!;
+    let editingBody = false;
     const matches = (live?: Pipeline) => live?.pullRequestFrames?.commit === receipt.commit
       && live.pullRequestFrames.displayedHead === receipt.displayedHead && live.delivery?.epoch === row.delivery?.epoch
       && live.state === row.state && live.lastPassedCommit === row.lastPassedCommit
+      && (!editingBody || !live.delivery?.pendingPullRequestRefresh)
       && live.delivery?.ownerId === row.delivery?.ownerId && live.delivery?.active === row.delivery?.active
       && live.delivery?.target.remote === row.delivery?.target.remote && live.delivery?.target.pr === row.delivery?.target.pr
       && live.pullRequestFrames.number === receipt.number && live.pullRequestFrames.prRepository === receipt.prRepository
       && live.pullRequestFrames.repository === receipt.repository && live.pullRequestFrames.nextCheckAt === receipt.nextCheckAt;
-    const authorize = () => matches(ports.loadPipelines().find(p => p.id === row.id));
+    const authorize = () => matches(ports.loadPipelines === loadPipelinesForList
+      ? findPipelineRecord(row.id) ?? undefined : ports.loadPipelines().find(p => p.id === row.id));
     let removed = false;
     let displayedHead = receipt.displayedHead;
     try {
@@ -621,7 +636,9 @@ export async function sweepPullRequestFrames(rows: readonly Pipeline[],
         await removeFrameRef(row, receipt, exec, authorize);
         removed = true;
       } else if (view.state === "OPEN" && view.headRefOid !== displayedHead && /^[a-f0-9]{40}$/.test(view.headRefOid)
-        && (row.state === "completed" || row.state === "needs_decision")) {
+        && !row.delivery?.pendingPullRequestRefresh && (row.state === "completed" || row.state === "needs_decision")) {
+        editingBody = true;
+        if (!authorize()) continue;
         const working = structuredClone(row);
         if (!await fs.stat(working.worktreeDir).then(stat => stat.isDirectory(), () => false)) working.worktreeDir = row.repoDir;
         const attempt = working.runs.flatMap(run => run.attempts).find(a => a.verdict?.frames);

@@ -174,6 +174,43 @@ test.each(["MERGED", "CLOSED"])("publish and replace an isolated tree, recover l
   } finally { f.close(); }
 });
 
+test("a deferred result refresh preserves the published section without reading the frame ref", async () => {
+  const f = await forge();
+  try {
+    expect(await f.publish()).toEqual({ ok: true });
+    const body = f.body();
+    const { pipeline, attempt, row } = f;
+    pipeline.state = "completed";
+    pipeline.delivery!.pendingPullRequestRefresh = { epoch: pipeline.delivery!.epoch,
+      sha: row.headRefOid, number: row.number, summary: "Fix stage passed." };
+    const calls: string[] = [];
+    const result = await ensureStagePullRequest(pipeline, attempt, async (command, args, ...rest) => {
+      calls.push(command + " " + args[0]);
+      return f.exec(command, args, ...rest);
+    }, row.headRefOid, undefined, { allowTerminalRefresh: true, authorize: () => true });
+    expect(result).toEqual({ ok: true });
+    expect(calls).toEqual(["gh pr", "gh api", "gh pr"]);
+    expect(f.body()).toContain("Fix stage passed.");
+    expect(f.body().endsWith(body)).toBe(true);
+    expect(pipeline.delivery!.pendingPullRequestRefresh).toBeUndefined();
+  } finally { f.close(); }
+});
+
+test("a head change at the screenshot fence refuses the upload without starting another retry loop", async () => {
+  const f = await forge();
+  try {
+    let reads = 0;
+    const result = await ensureStagePullRequest(f.pipeline, f.attempt, async (command, args, ...rest) => {
+      if (command === "gh" && ++reads === 2) f.row.headRefOid = "4".repeat(40);
+      return f.exec(command, args, ...rest);
+    }, f.pipeline.lastPassedCommit, f.timing);
+    expect(result).toEqual({ ok: false, error: "The PR changed during screenshot inspection" });
+    expect(f.waits).toEqual([]);
+    expect(reads).toBe(2);
+    expect(f.calls()).toEqual([0, 0]);
+  } finally { f.close(); }
+});
+
 test("a changed file, a symlink or an unverified pass cannot send bytes", async () => {
   const f = await forge();
   try {

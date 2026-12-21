@@ -3134,6 +3134,38 @@ test.each(["UNKNOWN", "", "UNRECOGNIZED"])("uncertain merge receipt retains pace
   expect(h.writes).toHaveLength(0);
 });
 
+test("a held screenshot read leaves later merge polls free and cannot update a replaced receipt", async () => {
+  const record = lane("screenshots");
+  record.pullRequestFrames = { repository: REPO, prRepository: REPO, number: 11,
+    commit: HEAD_B, digest: "a".repeat(64), head: HEAD_A, displayedHead: HEAD_A };
+  const h = harness({ lanes: [record], prs: [openPr(11)] });
+  let release!: () => void, entered!: () => void, reads = 0;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const host = globalThis as typeof globalThis & { __llvPullRequestFramesRunning?: Promise<unknown> | null };
+  const ports = { ...h.ports, exec: async () => { throw new Error("unexpected screenshot write"); },
+    run: async (args: string[]) => {
+      if (args.at(-1) !== "number,state,headRefOid") return h.ports.run(args);
+      reads++;
+      entered();
+      await held;
+      return JSON.stringify({ number: 11, state: "OPEN", headRefOid: HEAD_A });
+    } };
+  try {
+    await sweepAutoMerge(ports);
+    await started;
+    h.advance(MERGE_SETTLE_MS);
+    await sweepAutoMerge(ports);
+    expect(h.merges()).toHaveLength(1);
+    expect(reads).toBe(1);
+    h.pipeline(record.id).pullRequestFrames!.commit = HEAD_C;
+  } finally {
+    release();
+    await host.__llvPullRequestFramesRunning;
+  }
+  expect(h.pipeline(record.id).pullRequestFrames).toEqual({ ...record.pullRequestFrames, commit: HEAD_C });
+});
+
 test("held issue delivery owns one slot while later merge and task finish cycles complete", async () => {
   const completed = lane("issue-owner"); completed.taskIds = ["task-1", "task-2"];
   const h = harness({ lanes: [completed], prs: [openPr(11)], tasks: ["task-1", "task-2"] });

@@ -595,6 +595,7 @@ export function resetAutoMergeForTests(): void {
   scheduleHost.__llvAutoMergeStartedAt = undefined;
   scheduleHost.__llvIssueDeliveryRunning = null;
   scheduleHost.__llvIssueDeliveryStartedAt = undefined;
+  scheduleHost.__llvPullRequestFramesRunning = null;
 }
 
 /* ── One step of one lane ───────────────────────────────────────────────── */
@@ -2287,12 +2288,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
   await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
-  if (ports.exec && pipelines.some(row => row.pullRequestFrames)) {
-    const { sweepPullRequestFrames } = await import("@/lib/pipelines/stagePullRequest");
-    await sweepPullRequestFrames(pipelines, ports, now);
-  }
   const pending = new Set<string>();
   const retained = new Set<string>();
+  // Reuse the cooperative pass. Only the background worker orders due checks.
+  let frameRows: Pipeline[] | undefined;
   // Keep at most eight due receipts. Persisted due times rotate older work to
   // the front across sweeps and restarts without an in-memory scan cursor.
   const receipts: Array<{ pipeline: Pipeline; due: number }> = [];
@@ -2300,6 +2299,8 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     performanceSpans.sync("forge.auto-merge.prune", () => {
       if (pipeline.state === "completed" && !pipeline.merge) pending.add(pipeline.id);
       if (pipeline.state === "completed" && pipeline.merge) retained.add(pipeline.id);
+      if (pipeline.pullRequestFrames && ports.exec && !scheduleHost.__llvPullRequestFramesRunning)
+        (frameRows ??= []).push(pipeline);
       if (pipeline.merge?.effectUncertain) {
         const parsed = Date.parse(pipeline.merge.nextReadAt ?? "");
         const due = Number.isFinite(parsed) ? parsed : -Infinity;
@@ -2633,7 +2634,21 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     }
     await clearRetiredUpdateWaits(ports, repository, candidates.map(entry => entry.pipeline), byId);
   }
+  if (frameRows) schedulePullRequestFrames(frameRows, ports, now);
   });
+}
+
+// Keep a single batch in flight across controller ticks. Neither the module
+// load nor a slow forge or Git read holds the merge or task-finish queue.
+function schedulePullRequestFrames(rows: readonly Pipeline[], ports: AutoMergePorts, now: number) {
+  if (scheduleHost.__llvPullRequestFramesRunning) return;
+  const run = withViewerOperation("forge.sweep", async () => {
+    await yieldToRuntime();
+    const { sweepPullRequestFrames } = await import("@/lib/pipelines/stagePullRequest");
+    await sweepPullRequestFrames(rows, ports, now);
+  }).catch(error => ports.log?.("[auto merge] screenshot sweep failed", error))
+    .finally(() => { if (scheduleHost.__llvPullRequestFramesRunning === run) scheduleHost.__llvPullRequestFramesRunning = null; });
+  scheduleHost.__llvPullRequestFramesRunning = run;
 }
 
 const DEFERRED_PR_REFRESH_RETRY_MS = 60_000;
@@ -2697,7 +2712,6 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
       await ports.mutate(original.id, live => {
         if (!authorized() || !live.delivery?.pendingPullRequestRefresh) return false;
         live.delivery.target.pr = working.delivery?.target.pr;
-        if (working.pullRequestFrames) live.pullRequestFrames = working.pullRequestFrames;
         delete live.delivery.pendingPullRequestRefresh;
         return true;
       });
@@ -2887,7 +2901,14 @@ export function finishBoardTask(taskId: string): TaskFinishOutcome {
 
 /* ── Scheduling from the controller cycle ───────────────────────────────── */
 
-const scheduleHost = globalThis as typeof globalThis & { __llvAutoMergeRunning?: Promise<unknown> | null; __llvPostMergeRunning?: Promise<unknown> | null; __llvAutoMergeStartedAt?: number; __llvIssueDeliveryRunning?: Promise<unknown> | null; __llvIssueDeliveryStartedAt?: number };
+const scheduleHost = globalThis as typeof globalThis & {
+  __llvAutoMergeRunning?: Promise<unknown> | null;
+  __llvPostMergeRunning?: Promise<unknown> | null;
+  __llvAutoMergeStartedAt?: number;
+  __llvIssueDeliveryRunning?: Promise<unknown> | null;
+  __llvIssueDeliveryStartedAt?: number;
+  __llvPullRequestFramesRunning?: Promise<unknown> | null;
+};
 
 export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pick<AutoMergePorts, "loadPipelines">): AutoMergePorts {
   const run = overrides.run ?? githubRunner(os.tmpdir(), GH_TIMEOUT_MS);
