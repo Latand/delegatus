@@ -84,7 +84,7 @@ import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPi
 import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
-import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
+import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
@@ -129,6 +129,7 @@ import {
 import { effectiveSeatTickSettings, type SeatTickSettings } from "./seatTickSettings";
 import type { PipelineSummary, TaskSummary } from "./viewerApi";
 import {
+  laneAnnouncementKey,
   SEAT_TICK_CHILDREN_GAPS,
   type SeatTickActivity,
   type SeatTickCheckInput,
@@ -1105,6 +1106,9 @@ export function pipelineSummary(pipeline: Pipeline): PipelineSummary {
   };
 }
 
+type LaneSettlement = Pick<SeatTickOwnLaneInput, "settled" | "decisionAttempt">;
+type LaneAttempt = { stageId: string; attempt: PipelineStageAttempt };
+
 /**
  * What settled about a lane, or nothing (#1749).
  *
@@ -1117,35 +1121,37 @@ export function pipelineSummary(pipeline: Pipeline): PipelineSummary {
  * board. Completion writes closedAt automatically, so that timestamp cannot
  * stand for the seat hearing that the lane completed (#2081).
  */
-function laneSettlement(pipeline: Pipeline): SeatTickOwnLaneInput["settled"] | null {
-  if (deeplyFrozen(pipeline) && seatProjectionHost.__llvSeatTickPipelineSettlement?.has(pipeline)) {
-    return seatProjectionHost.__llvSeatTickPipelineSettlement.get(pipeline) ?? null;
-  }
+function laneSettlementFromAttempts(pipeline: Pipeline, attempts: number, newest: LaneAttempt | null): LaneSettlement | null {
   if (pipeline.hiddenAt || pipeline.dismissedAt || pipeline.state === "closed") return null;
-  const attempts = pipeline.runs.flatMap((run) => run.attempts);
   /* #1938: a spent review budget left an unreviewed head. It is never
      "completed", and it outranks the passed fix attempt it ended on. */
-  if (pipeline.state === "needs_review" || pipeline.pausedState === "needs_review") return "needs_review";
-  if (pipeline.state === "completed") return "completed";
+  if (pipeline.state === "needs_review" || pipeline.pausedState === "needs_review") return { settled: "needs_review" };
+  if (pipeline.state === "completed") return { settled: "completed" };
   if (pipeline.state === "needs_decision" || pipeline.pausedState === "needs_decision") {
     /* A lane that parked with no attempt behind it never ran a stage, so what
        stopped it is its own provisioning (#1799): the base fetch or the
        worktree the controller makes after the create call was answered. The
        seat is told that as what it is, with the reason, rather than as a lane
        "parked on a decision" it would have to go and read. */
-    return attempts.length === 0 ? "provisioning-failed" : "needs_decision";
+    if (attempts === 0) return { settled: "provisioning-failed" };
+    const currentRun = pipeline.runs.find(run => run.stageId === pipeline.cursor?.stageId);
+    const current = currentRun?.attempts.findLast(attempt => !attempt.historical);
+    if (currentRun && current) return decisionSettlement({ stageId: currentRun.stageId, attempt: current });
+    if (newest) return decisionSettlement(newest);
+    // Older rows can lack both a cursor and attempt timestamps.
+    const lastRun = pipeline.runs.findLast(run => run.attempts.length > 0)!;
+    return decisionSettlement({ stageId: lastRun.stageId, attempt: lastRun.attempts.at(-1)! });
   }
   /* Otherwise the lane is still open, and only its newest attempt can say it
      stopped: a stage that failed — a spawn that never came up among them —
      leaves the lane holding an attempt in that state with nothing after it. A
      lane whose newest attempt is running or pending is simply working. */
-  const newest = attempts.reduce<typeof attempts[number] | null>((held, attempt) => {
-    const at = Date.parse(attempt.completedAt ?? attempt.startedAt ?? "");
-    const heldAt = held ? Date.parse(held.completedAt ?? held.startedAt ?? "") : Number.NEGATIVE_INFINITY;
-    return Number.isFinite(at) && at >= heldAt ? attempt : held;
-  }, null);
-  if (newest?.state === "failed") return "failed";
-  if (newest?.state === "needs_decision") return "needs_decision";
+  if (newest?.attempt.state === "failed") return { settled: "failed" };
+  if (newest?.attempt.state === "needs_decision") {
+    // A replacement can own the cursor before it has any movement timestamps.
+    const current = stageAttempt(pipeline);
+    if (!current || current === newest.attempt) return decisionSettlement(newest);
+  }
   /* The answer the seat's own create call could not give it (#1799): the call
      is answered while the base is still unresolved, so "the lane you asked for
      is up and its first stage is running" arrives here instead. It is the
@@ -1154,8 +1160,25 @@ function laneSettlement(pipeline: Pipeline): SeatTickOwnLaneInput["settled"] | n
 
      A lane still in `provisioning` has not been provisioned; one that is
      running with no attempt yet is between the two and settles nothing. */
-  if (pipeline.state === "running" && attempts.length === 1) return "provisioned";
+  if (pipeline.state === "running" && attempts === 1) return { settled: "provisioned" };
   return null;
+}
+
+function decisionSettlement({ stageId, attempt }: LaneAttempt): LaneSettlement {
+  return { settled: "needs_decision", decisionAttempt: { stageId, attempt: attempt.n } };
+}
+
+function laneSettlement(pipeline: Pipeline): LaneSettlement | null {
+  const cache = seatProjectionHost.__llvSeatTickLaneSettlement;
+  if (deeplyFrozen(pipeline) && cache?.has(pipeline)) return cache.get(pipeline) ?? null;
+  let attempts = 0, newestTime = Number.NEGATIVE_INFINITY;
+  let newest: LaneAttempt | null = null;
+  for (const run of pipeline.runs) for (const attempt of run.attempts) {
+    attempts++;
+    const time = Date.parse(attempt.completedAt ?? attempt.startedAt ?? "");
+    if (Number.isFinite(time) && time >= newestTime) { newest = { stageId: run.stageId, attempt }; newestTime = time; }
+  }
+  return laneSettlementFromAttempts(pipeline, attempts, newest);
 }
 
 /** Newest movement instant of a lane, for the backlog bound the decision
@@ -1200,7 +1223,7 @@ function ownSettledLanes(
      before it could be read, so paying for cold storage on every check would
      buy nothing — and the archive read is the one #1289 kept behind a check
      that had already decided to pay for a subprocess. */
-  const candidates: Array<{ pipeline: Pipeline; settled: NonNullable<SeatTickOwnLaneInput["settled"]>; updatedAt: string | null }> = [];
+  const candidates: Array<{ pipeline: Pipeline; settlement: LaneSettlement; updatedAt: string | null }> = [];
   const before = (left: typeof candidates[number], right: typeof candidates[number]) => {
     const time = (value: string | null) => value ? Date.parse(value) : Number.NaN;
     return (time(right.updatedAt) || 0) - (time(left.updatedAt) || 0) || left.pipeline.id.localeCompare(right.pipeline.id);
@@ -1208,13 +1231,13 @@ function ownSettledLanes(
   for (const pipeline of pipelines) {
     if (canonicalProject(pipeline.project) !== project) continue;
     if (pipeline.srcConversationId !== seat.conversationId) continue;
-    const settled = laneSettlement(pipeline);
-    if (!settled) continue;
-    /* The legacy bare id announced only provisioning. A later state is new
-       news, and a landed wake records that state separately (#2081). */
-    if (announced.includes(`${pipeline.id}:${settled}`)
-      || (settled === "provisioned" && announced.includes(pipeline.id))) continue;
-    const candidate = { pipeline, settled, updatedAt: laneMovedAt(pipeline) };
+    const settlement = laneSettlement(pipeline);
+    if (!settlement) continue;
+    /* A bare id credits provisioning (#2081). A legacy decision token
+       identifies no attempt, so the current park can earn its own credit. */
+    if (announced.includes(laneAnnouncementKey({ id: pipeline.id, ...settlement }))
+      || (settlement.settled === "provisioned" && announced.includes(pipeline.id))) continue;
+    const candidate = { pipeline, settlement, updatedAt: laneMovedAt(pipeline) };
     if (!catchUp && candidates.length === OWN_LANE_LIMIT && before(candidate, candidates.at(-1)!) >= 0) continue;
     let low = 0, high = candidates.length;
     while (low < high) {
@@ -1225,15 +1248,15 @@ function ownSettledLanes(
     candidates.splice(low, 0, candidate);
     if (!catchUp && candidates.length > OWN_LANE_LIMIT) candidates.pop();
   }
-  return candidates.map(({ pipeline, settled, updatedAt }) => ({
+  return candidates.map(({ pipeline, settlement, updatedAt }) => ({
       id: pipeline.id,
       title: redactBounded(pipeline.task.split("\n")[0] ?? "", OWN_LANE_TITLE_LIMIT),
-      settled,
+      ...settlement,
       updatedAt,
-      ...(settled === "provisioning-failed"
+      ...(settlement.settled === "provisioning-failed"
         ? { detail: redactBounded(pipeline.stateDetail ?? "", OWN_LANE_DETAIL_LIMIT) || null }
         : {}),
-      ...(settled === "needs_review" && pipelineReviewSummary(pipeline) ? { review: pipelineReviewSummary(pipeline)! } : {}),
+      ...(settlement.settled === "needs_review" && pipelineReviewSummary(pipeline) ? { review: pipelineReviewSummary(pipeline)! } : {}),
       ...taskWaitField(pipeline),
     }));
 }
@@ -1910,7 +1933,7 @@ function changeFingerprint(
        so the guard has to see them move: closing the lane out is the discharge,
        and a guard blind to it would suppress the reason while a second lane
        settled behind the first. */
-    ...ownLanes.map((lane) => `o:${lane.id}:${lane.settled}:${lane.updatedAt ?? ""}`),
+    ...ownLanes.map((lane) => `o:${laneAnnouncementKey(lane)}:${lane.updatedAt ?? ""}`),
     /* A settled deploy decides a wake reason of its own (#2063), and a second
        deploy settling behind the first is movement the guard has to see. */
     ...settledDeploys.map((deploy) => `d:${deploy.deploymentId}:${deploy.phase}`),
@@ -3205,7 +3228,7 @@ const seatProjectionHost = globalThis as typeof globalThis & {
   __llvSeatTickPipelineEvidence?: WeakMap<Pipeline, EvidenceItem>;
   __llvSeatTickTaskEvidence?: WeakMap<object, EvidenceItem>;
   __llvSeatTickPipelineMovement?: WeakMap<Pipeline, string | null>;
-  __llvSeatTickPipelineSettlement?: WeakMap<Pipeline, SeatTickOwnLaneInput["settled"] | null>;
+  __llvSeatTickLaneSettlement?: WeakMap<Pipeline, LaneSettlement | null>;
   __llvSeatTickStoppedLanes?: WeakMap<Pipeline, { by: SeatTickPipelineInput["pausedBy"]; value: Pick<SeatTickPipelineInput, "stopped"> }>;
 };
 function pipelineEvidence(pipeline: Pipeline): EvidenceItem {
@@ -3230,14 +3253,14 @@ async function preparePipelineEvidence(pipeline: Pipeline): Promise<void> {
     cache.set(pipeline, evidence);
   }
 }
-async function preparePipelineMetadata(pipeline: Pipeline): Promise<{ movement: string | null; settlement: SeatTickOwnLaneInput["settled"] | null }> {
+async function preparePipelineMetadata(pipeline: Pipeline): Promise<{ movement: string | null; settlement: LaneSettlement | null }> {
   const movementCache = seatProjectionHost.__llvSeatTickPipelineMovement ??= new WeakMap();
-  const settlementCache = seatProjectionHost.__llvSeatTickPipelineSettlement ??= new WeakMap();
+  const settlementCache = seatProjectionHost.__llvSeatTickLaneSettlement ??= new WeakMap();
   if (deeplyFrozen(pipeline) && movementCache.has(pipeline) && settlementCache.has(pipeline)) {
     return { movement: movementCache.get(pipeline) ?? null, settlement: settlementCache.get(pipeline) ?? null };
   }
   let movement: string | null = null, movementTime = Number.NEGATIVE_INFINITY;
-  let newest: Pipeline["runs"][number]["attempts"][number] | null = null, newestTime = Number.NEGATIVE_INFINITY, attempts = 0;
+  let newest: LaneAttempt | null = null, newestTime = Number.NEGATIVE_INFINITY, attempts = 0;
   const observeMovement = (value: string | null | undefined) => {
     if (!value) return;
     const time = Date.parse(value);
@@ -3251,18 +3274,10 @@ async function preparePipelineMetadata(pipeline: Pipeline): Promise<{ movement: 
     observeMovement(attempt.startedAt);
     observeMovement(attempt.completedAt);
     const time = Date.parse(attempt.completedAt ?? attempt.startedAt ?? "");
-    if (Number.isFinite(time) && time >= newestTime) { newest = attempt; newestTime = time; }
+    if (Number.isFinite(time) && time >= newestTime) { newest = { stageId: run.stageId, attempt }; newestTime = time; }
     if (performance.now() - started >= 8) { await yieldToRuntime(); started = performance.now(); }
   }
-  let settlement: SeatTickOwnLaneInput["settled"] | null = null;
-  if (!pipeline.hiddenAt && !pipeline.dismissedAt && pipeline.state !== "closed") {
-    if (pipeline.state === "needs_review" || pipeline.pausedState === "needs_review") settlement = "needs_review";
-    else if (pipeline.state === "completed") settlement = "completed";
-    else if (pipeline.state === "needs_decision" || pipeline.pausedState === "needs_decision") settlement = attempts === 0 ? "provisioning-failed" : "needs_decision";
-    else if (newest?.state === "failed") settlement = "failed";
-    else if (newest?.state === "needs_decision") settlement = "needs_decision";
-    else if (pipeline.state === "running" && attempts === 1) settlement = "provisioned";
-  }
+  const settlement = laneSettlementFromAttempts(pipeline, attempts, newest);
   if (deeplyFrozen(pipeline)) {
     movementCache.set(pipeline, movement);
     settlementCache.set(pipeline, settlement);
@@ -3663,23 +3678,11 @@ async function gatherSeatTickInputWork(
   } catch { /* The release controller journals store failures; other seat work still wakes. */ }
 
 
-  /* The open set spans EVERY project, not this one's lanes: an event is history
-     because its own lane finished, and reading a lane from another project as
-     terminal because it is not in this project's slice would be the same claim
-     made about the wrong pipeline. */
-  const openPipelineIds = openSeatPipelineIds(hotLanes);
-  /* The projection writes stage, verdict and deploy events into the journal;
-     nothing else runs it on a schedule, so the tick runs it before it reads. */
-  try {
-    sources.refreshLifecycle?.(hotLanes);
-  } catch (error) {
-    console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
-  }
-  const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
-  await yieldToRuntime();
-  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* An unreadable board costs this check its routed asks, never the check:
-     the waits stay routed and the next check reads them again. */
+     the waits stay routed and the next check reads them again. Routed asks are
+     read before the lifecycle projection and the children ledger, whose cost
+     grows with the project's history, so a busy seat's asks are not left the
+     last of the check's time. */
   let workerAsks: readonly SeatTickWorkerAskInput[] = [];
   let workerAsksObserved = true;
   let decisionForms: SeatTickCheckInput["decisionForms"];
@@ -3702,6 +3705,21 @@ async function gatherSeatTickInputWork(
       console.error("[seat tick] routed asks unavailable", error instanceof Error ? error.name : "unknown");
     }
   }
+  /* The open set spans EVERY project, not this one's lanes: an event is history
+     because its own lane finished, and reading a lane from another project as
+     terminal because it is not in this project's slice would be the same claim
+     made about the wrong pipeline. */
+  const openPipelineIds = openSeatPipelineIds(hotLanes);
+  /* The projection writes stage, verdict and deploy events into the journal;
+     nothing else runs it on a schedule, so the tick runs it before it reads. */
+  try {
+    sources.refreshLifecycle?.(hotLanes);
+  } catch (error) {
+    console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
+  }
+  const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
+  await yieldToRuntime();
+  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* The children source's run of failures (#1465), kept exactly as the
      pull-request source's: advanced by a check that could not account for
      every child, cleared by one that could, and reported once by the decision

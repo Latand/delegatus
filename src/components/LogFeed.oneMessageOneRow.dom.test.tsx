@@ -245,8 +245,11 @@ function reading(host: HTMLElement) {
     /* The reader's own state on the node: an opened long message. */
     expanded: Boolean(row?.querySelector("details[open]")),
     progress: host.querySelectorAll("[data-outbox-progress], [data-outbox-entry] [data-outbox-check]").length,
+    /* The copy control beside the bubble, or Copy in the menu of a bubble
+       that carries its delivery indicator: one either way. */
     copy: [...host.querySelectorAll("button")]
-      .filter((button) => button.getAttribute("aria-label") === translate("en", "feed.copyMd")).length,
+      .filter((button) => button.getAttribute("aria-label") === translate("en", "feed.copyMd")
+        || button.hasAttribute("data-message-copy")).length,
   };
 }
 
