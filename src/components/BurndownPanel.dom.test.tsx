@@ -563,7 +563,7 @@ test("a mouse over a column selects its stretch, and leaving the plot closes the
   await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointerdown", { clientX: xOf(NOW - H), pointerType: "touch", buttons: 1, bubbles: true }) as unknown as Event); });
   expect(popover()?.state).toBe("running");
   await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointermove", { clientX: xOf(NOW - 27.5 * H), pointerType: "mouse", bubbles: true }) as unknown as Event); });
-  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointerout", { relatedTarget: document.body, pointerType: "mouse", bubbles: true }) as unknown as Event); });
+  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointerout", { relatedTarget: dom.document.body, pointerType: "mouse", bubbles: true }) as unknown as Event); });
   expect(popover()).toBeNull();
 });
 
