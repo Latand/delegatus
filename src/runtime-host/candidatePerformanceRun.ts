@@ -1145,7 +1145,7 @@ async function browserRefusalProbeMain(): Promise<{
   }
 }
 
-async function candidateGateBody(): Promise<{
+async function candidateGateBody(progress: (phase: string) => void): Promise<{
   report: CandidatePerformanceEvidence;
   browserPhase?: BrowserPhaseResult;
 }> {
@@ -1176,6 +1176,7 @@ async function candidateGateBody(): Promise<{
     }
     /* The dataset is built here, under the sandbox's state directory and
        nothing of the caller's. */
+    progress("seed retained history");
     process.env.LLV_STATE_DIR = env.LLV_STATE_DIR;
     const { buildCandidateStateDataset } = await import("./candidateStateDataset");
     const stateHistory = await buildCandidateStateDataset(env.LLV_STATE_DIR!);
@@ -1186,8 +1187,10 @@ async function candidateGateBody(): Promise<{
       scale >= 1 ? REGISTRY_PERFORMANCE_SHAPE : scaledRegistryPerformanceShape(scale),
       { sessionsRoot: path.join(env.HOME!, ".codex", "sessions"), openDeliveriesToWorker: true },
     );
+    progress("prepare previous release schema");
     previousReleaseSchema(dataset.filename);
     note(`dataset ${dataset.rows} rows, ${dataset.coldRows} cold, ${dataset.conversations.length} transcripts, seeded in ${Math.round(dataset.seedMs)}ms`);
+    progress("pre-upgrade delivery census");
     const workers: WorkerSpec[] = dataset.workers.map((worker, index) => ({ ...worker, socket: path.join(root, "w", `${index}.sock`) }));
     const deliveryIds = [...dataset.pendingDeliveryIds, ...dataset.uncertainDeliveryIds];
     const { deadRecipientDeliveryIds, deliveryEvidenceVerdict } = await import("./candidateDeliveryEvidence");
@@ -1208,6 +1211,7 @@ async function candidateGateBody(): Promise<{
     }
     const pendingLaunches = rowsOf(dataset.filename, "receipts", pendingLaunchIds);
     /* Capture the seed before starting any process that could settle a row. */
+    progress("start runtime host");
     runtimeHost = await startCandidateRuntimeHost({
       runtimeBin: runtimeBin(), cwd: process.cwd(), env, directory: path.join(root, "rt"), faults: runtimeStall,
     });
@@ -1250,6 +1254,7 @@ async function candidateGateBody(): Promise<{
     };
 
     /* ---- first boot: release A, appointed from the start ---- */
+    progress("wait for release A readiness");
     const aStartedAt = Date.now();
     const a = release("a", [
       "--writes-start", file("writes-start"),
@@ -1330,6 +1335,7 @@ async function candidateGateBody(): Promise<{
       return answers;
     };
     /* The settled board before any write: two rounds in a row that agree. */
+    progress("settle board and measure warm operation");
     let previous = await round(false);
     for (const until = performance.now() + BASELINE_SETTLE_MS; performance.now() < until;) {
       await Bun.sleep(500);
@@ -1381,6 +1387,7 @@ async function candidateGateBody(): Promise<{
     }
 
     /* ---- release handover: B boots beside the serving A ---- */
+    progress("handover to release B");
     note("warm operation measured; starting release B");
     servingCounting = true;
     const successorStarted = performance.now();
@@ -1523,6 +1530,7 @@ async function candidateGateBody(): Promise<{
     if (!serverStall && (scale < 1 || inducedDelayMs || induced.length)) note("browser: skipped, this run is a refusal already");
     else {
       try {
+        progress("measure browser");
         browserResult = await browserPhase({
           root, env, registry: dataset.filename, conversations: dataset.conversations,
           keys: entrySubjects.map(({ key, servers }) => ({ key, servers })), children, note,
@@ -1659,10 +1667,10 @@ async function candidateGateBody(): Promise<{
 
 /** Both the full gate and its isolated startup refusal control pass through
  * the same report attachment used by the deployment gate. */
-async function gateMain(): Promise<CandidatePerformanceEvidence> {
+async function gateMain(progress: (phase: string) => void): Promise<CandidatePerformanceEvidence> {
   const result = option("--probe-browser-refusal")
     ? await browserRefusalProbeMain()
-    : await candidateGateBody();
+    : await candidateGateBody(progress);
   return finalizeCandidatePerformanceReport(result.report, result.browserPhase?.browserStartupError);
 }
 
@@ -1707,8 +1715,19 @@ if (import.meta.main) {
   } else if (mode === "viewer") {
     await viewerMain();
   } else {
+    const emit = process.env.LLV_CANDIDATE_PERFORMANCE_PROGRESS === "1"
+      ? (line: string) => fs.writeSync(1, `[candidate performance] ${line}\n`)
+      : undefined;
+    emit?.("scenario started");
     const finishLoad = await startCandidateLoadSampler();
-    const report = await gateMain();
+    // Keep diagnostic checkpoints on their own record type. The final report
+    // marker is reserved for a scenario that returned.
+    const checkpoint = () => emit?.(`partial load ${JSON.stringify({ ...finishLoad("checkpoint"), partial: true })}`);
+    const timer = emit && setInterval(checkpoint, 10_000).unref();
+    const report = await gateMain(phase => {
+      emit?.(`phase ${phase}`);
+      checkpoint();
+    }).finally(() => clearInterval(timer));
     const load = finishLoad();
     console.log(CANDIDATE_PERFORMANCE_REPORT_PREFIX + JSON.stringify({
       ...report, load, cpu: load.containerCpuSeconds, scenario: CANDIDATE_PERFORMANCE_SCENARIO,
