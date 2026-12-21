@@ -399,7 +399,7 @@ test.each(["en", "uk"] as const)("expiry preserves the generation until affirmat
 
   sessionStorage.setItem(`llvDraft:${conversationId}`, prompt);
   localStorage.setItem(`llvAgentRuntime:${conversationId}:resume`, JSON.stringify({
-    model: "gpt-5.6-sol",
+    model: "gpt-6.1-sol",
     effort: "high",
     fast: false,
   }));
@@ -442,6 +442,7 @@ test.each(["en", "uk"] as const)("expiry preserves the generation until affirmat
     await sleep(0);
     expect(sentKeys).toHaveLength(2);
     expect(sentKeys[1]).toBe(sentKeys[0]);
+    expect(sentRuntimes[0]).toEqual({ model: "gpt-6.2-sol", effort: "high", fast: false });
     expect(sentRuntimes[1]).toEqual(sentRuntimes[0]);
     expect(readOutbox(conversationId).find((entry) => entry.id === expired.id)?.state).toBe("delivering");
     expect(host.querySelectorAll('[data-receipt-status="queued"]')).toHaveLength(1);

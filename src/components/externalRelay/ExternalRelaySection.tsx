@@ -16,7 +16,7 @@ import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { effortScale } from "@/lib/agent/efforts";
-import { CODEX_CLOUD_MODEL_IDS, defaultModelFor, ENGINE_MODELS, listedModels } from "@/lib/agent/models";
+import { CODEX_CLOUD_MODEL_IDS, defaultModelFor, ENGINE_MODELS, listedModels, modelForLaunch } from "@/lib/agent/models";
 import { KNOWN_RELAYS, verifyUrlAllowed, type KnownRelayInfo } from "@/lib/externalRelay/knownRelays";
 import { RELAY_MEMBER_ANSWERS_PER_HOUR, type RelayGrantStatus } from "@/lib/externalRelay/settingsView";
 import type { OwnerDestinationReason } from "@/lib/externalRelay/ownerDestination";
@@ -177,7 +177,7 @@ const stamp = (value: string, locale: string) => {
   return date.toLocaleString(localeTag(locale), { year, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 };
 
-const modelLabel = (engine: RelayEngine | "codex-cloud" | null, model: string | null) => engine === "codex-cloud" ? `Codex Cloud · ${model ? ENGINE_MODELS.codex.find((item) => item.id === model)?.label ?? model : ENGINE_MODELS.codex.find((item) => item.id === "gpt-6.1-sol")?.label}` : engine && model ? ENGINE_MODELS[engine].find((item) => item.id === model)?.label ?? model : null;
+const modelLabel = (engine: RelayEngine | "codex-cloud" | null, model: string | null) => engine === "codex-cloud" ? `Codex Cloud · ${model ? ENGINE_MODELS.codex.find((item) => item.id === model)?.label ?? model : ENGINE_MODELS.codex.find((item) => item.id === defaultModelFor("codex"))?.label}` : engine && model ? ENGINE_MODELS[engine].find((item) => item.id === model)?.label ?? model : null;
 
 const NUMBER = `h-7 rounded-control border border-border bg-card px-2 text-ui text-primary tabular-nums disabled:opacity-50 max-sm:h-11 max-sm:text-body ${FOCUS}`;
 const PHONE_SELECT = "max-sm:h-11 max-sm:text-body";
@@ -531,7 +531,8 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
 }) {
   const { t } = useLocale();
   const localEngine = target.engine === "codex-cloud" ? "codex" : target.engine;
-  const scale = localEngine ? effortScale(localEngine, target.model) ?? [] : [];
+  const model = modelForLaunch(localEngine ?? "", target.model);
+  const scale = localEngine ? effortScale(localEngine, model) ?? [] : [];
   const noAccount = target.engine !== null && target.engine !== "codex-cloud" && !signedIn[target.engine];
   const canAnswer = target.engine !== null && target.model !== null && !noAccount;
   const limit = target.memberLimitPerHour === undefined ? RELAY_MEMBER_ANSWERS_PER_HOUR : target.memberLimitPerHour;
@@ -559,7 +560,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
               {noAccount ? <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden /> : null}
               {configured ? (
                 <>
-                  <span className="shrink-0">{modelLabel(target.engine, target.model)}</span>
+                  <span className="shrink-0">{modelLabel(target.engine, model)}</span>
                   {target.effort ? <EffortScale effort={target.effort} color={`var(--color-${localEngine}-mark)`} /> : null}
                   <span className="min-w-0 truncate">{` · ${load}`}</span>
                 </>
@@ -604,10 +605,10 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
               <EngineRadioGroup engine={(target.engine === "codex-cloud" ? "" : target.engine ?? "") as RelayEngine} disabled={actions.busy}
                 onChange={(next) => { const engine = next as RelayEngine; if (engine !== target.engine) actions.patchTarget(target, { engine, model: defaultModelFor(engine), effort: null }); }} />
               <button type="button" aria-pressed={target.engine === "codex-cloud"} disabled={actions.busy}
-                className={QUIET} onClick={() => actions.patchTarget(target, { engine: "codex-cloud", model: "gpt-6.1-sol", effort: null })}>Codex Cloud</button>
+                className={QUIET} onClick={() => actions.patchTarget(target, { engine: "codex-cloud", model: defaultModelFor("codex"), effort: null })}>Codex Cloud</button>
             </div>
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <Select aria-label={name("externalRelay.target.model")} title={t("externalRelay.target.model")} value={target.model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
+              <Select aria-label={name("externalRelay.target.model")} title={t("externalRelay.target.model")} value={model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
                 onChange={(event) => { const model = event.target.value; actions.patchTarget(target, { model, effort: target.effort && target.engine && effortScale(localEngine!, model)?.includes(target.effort) ? target.effort : null }); }}>
                 {target.model ? null : <option value="" disabled>{t("externalRelay.target.choose")}</option>}
                 {target.engine === "codex-cloud" ? ENGINE_MODELS.codex.filter(model => CODEX_CLOUD_MODEL_IDS.includes(model.id)).map(model => <option key={model.id} value={model.id}>{model.label}</option>) : localEngine ? listedModels(localEngine, target.model).map((model) => <option key={model.id} value={model.id}>{model.label}</option>) : null}

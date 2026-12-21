@@ -116,7 +116,7 @@ const LAUNCH_CHOICES = [
     { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement", efforts: effortsOf("low", "medium", "high", "xhigh", "max") },
   ] },
   { engine: "codex", models: [
-    { id: "gpt-6.1-sol", label: "GPT-6.1-Sol", shortLabel: "6.1-Sol", use: "review", efforts: effortsOf("low", "medium", "high", "xhigh", "max", "ultra") },
+    { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", shortLabel: "6.2-Sol", use: "review", efforts: effortsOf("low", "medium", "high", "xhigh", "max", "ultra") },
     { id: "gpt-6-luna", label: "GPT-6-Luna", shortLabel: "6-Luna", use: "general", efforts: effortsOf("low", "medium", "high", "xhigh", "max") },
   ] },
 ];
@@ -191,7 +191,7 @@ beforeEach(() => {
   maintenanceTimeZoneChanged = false;
   resetSeatTickSettingsCacheForTests();
   resetMaintainerRoleCacheForTests();
-  maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium" };
+  maintainerConfig = { engine: "codex", model: "gpt-6.2-sol", effort: "medium" };
   extraChoices = [];
   rolesRevision = 1;
   rolesPut = null;
@@ -748,7 +748,7 @@ test("maintenance: turned off, the group follows the wakes with the agent line, 
   expect(mSummary()).toBe("Maintenance off");
   expect(mSwitch().getAttribute("aria-checked")).toBe("false");
   /* What the switch starts, on which agent, and the clause about the wakes. */
-  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, medium) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
+  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.2-Sol, medium) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
   expect(group.textContent).toContain("starts from tick checks and pauses while wakes are off");
   /* The interval belongs to a maintenance that is on. */
   expect(mInterval()).toBeNull();
@@ -1056,9 +1056,9 @@ const optionsOf = (select: HTMLSelectElement) => [...select.querySelectorAll("op
 test("the agent picker shows the stored runtime and offers only the launch catalogue", async () => {
   const { root } = await mount();
   await open(root);
-  expect([engineSelect().value, modelSelect().value, effortSelect().value]).toEqual(["codex", "gpt-6.1-sol", "medium"]);
+  expect([engineSelect().value, modelSelect().value, effortSelect().value]).toEqual(["codex", "gpt-6.2-sol", "medium"]);
   expect(optionsOf(engineSelect())).toEqual(["claude", "codex"]);
-  expect(optionsOf(modelSelect())).toEqual(["gpt-6.1-sol", "gpt-6-luna"]);
+  expect(optionsOf(modelSelect())).toEqual(["gpt-6.2-sol", "gpt-6-luna"]);
   expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
   expect(save()).toBeNull();
 });
@@ -1086,7 +1086,7 @@ test("choosing a model and an effort writes the maintainer row once, with the re
 });
 
 test("an effort the new model lacks lands on the nearest tier it has, and an engine change picks a model of that engine", async () => {
-  maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "ultra" };
+  maintainerConfig = { engine: "codex", model: "gpt-6.2-sol", effort: "ultra" };
   const { root } = await mount();
   await open(root);
   choose(modelSelect(), "gpt-6-luna");
@@ -1185,7 +1185,7 @@ test("a 428 from the server asks the operator in their language instead of showi
 
 test("#3054: the maintainer's saved memory cap survives a model change and an engine change", async () => {
   const cap = 6 * 2 ** 30;
-  maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium", agentMemoryMaxBytes: cap };
+  maintainerConfig = { engine: "codex", model: "gpt-6.2-sol", effort: "medium", agentMemoryMaxBytes: cap };
   const { root } = await mount();
   await open(root);
   choose(modelSelect(), "gpt-6-luna");
@@ -1243,7 +1243,7 @@ test("a held agent write shows the runtime as stored at once, leaves nothing to 
     await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync(() => root.render(view()));
     expect(effortSelect().value).toBe("high");
-    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
+    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.2-Sol, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
     expect(save()).toBeNull();
     expect(rolePuts()).toHaveLength(1);
     refuse();

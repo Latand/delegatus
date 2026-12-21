@@ -34,7 +34,7 @@ Example stage definition:
   "runtime": "codex-cloud",
   "role": { "roleId": "reviewer" },
   "engine": "codex",
-  "model": "gpt-6.1-sol",
+  "model": "gpt-6.2-sol",
   "effort": "xhigh",
   "prompt": "Review the changes against the pinned specification.",
   "next": null
@@ -49,7 +49,7 @@ hosted transport in `src/lib/pipelines/cloudHostedClient.ts`. A missing transpor
 gets bounded retries and then stops a requested Codex Cloud stage. A transport whose
 `supportsModel(model, reasoningEffort)` cannot honour the explicit configuration
 refuses execution. Legacy cloud execution has no adapter here. The transport supports
-GPT-6.1 Sol, including an explicit reasoning effort. Per-account preparation
+GPT-6.2 Sol, including an explicit reasoning effort. Per-account preparation
 resolves the ASB configuration before model work.
 
 Hosted service-tier fidelity is unverified. An explicit tier,

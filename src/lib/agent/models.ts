@@ -27,12 +27,12 @@ export const CODEX_TERRA_MODEL = "gpt-5.6-terra";
 export const CODEX_LUNA_MODEL = "gpt-5.6-luna";
 
 // Wire admission remains stable when a picker retires an older choice.
-const CODEX_LAUNCH_MODEL_IDS = [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL,
+const CODEX_LAUNCH_MODEL_IDS = [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL,
   CODEX_GPT6_SOL_MODEL, CODEX_GPT6_LUNA_MODEL, CODEX_SOL_MODEL,
   CODEX_TERRA_MODEL, CODEX_LUNA_MODEL, CODEX_GPT61_TERRA_MODEL] as const;
 
-/** Models offered by Codex Cloud transports; the existing default stays Sol 6.1. */
-export const CODEX_CLOUD_MODEL_IDS: readonly string[] = [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL];
+/** Models offered by Codex Cloud transports for new launches. */
+export const CODEX_CLOUD_MODEL_IDS: readonly string[] = [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL];
 
 const CODEX_IMAGE_INPUT_MODELS = new Set([
   CODEX_GPT63_ASTRA_MODEL,
@@ -99,7 +99,7 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
     { id: CODEX_GPT62_SOL_MODEL, label: "GPT-6.2-Sol", shortLabel: "6.2-Sol", use: "review" },
     { id: CODEX_GPT62_ASTRA_MODEL, label: "GPT-6.2-Astra", shortLabel: "6.2-Astra", use: "review" },
     { id: CODEX_ASTRA_MODEL, label: "GPT-6-Astra", shortLabel: "6-Astra", use: "review" },
-    { id: CODEX_GPT61_SOL_MODEL, label: "GPT-6.1-Sol", shortLabel: "6.1-Sol", use: "review" },
+    { id: CODEX_GPT61_SOL_MODEL, label: "GPT-6.1-Sol", shortLabel: "6.1-Sol", use: "review", retired: true },
     { id: CODEX_GPT61_TERRA_MODEL, label: "GPT-6.1-Terra", shortLabel: "6.1-Terra", use: "implement" },
     { id: CODEX_GPT6_LUNA_MODEL, label: "GPT-6-Luna", shortLabel: "6-Luna", use: "general" },
     { id: CODEX_GPT6_SOL_MODEL, label: "GPT-6-Sol", shortLabel: "6-Sol", use: "review", retired: true },
@@ -134,7 +134,7 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
 };
 
 /** The rows a picker offers for `engine`. A retired row is listed only while it
-    is a current choice, so a saved selection is never rewritten. A launch alias
+    is a current choice with no launch replacement. A launch alias
     that names the same release as a pinned row stays valid but is not listed
     beside it, unless it is a current choice, which then stands in for the
     pinned row. With several current choices (what runs, what is drafted), the
@@ -145,13 +145,33 @@ export function listedModels(
 ): readonly AgentModelOption[] {
   const rows = ENGINE_MODELS[engine];
   const order = (Array.isArray(current) ? current : [current]).flatMap((value) => typeof value === "string" && value.trim() ? [value.trim()] : []);
-  const kept = new Set(order);
+  const kept = new Set(order.filter((id) => modelForLaunch(engine, id) === id));
   for (const row of rows) {
     if (!row.duplicateOf || !kept.has(row.id) || !kept.has(row.duplicateOf)) continue;
     kept.delete(order.indexOf(row.id) < order.indexOf(row.duplicateOf) ? row.duplicateOf : row.id);
   }
   const alias = rows.find((option) => option.duplicateOf && kept.has(option.id));
   return rows.filter((option) => kept.has(option.id) || (!option.duplicateOf && !option.retired && option.id !== alias?.duplicateOf));
+}
+
+/** Resolve saved selections only when preparing new work. History keeps its original id. */
+export function modelForLaunch<T extends string | null | undefined>(engine: string, model: T): string | T {
+  return ["codex", "codex-cloud", "copilot", "antigravity"].includes(engine) && model?.trim() === CODEX_GPT61_SOL_MODEL
+    ? CODEX_GPT62_SOL_MODEL : model;
+}
+
+/** Stable refusal code for a new launch that names a retired model. */
+export const MODEL_RETIRED = "model_retired";
+
+/** A request that names a retired model itself is refused before any work is
+    reserved. Saved selections (roles, drafts, stored stages) still resolve
+    through modelForLaunch; only an explicit new request is refused. */
+export function retiredLaunchModelError(engine: string, model: string | null | undefined): string | null {
+  const requested = model?.trim();
+  if (!requested) return null;
+  const replacement = modelForLaunch(engine, requested);
+  return replacement === requested ? null
+    : `${engine} model ${JSON.stringify(requested)} is retired for new launches; choose ${JSON.stringify(replacement)} or another current model`;
 }
 
 export type LaunchModelValidation = { model: string } | { error: string };
@@ -165,7 +185,7 @@ export function launchModelIds(engine: "claude" | "codex" | "copilot" | "antigra
 /** Validate a fresh-launch model against the reviewed launch ids.
     Resume and migration paths deliberately do not call this helper. */
 export function validateLaunchModel(engine: "claude" | "codex" | "copilot" | "antigravity", model: string): LaunchModelValidation {
-  const requested = model.trim();
+  const requested = modelForLaunch(engine, model.trim());
   const validIds = launchModelIds(engine);
   if (validIds.includes(requested)) return { model: requested };
   if (engine === "copilot" && requested.length <= 128 && COPILOT_MODEL_ID.test(requested)) return { model: requested };
@@ -179,7 +199,7 @@ export function validateLaunchModel(engine: "claude" | "codex" | "copilot" | "an
 export function defaultModelFor(engine: "claude" | "codex" | "copilot" | "antigravity"): string {
   if (engine === "copilot") return COPILOT_AUTO_MODEL;
   if (engine === "antigravity") return ANTIGRAVITY_DEFAULT_MODEL;
-  return engine === "codex" ? CODEX_GPT61_SOL_MODEL : "opus";
+  return engine === "codex" ? CODEX_GPT62_SOL_MODEL : "opus";
 }
 
 const CLAUDE_MODEL_FAMILIES = ["fable", "opus", "sonnet", "haiku"] as const;

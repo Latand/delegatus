@@ -15,6 +15,7 @@ export function useSeatFile(input: {
   seatEpoch: number | null;
   seatPath: string | null;
   currentPath: string | null;
+  incumbentModel: string | null;
   /** Whether a read may start. An answer already on hand outlives it. */
   enabled: boolean;
 }): { file: FileEntry | null; transcriptMissing: boolean; transcriptPending: boolean; retryTranscript: () => void } {
@@ -66,8 +67,14 @@ export function useSeatFile(input: {
     };
   }, [key, enabled, bound, hasFound, project, conversationId]);
 
+  const selected = !bound && found && found.path !== boardFile?.path ? found : boardFile ?? found;
+  // The generation accepted by the registry may already have changed while
+  // the board still carries the model from the previous host.
+  const file = useMemo(() => selected && selected.engine === "codex" && input.incumbentModel
+    && selected.model !== input.incumbentModel ? { ...selected, model: input.incumbentModel } : selected,
+  [selected, input.incumbentModel]);
   return {
-    file: !bound && found && found.path !== boardFile?.path ? found : boardFile ?? found,
+    file,
     transcriptMissing: !boardFile && answer !== null && !found,
     transcriptPending: !boardFile && enabled && key !== null && answer === null,
     retryTranscript,

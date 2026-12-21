@@ -3389,8 +3389,10 @@ test.each([
   };
   const [merger, reviewer] = ordinary.stages!.map(runtime);
   expect(refresh.stages!.map(runtime)).toEqual([merger, reviewer, merger]);
-  expect(merger).toMatchObject({ engine: rows.merger.engine, model: rows.merger.model, effort: rows.merger.effort });
-  expect(reviewer).toMatchObject({ engine: rows.reviewer.engine, model: rows.reviewer.model, effort: rows.reviewer.effort });
+  // A role row saved on a retired model launches on its replacement.
+  const { modelForLaunch } = await import("@/lib/agent/models");
+  expect(merger).toMatchObject({ engine: rows.merger.engine, model: modelForLaunch(rows.merger.engine, rows.merger.model), effort: rows.merger.effort });
+  expect(reviewer).toMatchObject({ engine: rows.reviewer.engine, model: modelForLaunch(rows.reviewer.engine, rows.reviewer.model), effort: rows.reviewer.effort });
   expect(refresh.stages!.map(stage => stage.effectiveRole.roleId)).toEqual(["merger", "reviewer", "merger"]);
   if (rows.merger.engine === "claude") {
     for (const stage of refresh.stages!) {

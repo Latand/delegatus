@@ -523,7 +523,7 @@ test("spawn admission rejects an explicit model outside the selected engine cata
 
   expect(response.status).toBe(400);
   expect(await response.json()).toEqual({
-    error: "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+    error: "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra",
   });
 });
 
@@ -3503,7 +3503,7 @@ test("unknown Codex models reject before image blob and receipt mutation", async
     }), dependencies);
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({
-      error: "invalid codex model id \"gpt-5.3-codex-spark\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+      error: "invalid codex model id \"gpt-5.3-codex-spark\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra",
     });
     expect(storageCalled).toBeFalse();
     expect(Object.keys(agentRegistry().snapshot().receipts).sort()).toEqual(beforeReceipts);
@@ -4728,7 +4728,7 @@ test("structured spawn binds the launch tier as an inherited preference on a pri
   const previousRegistry = agentRegistry();
   const account = createManagedCodexAccount("Successor carrier");
   fs.writeFileSync(path.join(account.home, "auth.json"), "{}", { mode: 0o600 });
-  fs.writeFileSync(path.join(account.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.1-sol", service_tiers: [{ id: "priority" }] }] }));
+  fs.writeFileSync(path.join(account.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.2-sol", service_tiers: [{ id: "priority" }] }] }));
   store.setEngineRouting("codex", account.id);
   const previous = { LLV_SPAWN_TRANSPORT: process.env.LLV_SPAWN_TRANSPORT, LLV_STRUCTURED_HOSTS: process.env.LLV_STRUCTURED_HOSTS, LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET };
   Object.assign(process.env, { LLV_SPAWN_TRANSPORT: "structured", LLV_STRUCTURED_HOSTS: "1", LLV_RUNTIME_HOST_SOCKET: path.join(cwd, "unused.sock") });
@@ -4742,6 +4742,7 @@ test("structured spawn binds the launch tier as an inherited preference on a pri
     const response = await post({ inheritedServiceTier: "ultrafast" }, "inherited-speed-successor");
     expect({ status: response.status, body: response.status === 202 ? null : await response.json() }).toEqual({ status: 202, body: null });
     const receipt = store.spawnReceiptForClientAttempt("inherited-speed-successor");
+    expect(receipt?.launchProfile.model).toBe("gpt-6.2-sol");
     expect(receipt?.accountId).toBe(account.id);
     expect(receipt?.launchProfile.serviceTier).toBeUndefined();
     expect(receipt?.launchProfile.fast).not.toBeTrue();
@@ -4752,5 +4753,125 @@ test("structured spawn binds the launch tier as an inherited preference on a pri
     setAgentRegistryForTests(previousRegistry);
     store.close();
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});
+
+test("an explicit retired Codex model is refused before reservation while accepted replays keep their history", async () => {
+  const { accountManager, resolveHealthySpawnAccount } = await import("@/lib/accounts/manager");
+  const cwd = fs.mkdtempSync(path.join(routeSandbox, "retired-model-digest-replay-"));
+  const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const account = createManagedCodexAccount("Retired model replay");
+  fs.writeFileSync(path.join(account.home, "auth.json"), "{}", { mode: 0o600 });
+  fs.writeFileSync(path.join(account.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }] }));
+  store.setEngineRouting("codex", account.id);
+  const previous = {
+    transport: process.env.LLV_SPAWN_TRANSPORT,
+    hosts: process.env.LLV_STRUCTURED_HOSTS,
+    events: process.env.LLV_RUNTIME_EVENTS,
+    socket: process.env.LLV_RUNTIME_HOST_SOCKET,
+    ui: process.env.NEXT_PUBLIC_RUNTIME_UI,
+  };
+  process.env.LLV_SPAWN_TRANSPORT = "structured";
+  process.env.LLV_STRUCTURED_HOSTS = "1";
+  process.env.LLV_RUNTIME_EVENTS = "1";
+  process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "runtime.sock");
+  process.env.NEXT_PUBLIC_RUNTIME_UI = "1";
+  let dispatches = 0;
+  const deferredWork: Array<() => Promise<void>> = [];
+  const accountId = account.id;
+  const dependencies = {
+    ...structuredRouteDependencies(cwd),
+    registry: () => store,
+    engineReadiness: () => "connected" as const,
+    resolveHealthySpawnAccount,
+    resolveSpawnAccount: (engine: "claude" | "codex" | "copilot", id: string | null) => accountManager.resolveSpawn(engine, id),
+    defer: (work: () => Promise<void>) => { deferredWork.push(work); },
+    spawnStructuredConversation: async (input: Parameters<NonNullable<Parameters<typeof POST.withDependencies>[1]>["spawnStructuredConversation"]>[0]) => {
+      dispatches += 1;
+      return { ok: true, target: null, path: null, effectivePermissionMode: "default",
+        launchId: input.receipt.launchId, conversationId: input.receipt.conversationId, launched: true,
+        retrySafe: false, initialMessage: "delivered", state: "settled" };
+    },
+  } as NonNullable<Parameters<typeof POST.withDependencies>[1]>;
+  const attemptId = "retired_model_replay_20261120";
+  const post = (clientAttemptId: string, model = "gpt-6.1-sol", prompt = "Continue") => POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+    method: "POST",
+    headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ engine: "codex", model, accountId, effort: "high", cwd,
+      title: "Continue Codex work", prompt, clientAttemptId }),
+  }), dependencies);
+  try {
+    // A new request that names the retired model is refused before any reservation.
+    const beforeReceipts = Object.keys(store.snapshot().receipts).sort();
+    const refusal = {
+      code: "model_retired",
+      error: "codex model \"gpt-6.1-sol\" is retired for new launches; choose \"gpt-6.2-sol\" or another current model",
+    };
+    const refused = await post("retired_model_fresh_20261120");
+    expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 400, body: refusal });
+    expect(store.spawnReceiptForClientAttempt("retired_model_fresh_20261120")).toBeNull();
+    expect(Object.keys(store.snapshot().receipts).sort()).toEqual(beforeReceipts);
+    expect({ dispatches, deferred: deferredWork.length }).toEqual({ dispatches: 0, deferred: 0 });
+    // The same refusal on a retry: stable text, still no work.
+    const again = await post("retired_model_fresh_20261120");
+    expect({ status: again.status, body: await again.json() }).toEqual({ status: 400, body: refusal });
+    expect({ dispatches, deferred: deferredWork.length, receipts: Object.keys(store.snapshot().receipts).sort() })
+      .toEqual({ dispatches: 0, deferred: 0, receipts: beforeReceipts });
+
+    // An eligible explicit model is the positive control.
+    const first = await post(attemptId, "gpt-6.2-sol");
+    expect(first.status).toBe(202);
+    const firstBody = await first.json() as { launchId: string };
+    await deferredWork.shift()?.();
+    expect(dispatches).toBe(1);
+    const receipt = store.spawnReceiptForClientAttempt(attemptId)!;
+    expect(receipt.launchProfile.model).toBe("gpt-6.2-sol");
+    const identity = (model: string) => spawnRequestDigests({
+      engine: receipt.engine, cwd: receipt.cwd, model,
+      effort: receipt.launchProfile.effort, fast: receipt.launchProfile.fast,
+      accountId: receipt.accountId, role: null, title: receipt.launchProfile.title!,
+      mcpServers: receipt.launchProfile.mcpServers,
+      ...(receipt.launchProfile.plugins.length ? { plugins: receipt.launchProfile.plugins } : {}),
+      parent: null, ["prompt"]: "Continue", images: [],
+    });
+    expect(receipt.requestDigest).not.toBeNull();
+    expect([identity("gpt-6.2-sol").current, identity("gpt-6.2-sol").withoutTitle]).toContain(receipt.requestDigest!);
+    const legacyState = store.snapshot();
+    // A genuine pre-retirement receipt: the request named the retired model and it ran.
+    legacyState.receipts[receipt.launchId]!.launchProfile.model = "gpt-6.1-sol";
+    legacyState.receipts[receipt.launchId]!.requestDigest = receipt.requestDigest === identity("gpt-6.2-sol").current
+      ? identity("gpt-6.1-sol").current : identity("gpt-6.1-sol").withoutTitle;
+    fs.writeFileSync(store.filename, `${JSON.stringify(legacyState, null, 2)}\n`);
+    const restarted = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
+    dependencies.registry = () => restarted;
+
+    // Replaying that accepted request returns its history and creates no work.
+    const replay = await post(attemptId);
+    expect(replay.status).toBe(202);
+    expect(await replay.json()).toMatchObject({ launchId: firstBody.launchId, conversationId: receipt.conversationId });
+    expect(dispatches).toBe(1);
+    expect((await post(attemptId, "gpt-6.1-sol", "Changed request")).status).toBe(409);
+    expect(dispatches).toBe(1);
+    expect(restarted.spawnReceiptForClientAttempt(attemptId)?.launchProfile.model).toBe("gpt-6.1-sol");
+    expect(Object.keys(restarted.snapshot().receipts)).toHaveLength(1);
+    expect(deferredWork).toHaveLength(0);
+    // Transitional releases recorded the successor's digest for the old input.
+    legacyState.receipts[receipt.launchId]!.requestDigest = receipt.requestDigest;
+    fs.writeFileSync(store.filename, JSON.stringify(legacyState));
+    const transitional = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
+    try {
+      dependencies.registry = () => transitional;
+      expect((await post(attemptId)).status).toBe(202);
+      expect(deferredWork).toHaveLength(0);
+      expect(dispatches).toBe(1);
+    } finally { transitional.close(); }
+    restarted.close();
+  } finally {
+    store.close();
+    for (const [key, value] of Object.entries(previous)) {
+      const envKey = ({ transport: "LLV_SPAWN_TRANSPORT", hosts: "LLV_STRUCTURED_HOSTS", events: "LLV_RUNTIME_EVENTS",
+        socket: "LLV_RUNTIME_HOST_SOCKET", ui: "NEXT_PUBLIC_RUNTIME_UI" } as const)[key as keyof typeof previous];
+      if (value === undefined) delete process.env[envKey]; else process.env[envKey] = value;
+    }
   }
 });

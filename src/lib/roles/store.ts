@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { effortScale } from "@/lib/agent/efforts";
 import { validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
-import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
+import { modelForLaunch, normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 
 import {
   appendRoleMappingAudit,
@@ -499,16 +499,21 @@ export function changeRoleMapping(
   }, options.writer);
 }
 
+function currentRoleConfig(shipped: RoleConfig, override?: Partial<RoleConfig>): RoleConfig {
+  const config = { ...shipped, ...override };
+  return { ...config, model: modelForLaunch(config.engine, config.model) };
+}
+
 export function mergeRoleDefinitions(overrides: Partial<Record<RoleId, RoleOverride>>): RoleDefinition[] {
   return ROLE_DEFAULTS.map((role) => {
     const override = overrides[role.id];
     return {
       ...role,
-      config: { ...role.config, ...override?.config },
+      config: currentRoleConfig(role.config, override?.config),
       promptScaffold: override?.promptScaffold ?? role.promptScaffold,
       ...(hasVariants(role.id) ? {
         variants: Object.fromEntries((ROLE_VARIANT_IDS[role.id] as readonly RoleVariantId[]).map((key) =>
-          [key, { ...shippedVariantConfig(role.id, key)!, ...override?.variants?.[key] }])),
+          [key, currentRoleConfig(shippedVariantConfig(role.id, key)!, override?.variants?.[key])])),
       } : {}),
     };
   });

@@ -118,7 +118,7 @@ isolated child checks remove that variable. Direct hooks resolve their own manag
 The current app-server WebSocket lifecycle is:
 
 1. `initialize`, then the `initialized` notification.
-2. `thread/start` with model `gpt-6.1-sol`, provider fallback disabled,
+2. `thread/start` with model `gpt-6.2-sol`, provider fallback disabled,
    `approvalPolicy: never`, `sandbox: danger-full-access`,
    `serviceName: codex_cloud`, an `environmentConfigId` and
    `deferredEnvironment: false` so uploads can run before

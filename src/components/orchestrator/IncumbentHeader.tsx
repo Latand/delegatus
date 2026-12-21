@@ -9,7 +9,8 @@ import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
 import { reasoningTierLabel } from "@/components/RuntimePill";
-import { modelDisplayName } from "@/lib/agent/models";
+import { useRuntimeSession } from "@/hooks/useRuntime";
+import { modelDisplayName, modelForLaunch } from "@/lib/agent/models";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
@@ -90,7 +91,8 @@ export function IncumbentHeader({
   inline?: boolean;
 }) {
   const { t } = useSeatLocale(project);
-  const { engine, model, modelName, effortName, account, context } = incumbentIdentity(t, incumbent, file, catalog);
+  const pendingModel = useRuntimeSession((incumbent?.designated ? incumbent.conversationId : null) ?? file?.conversationId ?? null)?.session.pendingReconfigure?.model ?? null;
+  const { engine, model, modelName, effortName, account, context } = incumbentIdentity(t, incumbent, file, catalog, pendingModel);
   const working = Boolean(file && file.activity === "live" && file.proc === "running");
 
   return (
@@ -200,11 +202,13 @@ export function IncumbentHeader({
 }
 
 /** Who holds the seat, as every desktop surface names it: the status read's
-    answer, else what the board's own card carries. */
-export function incumbentIdentity(t: TFunction, incumbent: OrchestratorIncumbent | null, file: FileEntry | null, catalog: LaunchAccountCatalog | null) {
+    answer, else what the board's own card carries. A runtime change the host
+    has accepted but not yet applied names the model the next turn will run. */
+export function incumbentIdentity(t: TFunction, incumbent: OrchestratorIncumbent | null, file: FileEntry | null, catalog: LaunchAccountCatalog | null,
+  pendingModel: string | null = null) {
   const designated = incumbent?.designated ? incumbent : null;
   const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" || file?.engine === "antigravity" ? file.engine : null);
-  const model = designated?.model ?? file?.model ?? null;
+  const model = pendingModel ? modelForLaunch(engine ?? "", pendingModel) : designated?.model ?? file?.model ?? null;
   const effort = designated?.effort ?? null;
   const accountId = designated?.accountId ?? null;
   const account = accountId && (engine === "claude" || engine === "codex" || engine === null)

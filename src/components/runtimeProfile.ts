@@ -1,6 +1,6 @@
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
-import { ENGINE_MODELS, claudeCatalogModelId, modelDisplayName } from "@/lib/agent/models";
+import { ENGINE_MODELS, claudeCatalogModelId, modelDisplayName, modelForLaunch } from "@/lib/agent/models";
 import type { TFunction } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
@@ -159,11 +159,33 @@ export function defaults(file: FileEntry): RuntimeDraft {
   return { model, effort: efforts.includes(file.effort ?? "") ? file.effort! : efforts[0]!, fast: file.serviceTier ? !["default", "standard"].includes(file.serviceTier) : file.fast ?? false, ...tierField(file.serviceTier) };
 }
 
+/** New selections record the conversation model they were chosen against. Older
+    records can still identify a superseded selection when they name the retired
+    model or match the original launch after a different model was observed. */
+function readStoredSelection(file: FileEntry, key: string): Partial<RuntimeDraft> | null {
+  const value = JSON.parse(localStorage.getItem(key) ?? "null") as
+    (Partial<RuntimeDraft> & { basedOnModel?: string | null }) | null;
+  if (!value || typeof value !== "object") return null;
+  const running = runningModelId(file);
+  const selected = typeof value.model === "string" ? value.model : undefined;
+  const model = modelForLaunch(file.engine, selected);
+  if (running && "basedOnModel" in value) {
+    if (value.basedOnModel !== running) return null;
+  } else if (running && selected && (selected !== model || selected === launchedModelId(file))) {
+    if (running !== selected && running !== model) return null;
+  }
+  return { ...value, model };
+}
+
+export function storeRuntimeSelection(file: FileEntry, key: string, value: RuntimeProfile): void {
+  localStorage.setItem(key, JSON.stringify({ ...value, basedOnModel: runningModelId(file) }));
+}
+
 /** The live-tmux persisted draft (full), or the conversation's defaults. */
 export function readDraft(file: FileEntry): RuntimeDraft {
   const fallback = defaults(file);
   try {
-    const value = JSON.parse(localStorage.getItem(storageKey(file)) ?? "null") as Partial<RuntimeDraft> | null;
+    const value = readStoredSelection(file, storageKey(file));
     const engine = file.engine as RuntimeProfileEngine;
     const model = isSelectableDraftModel(engine, value?.model) ? value!.model : fallback.model;
     const efforts = effortScale(engine, model) ?? [];
@@ -189,7 +211,8 @@ function storedServiceTier(engine: string, value: Partial<RuntimeDraft> | null, 
 /** The persisted resume profile for a conversation, or its defaults — for
     *display* only (the picker always needs a concrete model/effort to show). */
 export function readResumeDraft(file: FileEntry): RuntimeDraft {
-  return savedResumeProfile(file) ?? defaults(file);
+  const draft = savedResumeProfile(file) ?? defaults(file);
+  return { ...draft, model: modelForLaunch(file.engine, draft.model) };
 }
 
 /**
@@ -205,10 +228,10 @@ export function savedResumeProfile(file: FileEntry): RuntimeDraft | null {
 function readConcreteProfile(file: FileEntry, key: string): RuntimeDraft | null {
   const fallback = defaults(file);
   try {
-    const value = JSON.parse(localStorage.getItem(key) ?? "null") as Partial<RuntimeDraft> | null;
+    const value = readStoredSelection(file, key);
     if (!value) return null;
     const engine = file.engine as RuntimeProfileEngine;
-    const model = isSelectableDraftModel(engine, value.model) ? value.model : fallback.model;
+    const model = isSelectableDraftModel(engine, value.model) ? value.model : modelForLaunch(engine, fallback.model);
     const efforts = effortScale(engine, model) ?? [];
     return {
       model,
@@ -224,7 +247,7 @@ function readConcreteProfile(file: FileEntry, key: string): RuntimeDraft | null 
 /** The sparse auto-apply profile (only explicitly-selected fields), or null. */
 export function readProfile(file: FileEntry): RuntimeProfile | null {
   try {
-    const value = JSON.parse(localStorage.getItem(profileKey(file)) ?? "null") as RuntimeProfile | null;
+    const value = readStoredSelection(file, profileKey(file));
     if (!value || typeof value !== "object") return null;
     const engine = file.engine as RuntimeProfileEngine;
     const profile: RuntimeProfile = {};
@@ -255,7 +278,7 @@ export function writeProfile(file: FileEntry, patch: RuntimeProfile): RuntimePro
   }
   if (engine !== "codex") delete next.fast;
   try {
-    localStorage.setItem(profileKey(file), JSON.stringify(next));
+    storeRuntimeSelection(file, profileKey(file), next);
   } catch { /* quota/opaque-origin: the in-memory selection still rides the send */ }
   return next;
 }
@@ -267,7 +290,7 @@ export function writeProfile(file: FileEntry, patch: RuntimeProfile): RuntimePro
     edits it — auto-apply IS the save (issue #390 §5). */
 export function writeResumeProfile(file: FileEntry, patch: RuntimeProfile): RuntimeDraft {
   const engine = file.engine as RuntimeProfileEngine;
-  const current = savedResumeProfile(file) ?? defaults(file);
+  const current = readResumeDraft(file);
   const next: RuntimeDraft = { ...current, ...patch };
   if (patch.model !== undefined) {
     next.effort = clampEffortToScale(engine, next.model, next.effort) ?? next.effort;
@@ -277,7 +300,7 @@ export function writeResumeProfile(file: FileEntry, patch: RuntimeProfile): Runt
   if (patch.fast !== undefined) next.serviceTier = (patch as Partial<RuntimeDraft>).serviceTier ?? null;
   if (engine !== "codex" || !next.serviceTier) delete next.serviceTier;
   try {
-    localStorage.setItem(resumeKey(file), JSON.stringify(next));
+    storeRuntimeSelection(file, resumeKey(file), next);
   } catch { /* quota/opaque-origin: the in-memory selection still rides the send */ }
   return next;
 }
@@ -312,7 +335,9 @@ export function effectiveProfile(file: FileEntry): RuntimeDraft {
 /** The subset of a concrete draft to ride a structured send as `runtime`: only
     the fields the user explicitly selected (from the sparse profile), so an
     unselected display default never overrides the host's own runtime. */
-export function sendRuntimeFrom(file: FileEntry): RuntimeProfile | undefined {
+export function sendRuntimeFrom(file: FileEntry, pendingModel?: string | null): RuntimeProfile | undefined {
+  // The host has accepted the next configuration and owns the turn boundary.
+  if (pendingModel) return undefined;
   const profile = readProfile(file);
   if (!profile) return undefined;
   const engine = file.engine as RuntimeProfileEngine;

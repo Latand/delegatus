@@ -12,7 +12,7 @@ import { LegatusRow } from "@/components/settings/LegatusRow";
 import { SettingsDensity } from "@/components/settings/settingsRows";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { tokenRate } from "@/lib/activity/tokenPrices";
-import { CLAUDE_ALIAS_RELEASES, CODEX_GPT61_SOL_MODEL, defaultModelFor, ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
+import { CLAUDE_ALIAS_RELEASES, CODEX_GPT62_SOL_MODEL, defaultModelFor, ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
 import { useLocale } from "@/lib/i18n";
 import type { RoleConfig } from "@/lib/roles/types";
 
@@ -171,7 +171,7 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
   const cost = estimate(launch.model);
   const costFormat = new Intl.NumberFormat(locale === "uk" ? "uk-UA" : "en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   /* One cheaper step from the Claude default; once on Codex nothing further is offered. */
-  const cheaperModel = CODEX_GPT61_SOL_MODEL;
+  const cheaperModel = CODEX_GPT62_SOL_MODEL;
   const cheaperCost = engine === "claude" ? estimate(cheaperModel, "codex") : null;
 
   /* With `go`, the row's action reads that label and leads to the step `testId` names, in place of Change. */

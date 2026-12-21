@@ -29,7 +29,9 @@ fs.chmodSync(MCP_STUB, 0o755);
 /* spawnSync chdir's into the launch cwd to enumerate MCP servers, so it must be a
    real directory. */
 const WORKTREE = path.join(MCP_STUB_DIR, "worktree");
+const CODEX_HOME = path.join(MCP_STUB_DIR, "codex-home");
 fs.mkdirSync(WORKTREE, { recursive: true });
+fs.mkdirSync(CODEX_HOME, { recursive: true });
 const OLD_CODEX_BINARY = process.env.LLV_CODEX_BINARY;
 process.env.LLV_CODEX_BINARY = MCP_STUB;
 
@@ -181,7 +183,7 @@ function launchDeps(over: Partial<LaunchAttachDeps> = {}): LaunchAttachDeps {
     materializedPath: null,
     resolveByPath: () => ({ ok: false, error: "not scanned yet", status: 404 }),
     resumeSpecForSession,
-    homeForAccount: () => "/repo/.codex-home",
+    homeForAccount: () => CODEX_HOME,
     accountLabelFor: (_engine, accountId) => `${accountId} · codex`,
     ...over,
   };
@@ -212,7 +214,7 @@ test("a finalized launch composes from its durable receipt while the scanner cat
   if (res.ok) {
     expect(res.value.cwd).toBe(WORKTREE);
     expect(res.value.command).toContain(`resume ${SESSION_ID}`);
-    expect(res.value.command).toContain("CODEX_HOME='/repo/.codex-home'");
+    expect(res.value.command).toContain(`CODEX_HOME='${CODEX_HOME}'`);
     expect(res.value.command).toContain("'mcp_servers.viewer.enabled=true'");
     expect(res.value.fullCommand.startsWith(`cd '${WORKTREE}' && `)).toBe(true);
     expect(res.value.accountLabel).toBe("work · codex");
@@ -244,20 +246,24 @@ for (const { serviceTier, fast, expectedTier } of [
   });
 }
 
-for (const serviceTier of ["ultrafast", undefined]) {
-  test(`path attach preserves service tier ${serviceTier ?? "unset"}`, () => {
+for (const { serviceTier, fast, expectedTier } of [
+  { serviceTier: "ultrafast", fast: true, expectedTier: "ultrafast" },
+  { serviceTier: undefined, fast: true, expectedTier: "priority" },
+  { serviceTier: undefined, fast: null, expectedTier: null },
+]) {
+  test(`path attach preserves service tier ${serviceTier ?? `legacy fast=${fast}`}`, () => {
     const entry = file({ path: "/repo/rollout.jsonl", engine: "codex", root: "codex-sessions", cwd: WORKTREE });
     const res = resolveAttachCommand(entry.path, deps([entry], {
-      launchProfileForPath: () => ({ model: "gpt-6-astra", effort: "high", serviceTier }),
+      launchProfileForPath: () => ({ model: "gpt-6-astra", effort: "high", fast, serviceTier }),
       resumeSpecFor: (_root, _path, options) => resumeSpecForSession(
-        "codex", SESSION_ID, options?.cwd ?? WORKTREE, "/repo/.codex-home", options,
+        "codex", SESSION_ID, options?.cwd ?? WORKTREE, CODEX_HOME, options,
       ),
     }));
     expect(res.ok).toBeTrue();
     if (res.ok) {
-      if (serviceTier) {
-        expect(res.value.command).toContain("-c 'service_tier=ultrafast'");
-        expect(res.value.command).not.toContain("service_tier=priority");
+      if (expectedTier) {
+        expect(res.value.command).toContain(`-c 'service_tier=${expectedTier}'`);
+        if (serviceTier) expect(res.value.command).not.toContain("service_tier=priority");
       } else {
         expect(res.value.command).not.toContain("service_tier=");
       }

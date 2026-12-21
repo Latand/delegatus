@@ -114,7 +114,7 @@ import {
 } from "@/lib/accounts/projectBindings";
 import { agentRegistry, readOnlyConversationLookupFromSnapshot, RegistryWriterBusyError, type AgentRegistry, type ConversationLookup, type DeliveryUncertaintyAcknowledgement } from "@/lib/agent/registry";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
-import { ENGINE_MODELS, validateLaunchModel } from "@/lib/agent/models";
+import { launchModelIds, MODEL_RETIRED, retiredLaunchModelError, validateLaunchModel } from "@/lib/agent/models";
 import { nativeCallerSources } from "@/lib/attention/nativeCallerSources";
 import { nativeCallerRefusal, resolveNativeCaller, type NativeCallerReason } from "@/lib/attention/nativeCaller";
 import { processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentityProbe } from "@/lib/processIdentity";
@@ -1732,13 +1732,20 @@ function validateExplicitMcpLaunchModel(args: McpToolArgs, fallbackRole?: string
   if (args.engine === "claude" || args.engine === "codex" || args.engine === "copilot" || args.engine === "antigravity") engine = args.engine;
   else if (role?.ok && role.value) engine = role.value.config.engine;
   if (!engine) return;
+  const retired = retiredLaunchModelError(engine, model);
+  if (retired) {
+    throw new McpToolRefusal(retired, {
+      code: MODEL_RETIRED,
+      violations: [{ field: "model", message: retired, expected: `one of: ${launchModelIds(engine).join(", ")}` }],
+    });
+  }
   const validation = validateLaunchModel(engine, model);
   if (!("error" in validation)) return;
   throw new McpToolRefusal(validation.error, {
     violations: [{
       field: "model",
       message: validation.error,
-      expected: `one of: ${ENGINE_MODELS[engine].map((option) => option.id).join(", ")}`,
+      expected: `one of: ${launchModelIds(engine).join(", ")}`,
     }],
   });
 }
@@ -6098,7 +6105,7 @@ function seatTickFenceAnswer(project: string, wakeIntervalMs: number, now: numbe
  *
  * `PUT /api/roles` answers a seat "sign in required" and no other tool wrote
  * the mapping, so a policy the operator gave in words (builders on Sonnet 5.5,
- * reviewers on GPT-6.1-Sol) needed a hand edit of role-presets.json. This is the
+ * reviewers on GPT-6.2-Sol) needed a hand edit of role-presets.json. This is the
  * same patch and the same store, reached through the caller identity the MCP
  * server derives:
  *

@@ -757,20 +757,20 @@ values; the placeholders must be resolved before submission):
   "stages": [
     {
       "id": "solve", "kind": "run", "role": {"roleId": "builder"},
-      "engine": "codex", "model": "gpt-6.1-sol", "effort": "high",
+      "engine": "codex", "model": "gpt-6.2-sol", "effort": "high",
       "access": "read-write", "sandbox": "restricted",
       "prompt": "BOUND_TASK_VISIBLE_BRIEF", "next": "review"
     },
     {
       "id": "review", "kind": "run", "role": {"roleId": "reviewer"},
-      "engine": "codex", "model": "gpt-6.1-sol", "effort": "high",
+      "engine": "codex", "model": "gpt-6.2-sol", "effort": "high",
       "access": "read-only", "sandbox": "restricted",
       "prompt": "BOUND_NEUTRAL_REVIEW_BRIEF", "next": null,
       "onFail": {"to": "fix", "maxRounds": 1, "onExhausted": "park"}
     },
     {
       "id": "fix", "kind": "run", "role": {"roleId": "builder"},
-      "engine": "codex", "model": "gpt-6.1-sol", "effort": "high",
+      "engine": "codex", "model": "gpt-6.2-sol", "effort": "high",
       "access": "read-write", "sandbox": "restricted",
       "prompt": "BOUND_INTERNAL_FINDINGS_ONLY", "next": "review"
     }

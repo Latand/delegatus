@@ -1,3 +1,4 @@
+import { CODEX_GPT62_SOL_MODEL } from "@/lib/agent/models";
 import type { Database } from "bun:sqlite";
 import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
@@ -813,7 +814,7 @@ export async function reserveRelayActionVerificationAsync(requestId: string, lea
   return result;
 }
 /** New targets use Cloud; existing settings are retained when targets refresh. */
-export const RELAY_DEFAULT_MODEL = "gpt-6.1-sol";
+export const RELAY_DEFAULT_MODEL = CODEX_GPT62_SOL_MODEL;
 
 export function newTargetSettings(
   target: ExternalRelayTarget,

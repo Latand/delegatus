@@ -532,7 +532,7 @@ test("generic spawn cannot create a curator receipt without the pass admission c
   try {
     response = await executeSpawnRequest(new NextRequest("http://127.0.0.1/api/spawn", {
       method: "POST", headers: { origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", host: "127.0.0.1", "content-type": "application/json" },
-      body: JSON.stringify({ clientAttemptId: pass!.id, title: "Role memory curation", engine: "codex", model: "gpt-6.1-sol", cwd, prompt: "inspect",
+      body: JSON.stringify({ clientAttemptId: pass!.id, title: "Role memory curation", engine: "codex", model: "gpt-6.2-sol", cwd, prompt: "inspect",
         role: "curator", project, mcpServers: [] }),
     }), { ...dependencies, defer: () => {} });
   } finally {

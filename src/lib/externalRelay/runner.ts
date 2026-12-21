@@ -1,3 +1,4 @@
+import { modelForLaunch } from "@/lib/agent/models";
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
 import { answerOwnerLegatus, type OwnerLegatusPorts } from "./ownerLegatus";
@@ -705,6 +706,7 @@ export async function runClaimedRequest(
   const configuredTarget = relay.targets.find((item) => item.id === request.target_id);
   let cloud = configuredTarget?.engine === "codex-cloud";
   const target = configuredTarget ? { ...configuredTarget, engine: configuredTarget.engine === "codex-cloud" ? "codex" as const : configuredTarget.engine } : undefined;
+  if (target?.engine) target.model = modelForLaunch(target.engine, target.model);
   activeTarget = target ?? null;
   if (!target || !target.engine || !target.model)
     return finish(declined(leaseId, "not_configured"));

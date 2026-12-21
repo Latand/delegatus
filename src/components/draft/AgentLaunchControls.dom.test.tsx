@@ -51,7 +51,7 @@ beforeEach(() => {
     const tierRead = /^\/api\/accounts\/codex\/models\?account=(.+)$/.exec(String(input));
     if (tierRead) {
       const id = decodeURIComponent(tierRead[1]!);
-      return { ok: true, status: 200, json: async () => ({ accounts: [{ id, label: id, models: [{ slug: "gpt-6.1-sol", tiers: codexTiers[id] ?? [] }] }] }) } as Response;
+      return { ok: true, status: 200, json: async () => ({ accounts: [{ id, label: id, models: [{ slug: "gpt-6.2-sol", tiers: codexTiers[id] ?? [] }] }] }) } as Response;
     }
     return { ok: true, status: 200, json: async () => ({}) } as Response;
   }) as typeof fetch;
@@ -268,6 +268,7 @@ test("ultrafast is a speed choice where the launch account's catalog lists it, a
   flushSync(() => undefined);
   const select = host.querySelector('select[aria-label*="peed"]') as HTMLSelectElement;
   const ultra = select.querySelector('option[value="ultrafast"]') as HTMLOptionElement;
+  expect(draft().model).toBe("gpt-6.2-sol");
   expect(ultra.disabled).toBe(false);
   expect(ultra.textContent).toBe("ultrafast");
   flushSync(() => draft().setSpeed("ultrafast"));
@@ -292,5 +293,5 @@ test("an account whose catalog lacks ultrafast offers it disabled, naming the ac
   const ultra = select.querySelector('option[value="ultrafast"]') as HTMLOptionElement;
   expect(ultra.disabled).toBe(true);
   /* A stored choice the account cannot take shows the reason as the select's own text. */
-  expect(ultra.textContent).toBe("ultrafast — codex-a doesn't offer Ultrafast for GPT\u20116.1\u2011Sol (offers: Fast)");
+  expect(ultra.textContent).toBe("ultrafast — codex-a doesn't offer Ultrafast for GPT\u20116.2\u2011Sol (offers: Fast)");
 });
