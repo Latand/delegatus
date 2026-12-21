@@ -96,6 +96,41 @@ test("ignore strips parts; a media-only reply keeps its local references for sta
   expect(checkedAnswerV2(reply("", "plain", { attachments: [{path:"exec-1.png",kind:"photo",caption:"x"}] }), request, caps)).not.toBeNull();
 });
 
+test("a plain reply carrying Markdown is sent formatted so its links stay clickable", () => {
+  const linked = "GLM hosting: [hetzner](https://www.hetzner.com/cloud) and [ovh](https://www.ovh.com/) are cheapest.";
+  const drops: import("./answerV2").AnswerDrop[] = [];
+  expect(checkedAnswerV2(reply(linked, "plain"), request, caps, undefined, drops)).toMatchObject({ format: "rich_markdown", text: linked });
+  expect(checkedAnswerV2(reply("**Done** with `fix`", "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text: "**Done** with `fix`" });
+  expect(drops).toEqual([]);
+  // Text without Markdown keeps the plain choice, including bare links and list markers.
+  // A link written in brackets is formatting even when its label is the address.
+  const explicit = "Prices: [https://www.hetzner.com/cloud](https://www.hetzner.com/cloud)";
+  expect(checkedAnswerV2(reply(explicit, "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text: explicit });
+  expect(checkedAnswerV2(reply("*Note:* see [ovh](https://www.ovh.com/)", "plain"), request, caps)).toMatchObject({ format: "rich_markdown" });
+  for (const text of ["see https://example.com/a for details", "- one\n- two", "5 * 3 * 2 = 30", "snake_case_name",
+    "edit __init__ in the package", "rename _private_ helpers"])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "plain", text });
+  // The receiving service admits only public https links in rich text. Outside that
+  // subset the reply degrades as a refused rich reply always has, never as raw syntax.
+  expect(checkedAnswerV2(reply("Read [the notes](http://example.com/notes) first", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "Read the notes http://example.com/notes first" });
+  // An image by address cannot post in rich text; plain text keeps its words and address.
+  expect(checkedAnswerV2(reply("Chart: ![chart](https://example.com/a.png)", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "Chart: chart https://example.com/a.png" });
+  expect(checkedAnswerV2(reply("Chart: ![](https://example.com/a.png)", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "Chart: https://example.com/a.png" });
+  // Underscore emphasis over words, emphasis around escaped or nested content,
+  // and links whose label is the address written another way are formatting.
+  for (const text of ["Please read _this warning_.", "Please read __this warning__.", "**price\\_per\\_hour**", "**see __init__**", "*a _b_ c*",
+    "[https://example.com/a\\_b](https://example.com/a_b)"])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text });
+  // The rich subset refuses reference links; the plain fallback keeps the address without the syntax.
+  expect(checkedAnswerV2(reply("See [https://example.com/][ref]\n\n[ref]: https://example.com/", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "See https://example.com/" });
+  for (const text of ["see <https://example.com/a> for details", "www.example.com is up"])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "plain", text });
+});
+
 test("rich replies keep formatting around mention labels and still refuse unsafe targets", () => {
   const mention = "[Person](tg://user?id=7)";
   const literal = "`" + mention + "`";

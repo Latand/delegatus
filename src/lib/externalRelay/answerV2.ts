@@ -2,7 +2,7 @@ import { inlineLinks, mentionId } from "../telegram/inlineLinks";
 import { ExternalRelayError } from "./client";
 import { checkedMentions, photoReferenceSource } from "./composition";
 import net from "node:net";
-import { relayPlainText } from "./answerText";
+import { relayMarkdownFormatting, relayPlainText } from "./answerText";
 import { checkedAnswer, checkedRound, type ExternalRelayRequest, type ExternalRelayDecision, type RelayUrlButton, type RelayMediaKind, type RelayMention } from "./protocol";
 
 export type AnswerDrop = { part: string; index?: number; reason: string };
@@ -217,6 +217,13 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
   } else if (/!\[[^\]]*\]\(attachment:/.test(raw.text)) throw new ExternalRelayError("invalid_format", 422);
   let format: "plain" | "rich_markdown" = raw.format === "rich_markdown" ? "rich_markdown" : "plain";
   let text = raw.text;
+  // The service escapes plain text, so Markdown would post literally and its
+  // links would not be links. Send it formatted when the rich subset admits
+  // it, through the same rich checks; otherwise as readable text.
+  if (format === "plain" && relayMarkdownFormatting(text)) {
+    if (!mentions.length && !richTextRefusal(text, caps)) format = "rich_markdown";
+    else text = relayPlainText(text, options.scrubPlain);
+  }
   if (format === "rich_markdown") {
     const normalized = relayMentionLabels(text, mentions);
     if (normalized.text !== text && [...text].length <= caps.richMax) {
@@ -257,5 +264,5 @@ export function formatSection(request: ExternalRelayRequest): string {
   return answerCapabilities(request, "").rich ? `<format>\n${JSON.stringify(request.input.format).replace(/</g, "\\u003c")}\n</format>\n` : "";
 }
 export function richAnswerInstructions(caps: AnswerCapabilities, owner = false): string {
-  return `${owner ? "When relay_answer is available, call it before you finish with text set to your chat reply; its format is rich_markdown unless you set plain, and each call replaces the previous one." : 'Use format "rich_markdown" for formatted replies.'} Markdown bold, italic, links, lists, tables, headings and code render following <format>, at most ${caps.richMax} characters. format plain sends literal unformatted text, at most ${caps.plainMax} characters.${caps.mentions ? ` mentions annotates literal person labels using {author_key, offset, length}, at most 16; count offsets and lengths as Unicode scalars in your exact original text. Use only real people from this request, keep spans sorted and disjoint in one ordinary text leaf, at most 128 characters each; use [] for none.` : ""} ${owner ? "relay_answer sets" : "buttons holds"} up to ${caps.rows} rows of ${caps.perRow} https links {"text", "url"}; use [] for none.${caps.generate && !owner ? ` You may create a requested picture with your native image tool. attachments lists up to ${caps.maxItems} images you created in this turn, using the path your image tool reported, kind photo (or document for the original) and a plain caption of at most 1024 characters; use [] for none.` : ""}${owner && caps.media ? ` relay_answer also attaches up to ${caps.maxItems} files by absolute path from the document roots listed for this turn, kind photo, document, audio or video. Use attachment_id from the relay_answer receipt for standalone ![](attachment:id) photo blocks; every selected photo must appear once in attachment order in a contiguous run. With no references, the service appends all photos as one carousel. Never write a local path in the posted message.` : ""}`;
+  return `${owner ? "When relay_answer is available, call it before you finish with text set to your chat reply; its format is rich_markdown unless you set plain, and each call replaces the previous one." : 'Use format "rich_markdown" for formatted replies.'} Choose rich_markdown whenever your text has a link, emphasis, code, a heading or a table, including a short reply; plain is only for text with no Markdown at all. Markdown bold, italic, links, lists, tables, headings and code render following <format>, at most ${caps.richMax} characters. format plain sends literal unformatted text, at most ${caps.plainMax} characters.${caps.mentions ? ` mentions annotates literal person labels using {author_key, offset, length}, at most 16; count offsets and lengths as Unicode scalars in your exact original text. Use only real people from this request, keep spans sorted and disjoint in one ordinary text leaf, at most 128 characters each; use [] for none.` : ""} ${owner ? "relay_answer sets" : "buttons holds"} up to ${caps.rows} rows of ${caps.perRow} https links {"text", "url"}; use [] for none.${caps.generate && !owner ? ` You may create a requested picture with your native image tool. attachments lists up to ${caps.maxItems} images you created in this turn, using the path your image tool reported, kind photo (or document for the original) and a plain caption of at most 1024 characters; use [] for none.` : ""}${owner && caps.media ? ` relay_answer also attaches up to ${caps.maxItems} files by absolute path from the document roots listed for this turn, kind photo, document, audio or video. Use attachment_id from the relay_answer receipt for standalone ![](attachment:id) photo blocks; every selected photo must appear once in attachment order in a contiguous run. With no references, the service appends all photos as one carousel. Never write a local path in the posted message.` : ""}`;
 }

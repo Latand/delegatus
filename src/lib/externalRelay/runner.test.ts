@@ -3917,7 +3917,9 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
     }
     const record = readAnswerRecord(paired.id, "target_1", requestId);
     expect(record).toMatchObject({ diagnostic: { source: "observation", message: expect.stringContaining(reason) } });
-    const text = seam === "continuation-receipt" ? "The agent session could not start." : "Your request could not be completed. Please try again.";
+    const text = seam === "continuation-receipt"
+      ? "This request was not carried out: the agent session did not start. Send it again; your next message starts a new conversation."
+      : "Your request could not be completed. Please try again.";
     const expected = { outcome: "answered", answer: { action: "reply", text, reply_to: request.input.respond_to } };
     expect(completion).toMatchObject(expected);
     expect(completions).toHaveLength(1);
@@ -4912,7 +4914,9 @@ for (const refusal of ["history", "account", "accepted-failure"] as const) test(
     const result = await runClaimedRequest(paired, next, undefined, { ownerPorts: ports });
     expect(result?.outcome).toBe("answered");
     if (refusal !== "accepted-failure") {
-      expect(result).toMatchObject({ answer: { text: expect.stringContaining(refusal === "history" ? "history" : "account") } });
+      expect(result).toMatchObject({ answer: { text: refusal === "history"
+        ? "This request was not carried out: this conversation's history is no longer available. Send it again; your next message starts a new conversation."
+        : "This request was not carried out: the account of the agent running this conversation is signed out or turned off. Send it again; your next message starts a new conversation." } });
       expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({ outcome: "failure_notice",
         diagnostic: { source: "launch", deliveryFailure: true } });
     }

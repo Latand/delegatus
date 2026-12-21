@@ -91,6 +91,36 @@ test("owner mentions keep leading source whitespace and refuse redaction that wo
   } finally { await changed.dispose(); }
 });
 
+test("an owner answer staged as plain but written with Markdown links reaches the chat with clickable links", () => {
+  const request = richRequest(true);
+  const owner = { messageId: request.input.respond_to!, text: "скільки коштує хостити", requestText: null };
+  const parts = (text: string) => ({ text, format: "plain" as const, buttons: [], attachments: [] });
+  const linked = "Найдешевше: [hetzner](https://www.hetzner.com/cloud) або [ovh](https://www.ovh.com/).";
+  expect(ownerAnswer(linked, request, owner, [], false, parts(linked))).toMatchObject({ action: "reply", format: "rich_markdown", text: linked });
+  // Plain text without Markdown stays plain.
+  expect(ownerAnswer("готово, дивись https://example.com/a", request, owner, [], false, parts("готово, дивись https://example.com/a")))
+    .toMatchObject({ format: "plain", text: "готово, дивись https://example.com/a" });
+  // A link outside the service's https subset degrades like any refused rich reply.
+  const unsafe = "Звіт: [тут](http://example.com/report)";
+  expect(ownerAnswer(unsafe, request, owner, [], false, parts(unsafe))).toMatchObject({ format: "plain", text: "Звіт: тут http://example.com/report" });
+  // A bracketed link whose label is its address is still a link.
+  const explicit = "Ціни: [https://www.hetzner.com/cloud](https://www.hetzner.com/cloud)";
+  expect(ownerAnswer(explicit, request, owner, [], false, parts(explicit))).toMatchObject({ format: "rich_markdown", text: explicit });
+  // An image by address posts as its words and address, never as ![alt](src).
+  const image = "Графік: ![chart](https://example.com/a.png)";
+  expect(ownerAnswer(image, request, owner, [], false, parts(image))).toMatchObject({ format: "plain", text: "Графік: chart https://example.com/a.png" });
+  // Underscore, escaped and nested emphasis and equivalent addresses in brackets are formatting too.
+  for (const text of ["Please read _this warning_.", "Please read __this warning__.", "**price\\_per\\_hour**", "**see __init__**", "*a _b_ c*",
+    "[https://example.com/a\\_b](https://example.com/a_b)"])
+    expect(ownerAnswer(text, request, owner, [], false, parts(text))).toMatchObject({ format: "rich_markdown", text });
+  const reference = "See [https://example.com/][ref]\n\n[ref]: https://example.com/";
+  expect(ownerAnswer(reference, request, owner, [], false, parts(reference))).toMatchObject({ format: "plain", text: "See https://example.com/" });
+  // Identifiers, bare addresses, autolinks, arithmetic and list markers stay as written.
+  for (const text of ["edit __init__ in the package", "rename _private_ helpers", "snake_case_name", "see https://example.com/a",
+    "see <https://example.com/a>", "2 * 3 * 4", "- one\n- two"])
+    expect(ownerAnswer(text, request, owner, [], false, parts(text))).toMatchObject({ format: "plain", text });
+});
+
 test("relay_answer refuses text, captions and button labels whose credential value cannot be proven gone", async () => {
   const request = richRequest(true); request.request_id = "rq_owner_withheld_parts";
   const relay = { id: "relay_withheld_parts", ...paired, paused: false, targets: [{ id: request.target_id, enabled: true, ownerTier: true }] };
