@@ -210,6 +210,8 @@ video::cue { font: 16px "Geologica", sans-serif; }
   transform: translateY(-3px) rotate(45deg); margin-inline: 12px 4px;
 }
 .toggle[aria-expanded="true"]::after { transform: translateY(2px) rotate(225deg); }
+.film-error { margin: 0; font-size: 15px; line-height: 1.4; color: var(--paper); }
+.film-error:not(:empty) { padding: 4px 0 6px; }
 .toggle:hover, #chapters button:not(:disabled):hover, .merge summary:hover { text-decoration: underline; text-underline-offset: 4px; }
 
 #chapters { grid-column: 1 / -1; scroll-margin-top: 78px; padding: 8px 0; list-style: none; }
@@ -601,6 +603,15 @@ kbd {
   .live-open, .live-auto { margin-top: 24px; }
   .sec-faq { grid-template-columns: 1fr; row-gap: 28px; }
   .section-head, .start-head { grid-template-columns: 1fr; row-gap: 20px; }
+}
+
+/* Stacked under the headline, the film is as wide as the page, and on a
+   screen 900 px tall or less its Watch button fell below the first screen.
+   Its width now follows the window's height, so the picture and its controls
+   fit under the headline; 600 px, where the controls still keep one line, is
+   the least it takes. */
+@media (min-width: 640px) and (max-width: 1100px) {
+  .hero .cinema { width: min(100%, max(600px, calc((100svh - 480px) * 16 / 9))); }
 }
 
 @media (max-width: 639px) {

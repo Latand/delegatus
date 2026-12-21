@@ -42,12 +42,14 @@
  *
  * `--check-film` drives the hero's film at 1440×900 and 390×844 in both
  * languages, served as the Worker serves it (static assets without byte
- * ranges, /media/ through landing/media.ts). It fails unless a cold load and
+ * ranges, /media/ through landing/media.ts over a binding that states no
+ * length). It fails unless a cold load and
  * a scroll through the page fetch no film; a click plays it with sound and
  * captions on; a chapter seeks it with a byte-range request; it plays again
  * after its end; Enter on the button and Space on the player work; the
  * player goes full screen with its captions; reduced motion starts nothing;
- * and switching language swaps film, captions and chapter times. On a build
+ * and switching language swaps film, captions and chapter times; a film that
+ * answers 404 raises the alert and plays on the next Watch. On a build
  * made with --no-films it checks the poster stands with no player instead.
  * film-check.json and PNGs go to LANDING_RENDER_DIR.
  */
@@ -105,6 +107,16 @@ const staticAssets = {
     });
   },
 };
+/* What the asset binding hands the Worker: the same file with no
+   Content-Length, so the films' lengths come from film.json as in production. */
+const assetBinding = {
+  async fetch(request: Request) {
+    const response = await staticAssets.fetch(request);
+    const headers = new Headers(response.headers);
+    headers.delete("Content-Length");
+    return new Response(response.body, { status: response.status, headers });
+  },
+};
 /* Every request for /media/, with what it asked and what it got. */
 const mediaLog: { path: string; range: string | null; status: number; bytes: number }[] = [];
 
@@ -121,7 +133,7 @@ const server = Bun.serve({
     }
     /* /media/ runs the Worker first in production (wrangler.jsonc), which answers byte ranges. */
     if (pathname.startsWith("/media/")) {
-      const response = await mediaResponse(request, staticAssets);
+      const response = await mediaResponse(request, assetBinding);
       const entry = { path: pathname, range: request.headers.get("Range"), status: response.status, bytes: 0 };
       mediaLog.push(entry);
       if (!response.body) return response;
@@ -1252,6 +1264,50 @@ async function filmCase(viewport: (typeof VIEWPORTS)[number], lang: Locale, fail
   }
 }
 
+/* A film that does not load: the alert says so in the page's language, the
+   poster and Watch stand, and Watch plays it once the file answers again. */
+async function filmFailure(viewport: (typeof VIEWPORTS)[number], lang: Locale, failures: string[]) {
+  const key = `${lang}-${viewport.name} failed load`;
+  const fail = (text: string) => failures.push(`${key}: ${text}`);
+  const { context, page, errors } = await filmPage(viewport, lang);
+  try {
+    if (!(await filmData(page))[lang].src) return { skipped: "a build without films" };
+    const missing = (route: import("playwright-core").Route) => route.fulfill({ status: 404, body: "not found" });
+    await page.route("**/media/*.mp4", missing);
+    await page.locator(".hero .watch").click();
+    await page.waitForFunction(() => (document.querySelector("[data-film-error]")?.textContent ?? "") !== "", undefined, { timeout: 15_000 })
+      .catch(() => fail("no alert after the film failed to load"));
+    const seen = await page.evaluate(() => {
+      const alert = document.querySelector<HTMLElement>("[data-film-error]")!;
+      const range = document.createRange();
+      range.selectNodeContents(alert);
+      const lines = [...range.getClientRects()];
+      const cinema = document.querySelector(".hero .cinema")!.getBoundingClientRect();
+      const strings = (window as unknown as { DLG: { copy: { strings: Record<string, Record<string, string>> } } }).DLG.copy.strings;
+      return {
+        text: alert.textContent, expected: strings[document.documentElement.lang]!["player.error"], role: alert.getAttribute("role"),
+        whole: lines.length > 0 && lines.every((line) => line.left >= cinema.left && line.right <= cinema.right && line.top >= cinema.top && line.bottom <= cinema.bottom && line.right <= innerWidth),
+        poster: !document.querySelector<HTMLElement>(".hero .poster")!.hidden,
+        watch: !document.querySelector<HTMLButtonElement>(".hero .watch")!.hidden,
+      };
+    });
+    if (seen.text !== seen.expected || seen.role !== "alert") fail(`the alert reads ${JSON.stringify(seen.text)} as ${seen.role}, expected ${JSON.stringify(seen.expected)}`);
+    if (!seen.whole) fail("the alert's text runs out of the film's box or the window");
+    if (!seen.poster || !seen.watch) fail(`the poster or Watch did not come back: ${JSON.stringify(seen)}`);
+    await page.locator(".hero .cinema").scrollIntoViewIfNeeded();
+    await page.locator(".hero .cinema").screenshot({ path: path.join(out, `film-${lang}-${viewport.name}-failed.png`) });
+    await page.unroute("**/media/*.mp4", missing);
+    await page.locator(".hero .watch").click();
+    await playing(page);
+    const cleared = await page.evaluate(() => document.querySelector("[data-film-error]")!.textContent);
+    if (cleared) fail(`the alert stayed after the film played: ${JSON.stringify(cleared)}`);
+    if (errors.filter((error) => !/404|Failed to load resource/.test(error)).length) fail(`page errors ${errors.join("; ")}`);
+    return { ...seen, retried: true };
+  } finally {
+    await context.close();
+  }
+}
+
 /* Under reduced motion nothing starts on its own and nothing in the hero moves. */
 async function filmStill(viewport: (typeof VIEWPORTS)[number], lang: Locale, failures: string[]) {
   mediaLog.length = 0;
@@ -1283,6 +1339,7 @@ if (process.argv.includes("--check-film")) {
         if (only && only !== key) continue;
         result[key] = await filmCase(viewport, lang, failures);
         result[`${key}-reduced-motion`] = await filmStill(viewport, lang, failures);
+        result[`${key}-failed-load`] = await filmFailure(viewport, lang, failures);
         console.log(`${key}: ${JSON.stringify(result[key])}`);
       }
     }
@@ -1296,7 +1353,7 @@ if (process.argv.includes("--check-film")) {
   const withoutFilm = Object.values(result).some((entry) => typeof entry === "object" && entry !== null && "noFilm" in entry);
   const held = withoutFilm
     ? "a build without films: the poster stands with no player, the chapters read and nothing loads"
-    : "the film holds: nothing loads before a click, it plays with sound and captions, seeks, replays, goes full screen and follows the language";
+    : "the film holds: nothing loads before a click, it plays with sound and captions, seeks, replays, goes full screen, follows the language and says when it cannot load";
   console.log(failures.length ? `${failures.length} failure(s)` : `${held}; renders in ${out}`);
   process.exit(failures.length ? 1 : 0);
 }
@@ -1353,6 +1410,8 @@ for (const lang of ["en", "uk"] as Locale[]) {
       await page.locator(selector).first().click();
       await page.waitForFunction(() => !document.querySelector(".live[data-busy]"), undefined, { timeout: 20_000 });
       await settle(page, settleMs);
+      /* A view that never became ready leaves the frame's retry button; a picture of it is no render. */
+      if (await page.locator(".demo-retry").count()) throw new Error(`navigation failed after ${selector}`);
       await shoot(page, target, file);
     };
     await tab('.sec-run [data-view="decision"]', 2200, `${key}-2-run-decision.png`, ".sec-run .stage-wrap");

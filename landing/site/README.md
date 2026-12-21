@@ -62,8 +62,12 @@ byte range of the film answers 206; Space on the player pauses and resumes
 it; it goes full screen with captions; it plays again after its end; reduced
 motion starts nothing and moves nothing in the hero; a language switch
 stops it and swaps film, captions and chapter times; and Enter on Watch
-starts it. On a `--no-films` build it checks that the poster stands with no
-player. `film-check.json` lists every request for `/media/` with its range,
+starts it; and a film that answers 404 raises the alert under the controls
+in the page's language and plays on the next Watch. The Worker's `/media/`
+handler reads the file through a stand-in for the asset binding that, like
+the real one, states no length, so the films' lengths come from
+`media/film.json`. On a `--no-films` build it checks that the poster stands
+with no player. `film-check.json` lists every request for `/media/` with its range,
 status and bytes.
 
 ```

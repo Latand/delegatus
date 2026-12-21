@@ -15,6 +15,7 @@
   const watch = figure.querySelector(".watch");
   const length = figure.querySelector("[data-film-length]");
   const toggle = figure.querySelector(".toggle");
+  const failure = figure.querySelector("[data-film-error]");
   const list = document.getElementById("chapters");
   const chapters = [...list.querySelectorAll("[data-chapter]")];
 
@@ -34,11 +35,19 @@
     figure.toggleAttribute("data-playing", false);
   }
 
+  // A film that did not load says so in an alert; Watch and the chapters stay
+  // in place to try again. An empty alert takes no room.
+  function fail(failed) {
+    failure.textContent = failed ? strings[lang]["player.error"] : "";
+    figure.toggleAttribute("data-failed", failed);
+  }
+
   function setLanguage(next) {
     if (next === lang || !films[next]) return;
     lang = next;
     film = films[lang];
     reset();
+    fail(false);
     figure.toggleAttribute("data-no-film", !film.src);
     length.textContent = ` · ${clock(film.duration)}`;
     for (const track of video.querySelectorAll("track")) track.remove();
@@ -65,15 +74,18 @@
 
   async function play(start) {
     if (!film.src) return;
+    fail(false);
     if (video.getAttribute("src") !== film.src) video.src = film.src;
     video.currentTime = start;
     showCaptions();
     try {
       await video.play();
     } catch (error) {
-      // A play the browser refused leaves the poster and its button in place.
+      // A play the browser refused leaves the poster and its button in place;
+      // one that could not load the film also says so.
       if (error && error.name === "AbortError") return;
       reset();
+      if (!error || error.name !== "NotAllowedError") fail(true);
       return;
     }
     poster.hidden = watch.hidden = true;
@@ -85,8 +97,12 @@
     video.scrollIntoView({ block: "nearest" });
   }
 
-  // A film that cannot load gives the poster back.
-  video.addEventListener("error", () => { if (video.getAttribute("src")) reset(); });
+  // A film that cannot load gives the poster back and says so.
+  video.addEventListener("error", () => {
+    if (!video.getAttribute("src")) return;
+    reset();
+    fail(true);
+  });
 
   watch.addEventListener("click", () => play(0));
   chapters.forEach((button, index) => button.addEventListener("click", () => play(film.chapters[index])));
