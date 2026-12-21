@@ -14122,6 +14122,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
     qr: { desktop: "[data-header-menu-qr]", phone: null },
     push: { desktop: "[data-header-menu-page='settings'] [data-header-menu-push]", phone: null },
     guide: { desktop: "[data-rail-menu-setup-guide]", phone: "[data-mobile2-menu-row='setup-guide']" },
+    year: { desktop: "[data-rail-menu-year]", phone: "[data-mobile2-menu-row='year']" },
     walk: { desktop: "[data-rail-menu-interface-walk]", phone: "[data-mobile2-menu-row='interface-walk']" },
     mapping: { desktop: "[data-rail-menu-agent-mapping]", phone: "[data-mobile2-menu-row='agent-mapping']" },
     workers: { desktop: "[data-header-menu-workers]", phone: "[data-header-menu-workers]" },
@@ -14308,6 +14309,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
             await page.locator("[data-rail-menu-help]").click();
             /* Help open with a member signed in: the tallest state of the first level, Sign out in it. */
             if (!await page.locator(`${PANEL} [data-rail-menu-sign-out]`).count()) failures.push(`${tag}: no Sign out for a signed-in member`);
+            expect(await page.locator("[data-rail-menu-year]").getAttribute("href")).toBe("/year");
             await capture(page, at, "desktop", "help-member", now);
             await page.locator("[data-rail-menu-help]").click();
             /* «Stop Delegatus» asks under its own row, and its answer stays there. */
@@ -14384,7 +14386,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
       const at = { frame: PHONE.name, width: PHONE.width, scheme, lang };
       for (const now of MEMORY_STATES) {
         serve(now);
-        const { context, page, pageErrors } = await openFixture(browser, url(), { width: PHONE.width, height: PHONE.height }, scheme, lang, "reduce", true);
+        const { context, page, pageErrors } = await openFixture(browser, url(now === "working"), { width: PHONE.width, height: PHONE.height }, scheme, lang, "reduce", true);
         const tag = `phone ${scheme} ${lang} ${now}`;
         try {
           await page.waitForSelector("[data-phone-kanban]", { timeout: 30_000 });
@@ -14405,6 +14407,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
               if (await focused() !== opener) failures.push(`${tag}: back from ${opener} left focus on ${await focused()}`);
             }
             await page.locator(`${SHEET} [data-mobile2-menu-row="help"]`).click();
+            expect(await page.locator("[data-mobile2-menu-row='year']").isVisible()).toBe(true);
             await capture(page, at, "phone", "help", now);
             await page.locator(`${SHEET} [data-mobile2-menu-row="back"]`).click();
             await page.locator(`${SHEET} [data-mobile2-menu-row="rules"]`).click();
@@ -56635,4 +56638,401 @@ describe("the model mark says what a stage runs on next", () => {
       expect(failures).toEqual([]);
     } finally { await browser?.close(); sockets.close(); server.stop(); }
   }, 1_200_000);
+});
+
+describe("Year in Delegatus", () => {
+  browserTest("owner Help, one local snapshot, every step and the downloadable year", async () => {
+    const { ActivityStore } = await import("@/lib/activity/store");
+    const { readYear } = await import("@/lib/activity/year");
+    const { HOUR, DAY, commitUsage, maintainUsage, usageMeta } = await import("@/lib/activity/tokenStore");
+    const { usageCounts, claudeUsage } = await import("@/lib/activity/tokenUsage.fixture");
+    const { ingestTranscripts } = await import("@/lib/activity/ingest");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "year");
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "deck-"));
+    const previous = process.env.LLV_STATE_DIR;
+    const start = Date.UTC(2026, 0, 1), now = Date.UTC(2026, 11, 20, 12);
+    async function snapshots() {
+      process.env.LLV_STATE_DIR = scratch;
+      const empty = await readYear(new AbortController().signal, now);
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(scratch, "activity/settings.json"), JSON.stringify({ v: 1, tz: "UTC" }));
+        store.db.exec("UPDATE usage_meta SET zone='UTC'");
+        const insert = store.db.query(`INSERT INTO activity_turns VALUES('',?,1,?,NULL,'claude','',NULL,NULL,?,?)`);
+        insert.run("short", scratch, start, start + 60000);
+        store.db.exec("UPDATE activity_meta SET version=1");
+        const small = await readYear(new AbortController().signal, now);
+        insert.run("single", scratch, start + HOUR, start + 1.5 * HOUR);
+        store.db.exec("UPDATE activity_meta SET version=2");
+        const sparse = await readYear(new AbortController().signal, now);
+        store.transaction(() => {
+          for (let d = 0; d < 353; d++) {
+            if (d % 13 === 1 && d > 30) continue;
+            const at = start + d * DAY;
+            const count = d === 287 ? 14 : 1 + (d * 31 % 7) + Math.floor(d / 50);
+            for (let i = 0; i < count; i++) {
+              const key = d + "-" + i;
+              const hour = at + i * HOUR / 3;
+              insert.run(key, scratch + i, hour, hour + (d === 221 ? 17 : 1 + (d * 23 % 11)) * HOUR);
+              const engine = i % 3 ? "claude" : "codex";
+              const counts = usageCounts(60 + d);
+              counts.output += d * 21;
+              commitUsage(store.db, { owner: { conversation: key, project: null, engine, role: "builder", pipelineId: null, stageId: null },
+                now: at, malformed: 0, attribution: () => ({ member: "", account: scratch, model: null, tier: null }),
+                records: [{ id: key, at, counts, engine, model: i % 3 ? "claude-sonnet-5-5" : scratch, tier: null,
+                  cumulative: { input: 100, cacheWrite: 10, cached: 80, reasoning: 5, output: 20, total: 120 } }] });
+            }
+          }
+          store.db.exec("UPDATE activity_meta SET version=3");
+        });
+        const full = await readYear(new AbortController().signal, now);
+        expect(JSON.stringify(full)).not.toContain(scratch);
+        return { full, empty, small, sparse };
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    const tokenCount = 1_245_678;
+    async function tokenSnapshots() {
+      const root = path.join(scratch, "tokens");
+      process.env.LLV_STATE_DIR = root;
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(root, "activity/settings.json"), JSON.stringify({ v: 1, tz: "UTC" }));
+        store.db.exec("UPDATE usage_meta SET zone='UTC'");
+        const file = path.join(root, "usage.jsonl");
+        const append = async (id: string, count: number, complete: boolean) => {
+          const record = claudeUsage(id, new Date(start).toISOString(), 0);
+          record.message.usage.input_tokens = count;
+          fs.appendFileSync(file, JSON.stringify(record) + "\n");
+          const { size, mtimeMs } = fs.statSync(file);
+          const pass = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+            store, listedAt: start + DAY, now: () => start + DAY, complete,
+            resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one" }),
+          });
+          expect(pass.failures).toEqual([]);
+          return readYear(new AbortController().signal, now);
+        };
+        const counted = await append("zero", 0, false);
+        const tokens = await append("tokens", tokenCount, true);
+        const fresh = await readYear(new AbortController().signal, start + DAY);
+        return { counted, tokens, fresh };
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    async function recorded(tz: string, end: string, begin?: string) {
+      const root = fs.mkdtempSync(path.join(scratch, "recorded-"));
+      process.env.LLV_STATE_DIR = root;
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(root, "activity/settings.json"), JSON.stringify({ v: 1, tz }));
+        const file = path.join(root, "activity.jsonl");
+        const rows = begin ? [{ type: "user", timestamp: begin, uuid: "turn", promptId: "prompt", sessionId: "session",
+          entrypoint: "cli", promptSource: "typed", message: { role: "user", content: "start" } }] : [];
+        fs.writeFileSync(file, [...rows, claudeUsage("done", end)].map(row => JSON.stringify(row) + "\n").join(""));
+        const { size, mtimeMs } = fs.statSync(file);
+        const at = Date.parse(end) + HOUR;
+        const pass = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+          store, listedAt: at, now: () => at, complete: true,
+          resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one" }),
+        });
+        expect(pass.failures).toEqual([]);
+        for (let i = 0; i < 20 && usageMeta(store.db)?.target_zone; i++)
+          store.transaction(() => maintainUsage(store.db, at, tz));
+        expect(usageMeta(store.db)).toMatchObject({ zone: tz, target_zone: null, rebuild_phase: null });
+        if (!begin) {
+          expect(usageMeta(store.db)?.zone_since).toBe("2026-09-20");
+          expect(store.db.query("SELECT day, requests FROM usage_summaries WHERE zone=? AND dimension='all'").all(tz))
+            .toEqual([{ day: "2026-12-19", requests: 1 }]);
+        }
+        return await readYear(new AbortController().signal, at);
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    const excluded = await recorded("UTC", "2026-12-19T23:30:00Z");
+    expect(excluded).toMatchObject({ partial: true, usage: null, fleet: { total: 0 } });
+    const years = { ...await snapshots(), ...await tokenSnapshots(), excluded,
+      spring: await recorded("Europe/Kyiv", "2026-03-29T01:15:00Z", "2026-03-29T00:45:00Z"),
+      fall: await recorded("Europe/Kyiv", "2026-10-25T01:15:00Z", "2026-10-25T00:45:00Z"),
+      midnight: await recorded("America/Santiago", "2026-09-06T04:15:00Z", "2026-09-06T03:45:00Z"),
+    };
+    let reads = 0;
+    let mode: keyof typeof years | "failed" = "full";
+    let release: (() => void) | undefined;
+    const server = await serveEvidenceFixture(path.join(scratch, "bundle"), undefined, {
+      "/api/team": { mode: "solo", me: null, members: [] },
+      "/api/activity/year": async () => {
+        reads++;
+        if (mode === "failed") {
+          await new Promise<void>(resolve => { release = resolve; });
+          return new Response(null, { status: 503 });
+        }
+        return Response.json(years[mode]);
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const errors: string[] = [];
+    try {
+      for (const [width, height] of [[320, 568], [360, 640], [390, 844], [580, 720], [768, 900], [884, 800],
+        [1000, 700], [1140, 750], [1280, 800], [1360, 850], [1440, 900]]) {
+        for (const scheme of ["dark", "light"] as const) for (const lang of ["uk", "en"] as const) {
+          const dir = path.join(out, `${width}-${lang}-${scheme}`);
+          fs.mkdirSync(dir, { recursive: true });
+          const touch = width < 500;
+          const before = reads;
+          mode = "full";
+          const { context, page, pageErrors } = await openFixture(browser, server.base + "?scenario=stages&header=1&member=1", { width, height }, scheme, lang, "reduce", touch);
+          try {
+            page.setDefaultTimeout(10000);
+            await page.addInitScript(() => {
+              const draw = CanvasRenderingContext2D.prototype.fillText;
+              CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+                this.canvas.dataset.lines = (this.canvas.dataset.lines ?? "") + text + "\n";
+                const size = Number(this.font.match(/([0-9.]+)px/)?.[1]);
+                this.canvas.dataset.minFont = String(Math.min(Number(this.canvas.dataset.minFont ?? Infinity), size));
+                draw.call(this, text, x, y, maxWidth);
+              };
+            });
+            if (touch || width === 1280) {
+              await page.locator(touch ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+              await page.locator(touch ? '[data-mobile2-menu-row="help"]' : "[data-rail-menu-help]").first().click();
+              const entry = page.locator(touch ? '[data-mobile2-menu-row="year"]' : "[data-rail-menu-year]");
+              await entry.waitFor();
+              expect(await entry.innerText()).toContain(translate(lang, "year.title"));
+              expect(reads).toBe(before);
+              await page.locator(touch ? '[data-mobile2-sheet="menu"]' : "[data-rail-menu-panel]").screenshot({ path: path.join(dir, "00-menu.png") });
+              await entry.click();
+            } else await page.goto(server.base + "year");
+            const frame = async (step: string, name: string) => {
+              await page.locator(`[data-year-step="${step}"]`).waitFor();
+              if (step === "ocean") {
+                const figure = page.locator("figure");
+                await figure.getByText(translate(lang, "year.input"), { exact: true }).waitFor();
+                const output = figure.getByText(translate(lang, "activity.tokens.kind.output"), { exact: true });
+                expect(await output.count()).toBe(mode === "full" ? 1 : 0);
+                const visible = await figure.locator("rect").evaluateAll(bars =>
+                  [...new Set(bars.filter(b => b.getBoundingClientRect().height >= 1).map(b => getComputedStyle(b).fill))].sort());
+                expect(await figure.locator("i").evaluateAll(keys => keys.map(k => getComputedStyle(k).backgroundColor).sort())).toEqual(visible);
+              }
+              await page.evaluate(() => document.fonts.ready);
+              const problems = await page.locator("[data-year]").evaluate(main => {
+                const issues: string[] = [];
+                const middle = main.querySelector<HTMLElement>("[data-year-step]")!;
+                const box = middle.getBoundingClientRect();
+                const canvas = middle.querySelector("canvas");
+                if (canvas && !(Math.min(canvas.clientWidth / canvas.width, canvas.clientHeight / canvas.height) * Number(canvas.dataset.minFont) >= 12))
+                  issues.push("portrait type below 12px");
+                if (middle.scrollHeight > middle.clientHeight + 1 || middle.scrollWidth > middle.clientWidth) issues.push("overflow");
+                for (const button of main.querySelectorAll("button")) {
+                  const r = button.getBoundingClientRect();
+                  if (r.height < 44 || r.width < 44 || r.top < 0 || r.bottom > innerHeight || r.right > innerWidth) issues.push("target");
+                }
+                const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+                const ranges: DOMRect[] = [];
+                const luminance = (css: string) => css.match(/[0-9.]+/g)!.slice(0, 3).reduce((sum, channel, i) => {
+                  const part = Number(channel) / (css.startsWith("color(srgb") ? 1 : 255);
+                  return sum + [0.2126, 0.7152, 0.0722][i] * (part <= .04045 ? part / 12.92 : ((part + .055) / 1.055) ** 2.4);
+                }, .05);
+                while (walker.nextNode()) {
+                  const n = walker.currentNode;
+                  if (!n.textContent?.trim() || n.parentElement?.closest(".sr-only,svg") || getComputedStyle(n.parentElement!).visibility === "hidden") continue;
+                  const text = n.parentElement!;
+                  let surface = text;
+                  while (surface.parentElement && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement;
+                  const ratio = luminance(getComputedStyle(text).color) / luminance(getComputedStyle(surface).backgroundColor);
+                  if (Math.max(ratio, 1 / ratio) < 4.5) issues.push("contrast " + n.textContent);
+                  const range = document.createRange();
+                  range.selectNodeContents(n);
+                  for (const r of range.getClientRects()) {
+                    if (r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight ||
+                      (middle.contains(n) && (r.top < box.top || r.bottom > box.bottom))) issues.push("cut " + n.textContent);
+                    if (ranges.some(p => Math.min(r.right, p.right) - Math.max(r.left, p.left) > 1 && Math.min(r.bottom, p.bottom) - Math.max(r.top, p.top) > 1))
+                      issues.push("overlap " + n.textContent);
+                    ranges.push(r);
+                  }
+                }
+                return issues;
+              });
+              if (problems.length) errors.push([width, scheme, lang, name, ...problems].join(" "));
+              await page.screenshot({ path: path.join(dir, name + ".png") });
+            };
+            const steps = ["fleet", "streak", "night", "marathon", "derby", "model", "ocean", "cache", "wild", "peak", "portrait"];
+            const next = page.getByRole("button", { name: translate(lang, "onboarding.walk.next"), exact: true });
+            let bounds: number[] | undefined;
+            let derbyFonts: string[][] = [];
+            const figureFonts = () => page.locator("article strong").evaluateAll(figures => figures.map(el => {
+              const style = getComputedStyle(el);
+              return [style.fontFamily, style.fontSize, style.fontWeight, style.fontVariantNumeric];
+            }));
+            const shortDate = (month: number, day: number) => new Date(Date.UTC(2026, month - 1, day))
+              .toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
+            for (const [i, step] of steps.entries()) {
+              await frame(step, String(i + 1).padStart(2, "0") + "-" + step);
+              const positions = await page.locator("[data-year]").evaluate(main => {
+                const card = main.querySelector("article,canvas")!.getBoundingClientRect();
+                const y = (selector: string) => main.querySelector(selector)!.getBoundingClientRect().top;
+                return [card.top, card.bottom, y("footer button:last-child"),
+                  ...(main.querySelector("article") ? [y("h1"), y("article > div:last-child")] : [])];
+              });
+              bounds ??= positions;
+              if (positions.some((p, i) => Math.abs(p - bounds![i]!) > 1))
+                errors.push([width, lang, step, "moved", bounds, positions].join(" "));
+              if (step === "night") expect(await page.locator("figcaption").innerText()).toContain("74%");
+              if (step === "marathon") expect(await page.locator("figure svg rect").count()).toBe(19);
+              if (step === "derby") {
+                expect(await page.locator("article strong").allInnerTexts()).toEqual(["62%", "38%"]);
+                derbyFonts = await figureFonts();
+              }
+              if (step === "cache") {
+                const [font] = await figureFonts();
+                expect(font[0]).toContain("monospace");
+                expect(font[3]).toContain("tabular-nums");
+                expect(derbyFonts).toEqual([font, font]);
+              }
+              if (step === "wild" || step === "peak") {
+                const record = page.locator('figure rect[fill="var(--mark-you)"]');
+                expect(await record.count()).toBe(1);
+                if (step === "wild") {
+                  const ticks = page.locator("figure span");
+                  expect(await ticks.allTextContents()).toEqual([shortDate(1, 1), shortDate(8, 10), shortDate(12, 20)]);
+                  const center = (r: { x: number; width: number }) => r.x + r.width / 2;
+                  expect(Math.abs(center((await ticks.nth(1).boundingBox())!) - center((await record.boundingBox())!))).toBeLessThan(1);
+                } else {
+                  expect(await page.locator("figcaption").innerText()).toBe(translate(lang, "year.firstReached", { date: shortDate(10, 31) }) + " · 04:00:00");
+                  expect(await page.locator("figure rect").evaluateAll(bars => bars.slice(-3).map(b => b.getAttribute("height"))))
+                    .toEqual(["180", "180", "180"]);
+                }
+              }
+              if (step === "model") expect(await page.locator("article").innerText()).toContain("62%");
+              if (i === 10) break;
+              expect(await page.locator("h1").innerText()).toBe(translate(lang, `year.${step}` as keyof typeof en));
+              if (touch && i === 1) {
+                const session = await context.newCDPSession(page);
+                for (const [type, x] of [["touchStart", 300], ["touchMove", 145], ["touchEnd", 0]] as const)
+                  await session.send("Input.dispatchTouchEvent", { type, touchPoints: x ? [{ x, y: 300 }] : [] });
+                await session.detach();
+              } else if (touch && !i) await next.tap();
+              else if (touch) await next.click();
+              else await page.keyboard.press("ArrowRight");
+            }
+            expect(reads).toBe(before + 1);
+            await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.tagName)).toBe("BUTTON");
+            const portrait = page.locator("canvas");
+            const label = await portrait.getAttribute("aria-label");
+            expect(label).toContain(translate(lang, "year.admiral"));
+            expect(label).not.toContain(scratch);
+            const lines = await portrait.getAttribute("data-lines");
+            const initials = Array.from({ length: 12 }, (_, i) =>
+              new Date(Date.UTC(2026, i, 1)).toLocaleDateString(lang, { month: "narrow", timeZone: "UTC" }));
+            expect(lines).toContain([translate(lang, "year.monthlyHours"), ...initials].join("\n"));
+            for (const line of lines!.trim().split("\n")) expect(label).toContain(line);
+            const download = page.getByRole("button", { name: translate(lang, "year.download") });
+            const checkDownload = async (name: string, button = download) => {
+              const waiting = page.waitForEvent("download");
+              await button.click();
+              const file = await waiting;
+              expect(file.suggestedFilename()).toBe("Delegatus.png");
+              const bytes = fs.readFileSync(await file.path());
+              expect(bytes.equals(Buffer.from(await portrait.evaluate(c => (c as HTMLCanvasElement).toDataURL().split(",")[1]!), "base64"))).toBe(true);
+              if (width === 390) fs.writeFileSync(path.join(dir, name), bytes);
+            };
+            await checkDownload("12-export.png");
+            await page.keyboard.press("ArrowLeft");
+            await page.locator('[data-year-step="peak"]').waitFor();
+            mode = "failed";
+            await page.goto(server.base + "year");
+            await frame("loading", "13-loading");
+            release!();
+            await frame("failed", "14-failure");
+            mode = "sparse";
+            await page.getByRole("button", { name: translate(lang, "activity.retry") }).click();
+            await frame("marathon", "15-sparse");
+            expect(await page.locator("figure svg rect").count()).toBe(8);
+            await next.click();
+            await frame("portrait", "16-single");
+            await page.evaluate(() => {
+              const original = HTMLCanvasElement.prototype.toBlob;
+              HTMLCanvasElement.prototype.toBlob = callback => {
+                HTMLCanvasElement.prototype.toBlob = original;
+                callback(null);
+              };
+            });
+            await download.click();
+            const retryDownload = page.getByRole("button", { name: translate(lang, "year.retryDownload") });
+            await retryDownload.waitFor();
+            expect(await page.getByRole("alert").innerText()).toBe(translate(lang, "year.pngFailed"));
+            await frame("portrait", "17-retry");
+            await checkDownload("17-recovered-export.png", retryDownload);
+            await download.waitFor();
+            expect(await page.getByRole("alert").count()).toBe(0);
+            const warning = translate(lang, "year.partial");
+            for (mode of ["empty", "small", "counted", "excluded"] as const) {
+              await page.goto(server.base + "year");
+              await frame("empty", { empty: "18-empty", small: "19-small", counted: "20-counted", excluded: "27-excluded" }[mode]);
+              expect(await page.locator("h1").textContent()).toBe(translate(lang, mode === "empty" ? "activity.tokens.coverage.none" : "year.small"));
+              expect(await download.count()).toBe(0);
+              expect(await next.count()).toBe(0);
+              expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(mode !== "empty");
+            }
+            for (mode of ["spring", "fall", "midnight"] as const) {
+              await page.goto(server.base + "year");
+              await frame("marathon", { spring: "28-spring", fall: "29-fall", midnight: "30-midnight" }[mode]);
+              const date = (d: number) => new Date(Date.UTC(2026, 8, d)).toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
+              const caption = {
+                spring: "02:45 UTC+02:00 – 04:15 UTC+03:00",
+                fall: "03:45 UTC+03:00 – 03:15 UTC+02:00",
+                midnight: date(5) + " 23:45 UTC-04:00 – " + date(6) + " 01:15 UTC-03:00",
+              }[mode];
+              expect(await page.locator("figcaption bdi").evaluateAll(clocks => clocks.map(c => c.getClientRects().length))).toEqual([1, 1]);
+              expect((await page.locator("figcaption span").allTextContents()).join(" – ").replaceAll("\u00a0", " ")).toBe(caption);
+              expect(await page.locator("article strong").innerText()).toBe(lang === "uk" ? "30 хв" : "30 min");
+            }
+            mode = "tokens";
+            await page.goto(server.base + "year");
+            await frame("ocean", "21-tokens");
+            expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(true);
+            await next.click();
+            await frame("portrait", "22-tokens-portrait");
+            const unit = translate(lang, "activity.tokens.figure");
+            const compact = tokenCount.toLocaleString(lang, { notation: "compact", maximumSignificantDigits: 3 });
+            const drawn = await portrait.getAttribute("data-lines");
+            expect(drawn).toContain(unit);
+            expect(drawn).toContain(compact);
+            expect(drawn).toContain(new Date(start).toLocaleDateString(lang, { month: "long", timeZone: "UTC" }));
+            expect(drawn).toContain(warning);
+            const alt = await portrait.getAttribute("aria-label");
+            expect(alt).toContain(unit + " · " + tokenCount.toLocaleString(lang));
+            expect(alt).toContain(warning);
+            await checkDownload("23-tokens-export.png");
+            mode = "fresh";
+            await page.goto(server.base + "year");
+            await frame("ocean", "24-fresh");
+            expect(await page.getByText(warning, { exact: true }).count()).toBe(0);
+            await next.click();
+            await frame("portrait", "25-fresh-portrait");
+            expect(await portrait.getAttribute("data-lines")).not.toContain(warning);
+            expect(await portrait.getAttribute("aria-label")).not.toContain(warning);
+            await checkDownload("26-fresh-export.png");
+            await page.keyboard.press("Escape");
+            await page.waitForURL(server.base);
+            errors.push(...pageErrors);
+          } catch (error) {
+            console.error({ pageErrors, step: await page.locator("[data-year-step]").getAttribute("data-year-step", { timeout: 500 }).catch(() => null) });
+            await page.screenshot({ path: path.join(dir, "error.png") });
+            throw error;
+          } finally { release?.(); await context.close(); }
+        }
+      }
+      expect(errors).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 360_000);
 });

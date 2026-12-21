@@ -6,8 +6,28 @@ import { fileURLToPath } from "node:url";
 import { runAsMcpHttpCaller } from "./callerContext";
 import type { McpToolService, McpToolName, McpToolResult } from "./server";
 import { McpPageCursorStore, MCP_CURSOR_TTL_MS, mcpPageCursorStore, withMcpPageCursors } from "./pageCursors";
+import { CURATION_TURN_LIMIT_MS } from "@/lib/memory/roleTypes";
 
 const payload = (result: McpToolResult) => result as unknown as Record<string, unknown>;
+
+test("curator continuations last for a scheduled turn while other tools keep their expiry", async () => {
+  let now = 0;
+  const service = withMcpPageCursors({ async callTool(toolName, args) {
+    return { ok: true, toolName: toolName as McpToolName, clientRequestId: null, replayed: false,
+      cursor: args.cursor ? null : "upstream-state", resumed: args.cursor === "upstream-state" };
+  } }, new McpPageCursorStore({ now: () => now }));
+  const call = (toolName: string, cursor?: unknown) => service.callTool(toolName, { cursor }).then(payload);
+  const curator = await call("curate_rules"), other = await call("list_tasks");
+
+  now = MCP_CURSOR_TTL_MS;
+  expect(await call("list_tasks", other.cursor)).toMatchObject({ cursorReset: true, resumed: false });
+  expect(await call("curate_rules", curator.cursor)).toMatchObject({ cursor: null, resumed: true });
+
+  now = CURATION_TURN_LIMIT_MS - 1;
+  expect(await call("curate_rules", curator.cursor)).toMatchObject({ resumed: true });
+  now++;
+  expect(await call("curate_rules", curator.cursor)).toMatchObject({ cursorReset: true, resumed: false });
+});
 
 test("search page state round-trips through a short caller-bound handle", async () => {
   const upstream = Buffer.from(JSON.stringify({ query: "quartz", state: "s".repeat(550) })).toString("base64url");
@@ -207,7 +227,7 @@ for (const [tool, field] of families) test(`${tool}/${field}: round-trip, caller
   const expiryHandle = expiryFirst[field];
   // The same retained handle resumes before expiry, with no intervening insertions.
   expect(await expiryCall({ query: "one", cursor: expiryHandle })).toMatchObject({ rows: ["private-state-one"] });
-  expiryNow += MCP_CURSOR_TTL_MS;
+  expiryNow += tool === "curate_rules" ? CURATION_TURN_LIMIT_MS : MCP_CURSOR_TTL_MS;
   const expired = await expiryCall({ query: "one", cursor: expiryHandle });
   expect(expired).toMatchObject({ ok: true, cursorReset: true, rows: ["first"] });
   expect(JSON.stringify(expired)).not.toContain("private-state-one");
