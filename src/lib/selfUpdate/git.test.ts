@@ -4,6 +4,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkForUpdate, readRevision, runGit, targetOnCurrentBranch, trackedUpdateHistory, updateRange } from "./git";
+import type { GreenVerdict } from "./green";
 import { applyCheck, initialCheck } from "./checkState";
 
 /* A local bare repository stands in for the canonical remote: no network. */
@@ -255,4 +256,83 @@ test("managed history follows first parents and honors an explicit page limit", 
   const range = await updateRange(work, firstSha, parent!);
   expect(range.behind).toBeGreaterThan(0);
   expect(range.delta.commits.map(commit => commit.short)).not.toContain(side!.slice(0, 7));
+});
+
+// Owner request 2026-11-22: updates take the newest main commit whose CI
+// passed. Red and unfinished tips are skipped, never waited behind.
+describe("a check selects the newest green revision for each judge", () => {
+  const judge = (verdicts: Record<string, GreenVerdict["state"]>, judged: string[]) => async (sha: string): Promise<GreenVerdict> => {
+    judged.push(sha);
+    return { state: verdicts[sha] ?? "green" };
+  };
+  // Its own remote, frozen at the fixture tip; earlier cases move the shared one.
+  const greenRemote = join(root, "green-remote.git");
+  const greenCheckout = join(root, "green-checkout");
+  beforeAll(async () => {
+    await git(root, "init", "--bare", "--initial-branch=main", greenRemote);
+    await git(work, "push", greenRemote, `${tipSha}:refs/heads/main`);
+    await git(root, "clone", greenRemote, greenCheckout);
+  });
+  const mainline = async () => (await git(work, "rev-list", "--first-parent", `${firstSha}..${tipSha}`)).split("\n");
+
+  test("Update and automatic updates skip a red and an unfinished tip, each by its own policy", async () => {
+    const [tip, unfinished, optionalRed, older] = await mainline();
+    const manual: string[] = [], auto: string[] = [];
+    const outcome = await checkForUpdate({ repo: greenCheckout, remote: greenRemote, branch: "main", installed: firstSha, green: {
+      manual: judge({ [tip!]: "red", [unfinished!]: "pending" }, manual),
+      // Automatic updates also refuse a red optional check; Update does not.
+      auto: judge({ [tip!]: "red", [unfinished!]: "pending", [optionalRed!]: "red" }, auto),
+    } });
+    if (!outcome.ok) throw new Error(outcome.error);
+    expect(manual).toEqual([tip, unfinished, optionalRed]);
+    expect(auto).toEqual([tip, unfinished, optionalRed, older]);
+    expect(outcome.relation).toBe("behind");
+    expect(outcome.available?.sha).toBe(optionalRed);
+    expect(outcome.autoTarget?.sha).toBe(older);
+    // What Update offers is counted and described up to that revision.
+    expect(outcome.behind).toBe(Number(await git(work, "rev-list", "--count", `${firstSha}..${optionalRed}`)));
+    expect(outcome.delta?.commits.map(commit => commit.subject)).toEqual(["Tidy the step rows", "Fix the header", "Release 1.0.1"]);
+    expect(applyCheck(initialCheck(), outcome, new Date(0), 15)).toMatchObject({ available: { sha: optionalRed }, autoTarget: { sha: older }, check: { state: "update-available" } });
+  });
+
+  test("without a green revision Update offers the tip and automatic updates have no target", async () => {
+    const [tip] = await mainline();
+    const outcome = await checkForUpdate({ repo: greenCheckout, remote: greenRemote, branch: "main", installed: firstSha, green: {
+      manual: async () => ({ state: "red" }), auto: async () => ({ state: "pending" }),
+    } });
+    if (!outcome.ok) throw new Error(outcome.error);
+    expect(outcome.available?.sha).toBe(tip);
+    expect(outcome.autoTarget).toBeNull();
+  });
+
+  test("an unreadable verdict chooses nothing older than the revision it could not judge", async () => {
+    const [tip] = await mainline();
+    const manual: string[] = [], auto: string[] = [];
+    const outcome = await checkForUpdate({ repo: greenCheckout, remote: greenRemote, branch: "main", installed: firstSha, green: {
+      manual: judge({ [tip!]: "unknown" }, manual), auto: judge({ [tip!]: "unknown" }, auto),
+    } });
+    if (!outcome.ok) throw new Error(outcome.error);
+    expect([manual, auto]).toEqual([[tip], [tip]]);
+    expect(outcome.available?.sha).toBe(tip);
+    expect(outcome.autoTarget).toBeNull();
+  });
+
+  test("an install on a pull request's own commit is never offered an older mainline revision", async () => {
+    const side = await git(work, "rev-parse", `${tipSha}^2`);
+    const judged: string[] = [];
+    const outcome = await checkForUpdate({ repo: greenCheckout, remote: greenRemote, branch: "main", installed: side, green: {
+      manual: judge({ [tipSha]: "red" }, judged), auto: judge({ [tipSha]: "red" }, judged),
+    } });
+    if (!outcome.ok) throw new Error(outcome.error);
+    expect(judged).toEqual([tipSha, tipSha]);
+    expect(outcome.available?.sha).toBe(tipSha);
+    expect(outcome.autoTarget).toBeNull();
+  });
+
+  test("without judges the check offers the tip and judges nothing for automatic updates", async () => {
+    const outcome = await checkForUpdate({ repo: greenCheckout, remote: greenRemote, branch: "main", installed: firstSha });
+    if (!outcome.ok) throw new Error(outcome.error);
+    expect(outcome.available?.sha).toBe(tipSha);
+    expect("autoTarget" in outcome).toBe(false);
+  });
 });

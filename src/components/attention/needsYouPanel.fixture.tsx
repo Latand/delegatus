@@ -66,6 +66,15 @@
  *                         operator's), none, the owner-only refusal,
  *                         a failed read, or `list` with a long card title and an
  *                         older page
+ *   &timer=running|soon|calm|twelve|extended|cancelled|operator-only|none
+ *                         with `legatus=`: the answer timer of every waiting seat form
+ *                         (slice 6), in the seat forms' order: `running` runs 50, 35
+ *                         and 22 minutes (all accent, 22 the nearest), `soon` 14, 9
+ *                         and 4 (warning, then danger: with `forms=4` Legatus's own
+ *                         form is the third and opens at 4), `cancelled` keeps the
+ *                         time left, `operator-only` leaves the answer to the
+ *                         operator, `none` carries no timer; `calm` runs 41 and 52
+ *                         minutes, `twelve` 12, `extended` 35 with 30 added
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -659,11 +668,33 @@ function legatusRead() {
     } } : {}),
     orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote], ...(recoveryAlarm ? { recoveryAlarm } : {}) };
 }
+/* &timer= (slice 6): each waiting seat form's answer timer, on the notice the strip and the
+   chip read and on the form the column draws. */
+const TIMER = params.get("timer");
+const TIMER_MINUTES = [50, 35, 22, 41];
+const timerOf = (notice: PrototypeReviewNotice, at: number) => {
+  const minutes = TIMER === "soon" ? [14, 9, 4, 2][at % 4]! : TIMER === "calm" ? [41, 52][at % 2]! : TIMER === "twelve" ? 12 : TIMER === "extended" ? 35 : TIMER_MINUTES[at % TIMER_MINUTES.length]!;
+  if (TIMER === "running" || TIMER === "soon" || TIMER === "calm" || TIMER === "twelve" || TIMER === "extended") return { state: "running" as const, at: new Date(Date.now() + minutes * 60_000).toISOString() };
+  if (TIMER === "cancelled") return { state: "cancelled" as const, at: new Date(Date.now() + minutes * 60_000).toISOString() };
+  if (TIMER === "operator-only") return { state: "operator-only" as const };
+  return undefined;
+};
+if (LEGATUS_STATE && TIMER && TIMER !== "none") {
+  seatDecisions.filter((notice) => !notice.undelivered).forEach((notice, at) => { const timer = timerOf(notice, at); if (timer) notice.timer = timer; });
+}
+const timerView = (timer: PrototypeReviewNotice["timer"]) => {
+  if (!timer) return {};
+  if (timer.state === "operator-only") return { timer };
+  const left = Math.max(0, Date.parse(timer.at) - Date.now());
+  return { timer: { ...timer, ...(timer.state === "cancelled" ? { remainingMs: left } : {}), extendedMs: TIMER === "extended" ? 30 * 60_000 : 0,
+    basis: say("Релізне вікно закривається сьогодні ввечері.", "The release window closes tonight."),
+    takes: [{ questionId: "choice", label: say("Так", "Yes") }] } };
+};
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
 function legatusDecisions(project: string | null) {
   const question = (title: string) => [{ id: "choice", text: title, options: [{ label: say("Так", "Yes"), recommended: true }, { label: say("Ні", "No") }] }];
   const fromSeats = seatDecisions.filter((notice) => !notice.undelivered).map((notice) => ({
-    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: notice.source ?? { conversationId: null }, variants: [], questions: question(notice.title) }));
+    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: notice.source ?? { conversationId: null }, variants: [], questions: question(notice.title), ...timerView(notice.timer) }));
   const fromTasks = tasks.flatMap((row) => {
     const review = row.prototypeReview as { waitingReviewId?: string | null; title?: string; createdAt?: string } | undefined;
     return review?.waitingReviewId ? [{ id: review.waitingReviewId, title: review.title ?? String(row.text), project: String(row.project), taskId: String(row.id), taskTitle: String(row.text),

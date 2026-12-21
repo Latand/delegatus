@@ -144,15 +144,16 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
   if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
+  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (pass.state === "claimed" || !pass.launchedAt) return launch(pass, ports, sweepIsCurrent);
   const observed = await (ports.observe ?? (p => observeSpawnedTurn(p, ports.sources, undefined, LAUNCH_GRACE_MS)))(pass);
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterObserve = host.guard();
   if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
+  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
-  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);
   return null;
 }

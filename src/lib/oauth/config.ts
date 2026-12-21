@@ -3,9 +3,11 @@ import { publicOriginForRequest } from "@/lib/publicOrigin";
 /*
  * The observer endpoint's OAuth 2.1 surface (docs/design/observer-mcp-oauth.md).
  * Everything here answers only on the configured public origin
- * (`DELEGATUS_PUBLIC_ORIGIN`): the runtime host's trusted local entry rewrites
- * `Authorization` for a loopback Host, so a bearer token is only ever read from
- * a request that named the public address.
+ * (`DELEGATUS_PUBLIC_ORIGIN`, legacy `LLV_PUBLIC_ORIGIN`; the Delegatus name
+ * wins, see `src/lib/publicOrigin.ts`). Adding it takes a full service restart:
+ * a deploy keeps the running service's environment. The runtime host's trusted
+ * local entry rewrites `Authorization` for a loopback Host, so a bearer token is
+ * only ever read from a request that named the public address.
  */
 
 export const OBSERVER_MCP_PATH = "/api/observer/mcp";
@@ -16,15 +18,31 @@ export const OAUTH_TOKEN_PATH = "/oauth/token";
 export const OAUTH_REGISTER_PATH = "/oauth/register";
 export const OAUTH_REVOKE_PATH = "/oauth/revoke";
 
+/** Reads: the ten observer tools. Every grant carries it. */
 export const OBSERVER_SCOPE = "delegatus.read";
+/** Explicit project actions listed on the consent page. */
+export const ACT_SCOPE = "delegatus.act";
+/** Management: the whole Delegatus MCP tool surface, acting as the member. */
+export const MANAGE_SCOPE = "delegatus.manage";
 export const OFFLINE_SCOPE = "offline_access";
-export const SUPPORTED_SCOPES = [OBSERVER_SCOPE, OFFLINE_SCOPE] as const;
+export const SUPPORTED_SCOPES = [OBSERVER_SCOPE, ACT_SCOPE, MANAGE_SCOPE, OFFLINE_SCOPE] as const;
+/** What the endpoint asks a client to request: reads and management. */
+export const REQUESTED_SCOPE = `${OBSERVER_SCOPE} ${ACT_SCOPE}`;
 
 export const ACCESS_TOKEN_MS = 3_600_000;
 export const REFRESH_IDLE_MS = 30 * 24 * 3_600_000;
 export const GRANT_ABSOLUTE_MS = 180 * 24 * 3_600_000;
 export const AUTHORIZATION_CODE_MS = 10 * 60_000;
 export const OBSERVER_CALLS_PER_MINUTE = 60;
+/** A managing agent works in bursts: a page of cards, then a get_task and an
+    update_task for each, several in one parallel batch. Four calls a second
+    over a minute covers that without slowing it, and still stops a runaway
+    loop within a minute. */
+export const MANAGE_CALLS_PER_MINUTE = 240;
+
+export function scopeIncludes(scope: string, name: string): boolean {
+  return scope.split(" ").includes(name);
+}
 
 /** Paths a signed-out client reaches: discovery, registration, the token and
     revocation endpoints and the MCP endpoint, which checks its own bearer. */
@@ -94,12 +112,15 @@ export function matchingRedirectUri(registered: readonly string[], requested: st
 }
 
 /** The scope a request asked for, or null when it names one we do not grant.
-    No scope means the read scope. */
+    No scope means the read scope, which every grant also carries, so a token
+    issued before management existed keeps its tools. */
 export function grantedScope(requested: unknown): string | null {
   if (requested === undefined || requested === null || requested === "") return OBSERVER_SCOPE;
   if (typeof requested !== "string") return null;
   const names = new Set(requested.split(" ").filter(Boolean));
   for (const name of names) if (!(SUPPORTED_SCOPES as readonly string[]).includes(name)) return null;
+  // Never combine a limited grant with the unrestricted registry.
+  if (names.has(ACT_SCOPE) && names.has(MANAGE_SCOPE)) return null;
   names.add(OBSERVER_SCOPE);
   return SUPPORTED_SCOPES.filter((name) => names.has(name)).join(" ");
 }

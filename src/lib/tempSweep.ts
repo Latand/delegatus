@@ -212,6 +212,8 @@ export type ScannedProcess = {
   namespace: string | null;
   /** Carries the structured-host stamp: an agent Delegatus started. */
   stamped: boolean;
+  /** Its working directory, as procfs or the platform reported it. Checkout
+   * discovery reads only this field, never a position in {@link paths}. */
   cwd?: string;
   /** Paths it is using: cwd, open files, and the directories named by {@link IN_USE_ENV}. */
   paths: string[];
