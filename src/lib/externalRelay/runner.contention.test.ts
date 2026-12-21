@@ -148,7 +148,9 @@ test("a reply below a long bot answer resumes the same owner conversation and re
     author: { ...root.author, self: true } };
   const next = { ...root, id: "chain-next", reply_to: parent.id, text: "Поясни висновок" };
   const followup = { ...first, request_id: "bounded_chain_reply", input: { ...first.input, respond_to: next.id,
-    owner_instructions: "Updated style. ".repeat(950), conversation: [root, parent, next] } };
+    // Leave room for addressing and seat selection so this turn exercises inline
+    // replay. ownerEnvelope.test.ts covers continuations via a context file.
+    owner_instructions: "Updated style. ".repeat(750), conversation: [root, parent, next] } };
   const ports: OwnerRunPorts = {
     launch: async (body: Record<string, unknown>) => {
       launches++; assertStructuredTextEnvelope(String(body.prompt));
