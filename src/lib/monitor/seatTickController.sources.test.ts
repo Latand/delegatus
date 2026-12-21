@@ -1,3 +1,5 @@
+import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
+import { fixtureCommand } from "@/lib/testing/fixtureCommand";
 import { expect, test, spyOn, harness, PROJECT, CONVERSATION, OPEN_LANE, FINISHED_LANE, OVERDUE, RECENT, NOW, MINUTE, runSeatTickCheck, stopSeatTick, fs, path, spawn, SANDBOX } from "./seatTickController.fixture";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { guardedSeatTickPort, seatTickOwedSources, seatTickWorkSignal } from "./seatTickWork";
@@ -54,18 +56,25 @@ test.skipIf(!projectionCase)("retained board deadline subprocess", async () => {
 
 test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
   "a parent supervises an owed wake with retained board rows (%s)", async mode => {
-    const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path,
+    const child = ownFixtureTree(spawn(process.execPath, ["test", "--timeout=60000", import.meta.path,
       "--test-name-pattern", "^retained board deadline subprocess$"], {
       env: { ...process.env, LLV_TICK_PROJECTION_CASE: mode }, stdio: ["ignore", "pipe", "pipe"],
-    });
+    }));
     let output = "", entered = false, timedOut = false;
     const started = performance.now();
-    const expire = () => { timedOut = true; child.kill("SIGKILL"); };
+    // The test preload re-enters through an owned runner. Capture the tree
+    // while the wrapper is still alive, including the blocked interpreter.
+    let stopping: Promise<void> | undefined;
+    const expire = () => {
+      timedOut = true;
+      stopping = stopFixtureTree(child);
+      void stopping.catch(() => {}); // joined below, including cleanup failures
+    };
     let timer = setTimeout(expire, 15_000);
     child.stderr.on("data", chunk => { output = (output + chunk).slice(-16_000); });
     child.stdout.on("data", chunk => {
       output = (output + chunk).slice(-16_000);
-      if (!entered && output.includes("PROJECTION_ENTERED")) {
+      if (!timedOut && !entered && output.includes("PROJECTION_ENTERED")) {
         entered = true;
         clearTimeout(timer);
         timer = setTimeout(expire, 5_000);
@@ -74,15 +83,16 @@ test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
     try {
       const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
         child.once("error", reject);
-        child.once("exit", (code, signal) => resolve({ code, signal }));
+        child.once("close", (code, signal) => resolve({ code, signal }));
       });
-      expect({ entered, timedOut, ...result, output }).toMatchObject(mode === "delivery"
-        ? { entered: true, timedOut: false, code: 0, signal: null }
-        : { entered: true, timedOut: true, code: null, signal: "SIGKILL" });
+      await stopping;
+      expect({ entered, timedOut, output }).toMatchObject({ entered: true, timedOut: mode === "stalled" });
+      if (mode === "delivery") expect(result).toEqual({ code: 0, signal: null });
+      else expect(result.code).not.toBe(0);
       expect(performance.now() - started).toBeLessThan(25_000);
     } finally {
       clearTimeout(timer);
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await (stopping ?? stopFixtureTree(child));
     }
   });
 
@@ -361,17 +371,10 @@ test.skipIf(!restartFile)("source share subprocess case", async () => {
 test.skipIf(!!restartFile)("a restarted controller gives the slow source a fresh share and still wakes", async () => {
   const filename = path.join(fs.mkdtempSync(path.join(SANDBOX, "source-share-restart-")), "state.json");
   for (let attempt = 0; attempt < 2; attempt++) {
-    const child = spawn(process.execPath, ["test", import.meta.path, "--test-name-pattern", "^source share subprocess case$"], {
-      env: { ...process.env, LLV_SOURCE_SHARE_RESTART_FILE: filename }, stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout.on("data", chunk => { output += chunk; });
-    child.stderr.on("data", chunk => { output += chunk; });
-    const timer = setTimeout(() => { child.kill("SIGKILL"); }, 15_000);
-    try {
-      const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
-      expect({ code, output }).toMatchObject({ code: 0 });
-    } finally { clearTimeout(timer); }
+    const { code, stdout, stderr } = await fixtureCommand(
+      ["test", import.meta.path, "--test-name-pattern", "^source share subprocess case$"],
+      { ...process.env, LLV_SOURCE_SHARE_RESTART_FILE: filename }, 25_000);
+    expect(code, stdout + stderr).toBe(0);
   }
 });
 
@@ -457,32 +460,25 @@ test.skipIf(!!dispatchRoot).each(["refusal", "operation", "throw", "uncertain"] 
     const root = fs.mkdtempSync(path.join(SANDBOX, "dispatch-deadline-"));
     fs.writeFileSync(path.join(root, "destination.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: "unrelated input" } }) + "\n");
     for (const recovering of [false, true]) {
-      const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path, "--test-name-pattern", "^real dispatch deadline subprocess$"], {
-        env: { ...process.env, LLV_DISPATCH_DEADLINE_ROOT: root, LLV_DISPATCH_DEADLINE_KIND: kind,
-          LLV_DISPATCH_DEADLINE_RECOVER: recovering ? "1" : "0" }, stdio: ["pipe", "pipe", "pipe"],
-      });
-      let output = "", timedOut = false, entered = 0, expired = 0;
-      child.stderr.on("data", chunk => { output = (output + chunk).slice(-16_000); });
-      let timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 30_000);
-      let control = "";
-      child.stdout.on("data", chunk => {
-        output = (output + chunk).slice(-16_000);
-        control += chunk;
-        if (!entered && control.includes("DISPATCH_ENTERED")) {
-          entered++;
-          clearTimeout(timer);
-          timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 10_000);
-        }
-        if (!expired && control.includes("DISPATCH_DEADLINE")) { expired++; child.stdin.end("release"); }
-      });
-      try {
-        const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
-        expect({ code, timedOut, output }).toMatchObject({ code: 0, timedOut: false });
-        expect(entered).toBe(recovering ? 0 : 1);
-        expect(expired).toBe(recovering ? 0 : 1);
-      } finally { clearTimeout(timer); }
+      let entered = false, expired = false;
+      const { code, stdout, stderr } = await fixtureCommand(
+        ["test", "--timeout=60000", import.meta.path, "--test-name-pattern", "^real dispatch deadline subprocess$"],
+        { ...process.env, LLV_DISPATCH_DEADLINE_ROOT: root, LLV_DISPATCH_DEADLINE_KIND: kind,
+          LLV_DISPATCH_DEADLINE_RECOVER: recovering ? "1" : "0" }, 30_000, (control, send, reset) => {
+          if (!entered && control.includes("DISPATCH_ENTERED")) {
+            entered = true;
+            reset(10_000);
+          }
+          if (!expired && control.includes("DISPATCH_DEADLINE")) {
+            expired = true;
+            send("release");
+          }
+        });
+      expect(code, stdout + stderr).toBe(0);
+      expect(entered).toBe(!recovering);
+      expect(expired).toBe(!recovering);
     }
-  });
+  }, 85_000);
 
 test("dispatch receipt bookkeeping retries an admission failure without losing the operation", async () => {
   const { spyOn } = await import("bun:test");
