@@ -219,17 +219,19 @@ test("a process that dies while serializing has already spent the hour", async (
   expect(dying.calls.generate).toBe(0);
 });
 
-test("a partial file left by a dead process is removed by the next call of either mode", async () => {
-  for (const mode of ["stats", "snapshot"] as const) {
-    const { diagnostics, directory } = fixture({ freeDiskBytes: () => 0 });
-    fs.mkdirSync(directory, { recursive: true });
-    const partial = path.join(directory, "heap-20260101T000000Z-7.heapsnapshot.partial");
-    fs.writeFileSync(partial, "live strings");
-    fs.writeFileSync(path.join(directory, "notes.txt"), "kept");
-    if (mode === "stats") diagnostics.stats(); else await diagnostics.snapshot();
-    expect(files(directory)).toEqual(["notes.txt"]);
-    fs.rmSync(directory, { recursive: true });
-  }
+test("only a snapshot request sweeps partial files, including after stats with full GC", async () => {
+  const { diagnostics, directory } = fixture({ freeDiskBytes: () => 0, collectFull: () => {} });
+  fs.mkdirSync(directory, { recursive: true });
+  const partial = path.join(directory, "heap-20260101T000000Z-7.heapsnapshot.partial");
+  fs.writeFileSync(partial, "live strings");
+  fs.writeFileSync(path.join(directory, "notes.txt"), "kept");
+  diagnostics.stats();
+  expect(fs.readFileSync(partial, "utf8")).toBe("live strings");
+  diagnostics.stats(true);
+  expect(fs.readFileSync(partial, "utf8")).toBe("live strings");
+  await diagnostics.snapshot();
+  expect(files(directory)).toEqual(["notes.txt"]);
+  fs.rmSync(directory, { recursive: true });
 });
 
 test("refused snapshot calls inside the cache window walk the heap once", async () => {
