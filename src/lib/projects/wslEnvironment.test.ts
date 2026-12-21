@@ -63,6 +63,16 @@ test("only drives that are mounted and readable are listed, under the automount 
   expect(listWindowsDrives(MOUNT_ROOT, "")).toEqual([]);
 });
 
+test("drive listing accepts 9p and drvfs and skips other filesystems", () => {
+  fs.mkdirSync(MOUNT_ROOT + "x");
+  const mounts = [
+    `/dev/sdb ${escaped}x ext4 rw 0 0`,
+    `F:\\134 ${escaped}f drvfs rw 0 0`,
+    `C:\\134 ${escaped}c 9p rw 0 0`,
+  ].join("\n");
+  expect(listWindowsDrives(MOUNT_ROOT, mounts)).toEqual([MOUNT_ROOT + "c", MOUNT_ROOT + "f"]);
+});
+
 test("off WSL there are no drives and nothing is told to the picker", () => {
   expect(windowsDrives(null)).toEqual([]);
   expect(wslPickerInfo(null)).toBeNull();
@@ -111,4 +121,16 @@ test("wslpath that is missing, failing or slow falls back within its deadline", 
 
   const fallback = await toLinuxPath("D:\\projects\\foo", CONTEXT, (value) => runWslpath(value, { command: failing }));
   expect(fallback).toBe(`${MOUNT_ROOT}d/projects/foo`);
+});
+
+test("wslpath that ignores SIGTERM returns null at the default deadline", async () => {
+  const command = path.join(SANDBOX, "wslpath-ignore-term");
+  // The ignored signal survives exec, and the fixture owns only one process.
+  fs.writeFileSync(command, "#!/bin/sh\ntrap '' TERM; exec sleep 4\n", { mode: 0o755 });
+
+  const started = performance.now();
+  expect(await runWslpath("D:\\x", { command })).toBeNull();
+  const elapsed = performance.now() - started;
+  expect(elapsed).toBeGreaterThanOrEqual(1300);
+  expect(elapsed).toBeLessThan(3000);
 });

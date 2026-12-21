@@ -190,7 +190,9 @@ test.each(["unused", "uncertain", "received"] as const)("the other private desti
     }
     else expect(result).toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
   }
-  expect(sends.map(send => send.chat_id)).toEqual([Number(id)]);
+  // A same-key retry of an uncertain clone send asks Celestia again under the recorded key.
+  expect(sends.map(send => send.chat_id)).toEqual(mode === "uncertain" ? [Number(id), Number(id)] : [Number(id)]);
+  expect(new Set(sends.map(send => send.client_key)).size).toBe(1);
   expect(bot.callsOf("sendMessage").map(call => call.params.chat_id)).toEqual(mode === "unused" ? [Number(id)] : []);
 });
 test("a kicked receiving bot does not prevent an allowed private chat from using its valid clone route", async () => {
@@ -310,6 +312,28 @@ test("cache persistence failure after clone_not_in_chat still falls back and set
   expect(await send()).toMatchObject({ alreadySent: true, messageIds: [201] });
   expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(1);
 });
+test("a group answer retries only the limited part before continuing, including a following send", async () => {
+  const start = now, times: number[] = [];
+  port.send = (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options,
+    now: () => now, sleep: async ms => { now += ms; } });
+  answer = () => {
+    times.push(now - start);
+    if (sends.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (sends.length === 5) return { status: 429, body: { error: { code: "rate_limited" }, parameters: { retry_after: 3 } } };
+    return { body: cloneReceipt(100 + sends.length) };
+  };
+  const parts = ["a".repeat(4096), "b".repeat(4096), "end"];
+  const text = parts.join("");
+  expect(await send("ordered", text)).toMatchObject({ messageIds: [101, 103, 104], parts: 3 });
+  expect(await send("ordered", text)).toMatchObject({ alreadySent: true, messageIds: [101, 103, 104] });
+  expect(await send("following", "next")).toMatchObject({ messageIds: [106] });
+  expect(times).toEqual([0, 0, 2000, 2000, 2000, 5000]);
+  expect(sends.map(part => part.text)).toEqual([parts[0], parts[1], parts[1], parts[2], "next", "next"]);
+  expect(sends[2]).toEqual(sends[1]);
+  expect(sends[5]).toEqual(sends[4]);
+  expect(new Set(sends.map(part => part.client_key)).size).toBe(4);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
 test("429 refuses with a wait, releases only the unsent claim, and the same key later sends", async () => {
   answer = () => ({ status: 429, body: { error: { code: "rate_limited", retry_after_s: 7 } } });
   await expect(send()).rejects.toMatchObject({ code: "rate_limited", message: "Celestia is rate-limiting sends; retry after 7 s", extra: { retryAfterSeconds: 7 } });
@@ -321,8 +345,10 @@ test("429 refuses with a wait, releases only the unsent claim, and the same key 
 test("uncertainty stays pending and blocks bot fallback and repeated logical sends", async () => {
   answer = () => ({ status: 409, body: { error: { code: "send_uncertain" } } });
   await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
+  // The retry re-asks Celestia under the same key and never reaches a bot.
   await expect(send()).rejects.toMatchObject({ code: "send_uncertain" });
-  expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(sends).toHaveLength(2); expect(sends[1]!.client_key).toBe(sends[0]!.client_key);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
   expect(store.sendRow("text:fixture-writer", "fixture-send")?.state).toBe("pending");
 });
 test("an ambiguous later multipart refusal keeps the prefix fenced under the same request key", async () => {

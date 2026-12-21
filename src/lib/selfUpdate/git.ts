@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 
 import { changelogDelta, summarizeDelta } from "./changelog";
 import { shortSha, type CheckFailureCode, type CommitLine, type Relation, type Revision, type UpdateDelta } from "./types";
+import type { GreenVerdict } from "./green";
 
 export const TIP_REF = "refs/self-update/tip";
 export const CANONICAL_REMOTE = "https://github.com/Latand/delegatus.git";
@@ -134,13 +135,56 @@ async function commitsBetween(repo: string, from: string, to: string): Promise<C
 }
 
 export type CheckOutcome =
-  | { ok: true; installed: Revision; available: Revision | null; relation: Relation; ahead: number; behind: number; delta: UpdateDelta | null }
+  | { ok: true; installed: Revision; available: Revision | null; relation: Relation; ahead: number; behind: number; delta: UpdateDelta | null;
+    /** The newest revision automatic updates may install: absent when the
+        check judged none for them, null when none of the scanned is green. */
+    autoTarget?: Revision | null }
   | { ok: false; error: string; code?: CheckFailureCode; installed: Revision | null };
+
+/** How many tracked-branch revisions one check judges, newest first. Each
+    judgement can cost several anonymous GitHub reads. */
+export const GREEN_SCAN_LIMIT = 8;
+
+/** Judges of a revision's CI. `manual` selects what Update installs, `auto`
+    what automatic updates install; each has its own policy. */
+export interface GreenSelection {
+  manual?(sha: string): Promise<GreenVerdict>;
+  auto?(sha: string): Promise<GreenVerdict>;
+}
 
 /** installed: the revision the install runs or will run next; `HEAD` in a
     checkout that was never updated. `fetchInstalled` lets a bare check
     repository learn it from the remote first. */
-export interface CheckInput { repo: string; remote: string; branch: string; installed?: string; fetchInstalled?: boolean }
+export interface CheckInput { repo: string; remote: string; branch: string; installed?: string; fetchInstalled?: boolean; green?: GreenSelection }
+
+/** First-parent revisions of the tracked branch from its tip back, never
+    older than one that would drop installed history. */
+async function greenCandidates(repo: string, base: string, tip: string, relation: Relation): Promise<string[]> {
+  const candidates: string[] = [];
+  for (const sha of await trackedUpdateHistory(repo, base, tip, GREEN_SCAN_LIMIT)) {
+    // An install on a pull request's own commit precedes only the merges
+    // that contain it; an older mainline revision would drop that history.
+    if (relation === "behind" && sha !== tip) {
+      const ancestry = await runGit(["merge-base", "--is-ancestor", base, sha], repo);
+      if (ancestry.code === 1) break;
+      if (ancestry.code !== 0) throw new Error(firstError(ancestry.stderr) || "Could not verify update ancestry");
+    }
+    candidates.push(sha);
+  }
+  return candidates;
+}
+
+/** The newest candidate the judge calls green. null: none is green. undefined:
+    the judge could not read a verdict before finding one, so nothing older is
+    chosen over a revision that may be green. */
+async function newestGreen(candidates: string[], judge: (sha: string) => Promise<GreenVerdict>): Promise<string | null | undefined> {
+  for (const sha of candidates) {
+    const verdict = await judge(sha);
+    if (verdict.state === "green") return sha;
+    if (verdict.state === "unknown" || verdict.state === "unavailable") return undefined;
+  }
+  return null;
+}
 
 /** Mainline revisions ordered from the advertised tip back to the serving range. */
 export async function trackedUpdateHistory(repo: string, installed: string, tip: string, limit = 1000, skip = 0): Promise<string[]> {
@@ -159,7 +203,7 @@ export async function updateRange(repo: string, base: string, target: string, co
   return { behind, delta: { commits, summary: summarizeDelta(changelogDelta(oldLog, newLog), behind) } };
 }
 
-export async function checkForUpdate({ repo, remote, branch, installed: installedRev = "HEAD", fetchInstalled = false }: CheckInput): Promise<CheckOutcome> {
+export async function checkForUpdate({ repo, remote, branch, installed: installedRev = "HEAD", fetchInstalled = false, green }: CheckInput): Promise<CheckOutcome> {
   let installed: Revision | null = null;
   try {
     if (fetchInstalled) await ensureCommit(repo, remote, branch, installedRev);
@@ -175,8 +219,15 @@ export async function checkForUpdate({ repo, remote, branch, installed: installe
     const relation: Relation = behindAll === 0 ? "ahead" : ahead === 0 ? "behind" : "diverged";
     if (relation === "ahead") return { ok: true, installed, available: null, relation, ahead, behind: 0, delta: null };
 
-    const [available, range] = await Promise.all([
-      readRevision(repo, tip), updateRange(repo, base, tip, behindAll),
+    // Red and unfinished tips are skipped: Update offers the newest revision
+    // its own CI policy calls green. Without one (none green, or GitHub
+    // unreadable) it offers the tip, and admission names why it is refused.
+    const candidates = green?.manual || green?.auto ? await greenCandidates(repo, base, tip, relation) : [];
+    const target = (green?.manual ? await newestGreen(candidates, green.manual) : null) ?? tip;
+    const autoSha = green?.auto ? await newestGreen(candidates, green.auto) ?? null : undefined;
+    const [available, range, autoTarget] = await Promise.all([
+      readRevision(repo, target), updateRange(repo, base, target, target === tip ? behindAll : undefined),
+      typeof autoSha === "string" ? readRevision(repo, autoSha) : autoSha,
     ]);
     return {
       ok: true,
@@ -185,6 +236,7 @@ export async function checkForUpdate({ repo, remote, branch, installed: installe
       relation,
       ahead,
       ...range,
+      ...(autoTarget !== undefined ? { autoTarget } : {}),
     };
   } catch (error) {
     return {

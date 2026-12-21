@@ -8,7 +8,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import { advanceAttentionCycle, buildAttentionQueue } from "../attention";
-import { attentionEntryProject, buildMobileAttentionQueue, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attentionQueue";
+import { attentionEntryProject, buildMobileAttentionQueue, buildNeedsYouQueue, prepareNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attentionQueue";
 import { needsYouCounts, needsYouEntrySince } from "./needsYouPanel";
 
 /*
@@ -301,4 +301,20 @@ test("an answered form whose delivery needs attention leaves «Needs you» and s
   expect(needsYouCounts(queue)).toEqual(new Map([[SEATLESS, 1]]));
   /* The repro: a task holding only its stuck answer counts nothing. */
   expect(buildNeedsYouQueue([], [], NOW, [], undefined, [tasks[1]!]).filter(needsYouHolds)).toEqual([]);
+});
+
+test("a live file update reads new questions and queue decisions without rebuilding task ownership", () => {
+  let scans = 0;
+  const completed: BoardTask = {
+    id: "done", project: PROJECT, status: "done", placement: "unplaced", text: "Finished", createdAt: asked(700), updatedAt: asked(600),
+    get assignments() { scans++; return []; },
+  };
+  const read = prepareNeedsYouQueue([completed], []);
+  const initial = scans;
+  expect(initial).toBeGreaterThan(0);
+  expect(read([], NOW, [])).toEqual([]);
+  const request = waiting("/p/waiting.jsonl", NOW - 120);
+  expect(read([request], NOW, []).map(item => item.kind)).toEqual(["conversation"]);
+  expect(read([], NOW + 1, [])).toEqual([]);
+  expect(scans).toBe(initial);
 });

@@ -42,7 +42,7 @@ import { seatMandateDelivery, useSeatConfirm } from "../orchestrator/useSeatConf
 import { incumbentHostLive } from "../orchestrator/incumbent";
 import { useSeatBindingFeedback } from "../orchestrator/useSeatBindingFeedback";
 import { useSeatFile } from "../orchestrator/useSeatFile";
-import { useSeatSurface } from "../orchestrator/useSeatSurface";
+import { useSeatHostClaimed, useSeatSurface } from "../orchestrator/useSeatSurface";
 import { MobileMeter } from "./MobileMeter";
 import { MobileOrchestratorSheet, SeatBadge, seatBadgeReading, type SeatConfirmPayload, type SeatRotateFlow, type SeatTickFlow } from "./MobileOrchestratorSheet";
 import { nowFragment } from "./mobileBoardModel";
@@ -250,18 +250,20 @@ export function MobileSeatCard({
 
   const seatConversationId = status?.seat?.conversationId ?? null;
   const seated = Boolean(seatConversationId && status?.seat);
-  /* The incumbent's wear and parameters are a question only while the sheet
-     is showing them or a rotate draft is about to prefill from them: the card
-     itself carries the board's own reading, so a phone that never opens the
-     sheet never pays for the slower status poll. */
-  const ownIncumbent = useOrchestratorIncumbent(incumbentRead ? null : project, !incumbentRead && seated && sheetOpen);
+  const seatPath = status?.seat?.path ?? null;
+  /* The incumbent's wear and parameters are a question while the sheet shows
+     them or a rotate draft is about to prefill from them. The closed card also
+     needs the read while the runtime snapshot claims a host: after a Viewer
+     restart that claim can outlive the engine, and only a fresh status read
+     can show the card the confirmed exit. */
+  const hostClaimed = useSeatHostClaimed({ files, conversationId: seatConversationId, seatPath });
+  const ownIncumbent = useOrchestratorIncumbent(incumbentRead ? null : project, !incumbentRead && seated && (sheetOpen || hostClaimed));
   const { incumbent: read, stale: readStale, refresh: refreshIncumbent } = incumbentRead ?? ownIncumbent;
   /* A reading is only about the conversation it names: right after a rotation
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor. */
   const incumbent = read && read.project === project && read.conversationId === seatConversationId ? read : null;
   const currentPath = incumbent?.transcriptPath ?? null;
-  const seatPath = status?.seat?.path ?? null;
   const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
     project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
     enabled: seated && sheetOpen,
@@ -298,6 +300,7 @@ export function MobileSeatCard({
     file,
     surface,
     incumbent,
+    incumbentFresh: !readStale,
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
     transcriptMissing,
@@ -712,7 +715,7 @@ export function MobileSeatCard({
       {/* A blocked recovery, with its action beside it, before anything the card says about the seat. */}
       {state.kind === "live" && !rotating && view.shape !== "invitation" && state.recoveryAlarm ? (
         <SeatRecoveryAlarm framed touch alarm={state.recoveryAlarm} project={project} opening={rotateOpening}
-          onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
+          onAcknowledged={refresh} onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
       ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
           the facts, the card's one action, the incident when one is open, then the section. */}

@@ -78,7 +78,8 @@ import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
@@ -139,11 +140,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });
@@ -237,6 +239,8 @@ export interface SpawnCommandDependencies {
   /** Trusted automatic target restriction, checked under the account lock
       immediately before a fresh launch receipt is reserved. */
   assertAccountAdmission?(accountId: string): void;
+  /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
+  seatRecovery?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -1075,11 +1079,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       }
     };
     let account: HealthySpawnAccountResolution;
+    const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
-        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model, launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined);
+        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking);
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1274,6 +1280,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           || current.accountId !== account.accountId || current.kind !== account.kind
           || current.home !== account.home || current.transcriptRoot !== account.transcriptRoot) {
           throw new AccountAdmissionChangedError();
+        }
+        if (ranking && (engine === "claude" || engine === "codex")) {
+          const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+          if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
         commitAccountAdmission?.();
@@ -1589,7 +1601,33 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
             /* The durable registry receipt remains available during runtime resynchronization. */
           }
         }
-        const admission = (await registry.deliveryWriteOrBusy({ label: "registry.claimStartingStructuredSpawn" }, registry.claimStartingStructuredSpawn.bind(registry, receipt.launchId)));
+        /* A reservation nothing ever dispatched starts its launch from here, so
+           it passes the same trusted admission a fresh one did: an account or
+           replacement guard that refused after membership committed must not
+           be skipped by the same-key replay that claims the custody it
+           released. The guard and the claim share the account lock. */
+        const current = registry.spawnReceipt(receipt.launchId) ?? receipt;
+        const fromScratch = (candidate: SpawnReceipt) => registry.spawnReceiptDispatchStranded(candidate);
+        const commitReplayAdmission = fromScratch(current)
+          ? await dependencies.prepareAccountAdmission?.(account.accountId) : undefined;
+        const revalidate = () => {
+          const latest = registry.spawnReceipt(receipt.launchId);
+          if (!latest || !fromScratch(latest)) return;
+          if (!fromScratch(current)) throw new AccountAdmissionChangedError();
+          dependencies.assertLaunchReservation?.();
+          if (ranking && (engine === "claude" || engine === "codex")) {
+            const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+            if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
+          }
+          dependencies.assertAccountAdmission?.(account.accountId);
+          commitReplayAdmission?.();
+        };
+        const claimed = await registry.accountMutationWrite("spawn replay dispatch admission",
+          () => registry.claimStartingStructuredSpawn(receipt.launchId), revalidate);
+        if (!claimed.acquired) throw new AccountMutationBusyError();
+        const admission = claimed.value;
         receipt = admission.receipt;
         if (admission.claimed) {
           try { receipt = await persistStructuredPayload(receipt); }
@@ -1689,6 +1727,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (error instanceof SpawnChildLimitError) return NextResponse.json({ error: error.message }, { status: 429 });
     if (error instanceof RuntimeImageStorageError) return NextResponse.json({ error: error.message }, { status: 503 });
     if (error instanceof UnknownAccountError || error instanceof UnknownClaudeAccountError) return NextResponse.json({ error: error.message }, { status: 400 });
+    /* An MCP dispatch refused for a changed or busy account before it reserved
+       anything leaves no receipt, and the MCP service never re-dispatches its
+       key, so without a fence recovery reads "execution remains possible" for
+       ever. The fence shares the reservation's lock and receipt check: a launch
+       that already holds the key keeps it, and a later reservation under the
+       key is refused. Other callers replay the same key, so they get none. */
+    if (isAccountAdmissionRetryable(error) && mcpDispatchId && clientAttemptId && !existingAttempt && !launchId) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, 409,
+        `${error.message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
     const accountError = spawnAccountErrorResponse(error);
     if (accountError) return accountError;
     if (receipt?.pane) {

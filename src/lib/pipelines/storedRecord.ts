@@ -868,6 +868,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && /^[0-9a-f]{40}$/i.test(delivery.pendingPullRequestRefresh.sha)
       && Number.isSafeInteger(delivery.pendingPullRequestRefresh.number) && delivery.pendingPullRequestRefresh.number > 0
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
+      && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass")
       && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
     && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
       && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch
@@ -978,10 +979,14 @@ function isMergeRefresh(value: unknown): boolean {
 }
 
 /** The merge runner's record (#2187 §4.4). */
-function isPipelineMerge(value: unknown): boolean {
+export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
+    && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository
+      && Number.isSafeInteger(retry.prNumber) && Number(retry.prNumber) > 0
+      && typeof retry.head === "string" && Number.isSafeInteger(retry.attempt)))
     && (merge.effectUncertain === undefined || typeof merge.effectUncertain === "boolean")
     && (merge.gitOnly === undefined || merge.gitOnly === true)
     && (merge.refresh === undefined || isMergeRefresh(merge.refresh))

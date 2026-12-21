@@ -369,8 +369,8 @@ test("the injection action is offered, and choosing it posts only to the injecti
   const action = menuAction(host, "Add to context");
   expect(action).toBeDefined();
   expect(action!.hasAttribute("disabled")).toBe(false);
-  /* While a turn is running the hint says what actually happens to it. */
-  expect(action!.textContent).toContain("without interrupting");
+  /* A running-turn insertion is conditional on the host proving placement. */
+  expect(action!.textContent).toContain("when this host can guarantee placement");
 
   await settle(() => action!.click());
   await settle(() => {});
@@ -530,6 +530,36 @@ test("a refusal gives the draft back instead of reporting success", async () => 
   expect(textarea(host).value).toBe("give this back");
   expect(host.textContent ?? "").toContain("structured delivery ownership is unavailable");
   root.unmount();
+});
+
+test.each([
+  { reason: "stale-turn", message: "the delivery key was stale" },
+  { reason: "stale-generation", message: "the delivery key was stale" },
+  { reason: "live-context-not-acknowledged", message: "The current turn could not confirm context delivery. Your draft is back." },
+])("a writer refusal ($reason) restores the context draft and attachment", async ({ reason, message }) => {
+  turn = "running";
+  holdInjection = true;
+  const { host, root } = await mount();
+  try {
+    await type(host, "retain this synthetic context");
+    await stageFile(host, "fixture-notes.md", "synthetic document");
+    await openSendMenu(host);
+    await settle(() => menuAction(host, "Add to context")!.click());
+    expect(injections).toHaveLength(1);
+    expect(injections[0]?.turnId).toBe("turn-live");
+    injectAnswer = { ok: false, status: 409, error: reason, operationId: "fixture-refused-context", receipt: {
+      operationId: "fixture-refused-context", conversationId: CARD, idempotencyKey: injections[0]!.idempotencyKey,
+      kind: "inject", status: "failed", reason, revision: 2, at: "2026-01-01T10:00:00.000Z",
+    } };
+    await settle(() => releaseInjection?.());
+
+    expect(textarea(host).value).toBe("retain this synthetic context");
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).toContain("fixture-notes.md");
+    expect(readOutbox(CARD).filter(entry => entry.intent === "context")).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(queueWrites).toEqual([]);
+  } finally { root.unmount(); }
 });
 
 test("every send-menu action stays reachable: the menu scrolls instead of overflowing", async () => {
@@ -1312,6 +1342,24 @@ test("a proven context refusal preserves words typed while the answer was pendin
     expect(host.textContent).toContain("design-notes.md");
     await settleUntil(() => sends.length > 0, () => press(textarea(host), "Enter"));
     expect(sends[0]!.text).toBe("later words\n\noriginal words");
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("a real-writer placement refusal restores the context draft and shows its reason", async () => {
+  holdInjection = true;
+  const { host, root } = await mount();
+  try {
+    await type(host, "keep this for the current turn");
+    await openSendMenu(host);
+    await settle(() => menuAction(host, "Add to context")!.click());
+    expect(injections).toHaveLength(1);
+    injectAnswer = { ok: false, status: 409, operationId: "inject-live-refused",
+      receipt: { ...injectionReceipt("failed"), reason: "live-context-placement-unavailable" } };
+    await settle(() => releaseInjection?.());
+    await settleUntil(() => textarea(host).value.includes("keep this for the current turn"));
+    expect(textarea(host).value).toBe("keep this for the current turn");
+    expect(host.textContent).toContain("Codex cannot guarantee adding context to the running turn. Your draft is back.");
+    expect(host.textContent).not.toContain("Accepted — the receipt confirms when it reaches the thread");
   } finally { await act(async () => root.unmount()); }
 });
 

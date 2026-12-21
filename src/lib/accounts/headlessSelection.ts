@@ -6,6 +6,7 @@ import { currentObservation, liveFreshObservation } from "./accountProjection";
 
 const FRESH_QUOTA_MS = AUTO_BALANCE_FRESH_MS;
 export const SEAT_QUOTA_ROTATION_PERCENT = 95;
+export type AccountCapacityRanking = "seat" | "seat-recovery";
 
 export type HeadlessAccountSelection =
   | { kind: "available"; accountId: string }
@@ -24,7 +25,11 @@ type Capacity =
 
 function validWindow(window: LimitWindow): boolean {
   return Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100
-    && (window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0));
+    && validReset(window);
+}
+
+function validReset(window: LimitWindow): boolean {
+  return window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0 && window.resetsAt <= 8.64e12);
 }
 
 /** A successor needs verified headroom in both general windows and any
@@ -68,7 +73,8 @@ function exhaustedCapacity(windows: LimitWindow[], nowSeconds: number): Extract<
     : { kind: "exhausted", resetsAt: latestReset };
 }
 
-function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null, paidCredits = false): Capacity {
+function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null,
+  paidCredits = false, ranking?: AccountCapacityRanking): Capacity {
   if (!observation) return { kind: "unknown" };
   const observedAt = Date.parse(observation.observedAt);
   const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
@@ -89,15 +95,25 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
     ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
     : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
   if (codex && reached) return { kind: "exhausted", resetsAt: null };
-  if (codex && authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
-  if (codex && !paidCredits) {
+  if (authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
+  if ((codex || observation.engine === "claude") && (!paidCredits || ranking)) {
     // A terminal window has its own clock. It can hold while auth is unknown
     // or another window's reading is stale.
-    const spent = gatingWindows("codex", observation.limits).flatMap(({ value }) => {
-      if (!value || value.usedPercent !== 100 || !validWindow(value)) return [];
+    const spent = gatingWindows(observation.engine, observation.limits, model).flatMap(({ value }) => {
+      if (!value || !Number.isFinite(value.usedPercent) || value.usedPercent < 100) return [];
       const source = value.source ?? observation.provenance.source;
       const age = now - quotaWindowTime(value, observedAt);
-      return (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS ? [value] : [];
+      const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
+      const window = validReset(value) ? value : { ...value, resetsAt: null };
+      if (codex) return recent ? [window] : [];
+      // A passed reset expires evidence captured before the reset. A fresh
+      // provider reading taken after it can still report the window as spent.
+      const sampleAt = quotaWindowTime(value, observedAt);
+      if (window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds
+        && sampleAt <= window.resetsAt * 1_000) return [];
+      const carried = observation.authenticated === true && age >= 0 && window.resetsAt !== null
+        && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript");
+      return recent || carried ? [window] : [];
     });
     if (spent.length) return {
       ...exhaustedCapacity(spent, nowSeconds),
@@ -107,25 +123,12 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!Number.isFinite(observedAt) || !Number.isFinite(authCheckedAt) || now < observedAt || now < authCheckedAt) {
     return { kind: "unknown" };
   }
-  // A Claude window's reset bounds its exhaustion independently of probe age.
-  // Keep stale partial balances unknown and preserve authentication/credit policy.
-  if (observation.engine === "claude" && observation.authenticated && !paidCredits
-    && ["live", "cache", "transcript"].includes(observation.provenance.source)) {
-    const spent = gatingWindows("claude", observation.limits, model).flatMap(({ value }) =>
-      value && value.usedPercent === 100 ? [value] : []);
-    const future = spent.filter(window => Number.isSafeInteger(window.resetsAt) && window.resetsAt! > Math.floor(now / 1000));
-    if (future.length) return { kind: "exhausted", resetsAt: Math.max(...future.map(window => window.resetsAt!)) };
-    if (spent.length && spent.every(window => Number.isSafeInteger(window.resetsAt)
-      && window.resetsAt! > 0 && window.resetsAt! <= Math.floor(now / 1000))) return { kind: "unknown" };
-  }
   const copilotTranscript = observation.engine === "copilot" && observation.provenance.source === "transcript";
   /* Freshness is decided before auth: an old negative auth probe says unknown,
      preserving the account as a fallback while its next probe is pending. */
   if (!authFresh || (!observationFresh && !copilotTranscript)) return { kind: "unknown" };
-  if (observation.authenticated !== true) {
-    return observation.authenticated === false && observationFresh ? { kind: "unavailable" } : { kind: "unknown" };
-  }
-  if (paidCredits) return { kind: "available", remaining: 0, resetsAt: null };
+  if (observation.authenticated !== true) return { kind: "unknown" };
+  if (paidCredits && !ranking) return { kind: "available", remaining: 0, resetsAt: null };
   /* The provider's own word that the limit is reached holds without a window
      to read beside it (a workspace member's reading can carry none); it names
      no reset, and holds only while the live reading is fresh. */
@@ -142,6 +145,12 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!windows.length || windows.some(window => !validWindow(window))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
+  if (observation.engine === "claude" && !reached && windows.some(window => {
+    const age = now - quotaWindowTime(window, observedAt);
+    return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS)
+      || (window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > 0
+        && window.resetsAt <= nowSeconds && quotaWindowTime(window, observedAt) <= window.resetsAt * 1_000);
+  })) return { kind: "unknown" };
   const remaining = Math.min(...windows.map((window) => 100 - window.usedPercent));
   const exhaustedWindows = windows.filter((window) => window.usedPercent >= 100);
   /* Copilot writes a new monthly snapshot after model calls. Stale partial
@@ -210,13 +219,14 @@ export function selectHeadlessAccount(
   model?: string | null,
   /** Project-scoped approval, supplied only by the project account selector. */
   paidCredits?: (accountId: string) => boolean,
-  ranking?: "seat",
+  ranking?: AccountCapacityRanking,
+  fallbackIds: ReadonlySet<string> = new Set(),
 ): HeadlessAccountSelection {
   const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
   const excluded = new Set(excludedIds);
   const candidates = accounts
     .filter((account) => account.authPresent)
-    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id)) }))
+    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), ranking) }))
     .filter((candidate) => candidate.capacity.kind !== "unavailable");
   if (!candidates.length) return { kind: "unavailable" };
   if (ranking === "seat") {
@@ -225,32 +235,45 @@ export function selectHeadlessAccount(
       if (verdict.kind !== "available" || sample?.limitReached) return [];
       const used = seatQuotaUsedPercent(sample, now, model);
       return used !== null && used < SEAT_QUOTA_ROTATION_PERCENT ? [{ account, used }] : [];
-    }).sort((left, right) => Number(excluded.has(left.account.id)) - Number(excluded.has(right.account.id))
+    }).sort((left, right) => Number(fallbackIds.has(left.account.id)) - Number(fallbackIds.has(right.account.id))
+      || Number(excluded.has(left.account.id)) - Number(excluded.has(right.account.id))
       || left.used - right.used
       || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
       || left.account.id.localeCompare(right.account.id));
-    return ranked[0] ? { kind: "available", accountId: ranked[0].account.id } : { kind: "unavailable" };
-  }
-  for (const attempted of [false, true]) {
-    const tier = candidates.filter((candidate) => excluded.has(candidate.account.id) === attempted);
-    const available = tier
-      .flatMap((candidate) => candidate.capacity.kind === "available" ? [{ account: candidate.account, ...candidate.capacity }] : []);
-    const adequate = available.filter((candidate) => candidate.remaining > AUTO_BALANCE_THRESHOLD);
-    const resetOrder = adequate.length > 0 && adequate.every((candidate) => candidate.resetsAt !== null);
-    available.sort((left, right) => {
-      const leftAdequate = left.remaining > AUTO_BALANCE_THRESHOLD;
-      const rightAdequate = right.remaining > AUTO_BALANCE_THRESHOLD;
-      return Number(rightAdequate) - Number(leftAdequate)
-        || (resetOrder && leftAdequate && rightAdequate ? left.resetsAt! - right.resetsAt! : 0)
-        || right.remaining - left.remaining
-        || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
-        || left.account.id.localeCompare(right.account.id);
-    });
-    if (available[0]) return { kind: "available", accountId: available[0].account.id };
-    const unknown = tier
-      .filter((candidate) => candidate.capacity.kind === "unknown")
-      .sort((left, right) => Number(right.account.id === preferredId) - Number(left.account.id === preferredId) || left.account.id.localeCompare(right.account.id));
-    if (unknown[0]) return { kind: "available", accountId: unknown[0].account.id };
+    if (ranked[0]) return { kind: "available", accountId: ranked[0].account.id };
+    if (candidates.some(candidate => candidate.capacity.kind !== "exhausted")) return { kind: "unavailable" };
+  } else {
+    const primary = candidates.filter(candidate => !fallbackIds.has(candidate.account.id));
+    const pick = (pool: typeof candidates) => {
+      for (const attempted of [false, true]) {
+        const tier = pool.filter(candidate => excluded.has(candidate.account.id) === attempted);
+        const available = tier.flatMap(candidate => candidate.capacity.kind === "available" ? [{ ...candidate.capacity, account: candidate.account }] : []);
+        const adequate = available.filter(candidate => candidate.remaining > AUTO_BALANCE_THRESHOLD);
+        const resetOrder = adequate.length > 0 && adequate.every(candidate => candidate.resetsAt !== null);
+        available.sort((left, right) => {
+          const leftAdequate = left.remaining > AUTO_BALANCE_THRESHOLD;
+          const rightAdequate = right.remaining > AUTO_BALANCE_THRESHOLD;
+          return Number(rightAdequate) - Number(leftAdequate)
+            || (resetOrder && leftAdequate && rightAdequate ? left.resetsAt! - right.resetsAt! : 0)
+            || right.remaining - left.remaining
+            || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
+            || left.account.id.localeCompare(right.account.id);
+        });
+        if (available[0]) return available[0].account;
+        const unknown = tier.filter(candidate => candidate.capacity.kind === "unknown")
+          .sort((left, right) => Number(right.account.id === preferredId) - Number(left.account.id === preferredId) || left.account.id.localeCompare(right.account.id));
+        if (unknown[0]) return unknown[0].account;
+      }
+      return null;
+    };
+    const preferredPrimary = pick(primary);
+    const primaryCapacity = primary.find(candidate => candidate.account === preferredPrimary)?.capacity;
+    // Unknown quota and paid-only capacity cannot shield a primary from a
+    // fallback with confirmed subscription headroom.
+    const fallbackWithHeadroom = primaryCapacity?.kind === "available" && primaryCapacity.remaining > 0 ? null
+      : pick(candidates.filter(({ account, capacity }) => fallbackIds.has(account.id) && capacity.kind === "available" && capacity.remaining > 0));
+    const selected = fallbackWithHeadroom ?? preferredPrimary ?? pick(candidates);
+    if (selected) return { kind: "available", accountId: selected.id };
   }
   const resets = candidates.flatMap((candidate) => candidate.capacity.kind === "exhausted" && candidate.capacity.resetsAt !== null ? [candidate.capacity.resetsAt] : []);
   return { kind: "exhausted", resetsAt: resets.length ? Math.min(...resets) : null };

@@ -244,6 +244,9 @@ export class RuntimeReplayGapError extends Error {
 
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
+  /** Active context placement is rejected when the native write cannot bind
+      the message to the live turn; context-or-queue sends then wait for idle. */
+  readonly supportsActiveTurnInject?: boolean;
   /** Viewer-composed input at a current seat, only after its turn ends. */
   readonly coalescesQueuedInput?: boolean;
   readonly nativeQueue?: NativeQueueHost;
@@ -272,6 +275,14 @@ export interface EngineHost {
       an operator's ordinary send while the turn runs, one input at a time.
       The receipt is `steered` when the running turn took it. */
   readonly acceptsInputDuringTurn?: boolean;
+  /** Why this host cannot take an agent's queued send while its turn runs,
+      when it would otherwise read input at a tool boundary: an engine version
+      nobody verified for that, a setting that turned it off, or unresolved
+      evidence of an earlier input. The delivery queue records it as the reason
+      the send is waiting for the turn to end, so a sender whose recipient
+      stays in one turn for hours reads why its message has not arrived. Null
+      or absent when nothing stops such input or the host has no reason to give. */
+  readonly midTurnInputUnavailable?: string | null;
   /** Drops idle payloads while the caller still owns this host and its
       conversation remains outside a realtime binding. */
   releaseIdleEventWindow?(canRelease: () => boolean): Promise<boolean>;

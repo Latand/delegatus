@@ -269,6 +269,8 @@ export interface SeatTickWakeReason {
 
 /** One line of the wake's body. Bounded and structural — never transcript text. */
 export interface SeatTickItem {
+  /** An indivisible agenda bullet, including its Viewer-owned link when present. */
+  legatusMessage?: { fullTextPath: string | null };
   reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
   occurredAt?: string | null;
   /** Journal identity of a merge this visible line announces on delivery. */
@@ -298,7 +300,7 @@ export interface SeatTickItem {
       same child again an hour later under the other heading is the repeat this
       exists to stop. Only child items have any. */
   stateTokens?: readonly string[];
-  /** The lane and settled state this visible line announces on delivery. */
+  /** The lane settlement key this visible line announces on delivery. */
   laneAnnouncement?: string;
   /** Only on a stall line: the stalled lane or child and the record it was
       stalled at. A landing records it, and the next wake lists that stall
@@ -372,7 +374,7 @@ export type SeatTickVerdict =
   | { kind: "quiet"; detail: string }
   | {
     kind: "wake";
-    urgentLegatus?: { project: string; conversationId: string };
+    urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
     catchUp?: SeatTickCatchUp;
     reasons: SeatTickWakeReason[];
     items: SeatTickItem[];
@@ -623,6 +625,8 @@ export interface SeatTickOwnLaneInput {
    * carrying the reason in {@link detail}.
    */
   settled: "completed" | "failed" | "needs_decision" | "needs_review" | "provisioned" | "provisioning-failed";
+  /** Identity of the attempt behind a decision park, independent of lane edits. */
+  decisionAttempt?: { stageId: string; attempt: number };
   /** Newest movement instant, or null. The backlog bound is measured from it,
       so a lane the seat settled and left alone for days stops being a reason
       it can never discharge — the same rule an unstarted card lives under. */
@@ -637,6 +641,12 @@ export interface SeatTickOwnLaneInput {
       open pipelines on the task (#2187 §5.3), so a seat that marked the wrong
       lane sees it. */
   taskWaits?: number;
+}
+
+export function laneAnnouncementKey(lane: Pick<SeatTickOwnLaneInput, "id" | "settled" | "decisionAttempt">): string {
+  const key = `${lane.id}:${lane.settled}`;
+  return lane.settled === "needs_decision" && lane.decisionAttempt
+    ? `${key}:${lane.decisionAttempt.stageId}:${lane.decisionAttempt.attempt}` : key;
 }
 
 export interface SeatTickAgendaInput {
@@ -955,7 +965,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
-  urgentLegatus?: { project: string; conversationId: string };
+  urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
   /** Interval at preparation, used to preserve an outage across a delayed landing. */
@@ -983,7 +993,7 @@ export interface SeatTickWakeCommit {
   /** Terminal children this wake names (#1465). A landing records them as
       harvested; a wake that never lands leaves them owed. */
   children: string[];
-  /** The lane settlement states this wake announces (#2081). Recorded by a
+  /** The lane settlement keys this wake announces (#2081). Recorded by a
       landing and by nothing else, exactly as the harvested children are: an
       announcement the delivery layer never delivered told the seat nothing,
       and the lane stays announceable. */
@@ -1375,10 +1385,13 @@ export interface SeatTickProjectState {
    */
   childrenShown: string[];
   /**
-   * Lane and settlement-state pairs a delivered wake announced (#2081).
+   * Lane settlement keys a delivered wake announced (#2081). Decision keys
+   * include the stage and attempt. A newer decision landing replaces the
+   * earlier decision token for that lane.
    * Kept while the lane remains eligible, even when more than 64 settle.
    *
-   * Legacy bare lane ids mean provisioning only. A completed lane's automatic
+   * Legacy bare lane ids mean provisioning only. Unversioned decision keys
+   * do not identify a particular attempt. A completed lane's automatic
    * closedAt is not evidence that its creator heard it completed.
    */
   announcedLanes: string[];

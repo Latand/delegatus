@@ -134,6 +134,82 @@ export function authorizedManagerSeats(sources: ManagerAuthoritySources, callerI
   return candidates.filter(seat => factsPermit(sources.conversationFacts(seat.conversationId), seat.project));
 }
 
+/** The durable facts a rotation chain is read from. */
+export interface RotationRecord {
+  revocations: readonly OrchestratorRevocation[];
+  /** The project's designated seat now, or null. */
+  activeSeat(project: string): Pick<OrchestratorSeat, "conversationId"> | null;
+  /** Conversations whose seat authority stands revoked. */
+  revoked: ReadonlySet<string>;
+  resolve?(conversationId: string): string;
+}
+
+export interface RotationSuccessor {
+  conversationId: string;
+  project: string;
+}
+
+const ROTATION_CHAIN_LIMIT = 64;
+
+/**
+ * The designated seat that inherits a rotated-out seat conversation (16.12).
+ *
+ * Each revocation names the successor that replaced the seat it ended. The
+ * chain is followed from `conversationId`, through every successor a later
+ * rotation replaced in turn, until it reaches the conversation that holds the
+ * same project's seat now. Only the rotation record moves the chain; nothing
+ * a caller supplies does. Null for a conversation no rotation ended, one that
+ * holds a seat again, a successor recorded under another project, a successor
+ * that neither holds the seat nor was revoked, a cycle, or a chain longer
+ * than any real one.
+ */
+export function rotationSuccessorOf(conversationId: string, record: RotationRecord): RotationSuccessor | null {
+  const resolve = record.resolve ?? ((id: string) => id);
+  return followRotation(resolve(conversationId), newestRevocations(record.revocations, resolve), record, resolve);
+}
+
+/** Every revoked conversation of `seat.project` whose rotation chain ends at
+    the seat: the predecessors whose unconfirmed deliveries it inherits. */
+export function rotationPredecessorsOf(seat: RotationSuccessor, record: RotationRecord): string[] {
+  const resolve = record.resolve ?? ((id: string) => id);
+  const target = resolve(seat.conversationId);
+  const newest = newestRevocations(record.revocations, resolve);
+  const candidates = new Set<string>();
+  for (const [id, revocation] of newest) if (revocation.project === seat.project && id !== target) candidates.add(id);
+  return [...candidates].filter(id => followRotation(id, newest, record, resolve)?.conversationId === target).sort();
+}
+
+function newestRevocations(revocations: readonly OrchestratorRevocation[], resolve: (id: string) => string): Map<string, OrchestratorRevocation> {
+  const newest = new Map<string, OrchestratorRevocation>();
+  for (const revocation of revocations) {
+    const id = resolve(revocation.conversationId);
+    const known = newest.get(id);
+    if (!known || revocation.seatEpoch > known.seatEpoch) newest.set(id, revocation);
+  }
+  return newest;
+}
+
+function followRotation(start: string, newest: ReadonlyMap<string, OrchestratorRevocation>, record: RotationRecord,
+  resolve: (id: string) => string): RotationSuccessor | null {
+  if (!record.revoked.has(start)) return null;
+  let current = start;
+  let project: string | null = null;
+  const seen = new Set<string>([start]);
+  for (let step = 0; step < ROTATION_CHAIN_LIMIT; step++) {
+    const revocation = newest.get(current);
+    if (!revocation?.successorConversationId) return null;
+    if (project !== null && revocation.project !== project) return null;
+    project = revocation.project;
+    const next = resolve(revocation.successorConversationId);
+    const seat = record.activeSeat(project)?.conversationId;
+    if (seat && resolve(seat) === next) return { conversationId: next, project };
+    if (seen.has(next) || !record.revoked.has(next)) return null;
+    seen.add(next);
+    current = next;
+  }
+  return null;
+}
+
 /** The seat a live deputy stands for (docs/design/ghost-seat.md §4). */
 export interface DeputyPrincipal {
   project: string;

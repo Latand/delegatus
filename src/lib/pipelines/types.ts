@@ -1151,9 +1151,9 @@ export type PipelineDelivery = {
   /** A forge identity/ancestry refusal remains authoritative across retries
       and process restarts until the same PR is read back at the accepted head. */
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
-  /** A final-fix body refresh deferred while Git proved publication. The body
-      is reconstructed from this summary and the PR's later verified body. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; nextAttemptAt?: string };
+  /** Body refresh deferred while Git proved publication. A review pass can
+      replace only an existing marked result for an older head. */
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
@@ -1253,9 +1253,12 @@ export type PipelineCloseTeardown = {
     every host confirmed gone, no close waits on a spawn, and no delivery is in
     flight. A completed or closed pipeline that fails this still owns its
     checkout. */
-export function pipelineActivitySettled(
-  pipeline: Pick<Pipeline, "closeTeardown" | "closeReport" | "activationCloseRequested" | "delivery">,
-): boolean {
+export function pipelineActivitySettled(pipeline: {
+  closeTeardown?: Pick<PipelineCloseTeardown, "phase"> | null;
+  closeReport?: Pick<PipelineCloseReport, "stillRunning" | "unconfirmed"> | null;
+  activationCloseRequested?: boolean | null;
+  delivery?: { active?: boolean | null; operation?: { state?: string | null } | null } | null;
+}): boolean {
   if (pipeline.closeTeardown && (pipeline.closeTeardown.phase !== "settled" || pipeline.closeReport?.stillRunning.length || pipeline.closeReport?.unconfirmed.length)) return false;
   if (pipeline.activationCloseRequested) return false;
   if (pipeline.delivery?.active || pipeline.delivery?.operation?.state === "running") return false;
@@ -1499,6 +1502,8 @@ export type PipelineMerge = {
   /** A proactive write began without a terminal forge receipt. Only receipt
       reconciliation, never a repeated write, may advance it automatically. */
   effectUncertain?: boolean;
+  /** A definitive author refusal leaves one retry without the override. */
+  authorRetry?: { repository: string; prNumber: number; head: string; attempt: number };
   /** Enrolled when this release automatically lands the PR. */
   postMergeWatch?: boolean;
   /** Required main checks passed on this exact merge commit. */
