@@ -23462,6 +23462,15 @@ describe("task limit spend: token totals on the card and API prices in the popov
       };
     }, id);
     const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
+    /* Where the actions button of the card's column stands, and whether a press at its middle reaches it (a header scrolled off the window has none to press). */
+    const headerAt = (page: Page, id: string) => page.evaluate((id) => {
+      const buttons = document.querySelector(`[data-kanban-card="task:${id}"]`)!.closest(".column")!.querySelectorAll<HTMLElement>(".col-head button");
+      const button = buttons[buttons.length - 1]!;
+      const b = button.getBoundingClientRect();
+      const [x, y] = [b.left + b.width / 2, b.top + b.height / 2];
+      const shown = document.elementsFromPoint(x, y).includes(button);
+      return { top: b.top, pressable: !shown || button.contains(document.elementFromPoint(x, y)) };
+    }, id);
     const reveal = async (page: Page, id: string) => {
       const host = page.locator(card(id));
       if (!(await host.isVisible())) {
@@ -23518,9 +23527,14 @@ describe("task limit spend: token totals on the card and API prices in the popov
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
               /* The case: the marks on the window's bottom edge. */
               await page.locator(`[data-spend="${id}"]`).evaluate((element) => element.scrollIntoView({ block: "end", inline: "nearest" }));
+              const before = await headerAt(page, id);
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const edge = await covered(page, id);
+              const header = await headerAt(page, id);
+              if (!header.pressable) failures.push(`${label} ${id} (bottom edge): the column's actions button cannot be pressed`);
+              /* The free corridor at 1440 is as wide as the compact popover: it fits there with the board left where it stood. */
+              if (id === "t-export" && width === 1440 && Math.abs(header.top - before.top) > 1) failures.push(`${label} ${id} (bottom edge): the board moved ${Math.round(before.top - header.top)} px to place the popover`);
               // A placement scroll may move another task under the stationary pointer.
               await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
               const opened = await page.locator("[data-spend-pop]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-spend-pop")));
