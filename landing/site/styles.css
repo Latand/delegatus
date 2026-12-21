@@ -370,12 +370,14 @@ video::cue { font: 16px "Geologica", sans-serif; }
 /* ---------- Legacy install and the giggle ---------- */
 
 .legacy-wrap { max-width: 560px; margin-top: 14px; }
+/* On the page ground the section's text links take the second text tone,
+   which keeps 4.5:1 in both schemes. */
 .legacy-link {
-  font-size: 15px; color: var(--cream-3);
+  font-size: 15px; line-height: 1.5; color: var(--cream-2);
   text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 4px;
   padding: 6px 2px;
 }
-.legacy-link:hover { color: var(--cream-2); text-decoration-color: currentColor; }
+.legacy-link:hover { color: var(--cream); text-decoration-color: currentColor; }
 .legacy { position: relative; padding-top: 58px; }
 .legacy[hidden] { display: none; }
 .legacy-box {
@@ -548,12 +550,12 @@ kbd {
 .dl-needs { padding-inline: 2px; font-size: 13.5px; line-height: 1.5; color: var(--cream-2); text-wrap: pretty; }
 /* The first-open link wears the section's other text link («I still use a
    terminal»): its size, colour, underline and tap padding. */
-.get-app-note { margin: 12px 0 0; font-size: 15px; line-height: 1.5; color: var(--cream-3); }
+.get-app-note { margin: 12px 0 0; font-size: 15px; line-height: 1.5; color: var(--cream-2); }
 .get-app-note a {
-  display: inline-block; padding: 6px 2px; color: var(--cream-3);
+  display: inline-block; padding: 6px 2px; color: var(--cream-2);
   text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 4px;
 }
-.get-app-note a:hover { color: var(--cream-2); text-decoration-color: currentColor; }
+.get-app-note a:hover { color: var(--cream); text-decoration-color: currentColor; }
 
 /* The phone visitor's action; on a computer the prompt is the action. */
 .share { display: none; }
