@@ -19,6 +19,9 @@ import { Z } from "@/components/layers";
  * 200 ms. It is modal in the sense `useModalLayer` already implements: Tab is
  * trapped, Escape answers, body scroll locks, focus returns to the opener.
  *
+ * A `tall` sheet caps at the second detent's height instead of 88 %, for a long
+ * list that is the whole sheet (the Projects sheet).
+ *
  * A sheet never creates a history entry; the navigation store (`mobileNav`)
  * says which one is open, and the shell renders it last. The receipt slot
  * inside a sheet sits between its body and its footer, the same slot the
@@ -67,6 +70,8 @@ const SHEET_TAP_CLICK_MS = 500;
 const EXPANDED_HEIGHT = "calc(100% - env(safe-area-inset-top) - 3.5rem)";
 const EXPANDED_CLASS = "h-[calc(100%-env(safe-area-inset-top)-3.5rem)] min-h-[88%] max-h-none";
 const EXPANDED_MIN = "88%";
+/** A `tall` sheet's cap: the expanded height, taken only when the body needs it. */
+const TALL_CLASS = "max-h-[calc(100%-env(safe-area-inset-top)-3.5rem)]";
 
 export type SheetDetent = "collapsed" | "expanded";
 
@@ -107,6 +112,7 @@ export function MobileSheet({
   pinned,
   expandable = false,
   full = false,
+  tall = false,
   titleHidden = false,
   onClose,
   onEscape,
@@ -124,6 +130,8 @@ export function MobileSheet({
   expandable?: boolean;
   /** Fullscreen (the prototype review): no handle, no rounded top, the footer at the screen's foot. */
   full?: boolean;
+  /** Caps at the expanded height rather than 88 %; a short body still draws a short sheet. */
+  tall?: boolean;
   /** The title only names the dialog for assistive tech: the body already says what it holds. */
   titleHidden?: boolean;
   onClose: () => void;
@@ -286,7 +294,7 @@ export function MobileSheet({
         data-mobile2-sheet={name}
         data-mobile2-detent={expandable ? detent : undefined}
         className={`flex flex-col bg-raised shadow-2 outline-none transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.2,0,0,1)] starting:translate-y-6 starting:opacity-0 motion-reduce:transition-none ${
-          full ? "h-full max-h-full rounded-none pt-[env(safe-area-inset-top)]" : detent === "expanded" ? `${EXPANDED_CLASS} rounded-t-[16px]` : "max-h-[88%] rounded-t-[16px]"
+          full ? "h-full max-h-full rounded-none pt-[env(safe-area-inset-top)]" : detent === "expanded" ? `${EXPANDED_CLASS} rounded-t-[16px]` : `${tall ? TALL_CLASS : "max-h-[88%]"} rounded-t-[16px]`
         } pb-[calc(6px+env(safe-area-inset-bottom))]`}
       >
         {full ? null : expandable ? (

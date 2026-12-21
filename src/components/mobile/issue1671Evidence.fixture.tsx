@@ -1498,6 +1498,15 @@ const REPORT_LABELS: Record<string, string> = { [PROJECT]: "atlas", "-projects-l
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+/* The Projects sheet with a list longer than the phone: `&overview=1&scenario=projects-sheet` is a solo install,
+   `workspaces-sheet` the same projects on a team install. The driver answers the system readings. The names are invented. */
+const SHEET_PARAMS = new URLSearchParams(location.search).get("scenario");
+const SHEET_SCENE = SHEET_PARAMS === "projects-sheet" || SHEET_PARAMS === "workspaces-sheet";
+const SHEET_NAMES: Record<string, string> = SHEET_SCENE ? Object.fromEntries(
+  ["beacon-api", "harbor-web", "ledger-sync", "orchard-app", "quill-docs", "tundra-cli"]
+    .map((name, index) => [`repo-${"e5f6".repeat(3)}000${index}`, name]),
+) : {};
+
 /* Team workspaces (docs/design/workspaces.md §13.9): `&scenario=workspaces` with `?overview=1` is the Overview's
    three projects on a team install, forge-api in Client work, atlas-docs in Research and delegatus in none;
    `workspaces-team` and `workspaces-page` mount the Team page's Workspaces tab and one workspace's page.
@@ -1507,8 +1516,8 @@ const WORKSPACE_SCENE = WORKSPACE_PARAMS.get("scenario")?.startsWith("workspaces
 const WORKSPACES = WORKSPACE_SCENE ? workspacesFixture({
   uk: localStorage.getItem("llv_lang") === "uk",
   member: WORKSPACE_PARAMS.has("member"),
-  projects: Object.values(OVERVIEW_KEYS).map((project, index) => ({ project, displayName: OVERVIEW_NAMES[project]!, smt: now - (index + 1) * 3_600 })),
-  placed: { client: [OVERVIEW_KEYS.forge], research: [OVERVIEW_KEYS.docs], long: [] },
+  projects: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project, index) => ({ project, displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project]!, smt: now - (index + 1) * 3_600 })),
+  placed: { client: [OVERVIEW_KEYS.forge], research: [OVERVIEW_KEYS.docs, ...Object.keys(SHEET_NAMES)], long: [] },
 }) : null;
 if (WORKSPACES) {
   const chosen = WORKSPACE_PARAMS.get("ws");
@@ -1536,6 +1545,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const answered = await WORKSPACES.answer(url, init);
     if (answered) return answered;
   }
+  if (SHEET_SCENE && ["/api/resources", "/api/projects/directories"].includes(url.pathname)) return serverFetch(input, init);
   /* The voice head's scenes: the companion on in the settings, and no session route at all. */
   if (VOICE_SCENE && url.pathname === "/api/voice-companion/settings") {
     return json({ enabled: true, backend: "api", monthlyCapUsd: 20, keySource: "file", keyEnvironment: "OPENAI_API_KEY", month: "2026-10", usageUsd: 0.4, reservedUsd: 0, incomplete: false, uncertainSession: false });
@@ -1783,8 +1793,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (LAUNCH_SCENE && url.pathname === "/api/roles") return json({}, 404);
   if (url.pathname === "/api/files" && OVERVIEW_SCENE) {
     return json({
-      files: kanbanFiles, projectCatalog: Object.values(OVERVIEW_KEYS).map((project) => ({ project, conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),
-      projectDisplayNames: OVERVIEW_NAMES, flows: [], pipelines: kanbanPipelines,
+      files: kanbanFiles, projectCatalog: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project) => ({ project, ...(SHEET_SCENE ? { displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project] } : {}), conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),
+      projectDisplayNames: { ...OVERVIEW_NAMES, ...SHEET_NAMES }, flows: [], pipelines: kanbanPipelines,
       workflows: [], tasks: kanbanTasks, workLinks: kanbanLinks, systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) },
     });
   }

@@ -804,6 +804,56 @@ test("the CPU bar turns amber at 70% of the cores and red at the core count", as
   }
 });
 
+test("the folded block is one line with its dot amber or red by the worst reading, and a tap opens and folds the readings", async () => {
+  const realTimeout = globalThis.setTimeout;
+  const realFetch = globalThis.fetch;
+  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+  setLocale("en");
+  const GiB = 1024 ** 3;
+  const calm = { ramTotal: 16 * GiB, ramAvailable: 12 * GiB, swapTotal: 8 * GiB, swapUsed: GiB, loadAverage: 2, cpuCores: 8, capturedAt: new Date().toISOString() };
+  const fold = async (payload: Record<string, unknown>) => {
+    globalThis.fetch = (async () => Response.json({ sessions: [], system: calm, ...payload })) as unknown as typeof fetch;
+    const element = document.createElement("div");
+    document.body.append(element);
+    const root: Root = createRoot(element);
+    try {
+      flushSync(() => { root.render(<ResourcesFooter fold />); });
+      for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+      const line = element.querySelector<HTMLButtonElement>("[data-resources-fold]")!;
+      const dot = line.querySelector<HTMLElement>("[data-resources-attention]");
+      const read = { level: dot?.dataset.resourcesAttention ?? "none", spoken: dot?.getAttribute("aria-label") ?? null, text: line.textContent };
+      expect(line.getAttribute("aria-expanded")).toBe("false");
+      expect(element.querySelector("[data-resources-readings]")).toBeNull();
+      flushSync(() => { line.click(); });
+      expect(line.getAttribute("aria-expanded")).toBe("true");
+      expect([...element.querySelectorAll("[data-resources-readings] [data-meter-label]")].map((label) => label.textContent).slice(0, 3)).toEqual(["RAM", "CPU", "Swap"]);
+      flushSync(() => { line.click(); });
+      expect(element.querySelector("[data-resources-readings]")).toBeNull();
+      return read;
+    } finally {
+      flushSync(() => { root.unmount(); });
+      element.remove();
+    }
+  };
+  const disk = (level: "warning" | "critical") => ({
+    diskPressure: { episode: "e", consumers: [], volumes: [{ roles: ["state"], level, freeBytes: GiB, totalBytes: 100 * GiB, volume: "v", provisioning: false }] },
+  });
+  try {
+    expect(await fold({})).toEqual({ level: "none", spoken: null, text: "SystemRAM 25%CPU 25%" });
+    expect((await fold({ system: { ...calm, ramAvailable: 3 * GiB } })).level).toBe("warning");
+    expect((await fold({ system: { ...calm, ramAvailable: GiB } })).level).toBe("danger");
+    expect((await fold({ system: { ...calm, loadAverage: 8 } })).level).toBe("danger");
+    expect(await fold({ system: { ...calm, swapUsed: 6 * GiB } })).toMatchObject({ level: "warning", spoken: "Swap 75%" });
+    expect(await fold({ servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true } }))
+      .toMatchObject({ level: "warning", spoken: translate("en", "resources.priorityWarning") });
+    expect(await fold(disk("warning"))).toMatchObject({ level: "warning", spoken: translate("en", "resources.diskLow") });
+    expect((await fold(disk("critical"))).level).toBe("danger");
+  } finally {
+    globalThis.setTimeout = realTimeout;
+    globalThis.fetch = realFetch;
+  }
+});
+
 test.each(["en", "uk"] as const)("%s: the panel lists each background worker with its usage and how its jobs ended", (locale) => {
   setLocale(locale);
   const background: BackgroundWork = {

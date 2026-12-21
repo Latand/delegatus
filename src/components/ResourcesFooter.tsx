@@ -1,5 +1,6 @@
 "use client";
 
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { startTransition, useEffect, useRef, useState } from "react";
 
 import { modelDisplayName } from "@/lib/agent/models";
@@ -136,9 +137,12 @@ export function stickySnap(prev: ResourcesSnap | null, next: ResourcesPayload, a
 }
 
 /** Rail block above LimitsFooter: RAM, CPU load and swap pressure bars; clicking it opens
-    the per-session cleanup list. */
-export function ResourcesFooter({ density = "full" }: { density?: RailFooterDensity } = {}) {
+    the per-session cleanup list. With `fold` (the phone's Projects sheet) the block rests
+    as one line, and a tap on it opens the `detail` density's readings above it. */
+export function ResourcesFooter({ density: asked = "full", fold = false }: { density?: RailFooterDensity; fold?: boolean } = {}) {
   const { t } = useLocale();
+  const density = fold ? "detail" : asked;
+  const [unfolded, setUnfolded] = useState(false);
   const [snap, setSnap] = useState<ResourcesSnap | null>(null);
   const [open, setOpen] = useState(false);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
@@ -256,8 +260,8 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
   if (density !== "full") {
     /* The dot follows the name it qualifies. */
     const staleDot = staleReason ? <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-warning align-middle" data-testid="resources-stale-dot" title={staleReason} /> : null;
-    return (
-      <div ref={panelRef} className="relative shrink-0 border-t border-border" data-resources-footer>
+    const readings = (
+      <>
         <button
           type="button"
           aria-expanded={open}
@@ -282,6 +286,17 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
         {(density === "detail" || density === "line") && snap.data.servicePriority ? <div className={`${LINE_EDGE} pb-1`}><ServicePriorityLines priority={snap.data.servicePriority} /></div> : null}
         {snap.data.memoryPressure ? <MemoryPressureLines pressure={snap.data.memoryPressure} density={density} /> : null}
         {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} density={density} /> : null}
+      </>
+    );
+    return (
+      <div ref={panelRef} className={`relative shrink-0 ${fold ? "" : "border-t border-border"}`} data-resources-footer>
+        {fold ? (
+          <>
+            {/* The readings stand above their line, so the line stays under the thumb that opens and folds them. */}
+            {unfolded ? <div data-resources-readings="" className="max-h-[min(320px,40dvh)] overflow-y-auto overscroll-contain border-t border-border">{readings}</div> : null}
+            <SystemLine open={unfolded} onToggle={() => setUnfolded((value) => !value)} data={snap.data} stale={staleReason} />
+          </>
+        ) : readings}
         {cleanup}
         {worktreesOpen ? <WorktreeDrilldown onClose={closeWorktrees} /> : null}
       </div>
@@ -369,6 +384,48 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
       ) : null}
       {worktreesOpen ? <WorktreeDrilldown onClose={closeWorktrees} /> : null}
     </div>
+  );
+}
+
+/** The folded block: its name, memory and CPU as shares, and a dot when something
+    in the open readings needs attention: red past a meter's red threshold or on a
+    critically low disk, amber for every other warning. */
+function SystemLine({ open, onToggle, data, stale }: { open: boolean; onToggle: () => void; data: ResourcesPayload; stale: string | null }) {
+  const { t } = useLocale();
+  const { system, servicePriority: priority, memoryPressure: memory, diskPressure: disk } = data;
+  const ram = system ? (100 * (system.ramTotal - system.ramAvailable)) / system.ramTotal : null;
+  const load = system?.loadAverage !== undefined && system.cpuCores ? (100 * system.loadAverage) / system.cpuCores : null;
+  const swap = system && system.swapTotal > 0 ? (100 * system.swapUsed) / system.swapTotal : null;
+  const share = (name: string, percent: number) => `${name} ${Math.round(percent)}%`;
+  const meters = [ram === null ? null : ramColor(100 - ram), load === null ? null : cpuColor(load), swap === null ? null : swapColor(swap)];
+  const low = disk?.episode ? disk.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical") : [];
+  /* What the line itself does not show, for the dot's spoken name. */
+  const unseen = [
+    swap !== null && swapColor(swap) !== "var(--color-muted)" ? share(t("resources.swap"), swap) : null,
+    priority?.warning ? t(priority.agents ? "resources.priorityWarning" : "resources.priorityContainerWarning") : null,
+    memory?.episode ? t("resources.memoryHigh") : null,
+    low.length ? t("resources.diskLow") : null,
+    stale,
+  ].filter((value): value is string => Boolean(value));
+  const level = meters.includes("var(--color-danger)") || low.some((volume) => volume.level === "critical") ? "danger"
+    : meters.includes("var(--color-warning)") || unseen.length ? "warning" : null;
+  const Arrow = open ? ChevronDown : ChevronUp;
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      data-resources-fold=""
+      onClick={onToggle}
+      className={`flex h-11 w-full items-center gap-3 border-t border-border ${LINE_EDGE} text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40`}
+    >
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="truncate text-[11.5px] font-semibold text-primary">{t("rail.footerLabel")}</span>
+        {level ? <span data-resources-attention={level} role={unseen.length ? "img" : undefined} aria-label={unseen.join(" · ") || undefined} className={`h-2 w-2 shrink-0 rounded-full ${level === "danger" ? "bg-danger" : "bg-warning"}`} /> : null}
+      </span>
+      {ram === null ? null : <span className="shrink-0 text-[11px] tabular-nums text-muted">{share(t("resources.ram"), ram)}</span>}
+      {load === null ? null : <span className="shrink-0 text-[11px] tabular-nums text-muted">{share(t("resources.cpu"), load)}</span>}
+      <Arrow className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+    </button>
   );
 }
 
