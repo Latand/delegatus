@@ -9,7 +9,7 @@ import { Z } from "@/components/layers";
 import { BAR_MENU_ROW } from "@/components/ProjectBar";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStageReportEntry } from "@/lib/pipelines/types";
-import { ROLE_MEMORY_BOUND } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUNDS } from "@/lib/memory/roleTypes";
 import type { RoleMemoryProjectView, RuleView, ScopeKind, ScopeView, StageLessonView } from "@/lib/memory/roleTypes";
 import { useModalLayer } from "@/components/modalLayer";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -350,7 +350,7 @@ export function RuleSection({ kind, title, subtitle, below, scope, focusRule, re
   const departedFocus = !!focusRule && !!scope?.left.some(rule => rule.id === focusRule);
   const history = historyChoice ?? departedFocus;
   const chars = scope?.chars ?? 0;
-  const bound = scope?.bound ?? ROLE_MEMORY_BOUND;
+  const bound = scope?.bound ?? ROLE_MEMORY_BOUNDS.project;
   const shown = scope?.active.slice().reverse() ?? [];
   const count = scope?.active.length ?? 0;
   const left = scope?.left.length ?? 0;

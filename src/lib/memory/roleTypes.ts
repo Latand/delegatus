@@ -7,8 +7,13 @@ export type RulePrivacyHint = StaticFindingClass | "email_address";
    project or machine starts with them. Everything here lives in Delegatus's
    own state and nowhere else. */
 
-/** Scope target in code points; unseen lessons can overflow until curation. */
-export const ROLE_MEMORY_BOUND = 15_000;
+/** What one scope of each kind keeps active, in code points of its rule lines.
+    A target: unseen lessons can overflow it until curation. `scopeBound`
+    (roleScopes.ts) resolves a scope to its own; what a start delivers has a
+    separate, smaller limit (roleSelect.ts). */
+export const ROLE_MEMORY_BOUNDS = { roleHere: 20_000, roleEverywhere: 30_000, project: 15_000, machine: 15_000 } as const;
+/** A principle names no tool, product or project, so one sentence holds it. */
+export const PRINCIPLE_MAX_CHARS = 200;
 export const CURATION_NEW_LESSONS = 10;
 export const CURATION_INTERVAL_MS = 6 * 60 * 60_000;
 /** A scheduled curator may use its read continuations throughout this turn. */
@@ -35,6 +40,11 @@ export function lessonTextLength(value: string): number {
 }
 
 export type ScopeKind = "role" | "swarm" | "project" | "machine";
+
+/** How general a rule is, apart from who reads it (its scope). Only the curator
+    sets it; a rule without one is selected like a practice. */
+export const RULE_LAYERS = ["principle", "practice", "specific"] as const;
+export type RuleLayer = (typeof RULE_LAYERS)[number];
 
 export type RuleState = "active" | "merged" | "archived";
 export type CuratorReason = "task-specific" | "stale" | "in-code" | "in-instructions" | "no-reader" | "contradicted" | "duplicate" | "problem";
@@ -149,6 +159,10 @@ export interface RoleMemoryRule {
   mergedAt?: string;
   /** Evidence retained when restoring a lesson that arrived as a correction duplicate. */
   originalCorrectionMerge?: { into: string; at: string };
+  /** Set by a curator pass; absent on rules no pass has layered yet. */
+  layer?: RuleLayer;
+  /** The principle this practice or specific serves, readable by all its readers. */
+  parent?: string;
   hints: RulePrivacyHint[];
   source: RuleSource;
   createdAt: string;
@@ -284,6 +298,8 @@ export interface RuleView {
   state: RuleState;
   reason?: RuleLeftReason;
   mergedInto?: string;
+  layer?: RuleLayer;
+  parent?: string;
   hints: RulePrivacyHint[];
   /** Distinct tasks behind the current rule's lineage; absent on older APIs. */
   tasks?: number;

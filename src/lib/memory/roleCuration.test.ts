@@ -1,8 +1,9 @@
-import { ROLE_MEMORY_BOUND } from "./roleTypes";
+import { ROLE_MEMORY_BOUNDS } from "./roleTypes";
 import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-role-curation-"));
 process.env.LLV_STATE_DIR = sandbox;
@@ -97,7 +98,7 @@ test("curated and uncurated rules share headroom while duplicates retain their o
   const result = appendRule([low, best, old], incoming, "now", scopeChars([best, low, old, incoming]) - 1);
   expect(result.archived).toEqual([]);
   expect(result.active.map(r => r.id)).toEqual([old.id, incoming.id, low.id, best.id]);
-  const repeat = appendRule([old, incoming, low, best], { ...make("repeat"), rule: old.rule }, "now");
+  const repeat = appendRule([old, incoming, low, best], { ...make("repeat"), rule: old.rule }, "now", ROLE_MEMORY_BOUND);
   expect(repeat.active.map(r => r.id)).toEqual([incoming.id, old.id, low.id, best.id]);
 });
 

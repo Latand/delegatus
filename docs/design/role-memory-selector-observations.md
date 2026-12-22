@@ -2,9 +2,11 @@
 
 Learned rules reach each eligible engine start through the selected block.
 The role scaffold and working principles keep their existing instruction
-channel. Operator-kept learned rules retain their reserved 3,000 code points;
-ordinary selections use at most 9,000 code points. Every rendered block,
-including whole fallback, has a hard 24,000-byte ceiling.
+channel. Operator-kept learned rules retain their reserved 3,000 code points,
+principles have 3,000 of their own, and ordinary selections use at most 9,000
+code points. Every rendered block, including whole fallback, has a hard
+24,000-byte ceiling. A block that leaves rules out says how many and how to
+read them.
 
 With no saved choice, the `rules` provider follows connected credentials:
 OpenAI first, then OpenRouter, then BM25 when neither key exists. A saved

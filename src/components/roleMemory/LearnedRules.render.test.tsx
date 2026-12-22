@@ -8,9 +8,10 @@ import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
 import { profileView } from "@/lib/memory/profile";
 import type { MemoryProfileView } from "@/lib/memory/profileTypes";
-import { ROLE_MEMORY_BOUND, type RoleMemoryProjectView, type RuleView, type ScopeView } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUNDS, type RoleMemoryProjectView, type RuleView, type ScopeView } from "@/lib/memory/roleTypes";
 
 import { predictedRules, RuleSection, RulesWindow } from "./LearnedRules";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.project;
 
 /* The operator asked for little text in the rules window, so a scope's size
    against its bound is shown only once the scope nears it. */
