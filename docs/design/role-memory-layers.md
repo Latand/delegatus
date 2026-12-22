@@ -39,6 +39,27 @@ section is what runs.
 - A rule is rendered indented under its principle when both are delivered,
   whichever scope holds the principle.
 
+Measured on 2026-12-22 with `scripts/profile-role-selection.ts --layered`, on
+one synthetic store at its targets (360 rules, 13 of them principles), read by
+the release before this change and by this one: 120 starts each, five briefs,
+no provider key.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Every rule of the store, one-byte text, bytes | 80 568 | 81 088 |
+| One start, one-byte text, median / largest bytes | 9 700 / 9 728 | 12 399 / 12 507 |
+| One start, two-byte text, median / largest bytes | 15 813 / 16 000 | 19 770 / 19 999 |
+| One start, four-byte text, largest bytes | 23 999 | 23 779 |
+| A start whose selection could not run, one-byte text, bytes | 80 568 | 23 905 |
+| Rules in a start, of 360 (one-byte text) | 40 | 53 |
+| Principles in a start, of 13 | 0 to 2 | 13 |
+| Starts that say how many rules were left out | 0 of 120 | 120 of 120 |
+| Selection, one-byte text, median of each run, ms | 2.2 and 2.3 | 2.1 and 2.9 |
+| Selection, two-byte text, median of each run, ms | 9.2 and 10.0 | 7.4 and 7.8 |
+
+The release before this change reads that store, and a rewrite it makes keeps
+the layer and the parent; rule ids and texts are the same through both.
+
 Word matching is still the local selector. The second paid pilot of §5.5 has
 not run, so nothing here changes which provider a connected key selects.
 
