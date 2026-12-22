@@ -10,6 +10,11 @@ import { scanProcesses } from "./tempSweep";
 import { agentLivenessSnapshot, type AgentLivenessSources } from "./lifecycle/liveness";
 import { blockingWaitRole, recordBlockingWait, registryWaitCallSite, resetBlockingWaitsForTests } from "./blockingWaits";
 import { assertOperationLease } from "./operationLease";
+import { DeletionPlan } from "./maintenance/deletionPlan";
+import { indexMergeSuccessors } from "./pipelines/mergeSuccessor";
+import { retentionBytes } from "./selfUpdate/retentionInspection";
+import { RetentionInspectionError, type RetentionInspection } from "./selfUpdate/retentionWorker";
+import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 
 /* Execute the shipped entry-point bodies with fixture ports. In particular,
  * importing runtime-host/main would start listeners and release succession.
@@ -66,23 +71,22 @@ test.each([
     const timer = { unref() {} };
     const symbol = Symbol("fixture timer");
     const host = {};
+    const errors: unknown[][] = [];
     const start = bind(expressions(file, name)[0]!, {
       withViewerOperation: h.operation, host, TIMER: symbol, sweepHost: host, retirementHost: host,
       tempSweepMaxAgeMs: () => 1, tempSweepMode: () => "dry-run",
       registerDiskPressureSweep: () => () => {},
+      SweepWalkDeferred, console: { error: (...args: unknown[]) => errors.push(args) },
       FIRST_RECONCILE_DELAY_MS: 30_000, FIRST_SWEEP_DELAY_MS: 60_000,
       STRUCTURED_HOST_RETIREMENT_INTERVAL_MS: 300_000,
-      ATTENTION_RECONCILE_INTERVAL_MS: 60_000, ASKS_SWEEP_INTERVAL_MS: 15_000, TEMP_SWEEP_INTERVAL_MS: 3_600_000,
+      ATTENTION_RECONCILE_INTERVAL_MS: 60_000, TEMP_SWEEP_INTERVAL_MS: 3_600_000,
     });
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     const pass = async () => { h.slow(); await held; if (failed) throw new Error("fixture refusal"); };
-    const reconcile = label === "hosts.retirement" ? bind(expressions(file, "reconcileStructuredHostRetirement")[0]!, {
-      structuredHostRetirementIdleMs: () => 1, console: { error() {} },
-    }) : null;
     start({ schedule: (cb: () => unknown) => { tick = cb; return timer; },
       scheduleInterval: (cb: () => unknown) => { tick = cb; return timer; },
-      [port]: reconcile ? () => reconcile({ sweep: pass }) : pass,
+      [port]: pass,
     });
     tick!();
     h.check(label);
@@ -90,9 +94,8 @@ test.each([
     for (const key of Reflect.ownKeys(host)) Reflect.deleteProperty(host, key);
     release();
     await held;
-    // hosts.retirement deliberately delegates rejection handling to its pass.
-    // Its injected port mirrors that production contract.
     await new Promise<void>(resolve => setImmediate(resolve));
+    expect(errors).toHaveLength(Number(failed));
   }
 });
 
@@ -100,13 +103,15 @@ test.each(["resources", "orchestrator/seat", "attention"])("%s read labels survi
   for (const failed of [false, true]) {
     const h = harness();
     const read = () => { h.slow(); if (failed) throw new Error("fixture refusal"); return null; };
-    const entry = bind(expressions(`src/app/api/${route}/route.ts`, "GET")[0]!, {
+    const handler = route === "orchestrator/seat" ? "workspaceGET" : "GET";
+    const entry = bind(expressions(`src/app/api/${route}/route.ts`, handler)[0]!, {
       withViewerOperation: h.operation, NextResponse, rejectCrossOrigin: () => null,
       readResourcesWithDiagnostic: async () => { read(); return { payload: {}, diagnostic: { phases: {} } }; },
+      readServicePriority: async () => undefined,
       resourceDiagnosticHeader: () => "fixture",
-      readOrchestratorSeatFileOrNull: read, readDeputyFileOrNull: () => null,
+      requestWorkspaceScope: () => null, panelSeats: read, readDeputyFileOrNull: () => null,
       allSeatConversationsIn: () => null, withDeputyRefs: () => null,
-      MAX_ECHOED_IDS: 16, attentionRecordsForSurface: read,
+      MAX_ECHOED_IDS: 16, attentionRecordsForSurface: read, headers: {},
       attentionFailure: () => NextResponse.json({}, { status: 500 }),
     });
     try { await entry(new NextRequest("http://localhost/api/read?scope=all&records=only")); }
@@ -136,8 +141,13 @@ test.each([
     const entry = bind(expressions(file, name)[0]!, {
       withViewerOperation: h.operation,
       performanceSpans: { sync: (_site: string, work: () => unknown) => work() },
-      mergeRows: async function* (rows: unknown[]) { yield* rows; },
-      admissionReasons: new Map(),
+      mergeRows: async function* (rows: Iterable<unknown>) { yield* rows; },
+      admissionReasons: new Map(), laneReasons: new Map(), indexMergeSuccessors,
+      reconcileDraftReadiness: bind(expressions("src/lib/forge/autoMerge.ts", "reconcileDraftReadiness")[0]!, {
+        draftReadBackoff: () => new Map(),
+      }),
+      sweepDeferredPullRequestRefreshes: bind(expressions("src/lib/forge/autoMerge.ts", "sweepDeferredPullRequestRefreshes")[0]!, {}),
+      refreshLimit: bind(expressions("src/lib/forge/autoMerge.ts", "refreshLimit")[0]!, {}),
       readForgeCache: () => ({ data: { repositories: {} }, error: null }),
       forgeCacheFile: () => "fixture", pendingForgeNudges: () => new Map(),
       collectDemand: bind(expressions("src/lib/forge/sweep.ts", "collectDemand")[0]!, {}),
@@ -172,18 +182,31 @@ test.each([false, true])("release retention labels its injected process scan (fa
   const h = harness();
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TMPDIR!, "retention-fixture-")));
   const releases = path.join(directory, "releases"); fs.mkdirSync(releases);
+  let closed = false;
+  const inspection: RetentionInspection = {
+    scan: async () => {
+      h.slow();
+      if (failed) throw new Error("fixture refusal");
+      return { ownNamespace: "mnt:[fixture]", processes: [], complete: true };
+    },
+    bytes: async () => { throw new Error("empty release root must not count bytes"); },
+    close: async () => { closed = true; },
+  };
   const entry = bind(expressions("src/lib/selfUpdate/retention.ts", "retainReleases")[0]!, {
     withViewerOperation: h.operation, fs, path, DAY: 86_400_000,
+    DeletionPlan, TRASH_JOURNAL: /-trash-.*\.json$/, SweepWalkDeferred, RetentionInspectionError,
+    retentionErrorDetails: () => "", startupDiagnosticsQuiet: () => true,
     writeJsonDurably: (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value)),
     console: { log() {}, error() {} },
   });
   try {
     const report = await entry({ releasesDir: releases, checkout: null }, {}, {
       now: () => 0, reportFile: path.join(directory, "report.json"), mountPoints: () => [],
-      scan: () => { h.slow(); if (failed) throw new Error("fixture refusal"); return { ownNamespace: "mnt:[fixture]", processes: [] }; },
+      inspection,
       git: async () => ({ code: 0, stdout: "", stderr: "" }),
     }) as { errors: string[] };
-    expect(report.errors.length).toBe(Number(failed));
+    expect(report.errors).toEqual(failed ? [expect.stringContaining("fixture refusal")] : []);
+    expect(closed).toBe(true);
     h.check("self-update.retention");
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
@@ -192,37 +215,44 @@ test.each([false, true])("release byte counting records synchronous success and 
   performanceSpans.clear();
   const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, "bytes-fixture-"));
   fs.writeFileSync(path.join(directory, "fixture"), "fixture");
-  const bytes = bind(expressions("src/lib/selfUpdate/retention.ts", "bytesOf")[0]!, { performanceSpans, fs, path });
   try {
-    if (failed) expect(() => bytes(path.join(directory, "missing"))).toThrow();
-    else expect(bytes(directory)).toBeGreaterThanOrEqual(0);
+    if (failed) expect(() => retentionBytes(path.join(directory, "missing"))).toThrow();
+    else expect(retentionBytes(directory)).toBeGreaterThanOrEqual(0);
     expect(performanceSpans.snapshot().records.map(row => ({ kind: row.kind, site: performanceSites[row.site], failed: row.failed })))
       .toContainEqual({ kind: "sync", site: "self-update.bytes", failed });
   } finally { fs.rmSync(directory, { recursive: true, force: true }); performanceSpans.clear(); }
 });
 
-test("every revalidation timer labels its synchronous row read and refusal", () => {
+test("every revalidation timer labels its synchronous row read and refusal", async () => {
   const callbacks = expressions("src/lib/pipelines/engine.ts", "revalidate");
-  // Seven timers; provisioning also owns one validator per admitted job.
-  expect(callbacks).toHaveLength(8);
+  // Four row revalidators and the async settlement ownership check.
+  expect(callbacks).toHaveLength(5);
   for (const callback of callbacks) for (const failed of [false, true]) {
     const h = harness();
     const abort = new AbortController();
-    const record = { id: "fixture", state: "provisioning" };
+    const record = { id: "fixture", state: "running" };
     const read = () => { h.slow(); if (failed) throw new Error("fixture refusal"); return record; };
     const revalidator = bind(expressions("src/lib/pipelines/revalidation.ts", "pipelineRecordRevalidator")[0]!, {
       withViewerOperation: h.operation, pipelineRecordReader: () => ({ version: () => "fixture", read }),
     });
-    const tick = bind(callback, {
+    const settlement = callback.startsWith("() =>");
+    const ports = {
       pipelineRecordRevalidator: revalidator,
-      withViewerOperation: h.operation, findPipelineRecord: read, matches: () => true,
+      withViewerOperation: h.operation, matches: () => true,
       pipeline: record, preview: record, attempt: { activation: true }, expected: JSON.stringify(record), abort,
-      jobs: [{ pipeline: record, abort, revalidate: revalidator("fixture", () => {}) }], provisionFence: () => ({}),
       admission: null, budgetRefusal: () => null, receiptMatches: () => true,
-      reviewIngressFence: () => "fixture", fence: "fixture", fingerprint: JSON.stringify(record),
-      flowId: "fixture", flowFingerprint: "null", ports: { getFlow: () => null },
-    });
-    try { tick(); } catch (error) { expect(failed).toBe(true); expect(String(error)).toContain("fixture refusal"); }
+      reviewIngressFence: () => "fixture", fence: "fixture",
+      version: () => { read(); return "fixture"; }, rowVersion: "fixture",
+      ownership: { read: async () => "fixture" }, ownershipFence: "fixture",
+    };
+    const tick = bind(settlement
+      ? `(() => { let validation, ownershipFailure, ownershipInvalidated; return ${callback}; })()`
+      : callback, ports);
+    if (settlement) {
+      await tick();
+      expect(abort.signal.aborted).toBe(failed);
+    } else if (failed) expect(() => tick()).toThrow("fixture refusal");
+    else tick();
     h.check("pipelines.revalidate");
   }
 });
@@ -287,22 +317,29 @@ test.each(["viewer", "runtime-host", "mcp"])("%s transaction holds identify thei
   const owner = process.env.LLV_STATE_OWNER;
   process.env.LLV_STATE_OWNER = role;
   try {
-    for (const failed of [false, true]) for (const heldMs of [49, 50]) {
+    for (const failed of [false, true]) for (const heldMs of [999, 1_000]) {
       let at = 0;
       const warnings: unknown[][] = [];
       const transaction = bind(expressions("src/lib/state/sqliteStateStore.ts", "withImmediateTransaction")[0]!, {
         assertOperationLease,
         stateLockAttempt: (_site: string, work: () => unknown) => work(),
         performance: { now: () => at }, process, blockingWaitRole,
-        injectWriteFault() {}, noteStateCommit() {}, rollbackQuietly() {},
+        injectWriteFault() {}, noteStateCommit() {}, noteWriterAdmitted() {},
+        taskTimePendingCursor: () => null,
+        rollbackQuietly: bind(expressions("src/lib/state/sqliteStateStore.ts", "rollbackQuietly")[0]!, {}),
         stateLockDeferral: () => false, classifyStateError: (error: unknown) => error,
         console: { warn: (...args: unknown[]) => warnings.push(args) },
       });
       const work = () => { at = heldMs; if (failed) throw new Error("fixture refusal"); return 42; };
-      const db = { exec() {}, query: () => ({ get: () => ({ changes: 0 }) }) };
+      const statements: string[] = [];
+      const db = {
+        exec: (sql: string) => statements.push(sql),
+        query: (sql: string) => ({ get: () => sql.startsWith("SELECT total_changes") ? { changes: 0 } : null }),
+      };
       if (failed) expect(() => transaction(db, "busy", work, "fixture")).toThrow("fixture refusal");
       else expect(transaction(db, "busy", work, "fixture")).toBe(42);
-      if (heldMs < 50) expect(warnings).toEqual([]);
+      expect(statements).toEqual(["BEGIN IMMEDIATE", failed ? "ROLLBACK" : "COMMIT"]);
+      if (heldMs === 999) expect(warnings).toEqual([]);
       else {
         expect(warnings).toHaveLength(1);
         expect(warnings[0]).toHaveLength(1);

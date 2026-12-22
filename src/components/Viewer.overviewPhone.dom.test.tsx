@@ -509,16 +509,13 @@ test("Forward and a reload bring a conversation back over the Overview", async (
   await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
   await tap(cardTitled(host, "Sweep the stale mesh caches"));
   await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
-  await back(host);
+  /* Browser Back preserves the forward entry. The in-app ‹ closes the chat. */
+  await act(async () => { dom.history.back(); });
   await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }]);
 
   /* Forward. */
-  await act(async () => {
-    dom.history.forward();
-    await Bun.sleep(15);
-    window.dispatchEvent(new dom.PopStateEvent("popstate", { state: dom.history.state }) as unknown as Event);
-    await Bun.sleep(15);
-  });
+  await act(async () => { dom.history.forward(); });
   await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
   await act(async () => { await Bun.sleep(120); });
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }]);
