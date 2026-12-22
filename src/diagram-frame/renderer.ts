@@ -232,8 +232,10 @@ function measured(drawn: string, ground: string): { svg: string; width: number; 
 }
 
 const SIDEWAYS = /^(\s*(?:flowchart|graph)\s+)(?:LR|RL)\b/m;
-/** Another layout is tried only while this much of the deadline is unspent. */
-const REFIT_BEFORE_MS = 700;
+/** Another layout is tried only where one as slow as the last ends this long after the start: the host waits two seconds. */
+const REFIT_BY_MS = 1_400;
+/** Closer gaps take about a quarter off a drawing's width. One wider than this beside its room goes straight to running down. */
+const TOO_WIDE = 1.6;
 
 async function draw(request: DiagramRequest): Promise<DiagramReply> {
   const started = performance.now();
@@ -286,6 +288,7 @@ async function draw(request: DiagramRequest): Promise<DiagramReply> {
   /* 4. Only now, layout. */
   try {
     const ground = request.theme.canvas;
+    let from = performance.now();
     const result = await mermaid.render(`llv-diagram-${renders++}`, wrapped(source, type, "usual", request.theme));
     /* A source over `maxTextSize` comes back as a drawn notice typed as a
        flowchart; that notice must not be shown as the diagram. */
@@ -293,9 +296,11 @@ async function draw(request: DiagramRequest): Promise<DiagramReply> {
     let { svg, width, boxes } = measured(result.svg, ground);
     let refitted = false;
     const down = SIDEWAYS.test(source) ? source.replace(SIDEWAYS, "$1TB") : null;
-    const tries: [string, Air][] = down ? [[source, "close"], [down, "close"], [down, "tight"]] : [[source, "close"], [source, "tight"]];
+    const tries: [string, Air][] = down ? [...(width > request.room * TOO_WIDE ? [] : [[source, "close"] as [string, Air]]), [down, "close"], [down, "tight"]] : [[source, "close"], [source, "tight"]];
     for (const [text, air] of tries) {
-      if (width <= request.room || performance.now() - started > REFIT_BEFORE_MS) break;
+      const now = performance.now();
+      if (width <= request.room || now - started + (now - from) > REFIT_BY_MS) break;
+      from = now;
       configure(request, air);
       const next = measured((await mermaid.render(`llv-diagram-${renders++}`, wrapped(text, type, air, request.theme))).svg, ground);
       if (next.width >= width) continue;
