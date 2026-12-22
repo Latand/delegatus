@@ -735,7 +735,7 @@ function childSkipReason(
  * tick the interval clause exists to refuse, arriving under the reason that
  * says work is open.
  */
-function childFactsSkipReason(child: SeatTickChildInput, seat: SeatTickSeatInput): SeatTickChildSkip | null {
+export function childFactsSkipReason(child: SeatTickChildInput, seat: SeatTickSeatInput): SeatTickChildSkip | null {
   /* A child that SETTLED is owed to the seat whether or not its transcript can
      be read (#1881): the registry's turn state is what says it ended, and the
      line that lists it says the transcript is unreadable and why. Skipping it
@@ -1735,11 +1735,12 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
     // A priority deployment omits backlog; an unreadable ask source cannot
     // complete it. Both can deliver known work while retaining catch-up debt.
     const catchUp = input.deploySettlementWakeDue || input.workerAsksObserved === false ? null : seatTickCatchUp(input);
-    if (catchUp && (input.childrenCatchUpPending || ["discovery-incomplete", "ledger-pending", "migration-pending"].includes(input.childrenUnavailable ?? ""))) {
-      return { verdict: { kind: "error", detail: "catch-up is collecting the remaining held child outcomes; the next check continues" },
-        state, cards, reportedSourceGap, reportedChildrenGap };
-    }
-    if (catchUp) offered = offered.filter(item => !catchUp.after || seatTickCatchUpItemCursor(item) > catchUp.after)
+    /* What this check did not reach never holds the wake back: it stays owed,
+       the wake says so, and later wakes carry it. A child outcome a delivered
+       page showed has left its queue, so the page cursor never excludes one. */
+    if (catchUp && input.childrenCatchUpPending) gaps.push({ source: "children", gap: "ledger-pending",
+      detail: "more finished-child outcomes remain queued than this check reached; none is acknowledged, and later wakes carry them" });
+    if (catchUp) offered = offered.filter(item => !catchUp.after || item.outcomeIds?.length || seatTickCatchUpItemCursor(item) > catchUp.after)
       .sort((a, b) => seatTickCatchUpItemCursor(a) < seatTickCatchUpItemCursor(b) ? -1 : seatTickCatchUpItemCursor(a) > seatTickCatchUpItemCursor(b) ? 1 : 0);
     const items = catchUp ? offered.map(item => ({ ...item, finalMessageFrom: undefined,
       label: `${item.occurredAt ?? "time unavailable"}: ${item.label.replace(/\s+/g, " ")}` })) : offered.slice(0, input.policy.itemsPerWake);

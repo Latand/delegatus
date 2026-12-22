@@ -592,6 +592,7 @@ async function projectionFor(
             ...(fromFile ? { snapshotFile: persistedSnapshot } : { snapshot }),
             ...(board ? { boardEpoch: epoch } : {}),
             ...(summary ? { deltaScope: createHash("sha1").update(scopeKey).digest("hex") } : {}),
+            ...(scopeKey === projectionScopeKey(undefined, true, false) ? { holdBoard: true as const } : {}),
           }, undefined, summary ? previous : undefined));
           // Result-file transport recovers independently of state-data writes.
           // The body may itself report a state write failure from the worker.
@@ -976,7 +977,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
 /** The operator's summary representation, sharing the poll's scan and cache.
     Internal reads neither mark presence nor run the board migration. `stale`
     says the body was kept from an earlier build. */
-async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; stale: boolean }> {
+async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; etag: string; stale: boolean }> {
   signal?.throwIfAborted();
   const request = new Request("http://localhost/api/files?view=summary");
   const scan = await cachedFileScan(undefined, undefined, Date.now(), undefined, undefined, { copySnapshot: false });
@@ -992,7 +993,7 @@ async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; 
   const current = projected.cacheStatus === "hit" || projected.cacheStatus === "coalesced";
   const retained = !!cached && (projected.representation === cached && !current
     || !!projectionCacheStore.__llvFilesWorkerWriteFailedSince);
-  return { body: projected.representation.body, stale: projected.cacheStatus === "stale" || !!projected.behind || retained };
+  return { body: projected.representation.body, etag: projected.representation.etag, stale: projected.cacheStatus === "stale" || !!projected.behind || retained };
 }
 
 
@@ -1005,6 +1006,7 @@ export async function operatorBoardRepresentation(signal?: AbortSignal): Promise
 /** The exact panel representation, decoded and reduced outside the Viewer. */
 export async function operatorSeatAgenda(project: string, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
   const board = await operatorBoardBody();
-  const agenda = await seatAgendaInWorker(board.body, project, Date.now() / 1000, undefined, seatConversationId, pauses);
+  const agenda = await seatAgendaInWorker(board.body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
+    { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag: board.etag });
   return board.stale ? { ...agenda, forms: { ...agenda.forms, stale: true } } : agenda;
 }

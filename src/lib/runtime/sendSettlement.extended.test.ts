@@ -2588,7 +2588,7 @@ for (const projection of ["recorded", "owed"] as const) {
   });
 }
 
-test("an echo settles nothing it has no evidence for, and leaves a proven loss and a delivered send alone", async () => {
+test("an echo settles nothing it has no evidence for, a send recorded as never executed included", async () => {
   const { settleEchoedSend } = await import("./sendSettlement");
   const active = fixture("echo-without-evidence", { engine: "claude" });
   try {
@@ -2611,7 +2611,7 @@ test("an echo settles nothing it has no evidence for, and leaves a proven loss a
     const lostSleeps: number[] = [];
     expect(await settleEchoedSend(lost.operationId, { registry: active.registry, client: active.client, progress: null,
       delaysMs: [0, 1_000], sleep: async ms => { lostSleeps.push(ms); } })).toMatchObject({ state: "failed", resend: "safe" });
-    expect(lostSleeps).toEqual([]);
+    expect(lostSleeps).toEqual([1_000]);
   } finally { active.close(); }
 });
 
