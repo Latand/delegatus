@@ -76,6 +76,8 @@ export function ComponentSource({ lang, cause, children }: { lang: ComponentLang
  */
 export function OpenComponentBox({ lang, children }: { lang: ComponentLanguage; children: ReactNode }) {
   const { t } = useLocale();
+  /* Whole lines only, so none is cut at the top: the box less its padding and the line of words. */
+  const lines = Math.floor((RESERVED_HEIGHT[lang] - 44) / 18);
   return (
     <div
       data-feed-component-open={lang}
@@ -83,7 +85,7 @@ export function OpenComponentBox({ lang, children }: { lang: ComponentLanguage; 
       style={{ height: RESERVED_HEIGHT[lang] }}
     >
       <div data-feed-component-writing className="tl-fig-note shrink-0 pb-1.5">{t(`visual.writing.${lang}`)}</div>
-      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-hidden font-mono text-ui text-secondary">
+      <div className="flex shrink-0 flex-col justify-end overflow-hidden font-mono text-ui leading-[18px] text-secondary" style={{ height: lines * 18 }}>
         <div className="mb-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</div>
       </div>
     </div>
