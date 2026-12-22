@@ -1,0 +1,22 @@
+{
+  "catalog": {
+    "projects": 40,
+    "tasks": 300
+  },
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "readings": {
+    "baseline": {
+      "presses": 24,
+      "openProjectMedianMs": 57,
+      "openOverviewMedianMs": 83
+    },
+    "candidate": {
+      "presses": 24,
+      "openProjectMedianMs": 53,
+      "openOverviewMedianMs": 82
+    }
+  }
+}

@@ -4538,7 +4538,7 @@ describe("Overview incremental catalog", () => {
               await new Promise((resolve) => setTimeout(resolve, 150));
               return took;
             };
-            const cards = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id]")].map((element) => Number(element.getAttribute("data-id")!.replace("catalog-", "")) % 40);
+            const cards = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:catalog-']")].map((element) => Number(element.getAttribute("data-id")!.slice("task:catalog-".length)) % 40);
             const open: number[] = [], overview: number[] = [];
             for (let at = 1; at <= 6; at++) {
               open.push(await press(`[data-rail-project='catalog-${at}']`, () => { const shown = cards(); return shown.length > 0 && shown.every((project) => project === at); }));
@@ -40239,7 +40239,7 @@ describe("sidebar and board count working agents by one rule", () => {
     const count = (text: string | null) => Number(text?.match(/\d+/)?.[0] ?? 0);
     try {
       for (const lang of ["en", "uk"] as const) {
-        const desk = await openFixture(browser, `${server.base}?rail=few`, VIEWPORT, "light", lang, "reduce");
+        const desk = await openFixture(browser, `${server.base}?rail=few&railforms=1`, VIEWPORT, "light", lang, "reduce");
         let header = 0;
         try {
           await desk.page.waitForSelector("aside[data-project-rail] [data-rail-project='atlas']", { timeout: 20_000 });
@@ -47672,11 +47672,11 @@ describe("a project row's menu in the rail, variant 2", () => {
             await page.locator("[data-row-menu-item='unarchive']").click();
             await page.locator("[data-rail-archived]").waitFor({ state: "detached" });
             await page.locator("[data-rail-project='paper-kite']").waitFor();
-            /* A project with agents working: Archive and Delete closed, with the reason. */
+            /* A project with agents working: Archive and Delete closed, with the reason. Sharing is closed while its answer is on the way. */
             await page.locator("[data-rail-project='acme-ledger']").hover();
             await page.locator("[data-rail-row-menu='acme-ledger']").click();
             await page.locator("[data-row-menu='acme-ledger']").waitFor();
-            const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
+            const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']:not([data-row-menu-item='share'])").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
             if (JSON.stringify(closed) !== JSON.stringify(["archive", "delete"])) failures.push(`${tag} working: closed rows ${JSON.stringify(closed)}`);
             await frame(page, tag, "working", [words(lang, "rail.row.working"), words(lang, "rail.uncrown")], desk, "[data-row-menu]", true);
             if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join("; ")}`);
