@@ -165,23 +165,88 @@ test("Codex response items match the exact wire payload of a user message", asyn
   } finally { registry.close(); }
 });
 
+const PAGE = 512 * 1024;
+
 test("an idle transcript is backfilled across a long record and a page-spanning prompt", async () => {
   const { registry, conversationId, generation, row, user } = unconfirmedFixture();
-  const page = 512 * 1024;
   const input = user(TEXT);
   const line = row({ type: "assistant", message: { role: "assistant", content: "" } });
-  const output = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(3 * page - Math.floor(input.length / 2) - line.length) } });
+  const output = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(16 * PAGE - Math.floor(input.length / 2) - line.length) } });
   const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
   try {
-    // Two pages sit inside output. The third crosses the record boundary and
-    // the fourth completes the prompt. The file stays unchanged throughout.
+    // The first check ends inside the prompt and the second completes it.
+    // The file stays unchanged throughout.
     fs.writeFileSync(generation.path, input + output);
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
     await reconcile();
-    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
+  } finally { registry.close(); }
+});
+
+test.each(["user", "queued"] as const)("a delivered %s message deep in a transcript that grows before every check leaves the alarm", async (kind) => {
+  const { registry, conversationId, generation, delivery, row, user } = unconfirmedFixture();
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  const reply = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(64 * 1024) } });
+  try {
+    fs.writeFileSync(generation.path, kind === "user" ? user(TEXT)
+      : row({ type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt: TEXT } }));
+    for (let written = 0; written < 40 * PAGE; written += 16 * reply.length) fs.appendFileSync(generation.path, reply.repeat(16));
+    /* 20 MiB of later work, more of it before every check, and one more
+       message each time that never reaches the recipient. */
+    const unproven: string[] = [];
+    let checks = 0;
+    while (checks < 5 && registry.heldDeliveryById(delivery.id)?.state !== "delivered") {
+      const held = registry.holdDelivery(conversationId, `never arrived ${checks}`, `unproven-${checks}`);
+      registry.recordDeliveryOutcome(held.id, "failed", "confirmation timed out", "unverified");
+      unproven.push(held.command.operationId);
+      fs.appendFileSync(generation.path, reply.repeat(8));
+      await reconcile();
+      checks += 1;
+    }
+    expect(registry.heldDeliveryById(delivery.id)).toMatchObject({ state: "delivered", attempts: 1 });
+    expect(checks).toBe(3);
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(unproven.length);
+    expect(registry.unconfirmedDeliveryOwners(conversationId).map(owner => owner.command.operationId)).toEqual(unproven);
+
+    /* What was already read stays read: a message that became unconfirmed only
+       now is recognised at the next check, wherever its copy sits. */
+    const late = registry.holdDelivery(conversationId, "arrived meanwhile", "late-uncertain");
+    fs.appendFileSync(generation.path, user("arrived meanwhile") + reply.repeat(8));
+    await reconcile();
+    registry.recordDeliveryOutcome(late.id, "failed", "confirmation timed out", "unverified");
+    await reconcile();
+    expect(registry.heldDeliveryById(late.id)?.state).toBe("delivered");
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(unproven.length);
+  } finally { registry.close(); }
+});
+
+test.each(["appended", "rewritten"] as const)("proof found in a transcript that is %s before the write", async (change) => {
+  const { registry, conversationId, generation, row, user } = unconfirmedFixture();
+  try {
+    fs.writeFileSync(generation.path, user(TEXT));
+    const reconcile = registry.reconcileUnconfirmedDeliveries.bind(registry);
+    const write = spyOn(registry, "reconcileUnconfirmedDeliveries").mockImplementation(async (...args) => {
+      const reply = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(4096) } });
+      if (change === "appended") fs.appendFileSync(generation.path, reply);
+      else fs.writeFileSync(generation.path, reply);
+      return reconcile(...args);
+    });
+    try { await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null); }
+    finally { write.mockRestore(); }
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(change === "appended" ? 0 : 1);
+  } finally { registry.close(); }
+});
+
+test("a transcript rewritten in place is read again from its end", async () => {
+  const { registry, conversationId, generation, row, user } = unconfirmedFixture();
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  const reply = (content: string) => row({ type: "assistant", message: { role: "assistant", content } });
+  try {
+    fs.writeFileSync(generation.path, reply("before"));
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    fs.writeFileSync(generation.path, user(TEXT) + reply("after the rewrite"));
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
   } finally { registry.close(); }

@@ -1194,6 +1194,45 @@ test("late canonical delivery remains observable after seat rotation", async () 
   } finally { active.close(); }
 });
 
+test.each(["kept", "compacted"] as const)("a late arrival closes both the count and the sender's warning (reservation %s)", async (retention) => {
+  const active = fixture(`late-arrival-${retention}`, { engine: "claude", sqlite: true });
+  try {
+    const sender = secondConversation(active, "late-arrival-sender");
+    const origin = { kind: "agent" as const, role: "reviewer", conversationId: sender.conversationId };
+    const { operationId, deliveryId } = acceptSend(active, { text: "review the release", clientMessageId: `late-arrival-${retention}`, origin });
+    const other = acceptSend(active, { text: "never arrived", clientMessageId: `still-unproven-${retention}`, origin });
+    const ledger = new FileClaudeDeliveryLedger();
+    ledger.recordQueued(active.generationId, { id: operationId, text: "review the release" }, "queued-next-turn");
+    for (const send of [{ operationId, deliveryId }, other]) {
+      active.journal.transitionOperation(send.operationId, "delivering");
+      active.journal.transitionOperation(send.operationId, "uncertain", { reason: SEND_UNVERIFIED_REASON });
+      active.registry.recordDeliveryOutcome(send.deliveryId, "failed", SEND_UNVERIFIED_REASON, "unverified");
+      failureNotices.recordSendFailureNotice(active.registry, send.operationId, "uncertain", SEND_UNVERIFIED_REASON);
+    }
+    if (retention === "compacted") {
+      setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+      active.registry.compactDeliveryReservations();
+      setSystemTime();
+    }
+    expect(!!active.registry.heldDeliveryById(deliveryId)).toBe(retention === "kept");
+    expect(active.registry.incomingDeliveryHealth(active.conversationId)?.uncertain).toBe(2);
+
+    /* The recipient's turn ran past every deadline before it took the message. */
+    ledger.confirmDelivered(active.generationId, operationId, "late-user-turn");
+    const effects = active.journal.effectBatch(100);
+    const read = (id: string) => resolveSendReceipt(id, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
+    expect(await read(operationId)).toMatchObject({ state: "delivered", resend: "not-needed" });
+    expect(await read(other.operationId)).toMatchObject({ state: "failed", resend: "verify-first" });
+    expect(active.registry.incomingDeliveryHealth(active.conversationId)?.uncertain).toBe(1);
+    expect(active.registry.unconfirmedDeliveryOwners(active.conversationId).map(owner => owner.command.operationId)).toEqual([other.operationId]);
+    expect(failureNotices.readSendFailureNotice(operationId)?.state).toBe("cancelled");
+    expect(failureNotices.readSendFailureNotice(other.operationId)?.state).toBe("pending");
+    expect(active.journal.effectBatch(100)).toEqual(effects);
+    /* This file shares one notice store; later tests count its open warnings. */
+    failureNotices.cancelSendFailureNotice(other.operationId);
+  } finally { active.close(); }
+});
+
 test("a late canonical acknowledgement corrects the progress record that ended uncertain, kept across reopen, and sends nothing", async () => {
   /* Review of incident 2026-10-06: the receipt read corrected the delivery
      record and left the progress record saying `uncertain` beside it, and
@@ -2971,6 +3010,42 @@ test("fresh native work protects a held send after the in-turn ceiling while its
   } finally { setSystemTime(); progress.close(); active.close(); }
 });
 
+
+test.each([
+  ["unreadable, last seen in a turn", { seen: true, session: "unanswered", alive: true }, "in-flight"],
+  ["unreadable, never seen in a turn", { seen: false, session: "unanswered", alive: true }, "failed"],
+  ["unreadable, its process gone", { seen: true, session: "unanswered", alive: false }, "failed"],
+  ["read as idle", { seen: true, session: "idle", alive: true }, "failed"],
+] as const)("a send past its renewed turn deadline whose recipient is %s", async (_case, given, state) => {
+  const accepted = Date.parse("2026-11-17T08:00:00Z");
+  setSystemTime(accepted);
+  const { active } = completionFixture(`turn-evidence-${given.seen}-${given.session}-${given.alive}`);
+  const { DeliveryProgressStore } = await import("./deliveryProgress");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const now = accepted + 2 * 60 * 60_000;
+  const progress = new DeliveryProgressStore(null, () => now);
+  try {
+    const key = `codex:${active.generationId}`;
+    const entry = active.registry.readOnlySnapshot().entries[key]!;
+    const self = captureProcessIdentity(process.pid);
+    active.registry.upsert({ ...entry, claimOwner: `structured-host:${JSON.stringify(self)}`, structuredHost: { ...entry.structuredHost!,
+      process: given.alive ? self : { pid: 2_000_000_000, startIdentity: "gone-recipient" } } });
+    const { operationId } = acceptSend(active, { clientMessageId: "turn-evidence-message" });
+    progress.note(operationId, active.conversationId, { waitReason: given.seen ? "awaiting-turn" : "queued", admittedAt: new Date(accepted).toISOString() });
+    if (given.seen) progress.deadline(operationId, new Date(now - 60_000).toISOString(), "turn-boundary");
+    setSystemTime(now);
+    let reads = 0;
+    const client = { ...active.client, readSession: async () => {
+      reads += 1;
+      if (given.session === "unanswered") throw new Error("runtime host request timed out");
+      return null;
+    } } as typeof active.client;
+    const swept = await settleDueSends({ registry: active.registry, client, progress, now: () => now });
+    if (given.alive) expect(reads).toBeGreaterThan(0);
+    expect(swept.settled).toHaveLength(state === "failed" ? 1 : 0);
+    expect(sendReceiptFor(active.registry.deliverySnapshotForOperation(operationId), operationId)?.state).toBe(state);
+  } finally { setSystemTime(); progress.close(); active.close(); }
+});
 
 test("the reservation attempt limit is enforced by the writer after a process restart", async () => {
   const { active } = completionFixture("reservation-attempt-bound", { sqlite: true });

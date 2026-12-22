@@ -127,6 +127,12 @@ export function readSendFailureNotice(operationId: string): SendFailureNotice | 
   return collection(false)?.get(operationId) ?? null;
 }
 
+/** Whether the sender still has this operation's warning open. */
+export function sendFailureNoticeOpen(operationId: string): boolean {
+  const row = readSendFailureNotice(operationId);
+  return !!row && controllerActive(row);
+}
+
 /** Startup dispatch can precede the bounded alarm sweep. Resolve only this
  * admitted warning's key; message text never grants the suppression. */
 export function sendFailureWarningSuppressed(registry: AgentRegistry, operationId: string): boolean {
