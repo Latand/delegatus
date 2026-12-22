@@ -187,11 +187,26 @@ function withPhase(current: Pick<DeliveryProgressRecord, "phaseHistory" | "phase
   return { phaseHistory: history.slice(dropped), phaseHistoryDropped: (current?.phaseHistoryDropped ?? 0) + dropped };
 }
 
+/** A record as the file holds it. A server before `restart-check` existed
+    refuses a record whose reason it does not know, and a rollback would then
+    leave that message without recovery. The file therefore says `startup`,
+    which every version reads, and dates the exact reason beside it. A write by
+    any other version moves `updatedAt` and so retires the date. */
+type StoredDeliveryProgressRecord = DeliveryProgressRecord & { restartCheckAt?: string };
+
+function storedRecord(record: DeliveryProgressRecord): string {
+  const stored: StoredDeliveryProgressRecord = record.waitReason === "restart-check"
+    ? { ...record, waitReason: "startup", restartCheckAt: record.updatedAt } : record;
+  return JSON.stringify(stored);
+}
+
 function parseRecord(json: string, db: BunDatabase): DeliveryProgressRecord | null {
   try {
-    const value = parseSqliteJson(json, db) as DeliveryProgressRecord;
+    const value = parseSqliteJson(json, db) as StoredDeliveryProgressRecord;
     if (!value || typeof value.operationId !== "string" || !isDeliveryWaitReason(value.waitReason)) return null;
-    return value;
+    if (value.restartCheckAt === undefined) return value;
+    const { restartCheckAt, ...record } = value;
+    return record.waitReason === "startup" && restartCheckAt === record.updatedAt ? { ...record, waitReason: "restart-check" } : record;
   } catch {
     return null;
   }
@@ -637,7 +652,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
           const record = this.records.get(operationId);
           if (!record) continue;
           upsert.run(record.operationId, record.conversationId, record.originalKey, record.terminal ? 1 : 0,
-            Date.parse(record.updatedAt), JSON.stringify(record));
+            Date.parse(record.updatedAt), storedRecord(record));
         }
         /* The checkpoint lands with every record still owed, so a file can
            never claim an ending it does not hold. */

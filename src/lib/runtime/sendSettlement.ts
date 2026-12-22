@@ -1,5 +1,7 @@
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
 import { protectsSeatRecipient } from "./orphanedHost";
+import { restartCutEvidenceHolds } from "./restartCutHold";
+import type { DeliveryWaitReason } from "./deliveryWaitReason";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
@@ -926,6 +928,32 @@ function resumeRecorded(registry: AgentRegistry, conversationId: ViewerConversat
     || (launch.state === "starting" && !!launch.admissionOwner && processIdentityMayOwn(launch.admissionOwner));
 }
 
+/** How long the last look at a waiting send answers for it. The queue looks
+    every second and the held drain every minute; a process that died leaves
+    its note behind, so it expires. */
+const WAIT_NOTE_MS = 2 * 60_000;
+
+/** The wait a drain recorded at its last look, while that look is recent. */
+function recentWait(note: DeliveryProgressRecord | null, now: number): DeliveryWaitReason | null {
+  const seen = note && !note.terminal ? parseTime(note.updatedAt) : null;
+  return seen !== null && now - seen < WAIT_NOTE_MS ? note!.waitReason : null;
+}
+
+/** Whether the server is still finding out if its restart cut the recipient's
+    turn (restartCutHold.ts). Nothing may resume the recipient before then, so
+    time spent here proves nothing about it and no deadline runs. The hold is
+    the serving process's own; a reader in another process, and the moment
+    between a release and the drain's next look, go by the send's note. An
+    explicit cut-off still ends it, and so does a failed switch. */
+function heldForRestartCheck(file: RegistryFile, subject: SettlementSubject, ports: SendSettlementPorts): boolean {
+  const now = (ports.now ?? Date.now)();
+  if (subject.failedSwitch || (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline)) return false;
+  const conversation = file.conversations[resolveConversationAlias(file, subject.conversationId)];
+  const generation = conversation?.generations.at(-1);
+  return Boolean(conversation && generation && restartCutEvidenceHolds(sessionKeyId({ engine: conversation.engine, sessionId: generation.id })))
+    || recentWait(settlementProgress(ports, subject.operationId), now) === "restart-check";
+}
+
 /** Whether this recipient's host is being resumed now: by this process, by a
     recorded launch, or for this very send. The settlement window still bounds
     the wait. */
@@ -940,6 +968,10 @@ function hostResumeUnderWay(registry: AgentRegistry, file: RegistryFile, subject
     return !!reserved && pristineReservation(reserved) && acceptedAt !== null && now - acceptedAt < FIRST_NOTE_MS
       && (ownedDeliveryProgressStore() !== null || fs.existsSync(deliveryProgressPath()));
   }
+  /* Recovery that is refused until startup, or an update, is through with the
+     recipient has not failed: the drain asks again. */
+  const refused = recentWait(note, now);
+  if (refused === "startup" || refused === "update-handoff") return true;
   if (note.terminal || note.waitReason !== "recovering-host") return false;
   const since = parseTime(note.phaseSince);
   return since !== null && now - since < RESUME_NOTE_MS;
@@ -948,7 +980,8 @@ function hostResumeUnderWay(registry: AgentRegistry, file: RegistryFile, subject
 /** Dead, and nothing is bringing it back: no reason to wait out the window. A
     send whose resume is under way waits for that resume's outcome instead. */
 function recipientProvenDead(registry: AgentRegistry, file: RegistryFile, subject: SettlementSubject, ports: SendSettlementPorts): boolean {
-  return recipientHostDead(file, subject.conversationId) && !hostResumeUnderWay(registry, file, subject, ports);
+  return recipientHostDead(file, subject.conversationId) && !heldForRestartCheck(file, subject, ports)
+    && !hostResumeUnderWay(registry, file, subject, ports);
 }
 
 /** The current conversation can still owe a writer after its old process exits. */
@@ -977,7 +1010,7 @@ function pastSettlementDeadline(
   subject: SettlementSubject,
   ports: SendSettlementPorts,
 ): boolean {
-  if (!subject.settleable) return false;
+  if (!subject.settleable || heldForRestartCheck(file, subject, ports)) return false;
   const conversation = file.conversations[resolveConversationAlias(file, subject.conversationId)];
   /* The model-only replacement barrier owns pristine context until the new
      writer publishes (or the switch is cancelled), even after admission age. */
@@ -1020,6 +1053,12 @@ function settlementDeadline(
   if (subject.failedSwitch) {
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
     return { deadlineAt: new Date(dead ? Math.min(deadline, now) : deadline).toISOString(), policy: "failed-switch" };
+  }
+  /* A whole window from now: once the check ends, the ordinary wait for a
+     host starts over instead of having run out meanwhile. */
+  if (heldForRestartCheck(file, subject, ports)) {
+    const renewed = now + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS);
+    return { deadlineAt: new Date(Math.min(renewed, ports.absoluteDeadline ?? Infinity)).toISOString(), policy: "turn-boundary" };
   }
   const inTurn = awaitingRecipientTurn(registry, file, subject.conversationId);
   const span = inTurn

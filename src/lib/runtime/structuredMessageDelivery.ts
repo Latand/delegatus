@@ -893,6 +893,15 @@ async function refreshRepublishedSession(
   };
 }
 
+/** A resume has published the session and its host has not claimed it yet, or
+    a disconnected host is coming back. The journal refuses every command for
+    such a session (`no-claim`), so a message waits for the host instead of
+    being spent on that refusal. */
+function hostStillPublishing(session: RuntimeSession): boolean {
+  return session.host === "registering" || session.host === "recovering";
+}
+const HOST_STILL_PUBLISHING = "the recipient's host is still registering";
+
 function requiresDeadConversationRecovery(
   session: RuntimeSession,
   registry: AgentRegistry,
@@ -970,6 +979,15 @@ function requestDeliveryDrain(kick: () => unknown): void {
   }
 }
 
+/** What an accepted send waits for after its resume was refused. A recovery
+    that is held names what holds it, and nothing failed. */
+function refusedResumeWait(error: unknown): RecordedWait {
+  const detail = error instanceof Error ? error.message : String(error);
+  return error instanceof StructuredRecoveryHeldForUpdateError
+    ? { reason: error.waitReason, detail }
+    : { reason: "awaiting-host", detail: `starting a host failed: ${detail}` };
+}
+
 /**
  * A reclaimed current generation has no deliverable runtime host to inspect.
  * Admission therefore starts from the durable conversation, reserves the
@@ -1039,10 +1057,8 @@ async function recoverReclaimedMessage(
     /* An orphan held for its grace, or behind a refused stop, is still being
        recovered; its own message says what it waits for. */
     const orphanWait = error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError;
-    recordAdmissionWait(progress, registry, reservation, {
-      reason: orphanWait ? "recovering-host" : "awaiting-host",
-      detail: orphanWait ? error.message : `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
-    });
+    recordAdmissionWait(progress, registry, reservation, orphanWait
+      ? { reason: "recovering-host", detail: error.message } : refusedResumeWait(error));
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
     return {
       ok: true,
@@ -1275,7 +1291,9 @@ async function deliverHeldAttempt(
   const afterRuntimeRead = await authorityFence();
   if (afterRuntimeRead !== undefined) return afterRuntimeRead;
   recordStructuredRuntimeRecovery(session, dependencies.startupRecovered ?? markStructuredRuntimeSessionRecovered);
-  if (!session || (isStructuredHostKind(session.hostKind) && (session.host === "dead" || session.host === "unhosted"))) {
+  if (!session || (isStructuredHostKind(session.hostKind) && (session.host === "dead" || session.host === "unhosted"
+    || hostStillPublishing(session)))) {
+    const publishing = session !== null && hostStillPublishing(session);
     const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
@@ -1290,7 +1308,7 @@ async function deliverHeldAttempt(
        used to be recorded `delivery-uncertain`, which settlement must treat
        as possibly executed, for a message that provably never left. */
     if (!deliverabilityRequiresRecovery(deliverability.condition)) {
-      return heldForRetry(deliverability.reason);
+      return publishing ? heldForRetry(HOST_STILL_PUBLISHING, "recovering-host") : heldForRetry(deliverability.reason);
     }
     if (!request.reconcileUncertain && !operationId.startsWith("spawn_message_")) {
       const reservation = reservationFor(registry, operationId);
@@ -1341,7 +1359,7 @@ async function deliverHeldAttempt(
       const invalidAuthority = await authorityFence();
       if (invalidAuthority !== undefined) return invalidAuthority;
       if (error instanceof StructuredRecoveryHeldForUpdateError) {
-        progress.wait("update-handoff");
+        progress.wait(error.waitReason, error.message);
         return "held";
       }
       /* The host this send was waiting for can never come back. Only an
@@ -1378,6 +1396,7 @@ async function deliverHeldAttempt(
     if (refreshed.republished && (session.host === "dead" || session.host === "unhosted")) {
       return heldForRetry("the recipient's host was republished without a live process");
     }
+    if (hostStillPublishing(session)) return heldForRetry(HOST_STILL_PUBLISHING, "recovering-host");
   } catch (error) {
     const invalidAuthority = await authorityFence();
     if (invalidAuthority !== undefined) return invalidAuthority;
@@ -2132,10 +2151,7 @@ export async function enqueueStructuredMessage(
       }
       if (!recoveryReservation) return ownershipUnavailable("reclaimed");
       /* Accepted, and its resume failed: the drain retries it. */
-      recordAdmissionWait(progress, registry, recoveryReservation, {
-        reason: "awaiting-host",
-        detail: `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      recordAdmissionWait(progress, registry, recoveryReservation, refusedResumeWait(error));
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       if (request.kind === "inject") return injectionAckUnavailable(recoveryReservation.command.operationId,
         "context injection is waiting for host recovery; writer acknowledgement was not established");
@@ -2308,6 +2324,10 @@ export async function enqueueStructuredMessage(
     /* A claim whose write lock another writer kept past its deadline changed
        nothing: the reservation stays assigned for the drain. */
     let claimDeferred = false;
+    /* The same for a host that is still registering, read again here because
+       it may have claimed its session since this request began. An injection
+       is never parked: it keeps the journal's own answer. */
+    let publishing = false;
     const admitted = await withConversationActuation(conversation.id, async (lease) => {
       if (dependencies.idleContinuationAllowed && !await dependencies.idleContinuationAllowed()) {
         const ended = await registry.recordDeliveryOutcomeOffLoop(assigned.command.operationId, assigned.id, "failed", "automatic continuation cancelled after newer stage activity");
@@ -2315,6 +2335,13 @@ export async function enqueueStructuredMessage(
         return "continuation-cancelled" as const;
       }
       lease.act(assigned.command.operationId);
+      if (assigned.command.kind !== "inject" && hostStillPublishing(activeSession)) {
+        const current = await readRuntimeSession(client, { conversationId: activeSession.conversationId }).catch(() => null);
+        if (hostStillPublishing(current ?? activeSession)) {
+          publishing = claimDeferred = true;
+          return null;
+        }
+      }
       const claim = await registry.beginDeliveryAttemptOffLoop(assigned.command.operationId, assigned.id, assigned.generationId);
       if (!claim.acquired) claimDeferred = true;
       const claimed = claim.acquired ? claim.value : null;
@@ -2438,7 +2465,9 @@ export async function enqueueStructuredMessage(
         if (requeue.acquired) requeued = requeue.value;
         else requeueRefused = true;
       }
-      recordWait(progress, registry, requeued, claimDeferred
+      recordWait(progress, registry, requeued, publishing
+        ? { reason: "recovering-host", detail: HOST_STILL_PUBLISHING }
+        : claimDeferred
         ? { reason: "checking", detail: "the writer claim waited past its lock deadline" }
         : requeueRefused
           ? { reason: "checking", detail: "the requeue waited past its lock deadline" }

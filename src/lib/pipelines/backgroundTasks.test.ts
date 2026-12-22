@@ -12,6 +12,7 @@ import {
   readBackgroundTaskLedger,
   runningBackgroundTasks,
   verifiedBackgroundWork,
+  verifiedBackgroundWorkWhole,
   VerifiedBackgroundWorkCache,
 } from "./backgroundTasks";
 
@@ -447,6 +448,66 @@ test("an unvisited cursor expires at a bounded idle age while an active recovery
   expect(await cache.acquire(active, T0 + 4 * 60_000)).toMatchObject({ state: "unreadable", reason: "background transcript recovery is pending" });
   expect(await cache.acquire(later, T0 + 8 * 60_000)).toMatchObject({ state: "unreadable", reason: "background transcript recovery is pending cache capacity" });
   expect(await cache.acquire(later, T0 + 10 * 60_000)).toEqual({ state: "read", names: ["background task later-task"] });
+});
+
+const megabytes = (count: number) => (JSON.stringify({ type: "metadata", padding: "x".repeat(16_000) }) + "\n").repeat(Math.ceil(count * 1024 * 1024 / 16_040));
+
+test("a whole reading folds a transcript of many read budgets in one call and lets the loop run between slices", async () => {
+  const file = path.join(ROOT, "verified-whole.jsonl");
+  fs.writeFileSync(file, `${JSON.stringify(bashStart(T0, "early"))}\n${megabytes(24)}${JSON.stringify(delivered(T0 + 1_000, "early", "completed"))}\n${JSON.stringify(bashStart(T0 + 2_000, "late"))}\n`);
+  let turns = 0;
+  const loop = setInterval(() => { turns += 1; }, 0);
+  try {
+    expect(await verifiedBackgroundWorkWhole(file, T0 + 3_000)).toEqual({ state: "read", names: ["background task late"] });
+  } finally { clearInterval(loop); }
+  expect(turns).toBeGreaterThan(0);
+});
+
+test("a whole reading out of its budget keeps its place, and the next one goes on from there", async () => {
+  const file = path.join(ROOT, "verified-whole-budget.jsonl");
+  fs.writeFileSync(file, (JSON.stringify({ type: "metadata", padding: "x".repeat(100) }) + "\n").repeat(20) + JSON.stringify(bashStart(T0, "late-task")) + "\n");
+  const cache = new VerifiedBackgroundWorkCache(1, 512);
+  let slices = 0;
+  const read = (pathname: string, now: number) => { slices += 1; return cache.acquire(pathname, now); };
+  expect(await verifiedBackgroundWorkWhole(file, T0, { budgetMs: 0, read })).toMatchObject({ state: "unreadable" });
+  expect(slices).toBe(1);
+  expect(await verifiedBackgroundWorkWhole(file, T0, { read })).toEqual({ state: "read", names: ["background task late-task"] });
+  expect(slices).toBeLessThan(10);
+});
+
+test("readers that never finish their transcripts do not keep a whole reading out", async () => {
+  const files = Array.from({ length: 64 }, (_, index) => path.join(ROOT, `verified-crowd-${index}.jsonl`));
+  const crowd = megabytes(4.5);
+  for (const file of files) fs.writeFileSync(file, crowd);
+  for (const file of files) expect(await verifiedBackgroundWork(file, T0)).toMatchObject({ state: "unreadable" });
+  const wanted = path.join(ROOT, "verified-crowded-out.jsonl");
+  fs.writeFileSync(wanted, `${JSON.stringify(bashStart(T0, "wanted"))}\n`);
+  try {
+    expect(await verifiedBackgroundWorkWhole(wanted, T0)).toEqual({ state: "read", names: ["background task wanted"] });
+  } finally { for (const file of files) fs.unlinkSync(file); }
+});
+
+test("a record longer than the read budget is passed over only when it names no background work", async () => {
+  const file = path.join(ROOT, "verified-oversized.jsonl");
+  const cache = () => new VerifiedBackgroundWorkCache(1, 512);
+  const readAll = async (reader: VerifiedBackgroundWorkCache) => {
+    let result = await reader.acquire(file, T0 + 1_000);
+    for (let page = 0; page < 40 && result.state !== "read" && result.reason.includes("pending"); page++) result = await reader.acquire(file, T0 + 1_000);
+    return result;
+  };
+  const blob = JSON.stringify({ type: "api-request-blob", message: "x".repeat(4_000) });
+  fs.writeFileSync(file, `${JSON.stringify({ type: "metadata" })}\n${blob}\n${JSON.stringify(bashStart(T0, "after-blob"))}\n`);
+  expect(await readAll(cache())).toEqual({ state: "read", names: ["background task after-blob"] });
+
+  /* Wherever a read boundary falls inside the word, the record is refused. */
+  for (let shift = 0; shift < 24; shift += 1) {
+    const naming = JSON.stringify({ type: "user", padding: "x".repeat(990 + shift), toolUseResult: { backgroundTaskId: "hidden" }, more: "x".repeat(2_000) });
+    fs.writeFileSync(file, `${naming}\n${JSON.stringify(bashStart(T0, "after-blob"))}\n`);
+    expect(await readAll(cache())).toMatchObject({ state: "unreadable", reason: "the transcript record exceeds the background read budget" });
+  }
+
+  fs.writeFileSync(file, `${JSON.stringify({ type: "metadata" })}\n${blob}`);
+  expect(await readAll(cache())).toMatchObject({ state: "unreadable", reason: "the transcript ends on an unterminated record" });
 });
 
 test("cut background work is described by the call that started it, and the described notice still ends it", async () => {

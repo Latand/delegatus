@@ -5246,6 +5246,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "delivery.wait.recovering-host": "запускає вікно агента",
   "delivery.wait.recovery-contended": "запуск вікна агента чекає за іншою зміною",
   "delivery.wait.evidence-unreadable": "стан доставки не вдалося прочитати; пробуємо ще раз",
+  "delivery.wait.restart-check": "перевіряємо, чи перезапуск не обірвав хід агента; повідомлення піде одразу після цього",
   "delivery.wait.update-handoff": "затримано, поки Delegatus передає роботу оновленню",
   "delivery.wait.update-drain": "затримано, поки оновлення завершує поточну роботу",
   "delivery.wait.compacting": "затримано, поки розмову стискають",

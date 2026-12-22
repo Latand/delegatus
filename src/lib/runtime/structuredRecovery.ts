@@ -31,6 +31,7 @@ import { bindCodexHostPersistence, matchesStructuredHostCustody, reconcileDeadSt
 import { deliverOrphanedSeatCut } from "./orphanedSeatCut";
 import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, structuredHostOrphaned } from "./orphanedHost";
 import { restartCutEvidenceHolds } from "./restartCutHold";
+import type { DeliveryWaitReason } from "./deliveryWaitReason";
 import { assertPipelineTurnAllowed } from "./accountCreditGuard";
 import { assertStageAttemptNotSettled, StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
 import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
@@ -128,9 +129,15 @@ export interface StructuredRecoveryRequest {
 
 /** No successor receipt exists yet; callers keep the original message queued. */
 export class StructuredRecoveryHeldForUpdateError extends Error {
-  constructor(message = "new autonomous recovery is held for the automatic update", options?: ErrorOptions) {
-    super(message, options);
+  /** What the message waits for, as its record and its bubble name it. */
+  readonly waitReason: Extract<DeliveryWaitReason, "update-handoff" | "restart-check" | "startup">;
+  constructor(
+    message = "new autonomous recovery is held for the automatic update",
+    options: ErrorOptions & { waitReason?: StructuredRecoveryHeldForUpdateError["waitReason"] } = {},
+  ) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "StructuredRecoveryHeldForUpdateError";
+    this.waitReason = options.waitReason ?? "update-handoff";
   }
 }
 
@@ -139,7 +146,8 @@ export class StructuredRecoveryHeldForUpdateError extends Error {
     before then, whoever asks. The caller keeps its message queued. */
 function assertRestartCutEvidenceDecided(key: SessionKey): void {
   if (restartCutEvidenceHolds(sessionKeyId(key))) {
-    throw new StructuredRecoveryHeldForUpdateError("recovery is held until the conversation's restart cut evidence is decided");
+    throw new StructuredRecoveryHeldForUpdateError("recovery is held until the conversation's restart cut evidence is decided",
+      { waitReason: "restart-check" });
   }
 }
 
@@ -1082,7 +1090,10 @@ async function recoverCandidate(
       }
       throw error;
     }
-    (dependencies.requestDeliveryDrain ?? requestAccountMigrationTick)();
+    dependencies.requestDeliveryDrain?.();
+    /* Sends admitted while this host was registering wait in the registry,
+       and only this drain takes them from there. */
+    requestAccountMigrationTick();
     return {
       target: null,
       path: publishedPath,
