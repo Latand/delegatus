@@ -1342,3 +1342,34 @@ import journals or initialize storage. Existing global readers, guard cursors,
 cut deduplication, settlement and withdrawal continue through the same store
 adapter, using SQLite payloads after cutover. The backup is retained for explicit
 reconciliation; this change performs no automatic rollback to old writers.
+
+## The deployment handoff is sealed by recognition
+
+Added 2026-12-21. A checkout deployment gives its successor five minutes to
+confirm which work the restart cut (`src/lib/selfUpdate/protectedWork.ts`). The
+seal, `closed.json`, used to be written after the whole startup pass and only
+when the pass deferred nothing. Of 21 deployments that restarted, two were
+sealed. Three things withheld it: a pass longer than the deadline, a pipeline
+registry that deferred its members, and one continuation owed by an earlier
+deployment, which every later pass waited for until it expired a day later.
+None of the three says anything about what this restart cut.
+
+The order is now:
+
+1. record the seat, checkout merger and conversation cuts;
+2. hold the rows the evidence cannot decide, and write one `.undecided` record
+   per row into the handoff;
+3. write the seal;
+4. read memberships and pipeline evidence, adopt, publish, reconcile delivery
+   receipts, recover launches.
+
+A pass that fails before step 3 leaves the seal to the retry; one that fails
+after it leaves the seal in place. Once a full pass has asked every row, an
+idle row with no cut settles `not_interrupted` without waiting for startup to
+finish. An undecided row keeps its own entry in the inventory. A row whose
+evidence moves later in the pass reopens, and a cut found for it by the
+re-probe still reaches it, because the inventory takes handoff records until it
+settles and does not settle while startup is running.
+
+If the deadline passes first, the log names the startup phase that was running
+at that moment, and names it again with the delay when the seal arrives late.

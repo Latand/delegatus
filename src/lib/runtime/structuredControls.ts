@@ -30,10 +30,10 @@ import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability
 import { recordedAgentScope, recordedScopeProcess } from "./agentScope";
 import { republishStructuredDeliveryHost, structuredDeliveryRegistration } from "./structuredDeliveryController";
 import { processLaunchedAt } from "./liveness";
-import { structuredHostOrphaned } from "./orphanedHost";
 import { turnSilenceProgress } from "./turnSilence";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
-import { recoverDeadStructuredConversation, structuredHostProcessAlive } from "./structuredRecovery";
+import { structuredHostOrphaned } from "./orphanedHost";
+import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, structuredHostProcessAlive } from "./structuredRecovery";
 
 export type StructuredControlResult =
   | { status: 200; body: { ok: true; structured: true; target: string; outcome: "delivered" } }
@@ -71,6 +71,9 @@ export type StructuredControlResult =
       answered and refused (#1501). */
   | { status: 503; body: { error: string; code: typeof RUNTIME_HOST_UNAVAILABLE_CODE } }
   | { status: 503; body: { error: string; retryable: true } }
+  /** The conversation's engine outlived the process that owned it and cannot be
+      replaced yet: `error` says what it waits for, `retryAt` when it is asked again. */
+  | { status: 503; body: { error: string; code: "orphaned-host-waiting"; retryable: true; retryAt: string } }
   | { status: 409; body: { error: string; code: import("@/lib/accounts/migration/safeHistoryCopy").HistorySecurityCode | "source-ancestor-missing" } }
   | { status: 400 | 409 | 503; body: { error: string } };
 
@@ -435,22 +438,29 @@ export async function dispatchStructuredControl(
             }
           }
           const republished = await (dependencies.republish ?? republishStructuredDeliveryHost)(key);
+          if (!republished && structuredHostOrphaned(entry)) {
+            /* Its owner is gone, so nothing here can reach the engine. The same
+               recovery a waiting message uses stops and resumes it, or says why not. */
+            const recovered = await (dependencies.recover ?? recoverDeadStructuredConversation)({
+              path: generation.path, conversationId: conversation.id,
+              ...(conversation.engine === "codex" ? { reconnectLiveHost: true } : {}),
+            }, { registry, ...(dependencies.now ? { now: dependencies.now } : {}) });
+            if (recovered?.conversationId === conversation.id && (recovered.spawned || recovered.reconnected)) {
+              (dependencies.kick ?? kickStructuredDeliveryQueue)();
+              return resumed(recovered.spawned, Boolean(recovered.hold));
+            }
+          }
           if (!republished) {
             // A native Codex process can survive its Viewer connection. Reclaim
             // that verified socket before reporting the conversation resumed.
-            // An engine whose recorded owner process is gone reaches nobody:
-            // recovery stops it once it is idle, or after its grace, and
-            // starts the successor. Its own reason answers while it waits.
-            const orphaned = structuredHostOrphaned(entry);
-            const recovered = conversation.engine === "codex" || orphaned
+            const recovered = conversation.engine === "codex"
               ? await (dependencies.recover ?? recoverDeadStructuredConversation)({
                 path: request.path || generation.path,
                 conversationId: conversation.id,
-                ...(conversation.engine === "codex" ? { reconnectLiveHost: true } : {}),
+                reconnectLiveHost: true,
               }, { registry })
               : null;
-            if (!recovered || recovered.conversationId !== conversation.id
-              || (recovered.reconnected !== true && !(orphaned && recovered.spawned))) {
+            if (!recovered || recovered.conversationId !== conversation.id || recovered.reconnected !== true) {
               return { status: 503, body: { error: "structured recovery ownership is unavailable" } };
             }
             return resumed(recovered.spawned, Boolean(recovered.hold));
@@ -466,6 +476,12 @@ export async function dispatchStructuredControl(
         }
         return resumed(recovered.spawned, Boolean(recovered.hold));
       } catch (error) {
+        if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError) {
+          const now = (dependencies.now ?? Date.now)();
+          const retryAt = new Date(Math.max(now, error.until ?? now)).toISOString();
+          return { status: 503, body: { code: "orphaned-host-waiting", retryable: true, retryAt,
+            error: `the conversation cannot be resumed yet: ${error.message}. Messages waiting for it are retried on their own; repeat this resume at ${retryAt}` } };
+        }
         return { status: 503, body: { error: error instanceof Error ? error.message : String(error) } };
       }
     }

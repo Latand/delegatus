@@ -28,6 +28,7 @@ import { runtimeHostClient, type RuntimeHostClient } from "./client";
 import { CHECKOUT_MERGER_OPERATION_PREFIX, checkoutMergerCustody, checkoutMergerCutForOperation, currentCheckoutMerger } from "./checkoutMergerRecovery";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { bindCodexHostPersistence, matchesStructuredHostCustody, reconcileDeadStructuredRegistryHostOffLoop, stopOrphanedStructuredHost, type StructuredOrphanStopDependencies } from "./registry";
+import { deliverOrphanedSeatCut } from "./orphanedSeatCut";
 import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, structuredHostOrphaned } from "./orphanedHost";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import type { DeliveryWaitReason } from "./deliveryWaitReason";
@@ -226,6 +227,8 @@ export interface StructuredRecoveryDependencies {
   sleep?: (ms: number) => Promise<void>;
   /** Termination ladder seams for an orphan whose owner process is gone. */
   orphanStop?: StructuredOrphanStopDependencies;
+  /** Sends a resumed seat the notice of the background work its stop cut. */
+  deliverCutNotice?: typeof deliverOrphanedSeatCut;
 }
 
 /** A resume whose publication ended in failure (#2046), including an immediate
@@ -324,10 +327,12 @@ export class StructuredRecoverySynchronizingError extends Error {
 }
 
 /** The host's recorded owner process is gone while its engine still has work
-    in flight. A seat waits for a verified boundary or engine exit. Other
-    orphans get a bounded grace. The caller holds its message and retries. */
+    in flight. A seat with an open turn waits for a verified boundary or engine
+    exit; one left with background work, and other orphans, get a bounded grace.
+    The caller holds its message and retries. */
 export class StructuredOrphanGraceError extends Error {
-  constructor(detail: string) {
+  /** When the wait is asked again: its end where it is bounded. */
+  constructor(detail: string, readonly until: number | null = null) {
     super(detail);
     this.name = "StructuredOrphanGraceError";
   }
@@ -812,7 +817,7 @@ async function recoverCandidate(
           assertRestartCutEvidenceDecided(orphanKey);
         },
       }, dependencies.orphanStop);
-      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail);
+      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail, stop.until);
       if (stop.state === "refused") {
         const holding = now() < stop.until;
         /* The seat hears of it once, when the refusal is first seen, and again
@@ -1189,7 +1194,12 @@ export async function recoverDeadStructuredConversation(
   const recovery = recoverCandidate(admittedRequest, dependencies, registry, candidate);
   recoveries.set(recoveryKey, recovery);
   try {
-    return await recovery;
+    const result = await recovery;
+    /* Not awaited: the letters that asked for this resume do not wait for it. */
+    if (result?.spawned) void (dependencies.deliverCutNotice ?? deliverOrphanedSeatCut)(registry,
+      dependencies.client === undefined ? runtimeHostClient() : dependencies.client, candidate.key).catch(error =>
+      console.error("[structured recovery] the notice of cut background work stays owed", { key: sessionKeyId(candidate.key), error: String(error) }));
+    return result;
   } finally {
     if (recoveries.get(recoveryKey) === recovery) recoveries.delete(recoveryKey);
   }

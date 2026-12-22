@@ -99,13 +99,16 @@ import { delegatusOriginForRecipient } from "./agentMessageAuthor";
 import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
 import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
-import { holdRestartCutRow, releaseRestartCutRow, restartCutEvidenceHolds, setRestartCutHeldRows } from "./restartCutHold";
+import type { CutIdentity } from "@/lib/selfUpdate/protectedWorkInventory";
+import { holdRestartCutRow, recordRestartCutRecognition, releaseRestartCutRow, restartCutEvidenceHolds, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
 import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH } from "./telegramConnectorEnv";
 import {
+  interruptionBackgroundDescriptions,
   interruptionContinuationText,
+  ORPHAN_STOP_BOUNDARY,
   interruptionObligationDirectory,
   interruptionObligationStore,
   InterruptionJournalBusyError,
@@ -1321,6 +1324,9 @@ function interruptionObligationDischarge(
   /* A stage's cut is its controller's to answer with one fresh attempt,
      whoever recorded it: a continuation would resume the attempt it replaces. */
   if (interruptionStageOf(snapshot.memberships, conversationId)) return STAGE_CUT_RESOLUTION;
+  /* This one reports work that was cut; a letter delivered since says nothing
+     about it. */
+  if (obligation.boundary === ORPHAN_STOP_BOUNDARY) return null;
   /* The conversation's deliveries by index, under every id that resolves to
      it; walking every retained delivery per obligation held the event loop
      for most of a second each (#2761). */
@@ -1451,7 +1457,7 @@ function dischargeInterruptionObligations(
  * replay after an unknown outcome, and a successor boot all converge on one
  * reservation; the queue answers a repeat with the delivery it already made.
  */
-async function deliverInterruptionContinuations(
+export async function deliverInterruptionContinuations(
   registry: AgentRegistry,
   client: RuntimeHostClient,
   admit: StartupInterruptionAdmission,
@@ -1526,7 +1532,8 @@ async function deliverInterruptionContinuations(
       path: generation.path,
       conversationId: conversation.id,
       clientMessageId: obligation.id,
-      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined),
+      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined,
+        await interruptionBackgroundDescriptions(obligation)),
       ...(checkout && merger ? { operationId: checkoutMergerOperationId(checkout), policy: "queue" as const,
         ...(checkout.admissionProof === "fresh-cut-v1" ? { freshCheckoutCutAdmission: true as const } : {}) } : {}),
       images: [],
@@ -3111,7 +3118,9 @@ export async function pipelineStartupTargetDeferred(registry: AgentRegistry, id:
 }
 
 export interface StructuredStartupDependencies {
-  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; close: (complete: boolean) => void };
+  /** The deployment this process succeeds. It is sealed once every row has been
+      asked for its cut; a row still undecided is named on its own. */
+  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; onUnresolved: (row: CutIdentity) => void; close: (complete: boolean) => void };
   signal?: AbortSignal;
   /** Release retirement stops at awaited phase boundaries. */
   assertActive?: () => void;
@@ -3511,7 +3520,6 @@ function startStructuredHostPass(
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
         adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRows, dependencies, checkpoint, work, retained)));
     }));
-    if (isolatedRows !== "retry" && !deferredStartup) dependencies.deploymentHandoff?.close(true);
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
@@ -3815,6 +3823,27 @@ async function adoptStructuredHostsPass(
      would meet a host that is claimed and not published yet. */
   for (const key of heldHostKeys) holdRestartCutRow(key);
   const stamps = recognition.stamps;
+  const nameUnresolvedRow = (key: string) => {
+    const entry = recoveryBoundarySnapshot.entries[key];
+    const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
+      !row.supersededBy && row.generations.at(-1)?.id === entry?.key.sessionId);
+    if (!dependencies.deploymentHandoff || !entry || !conversation) return;
+    const conversationId = registry.canonicalConversationId(conversation.id);
+    const stage = interruptionStageOf(recoveryBoundarySnapshot.memberships, conversationId);
+    dependencies.deploymentHandoff.onUnresolved({
+      conversationId, hostKey: key, stage, owner: stage ? "pipeline controller" : "structured startup",
+      process: entry.structuredHost?.process ?? null, claimEpoch: stamps.get(key)?.claimEpoch ?? entry.claimEpoch,
+      turnRef: entry.structuredHost?.activeTurnRef ?? null,
+      // The census reads idle the same way: only an idle row may settle without a cut.
+      watching: conversation.turn.state !== "busy" && !entry.structuredHost?.activeTurnRef,
+    });
+  };
+  /* Every cut this restart made is on file here. What follows (memberships,
+     adoption, delivery receipts, rows left for a re-probe) decides none, so the
+     deployment's handoff is sealed now and only undecided rows stay open. */
+  for (const key of [...heldHostKeys, ...checkout.waiting]) nameUnresolvedRow(key);
+  recordRestartCutRecognition(resumeDeferred, checkout.waiting);
+  if (!resumeDeferred) dependencies.deploymentHandoff?.close(true);
   const self = captureProcessIdentity(process.pid);
   const withdrawMovedProposals = (key: string, stamp: RestartCutStamp): void => {
     withdrawRestartCutProposals(
@@ -3848,6 +3877,7 @@ async function adoptStructuredHostsPass(
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
     holdRestartCutRow(key);
+    nameUnresolvedRow(key);
     return true;
   };
   const controllerBoundEarly = client !== null;

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  backgroundWorkDescriptions,
   foldBackgroundTaskRecords,
   emptyBackgroundTaskLedger,
   killedBackgroundWorkNotice,
@@ -507,4 +508,22 @@ test("a record longer than the read budget is passed over only when it names no 
 
   fs.writeFileSync(file, `${JSON.stringify({ type: "metadata" })}\n${blob}`);
   expect(await readAll(cache())).toMatchObject({ state: "unreadable", reason: "the transcript ends on an unterminated record" });
+});
+
+test("cut background work is described by the call that started it, and the described notice still ends it", async () => {
+  const call = (taskId: string, input: Record<string, unknown>) => ({ type: "assistant", timestamp: iso(T0 - 1_000),
+    message: { role: "assistant", content: [{ type: "tool_use", id: `toolu_${taskId}`, name: "Bash", input }] } });
+  const records = [
+    call("bq1", { command: "sleep 600", description: "Watch the\n  build" }), bashStart(T0, "bq1"),
+    call("bq2", { command: "tail -f run.log" }), bashStart(T0 + 1_000, "bq2"),
+    bashStart(T0 + 2_000, "bq3"),
+  ];
+  const transcript = path.join(ROOT, "described.jsonl");
+  fs.writeFileSync(transcript, records.map(record => `${JSON.stringify(record)}\n`).join("") + '{"torn bq1');
+  const names = ["background task bq1", "background task bq2", "background task bq3", "a scheduled wakeup"];
+  const descriptions = await backgroundWorkDescriptions(transcript, names);
+  expect(descriptions).toEqual(['background task bq1 was "Watch the build"', 'background task bq2 was "tail -f run.log"']);
+  expect(await backgroundWorkDescriptions(path.join(ROOT, "absent.jsonl"), names)).toEqual([]);
+  const told = { type: "user", timestamp: iso(T0 + 60_000), message: { role: "user", content: killedBackgroundWorkNotice(names.slice(0, 2), descriptions) } };
+  expect(runningBackgroundTasks([...records, told], "claude", T0 + 120_000).map(task => task.id)).toEqual(["bq3"]);
 });
