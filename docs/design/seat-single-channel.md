@@ -579,3 +579,37 @@ operator decisions. They contain no dictated quotations.
   target resolved inside the runtime host). It would put the routing point in
   the critical runtime and change its command schema, for no behaviour the
   Viewer-side gate does not already give.
+
+## The replaced seat stops (2026-12-22)
+
+A seat replaced at 16:07 UTC learned of it 38 minutes later, from a refused
+pipeline call. Until then its own finishing background commands kept waking it,
+and it acted beside its successor. Three things now follow an activation.
+
+- **One notice.** The channel worker sends the outgoing seat one message under
+  the operation id `seat_retired_<epoch>`. Every delivery fence admits that id
+  for the conversation whose newest revocation carries that epoch, and refuses
+  everything else as before; `/api/runtime/*` refuses the id in a request. A
+  running turn takes the notice in where the engine can. The notice waits while
+  the successor's launch is unproven, because that launch can fail and give the
+  seat back. A conversation without a live host gets none: nothing there acts,
+  and the message would start it.
+- **Refused mutations.** Every Delegatus mutation of a retired seat, and every
+  message it sends, is refused at the point where it would be stored, with the
+  current seat named (`src/lib/orchestrator/seatExecution.ts`). An operation
+  stored before the change keeps its receipt and finishes, and the seat may
+  repeat the rotation that replaced it to read its answer. Reads, and tools
+  whose answer is merely receipted, go on. An unreadable seat record refuses
+  nobody at the front door; messages, tasks, pipelines and deployments check
+  again where they are stored.
+- **A refused shell.** Activation writes `state/retired-seats/<session id>`,
+  and the Bash hook every agent already runs reads that one file. A record that
+  reads whole refuses the command; a missing or damaged one lets it run. The
+  hook sends no request, so a stopped or busy Viewer cannot hold up an agent.
+  The records are derived from the seat store and rebuilt on each seat change
+  and at Viewer start. File edits and other native tools have no hook here: a
+  hook on them would start a process for each call of every agent.
+
+Retirement follows the conversation. It ends only when that conversation is
+designated again, which includes the restoration after a failed provisional
+activation. Restarting the agent does not end it.

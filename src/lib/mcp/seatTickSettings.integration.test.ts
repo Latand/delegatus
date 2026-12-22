@@ -103,8 +103,10 @@ test("reason inheritance, stale designation, schema and write receipts through t
     expect(rotated.isError).toBe(true);
     expect(readSeatTickSettings(project).reason).toHaveLength(489);
     const former = await call("former-short", { reason: "old" });
-    expect(former.isError, JSON.stringify(former)).not.toBe(true);
-    expect(readSeatTickSettings(project).reason).toBe(inherited.map(line => line.text).join("\n") + "\nold");
+    // A replaced seat changes nothing, however short the note.
+    expect(former.isError).toBe(true);
+    expect(JSON.stringify(former)).toContain(replacement);
+    expect(readSeatTickSettings(project).reason).toBe(inherited.map(line => line.text).join("\n"));
     expect(readSeatTickSettings(project).instructionsReviewedAt).toBeUndefined();
     expect(requests).toBeGreaterThan(calls);
   } finally { await client.close(); listener.stop(true); setMcpHttpDependenciesForTests(null); setLegacyDocumentWriteHookForTests(null); }

@@ -2,7 +2,7 @@ import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda
 import { withClaudeVideoDigests } from "./videoAttachmentIntake";
 import { settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
-import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
+import { seatRecipientVerdict, seatRecipientVerdictAsync, seatRefusalAdmits, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
 import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
@@ -1197,7 +1197,7 @@ async function deliverHeldAttempt(
     const snapshot = registry.conversationDeliverySnapshot({ conversationId: id, path: request.path });
     const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(id as ViewerConversationId)),
-      value => lookup.canonicalConversationId(value as ViewerConversationId));
+      value => lookup.canonicalConversationId(value as ViewerConversationId), operationId);
   };
   const authorityFence = async () => {
     const deputy = await deputyDrainFence(request, operationId, registry);
@@ -1209,7 +1209,7 @@ async function deliverHeldAttempt(
     const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
     const canonical = lookup.canonicalConversationId(id as ViewerConversationId);
     const authority = await seatRecipientVerdictAsync(conversationIdsResolvingTo(snapshot, canonical),
-      value => lookup.canonicalConversationId(value as ViewerConversationId));
+      value => lookup.canonicalConversationId(value as ViewerConversationId), operationId);
     if (authority.kind === "unknown") return heldForRetry(authority.reason);
     const allowed = legatusDispatchAllowed(operationId, (request.command ?? delivery?.command)?.origin, id, registry);
     if (authority.kind === "open" && allowed) return undefined;
@@ -1538,13 +1538,15 @@ export async function enqueueStructuredMessage(
     : [];
   // This guard also runs inside the reservation transaction. Its registry
   // identity is captured before admission; the seat store is re-read at use.
+  const operationId = request.operationId;
+  const refused = (refusal: ReturnType<typeof orchestratorRecipientRefusal>) => seatRefusalAdmits(refusal, operationId) ? null : refusal;
   const recipientRefusal = () => recipient
-    ? orchestratorRecipientRefusal(recipientIds,
-      id => recipientLookup.canonicalConversationId(id as ViewerConversationId))
+    ? refused(orchestratorRecipientRefusal(recipientIds,
+      id => recipientLookup.canonicalConversationId(id as ViewerConversationId)))
     : null;
   const recipientRefusalAsync = async () => recipient
-    ? orchestratorRecipientRefusalAsync(recipientIds,
-      id => recipientLookup.canonicalConversationId(id as ViewerConversationId))
+    ? refused(await orchestratorRecipientRefusalAsync(recipientIds,
+      id => recipientLookup.canonicalConversationId(id as ViewerConversationId)))
     : null;
   const refusedRecipient = await recipientRefusalAsync();
   if (refusedRecipient) {

@@ -982,11 +982,11 @@ export async function bindStructuredDeliveryQueue(
   const coolingNativeHosts = new Set<string>();
   const queuelessNativeHosts = new Set<string>();
   const nativeRetries = new Map<string, RetryBackoff>();
-  const seatRecipient = (conversationId: string) => {
+  const seatRecipient = (conversationId: string, operationId?: string) => {
     const snapshot = registry.conversationDeliverySnapshot({ conversationId });
     const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
-      id => lookup.canonicalConversationId(id as ViewerConversationId));
+      id => lookup.canonicalConversationId(id as ViewerConversationId), operationId);
   };
   const authorizeAccountDispatch = (conversationId: string) => {
     const guard = startupRecipientGuards.get(conversationId);
@@ -1380,11 +1380,11 @@ export async function bindStructuredDeliveryQueue(
         if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
           throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
       },
-      seatRecipientAsync: async conversationId => {
+      seatRecipientAsync: async (conversationId, operationId) => {
         const snapshot = registry.conversationDeliverySnapshot({ conversationId });
         const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
         return seatRecipientVerdictAsync(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
-          id => lookup.canonicalConversationId(id as ViewerConversationId));
+          id => lookup.canonicalConversationId(id as ViewerConversationId), operationId);
       },
       seatRecipient,
       conversationRetired: conversationId => runtimeSwitchRetirementReason(conversationId, registry),

@@ -3781,7 +3781,7 @@ test("a root seat keeps instruction authorship when its project cannot be resolv
   expect(written.instructionLines[1]?.author.kind).not.toBe("gateway");
 });
 
-test("a revoked root seat retains its historical instruction authorship without a manager grant", async () => {
+test("a revoked root seat writes no instruction beside its successor", async () => {
   setSystemTime(new Date("2026-10-19T12:00:00.000Z"));
   const callerProject = "fixture-revoked-cross-project-writer";
   const targetProject = "fixture-revoked-cross-project-target";
@@ -3805,13 +3805,11 @@ test("a revoked root seat retains its historical instruction authorship without 
     instructionLines: [operatorLine], monitorPrompt: null, until: null, updatedAt: operatorLine.at, setBy: null,
   }]]);
   const { bindings } = tickSettingsBindings({ kind: "gateway", conversationId, callerProject: null, managerGrant: false, store });
-  await bindings.seat_tick_settings({ clientRequestId: "tick-revoked-cross-project-seat-note", project: targetProject, reason: "Historical seat note." });
-
-  const written = store.get(targetProject) as { reason: string; instructionLines: Array<{ text: string; at: string; author: { kind: string; conversationId: string | null; project: string | null; seatEpoch: number | null } }> };
-  expect(written.reason).toBe("Preserve operator wording.\nHistorical seat note.");
-  expect(written.instructionLines[0]).toEqual(operatorLine);
-  expect(written.instructionLines[1]?.author).toMatchObject({ kind: "manager", conversationId, project: callerProject, seatEpoch });
-  expect(written.instructionLines[1]?.author.kind).not.toBe("gateway");
+  const before = structuredClone(store.get(targetProject));
+  await expect(bindings.seat_tick_settings({ clientRequestId: "tick-revoked-cross-project-seat-note", project: targetProject, reason: "Historical seat note." }))
+    .rejects.toThrow(successor);
+  expect(store.get(targetProject)).toEqual(before);
+  expect(await bindings.seat_tick_settings({ project: targetProject })).toBeTruthy();
 });
 
 test("send_message reports acceptance as unsettled, and message_receipt answers what became of it", async () => {

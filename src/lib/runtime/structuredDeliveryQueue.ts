@@ -75,8 +75,8 @@ export interface StructuredDeliveryQueuePort {
   /** Only affirmative current-seat authority opts a conversation in. */
   coalescesConversation?(conversationId: string): boolean | undefined;
   bindDeliveryBatch?(batchId: string, operationIds: readonly string[], generationId: string): boolean | Promise<boolean>;
-  seatRecipient?(conversationId: string): SeatRecipientVerdict;
-  seatRecipientAsync?(conversationId: string): Promise<SeatRecipientVerdict>;
+  seatRecipient?(conversationId: string, operationId: string): SeatRecipientVerdict;
+  seatRecipientAsync?(conversationId: string, operationId: string): Promise<SeatRecipientVerdict>;
   /** Durable withdrawal of a pipeline attempt, including after replacement. */
   conversationRetired?(conversationId: string): string | null;
   /** Re-read the idle revision after claiming an automatic continuation. */
@@ -1979,7 +1979,7 @@ export class StructuredDeliveryQueue {
       /* The fence every message send passes before its first actuation, asked
          under the add's own operation id (#1131). */
       const settled = () => this.checking(lane, effect, "reading the durable delivery record", async () => {
-        const seat = effect.action === "add" ? await (this.port.seatRecipientAsync?.(effect.conversationId) ?? this.port.seatRecipient?.(effect.conversationId)) : undefined;
+        const seat = effect.action === "add" ? await (this.port.seatRecipientAsync?.(effect.conversationId, effect.operationId) ?? this.port.seatRecipient?.(effect.conversationId, effect.operationId)) : undefined;
         if (seat?.kind === "unknown") return { readable: false as const, reason: seat.reason };
         if (seat?.kind === "revoked") throw new StructuredSendRefusedError(seat.reason);
         const retired = await readEvidence(() => !!this.port.conversationRetired?.(effect.conversationId), "runtime switch retirement is unavailable");
@@ -2224,7 +2224,7 @@ export class StructuredDeliveryQueue {
       const authorize = () => {
         if (lane?.released || this.retirementExecutor.retired || this.port.handoffHeld?.()
           || this.resolveHost(first.effect.conversationId) !== first.host) throw new StructuredDispatchDeferredError("inbox hand-over deferred");
-        const seat = this.port.seatRecipient?.(first.effect.conversationId);
+        const seat = this.port.seatRecipient?.(first.effect.conversationId, first.effect.operationId);
         if (seat?.kind === "unknown") throw new StructuredDispatchDeferredError(seat.reason);
         if (seat?.kind === "revoked") throw new StructuredSendRefusedError(seat.reason);
         const retired = this.port.conversationRetired?.(first.effect.conversationId);
@@ -2316,7 +2316,7 @@ export class StructuredDeliveryQueue {
       }
       if (this.port.handoffHeld?.()) { blockRest("update-handoff"); this.noteWait(effect, "update-handoff"); return true; }
       const seat = !isControlEffect(effect) && !isReconfigureEffect(effect)
-        && !(effect.kind === "native-queue" && (effect.action === "delete" || effect.action === "reorder")) ? await (this.port.seatRecipientAsync?.(effect.conversationId) ?? this.port.seatRecipient?.(effect.conversationId)) : undefined;
+        && !(effect.kind === "native-queue" && (effect.action === "delete" || effect.action === "reorder")) ? await (this.port.seatRecipientAsync?.(effect.conversationId, effect.operationId) ?? this.port.seatRecipient?.(effect.conversationId, effect.operationId)) : undefined;
       if (seat?.kind === "unknown") {
         this.noteWait(effect, "evidence-unreadable", { wake: "retry", detail: seat.reason });
         blockRest("evidence-unreadable", "retry", seat.reason);
@@ -3025,7 +3025,7 @@ export class StructuredDeliveryQueue {
           || this.port.handoffHeld?.() || this.resolveHost(effect.conversationId) !== host)) {
           throw new StructuredDispatchDeferredError("native hand-over deferred");
         }
-        const seat = this.port.seatRecipient?.(effect.conversationId);
+        const seat = this.port.seatRecipient?.(effect.conversationId, effect.operationId);
         if (seat?.kind === "unknown") throw new StructuredDispatchDeferredError(seat.reason);
         if (seat?.kind === "revoked") throw new StructuredSendRefusedError(seat.reason);
         const retired = this.port.conversationRetired?.(effect.conversationId);
@@ -3818,7 +3818,7 @@ export class StructuredDeliveryQueue {
           ? "blocking attention must be answered before injecting context" : "stale-turn";
         throw new StructuredInjectError(reason, "refused");
       }
-      const seat = this.port.seatRecipient?.(effect.conversationId);
+      const seat = this.port.seatRecipient?.(effect.conversationId, effect.operationId);
       if (seat?.kind === "unknown") throw new StructuredDispatchDeferredError(seat.reason);
       if (seat?.kind === "revoked") throw new StructuredSendRefusedError(seat.reason);
       const retired = this.port.conversationRetired?.(effect.conversationId);

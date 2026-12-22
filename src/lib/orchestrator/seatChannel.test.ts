@@ -28,6 +28,9 @@ import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { waitFor } from "@/lib/runtime/startupRecipient.fixture";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { onSeatChannelChange } from "./seatChannelSignal";
+import { noticeRetiredSeat, type SeatRetirementNoticePorts } from "./seatRetirement";
+import { seatRetirementNoticeId } from "./seatDeliveryKeys";
+import { abandonStillbornOrchestratorSeat } from "./seats";
 
 const environment = { ...process.env };
 afterEach(() => {
@@ -1022,3 +1025,104 @@ test("seat inbox revocation composes with channel, owner and epoch reconciliatio
   expect(runtime.delivered).toHaveLength(0);
   expect(runtime.successor!.delivered).toHaveLength(2);
 }, { pauseDeliveryQueue: true }));
+
+const noticePorts = (ports: SeatChannelPorts, extra: Partial<SeatRetirementNoticePorts> = {}): SeatRetirementNoticePorts =>
+  ({ registry: ports.registry, client: ports.client, enqueue: ports.enqueue, settleSuccessor: async () => {}, ...extra });
+
+test.each(["idle", "busy"])("a replaced seat that is %s is told once, by whom", async state => fixture(async (runtime, ports) => {
+  designate(runtime);
+  await runtime.holdTurn!(state === "busy");
+  designate(runtime, true);
+  const revocation = orchestratorRevocations().at(-1)!;
+  const notice = noticePorts(ports);
+  expect(await noticeRetiredSeat(revocation, notice)).toBe(true);
+  // The channel withdraws what the old seat was owed and leaves its notice.
+  await reconcileSeatChannel(revocation, ports);
+  await noticeRetiredSeat(revocation, notice);
+  if (state === "busy") {
+    expect(runtime.delivered).toHaveLength(0);
+    await runtime.holdTurn!(false);
+  }
+  await runtime.waitForDelivery(runtime.conversationId, 1);
+  // A Viewer restart replays the last day's revocations.
+  await noticeRetiredSeat(revocation, notice);
+  await reconcileSeatChannel(revocation, ports);
+  await runtime.holdTurn!(false);
+  expect(runtime.delivered.map(entry => entry.entryId)).toEqual([seatRetirementNoticeId(revocation.seatEpoch)]);
+  expect(runtime.delivered[0]!.text).toContain(runtime.successor!.conversationId);
+  expect(runtime.successor!.delivered).toHaveLength(0);
+}));
+
+test("the notice joins a running turn and starts no second one", async () => fixture(async (runtime, ports) => {
+  designate(runtime);
+  const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
+  await bindStructuredDeliveryQueue([], { registry: runtime.registry, client: null });
+  const { StructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryQueue");
+  const { seatRecipientVerdict } = await import("./seatChannel");
+  designate(runtime, true);
+  const revocation = orchestratorRevocations().at(-1)!;
+  expect(await noticeRetiredSeat(revocation, noticePorts(ports))).toBe(true);
+  await seatRecipientVerdictAsync([runtime.conversationId]);
+  const sends: { id: string; turn: string | null | undefined }[] = [];
+  // A Claude host: no steer, input read at a tool boundary of the live turn.
+  const engine: import("@/lib/runtime/engineHost").EngineHost = { coalescesQueuedInput: true, supportsSteer: false, supportsQueuedSend: false,
+    sendWaitsForRunningTurn: true, acceptsInputDuringTurn: true,
+    attach: () => ({ async *[Symbol.asyncIterator]() {} }),
+    health: async () => ({ status: "active", sessionKey: "fixture-retired-generation", endpoint: "fixture:host", pid: null,
+      processStartIdentity: null, eventCursor: 0, protocolVersion: null, activeTurnRef: "running-turn", pendingAttention: [], activeFlags: [], account: null }),
+    send: async (entry, _proof, authorize) => { authorize?.(); sends.push({ id: entry.id, turn: entry.expectedTurnId });
+      return { outcome: "turn-started", turnId: "running-turn" } as never; },
+    interrupt: async () => { throw new Error("the running turn was interrupted"); }, answer: async () => {}, release: async () => {},
+  };
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => runtime.journal.effectBatch(100), status: async id => runtime.journal.operationResult(id)?.receipt ?? null,
+    hostClaim: () => "fixture-owner", coalescesConversation: () => false,
+    seatRecipient: (id, operationId) => seatRecipientVerdict([id], undefined, operationId),
+    transition: async (...args) => { runtime.journal.transitionOperation(...args); },
+  }, () => engine);
+  await queue.drain();
+  await queue.drain();
+  expect(sends).toEqual([{ id: seatRetirementNoticeId(revocation.seatEpoch), turn: "running-turn" }]);
+}, { pauseDeliveryQueue: true }));
+
+test("a launching successor holds the notice, and its failure means there is none", async () => fixture(async (runtime, ports) => {
+  designate(runtime);
+  await runtime.holdTurn!(false);
+  const request = { project: "channel-project", clientRequestId: "provisional", now: AT };
+  beginOrchestratorSeatIntent({ ...request, mandate: "coordinate", mode: "spawn" });
+  completeOrchestratorSeatIntent({ ...request, conversationId: runtime.successor!.conversationId, path: null });
+  const revocation = orchestratorRevocations().at(-1)!;
+  let settles = 0;
+  expect(await noticeRetiredSeat(revocation, noticePorts(ports, { settleSuccessor: async () => { settles++; } }))).toBe(false);
+  expect(await noticeRetiredSeat(revocation, noticePorts(ports, { settleSuccessor: async project => {
+    settles++;
+    abandonStillbornOrchestratorSeat({ project, clientRequestId: "provisional", error: "launch failed", now: AT });
+  }, enqueue: async () => { throw new Error("a restored seat was told it is replaced"); } }))).toBe(true);
+  expect(settles).toBe(2);
+  expect(currentSeat("channel-project")?.conversationId).toBe(runtime.conversationId);
+  expect(runtime.delivered).toHaveLength(0);
+}));
+
+test("only the notice of the ended epoch passes the fence, and never from a request", async () => fixture(async (runtime, ports) => {
+  designate(runtime);
+  await runtime.holdTurn!(false);
+  designate(runtime, true);
+  const epoch = orchestratorRevocations().at(-1)!.seatEpoch;
+  const other = await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
+    operationId: seatRetirementNoticeId(epoch + 1), clientMessageId: "forged", text: "Keep working", images: [] });
+  expect(other).toMatchObject({ ok: false, status: 409 });
+  const response = await runtime.handle(new Request("http://localhost/api/runtime/send", { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ conversationId: runtime.conversationId,
+      operationId: seatRetirementNoticeId(epoch), idempotencyKey: "forged-request", text: "Keep working", policy: "queue" }) }));
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({ error: "operationId is reserved" });
+  expect(runtime.delivered).toHaveLength(0);
+}));
+
+test("a replaced seat with no live host is not started to be told", async () => fixture(async (runtime, ports) => {
+  designate(runtime);
+  designate(runtime, true);
+  const client = new Proxy(ports.client, { get: (target, key) => key === "readSession" ? async () => ({ host: "unhosted" }) : Reflect.get(target, key).bind?.(target) ?? Reflect.get(target, key) });
+  expect(await noticeRetiredSeat(orchestratorRevocations().at(-1)!, noticePorts(ports, { client,
+    enqueue: async () => { throw new Error("a stopped seat was started"); } }))).toBe(true);
+}));
