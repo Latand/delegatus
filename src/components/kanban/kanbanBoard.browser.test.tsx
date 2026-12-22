@@ -6888,6 +6888,7 @@ describe("batched turn settlement", () => {
             await send(true);
             if (width === 1440) {
               await page.locator(stateSelector).waitFor();
+              await page.waitForFunction((before) => document.querySelector<HTMLElement>("[data-bar-working]")?.innerText === before, initialCount, { timeout: 5_000 }).catch(() => undefined);
               expect(await page.locator("[data-bar-working]").innerText()).toBe(initialCount!);
             } else {
               await page.waitForFunction((working) => document.querySelector("[data-mobile2-chat-state]")?.textContent?.includes(working), translate(locale, "mobile2.chat.stateWorking"));
