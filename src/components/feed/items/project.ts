@@ -330,7 +330,7 @@ export function projectRows<Row extends Source>(rows: readonly Row[], options: P
   }
   /* A running Codex script gives way to its operations as they arrive too. */
   const operations = [...live].some((key) => key?.startsWith("c:exec-"));
-  const kept = operations ? out.filter((item) => !(isScript(item) && item.state === "running")) : out;
+  const kept = operations ? out.filter((item) => !(isScript(item) && (item as CallItem).state === "running")) : out;
   return { items: settle(placeByStart(unwrapScripts(kept)), options.running), sources };
 }
 
