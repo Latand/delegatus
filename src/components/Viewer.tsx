@@ -1955,7 +1955,7 @@ function ViewerApp() {
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} projectAliases={projectAliases} />
+      <AttentionHost mobile={isMobile} />
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;

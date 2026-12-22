@@ -70,6 +70,10 @@ lane's landing (`:135`, `:171`).
 once `startEvent` has returned a non-null handle. Firing at request time would
 caption sounds that never play.
 
+One caption is the message itself: an agent's request for the operator's
+attention (`evenSilent`, `visibleMs` in `captions.ts`). It shows with sounds
+off, at volume 0, during a call and under an autoplay lock, and it stays 8 s.
+
 ## 2. Carrying the subject to the play
 
 The lane coalesces: one play can stand for `n` requests (`batch`). The caption
