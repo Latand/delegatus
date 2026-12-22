@@ -845,6 +845,37 @@ function isMessageEffect(effect: DeliveryEffect): effect is SendEffect | InjectE
   return effect.kind === "send" || effect.kind === "steer" || effect.kind === "inject";
 }
 
+/** The operator's own words, by the authorship recorded at admission. */
+function isOperatorSend(effect: DeliveryEffect): effect is SendEffect {
+  return effect.kind === "send" && effect.origin?.kind === "operator";
+}
+
+/**
+ * The order one recipient's messages are taken in: the operator's first, in the
+ * order they were sent, then everybody else's in theirs.
+ *
+ * `servedThrough` is set once an operator message went ahead of a waiting one.
+ * The operator messages up to it still go first; the oldest other message then
+ * goes before any the operator sent later, so a steady stream from the operator
+ * delays it by one round and never forever.
+ *
+ * Only plain sends trade places, among the slots they already hold. A spawned
+ * conversation's first prompt keeps its slot, and nothing passes it.
+ */
+export function orderByAuthor<T extends DeliveryEffect>(effects: readonly T[], movable: (effect: T) => boolean, servedThrough?: number): T[] {
+  const first = effects.findLastIndex(effect => effect.operationId.startsWith("spawn_message_")) + 1;
+  const slots = effects.flatMap((effect, index) => index >= first && effect.kind === "send" && movable(effect) ? [index] : []);
+  const operator = slots.map(index => effects[index]!).filter(isOperatorSend) as T[];
+  const others = slots.map(index => effects[index]!).filter(effect => !isOperatorSend(effect));
+  if (operator.length === 0 || others.length === 0) return [...effects];
+  const ahead = servedThrough === undefined ? operator : operator.filter(effect => effect.eventSeq <= servedThrough);
+  const later = operator.slice(ahead.length);
+  const taken = later.length > 0 ? [...ahead, others[0]!, ...later, ...others.slice(1)] : [...ahead, ...others];
+  const ordered = [...effects];
+  slots.forEach((slot, index) => { ordered[slot] = taken[index]!; });
+  return ordered;
+}
+
 function mayRetrySendTurn(effect: SendEffect, steerByInterrupt: boolean): boolean {
   return typeof effect.turnId !== "string"
     && ((effect.kind === "send" && effect.policy !== "steer-if-active") || steerByInterrupt);
@@ -989,6 +1020,9 @@ export class StructuredDeliveryQueue {
       without holding kill, interrupt, or answer. */
   private readonly compactingConversations = new Set<string>();
   private readonly lanes = new Map<string, DeliveryLane>();
+  /** Recipients whose operator went ahead of a waiting message: the last
+      operator message of that round. See {@link orderByAuthor}. */
+  private readonly operatorRounds = new Map<string, number>();
   /** When a pass last looked at each conversation with an open record. */
   private readonly lookedAt = new Map<string, number>();
   private readonly freshDrains = new Map<string, Promise<void>>();
@@ -1283,7 +1317,9 @@ export class StructuredDeliveryQueue {
     for (const id of freshConversationId === undefined && !this.generalReadFailed ? this.nativeExecutionRetries.keys() : []) {
       if (!nativeTargets.has(id)) this.nativeExecutionRetries.delete(id);
     }
-    const conversationIds = new Set([...grouped.keys(), ...targetPreparations.keys()]);
+    /* Conversations where the operator waits are started first. */
+    const operatorWaits = [...grouped].filter(([, waiting]) => waiting.some(isOperatorSend)).map(([id]) => id);
+    const conversationIds = new Set([...operatorWaits, ...grouped.keys(), ...targetPreparations.keys()]);
     if (safety) this.noteLostWakes(effects);
     const targets: Array<[string, Promise<boolean>]> = [];
     for (const conversationId of conversationIds) {
@@ -1397,6 +1433,15 @@ export class StructuredDeliveryQueue {
       );
     }
     if (failures.length > 0) this.retrySoon();
+  }
+
+  /** A message is being handed over: an operator one ahead of others opens a
+      round, and any other closes it. */
+  private noteAuthorRound(effect: SendEffect, effects: readonly DeliveryEffect[]): void {
+    if (!isOperatorSend(effect)) { this.operatorRounds.delete(effect.conversationId); return; }
+    if (this.operatorRounds.has(effect.conversationId)) return;
+    if (!effects.some(other => other.kind === "send" && !isOperatorSend(other))) return;
+    this.operatorRounds.set(effect.conversationId, Math.max(...effects.filter(isOperatorSend).map(other => other.eventSeq)));
   }
 
   /** False when the row is no valid boundary. */
@@ -2101,11 +2146,15 @@ export class StructuredDeliveryQueue {
             ...(effect.origin ? { origin: effect.origin } : {}),
           };
           return { entry, admittedAt: status?.admittedAt ?? status?.at ?? "", eventSeq: effect.eventSeq,
-            priority: effect.policy === "interrupt-active" && effect.origin?.kind === "operator" };
+            priority: isOperatorSend(effect) };
         }));
         return { coalescingIds, selectedIds: new Set(membership.members.map(member => member.entry.id)) };
       });
       effects = effects.filter(effect => !coalescingIds.has(effect.operationId) || selectedIds.has(effect.operationId));
+    }
+    if (conversationId) {
+      if (!effects.some(isOperatorSend)) this.operatorRounds.delete(conversationId);
+      effects = orderByAuthor(effects, effect => !canCoalesce(effect), this.operatorRounds.get(conversationId));
     }
     type Prepared = { member: InboxMember; effect: SendEffect; host: EngineHost; context: SendSettlementContext; generationId: string; assertCurrent: () => void };
     let pendingBatch: Prepared[] = [];
@@ -2125,7 +2174,7 @@ export class StructuredDeliveryQueue {
       const lastSelectedSeq = Math.max(...pending.map(p => p.member.eventSeq));
       const selectedOrdinaryBefore = pending.filter(p => !p.member.priority && p.member.eventSeq < lastSelectedSeq).length;
       const backlogOrdinaryBefore = [...coalescingBacklog.values()].filter(effect => effect.eventSeq < lastSelectedSeq
-        && !(effect.policy === "interrupt-active" && effect.origin?.kind === "operator")).length;
+        && !isOperatorSend(effect)).length;
       const composed = composeBatch(pending.map(p => p.member), Math.max(0, backlogOrdinaryBefore - selectedOrdinaryBefore));
       const selectedIds = new Set(composed.members.map(m => m.entry.id));
       const selected = pending.filter(p => selectedIds.has(p.effect.operationId));
@@ -2825,6 +2874,7 @@ export class StructuredDeliveryQueue {
         continue;
       }
       this.unansweredFences.delete(effect.operationId);
+      if (effect.kind === "send" && !canCoalesce(effect)) this.noteAuthorRound(effect, effects);
       this.noteWait(effect, shouldInterrupt ? "interrupting" : "dispatching", { lane, attempted: true, wake: "event" });
       if (effect.onlyIfIdle) {
         const claimed = await this.readStatus(effect.operationId);
@@ -2983,7 +3033,7 @@ export class StructuredDeliveryQueue {
         }
         pendingBatch.push({ effect, host, context: settlement, generationId: health.sessionKey, assertCurrent,
           member: { entry, admittedAt: durable?.admittedAt ?? durable?.at ?? "", eventSeq: effect.eventSeq,
-            priority: effect.policy === "interrupt-active" && effect.origin?.kind === "operator" } });
+            priority: isOperatorSend(effect) } });
         continue;
       }
       try {
