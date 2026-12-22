@@ -1,0 +1,441 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+
+import { translate, type Locale, type TFunction } from "@/lib/i18n";
+import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+
+import {
+  blockTitle, callDetail, callTitle, createItemsSession, markBlocks, noticeTitle, unknownTitle,
+  type Block, type CallItem, type ConversationItem, type ReadOptions, type Row,
+} from "./index";
+
+const words = (locale: Locale): TFunction => (key, params) => translate(locale, key, params);
+const en = words("en");
+const uk = words("uk");
+const clock = (second: number) => `2026-01-05T10:00:${String(second).padStart(2, "0")}.000Z`;
+const ms = (second: number) => Date.parse(clock(second));
+
+type Engine = "claude" | "codex";
+const session = (engine: Engine) => createItemsSession({ engine, fmt: engine, showSvc: false, lineFilter: "" });
+const read = (engine: Engine, records: object[], options: ReadOptions = { running: false }) =>
+  session(engine).read(records.map((record) => JSON.stringify(record)), 0, options).items;
+const calls = (items: ConversationItem[]) => items.filter((item): item is CallItem => item.kind === "call");
+
+/* ------------------------------------------------ records of each engine */
+
+let id = 0;
+const claude = {
+  person: (at: number, text: string) => ({ type: "user", timestamp: clock(at), uuid: `u-${++id}`, message: { role: "user", content: text } }),
+  part: (at: number, part: object) => ({ type: "assistant", timestamp: clock(at), uuid: `a-${++id}`, message: { id: `m-${id}`, role: "assistant", content: [part] } }),
+  text: (at: number, text: string) => claude.part(at, { type: "text", text }),
+  thought: (at: number, thinking: string) => claude.part(at, { type: "thinking", thinking, signature: "x" }),
+  call: (at: number, callId: string, name: string, input: object) => claude.part(at, { type: "tool_use", id: callId, name, input }),
+  result: (at: number, callId: string, content: unknown, extra: { is_error?: boolean } = {}, toolUseResult?: object) =>
+    ({ type: "user", timestamp: clock(at), uuid: `r-${++id}`, message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content, ...extra }] }, ...(toolUseResult ? { toolUseResult } : {}) }),
+};
+const codex = {
+  item: (at: number, end: number, item: object) => ({
+    type: "event_msg", timestamp: clock(end),
+    payload: { type: "item_completed", started_at_ms: ms(at), completed_at_ms: ms(end), item },
+  }),
+  person: (at: number, text: string) => codex.item(at, at, { type: "UserMessage", id: `u-${++id}`, content: [{ type: "text", text }] }),
+  text: (at: number, text: string) => codex.item(at, at, { type: "AgentMessage", id: `a-${++id}`, content: [{ type: "Text", text }] }),
+  thought: (at: number, text: string) => codex.item(at, at, { type: "Reasoning", id: `t-${++id}`, summary_text: [text], raw_content: [] }),
+  command: (at: number, end: number, callId: string, command: string, output: string, exit = 0) => codex.item(at, end, {
+    type: "CommandExecution", id: callId, command: ["/bin/bash", "-lc", command], cwd: "/work/shop", aggregated_output: output, exit_code: exit, status: exit ? "failed" : "completed",
+  }),
+  fn: (at: number, callId: string, name: string, args: object, namespace?: string) =>
+    ({ type: "response_item", timestamp: clock(at), payload: { type: "function_call", call_id: callId, name, arguments: JSON.stringify(args), ...(namespace ? { namespace } : {}) } }),
+  output: (at: number, callId: string, output: string) =>
+    ({ type: "response_item", timestamp: clock(at), payload: { type: "function_call_output", call_id: callId, output } }),
+  script: (at: number, callId: string) => ({ type: "response_item", timestamp: clock(at), payload: { type: "custom_tool_call", call_id: callId, name: "exec", input: "await eval(load('step'))(tools)" } }),
+  scriptOutput: (at: number, callId: string, output: string) => ({ type: "response_item", timestamp: clock(at), payload: { type: "custom_tool_call_output", call_id: callId, output } }),
+};
+
+/* One scene of an invented shop, recorded by each engine in its own way. */
+const scene: Record<Engine, object[]> = {
+  claude: [
+    claude.person(0, "Find out why orders get lost."),
+    claude.thought(1, "The bank call may come late.\nLook at the handler first."),
+    claude.call(2, "c-read", "Read", { file_path: "/work/shop/src/bank.ts", offset: 1, limit: 40 }),
+    claude.result(3, "c-read", "export function onCall() {}"),
+    claude.call(4, "c-search", "Grep", { pattern: "paidAt", path: "src" }),
+    claude.result(5, "c-search", "src/bank.ts:4"),
+    claude.text(6, "The handler writes nothing when the tab is closed."),
+    claude.call(7, "c-edit", "Edit", { file_path: "/work/shop/src/bank.ts", old_string: "return;", new_string: "save();" }),
+    claude.result(8, "c-edit", "ok"),
+    claude.call(9, "c-run", "Bash", { command: "bun test bank.test.ts" }),
+    claude.result(12, "c-run", "3 tests\nerror: expected 3 attempts, got 1", { is_error: true }),
+    claude.call(13, "c-web", "WebSearch", { query: "repeated bank calls" }),
+    claude.result(14, "c-web", "A guide"),
+    claude.call(15, "c-mcp", "mcp__catalog__find_item", { name: "rose" }),
+    claude.result(16, "c-mcp", "found"),
+    claude.call(17, "c-agent", "Agent", { description: "Check double charges", prompt: "Look at the cards", name: "reviewer" }),
+    claude.result(18, "c-agent", "started", {}, { agentId: "native-1" }),
+    claude.call(19, "c-viewer", "mcp__viewer__spawn_agent", { engine: "codex", prompt: "Check refunds" }),
+    claude.result(20, "c-viewer", JSON.stringify({ conversationId: "conversation_two" })),
+    claude.text(21, "Three attempts are needed."),
+  ],
+  codex: [
+    codex.person(0, "Find out why orders get lost."),
+    codex.thought(1, "The bank call may come late.\nLook at the handler first."),
+    codex.command(2, 3, "c-read", "sed -n '1,40p' /work/shop/src/bank.ts", "export function onCall() {}"),
+    codex.command(4, 5, "c-search", "rg -n paidAt src", "src/bank.ts:4"),
+    codex.text(6, "The handler writes nothing when the tab is closed."),
+    codex.item(7, 8, { type: "FileChange", id: "c-edit", status: "completed", changes: { "/work/shop/src/bank.ts": { type: "update", unified_diff: "@@ -1 +1 @@\n-return;\n+save();\n", move_path: null } } }),
+    codex.command(9, 12, "c-run", "bun test bank.test.ts", "3 tests\nerror: expected 3 attempts, got 1", 1),
+    codex.item(13, 14, { type: "Extension", id: "c-web", kind: "web.search", action: { type: "search" }, query: "repeated bank calls", results: [{ title: "A guide" }], status: "completed" }),
+    codex.item(15, 16, { type: "McpToolCall", id: "c-mcp", server: "catalog", tool: "find_item", arguments: { name: "rose" }, result: { content: [{ type: "text", text: "found" }] }, status: "completed" }),
+    codex.fn(17, "c-agent", "spawn_agent", { task_name: "reviewer", message: "Check double charges" }, "collaboration"),
+    codex.item(17, 17, { type: "SubAgentActivity", id: "c-agent", kind: "started", agent_thread_id: "native-1", agent_path: "/root/reviewer" }),
+    codex.output(18, "c-agent", "started"),
+    codex.item(19, 20, { type: "McpToolCall", id: "c-viewer", server: "viewer", tool: "spawn_agent", arguments: { engine: "codex", prompt: "Check refunds" }, result: { content: [{ type: "text", text: JSON.stringify({ conversationId: "conversation_two" }) }] }, status: "completed" }),
+    codex.text(21, "Three attempts are needed."),
+  ],
+};
+
+/** What a reader can see of an item: everything but its place in the file. */
+function seen(item: ConversationItem) {
+  const base = { kind: item.kind, at: item.at };
+  if (item.kind === "message") return { ...base, from: item.from, text: item.text };
+  if (item.kind === "answer" || item.kind === "thought") return { ...base, text: item.text };
+  if (item.kind !== "call") return base;
+  return {
+    ...base, id: item.id, en: callTitle(item, en), uk: callTitle(item, uk), facts: item.facts, state: item.state, durationMs: item.durationMs,
+    cause: item.cause, alone: item.alone, agents: item.agents, links: item.links.map((link) => link.id),
+  };
+}
+
+describe("one scene, two engines", () => {
+  test("the records of both engines give equal items", () => {
+    const [left, right] = [read("claude", scene.claude), read("codex", scene.codex)];
+    expect(right.map(seen)).toEqual(left.map(seen));
+    expect(left).toHaveLength(12);
+    /* The one difference: a Codex edit records no result, so nothing says what
+       it added to the context. */
+    const uncounted = (items: ConversationItem[]) => calls(items).filter((item) => !item.context).map((item) => item.id);
+    expect([uncounted(left), uncounted(right)]).toEqual([[], ["c-edit"]]);
+  });
+
+  test("every call says what it did, in both languages, how long it took and why it failed", () => {
+    const items = calls(read("codex", scene.codex));
+    expect(items.map((item) => callTitle(item, en))).toEqual([
+      "Read bank.ts, lines 1–40", "Search “paidAt” in src", "Edit bank.ts (+1 −1)", "Command bun test bank.test.ts",
+      "Web search “repeated bank calls”", "catalog: find item", "Start agent: Check double charges", "Creating agent: codex · Check refunds",
+    ]);
+    expect(items.map((item) => callTitle(item, uk)).slice(0, 5)).toEqual([
+      "Читання bank.ts, рядки 1–40", "Пошук «paidAt» у src", "Зміна bank.ts (+1 −1)", "Команда bun test bank.test.ts", "Пошук в інтернеті «repeated bank calls»",
+    ]);
+    const failed = items.find((item) => item.state === "failed")!;
+    expect(failed).toMatchObject({ id: "c-run", durationMs: 3_000, cause: "error: expected 3 attempts, got 1" });
+    expect(failed.context).toMatchObject({ estimated: true });
+  });
+
+  test("a thought keeps its lines and its place; one without readable text leaves nothing", () => {
+    for (const engine of ["claude", "codex"] as const) {
+      expect(read(engine, scene[engine])[1]).toMatchObject({ kind: "thought", at: ms(1), text: "The bank call may come late.\nLook at the handler first." });
+    }
+    expect(read("claude", [claude.thought(1, "")])).toEqual([]);
+    expect(read("codex", [
+      codex.item(1, 1, { type: "Reasoning", id: "t", summary_text: [], raw_content: [] }),
+      { type: "response_item", timestamp: clock(1), payload: { type: "reasoning", summary: [], encrypted_content: "opaque" } },
+    ])).toEqual([]);
+  });
+
+  test("input and output open on demand", () => {
+    for (const engine of ["claude", "codex"] as const) {
+      const lines = scene[engine].map((record) => JSON.stringify(record));
+      const items = calls(session(engine).read(lines, 0, { running: false }).items);
+      const detail = (callId: string) => {
+        const item = items.find((candidate) => candidate.id === callId)!;
+        return callDetail(item, lines[item.line!]);
+      };
+      expect(detail("c-run").input).toMatchObject({ kind: "command", text: "bun test bank.test.ts" });
+      expect(detail("c-run").output?.text).toContain("expected 3 attempts, got 1");
+      expect(detail("c-edit").input).toMatchObject({ kind: "changes", files: [{ added: 1, removed: 1 }] });
+      expect(detail("c-mcp")).toMatchObject({ input: { kind: "fields", fields: [{ name: "name", value: "rose" }] }, output: { text: "found" } });
+      expect(detail("c-web").input).toMatchObject({ kind: "fields" });
+    }
+  });
+
+  test("the live turn gives the items the transcript will give", () => {
+    const live = (engine: Engine, itemId: string, name: string, args: Record<string, unknown>, at: number): RuntimeLiveTurnItem =>
+      ({ itemId, text: "", phase: "awaiting-echo", startedAt: clock(at), completedAt: null, tool: { name, engine, status: "run", args } });
+    const turns: Record<Engine, RuntimeLiveTurnItem[]> = {
+      claude: [live("claude", "l-run", "Bash", { command: "bun test bank.test.ts" }, 31), live("claude", "l-read", "Read", { file_path: "src/bank.ts" }, 32),
+        live("claude", "l-viewer", "mcp__viewer__spawn_agent", { engine: "codex", prompt: "Check refunds" }, 33)],
+      codex: [live("codex", "l-run", "shell", { cmd: "/bin/bash -lc 'bun test bank.test.ts'", workdir: "/work/shop" }, 31), live("codex", "l-read", "shell", { cmd: "cat src/bank.ts" }, 32),
+        live("codex", "l-viewer", "mcp__viewer__spawn_agent", { engine: "codex", prompt: "Check refunds" }, 33)],
+    };
+    const [left, right] = (["claude", "codex"] as const).map((engine) => read(engine, scene[engine].slice(0, 1), { running: true, live: turns[engine] }).slice(1));
+    expect(right!.map(seen)).toEqual(left!.map(seen));
+    expect(calls(left!).map((item) => [callTitle(item, en), item.state])).toEqual([
+      ["Command bun test bank.test.ts", "running"], ["Read bank.ts", "running"], ["Creating agent: codex · Check refunds", "running"],
+    ]);
+    /* The record of a live row takes its place under the same key. */
+    const recorded = read("codex", [scene.codex[0]!, codex.command(31, 34, "l-run", "bun test bank.test.ts", "ok")], { running: true, live: turns.codex }).slice(1);
+    expect(recorded.map((item) => item.key)).toEqual(right!.map((item) => item.key));
+    expect(recorded[0]).toMatchObject({ state: "done", durationMs: 3_000 });
+  });
+});
+
+/* ------------------------------------------------------------------ folding */
+
+const shape = (rows: Row[]) => rows.map((row) => row.kind === "block" ? `${row.open ? "open" : "folded"} ${row.calls.map((call) => call.id).join("+")}` : row.item.kind);
+const blocksOf = (rows: Row[]) => rows.filter((row): row is Block => row.kind === "block");
+
+/** A turn that alternates a thought, calls, text and calls. */
+const turn: Record<Engine, object[][]> = {
+  claude: [
+    [claude.person(0, "Go")],
+    [claude.thought(1, "First, look.")],
+    [claude.call(2, "one", "Read", { file_path: "a.ts" }), claude.result(3, "one", "a")],
+    [claude.call(4, "two", "Bash", { command: "bun test" }), claude.result(5, "two", "ok")],
+    [claude.text(6, "Now the change.")],
+    [claude.call(7, "three", "Bash", { command: "bun run lint" }), claude.result(8, "three", "ok")],
+    [claude.text(9, "Done.")],
+  ],
+  codex: [
+    [codex.person(0, "Go")],
+    [codex.thought(1, "First, look.")],
+    [codex.command(2, 3, "one", "cat a.ts", "a")],
+    [codex.command(4, 5, "two", "bun test", "ok")],
+    [codex.text(6, "Now the change.")],
+    [codex.command(7, 8, "three", "bun run lint", "ok")],
+    [codex.text(9, "Done.")],
+  ],
+};
+
+describe("which calls are folded", () => {
+  test.each(["claude", "codex"] as const)("%s: the last block is open until something follows it", (engine) => {
+    const reader = session(engine);
+    const steps = turn[engine].map((_, index) => {
+      const lines = turn[engine].slice(0, index + 1).flat().map((record) => JSON.stringify(record));
+      return shape(markBlocks(reader.read(lines, 0, { running: true }).items, true));
+    });
+    expect(steps).toEqual([
+      ["message"],
+      ["message", "thought"],
+      ["message", "thought", "open one"],
+      ["message", "thought", "open one+two"],
+      ["message", "thought", "folded one+two", "answer"],
+      ["message", "thought", "folded one+two", "answer", "open three"],
+      ["message", "thought", "folded one+two", "answer", "folded three", "answer"],
+    ]);
+  });
+
+  test.each(["claude", "codex"] as const)("%s: the end of the turn folds the last block, and its name does not change", (engine) => {
+    const items = read(engine, turn[engine].slice(0, 6).flat(), { running: true });
+    const running = blocksOf(markBlocks(items, true));
+    const ended = blocksOf(markBlocks(items, false));
+    expect(running.map((block) => block.open)).toEqual([false, true]);
+    expect(ended.map((block) => block.open)).toEqual([false, false]);
+    expect(ended.map((block) => block.key)).toEqual(running.map((block) => block.key));
+  });
+
+  test("a call recorded after the words that followed it joins its folded block", () => {
+    const early = [codex.person(0, "Go"), codex.command(2, 3, "one", "cat a.ts", "a")];
+    const late = codex.command(4, 9, "slow", "bun test", "ok");
+    const before = blocksOf(markBlocks(read("codex", [...early, codex.text(6, "Meanwhile.")], { running: true }), true));
+    const rows = markBlocks(read("codex", [...early, codex.text(6, "Meanwhile."), late], { running: true }), true);
+    expect(shape(rows)).toEqual(["message", "folded one+slow", "answer"]);
+    expect(blocksOf(rows)[0]!.key).toBe(before[0]!.key);
+    /* First of its block, or with no block to join: still before the words. */
+    const first = [codex.person(0, "Go"), codex.command(4, 5, "one", "cat a.ts", "a"), codex.text(6, "Meanwhile.")];
+    expect(shape(markBlocks(read("codex", [...first, codex.command(3, 9, "slow", "bun test", "ok")], { running: true }), true)))
+      .toEqual(["message", "folded slow+one", "answer"]);
+    expect(shape(markBlocks(read("codex", [codex.person(0, "Go"), codex.text(6, "Meanwhile."), late], { running: true }), true)))
+      .toEqual(["message", "folded slow", "answer"]);
+  });
+
+  test("results out of order change no block", () => {
+    const start = [claude.person(0, "Go"), claude.call(1, "one", "Bash", { command: "a" }), claude.call(1, "two", "Bash", { command: "b" })];
+    const results = [claude.result(3, "one", "1"), claude.result(2, "two", "2")];
+    const orders = [results, [...results].reverse()].map((order) => markBlocks(read("claude", [...start, ...order, claude.text(4, "Done.")], { running: true }), true));
+    for (const rows of orders) expect(shape(rows)).toEqual(["message", "folded one+two", "answer"]);
+    expect(blocksOf(orders[0]!)[0]).toMatchObject({ durationMs: 2_000, running: 0, failed: 0 });
+  });
+
+  test("a call that still runs in a folded block is counted there", () => {
+    const rows = markBlocks(read("claude", [claude.call(1, "one", "Bash", { command: "a" }), claude.text(2, "Meanwhile.")], { running: true }), true);
+    expect(blocksOf(rows)[0]).toMatchObject({ open: false, running: 1 });
+  });
+
+  test("a started or messaged agent stands alone and is never in a block", () => {
+    for (const engine of ["claude", "codex"] as const) {
+      const rows = markBlocks(read(engine, scene[engine]), false);
+      const alone = rows.flatMap((row) => row.kind === "item" && row.item.kind === "call" ? [row.item] : []);
+      expect(alone.map((item) => item.id)).toEqual(["c-agent", "c-viewer"]);
+      expect(alone[0]!.agents).toEqual([{ conversationId: null, nativeId: "native-1", name: "reviewer", creates: true }]);
+      expect(alone[1]!.agents).toEqual([{ conversationId: "conversation_two", nativeId: null, name: "", creates: true }]);
+    }
+    const sent = read("claude", [claude.call(1, "to", "SendMessage", { to: "reviewer", summary: "One more check", message: "Look again" })], { running: true });
+    expect(sent).toMatchObject([{ kind: "call", alone: true, agents: [{ name: "reviewer", creates: false }] }]);
+  });
+
+  test("a folded block counts its steps and errors in the reader's language", () => {
+    const [first] = blocksOf(markBlocks(read("codex", turn.codex.flat()), false));
+    expect([blockTitle(first!, en), blockTitle(first!, uk)]).toEqual(["2 steps", "2 кроки"]);
+    const failed = blocksOf(markBlocks(read("codex", scene.codex), false))[1]!;
+    expect([blockTitle(failed, en), blockTitle(failed, uk)]).toEqual(["4 steps, 1 error", "4 кроки, 1 помилка"]);
+    const single = blocksOf(markBlocks(read("codex", turn.codex.flat()), false))[1]!;
+    expect(blockTitle(single, en)).toBe("Command bun run lint");
+  });
+});
+
+/* ------------------------------------------------- how calls and turns end */
+
+describe("how a call ends", () => {
+  test("an interruption cancels what ran; a lost result is not called running", () => {
+    const ran: Record<Engine, [object[], object]> = {
+      claude: [[claude.call(1, "one", "Bash", { command: "bun test" })], claude.person(2, "[Request interrupted by user]")],
+      codex: [[codex.fn(1, "one", "exec_command", { cmd: "bun test" })], { type: "event_msg", timestamp: clock(2), payload: { type: "turn_aborted", reason: "interrupted" } }],
+    };
+    for (const engine of ["claude", "codex"] as const) {
+      const [records, stop] = ran[engine];
+      expect(calls(read(engine, records, { running: true }))[0]!.state).toBe("running");
+      expect(calls(read(engine, records))[0]!.state).toBe("unknown");
+      const stopped = read(engine, [...records, stop]);
+      expect(stopped).toMatchObject([{ state: "cancelled" }, { kind: "notice", event: "interrupted" }]);
+      expect(noticeTitle(stopped[1] as never, uk)).toBe("Хід зупинено");
+    }
+  });
+
+  test("a refused call is cancelled, not failed", () => {
+    expect(calls(read("claude", [
+      claude.call(1, "one", "Bash", { command: "rm a" }),
+      claude.result(2, "one", "The user doesn't want to proceed with this tool use.", { is_error: true }),
+    ]))[0]!.state).toBe("cancelled");
+    expect(calls(read("codex", [
+      codex.item(1, 2, { type: "CommandExecution", id: "one", command: ["bash", "-lc", "rm a"], status: "declined" }),
+    ]))[0]!.state).toBe("cancelled");
+  });
+
+  test("a turn the provider refused says so", () => {
+    const failed = {
+      claude: read("claude", [{ type: "assistant", timestamp: clock(1), uuid: "e", isApiErrorMessage: true, error: "authentication_failed", message: { role: "assistant", content: [{ type: "text", text: "Please sign in" }] } }]),
+      codex: read("codex", [{ type: "event_msg", timestamp: clock(1), payload: { type: "task_complete", error: { message: "expired", codex_error_info: "unauthorized" } } }]),
+    };
+    for (const items of Object.values(failed)) expect(items).toMatchObject([{ kind: "notice", event: "turn-failed", failure: { reason: "auth" } }]);
+  });
+});
+
+describe("a Codex script", () => {
+  const child = (at: number, name: string) => codex.command(at, at + 1, `exec-${name}`, `bun run ${name}`, "ok");
+
+  test("gives its place to the operations it recorded", () => {
+    const items = read("codex", [codex.script(1, "s"), child(2, "a"), child(4, "b"), codex.scriptOutput(6, "s", "done")]);
+    expect(calls(items).map((item) => item.id)).toEqual(["exec-a", "exec-b"]);
+  });
+
+  test("stays when nothing was recorded, and when it failed by itself", () => {
+    expect(calls(read("codex", [codex.script(1, "s"), codex.scriptOutput(2, "s", "done")]))).toMatchObject([{ facts: { kind: "script" }, state: "done" }]);
+    const failed = calls(read("codex", [codex.script(1, "s"), child(2, "a"), codex.scriptOutput(6, "s", "Script failed\nTypeError: load is not a function")]));
+    expect(failed.map((item) => [item.id, item.state])).toEqual([["s", "failed"], ["exec-a", "done"]]);
+  });
+});
+
+describe("titles", () => {
+  const title = (command: string) => callTitle(calls(read("codex", [codex.command(1, 2, "one", command, "")]))[0]!, en);
+
+  test("a command that only reads or searches is named by what it reads", () => {
+    expect([
+      "cat src/a.ts src/b.ts", "nl -ba src/a.ts", "head -20 a.ts", "sed -n '5p' a.ts", "rg -g '*.ts' \"two words\" src/lib", "ls -la src", "rg --files",
+      "rg -n todo src | head -40",
+    ].map(title)).toEqual([
+      "Read a.ts and 1 more file", "Read a.ts", "Read a.ts, lines 1–20", "Read a.ts, lines 5–5", "Search “two words” in src/lib", "List files: src", "List files",
+      "Search “todo” in src",
+    ]);
+  });
+
+  test("anything a shell would do more with stays a command", () => {
+    for (const command of ["cat a.ts > b.ts", "cat $(ls)", "sed -i 's/a/b/' a.ts", "find . -name x -delete", "rg a | xargs rm", "cat a.ts && rm a.ts"]) {
+      expect(title(command)).toStartWith("Command ");
+    }
+  });
+
+  test("a long script is named by its first real step, without long paths", () => {
+    expect(title("set -euo pipefail\ncd /work/shop\nexport MODE=test\nbun test /work/shop/src/lib/bank.test.ts\necho done")).toBe("Command bun test bank.test.ts echo done");
+  });
+
+  test("Claude's own words for a command are used", () => {
+    const [item] = calls(read("claude", [claude.call(1, "one", "Bash", { command: "bun x y | z", description: "Run the checkout tests" })], { running: true }));
+    expect(callTitle(item!, uk)).toBe("Run the checkout tests");
+  });
+
+  test("a secret in a command never reaches a title", () => {
+    const value = ["sample", "value", "one"].join("-");
+    expect(title(`curl -H '${["Authorization", "Bearer"].join(": ")} ${value}' shop.example`)).not.toContain(value);
+  });
+
+  test("a Delegatus call is named without ids", () => {
+    const [item] = calls(read("claude", [claude.call(1, "one", "mcp__viewer__update_task", { taskId: "task-one", status: "done" }), claude.call(2, "two", "mcp__viewer__voice_tools", {})], { running: true }));
+    expect(callTitle(item!, en)).not.toContain("task-one");
+    expect(item!.links).toMatchObject([{ kind: "task", id: "task-one" }]);
+    expect(item!.alone).toBe(false);
+  });
+});
+
+/* ------------------------------------------------- nothing is lost */
+
+describe("records", () => {
+  test("an unknown record of either engine is a plain visible item", () => {
+    const unknown: Record<Engine, object[]> = {
+      claude: [{ type: "weather", timestamp: clock(1), degrees: 21 }, claude.part(2, { type: "hologram", value: "x" }), { type: "system", subtype: "novelty", timestamp: clock(3) }],
+      codex: [{ type: "weather", timestamp: clock(1), payload: { degrees: 21 } }, { type: "event_msg", timestamp: clock(2), payload: { type: "hologram", value: "x" } }, codex.item(3, 3, { type: "Novelty", id: "n" })],
+    };
+    for (const engine of ["claude", "codex"] as const) {
+      const items = read(engine, unknown[engine]);
+      expect(items.map((item) => item.kind)).toEqual(["unknown", "unknown", "unknown"]);
+      expect(items[0]).toMatchObject({ recordType: "weather" });
+      expect((items[0] as { body: string }).body).toContain("21");
+      expect(unknownTitle(items[0] as never, uk)).toBe("Невідомий запис: weather");
+    }
+    const tool = calls(read("claude", [claude.call(1, "one", "Teleport", { to: "x" })], { running: true }))[0]!;
+    expect(callTitle(tool, uk)).toBe("Невідомий інструмент: Teleport");
+  });
+
+  const root = path.join(import.meta.dir, "../../../..");
+  const kinds = (engine: Engine, file: string) => {
+    const lines = fs.readFileSync(path.join(root, file), "utf8").trimEnd().split("\n");
+    const reader = session(engine).read(lines, 0, { running: false });
+    return reader.items.map((item) => item.kind === "call" ? `call ${item.facts.kind}` : item.kind === "notice" ? `notice ${item.event}` : item.kind === "unknown" ? `unknown ${item.recordType}` : item.kind);
+  };
+
+  /* Every record kind the fixtures hold, item by item. */
+  test.each([
+    ["codex", "src/components/feed/fixtures/codex-item-completed-envelope.jsonl", ["call command", "call mcp", "answer", "message", "call other", "answer"]],
+    ["codex", "src/components/feed/fixtures/codex-thread-items-0.151.jsonl", [
+      "call edit", "call edit", "call command", "message", "notice system", "answer", "call other", "answer", "thought", "call mcp", "call other",
+      "call agent", "call agent", "call web", "call picture", "call background", "call picture", "notice review-started", "notice review-ended", "notice compacted",
+    ]],
+    ["codex", "src/components/feed/fixtures/codex-turn-chronology-0.151.jsonl", ["message", "answer", "call command", "call command", "answer", "card"]],
+    ["codex", "src/components/feed/__fixtures__/codex-orchestration.jsonl", ["call script", "call script", "call script", "call script", "call script"]],
+    ["codex", "src/lib/session/fixtures/codex-response-items-issue-626.jsonl", ["answer", "call script", "call plan", "answer", "unknown function_call", "call other"]],
+    ["claude", "src/components/feed/fixtures/claude-queued-mid-turn.jsonl", ["call command", "message", "notice system"]],
+  ] as const)("%s %s", (engine, file, expected) => {
+    expect(kinds(engine, file)).toEqual([...expected]);
+  });
+
+  test("a message and its pictures are one item", () => {
+    const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } };
+    const items = read("claude", [{ type: "user", timestamp: clock(1), uuid: "p", message: { role: "user", content: [picture, picture, { type: "text", text: "Compare these" }] } }]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: "message", from: "person", text: "Compare these", at: ms(1) });
+    expect((items[0] as { pictures: unknown[] }).pictures).toHaveLength(2);
+  });
+
+  test("an appended record leaves every earlier item as it was", () => {
+    for (const engine of ["claude", "codex"] as const) {
+      const lines = scene[engine].map((record) => JSON.stringify(record));
+      const reader = session(engine);
+      const before = reader.read(lines.slice(0, -1), 0, { running: true }).items;
+      const after = reader.read(lines, 0, { running: true }).items;
+      expect(after).toHaveLength(before.length + 1);
+      before.forEach((item, index) => expect(after[index]).toBe(item));
+      const rows = markBlocks(after, true);
+      markBlocks(after, true).forEach((row, index) => { if (row.kind === "block") expect(row).toBe(rows[index] as Block); });
+    }
+  });
+});

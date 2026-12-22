@@ -27,6 +27,9 @@ import { elapsedDurationMs, timestampMilliseconds } from "./duration";
 import { diffFromApplyPatch, diffFromCodexFileChange, normalizeEdit, type DiffModel, type FileDiff } from "./diff";
 import { feedCopy, taskText } from "./toolMeaning";
 import { createContextLedger, sumContextTokens, type ContextTokens } from "./contextTokens";
+import type { CallFacts } from "./items/call";
+import { claudeCall, isClaudeBookkeeping } from "./items/claude";
+import { codexCall, isCodexBookkeeping } from "./items/codex";
 import { familyOf, isToolSchemaLoader, summarizeTool, type ArgChip, type FeedEngine, type ToolFamily } from "./tools";
 
 /* Feed labels resolve against the active locale at build/render time; a locale
@@ -160,6 +163,14 @@ export type ToolEvent = {
   wakeup?: WakeupEventInfo;
   /** Structured Viewer MCP attribution recovered from engine-owned metadata. */
   mcp?: ViewerMcpCall;
+  /* The fields below exist only in a session read for conversation items
+     (`FeedSessionConfig.items`, docs/design/conversation-rewrite/README.md). */
+  /** What the call does, in the words both engines share. */
+  facts?: CallFacts;
+  /** The call was refused or stopped before it did its work. */
+  cancelled?: true;
+  /** The engine's own id of the agent this call started or heard from. */
+  agentId?: string;
 };
 
 /* Session ownership stays outside the serializable ToolEvent surface. The
@@ -284,13 +295,18 @@ export interface ReasoningMember {
     sign-in the operator can act on, or any other provider failure. */
 export type TurnErrorReason = "auth" | "other";
 
+/** A note's meaning where one exists; its text is the engine's own detail. */
+export type NoteEvent = "interrupted" | "retry" | "plan" | "review-started" | "review-ended";
+
 export type Item = (
   | { kind: "prose"; ts: unknown; text: string; engine: FeedEngine; sourceId?: string }
   | { kind: "user"; ts: unknown; text: string; selectedContext?: SelectedContextRef }
   | MandateItem
   | VoiceTurnItem
   | { kind: "svc"; text: string }
-  | { kind: "note"; text: string }
+  /* `event` and `ts` are set only for conversation items: what happened, so the
+     feed can say it in the reader's language. */
+  | { kind: "note"; text: string; event?: NoteEvent; ts?: unknown }
   /* The turn ended on a provider failure instead of an answer (#1846
      recurrence). Codex closes both with the same `task_complete` record, and
      the completion note dropped its `error`, so a first turn that never ran
@@ -299,7 +315,7 @@ export type Item = (
      Viewer-authored explanation the row shows, `code` is null unless the
      record's error code is one the Viewer recognizes by name, and `withheld`
      records that the failure carried a message the row did not print. */
-  | { kind: "turn-error"; ts: unknown; reason: TurnErrorReason; code: string | null; withheld: boolean }
+  | { kind: "turn-error"; ts: unknown; reason: TurnErrorReason; code: string | null; withheld: boolean; text?: string }
   | ToolEvent
   | CmdGroupItem
   | ReviewCardItem
@@ -307,7 +323,7 @@ export type Item = (
   | TranscriptRecordItem
   | Tmsg
   | { kind: "tnote"; text: string }
-  | { kind: "think"; text: string; sourceId?: string; availability?: "available" | "unavailable"; members?: ReasoningMember[] }
+  | { kind: "think"; text: string; ts?: unknown; sourceId?: string; availability?: "available" | "unavailable"; members?: ReasoningMember[] }
   /* `own`: a picture in the operator's own message rather than one an agent
      produced or looked at, drawn on the operator's side of the conversation. */
   | ({ kind: "image"; own?: true } & ImageSource)
@@ -366,6 +382,8 @@ export interface FeedEntry {
       the delivery ledger can say whose message (or batch part) it belongs to
       (`splitInboxBatchFeed`). */
   deliveryId?: string;
+  /** The transcript line that created the row. Set only for conversation items. */
+  src?: number;
 }
 
 export interface FeedSnapshot {
@@ -380,6 +398,9 @@ export interface FeedSessionConfig {
   showSvc: boolean;
   /** Lowercased needle; empty string disables filtering. */
   lineFilter: string;
+  /** Read for conversation items (`feed/items`): one row per call, no folded
+      groups, no unknown record hidden, thoughts with their own line breaks. */
+  items?: boolean;
 }
 
 export interface FeedSession {
@@ -1128,6 +1149,12 @@ function toolBucket(event: ToolEvent): string {
   return event.tool || event.family;
 }
 
+const NO_CHIPS: ArgChip[] = [];
+/** Claude Code's own record that the person stopped the turn. */
+const CLAUDE_INTERRUPTED_RE = /^\s*\[Request interrupted by user(?: for tool use)?\]\s*$/;
+/** A result that says the call was refused or stopped, in either engine. */
+const CALL_CANCELLED_RE = /^\s*(?:<tool_use_error>\s*)?(?:Cancelled:|The user doesn't want to |\[Request interrupted by user|aborted by user|execution interrupted\b)/i;
+
 /* Any tool event folds into a cmd-group (design doc §3.4: a run of ≥2
    consecutive tool events — Read/Bash/Edit/… alike — reads as one quiet
    ToolLine header). Diff-bodied edits and orchestration records fold too: the
@@ -1863,6 +1890,7 @@ function sameCodexTextAtTime(leftTs: unknown, leftText: unknown, rightTs: unknow
  */
 function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | null = null, partial = false): FeedSession {
   const { showSvc, lineFilter } = cfg;
+  const forItems = cfg.items === true;
   const normalize = <T,>(kind: string, input: unknown, compute: () => T): T => history ? history.normalize(kind, input, compute) : compute();
   const readCodexOutput = (input: unknown) => normalize("output", input, () => toolOutput(input));
   const readCodexUser = (input: unknown) => normalize("user", input, () => normalizeCodexUserContent(input));
@@ -2334,10 +2362,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const args = opts.args ?? {};
     const family = familyOf(opts.tool);
     const diff = opts.diff ?? (family === "edit" || family === "write" ? normalize("edit", [opts.tool, args], () => normalizeEdit(opts.tool, args)) : undefined);
-    const s = normalize("tool-summary", [opts.tool, args, opts.engine, diff], () => summarizeTool(opts.tool, args, opts.engine, diff));
+    /* Conversation items are titled from `facts`, so no line is composed here. */
+    const s = forItems ? { family: opts.tool === "write_stdin" || opts.tool === "wait" ? "shell" as const : family, icon: "tool" as const, summary: "", chips: NO_CHIPS }
+      : normalize("tool-summary", [opts.tool, args, opts.engine, diff], () => summarizeTool(opts.tool, args, opts.engine, diff));
     const body: ToolBody | undefined = diff && diff.files.length ? { type: "diff", files: diff.files, filesTruncated: diff.filesTruncated } : undefined;
     const command = opts.command !== undefined ? normalize("command", opts.command, () => redactSecrets(opts.command!).slice(0, COMMAND_MAX)) : undefined;
-    const summary = opts.summary !== undefined ? redactSecrets(opts.summary).replace(/\s+/g, " ").trim().slice(0, 160) : s.summary;
+    const summary = opts.summary !== undefined && !forItems ? redactSecrets(opts.summary).replace(/\s+/g, " ").trim().slice(0, 160) : s.summary;
     /* A bare poll carries no keystrokes: every `wait`, and a `write_stdin` whose
        `chars` payload is the deliberately empty string (issue #497 / #141). */
     const poll = opts.tool === "wait" || (opts.tool === "write_stdin" && !(typeof args.chars === "string" && args.chars.length > 0));
@@ -2374,6 +2404,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         args: boundedMcpRecord(opts.mcp.args),
         result: opts.mcp.result ? boundedMcpRecord(opts.mcp.result) : null,
       } } : {}),
+      ...(forItems ? { facts: (cfg.fmt === "codex" ? codexCall : claudeCall)(opts.tool, args, diff) } : {}),
     };
     return retainSessionOwner(event, session?.owner);
   };
@@ -2505,6 +2536,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const body = normalize("clean-output", output, () => cleanOutputText(output, true));
     const isErr = errFlag === true || (code !== undefined && code !== "0");
     const prev = callRec.event;
+    const cancelled = forItems && isErr && CALL_CANCELLED_RE.test(body);
     /* An empty codex wait/stdin chunk collapses to "waiting Ns" rather than an
        "ok" with a signal-free block (issue #141 §4). */
     const idleWait = !body && (prev.tool === "wait" || prev.tool === "write_stdin") && wallSeconds !== undefined;
@@ -2610,6 +2642,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       ...(session !== undefined ? { session } : {}),
       ...(wakeup ? { wakeup } : {}),
       ...(mcp ? { mcp } : {}),
+      ...(cancelled ? { cancelled: true as const } : {}),
     }, sessionOwner);
     callRec.event = event;
     const idx = entryIndex(callRec.seq);
@@ -2758,14 +2791,15 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       snapshot = null;
     }
   };
-  const addNote = (text: string) => {
-    push({ kind: "note", text });
+  const addNote = (text: string, event?: NoteEvent, ts?: unknown) => {
+    push({ kind: "note", text, ...(forItems ? { ...(event ? { event } : {}), ts } : {}) });
   };
   const addTurnError = (ts: unknown, failure: Omit<Extract<Item, { kind: "turn-error" }>, "kind" | "ts">) => {
     push({ kind: "turn-error", ts, ...failure });
   };
-  const addThink = (text: string, sourceId?: string) => {
+  const addThink = (text: string, sourceId?: string, ts?: unknown) => {
     const normalized = text.trim();
+    const at = forItems ? { ts } : {};
     if (sourceId) {
       const seq = reasoningSeqs.get(sourceId);
       const idx = seq === undefined ? -1 : entryIndex(seq);
@@ -2782,12 +2816,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         }
         return true;
       }
-      reasoningSeqs.set(sourceId, push({ kind: "think", text: normalized, sourceId,
+      reasoningSeqs.set(sourceId, push({ kind: "think", text: normalized, sourceId, ...at,
         availability: normalized ? "available" : "unavailable" }));
       return true;
     }
     if (!normalized) return false;
-    push({ kind: "think", text: normalized });
+    push({ kind: "think", text: normalized, ...at });
     return true;
   };
   const addRecord = (ts: unknown, recordType: string, value: unknown) => {
@@ -2811,7 +2845,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const codexThreadItemKind = (value: unknown): string => textPart(value).replace(/[_-]/g, "").toLowerCase();
   const codexThreadToolStatus = (item: Record<string, unknown>, lifecycle: string): ToolStatus => {
     const status = codexThreadItemKind(item.status);
-    if (["failed", "declined", "interrupted", "error", "errored"].includes(status)
+    if (["failed", "declined", "interrupted", "error", "errored"].includes(status) || (forItems && ["cancelled", "canceled"].includes(status))
       || item.error !== undefined && item.error !== null
       || item.failure !== undefined && item.failure !== null
       || item.success === false
@@ -2822,6 +2856,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     if (lifecycle === "itemcompleted") return "ok";
     return "run";
   };
+  /** A declined or stopped operation, which the status alone calls a failure. */
+  const codexCancelled = (item: Record<string, unknown>): { cancelled?: true } =>
+    forItems && ["declined", "interrupted", "cancelled", "canceled"].includes(codexThreadItemKind(item.status)) ? { cancelled: true } : {};
   const codexThreadStatusLabel = (status: ToolStatus): string => {
     if (status === "ok") return "ok";
     if (status === "err") return tr("render.error");
@@ -2939,6 +2976,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       statusLabel: codexThreadStatusLabel(status),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(opts.timing.endTs !== undefined ? { endTs: opts.timing.endTs } : {}),
+      ...codexCancelled(opts.item),
     });
   };
   const renderCodexThreadItem = (
@@ -2985,7 +3023,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       return true;
     }
     if (kind === "plan") {
-      addNote(textPart(item.text) || "Plan updated");
+      addNote(textPart(item.text) || "Plan updated", "plan", timing.ts);
       return true;
     }
     if (kind === "reasoning") {
@@ -3000,7 +3038,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         || envelopeText
         || textPart(item.text);
       const sourceId = textPart(item.id) || undefined;
-      const settled = addThink(text, sourceId);
+      const settled = addThink(text, sourceId, timing.ts);
       if (!settled) addSvc("reasoning");
       return true;
     }
@@ -3040,20 +3078,21 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         tool,
         args,
         summary: [namespace, tool, preview].filter(Boolean).join(" · "),
-        output: item.contentItems,
+        output: item.contentItems ?? (forItems ? item.content_items : undefined),
       });
       return true;
     }
     if (kind === "collabagenttoolcall") {
       const tool = textPart(item.tool) || "spawn_agent";
-      const args = { prompt: taskText(item.prompt), target: item.receiverThreadIds ?? item.receiver_thread_ids, model: item.model };
+      const args = { prompt: taskText(item.prompt), target: item.receiverThreadIds ?? item.receiver_thread_ids, model: item.model, ...(forItems ? { action: tool } : {}) };
       emitCodexThreadTool({ item, timing, lifecycle, tool: "spawn_agent", args,
         summary: [tool, taskText(item.prompt), textPart(item.status)].filter(Boolean).join(" · "),
         output: { status: item.status, agents: item.agentsStates ?? item.agents_states } });
       return true;
     }
     if (kind === "subagentactivity") {
-      const agent = textPart(item.agent_path) || textPart(item.agent_thread_id);
+      const thread = textPart(item.agent_thread_id) || (forItems ? textPart(item.agentThreadId) : "");
+      const agent = textPart(item.agent_path) || (forItems ? textPart(item.agentPath) : "") || thread;
       const activity = textPart(item.kind);
       const label = activity === "completed" ? feedCopy("completed", "завершено")
         : activity === "started" ? feedCopy("started", "запущено")
@@ -3066,11 +3105,14 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         upsertCodexThreadTool({ ...paired.event,
           summary: redactSecrets(`${baseSummary} · ${label}`).slice(0, 240),
           chips: [{ value: redactSecrets(agent).slice(0, 120) }],
+          ...(forItems && thread ? { agentId: thread } : {}),
           ...(["completed", "failed"].includes(activity) ? { status: activity === "failed" ? "err" as const : "ok" as const, statusLabel: label, endTs: timing.endTs ?? timing.ts } : {}),
         });
       } else if (agent) {
-        emitCodexThreadTool({ item, timing, lifecycle, tool: "subagent_activity", args: { agent_path: agent },
+        emitCodexThreadTool({ item, timing, lifecycle, tool: "subagent_activity", args: { agent_path: agent, ...(forItems ? { activity } : {}) },
           summary: `${feedCopy("Agent", "Агент")} · ${agent} · ${label}`, output: "" });
+        const heard = forItems && thread ? calls.get(id)?.event : undefined;
+        if (heard) upsertCodexThreadTool({ ...heard, agentId: thread });
         agentCalls.set(agent, id);
       }
       return true;
@@ -3090,7 +3132,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     if (kind === "sleep") {
       const durationMs = num(item.durationMs);
-      addNote(durationMs === undefined ? "Sleep" : `Sleep · ${durationMs} ms`);
+      if (forItems) emitCodexThreadTool({ item, timing, lifecycle, tool: "sleep" });
+      else addNote(durationMs === undefined ? "Sleep" : `Sleep · ${durationMs} ms`);
       return true;
     }
     if (kind === "imagegeneration") {
@@ -3119,7 +3162,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     if (kind === "enteredreviewmode" || kind === "exitedreviewmode") {
       const label = kind === "enteredreviewmode" ? "Entered review mode" : "Exited review mode";
-      addNote([label, textPart(item.review)].filter(Boolean).join(" · "));
+      if (forItems) addNote(textPart(item.review), kind === "enteredreviewmode" ? "review-started" : "review-ended", timing.ts);
+      else addNote([label, textPart(item.review)].filter(Boolean).join(" · "));
       return true;
     }
     if (kind === "contextcompaction") {
@@ -3155,6 +3199,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(timing.endTs !== undefined ? { endTs: timing.endTs } : {}),
+          ...codexCancelled(item),
         });
       }
       return true;
@@ -3169,16 +3214,21 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       diff: diffFromCodexFileChange(item.changes),
     });
     const status = codexThreadToolStatus(item, lifecycle);
+    const durationMs = forItems ? codexThreadDurationMs(item, timing) : undefined;
     upsertCodexThreadTool({
       ...base,
       status,
       statusLabel: codexThreadStatusLabel(status),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...codexCancelled(item),
+      ...(forItems && status === "err" ? { outputPreview: redactSecrets(codexCommandOutput(item)).slice(-OUTPUT_ERR_MAX) } : {}),
     });
     return true;
   };
   /* Inbound teammate traffic arrives as user text wrapped in <teammate-message>;
      idle_notification JSON bodies collapse to a thin service-style row. */
   const addUserText = (ts: unknown, text: string, isHarness = false, deliveredMessage?: { engineMessageId: string | null; ts: unknown; partIndex?: number }) => {
+    if (forItems && CLAUDE_INTERRUPTED_RE.test(text)) return addNote("", "interrupted", ts);
     if (isHarness) return void addSysMsg(text, tr("render.system"), deliveredMessage);
     const rest = text.replace(TMSG_RE, (_whole, _tag: string, attrs: string, body: string) => {
       const peer = tmsgAttr(attrs, "teammate_id") || tmsgAttr(attrs, "from") || tr("render.teammate");
@@ -3479,6 +3529,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
            record that closed it is the only evidence in the transcript. */
         const failure = codexTurnFailure(p);
         if (failure) return addTurnError(ts, failure);
+        if (forItems) return addSvc("task_complete");
         return addNote(tr("render.taskComplete") + (ts ? " · " + hhmm(ts) : ""));
       }
       if (p.type === "context_compacted") {
@@ -3515,6 +3566,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         const last = rec(rec(p.info).last_token_usage);
         const prompt = num(last.input_tokens);
         if (prompt !== undefined) ledger.codexUsage(prompt, num(last.output_tokens) ?? 0, num(rec(rec(p.info).total_token_usage).total_tokens));
+      }
+      if (forItems) {
+        if (p.type === "turn_aborted") return addNote("", "interrupted", ts);
+        if (p.type === "agent_reasoning" || p.type === "agent_reasoning_raw_content") return void addThink(textPart(p.text), undefined, ts);
+        if (isCodexBookkeeping(textPart(p.type))) return addSvc(textPart(p.type));
       }
       if (p.type === "view_image_tool_call") {
         addViewedImagePath(textPart(p.call_id), textPart(p.path));
@@ -3626,10 +3682,25 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
            that response's prompt growth is not the previous round's alone. */
         ledger.member(textPart(p.call_id) || textPart(p.id) || "hidden-" + curSrc, p.type === "web_search_call");
       }
+      /* Calls the engine ran itself: the record is the call and its outcome. */
+      if (forItems && (p.type === "local_shell_call" || p.type === "web_search_call" || p.type === "image_generation_call")) {
+        const action = rec(p.action);
+        const id = textPart(p.call_id) || textPart(p.id) || "plain-" + nextPushSeq() + "-" + String(ts ?? "");
+        const tool = p.type === "local_shell_call" ? "local_shell" : p.type === "image_generation_call" ? "imageGeneration"
+          : textPart(action.url) ? "WebFetch" : "WebSearch";
+        const command = Array.isArray(action.command) ? action.command.filter((part): part is string => typeof part === "string") : [];
+        const args = tool === "local_shell" ? { cmd: command.length === 3 && /^-[a-z]*c$/.test(command[1]!) ? command[2] : command.join(" "), cwd: action.working_directory }
+          : tool === "imageGeneration" ? { prompt: p.revised_prompt } : { query: action.query ?? action.pattern, url: action.url };
+        const event = newToolEvent({ ts, id, tool, args, engine: "codex", ...(tool === "local_shell" ? { command: textPart(args.cmd) } : {}) });
+        const settled = p.type !== "local_shell_call" || p.status === "completed";
+        return void registerCall(settled ? { ...event, status: p.status === "failed" ? "err" : "ok", statusLabel: "ok" } : event);
+      }
+      if (forItems && isCodexBookkeeping(textPart(p.type))) return addSvc(textPart(p.type));
       return addRecord(ts, textPart(p.type) || "item", p);
     }
     finalizePendingCodexUsers();
     if (obj.type === "session_meta") {
+      if (forItems) return addSvc("session_meta");
       return addNote([tr("render.codexSessionCreated"), textPart(p.model), textPart(p.cwd)].filter(Boolean).join(" · "));
     }
     if (obj.type === "compacted") {
@@ -3639,10 +3710,21 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     // Retain the diagnostic payload when shown; count hidden usage as service bookkeeping.
     if (obj.type === "token_usage_record" && !showSvc) return addSvc(textPart(obj.type));
+    if (forItems && isCodexBookkeeping(textPart(obj.type))) return addSvc(textPart(obj.type));
     if (obj.type === "turn_context" || obj.type === "world_state" || obj.type === "inter_agent_communication_metadata") {
       return addSvc(textPart(obj.type));
     }
     addRecord(ts, textPart(obj.type) || tr("render.record"), obj);
+  };
+  /** The agent a native `Agent` call started, as its result names it. */
+  const nameStartedAgent = (callId: string, agentId: string) => {
+    const call = calls.get(callId);
+    if (!call) return;
+    call.event = { ...call.event, agentId };
+    const idx = entryIndex(call.seq);
+    if (!hasEntry(idx) || entryAt(idx).item.kind !== "tool") return;
+    setEntry(idx, { ...entryAt(idx), item: call.event });
+    snapshot = null;
   };
   /* The call whose picture result the last record carried: Claude Code writes
      the picture's dimension note as an isMeta user record right after it. */
@@ -3705,12 +3787,14 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       };
       if (typeof content === "string") asDelivery(() => addUserText(ts, content, isHarness, deliveredMessage));
       else {
+        const startedAgent = forItems ? textPart(rec(obj.toolUseResult).agentId) : "";
         for (const part of arr(content)) {
           if (part.type === "text") asDelivery(() => addUserText(ts, textPart(part.text), isHarness, deliveredMessage));
           else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap, ownPictures));
           else if (part.type === "tool_result") {
             if (typeof part.content === "string") {
               addOutput(textPart(part.tool_use_id), part.content, part.is_error === true, undefined, ts);
+              if (startedAgent) nameStartedAgent(textPart(part.tool_use_id), startedAgent);
               continue;
             }
             /* #1498: a picture in the result — a Read of a raster — belongs to
@@ -3724,8 +3808,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
               : { text: inner.map((x) => textPart(x.text)).join(" ") };
             addOutput(textPart(part.tool_use_id), output.text, part.is_error === true, undefined, ts, output.blocks,
               output.rasters ?? pictures);
+            if (startedAgent) nameStartedAgent(textPart(part.tool_use_id), startedAgent);
             if (pictures) imageResultId = textPart(part.tool_use_id) || null;
-          }
+          } else if (forItems) addRecord(ts, textPart(part.type), part);
         }
       }
       return;
@@ -3742,14 +3827,22 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         ledger.claudeResponse(textPart(message.id) || textPart(obj.requestId) || null,
           measured ? (input ?? 0) + (read ?? 0) + (created ?? 0) : null, num(usage.output_tokens) ?? 0);
       }
+      if (forItems && obj.isApiErrorMessage === true) {
+        const text = arr(message.content).map((part) => textPart(part.text)).filter(Boolean).join("\n").trim();
+        const code = turnErrorCodeKey(textPart(obj.error));
+        return addTurnError(ts, { reason: AUTH_TURN_ERROR_CODES.has(code) ? "auth" : "other", code: code || null, withheld: false,
+          ...(text ? { text: redactTranscriptText(text).slice(0, OUTPUT_OK_MAX) } : {}) });
+      }
       for (const part of arr(message.content)) {
         if (counted && part.type === "tool_use" && textPart(part.id)) ledger.member(textPart(part.id));
         if (part.type === "text" && textPart(part.text).trim()) {
           addProse(ts, textPart(part.text), textPart(obj.id) || textPart(obj.uuid) || textPart(message.id) || undefined);
         }
-        else if (part.type === "thinking" && textPart(part.thinking).trim()) {
+        else if (forItems && part.type === "thinking") {
+          if (!addThink(textPart(part.thinking), undefined, ts)) addSvc("thinking");
+        } else if (part.type === "thinking" && textPart(part.thinking).trim()) {
           push({ kind: "think", text: textPart(part.thinking).replace(/\s+/g, " ").trim() });
-        } else if (part.type === "tool_use" && textPart(part.name) === "SendMessage") {
+        } else if (part.type === "tool_use" && textPart(part.name) === "SendMessage" && !forItems) {
           const input = rec(part.input);
           const message = input.message;
           if (typeof message === "string") {
@@ -3774,7 +3867,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           } else {
             addSvc(`SendMessage → ${String(input.to ?? "")} · ${textPart(rec(message).type) || tr("render.protocol")}`);
           }
-        } else if (part.type === "tool_use") {
+        } else if (part.type === "tool_use" || (forItems && part.type === "server_tool_use")) {
           const name = textPart(part.name) || "tool";
           const input = rec(part.input);
           const id = textPart(part.id) || "plain-" + nextPushSeq() + "-" + String(ts ?? "");
@@ -3798,7 +3891,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
               : undefined;
             registerCall(newToolEvent({ ts, id, tool: name, args: input, engine: "claude", command, lang, mcp }));
           }
-        }
+        } else if (forItems && calls.has(textPart(part.tool_use_id))) {
+          /* The result of a call the provider ran itself. */
+          const output = toolOutput(part.content);
+          addOutput(textPart(part.tool_use_id), output.text, Boolean(rec(part.content).error_code), undefined, ts, output.blocks, output.rasters);
+        } else if (forItems && part.type === "redacted_thinking") addSvc("redacted_thinking");
+        else if (forItems && part.type !== "text") addRecord(ts, textPart(part.type), part);
       }
       return;
     }
@@ -3806,6 +3904,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       if (!sidechain) ledger.contaminate();
       const meta = rec(obj.compactMetadata);
       return addCompact(ts, { trigger: textPart(meta.trigger) || undefined, preTokens: num(meta.preTokens) });
+    }
+    if (forItems && !isClaudeBookkeeping(obj)) {
+      if (obj.subtype === "api_error") return addNote([num(obj.retryAttempt), num(obj.maxRetries)].filter((n) => n !== undefined).join("/"), "retry", ts);
+      if (obj.type === "system" && textPart(obj.content).trim()) return addNote(redactTranscriptText(textPart(obj.content)).slice(0, RECORD_FIELD_MAX), undefined, ts);
+      const body = Object.fromEntries(Object.entries(obj).filter(([key]) => !["uuid", "parentUuid", "sessionId"].includes(key)));
+      return addRecord(ts, [textPart(obj.type), textPart(obj.subtype)].filter(Boolean).join(" · "), body);
     }
     addSvc(textPart(obj.type) || tr("render.record"));
   };
@@ -3960,7 +4064,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       }
       return;
     }
-    if (type === "abort") return void push({ kind: "note", text: tr("render.turnInterrupted") });
+    if (type === "abort") return addNote(tr("render.turnInterrupted"), "interrupted", ts);
     if (type === "session.model_change") {
       const label = [textPart(data.newModel), textPart(data.reasoningEffort)].filter(Boolean).join(" · ");
       return addSvc(label ? `model · ${label}` : "model_change");
@@ -4009,7 +4113,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       const text = textPart(data.output) || textPart(result.content) || textPart(result.detailedContent) || textPart(data.error);
       return addOutput(textPart(data.toolCallId), text, failed, undefined, ts);
     }
-    if (type === "abort") return void push({ kind: "note", text: tr("render.turnInterrupted") });
+    if (type === "abort") return addNote(tr("render.turnInterrupted"), "interrupted", ts);
     if (type === "session.quota_exhausted") {
       const message = redactTranscriptText(textPart(data.message)) || "Antigravity quota reached";
       const resetsAt = typeof data.resetsAt === "number" && Number.isFinite(data.resetsAt)
@@ -4468,7 +4572,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     let i = 0;
     while (i < visibleEntries.length) {
       const head = visibleEntries[i];
-      if (head.item.kind === "think" && head.item.sourceId) {
+      if (!forItems && head.item.kind === "think" && head.item.sourceId) {
         const members: ReasoningMember[] = [];
         let j = i;
         while (j < visibleEntries.length) {
@@ -4484,7 +4588,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         i = j;
         continue;
       }
-      if (!foldableTool(head.item)) {
+      if (forItems || !foldableTool(head.item)) {
         out.push({
           anchorKey: anchorKey(head, "row"),
           key: rowKey(head, "r"),
@@ -4492,6 +4596,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           ...(head.responseDurationMs !== undefined ? { responseDurationMs: head.responseDurationMs } : {}),
           ...(head.submissionDedup ? { submissionDedup: head.submissionDedup } : {}),
           ...(head.deliveryId && head.item.kind === "image" ? { deliveryId: head.deliveryId } : {}),
+          ...(forItems ? { src: head.bornSrc } : {}),
         });
         i += 1;
         continue;
