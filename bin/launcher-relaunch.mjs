@@ -319,7 +319,13 @@ export async function recoverPlannedService(plan, proven = unitRunsLauncher) {
   // A cgroup can name a terminal multiplexer or a terminal emulator just as
   // well: the unit is restarted only on proof that it runs this launcher.
   if (!proven(plan.unit, plan.root, intent.launcherPid)) throw new Error("The service is not proven to run this launcher; custody is retained");
-  const restart = spawnSync("systemctl", ["--user", "restart", plan.unit], { timeout: 30_000, stdio: "ignore" });
+  // A restart keeps the agents: name the launcher being stopped first.
+  const { withdrawRestartIntent, writeRestartIntent } = await import("./restart-intent.mjs");
+  const restartIntentPath = join(directory, name.replace(/^request/, "restart-intent"));
+  const restartIntent = writeRestartIntent(restartIntentPath, owner.launcher, "rollback-recovery", 90_000);
+  let restart;
+  try { restart = spawnSync("systemctl", ["--user", "restart", plan.unit], { timeout: 30_000, stdio: "ignore" }); }
+  finally { withdrawRestartIntent(restartIntentPath, restartIntent.requestId); }
   if (restart.status !== 0) throw new Error("Service recovery was refused; custody is retained");
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {

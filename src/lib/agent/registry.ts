@@ -202,6 +202,10 @@ export interface TmuxHostEvidence {
 }
 
 export interface StructuredHostColumns {
+  /** Stable launcher installation identity, retained around a launcher restart. */
+  installId?: string;
+  /** Detached transport helpers whose lifetime follows the native host. */
+  supportProcesses?: readonly ProcessIdentity[];
   viewerMcp?: ViewerMcpObservation;
   exitProcess?: ProcessIdentity;
   signalDomain?: AgentSignalDomain;
@@ -3382,6 +3386,8 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
   }
   return {
     kind: host.kind,
+    ...(typeof host.installId === "string" && /^[a-f0-9]{16}$/.test(host.installId) ? { installId: host.installId } : {}),
+    ...(host.supportProcesses?.length ? { supportProcesses: normalizeStructuredTerminationSurvivors(host.supportProcesses) } : {}),
     ...(host.viewerMcp !== undefined ? { viewerMcp: normalizeViewerMcpObservation(host.viewerMcp) } : {}),
     ...(host.exitProcess ? { exitProcess: host.exitProcess } : {}),
     ...(signalDomain ? { signalDomain } : {}),

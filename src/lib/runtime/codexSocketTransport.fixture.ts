@@ -112,6 +112,7 @@ process.env.HOME = process.env.HOST_EXIT_TEST_HOME ?? `/proc/${process.pid}/fd/$
 if (mode === "replacement-read") {
   const owner = JSON.parse(fs.readFileSync(path.join(root!, "owner.json"), "utf8"));
   const transport = await CodexSocketTransport.reconnect(owner);
+  if (JSON.stringify(transport.supportProcesses) !== JSON.stringify(owner.supportProcesses)) throw new Error("transport helpers changed during reconnect");
   const ended = new Promise(resolve => transport.once("exit", resolve));
   process.kill(owner.process.pid, "SIGKILL");
   await ended;
@@ -295,7 +296,10 @@ try {
   try {
     memory?.setExitProcess({ pid: transport.pid, startIdentity: transport.startIdentity, bootEpoch: transport.bootEpoch });
     if (mode === "replacement-launch") {
-      const owner = { endpoint: transport.endpoint, process: { pid: transport.pid, startIdentity: transport.startIdentity, bootEpoch: transport.bootEpoch } };
+      const owner = {
+        endpoint: transport.endpoint, process: { pid: transport.pid, startIdentity: transport.startIdentity, bootEpoch: transport.bootEpoch },
+        supportProcesses: transport.supportProcesses,
+      };
       fs.writeFileSync(path.join(root!, "owner.json"), JSON.stringify(owner));
       transport.disconnect();
       process.stdout.write(JSON.stringify(owner));
