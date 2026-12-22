@@ -261,7 +261,8 @@ test("a press that does not move opens the same settings and writes nothing; a s
   const root = await mount();
   await drag(root, []);
   expect(popover()).not.toBeNull();
-  expect(popover()!.querySelector("[data-seat-tick-enabled]")).not.toBeNull();
+  /* The same settings: the root list of sections, the wakes row among them. */
+  expect(popover()!.querySelector('[data-seat-tick-open="wakes"]')).not.toBeNull();
   expect(control().getAttribute("aria-expanded")).toBe("true");
   await drag(root, []);
   expect(popover()).toBeNull();
@@ -508,7 +509,7 @@ test("a value that is not a preset sits between the stops, says its exact number
   expect(thumb().getAttribute("data-seat-tick-thumb")).toBe("custom");
   expect(thumb().getAttribute("style")).toContain("dashed");
   expect(position()).toBe(2.77);
-  expect(control().getAttribute("aria-valuetext")).toBe("15 min, not a preset. every 15 min · last check 3m ago");
+  expect(control().getAttribute("aria-valuetext")).toBe("15 min, custom. every 15 min · last check 3m ago");
 
   for (const [minutes, word, low, high] of [[120, "2 h", 1.49, 1.51], [720, "12 h", 0.2, 0.99], [90, "90 min", 1.01, 1.99], [5, "5 min", 3, 3], [20160, "14 d", 0.2, 0.2]] as const) {
     row = { enabled: true, wakeIntervalMinutes: minutes, reason: "a release afternoon", until: null };

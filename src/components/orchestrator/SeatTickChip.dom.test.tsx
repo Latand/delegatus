@@ -18,8 +18,11 @@ import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswe
  *  - a refused save rolls the displayed values back to the record, shows the
  *    server's own text inline, keeps the field the operator has to correct,
  *    and re-reads the record once instead of retrying the write;
- *  - Escape and an outside pointer close the popover and hand focus back;
- *  - nothing outside `<details>` carries an id, a key or a path.
+ *  - the popover opens on a root list, one row per section with its value
+ *    and no control inside; each row opens that section's page with «← Back»;
+ *  - Escape steps back from a page and closes the root; an outside pointer
+ *    closes the popover; focus goes back to the chip;
+ *  - nothing outside the Details page carries an id, a key or a path.
  *
  * No claim here is about prompt text: the monitor note is the seat's own and
  * is read only on this surface.
@@ -269,18 +272,55 @@ async function open(root: Root): Promise<void> {
   expect(popover()).not.toBeNull();
 }
 
+/** Steps back to the root list when a section's page is shown. */
+async function toRoot(root: Root): Promise<void> {
+  const back = body().querySelector("[data-seat-tick-back]") as HTMLButtonElement | null;
+  if (!back) return;
+  flushSync(() => back.click());
+  await settle(root);
+}
+
+/** Opens a section's page from the root list, through its own row. */
+async function go(root: Root, page: string): Promise<void> {
+  await toRoot(root);
+  const row = body().querySelector(`[data-seat-tick-open="${page}"]`) as HTMLButtonElement | null;
+  expect(row).not.toBeNull();
+  flushSync(() => row!.click());
+  await settle(root);
+  expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-page")).toBe(page);
+}
+
+/** The text of the root list and of every page but `except`, visited in turn. */
+async function everyPageText(root: Root, except = "details"): Promise<string> {
+  await toRoot(root);
+  let text = popover()!.textContent ?? "";
+  const keys = [...body().querySelectorAll("[data-seat-tick-open]")].map((row) => row.getAttribute("data-seat-tick-open")!);
+  for (const key of keys) {
+    if (key === except) continue;
+    await go(root, key);
+    text += `\n${popover()!.textContent ?? ""}`;
+  }
+  await toRoot(root);
+  return text;
+}
+
+/** A root row's value. */
+const rowValue = (key: string) => body().querySelector(`[data-seat-tick-open="${key}"] [data-seat-tick-row-value]`)?.textContent ?? null;
+
 test("the closed chip is one face and one dot: the configured schedule, and the actual state beside it", async () => {
   getAnswer = configured();
   const { root } = await mount();
   expect(chip().getAttribute("data-seat-tick-chip")).toBe("healthy");
   expect(chip().textContent).toContain("30 min");
-  expect(chip().getAttribute("aria-valuetext")).toBe("30 min, not a preset. every 30 min · last check 3m ago");
+  expect(chip().getAttribute("aria-valuetext")).toBe("30 min, custom. every 30 min · last check 3m ago");
   expect(chip().querySelector("[data-seat-tick-dot]")?.getAttribute("data-seat-tick-dot")).toBe("ok");
   /* One line, and it carries both halves. */
   expect(chip().getAttribute("title")).toBe("Tick: every 30 min · last check 3m ago\nDrag to change how often the seat wakes · click for settings");
   expect(popover()).toBeNull();
 
   await open(root);
+  expect(rowValue("wakes")).toBe("every 30 min");
+  await go(root, "wakes");
   /* The form is bound to the STORED record, not to the defaults. */
   expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
   expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon");
@@ -288,7 +328,7 @@ test("the closed chip is one face and one dot: the configured schedule, and the 
   /* Nothing to save until something changes, so there is no Save to see;
      there IS something to restore, and it says what it restores. */
   expect(save()).toBeNull();
-  expect(restore()?.textContent).toBe("Restore tick defaults");
+  expect(restore()?.textContent).toBe("Reset schedule");
 });
 
 test("the status names the blocker once, with the last check beside the tick's own state", async () => {
@@ -307,30 +347,47 @@ test("the status names the blocker once, with the last check beside the tick's o
   const { root } = await mount();
   await open(root);
   expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-state")).toBe("blocked");
-  expect(summary()).toBe("Wakes every 60 min · last check 3m ago");
-  expect(detail()).toBe("Next wake held: unresolved wake since 2h ago (dispatch refused)");
+  expect(rowValue("status")).toBe("held");
+  await go(root, "status");
+  expect(summary()).toBe("Wakes: every 60 min · last check 3m ago");
+  expect(detail()).toBe("Held: unresolved wake since 2h ago (dispatch refused)");
   /* Once: the blocker is not a sentence, a row and a Blocker row as well. */
   expect(popover()!.textContent!.split("unresolved wake").length - 1).toBe(1);
   expect(popover()!.textContent).not.toContain("Blocker");
   expect(popover()!.textContent).not.toContain("Actually");
   expect(body().querySelector("[data-seat-tick-body] dl")).toBeNull();
-  /* The last delivery moved into Details. */
+  /* The last delivery is on the Details page, and nowhere else. */
+  expect(await everyPageText(root)).not.toContain("Last delivery");
+  await go(root, "details");
   const details = body().querySelector("[data-seat-tick-details]")!;
-  expect(details.querySelector("[data-seat-tick-last-delivery]")?.textContent).toBe("Last delivery: deferred, an attempt outstanding · 2h ago");
-  const outside = popover()!.cloneNode(true) as HTMLElement;
-  outside.querySelector("[data-seat-tick-details]")?.remove();
-  expect(outside.textContent).not.toContain("Last delivery");
+  expect(details.querySelector("[data-seat-tick-last-delivery]")?.textContent).toBe("Last delivery: deferred · 2h ago");
 });
 
-test("the status block comes first, before any setting, with the wakes line and the maintenance line", async () => {
+test("the root is a list, one row per section with its value on one line and no control inside; Status holds the wakes and maintenance lines", async () => {
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
-  const order = [...body().querySelectorAll("[data-seat-tick-status], [data-seat-tick-enabled], [data-seat-tick-maintenance]")].map((node) =>
-    node.hasAttribute("data-seat-tick-status") ? "status" : node.hasAttribute("data-seat-tick-enabled") ? "wakes" : "maintenance");
-  expect(order).toEqual(["status", "wakes", "maintenance"]);
+  const list = body().querySelector("[data-seat-tick-list]")!;
+  expect(list.tagName).toBe("NAV");
+  expect(list.getAttribute("aria-label")).toBe("Seat tick sections");
+  expect([...list.querySelectorAll("[data-seat-tick-open]")].map((row) => [row.getAttribute("data-seat-tick-open"), row.querySelector("[data-seat-tick-row-title]")?.textContent, row.querySelector("[data-seat-tick-row-value]")?.textContent]))
+    .toEqual([
+      ["status", "Status", "at next check"],
+      ["autonomy", "Full autonomy", "off"],
+      ["turbo", "Turbo", "off"],
+      ["wakes", "Wakes", "every 30 min"],
+      ["maintenance", "Maintenance", "off"],
+      ["autoRotate", "Auto-rotation", "off"],
+      ["details", "Details", ""],
+    ]);
+  expect(list.querySelector("[role=switch], input, select, textarea, a")).toBeNull();
+  /* Nothing changed, so the root shows no Save. */
+  expect(save()).toBeNull();
+  expect(popover()!.textContent).toContain("Seat tick · Viewer");
+  await go(root, "status");
+  expect(body().querySelector("[data-seat-tick-page-title]")?.textContent).toBe("Status");
   const status = body().querySelector("[data-seat-tick-status]")!;
-  expect(status.querySelector("[data-seat-tick-summary]")?.textContent).toBe("Wakes every 30 min · last check 3m ago");
+  expect(status.querySelector("[data-seat-tick-summary]")?.textContent).toBe("Wakes: every 30 min · last check 3m ago");
   expect(status.querySelector("[data-seat-tick-maintenance-summary]")?.textContent).toBe("Maintenance off");
 });
 
@@ -345,10 +402,13 @@ test("an enabled tick with no recent check renders as enabled AND stale, never a
   expect(chip().getAttribute("aria-valuetext")).toBe("every hour, the default. every 60 min · stale: last check 30m ago");
   expect(chip().querySelector("[data-seat-tick-dot]")?.getAttribute("data-seat-tick-dot")).toBe("warn");
   await open(root);
+  expect(rowValue("status")).toBe("stale");
+  await go(root, "wakes");
   expect(field<HTMLButtonElement>("[data-seat-tick-enabled]").getAttribute("aria-checked")).toBe("true");
-  expect(summary()).toBe("Wakes every 60 min · stale: last check 30m ago");
+  await go(root, "status");
+  expect(summary()).toBe("Wakes: every 60 min · stale: last check 30m ago");
   /* Stale is explained once, in the detail line. */
-  expect(detail()).toBe("Checks run every 5 min, so the tick itself may be down.");
+  expect(detail()).toBe("Checks run every 5 min — the tick may be down.");
 });
 
 test("a project the tick has never recorded says unknown rather than quiet", async () => {
@@ -357,13 +417,16 @@ test("a project the tick has never recorded says unknown rather than quiet", asy
   expect(chip().getAttribute("data-seat-tick-chip")).toBe("unknown");
   expect(chip().querySelector("[data-seat-tick-dot]")?.getAttribute("data-seat-tick-dot")).toBe("unknown");
   await open(root);
-  expect(summary()).toBe("Wakes every 60 min · state unknown");
-  expect(detail()).toBe("Actual state unknown: the tick has not recorded this project.");
+  expect(rowValue("status")).toBe("unknown");
+  await go(root, "status");
+  expect(summary()).toBe("Wakes: every 60 min · state unknown");
+  expect(detail()).toBe("State unknown: the tick has not recorded this project yet.");
 });
 
 test("a save displays what was sent and then adopts what the route read back", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   type(field<HTMLInputElement>("[data-seat-tick-interval]"), "30");
   type(field<HTMLTextAreaElement>("[data-seat-tick-reason]"), "a release afternoon");
   /* The record the route reads back is NOT what was sent: the module clamps,
@@ -378,7 +441,7 @@ test("a save displays what was sent and then adopts what the route read back", a
   expect(puts()).toHaveLength(1);
   expect(puts()[0]!.body).toEqual({ project: PROJECT, wakeIntervalMinutes: 30, reason: "a release afternoon" });
   expect(chip().textContent).toContain("30 min");
-  expect(chip().getAttribute("aria-valuetext")).toBe("30 min, not a preset. every 30 min · last check 3m ago");
+  expect(chip().getAttribute("aria-valuetext")).toBe("30 min, custom. every 30 min · last check 3m ago");
   expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon (recorded)");
   expect(save()).toBeNull();
   expect(body().querySelector("[data-seat-tick-error]")).toBeNull();
@@ -388,6 +451,7 @@ test("a refused save rolls the display back, shows the server's own text, keeps 
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   const before = chip().textContent;
   const readsBefore = gets().length;
 
@@ -400,9 +464,8 @@ test("a refused save rolls the display back, shows the server's own text, keeps 
   await settle(root);
 
   expect(puts()).toHaveLength(1);
-  /* Rolled back: the chip and the summary are the record again. */
+  /* Rolled back: the chip is the record again. */
   expect(chip().textContent).toBe(before);
-  expect(summary()).toContain("every 30 min");
   /* The module's words, verbatim, where the form is. */
   const error = body().querySelector("[data-seat-tick-error]");
   expect(error?.getAttribute("role")).toBe("alert");
@@ -412,12 +475,18 @@ test("a refused save rolls the display back, shows the server's own text, keeps 
   /* One re-read, and no second write. */
   expect(gets().length).toBe(readsBefore + 1);
   expect(puts()).toHaveLength(1);
+  /* The status is the record again; the root row keeps the unsaved draft. */
+  await toRoot(root);
+  expect(rowValue("wakes")).toBe("every 10000 h");
+  await go(root, "status");
+  expect(summary()).toContain("every 30 min");
 });
 
 test("a save whose reply is lost rolls back the same way and sends nothing more", async () => {
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   const readsBefore = gets().length;
   type(field<HTMLTextAreaElement>("[data-seat-tick-reason]"), "another reason");
   putAnswers = ["throw"];
@@ -425,8 +494,9 @@ test("a save whose reply is lost rolls back the same way and sends nothing more"
   await settle(root);
 
   expect(puts()).toHaveLength(1);
-  expect(summary()).toContain("every 30 min");
   expect(body().querySelector("[data-seat-tick-error]")?.textContent).toContain("no answer");
+  await go(root, "status");
+  expect(summary()).toContain("every 30 min");
   expect(gets().length).toBe(readsBefore + 1);
 });
 
@@ -434,6 +504,7 @@ test("Restore default sends the default with no reason, and only while there is 
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   putAnswers = [{ status: 200, body: record({ changed: true }) }];
   flushSync(() => restore()!.click());
   await settle(root);
@@ -443,22 +514,38 @@ test("Restore default sends the default with no reason, and only while there is 
   expect(restore()).toBeNull();
 });
 
-test("Escape and an outside pointer close the popover and hand focus back to the chip", async () => {
+test("Escape steps back from a page, then closes; an outside pointer closes; focus returns to the row, then the chip", async () => {
   const { root } = await mount();
   await open(root);
-  flushSync(() => {
+  const escape = () => flushSync(() => {
     dom.window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never);
   });
+  await go(root, "wakes");
+  /* Opening a page puts focus on its way back. */
+  expect(dom.document.activeElement?.hasAttribute("data-seat-tick-back")).toBe(true);
+  expect(body().querySelector("[data-seat-tick-back]")?.textContent).toBe("← Back");
+  expect(body().querySelector("[data-seat-tick-back]")?.getAttribute("aria-label")).toBe("Back to seat tick sections");
+  escape();
+  await settle(root, 2);
+  expect(popover()).not.toBeNull();
+  expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-page")).toBe("root");
+  expect(dom.document.activeElement?.getAttribute("data-seat-tick-open")).toBe("wakes");
+  escape();
   await settle(root, 2);
   expect(popover()).toBeNull();
   expect(dom.document.activeElement?.getAttribute("data-seat-tick-chip")).toBe("healthy");
 
+  /* Every opening starts at the root list. */
   await open(root);
+  expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-page")).toBe("root");
+  await go(root, "details");
   flushSync(() => {
     dom.window.dispatchEvent(new dom.Event("pointerdown", { bubbles: true }) as never);
   });
   await settle(root, 2);
   expect(popover()).toBeNull();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-page")).toBe("root");
 });
 
 test("a read that does not answer claims nothing about the tick, and neither does a 200 that is not the answer", async () => {
@@ -467,13 +554,14 @@ test("a read that does not answer claims nothing about the tick, and neither doe
   expect(chip().getAttribute("data-seat-tick-chip")).toBe("unknown");
   /* With no record there is no stop to drag from, so the title offers no drag
      and the cursor is the one a click gets. */
-  expect(chip().getAttribute("title")).toBe("Tick: could not be read");
+  expect(chip().getAttribute("title")).toBe("Tick: could not read");
   expect(chip().className).toContain("cursor-pointer");
   expect(chip().className).not.toContain("cursor-grab");
   await open(refused.root);
   /* No record, so no form bound to one and no facts asserted. */
   expect(body().querySelector("[data-seat-tick-details]")).toBeNull();
-  expect(summary()).toBe("Wakes could not be read");
+  expect(body().querySelector("[data-seat-tick-list]")).toBeNull();
+  expect(summary()).toBe("Wakes: could not read");
 
   /* The case that would otherwise crash the whole incumbent row: a readable
      200 carrying a body this client cannot read.
@@ -488,7 +576,7 @@ test("a read that does not answer claims nothing about the tick, and neither doe
   getFails = "malformed";
   await mount();
   expect(chip().getAttribute("data-seat-tick-chip")).toBe("unknown");
-  expect(chip().getAttribute("title")).toBe("Tick: could not be read");
+  expect(chip().getAttribute("title")).toBe("Tick: could not read");
   expect(chip().textContent).toContain("—");
 });
 
@@ -603,22 +691,26 @@ test("an unreadable store is reported in the section and quoted only inside Deta
   });
   const { root } = await mount();
   await open(root);
+  /* The root's Details row says a read failed, with a warning dot. */
+  expect(rowValue("details")).toBe("read error");
+  expect(body().querySelector('[data-seat-tick-open="details"] [data-seat-tick-dot]')?.getAttribute("data-seat-tick-dot")).toBe("warn");
 
-  /* The FACT that each store failed is in the section — criterion 2 requires
-     the section to say so. */
+  /* The FACT that each store failed is on the Status page — criterion 2
+     requires the panel to say so. */
+  await go(root, "status");
   const section = body().querySelector("[data-seat-tick-body]")!;
   expect(section.querySelector("[data-seat-tick-state-unreadable]")?.getAttribute("role")).toBe("status");
   expect(section.querySelector("[data-seat-tick-journal-unreadable]")?.getAttribute("role")).toBe("status");
-  expect(detail()).toBe("Actual state unknown: the tick's record could not be read.");
+  expect(detail()).toBe("State unknown: could not read the tick record.");
 
-  /* WHAT they said is behind the disclosure, with the rest of the raw record. */
+  /* WHAT they said is on the Details page, with the rest of the raw record. */
+  const outside = await everyPageText(root);
+  expect(outside).not.toContain(path);
+  expect(outside).not.toContain("EACCES");
+  await go(root, "details");
   const details = body().querySelector("[data-seat-tick-details]")!;
   expect(details.querySelector("[data-seat-tick-state-error]")?.textContent).toContain(path);
   expect(details.querySelector("[data-seat-tick-journal-error]")?.textContent).toContain(path);
-  const outside = popover()!.cloneNode(true) as HTMLElement;
-  outside.querySelector("[data-seat-tick-details]")?.remove();
-  expect(outside.textContent).not.toContain(path);
-  expect(outside.textContent).not.toContain("EACCES");
   expect(chip().getAttribute("title")).not.toContain(path);
 });
 
@@ -626,6 +718,7 @@ test("a non-finite interval is sent as typed, so the module refuses it instead o
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   /* `Number("1e400")` is Infinity, which `JSON.stringify` writes as `null` —
      and the module reads `null` as «restore the default». So the entry has to
      reach the wire AS TYPED.
@@ -642,13 +735,15 @@ test("a non-finite interval is sent as typed, so the module refuses it instead o
   const sent = puts().at(-1)!.body;
   expect(sent.wakeIntervalMinutes).toBe("1e400");
   expect(sent.wakeIntervalMinutes).not.toBeNull();
-  /* Rolled back to the record, with the module's own words. */
-  expect(summary()).toContain("every 30 min");
+  /* The module's own words. */
   expect(body().querySelector("[data-seat-tick-error]")?.textContent).toContain("must be a positive number of minutes");
 
   /* And the entry a number input cannot hold never becomes an interval at all. */
   type(input, "abc");
   expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("");
+  /* Rolled back to the record. */
+  await go(root, "status");
+  expect(summary()).toContain("every 30 min");
 });
 
 test("the popover leaves with its chip rather than clamping to the viewport edge", async () => {
@@ -680,15 +775,15 @@ test("nothing outside Details carries an id, a key or a path", async () => {
   });
   const { root } = await mount();
   await open(root);
+  /* The root and every page but Details, visited in turn. */
+  const outside = await everyPageText(root);
+  expect(outside).not.toContain("conversation_worker_sentinel");
+  expect(outside).not.toContain("monitor-ref");
+  expect(outside).not.toContain("/api/monitor/seat-tick");
+  /* The Details page is where the ids live, open as a page of its own. */
+  await go(root, "details");
   const details = body().querySelector("[data-seat-tick-details]")!;
-  /* Closed by default, and the whole disclosure is where the ids live. */
-  expect(details.hasAttribute("open")).toBe(false);
   expect(details.textContent).toContain("conversation_worker_sentinel");
-  const outside = popover()!.cloneNode(true) as HTMLElement;
-  outside.querySelector("[data-seat-tick-details]")?.remove();
-  expect(outside.textContent).not.toContain("conversation_worker_sentinel");
-  expect(outside.textContent).not.toContain("monitor-ref");
-  expect(outside.textContent).not.toContain("/api/monitor/seat-tick");
   expect(chip().getAttribute("title")).not.toContain("conversation_worker_sentinel");
 });
 
@@ -739,29 +834,33 @@ const endedRun = (overrides: Partial<NonNullable<MaintenanceBlock["lastRun"]>> =
   ...overrides,
 });
 
-test("maintenance: turned off, the group follows the wakes with the agent line, the clause and no interval", async () => {
+test("maintenance: turned off, its page holds the one hint with no agent line and no clause, and no interval", async () => {
   const { root } = await mount();
   await open(root);
+  expect(rowValue("maintenance")).toBe("off");
+  await go(root, "maintenance");
+  expect(body().querySelector("[data-seat-tick-page-title]")?.textContent).toBe("Board maintenance");
   const group = mGroup()!;
   expect(group.getAttribute("data-seat-tick-maintenance")).toBe("off");
-  expect(group.textContent).toContain("Board maintenance");
-  expect(mSummary()).toBe("Maintenance off");
   expect(mSwitch().getAttribute("aria-checked")).toBe("false");
-  /* What the switch starts, on which agent, and the clause about the wakes. */
-  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, medium) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
-  expect(group.textContent).toContain("starts from tick checks and pauses while wakes are off");
+  expect(mSwitch().closest("div")?.textContent).toBe("Enable");
+  /* What the switch starts, once; the agent it runs on is the picker below. */
+  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("Tidies tasks and closes stale lanes (over 14 days idle or already merged). Pauses while wakes are off.");
+  expect(group.textContent).not.toContain("tidies task statuses");
+  expect(group.textContent).not.toContain("At most once per interval");
   /* The interval belongs to a maintenance that is on. */
   expect(mInterval()).toBeNull();
   expect(save()).toBeNull();
-  expect(mRows()).toEqual({ last: "never", next: "none while maintenance is off" });
-  const order = [...body().querySelectorAll("[data-seat-tick-status], [data-seat-tick-maintenance], [data-seat-tick-details]")].map((node) => node.tagName);
-  expect(order).toEqual(["DIV", "DIV", "DETAILS"]);
+  expect(mRows()).toEqual({ last: "never", next: "off" });
+  await go(root, "status");
+  expect(mSummary()).toBe("Maintenance off");
 });
 
 test("maintenance: turning it on shows the interval, and the one Save sends only the maintenance change", async () => {
   pinMaintenanceClock();
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   press(mSwitch());
   expect(mInterval()!.value).toBe("3");
   type(mInterval()!, "6");
@@ -778,18 +877,25 @@ test("maintenance: turning it on shows the interval, and the one Save sends only
   expect(rolePuts()).toHaveLength(0);
   /* The form shows what the route read back, and the group moved to «on». */
   expect(mGroup()!.getAttribute("data-seat-tick-maintenance")).toBe("on");
-  expect(mSummary()).toMatch(/^Maintenance every 6 h · never run$/);
   expect(mInterval()!.value).toBe("6");
   expect(save()).toBeNull();
-  expect(mRows().next).toMatch(/^first run at the next check, about \d{2}:\d{2}$/);
+  expect(mRows().next).toMatch(/^first run ≈ \d{2}:\d{2}$/);
+  await go(root, "status");
+  expect(mSummary()).toMatch(/^Maintenance every 6 h · never run$/);
 });
 
 test("one Save carries the tick's fields and the maintenance fields in one request", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   type(field<HTMLInputElement>("[data-seat-tick-interval]"), "45");
   type(field<HTMLTextAreaElement>("[data-seat-tick-reason]"), "a release afternoon");
+  await go(root, "maintenance");
   press(mSwitch());
+  expect(body().querySelectorAll("[data-seat-tick-save]")).toHaveLength(1);
+  /* Back on the root list the two edited rows carry the unsaved mark, and only they. */
+  await toRoot(root);
+  expect([...body().querySelectorAll("[data-seat-tick-row-unsaved]")].map((mark) => mark.closest("[data-seat-tick-open]")!.getAttribute("data-seat-tick-open"))).toEqual(["wakes", "maintenance"]);
   expect(body().querySelectorAll("[data-seat-tick-save]")).toHaveLength(1);
   putAnswers = [{ status: 200, body: withMaintenance({ enabled: true }, configured({ changed: true })) }];
   press(save());
@@ -802,15 +908,18 @@ test("restoring the tick defaults leaves an unsaved maintenance draft alone", as
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   press(mSwitch());
   type(mInterval()!, "8");
   putAnswers = [{ status: 200, body: record({ changed: true }) }];
+  await go(root, "wakes");
   press(restore());
   await settle(root);
   expect(puts()).toHaveLength(1);
   expect(puts()[0]!.body).toEqual({ project: PROJECT, enabled: true, wakeIntervalMinutes: null, untilMinutes: null });
   /* The restore moved settings.updatedAt, as every write does; the maintenance
      fields still hold what was typed and still wait on the Save. */
+  await go(root, "maintenance");
   expect(mSwitch().getAttribute("aria-checked")).toBe("true");
   expect(mInterval()!.value).toBe("8");
   expect(save()).not.toBeNull();
@@ -820,6 +929,7 @@ test("maintenance: an empty interval is sent as null, the default, and a non-fin
   getAnswer = withMaintenance({ enabled: true, intervalHours: 12, waitingOn: "interval" });
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   expect(mInterval()!.value).toBe("12");
   type(mInterval()!, "");
   putAnswers = [{ status: 200, body: withMaintenance({ enabled: true, intervalHours: 3 }) }];
@@ -837,6 +947,7 @@ test("maintenance: an empty interval is sent as null, the default, and a non-fin
 test("a refusal shows beside the Save in the server's words, and keeps what was typed", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   press(mSwitch());
   type(mInterval()!, "5");
   putAnswers = [{ status: 400, body: { error: "maintenance.intervalHours must be between 1 and 168" } }];
@@ -860,10 +971,13 @@ test("maintenance: a run in progress is named with its start and its card", asyn
   });
   const { root } = await mount();
   await open(root);
+  expect(rowValue("maintenance")).toBe("running");
+  await go(root, "maintenance");
   expect(mGroup()!.getAttribute("data-seat-tick-maintenance")).toBe("running");
+  expect(mRows().next).toBe("after current run");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-card]")?.textContent).toBe("Run card");
+  await go(root, "status");
   expect(mSummary()).toMatch(/^Maintenance running since \d{2}:\d{2}$/);
-  expect(mRows().next).toBe("after the current run ends");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-card]")).not.toBeNull();
 });
 
 test("maintenance: a succeeded run shows its time and count, and N need you opens the run's card from the status and the group", async () => {
@@ -871,13 +985,17 @@ test("maintenance: a succeeded run shows its time and count, and N need you open
   getAnswer = withMaintenance({ enabled: true, waitingOn: "interval", lastRun: endedRun(), nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString() });
   const { root } = await mount();
   await open(root);
+  expect(rowValue("maintenance")).toBe("3 need you");
+  expect(body().querySelector('[data-seat-tick-open="maintenance"] [data-seat-tick-dot]')?.getAttribute("data-seat-tick-dot")).toBe("warn");
+  /* No id outside Details. */
+  expect(await everyPageText(root)).not.toContain("card-from-the-last-run");
+  await go(root, "maintenance");
+  expect(mRows().last).toMatch(/^\d{2}:\d{2} · 9 changed$/);
+  expect(mRows().next).toMatch(/^≈ \d{2}:\d{2}$/);
+  await go(root, "status");
   expect(mSummary()).toMatch(/^Maintenance every 3 h · done \d{2}:\d{2}$/);
-  expect(mRows().last).toMatch(/^Done \d{2}:\d{2} · 9 changed$/);
-  expect(mRows().next).toMatch(/^about \d{2}:\d{2}$/);
   const line = body().querySelector("[data-seat-tick-status]")!.textContent!;
   expect(line).toMatch(/9 changed.*3 need you.*next ≈ \d{2}:\d{2}/);
-  /* No id in the primary view. */
-  expect(popover()!.textContent).not.toContain("card-from-the-last-run");
 
   const navigated: Array<{ kind?: string; id?: string }> = [];
   const listener = (event: Event) => navigated.push((event as CustomEvent).detail);
@@ -893,6 +1011,7 @@ test("maintenance: a succeeded run shows its time and count, and N need you open
 
   /* The same link in the group, which then has no second «open the card». */
   await open(root);
+  await go(root, "maintenance");
   const inGroup = mGroup()!.querySelector("[data-seat-tick-maintenance-link=\"card\"]") as HTMLButtonElement;
   expect(inGroup.textContent).toBe("3 need you");
   expect(mGroup()!.querySelector("[data-seat-tick-maintenance-card]")).toBeNull();
@@ -913,10 +1032,13 @@ test("maintenance: a failed run is a warning with its reason by kind, no engine 
   });
   const { root } = await mount();
   await open(root);
-  expect(mRows().last).toMatch(/^Failed \d{2}:\d{2} · no Codex account is available for this project$/);
+  expect(rowValue("maintenance")).toBe("failed");
+  expect(await everyPageText(root)).not.toContain("/srv/engine");
+  await go(root, "status");
   expect(body().querySelector("[data-seat-tick-maintenance-summary] [data-seat-tick-dot]")?.getAttribute("data-seat-tick-dot")).toBe("warn");
-  expect(body().querySelector("[data-seat-tick-status]")!.textContent).toMatch(/failed \d{2}:\d{2}no Codex account is available for this project.*Accounts.*retry ≈ \d{2}:\d{2}/);
-  expect(popover()!.textContent).not.toContain("/srv/engine");
+  expect(body().querySelector("[data-seat-tick-status]")!.textContent).toMatch(/failed \d{2}:\d{2}no Codex account available.*Accounts.*retry ≈ \d{2}:\d{2}/);
+  await go(root, "maintenance");
+  expect(mRows().last).toMatch(/^Failed \d{2}:\d{2} · no Codex account available$/);
   expect(mGroup()!.querySelector("[data-seat-tick-maintenance-card]")).not.toBeNull();
 
   const asked: Array<{ engine?: string; accountId?: string }> = [];
@@ -940,6 +1062,7 @@ test("maintenance: a failed run is a warning with its reason by kind, no engine 
   });
   const again = await mount();
   await open(again.root);
+  await go(again.root, "status");
   expect(body().querySelector("[data-seat-tick-status-link=\"accounts\"]")).toBeNull();
 });
 
@@ -951,8 +1074,10 @@ test("maintenance: a no-account run on Claude names Claude and its Accounts link
   });
   const { root } = await mount();
   await open(root);
-  expect(mRows().last).toMatch(/^Failed \d{2}:\d{2} · no Claude account is available for this project$/);
+  await go(root, "maintenance");
+  expect(mRows().last).toMatch(/^Failed \d{2}:\d{2} · no Claude account available$/);
   expect(popover()!.textContent).not.toContain("no Codex account");
+  await go(root, "status");
   const asked: Array<{ engine?: string; accountId?: string }> = [];
   const listener = (event: Event) => asked.push((event as CustomEvent).detail);
   dom.window.addEventListener("llv:open-accounts", listener as never);
@@ -973,9 +1098,14 @@ test("maintenance: wakes off pauses it, and the panel says so in the status and 
   }));
   const { root } = await mount();
   await open(root);
+  /* Its row leads with the cards that need the operator; the pause is on the page. */
+  expect(rowValue("maintenance")).toBe("3 need you");
+  await go(root, "status");
   expect(mSummary()).toMatch(/^Maintenance every 3 h · done/);
-  expect(body().querySelector("[data-seat-tick-status]")!.textContent).toContain("paused while wakes are off");
-  expect(mRows().next).toBe("paused while wakes are off");
+  expect(body().querySelector("[data-seat-tick-status]")!.textContent).toContain("paused (wakes off)");
+  await go(root, "maintenance");
+  expect(mRows().next).toBe("paused (wakes off)");
+  await go(root, "status");
   expect(body().querySelector("[data-seat-tick-maintenance-summary] [data-seat-tick-dot]")?.getAttribute("data-seat-tick-dot")).toBe("muted");
 });
 
@@ -983,8 +1113,9 @@ test("maintenance: a held launch says why, and an unreadable run store warns whi
   getAnswer = withMaintenance({ enabled: true, waitingOn: "deployment", nextRunAt: new Date(Date.now() + 300_000).toISOString(), runsError: "store unreadable" });
   const { root } = await mount();
   await open(root);
-  expect(mRows().next).toBe("held while a deployment runs");
-  expect(body().querySelector("[data-seat-tick-maintenance-unreadable]")?.textContent).toContain("The setting still works");
+  await go(root, "maintenance");
+  expect(mRows().next).toBe("waiting for deployment");
+  expect(body().querySelector("[data-seat-tick-maintenance-unreadable]")?.textContent).toContain("the setting still works");
   expect(mSwitch().disabled).toBe(false);
   expect(mInterval()!.disabled).toBe(false);
 });
@@ -996,10 +1127,11 @@ test("maintenance: a held launch says why, and an unreadable run store warns whi
 test("the panel offers instructions for every wake even at the default cadence", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   const instruction = field<HTMLTextAreaElement>("[data-seat-tick-reason]");
   expect(instruction).not.toBeNull();
-  expect(instruction.closest("label")?.textContent).toContain("Instructions for every wake");
-  expect(instruction.closest("label")?.textContent).toContain("The agent receives these instructions on every wake");
+  expect(instruction.closest("label")?.textContent).toContain("Instructions");
+  expect(instruction.closest("label")?.textContent).toContain("Sent on every wake.");
   type(instruction, "Handle the inbox by priority.");
   press(save());
   await settle(root);
@@ -1009,6 +1141,7 @@ test("the panel offers instructions for every wake even at the default cadence",
 test("the interval is hidden while the wake switch is off, and Until appears only off the defaults", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   /* On the defaults: the interval, and nothing to expire or explain. */
   expect(body().querySelector("[data-seat-tick-interval]")).not.toBeNull();
   expect(body().querySelector("[data-seat-tick-until]")).toBeNull();
@@ -1029,16 +1162,18 @@ test("the interval is hidden while the wake switch is off, and Until appears onl
   expect(body().querySelector("[data-seat-tick-until]")).not.toBeNull();
   expect(body().querySelector("[data-seat-tick-reason]")).not.toBeNull();
   /* The same for maintenance. */
+  await go(root, "maintenance");
   expect(mInterval()).toBeNull();
 });
 
 test("the interval hint appears only when the typed value is below the check cadence", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   const hint = () => body().querySelector("[data-seat-tick-interval-hint]");
   expect(hint()).toBeNull();
   type(field<HTMLInputElement>("[data-seat-tick-interval]"), "2");
-  expect(hint()?.textContent).toBe("Checks run every 5 min, so a shorter interval means a wake at every check.");
+  expect(hint()?.textContent).toBe("Checks run every 5 min — shorter values wake on every check.");
   type(field<HTMLInputElement>("[data-seat-tick-interval]"), "30");
   expect(hint()).toBeNull();
 });
@@ -1048,17 +1183,29 @@ test("the interval hint appears only when the typed value is below the check cad
  * edits, offered from the launch catalogue and saved with the rest.
  */
 
-const engineSelect = () => pick<HTMLSelectElement>("[data-seat-tick-agent-engine]");
-const modelSelect = () => pick<HTMLSelectElement>("[data-seat-tick-agent-model]");
+/* Engine and model are radio groups with their marks; the effort stays a select. */
+const engineNow = () => pick<HTMLElement>("[data-seat-tick-agent-engine]").getAttribute("data-seat-tick-agent-engine");
+const modelNow = () => pick<HTMLElement>("[data-seat-tick-agent-model]").getAttribute("data-seat-tick-agent-model");
+const engineOptions = () => [...body().querySelectorAll("[data-seat-tick-agent-engine-option]")].map((option) => option.getAttribute("data-seat-tick-agent-engine-option"));
+const modelOptions = () => [...body().querySelectorAll("[data-seat-tick-agent-model-option]")].map((option) => option.getAttribute("data-seat-tick-agent-model-option"));
+const chooseEngine = (engine: string) => press(pick<HTMLButtonElement>(`[data-seat-tick-agent-engine-option="${engine}"]`));
+const chooseModel = (model: string) => press(pick<HTMLButtonElement>(`[data-seat-tick-agent-model-option="${model}"]`));
 const effortSelect = () => pick<HTMLSelectElement>("[data-seat-tick-agent-effort]");
 const optionsOf = (select: HTMLSelectElement) => [...select.querySelectorAll("option")].map((option) => option.getAttribute("value"));
+const ABOUT = "Tidies tasks and closes stale lanes (over 14 days idle or already merged). Pauses while wakes are off.";
 
 test("the agent picker shows the stored runtime and offers only the launch catalogue", async () => {
   const { root } = await mount();
   await open(root);
-  expect([engineSelect().value, modelSelect().value, effortSelect().value]).toEqual(["codex", "gpt-6.1-sol", "medium"]);
-  expect(optionsOf(engineSelect())).toEqual(["claude", "codex"]);
-  expect(optionsOf(modelSelect())).toEqual(["gpt-6.1-sol", "gpt-6-luna"]);
+  await go(root, "maintenance");
+  expect([engineNow(), modelNow(), effortSelect().value]).toEqual(["codex", "gpt-6.1-sol", "medium"]);
+  expect(engineOptions()).toEqual(["claude", "codex"]);
+  expect(modelOptions()).toEqual(["gpt-6.1-sol", "gpt-6-luna"]);
+  /* Each engine carries its mark and each model its glyph; the current one is checked. */
+  for (const option of body().querySelectorAll("[data-seat-tick-agent-engine-option]")) expect(option.querySelector("[data-engine-mark]")).not.toBeNull();
+  for (const option of body().querySelectorAll("[data-seat-tick-agent-model-option]")) expect(option.querySelector("[data-glyph], [data-engine-mark]")).not.toBeNull();
+  expect(pick<HTMLElement>('[data-seat-tick-agent-model-option="gpt-6.1-sol"]').getAttribute("aria-checked")).toBe("true");
+  expect(pick<HTMLElement>('[data-seat-tick-agent-model-option="gpt-6-luna"]').getAttribute("aria-checked")).toBe("false");
   expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
   expect(save()).toBeNull();
 });
@@ -1066,11 +1213,12 @@ test("the agent picker shows the stored runtime and offers only the launch catal
 test("choosing a model and an effort writes the maintainer row once, with the revision, and nothing to the tick", async () => {
   const { root } = await mount();
   await open(root);
-  choose(modelSelect(), "gpt-6-luna");
+  await go(root, "maintenance");
+  chooseModel("gpt-6-luna");
   /* The ladder follows the model: Luna has no `ultra`. */
   expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max"]);
   choose(effortSelect(), "high");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6-Luna, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe(ABOUT);
   press(save());
   await settle(root);
 
@@ -1081,7 +1229,7 @@ test("choosing a model and an effort writes the maintainer row once, with the re
     overrides: { maintainer: { config: { engine: "codex", model: "gpt-6-luna", effort: "high" } } },
   });
   /* Saved: the picker shows the record and the Save is gone. */
-  expect([modelSelect().value, effortSelect().value]).toEqual(["gpt-6-luna", "high"]);
+  expect([modelNow(), effortSelect().value]).toEqual(["gpt-6-luna", "high"]);
   expect(save()).toBeNull();
 });
 
@@ -1089,11 +1237,12 @@ test("an effort the new model lacks lands on the nearest tier it has, and an eng
   maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "ultra" };
   const { root } = await mount();
   await open(root);
-  choose(modelSelect(), "gpt-6-luna");
+  await go(root, "maintenance");
+  chooseModel("gpt-6-luna");
   expect(effortSelect().value).toBe("max");
-  choose(engineSelect(), "claude");
-  expect(optionsOf(modelSelect())).toEqual(["opus", "claude-sonnet-5-5"]);
-  expect(optionsOf(modelSelect())).toContain(modelSelect().value);
+  chooseEngine("claude");
+  expect(modelOptions()).toEqual(["opus", "claude-sonnet-5-5"]);
+  expect(modelOptions()).toContain(modelNow());
   expect(optionsOf(effortSelect())).toContain(effortSelect().value);
   press(save());
   await settle(root);
@@ -1114,7 +1263,10 @@ for (const locale of ["en", "uk"] as const) {
       extraChoices = [ANTIGRAVITY_CHOICE];
       const { root } = await mount();
       await open(root);
-      choose(engineSelect(), "antigravity");
+    await go(root, "maintenance");
+      await go(root, "maintenance");
+  await go(root, "maintenance");
+      chooseEngine("antigravity");
       press(save());
       await settle(root);
       expect(rolePuts()).toHaveLength(0);
@@ -1128,7 +1280,7 @@ for (const locale of ["en", "uk"] as const) {
       await settle(root);
       expect(rolePuts()).toHaveLength(0);
       expect(agyDialog()).toBeNull();
-      expect(engineSelect().value).toBe("codex");
+      expect(engineNow()).toBe("codex");
       expect(save()).toBeNull();
       expect(maintainerConfig.engine).toBe("codex");
     } finally { setLocale("en"); }
@@ -1139,7 +1291,8 @@ test("confirming the move sends exactly one write, naming the maintainer row", a
   extraChoices = [ANTIGRAVITY_CHOICE];
   const { root } = await mount();
   await open(root);
-  choose(engineSelect(), "antigravity");
+  await go(root, "maintenance");
+  chooseEngine("antigravity");
   press(save());
   await settle(root);
   expect(rolePuts()).toHaveLength(0);
@@ -1152,14 +1305,75 @@ test("confirming the move sends exactly one write, naming the maintainer row", a
     confirmAntigravity: ["maintainer"],
   });
   expect(agyDialog()).toBeNull();
-  expect(engineSelect().value).toBe("antigravity");
+  expect(engineNow()).toBe("antigravity");
+});
+
+test("a Save pressed on the root list with an Antigravity move pending opens Maintenance, where the question is", async () => {
+  extraChoices = [ANTIGRAVITY_CHOICE];
+  const { root } = await mount();
+  await open(root);
+  await go(root, "maintenance");
+  chooseEngine("antigravity");
+  await toRoot(root);
+  press(save());
+  await settle(root);
+  expect(rolePuts()).toHaveLength(0);
+  expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-page")).toBe("maintenance");
+  expect(agyDialog()).not.toBeNull();
+});
+
+test("a draft survives leaving its page: the one Save shows on every page and the root marks only the edited row", async () => {
+  const { root } = await mount();
+  await open(root);
+  await go(root, "wakes");
+  type(field<HTMLInputElement>("[data-seat-tick-interval]"), "45");
+  type(field<HTMLTextAreaElement>("[data-seat-tick-reason]"), "a release afternoon");
+  await toRoot(root);
+  const pages = [...body().querySelectorAll("[data-seat-tick-open]")].map((row) => row.getAttribute("data-seat-tick-open")!);
+  expect(pages.length).toBeGreaterThan(5);
+  for (const page of pages) {
+    await go(root, page);
+    expect(body().querySelectorAll("[data-seat-tick-save]")).toHaveLength(1);
+  }
+  await toRoot(root);
+  expect(body().querySelectorAll("[data-seat-tick-save]")).toHaveLength(1);
+  const marked = [...body().querySelectorAll("[data-seat-tick-row-unsaved]")].map((mark) => mark.closest("[data-seat-tick-open]")!.getAttribute("data-seat-tick-open"));
+  expect(marked).toEqual(["wakes"]);
+  expect(body().querySelector('[data-seat-tick-open="wakes"] [data-seat-tick-row-value]')?.textContent).toContain("45 min");
+  await go(root, "wakes");
+  expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("45");
+  expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon");
+  putAnswers = [{ status: 200, body: configured({ changed: true }) }];
+  await toRoot(root);
+  press(save());
+  await settle(root);
+  expect(puts()).toHaveLength(1);
+  expect(body().querySelectorAll("[data-seat-tick-row-unsaved]")).toHaveLength(0);
+});
+
+test("the instructions field fits a long stored text when its page opens", async () => {
+  const long = Array.from({ length: 8 }, (_, line) => `line ${line + 1} of the standing instruction`).join("\n");
+  getAnswer = configured({ settings: { ...configured().settings, reason: long, instructionLines: undefined }, effective: { ...configured().effective, reason: long } });
+  const prototype = (dom as unknown as { HTMLTextAreaElement: { prototype: object } }).HTMLTextAreaElement.prototype;
+  const own = Object.getOwnPropertyDescriptor(prototype, "scrollHeight");
+  /* The layout engine here measures nothing; the field's height follows the lines it holds. */
+  Object.defineProperty(prototype, "scrollHeight", { configurable: true, get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 16; } });
+  try {
+    const { root } = await mount();
+    await open(root);
+    await go(root, "wakes");
+    expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").style.height).toBe(`${8 * 16 + 2}px`);
+  } finally {
+    if (own) Object.defineProperty(prototype, "scrollHeight", own); else delete (prototype as { scrollHeight?: number }).scrollHeight;
+  }
 });
 
 test("a move to a Claude model is written without the question and without a confirmation field", async () => {
   extraChoices = [ANTIGRAVITY_CHOICE];
   const { root } = await mount();
   await open(root);
-  choose(engineSelect(), "claude");
+  await go(root, "maintenance");
+  chooseEngine("claude");
   press(save());
   await settle(root);
   expect(agyDialog()).toBeNull();
@@ -1173,7 +1387,9 @@ test("a 428 from the server asks the operator in their language instead of showi
     rolesPut = { status: 428, body: { error: "Moving maintainer onto Antigravity (Gemini) needs the operator's explicit confirmation. Nothing was written.", code: "antigravity_unconfirmed", rows: ["maintainer"] } };
     const { root } = await mount();
     await open(root);
-    choose(engineSelect(), "claude");
+    await go(root, "maintenance");
+  await go(root, "maintenance");
+    chooseEngine("claude");
     press(save());
     await settle(root);
     expect(rolePuts()).toHaveLength(1);
@@ -1188,12 +1404,13 @@ test("#3054: the maintainer's saved memory cap survives a model change and an en
   maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium", agentMemoryMaxBytes: cap };
   const { root } = await mount();
   await open(root);
-  choose(modelSelect(), "gpt-6-luna");
+  await go(root, "maintenance");
+  chooseModel("gpt-6-luna");
   press(save());
   await settle(root);
   expect((rolePuts()[0]!.body.overrides as { maintainer: { config: unknown } }).maintainer.config)
     .toEqual({ engine: "codex", model: "gpt-6-luna", effort: "medium", agentMemoryMaxBytes: cap });
-  choose(engineSelect(), "claude");
+  chooseEngine("claude");
   press(save());
   await settle(root);
   expect(rolePuts()).toHaveLength(2);
@@ -1204,7 +1421,9 @@ test("#3054: the maintainer's saved memory cap survives a model change and an en
 test("a refused agent write keeps the choice, names the refusal beside the picker and leaves the tick's save alone", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   choose(effortSelect(), "high");
+  await go(root, "wakes");
   type(field<HTMLInputElement>("[data-seat-tick-interval]"), "30");
   type(field<HTMLTextAreaElement>("[data-seat-tick-reason]"), "a release afternoon");
   rolesPut = { status: 400, body: { error: "invalid codex effort" } };
@@ -1214,10 +1433,11 @@ test("a refused agent write keeps the choice, names the refusal beside the picke
   /* The tick write landed on its own, and the agent write did not. */
   expect(puts()).toHaveLength(1);
   expect(rolePuts()).toHaveLength(1);
+  await go(root, "maintenance");
   expect(body().querySelector("[data-seat-tick-agent-error]")?.textContent).toBe("invalid codex effort");
   expect(effortSelect().value).toBe("high");
   expect(chip().textContent).toContain("30 min");
-  expect(chip().getAttribute("aria-valuetext")).toBe("30 min, not a preset. every 30 min · last check 3m ago");
+  expect(chip().getAttribute("aria-valuetext")).toBe("30 min, custom. every 30 min · last check 3m ago");
   /* Only the agent change is still waiting. */
   expect(save()).not.toBeNull();
 });
@@ -1227,6 +1447,7 @@ test("a refused agent write keeps the choice, names the refusal beside the picke
 test("a held agent write shows the runtime as stored at once, leaves nothing to press twice, and a refusal brings the draft back with the reason", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   const served = globalThis.fetch;
   let refuse: () => void = () => {};
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1243,7 +1464,7 @@ test("a held agent write shows the runtime as stored at once, leaves nothing to 
     await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync(() => root.render(view()));
     expect(effortSelect().value).toBe("high");
-    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
+    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe(ABOUT);
     expect(save()).toBeNull();
     expect(rolePuts()).toHaveLength(1);
     refuse();
@@ -1260,6 +1481,7 @@ test("a held agent write shows the runtime as stored at once, leaves nothing to 
 test("a stale mapping revision shows the current value and asks again instead of overwriting it", async () => {
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   choose(effortSelect(), "high");
   maintainerConfig = { engine: "codex", model: "gpt-6-luna", effort: "low" };
   rolesRevision += 1;
@@ -1267,16 +1489,17 @@ test("a stale mapping revision shows the current value and asks again instead of
   press(save());
   await settle(root);
   expect(body().querySelector("[data-seat-tick-agent-error]")?.textContent).toContain("changed meanwhile");
-  expect(modelSelect().value).toBe("gpt-6-luna");
+  expect(modelNow()).toBe("gpt-6-luna");
 });
 
 test("when the agent mapping cannot be read, the picker is not offered and Settings is named", async () => {
   rolesGetFails = true;
   const { root } = await mount();
   await open(root);
+  await go(root, "maintenance");
   expect(body().querySelector("[data-seat-tick-agent]")).toBeNull();
-  expect(body().querySelector("[data-seat-tick-agent-unreadable]")?.textContent).toContain("Settings → agent mapping");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One agent tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
+  expect(body().querySelector("[data-seat-tick-agent-unreadable]")?.textContent).toContain("Settings → Agent mapping");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe(ABOUT);
 });
 
 test("the board's tick notice opens this project's panel and no other", async () => {
@@ -1311,13 +1534,15 @@ test("maintenance: an answer from a server with no timer block renders no group 
   getAnswer = old as SeatTickSettingsAnswer;
   const { root } = await mount();
   await open(root);
+  expect(body().querySelector('[data-seat-tick-open="maintenance"]')).toBeNull();
   expect(mGroup()).toBeNull();
+  await go(root, "details");
   expect(body().querySelector("[data-seat-tick-details]")).not.toBeNull();
 });
 
 
 test("auto-rotation shares Save and adopts the stored threshold", async () => {
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "autoRotate");
   press(body().querySelector("[data-seat-tick-auto-rotate-enabled]") as HTMLButtonElement);
   type(body().querySelector("[data-seat-tick-auto-rotate-threshold]") as HTMLInputElement, "60");
   const stored = record({ changed: true });
@@ -1336,9 +1561,9 @@ test("an auto-rotation refusal is shown beside Save and conditional captions fol
     id: "fixture-attempt", seatEpoch: 1, conversationId: "conversation_fixture", startedAt: ago(5), tokens: 720000, windowTokens: 1000000,
     thresholdPercent: 60, state: "failed", error: "fixture launch refused", told: { report: true, card: true }, nextAttemptAt: ago(-55),
   } };
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "autoRotate");
   expect(body().querySelector("[data-seat-tick-auto-rotate-window-unknown]")).not.toBeNull();
-  expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent).toContain("did not replace the orchestrator");
+  expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent).toContain("failed — current orchestrator continues");
   press(body().querySelector("[data-seat-tick-auto-rotate-enabled]") as HTMLButtonElement);
   putAnswers = [{ status: 400, body: { error: "autoRotate.enabled must be a boolean" } }];
   press(save()); await settle(root);
@@ -1346,7 +1571,7 @@ test("an auto-rotation refusal is shown beside Save and conditional captions fol
 });
 
 test("auto-rotation captions are absent without a failure or an unknown window", async () => {
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "autoRotate");
   expect(body().querySelector("[data-seat-tick-auto-rotate-window-unknown]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-auto-rotate-compaction]")).toBeNull();
@@ -1355,7 +1580,7 @@ test("auto-rotation captions are absent without a failure or an unknown window",
 test("the age limit sits beside the threshold, saves with it and restores the default when cleared", async () => {
   getAnswer = record();
   getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, maxAgeHours: 6, defaultAgeHours: 6, maxAgeLimit: 168 };
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "autoRotate");
   const age = () => body().querySelector("[data-seat-tick-auto-rotate-age]") as HTMLInputElement;
   expect(age().value).toBe("6");
   type(age(), "12");
@@ -1374,7 +1599,7 @@ test("the age limit sits beside the threshold, saves with it and restores the de
 test("an answer from an older server without the age fields still renders the default", async () => {
   getAnswer = record();
   getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true };
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "autoRotate");
   expect((body().querySelector("[data-seat-tick-auto-rotate-age]") as HTMLInputElement).value).toBe("6");
   expect(save()).toBeNull();
 });
@@ -1383,22 +1608,17 @@ test("an answer from an older server without the age fields still renders the de
    the switch does, a label that reads as a sentence, and a failure line in the
    operator's language with no engine wording. */
 const HH_MM = String.raw`(?:\S+ \S+,? )?\d{2}:\d{2}`;
-for (const [locale, copy] of [
-  ["en", {
-    about: "At the context threshold or the age limit, the orchestrator is replaced with a fresh one at its next idle moment, with a handoff.",
-    age: "Rotate after, hours (0 off)",
-    compaction: "Claude compacts at ~367k tokens, so rotation starts at 331k.",
-    label: "Rotate when context reaches, %",
-    failed: new RegExp(`^The attempt at ${HH_MM} did not replace the orchestrator; the current one keeps working\\. Next try after ${HH_MM}\\.$`),
-  }],
-  ["uk", {
-    about: "Коли контекст досягає порогу або минає заданий час, у першу ж паузу оркестратора замінює новий, з передачею справ.",
-    age: "Ротація через, год (0 — вимк.)",
-    compaction: "Claude стискає контекст на ~367 тис. токенів, тож ротація почнеться з 331 тис.",
-    label: "Поріг контексту, %",
-    failed: new RegExp(`^Спроба о ${HH_MM} не замінила оркестратора, поточний працює далі\\. Наступна — після ${HH_MM}\\.$`),
-  }],
+for (const [locale, failed] of [
+  ["en", new RegExp(`^Attempt at ${HH_MM} failed — current orchestrator continues\\. Next try after ${HH_MM}\\.$`)],
+  ["uk", new RegExp(`^Спроба о ${HH_MM} не вдалася — оркестратор працює далі\\. Наступна після ${HH_MM}\\.$`)],
 ] as const) {
+  const copy = {
+    about: translate(locale, "seatTick.autoRotate.about"),
+    age: translate(locale, "seatTick.autoRotate.ageLabel") + translate(locale, "seatTick.autoRotate.ageHint"),
+    compaction: translate(locale, "seatTick.autoRotate.compaction", { compact: 367, rotate: 331 }),
+    label: translate(locale, "seatTick.autoRotate.thresholdLabel"),
+    failed,
+  };
   test(`auto-rotation copy in ${locale}: caption, threshold label and a failure line without the engine error`, async () => {
     setLocale(locale);
     try {
@@ -1408,7 +1628,7 @@ for (const [locale, copy] of [
         id: "fixture-attempt", seatEpoch: 1, conversationId: "conversation_fixture", startedAt: ago(5), tokens: 720000, windowTokens: 1000000,
         thresholdPercent: 60, state: "failed", error: "successor launch failed; the predecessor was restored", told: { report: true, card: true }, nextAttemptAt: ago(-55),
       } };
-      const { root } = await mount(); await open(root);
+      const { root } = await mount(); await open(root); await go(root, "autoRotate");
       expect(body().querySelector("[data-seat-tick-auto-rotate-about]")?.textContent).toBe(copy.about);
       expect(body().querySelector("[data-seat-tick-auto-rotate-threshold]")?.closest("label")?.textContent).toBe(copy.label);
       expect(body().querySelector("[data-seat-tick-auto-rotate-age]")?.closest("label")?.textContent).toBe(copy.age);
@@ -1435,20 +1655,24 @@ test.each([false, true])("curation: a read failure preserves known run identity 
     conversationId: "conversation_known_curator", failure: null,
     counts: { calls: 3, changed: 8, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
   getAnswer = curatorRecord({ lastRun: known ? run : null, waitingOn: null, runsError: "curation status read timed out" });
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "curation");
   const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
   expect(last.textContent).toContain(known ? "done" : "unknown");
   expect(last.textContent).not.toContain("never");
   expect(last.querySelector("[data-seat-tick-curation-counts]")).toBeNull();
-  expect(cGroup().textContent).toContain("Could not refresh curator status.");
+  expect(cGroup().textContent).toContain("Could not refresh curator state.");
   if (known) expect(last.querySelector("a")!.getAttribute("href")).toBe("#c=conversation_known_curator");
 });
 
 test("curation: its own switch and interval follow maintenance and save independently", async () => {
   getAnswer = curatorRecord();
-  const { root } = await mount(); await open(root);
-  expect(cGroup().textContent).toContain("Role memory curator");
-  expect(mGroup()!.compareDocumentPosition(cGroup()) & 4).toBe(4);
+  const { root } = await mount(); await open(root); await go(root, "curation");
+  expect(body().querySelector("[data-seat-tick-page-title]")?.textContent).toBe("Role memory curator");
+  /* Its row follows maintenance on the root list. */
+  await toRoot(root);
+  const rows = [...body().querySelectorAll("[data-seat-tick-open]")].map((row) => row.getAttribute("data-seat-tick-open"));
+  expect(rows.indexOf("curation")).toBe(rows.indexOf("maintenance") + 1);
+  await go(root, "curation");
   expect(cInterval().value).toBe("6");
   type(cInterval(), "12");
   putAnswers = [{ status: 200, body: curatorRecord({ intervalHours: 12, updatedAt: "2026-10-17T12:00:00Z" }) }];
@@ -1460,7 +1684,8 @@ test("curation: its own switch and interval follow maintenance and save independ
   putAnswers = [{ status: 200, body: curatorRecord({ enabled: false, intervalHours: 12, waitingOn: "off", updatedAt: "2026-10-17T12:01:00Z" }) }];
   press(save()); await settle(root);
   expect(puts()[1]!.body).toEqual({ project: PROJECT, curation: { enabled: false } });
-  expect(cGroup().textContent).toContain("none while curator is off");
+  expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toBe("Nextoff");
+  await go(root, "maintenance");
   expect(mSwitch().getAttribute("aria-checked")).toBe("false");
 });
 
@@ -1468,14 +1693,14 @@ test("curation: last result follows maintenance rows, omits zero counts, and lin
   const run = { id: "curate_fixture", state: "succeeded" as const, claimedAt: "2026-10-17T10:00:00Z", endedAt: "2026-10-17T10:15:00Z", conversationId: "conversation_curator_fixture", failure: null,
     counts: { calls: 3, changed: 8, rewritten: 2, merged: 1, moved: 0, split: 0, archived: 5, restored: 0 } };
   getAnswer = curatorRecord({ lastRun: run, waitingOn: null, nextRunAt: new Date(Date.now() + 60 * 60_000).toISOString() });
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "curation");
   const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
-  expect(last.textContent).toContain("Last run");
+  expect(last.textContent).toContain("Last");
   expect(last.textContent).toContain("done");
   expect(last.querySelector("[data-seat-tick-curation-counts]")!.textContent).toBe("3 calls · 8 changed · 2 rewritten · 1 merged · 5 archived");
   expect(last.textContent).not.toContain("moved");
   expect(last.textContent).not.toContain("restored");
-  expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toContain("about");
+  expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toMatch(/≈ \d{2}:\d{2}$/);
   expect(cGroup().querySelector("a")!.getAttribute("href")).toBe("#c=conversation_curator_fixture");
   type(cInterval(), "12"); putAnswers = [{ status: 400, body: { error: "fixture curator refusal" } }];
   press(save()); await settle(root);
@@ -1489,23 +1714,23 @@ test("curation: a live run has its own row and keeps the previous completed resu
   const live = { id: "curate_live", state: "running" as const, claimedAt: ago(5), endedAt: null, conversationId: "conversation_live", failure: null,
     counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
   getAnswer = curatorRecord({ live, lastRun: completed, waitingOn: "live-run" });
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "curation");
   const running = cGroup().querySelector('[data-seat-tick-curation-row="running"]')!;
-  expect(running.textContent).toMatch(/Running.*Running since/);
+  expect(running.textContent).toMatch(/^Running\s*since \d{2}:\d{2}/);
   expect(running.querySelector("a")!.getAttribute("href")).toBe("#c=conversation_live");
   const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
   expect(last.textContent).toContain("done");
   expect(last.textContent).not.toContain("running");
   expect(last.querySelector("[data-seat-tick-curation-counts]")!.textContent).toContain("3 calls · 8 changed");
   expect(last.querySelector("a")!.getAttribute("href")).toBe("#c=conversation_previous");
-  expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toContain("after the current run");
+  expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toContain("after current run");
 });
 
 test("curation shows an interrupted run and its committed work", async () => {
   getAnswer = curatorRecord({ lastRun: { id: "curate_partial", state: "partial", claimedAt: ago(65), endedAt: ago(5),
     conversationId: null, failure: null,
     counts: { calls: 2, changed: 1, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "curation");
   const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
   expect(last.textContent).toContain("partial, resumable");
   expect(last.textContent).toContain("2 calls");
@@ -1516,7 +1741,7 @@ test("curation: a failed run with zero counts shows its result without a counts 
   const failed = { id: "curate_failed", state: "failed" as const, claimedAt: ago(20), endedAt: ago(15), conversationId: "conversation_failed", failure: "fixture failure",
     counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
   getAnswer = curatorRecord({ lastRun: failed });
-  const { root } = await mount(); await open(root);
+  const { root } = await mount(); await open(root); await go(root, "curation");
   const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
   expect(last.textContent).toContain("failed");
   expect(last.textContent).toContain("fixture failure");
@@ -1549,19 +1774,20 @@ test("the field holds the operator's and unattributed lines; seat notes are list
   };
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   const reason = () => field<HTMLTextAreaElement>("[data-seat-tick-reason]");
   expect(reason().value).toBe("Legacy note.\nOperator instruction.");
   const entries = () => [...body().querySelectorAll("[data-seat-tick-instruction-line]")];
   expect(entries()).toHaveLength(2);
-  expect(body().textContent).toContain("Notes from the orchestrator and agents");
+  expect(body().textContent).toContain("Notes");
   /* The author by role, the date to the minute; no seat epoch, no seconds. */
   const written = new Date("2026-10-01T12:00:00.000Z").toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   expect(entries()[0]!.querySelector("[data-seat-tick-note-meta]")?.textContent).toBe(`Orchestrator\u00A0· ${written}`);
   expect(entries()[0]!.textContent).toContain("Seat note.");
-  expect(entries()[1]!.querySelector("[data-seat-tick-note-meta]")?.textContent).toBe(`Agent session\u00A0· ${written}`);
+  expect(entries()[1]!.querySelector("[data-seat-tick-note-meta]")?.textContent).toBe(`Agent\u00A0· ${written}`);
   expect(entries()[0]!.querySelector("time")?.getAttribute("datetime")).toBe("2026-10-01T12:00:00.000Z");
   const hint = () => body().querySelector("[data-seat-tick-instructions-hint]")?.textContent;
-  expect(hint()).toBe("The agent receives these instructions on every wake. The field includes older lines with no recorded author. The notes below can be removed. The 500-character limit counts the field and the notes together. A\u00A0schedule change needs instructions. Schedule resets and expiry keep them.");
+  expect(hint()).toBe("Sent on every wake. Includes older lines with no author. 500-char limit includes notes below. Schedule changes need instructions; resets keep them.");
 
   /* The counter is what Save would store: the field plus both notes. */
   const notes = "Seat note.\nAgent note.".length + 1;
@@ -1570,16 +1796,16 @@ test("the field holds the operator's and unattributed lines; seat notes are list
   expect(count()).toBe("501");
   /* The notes figure is the sum of the rows' counts (10 + 11); the field
      takes the rest of the counter, line breaks included. */
-  expect(body().querySelector("[data-seat-tick-over-limit-split]")?.textContent).toBe(`Field: ${501 - 21}\u00A0· notes below: 21. Shorten the field or remove a\u00A0note.`);
+  expect(body().querySelector("[data-seat-tick-over-limit-split]")?.textContent).toBe(translate("en", "seatTick.instructionsOverLimitSplit", { field: 501 - 21, notes: 21 }));
   expect(entries()[0]!.querySelector("[data-seat-tick-note-characters]")?.textContent).toBe("10\u00A0chars");
   expect(entries()[1]!.querySelector("[data-seat-tick-note-characters]")?.textContent).toBe("11\u00A0chars");
 
   /* Remove marks the note and drops it from the count; Undo puts it back and sends nothing. */
   press(entries()[1]!.querySelector<HTMLButtonElement>('[data-seat-tick-remove-note="remove"]'));
-  expect(entries()[1]!.textContent).toContain("Removed when you save");
+  expect(entries()[1]!.textContent).toContain("Removed on save");
   expect(count()).toBe(String(501 - "\nAgent note.".length));
   press(entries()[1]!.querySelector<HTMLButtonElement>('[data-seat-tick-remove-note="undo"]'));
-  expect(entries()[1]!.textContent).not.toContain("Removed when you save");
+  expect(entries()[1]!.textContent).not.toContain("Removed on save");
   expect(count()).toBe("501");
   expect(puts()).toHaveLength(0);
 
@@ -1601,15 +1827,16 @@ test("the field holds the operator's and unattributed lines; seat notes are list
   expect(reason().value).toBe("Legacy note.\nEdited instruction.");
   expect(save()).toBeNull();
   /* No notes listed: the hint names none. The unattributed line stays. */
-  expect(hint()).toBe("The agent receives these instructions on every wake. The field includes older lines with no recorded author. A\u00A0schedule change needs instructions. Schedule resets and expiry keep them.");
+  expect(hint()).toBe("Sent on every wake. Includes older lines with no author. Schedule changes need instructions; resets keep them.");
 });
 
 test("with only the operator's own lines the hint names no notes and no older lines", async () => {
   getAnswer = configured();
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   expect(body().querySelectorAll("[data-seat-tick-instruction-line]")).toHaveLength(0);
-  expect(body().querySelector("[data-seat-tick-instructions-hint]")?.textContent).toBe("The agent receives these instructions on every wake. A\u00A0schedule change needs instructions. Schedule resets and expiry keep them.");
+  expect(body().querySelector("[data-seat-tick-instructions-hint]")?.textContent).toBe("Sent on every wake. Schedule changes need instructions; resets keep them.");
 });
 
 test("a removal refused because the seat rewrote its note stores nothing, keeps the field's edit and says so", async () => {
@@ -1622,6 +1849,7 @@ test("a removal refused because the seat rewrote its note stores nothing, keeps 
   getAnswer = { ...base, settings: noted.settings as typeof base.settings };
   const { root } = await mount();
   await open(root);
+  await go(root, "wakes");
   /* The seat rewrites its note on the server after the panel read the record. */
   const later = applySeatTickSettingsChange(getAnswer.settings, { reason: "Seat note, revised." }, { at: "2026-10-01T12:05:00.000Z", actor: seat });
   if (!later.ok) throw new Error(later.error);
@@ -1639,7 +1867,7 @@ test("a removal refused because the seat rewrote its note stores nothing, keeps 
   await settle(root, 8);
   expect(puts()).toHaveLength(1);
   expect(puts()[0]!.body).toEqual({ project: PROJECT, reason: "a release afternoon, edited", removeSeatNotes: [{ index: 1, text: "Seat note.", at: "2026-10-01T12:00:00.000Z" }] });
-  expect(body().querySelector("[data-seat-tick-error]")?.textContent).toBe("The notes from the orchestrator and agents changed while the panel was open. Nothing was stored\u00A0— check the notes and save again.");
+  expect(body().querySelector("[data-seat-tick-error]")?.textContent).toBe("Notes changed while the menu was open. Check them and save again.");
   expect(moved.instructionLines!.map(line => line.text)).toEqual(["a release afternoon", "Seat note, revised."]);
   expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon, edited");
 });
@@ -1676,6 +1904,7 @@ test("a closed switch reads only the summary and stays visible while the opened 
     expect(body().querySelector("[data-seat-tick-interval]")).toBeNull();
     release(json(getAnswer));
     await settle(root);
+    await go(root, "wakes");
     expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("10");
     expect(urls).toHaveLength(2);
   } finally { release?.(json(getAnswer)); globalThis.fetch = served; }
@@ -1729,6 +1958,7 @@ test("a refused summary write keeps its reason through a held panel read and cle
     await settle(root);
     expect(popover()!.querySelector("[data-seat-tick-error]")?.textContent).toBe("Fixture cadence held");
     putAnswers = [{ status: 200, body: record() }];
+    await go(root, "wakes");
     press(restore());
     await settle(root);
     expect(popover()!.querySelector("[data-seat-tick-error]")).toBeNull();
@@ -1759,7 +1989,9 @@ test("reopening the panel with the read held never shows a panel record older th
     let { root } = await mount();
     expect(chip().textContent).toContain("30 min");
     await open(root);
+    await go(root, "wakes");
     expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
+    await toRoot(root);
     flushSync(() => dom.document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never));
     await settle(root);
     expect(popover()).toBeNull();
@@ -1802,7 +2034,9 @@ test("reopening the panel after another writer moved the cadence, a failed panel
   try {
     let { root } = await mount();
     await open(root);
+    await go(root, "wakes");
     expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
+    await toRoot(root);
     flushSync(() => dom.document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never));
     await settle(root);
     getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 10, updatedAt: ago(1) }, effective: { ...configured().effective, wakeIntervalMinutes: 10, updatedAt: ago(1) } });
@@ -1843,6 +2077,7 @@ test("a seat's own note write seen first by the summary poll keeps the open pane
     const { root } = await mount();
     const closedPolls = polls.length;
     await open(root);
+    await go(root, "wakes");
     expect(field<HTMLInputElement>("[data-seat-tick-interval]").value).toBe("30");
     type(field<HTMLInputElement>("[data-seat-tick-interval]"), "45");
     expect(save()).not.toBeNull();
@@ -1952,10 +2187,24 @@ for (const locale of ["en", "uk"] as const) {
       chip().focus();
       flushSync(() => chip().click());
       await settled();
-      const panel = popover()!;
-      expect(panel.textContent).toContain(translate(locale, "legatus.form.seatTick.wakesHead"));
-      const named = [...panel.querySelectorAll("[aria-label],[title]")].flatMap((entry) => [entry.getAttribute("aria-label") ?? "", entry.getAttribute("title") ?? ""]);
-      expect([panel.textContent ?? "", ...named].join("\n")).not.toMatch(/orchestrator|оркестр/i);
+      /* The root list and every page it opens, words and accessible names alike. */
+      const read = () => {
+        const panel = popover()!;
+        const named = [...panel.querySelectorAll("[aria-label],[title]")].flatMap((entry) => [entry.getAttribute("aria-label") ?? "", entry.getAttribute("title") ?? ""]);
+        return [panel.textContent ?? "", ...named].join("\n");
+      };
+      let seen = read();
+      const keys = [...body().querySelectorAll("[data-seat-tick-open]")].map((row) => row.getAttribute("data-seat-tick-open")!);
+      expect(keys).toContain("wakes");
+      for (const key of keys) {
+        flushSync(() => (body().querySelector(`[data-seat-tick-open="${key}"]`) as HTMLButtonElement).click());
+        await settled();
+        if (key === "wakes") expect(popover()!.textContent).toContain(translate(locale, "legatus.form.seatTick.wakesHead"));
+        seen += `\n${read()}`;
+        flushSync(() => (body().querySelector("[data-seat-tick-back]") as HTMLButtonElement).click());
+        await settled();
+      }
+      expect(seen).not.toMatch(/orchestrator|оркестр/i);
     } finally {
       setLocale("en");
     }

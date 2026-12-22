@@ -8,7 +8,7 @@ import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { useModalLayer } from "@/components/modalLayer";
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 
-import { SeatTickActions, SeatTickBody, SeatTickDot, useSeatTickDraft } from "./SeatTickBody";
+import { SeatTickActions, SeatTickBody, SeatTickDot, useSeatTickDraft, useSeatTickPage } from "./SeatTickBody";
 import { onSeatTickPanelRequest, takePendingSeatTickPanel } from "./openSeatTick";
 import { SeatTickSwitch } from "./SeatTickSwitch";
 import { seatTickReading } from "./seatTickView";
@@ -149,6 +149,9 @@ function SeatTickPopover({ anchorRef, project, projectName, read, onClose }: {
   const { t } = useSeatLocale(project);
   const rootRef = useRef<HTMLDivElement>(null);
   const state = useSeatTickDraft(read);
+  /* The page shown, from the root list down to one section. The popover is
+     its own scroller, so a page change puts it back at its top. */
+  const { page, setPage } = useSeatTickPage(useCallback(() => rootRef.current, []), useCallback(() => rootRef.current, []));
   /* `onScreen` is consumed, not dropped (`SpeakAlert`'s reason, #1030): this
      popover deliberately does not lock body scroll, so the surface underneath
      it scrolls while it is open, and the placement math CLAMPS a scrolled-away
@@ -159,7 +162,9 @@ function SeatTickPopover({ anchorRef, project, projectName, read, onClose }: {
      every other dialog here. Body scroll is NOT locked: this popover hangs off
      a row inside a scrolling panel, and locking the page under it would freeze
      the surface the operator is reading. */
-  useModalLayer({ containerRef: rootRef, onClose, lockScroll: false });
+  /* Escape steps back from a section's page and closes the root list. */
+  const back = useCallback(() => setPage("root"), [setPage]);
+  useModalLayer({ containerRef: rootRef, onClose: page === "root" ? onClose : back, lockScroll: false });
 
   /* The one thing the layer does not answer: a pointer outside. A pointerdown
      on the chip itself is left alone so a second click toggles it shut. */
@@ -199,6 +204,8 @@ function SeatTickPopover({ anchorRef, project, projectName, read, onClose }: {
         read={read}
         state={state}
         surface="desktop"
+        page={page}
+        onPage={setPage}
         actions={state.dirty || (read.error && read.errorScope !== "turbo") ? <SeatTickActions read={read} state={state} surface="desktop" /> : null}
         onOpenedCard={onClose}
       />

@@ -100,17 +100,29 @@ open issues ranked by their recorded priority.
 
 ## The tick panel
 
-In the seat tick panel, **Board maintenance** can also start one maintainer
+The tick chip in the orchestrator's header is a switch with four stops, off,
+every 4 hours, every hour and every 10 minutes: drag it to change how often
+Delegatus wakes the orchestrator, or click it to open the panel.
+
+The panel opens on a short list, one row per section: Status, Full autonomy,
+Turbo, Wakes, Board maintenance, Role memory curator, Auto-rotation, Releases
+and Details. Each row shows its current value on one line, such as «every 10
+min · 2 notes» for Wakes or «every 24 h» for Auto-rotation, and opens that
+section's own page, where you change it; **← Back** returns to the list. On
+the phone the back row stays pinned under the sheet's title. Edits on several
+pages wait together: each edited row on the list carries a dot, and the one
+**Save** stores all of them at once. It stands at the bottom of the panel on
+the desktop and in the sheet's footer on the phone.
+
+The text on the Wakes page reaches the orchestrator on every wake as your
+standing instructions. **Board maintenance** can also start one maintainer
 agent per project on a timer, every 3 hours by default and off until you
-switch it on. The panel's text reaches the orchestrator on every wake as
-your standing instructions. The tick chip in the orchestrator's header is a
-switch with four stops, off, every 4 hours, every hour and every 10
-minutes: drag it to change how often Delegatus wakes the orchestrator, or
-click it to open the panel.
+switch it on. Its page offers the maintainer's engine and model as a list,
+each with its mark, plus the effort.
 
 ### Releases
 
-**Releases** in the same panel is off by default and is offered only on the
+**Releases**, a section of the same panel, is off by default and is offered only on the
 Delegatus repository's own project. Switched on, it prepares a release once 30
 visible changes have gathered and twelve hours have passed since the last one,
 and asks you before it publishes. It validates a release and asks before it
@@ -132,9 +144,10 @@ a fresh one with a handoff once its context reaches the percentage you set, at
 its next idle moment. Claude compacts a long conversation on its own, often well
 before that percentage; once it has, the orchestrator is replaced at its next
 idle moment, and the next one is replaced just before reaching the same point,
-which the panel shows in one line. The panel's age limit (6 hours by default, 0
-turns it off) replaces an orchestrator whose conversation is older than that,
-also at its next idle moment. When its turns fail because its login expired, Delegatus
+which the panel shows in one line. The age limit on the Auto-rotation page («Every, hours», 6 by
+default, 0 turns it off) replaces an orchestrator whose conversation is older
+than that, also at its next idle moment; the list row reads it, for example
+«every 24 h», with the context threshold on a line beneath. When its turns fail because its login expired, Delegatus
 tells you once and moves it to another allowed account with room, or pauses its
 wakes.
 

@@ -8580,7 +8580,7 @@ describe("Legatus identity on the phone (slice 14a)", () => {
           const sheet = await legatus(page, "rotated-seat-sheet", '[data-mobile2-sheet="seat"]');
           if (!sheet.text.includes(name)) fail("rotated-seat-sheet", `no «${name}»`);
           await page.click('[data-mobile2-sheet="seat"] [data-mobile2-open="tick"]');
-          await page.waitForSelector('[data-mobile2-sheet="tick"] [data-seat-tick-status]', { timeout: 10_000 });
+          await page.waitForSelector('[data-mobile2-sheet="tick"] [data-seat-tick-list]', { timeout: 10_000 });
           await page.waitForTimeout(500);
           await legatus(page, "rotated-tick-sheet", '[data-mobile2-sheet="tick"]');
           await page.click('[data-mobile2-sheet="tick"] [data-mobile2-close]');
