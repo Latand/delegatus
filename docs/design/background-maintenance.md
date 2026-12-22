@@ -168,6 +168,17 @@ a bounded fingerprint of pending evidence pages and scratch cursors. Repeated
 unchanged work waits up to an hour. A moving cursor, a changed retained root
 or worsening pressure keeps cleanup eligible.
 
+Four scratch pages in a row that remove nothing pause the walk at its saved
+cursor. The pass stays open and goes on there 15 minutes later, across
+restarts, without repeating its owners, releases or evidence; its walking time
+still counts against the one time cap. A pass open for an hour ends at its next
+pause with one report, and the next pass asks every class again and takes the
+cursor over. A removal starts the count again. A critical volume never pauses the
+walk and ends a pause at once. Free space that came back during a pause ends the
+pass with its report. The guards of a removal do not depend on any of this: at
+four pages of 16 roots per quarter hour, 3,000 roots are all judged within half
+a day.
+
 ## Protected paths and the migration hold
 
 Every automatic deletion pass consults one protected-path list
