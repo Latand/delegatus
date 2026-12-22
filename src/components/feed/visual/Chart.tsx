@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "reac
 
 import { useLocale, type Locale } from "@/lib/i18n";
 
-import { AXIS_TITLE_ROOM, layoutChart, scatterRadius, textWidth, type CategoricalLayout, type ChartFormat, type ChartSpec, type ScatterLayout } from "./chartModel";
+import { AXIS_TITLE_ROOM, countText, layoutChart, SCATTER_RADIUS, textWidth, type CategoricalLayout, type ChartFormat, type ChartSpec, type ScatterLayout, type ScatterMark } from "./chartModel";
 import { VISUAL_CONTROL, VisualButton } from "./controls";
 import { currencyCode } from "./currency";
 import { RESERVED_HEIGHT } from "./reserved";
@@ -88,12 +88,13 @@ function formats(locale: Locale, chart: ChartSpec) {
   };
 }
 
-/** The legend's key mirrors the mark: a stroke for a line, a block for a fill. */
-function Key({ index, line }: { index: number; line: boolean }) {
-  return line
-    ? <span aria-hidden className="inline-block h-0.5 w-3 shrink-0 rounded-full" style={{ background: SERIES[index] }} />
-    : <span aria-hidden className="inline-block h-2.5 w-2.5 shrink-0 rounded-[3px]" style={{ background: SERIES[index] }} />;
-}
+const KEYS = { line: "h-0.5 w-3 rounded-full", block: "h-2.5 w-2.5 rounded-[3px]", dot: "h-[9px] w-[9px] rounded-full" };
+type KeyShape = keyof typeof KEYS;
+const KEY_OF: Record<ChartSpec["type"], KeyShape> = { line: "line", bar: "block", area: "block", scatter: "dot" };
+
+/** The legend's key mirrors the mark: a stroke for a line, a block for a fill, a dot for a point. */
+const Key = ({ index, shape }: { index: number; shape: KeyShape }) =>
+  <span aria-hidden className={`inline-block shrink-0 ${KEYS[shape]}`} style={{ background: SERIES[index] }} />;
 
 function topRounded(x: number, y: number, width: number, height: number): string {
   const r = Math.min(4, width / 2, height);
@@ -148,111 +149,32 @@ function Axes({ layout, width, xTitle = null, yTitle = null }: { layout: Categor
   );
 }
 
-/** Below this card width a scatter tooltip drops the axis names it repeats. */
-const NARROW_PLOT = 480;
-/** Under this width a plot has no room for a tooltip with names beside a mark in its middle. */
-const TIGHT_PLOT = 300;
-
-/** Ink the tooltip keeps off: a point, or a mark of radius `r` around it. */
-interface Spot { x: number; y: number; r?: number }
-
-/** The clearance a tooltip keeps from ink it does not describe, so its edge never touches a mark. */
-const TIP_CLEARANCE = 4;
-
-/** Whether a box at (left, top) of size w by h reaches a spot's ink, clearance included. */
-function reaches(spot: Spot, left: number, top: number, w: number, h: number): boolean {
-  const dx = Math.max(left - spot.x, 0, spot.x - (left + w));
-  const dy = Math.max(top - spot.y, 0, spot.y - (top + h));
-  const reach = (spot.r ?? 2) + TIP_CLEARANCE;
-  return dx * dx + dy * dy <= reach * reach;
+/** Part `at` of `of` equal parts of a mark's disc, from its top. */
+function slice({ x, y }: ScatterMark, at: number, of: number): string {
+  const edge = (part: number) => { const angle = (part / of) * 2 * Math.PI - Math.PI / 2; return `${x + SCATTER_RADIUS * Math.cos(angle)},${y + SCATTER_RADIUS * Math.sin(angle)}`; };
+  return `M${x},${y} L${edge(at)} A${SCATTER_RADIUS},${SCATTER_RADIUS} 0 0 1 ${edge(at + 1)} Z`;
 }
 
 /**
- * The plot's tooltip, placed inside the plot's own box: beside what it
- * describes, on the side and at the height where it covers the fewest marks,
- * and when every place beside it covers one, at the clear place nearest to it.
- * It never reaches the axis labels under the plot or leaves the card. It is
- * positioned against the plot, because a feed row is a
- * containment box, in which a window-fixed position is read from the row.
+ * What the pointer is at, in words, in a box over the plot: it stands in the
+ * row above, as near to the cursor as the card's edges allow, and grows
+ * upwards. So it never lies on a mark, a line or an axis, at any width.
  */
-function PlotTip({ clear, y, plot, width, marks, onCrowded, children }: {
-  /** The span the tooltip stays beside: the cursor line, or a mark with its count. */
-  clear: { left: number; right: number };
-  /** The mark's own height when the tooltip belongs to one mark; null lets it take the freest height. */
-  y: number | null;
-  plot: { left: number; top: number; bottom: number };
-  width: number;
-  marks: readonly Spot[];
-  /** Told whether no place in the plot is clear of other marks; while it is, the tooltip stays unseen and the
-      chart shows the same words in a row of its own. Without it the tooltip takes the place that covers least. */
-  onCrowded?: (crowded: boolean) => void;
-  children: ReactNode;
-}) {
+function Readout({ at, children }: { at: number; children: ReactNode }) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const [place, setPlace] = useState<{ left: number; top: number; unseen?: boolean } | null>(null);
+  const [left, setLeft] = useState<number | null>(null);
   useLayoutEffect(() => {
     const box = ref.current;
-    if (!box) return;
-    const [w, h] = [box.offsetWidth, box.offsetHeight];
-    const lowest = Math.max(plot.top, plot.bottom - 2 - h);
-    /* Beside one mark: level with it first, then stepped up and down while that uncovers other marks. */
-    const level = y !== null ? Math.max(plot.top, Math.min(y - h / 2, lowest)) : 0;
-    /* Every height the plot allows, in 6 px steps; beside one mark, the heights nearest to it are tried first. */
-    const sweep = Array.from({ length: Math.floor((lowest - plot.top) / 6) + 1 }, (_, i) => plot.top + i * 6);
-    const tops = y !== null
-      ? [...new Set([...[0, -24, 24, -48, 48, -72, 72].map((step) => Math.max(plot.top, Math.min(level + step, lowest))), ...[...sweep].sort((a, b) => Math.abs(a - level) - Math.abs(b - level))])]
-      : sweep;
-    /* Right of the span first, then left of it, between the value axis and the card's edge; a side with no room is used only when neither has any. */
-    const sides = [clear.right + 12, clear.left - 12 - w].filter((left) => left >= plot.left + 2 && left + w <= width - 2);
-    if (!sides.length) sides.push(Math.max(plot.left + 2, Math.min(clear.right + 12, width - 2 - w)));
-    let best = { left: sides[0]!, top: tops[0]!, covered: Infinity };
-    search: for (const left of sides) for (const top of tops) {
-      const covered = marks.filter((mark) => reaches(mark, left, top, w, h)).length;
-      if (covered < best.covered) best = { left, top, covered };
-      if (covered === 0) break search;
-    }
-    /* Beside the mark every height covers ink (a short plot on a phone): anywhere in the plot clear of every mark
-       and of the mark it describes, the place nearest to that mark. */
-    if (best.covered > 0 && y !== null) {
-      const own: Spot = { x: (clear.left + clear.right) / 2, y, r: Math.max(4, (clear.right - clear.left) / 2) };
-      const centre = { x: own.x, y };
-      let nearest = Infinity;
-      for (let left = plot.left + 2; left + w <= width - 2; left += 6) for (const top of sweep) {
-        if (reaches(own, left, top, w, h) || marks.some((mark) => reaches(mark, left, top, w, h))) continue;
-        const distance = Math.hypot(left + w / 2 - centre.x, top + h / 2 - centre.y);
-        if (distance < nearest) { nearest = distance; best = { left, top, covered: 0 }; }
-      }
-    }
-    const unseen = Boolean(onCrowded) && best.covered > 0;
-    onCrowded?.(unseen);
-    setPlace((current) => (current && current.left === best.left && current.top === best.top && Boolean(current.unseen) === unseen ? current : { left: best.left, top: best.top, unseen }));
-  }, [clear.left, clear.right, y, plot.left, plot.top, plot.bottom, width, marks, children, onCrowded]);
+    const row = box?.offsetParent as HTMLElement | null;
+    if (box && row) setLeft(Math.round(Math.max(0, Math.min(at - box.offsetWidth / 2, row.clientWidth - box.offsetWidth))));
+  }, [at, children]);
   return (
-    <div
-      ref={ref}
-      role="tooltip"
-      data-chart-tooltip-box={place?.unseen ? undefined : ""}
-      aria-hidden={place?.unseen ? true : undefined}
-      className="pointer-events-none absolute z-[1] w-max rounded-control border border-border bg-raised px-[11px] py-[9px] text-ui leading-[1.45] shadow-2"
-      style={{ maxWidth: Math.max(120, width - 4), ...(place && !place.unseen ? { left: place.left, top: place.top } : { left: place?.left ?? 0, top: place?.top ?? 0, visibility: "hidden" as const }) }}
-    >
+    <div ref={ref} role="tooltip" data-chart-tooltip-box=""
+      className="pointer-events-none absolute bottom-0 z-[1] flex w-max max-w-full flex-wrap items-center gap-x-3 rounded-control border border-border bg-raised px-2.5 py-1 text-ui leading-[18px] text-secondary shadow-1"
+      style={{ left: left ?? 0, visibility: left === null ? "hidden" : undefined }}>
       {children}
     </div>
   );
-}
-
-/** Where a categorical plot has ink: each point, each bar, and the middle of each line segment. */
-function inkOf(layout: CategoricalLayout): Spot[] {
-  const spots: Spot[] = [];
-  for (const series of layout.series) {
-    series.points.forEach((point, i) => {
-      spots.push({ ...point, r: 4 });
-      const next = series.points[i + 1];
-      if (next && series.line) for (const part of [0.25, 0.5, 0.75]) spots.push({ x: point.x + (next.x - point.x) * part, y: point.y + (next.y - point.y) * part });
-    });
-    for (const bar of series.bars ?? []) if (bar.height > 0) spots.push({ x: bar.x + bar.width / 2, y: bar.y }, { x: bar.x + bar.width / 2, y: bar.y + bar.height / 2 });
-  }
-  return spots;
 }
 
 export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNode }) {
@@ -260,18 +182,9 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
   const host = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const [hidden, setHidden] = useState<ReadonlySet<number>>(() => new Set());
-  const [active, setActive] = useState<{ series: number; index: number } | null>(null);
+  /* The category, or the scatter mark, the pointer or the arrow keys are at. */
+  const [active, setActive] = useState<number | null>(null);
   const [table, setTable] = useState(false);
-  /* No place in the plot is clear of the marks the active one does not describe. */
-  const [crowded, setCrowded] = useState(false);
-  const legendRow = useRef<HTMLDivElement | null>(null);
-  /* The legend row's own height, read while it shows the legend, so a readout in its place keeps it. */
-  const [legendHeight, setLegendHeight] = useState(0);
-  useLayoutEffect(() => {
-    if (crowded && active) return;
-    const height = legendRow.current?.offsetHeight ?? 0;
-    setLegendHeight((current) => (current === height ? current : height));
-  });
   useLayoutEffect(() => {
     const element = host.current;
     if (!element || table) return;
@@ -291,32 +204,30 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
       yTitleLines: format.yTitle && textWidth(format.yTitle) > plotHeight(size.height, Boolean(format.xTitle)) && splitTitle(format.yTitle) ? 2 : 1 }, hidden, format.layout) : null),
     [chart, drawable, size, hidden, format],
   );
-  const ink = useMemo(() => (layout?.kind === "categorical" ? inkOf(layout) : []), [layout]);
   /* A coordinate that is not finite abandons the chart: the block is shown as its source. */
   if (drawable && layout === null) return fallback;
 
-  const toggle = (index: number) => setHidden((current) => {
-    const next = new Set(current);
-    if (next.has(index)) next.delete(index); else next.add(index);
-    return next;
-  });
-  const lineKey = chart.type === "line";
+  const toggle = (index: number) => {
+    setActive(null);
+    setHidden((current) => {
+      const next = new Set(current);
+      if (next.has(index)) next.delete(index); else next.add(index);
+      return next;
+    });
+  };
+  const keyShape = KEY_OF[chart.type];
   const count = chart.type === "scatter" ? 0 : chart.x.length;
   const [width, height] = [size?.width ?? 0, size?.height ?? 0];
   const name = chart.title ?? t("visual.chart.name");
 
   let plot: ReactNode = null;
-  let tip: ReactNode = null;
-  /* The tooltip's words in the legend's row, for a scatter mark with no clear ground around it in the plot. */
+  /* What the pointer is at, for the row above the plot. */
   let readout: ReactNode = null;
   if (layout?.kind === "categorical" && chart.type !== "scatter") {
-    /* With several series the legend names each key right above the plot, so the tooltip can leave the names out
-       where it would otherwise have no room beside the day it reads and cover its marks. */
-    const tight = width < TIGHT_PLOT && chart.series.length > 1;
-    const at = active && active.index < count ? active.index : null;
+    const at = active !== null && active < count ? active : null;
     const pick = (clientX: number, element: SVGSVGElement) => {
       const box = element.getBoundingClientRect();
-      setActive({ series: 0, index: Math.max(0, Math.min(count - 1, Math.floor((clientX - box.left - layout.plot.left) / layout.band))) });
+      setActive(Math.max(0, Math.min(count - 1, Math.floor((clientX - box.left - layout.plot.left) / layout.band))));
     };
     plot = (
       <svg
@@ -348,35 +259,31 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
         <line x1={layout.plot.left} x2={layout.plot.right} y1={layout.zero} y2={layout.zero} className="stroke-strong" strokeWidth={1} aria-hidden />
       </svg>
     );
-    if (at !== null) {
-      tip = (
-        <PlotTip clear={{ left: layout.centers[at], right: layout.centers[at] }} y={null} plot={layout.plot} width={width} marks={ink}>
-          <div data-chart-tooltip className="mb-1 font-semibold text-primary">{(tight ? format.category : format.categoryLong)(chart.x[at])}</div>
-          <div className={`grid items-center gap-x-2 gap-y-px ${tight ? "grid-cols-[12px_max-content]" : "grid-cols-[12px_max-content_1fr]"}`}>
-            {chart.series.map((series, index) => (hidden.has(index) ? null : (
-              <div key={index} className="contents">
-                <Key index={index} line />
-                <span className="text-right font-semibold tabular-nums whitespace-nowrap text-primary">{format.value(series.data[at])}</span>
-                {tight ? null : <span className="whitespace-nowrap text-secondary">{series.name}</span>}
-              </div>
-            )))}
-          </div>
-        </PlotTip>
-      );
-    }
+    if (at !== null) readout = (
+      <Readout at={layout.centers[at]!}>
+        <span data-chart-tooltip className="whitespace-nowrap font-semibold text-primary">{format.categoryLong(chart.x[at]!)}</span>
+        {chart.series.map((series, index) => (hidden.has(index) ? null : (
+          <span key={index} className="inline-flex min-w-0 items-center gap-1.5">
+            <Key index={index} shape={keyShape} />
+            {chart.series.length > 1 ? <span className="[overflow-wrap:anywhere]">{series.name}</span> : null}
+            <span className="whitespace-nowrap font-semibold tabular-nums text-primary">{format.value(series.data[at]!)}</span>
+          </span>
+        )))}
+      </Readout>
+    );
   } else if (layout?.kind === "scatter" && chart.type === "scatter") {
     const nearest = (clientX: number, clientY: number, element: SVGSVGElement) => {
       const box = element.getBoundingClientRect();
       const [x, y] = [clientX - box.left, clientY - box.top];
-      let best: { series: number; index: number } | null = null;
+      let best: number | null = null;
       let distance = 28 * 28;
-      for (const series of layout.series) series.points.forEach((point, index) => {
-        const d = (point.x - x) ** 2 + (point.y - y) ** 2;
-        if (d < distance) { distance = d; best = { series: series.index, index }; }
+      layout.marks.forEach((mark, index) => {
+        const d = (mark.x - x) ** 2 + (mark.y - y) ** 2;
+        if (d < distance) { distance = d; best = index; }
       });
       setActive(best);
     };
-    const hit = active ? layout.series.find((series) => series.index === active.series)?.points[active.index] ?? null : null;
+    const hit = active === null ? null : layout.marks[active] ?? null;
     /* A value, or the run of values a merged mark stands for. */
     const span = (from: number, to: number, write: (value: number) => string) => (from === to ? write(from) : `${write(from)} – ${write(to)}`);
     const xRead = (label: string | undefined, mark: { vx: number; vxMax: number }) => [label, span(mark.vx, mark.vxMax, format.xValue)].filter(Boolean).join(" ");
@@ -393,75 +300,39 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
       >
         <Axes layout={layout} width={width} xTitle={format.xTitle} yTitle={format.yTitle} />
         <line x1={layout.plot.left} x2={layout.plot.right} y1={layout.plot.bottom} y2={layout.plot.bottom} className="stroke-strong" strokeWidth={1} aria-hidden />
-        {layout.series.map((series) => (
-          <g key={series.index} data-chart-series={series.index}>
-            {series.points.map((point, i) => {
-              const on = point === hit;
-              /* One point is a dot. Points drawn on one place are one ring with their count inside it, never a pile
-                 of discs. The active mark is outlined in the text ink itself; nothing is drawn over it. */
-              return point.count < 2 ? (
-                <circle key={i} data-chart-mark={1} data-chart-active={on ? "" : undefined} cx={point.x} cy={point.y} r={scatterRadius(1)}
-                  fill={SERIES[series.index]} stroke={on ? "var(--color-primary)" : "var(--surface-card)"} strokeWidth={on ? 2 : 1.5} />
-              ) : (
-                <g key={i} data-chart-mark={point.count} data-chart-active={on ? "" : undefined}>
-                  <circle cx={point.x} cy={point.y} r={scatterRadius(point.count)} fill="var(--surface-card)" stroke={on ? "var(--color-primary)" : SERIES[series.index]} strokeWidth={on ? 2.5 : 1.75} />
-                  <circle cx={point.x} cy={point.y} r={scatterRadius(point.count) - 1} fill={SERIES[series.index]} fillOpacity={0.16} />
-                  <text data-chart-count={point.count} x={point.x} y={point.y + 3.9} textAnchor="middle" className="fill-primary text-[11px] font-semibold tabular-nums">{`×${point.count}`}</text>
-                </g>
-              );
-            })}
-          </g>
-        ))}
+        {layout.marks.map((mark, i) => {
+          const on = mark === hit;
+          /* One place is one dot, of every series with points there, and never a pile of discs. The active one is outlined in the text's own ink. */
+          return (
+            <g key={i} data-chart-mark={mark.count} data-chart-mark-series={mark.parts.map((part) => part.series).join(" ")} data-chart-active={on ? "" : undefined}>
+              {mark.parts.length > 1 ? mark.parts.map((part, at) => <path key={part.series} d={slice(mark, at, mark.parts.length)} fill={SERIES[part.series]} />) : null}
+              <circle cx={mark.x} cy={mark.y} r={SCATTER_RADIUS} fill={mark.parts.length > 1 ? "none" : SERIES[mark.parts[0]!.series]} stroke={on ? "var(--color-primary)" : "none"} strokeWidth={2} />
+              {mark.label ? <text data-chart-count={mark.count} x={mark.label.x} y={mark.label.y + 4} textAnchor="middle" stroke="var(--surface-card)" strokeWidth={3} strokeLinejoin="round" paintOrder="stroke"
+                className="fill-primary text-[11px] font-semibold tabular-nums">{countText(mark.count)}</text> : null}
+            </g>
+          );
+        })}
       </svg>
     );
-    /* Every other mark, as drawn, so the tooltip keeps clear ground from each of them. */
-    const scatterInk: Spot[] = layout.series.flatMap((series) => series.points.filter((point) => point !== hit).map((point) => ({ x: point.x, y: point.y, r: scatterRadius(point.count) })));
-    if (hit && active) {
-      const reach = scatterRadius(hit.count);
-      const clear = { left: hit.x - reach, right: hit.x + reach };
-      if (crowded && chart.series.length > 1) readout = (
-        <div data-chart-readout className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0 text-ui leading-tight">
-          <span data-chart-tooltip className="flex min-w-0 items-center gap-1.5 font-semibold text-primary">
-            <Key index={active.series} line={false} />
-            <span className="[overflow-wrap:anywhere]">{chart.series[active.series].name}</span>
-            {hit.count > 1 ? <span className="tabular-nums text-secondary">{`×${hit.count}`}</span> : null}
+    if (hit) readout = (
+      <Readout at={hit.x}>
+        {hit.parts.map((part) => (
+          <span key={part.series} data-chart-tooltip className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5">
+            <Key index={part.series} shape={keyShape} />
+            <span className="[overflow-wrap:anywhere]">{chart.series[part.series]!.name}</span>
+            {part.count > 1 ? <span className="tabular-nums">{countText(part.count)}</span> : null}
+            <span className="font-semibold tabular-nums text-primary">{`${xRead(chart.xLabel, part)} · ${span(part.vy, part.vyMax, format.value)}`}</span>
           </span>
-          <span className="font-semibold tabular-nums text-primary">{`${xRead(chart.xLabel, hit)} · ${span(hit.vy, hit.vyMax, format.value)}`}</span>
-        </div>
-      );
-      tip = (
-        <PlotTip clear={clear} y={hit.y} plot={layout.plot} width={width} marks={scatterInk} onCrowded={chart.series.length > 1 ? setCrowded : undefined}>
-          <div data-chart-tooltip className="mb-1 flex items-center gap-2 font-semibold text-primary">
-            <Key index={active.series} line={false} />
-            {chart.series[active.series].name}
-            {hit.count > 1 ? <span className="tabular-nums text-secondary">{`×${hit.count}`}</span> : null}
-          </div>
-          {/* On a narrow plot the axis names stay on the axes and the tooltip carries the two values alone, so it is
-              small enough to find ground clear of every other mark. */}
-          {width < NARROW_PLOT ? (
-            <div data-chart-tooltip-compact className="font-semibold tabular-nums text-primary">{`${xRead(chart.xLabel, hit)} · ${span(hit.vy, hit.vyMax, format.value)}`}</div>
-          ) : (
-            <div className="grid grid-cols-[max-content_1fr] gap-x-2 gap-y-px">
-              <span className="text-right font-semibold tabular-nums whitespace-nowrap text-primary">{span(hit.vx, hit.vxMax, format.xValue)}</span>
-              <span className="whitespace-nowrap text-secondary">{chart.xLabel ?? "x"}</span>
-              <span className="text-right font-semibold tabular-nums whitespace-nowrap text-primary">{span(hit.vy, hit.vyMax, format.value)}</span>
-              <span className="whitespace-nowrap text-secondary">{chart.yLabel ?? "y"}</span>
-            </div>
-          )}
-        </PlotTip>
-      );
-    }
+        ))}
+      </Readout>
+    );
   }
 
   const move = (step: number) => {
-    if (layout?.kind === "scatter") {
-      const flat = layout.series.flatMap((series) => series.points.map((_, index) => ({ series: series.index, index })));
-      if (!flat.length) return;
-      const now = active ? flat.findIndex((entry) => entry.series === active.series && entry.index === active.index) : -1;
-      setActive(flat[(now + step + flat.length) % flat.length]);
-    } else {
-      setActive((current) => ({ series: 0, index: Math.max(0, Math.min(count - 1, (current?.index ?? (step > 0 ? -1 : count)) + step)) }));
-    }
+    const stops = layout?.kind === "scatter" ? layout.marks.length : count;
+    if (!stops) return;
+    const from = active ?? (step > 0 ? -1 : stops);
+    setActive(layout?.kind === "scatter" ? (from + step + stops) % stops : Math.max(0, Math.min(stops - 1, from + step)));
   };
 
   const tableSwitch = (
@@ -480,19 +351,18 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
       style={table ? undefined : { minHeight: RESERVED_HEIGHT.chart }}
     >
       <figcaption className="flex min-w-0 items-center gap-2">
-        <span data-chart-title className="tl-fig-title min-w-0 flex-1">{name}</span>
+        {/* With no legend under it, the title's row is the one above the plot. */}
+        <span className="relative flex min-w-0 flex-1 items-center self-stretch">
+          <span data-chart-title className="tl-fig-title min-w-0" style={!legend && readout ? { visibility: "hidden" } : undefined}>{name}</span>
+          {legend ? null : readout}
+        </span>
         {tableSwitch}
       </figcaption>
       {legend ? (
         /* The legend has the card's whole width, so on a phone its series wrap less and the plot keeps its height;
-           the table switch stays on the title's row. */
-        <div
-          ref={legendRow}
-          className="mt-1 flex min-w-0 items-start overflow-hidden"
-          /* The readout takes the legend's row at the legend's own height, so the plot under it does not move. */
-          style={readout && legendHeight ? { height: legendHeight, alignItems: "center" } : undefined}
-        >
-          {readout ?? <div data-chart-legend className="-ml-2 flex min-w-0 flex-1 flex-wrap gap-x-0.5 gap-y-0.5">
+           the table switch stays on the title's row. What the pointer is at takes this row, at this row's own height; a press on it brings the legend back. */
+        <div className="relative mt-1 min-w-0" onPointerDown={readout ? () => setActive(null) : undefined}>
+          <div data-chart-legend className="-ml-2 flex min-w-0 flex-wrap gap-x-0.5 gap-y-0.5" style={readout ? { visibility: "hidden" } : undefined}>
             {chart.series.map((series, index) => (
               <button
                 key={index}
@@ -502,11 +372,12 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
                 onClick={() => toggle(index)}
                 className={VISUAL_CONTROL}
               >
-                <Key index={index} line={lineKey} />
+                <Key index={index} shape={keyShape} />
                 <span className="[overflow-wrap:anywhere]">{series.name}</span>
               </button>
             ))}
-          </div>}
+          </div>
+          {readout}
         </div>
       ) : null}
       {table ? (
@@ -525,7 +396,6 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
           className="relative mt-1.5 min-h-[130px] w-full min-w-0 flex-1 basis-0 rounded-[6px]"
         >
           {plot}
-          {tip}
         </div>
       )}
     </figure>

@@ -448,10 +448,22 @@ function useTableEdges(watch: unknown, enabled: boolean): { ref: RefObject<HTMLD
     const element = ref.current;
     if (!element || !enabled || typeof ResizeObserver === "undefined") return;
     const read = () => {
-      const overflows = element.scrollWidth > element.clientWidth + 1;
+      const heads = [...element.querySelectorAll<HTMLElement>("thead th")];
+      const spare = parseFloat(element.style.getPropertyValue("--md-table-end")) || 0;
+      const over = element.scrollWidth - spare - element.clientWidth;
+      const overflows = over > 1;
+      /* The box comes to rest where a column begins right after the pinned one,
+         so no column is seen as a slice beside it. Its far end is such a place
+         too: the last column takes the room that is missing. */
+      const first = heads[0]?.offsetWidth ?? 0;
+      const starts = heads.slice(1).map((cell) => cell.offsetLeft - first);
+      const last = overflows ? starts.find((start) => start >= over) ?? over : 0;
+      const end = overflows ? Math.max(0, last - over) : 0;
+      if (Math.abs(end - spare) > 0.5) element.style.setProperty("--md-table-end", `${end}px`);
+      element.style.scrollPaddingLeft = overflows ? `${first}px` : "";
       const right = element.scrollLeft + element.clientWidth + 1;
       let hidden = 0;
-      if (overflows) for (const cell of element.querySelectorAll<HTMLElement>("thead th")) if (cell.offsetLeft + cell.offsetWidth > right) hidden++;
+      if (overflows) for (const [at, cell] of heads.entries()) if (cell.offsetLeft + cell.offsetWidth - (at === heads.length - 1 ? spare : 0) > right) hidden++;
       const next = { overflows, hidden, start: element.scrollLeft > 1, end: right < element.scrollWidth };
       setEdges((now) => (now.overflows === overflows && now.hidden === hidden && now.start === next.start && now.end === next.end ? now : next));
     };
@@ -459,7 +471,8 @@ function useTableEdges(watch: unknown, enabled: boolean): { ref: RefObject<HTMLD
     /* It also reads once as it starts, with the layout already done. */
     const observer = new ResizeObserver(read);
     observer.observe(element);
-    for (const child of element.children) observer.observe(child);
+    /* The columns too: the first can widen while the table keeps its width. */
+    for (const child of element.querySelectorAll("table, thead th")) observer.observe(child);
     return () => { element.removeEventListener("scroll", read); observer.disconnect(); };
   }, [watch, enabled]);
   return { ref, edges };
@@ -581,7 +594,7 @@ function componentRaw(lang: ComponentLanguage, code: string): ReactNode {
 }
 
 /* A registered fence that is not drawn, on a surface where it could have
-   been: its source under one line that says why. */
+   been: one line that says why, with its source behind a press. */
 function componentFailed(lang: ComponentLanguage, code: string, cause: ComponentFailure, key?: string): ReactNode {
   return <ComponentSource key={key} lang={lang} cause={cause}>{componentRaw(lang, code)}</ComponentSource>;
 }
@@ -904,17 +917,8 @@ function runNode(run: MdRun, closing: boolean, interrupted = false, tail: string
     return { node: fenceCode(`c${run.key}`, run.open, run.lang, run.joined, cause), block: true };
   }
   if (run.component) {
-    /* Its own lines, verbatim, at the component's reserved height; the line
-       still being written is inside the box with them. */
-    return {
-      node: (
-        <OpenComponentBox key={`o${run.key}`} lang={run.component}>
-          <MdChunk nodes={regionNodes(run.body)} />
-          {tail === null ? null : `\n${tail}`}
-        </OpenComponentBox>
-      ),
-      block: true,
-    };
+    /* One line at the component's reserved height: half-written code tells the reader nothing. */
+    return { node: <OpenComponentBox key={`o${run.key}`} lang={run.component} />, block: true };
   }
   /* An open fence stays verbatim: its body is code, and a growing <pre> would
      re-run highlight.js on every delta. The lines already written accumulate
@@ -949,6 +953,7 @@ function closeRun(state: MdStreamState, interrupted = false): void {
 
 /** One more verbatim line of an open fence, appended to its own region. */
 function pushFenceLine(run: Extract<MdRun, { kind: "fence" }>, line: string, key: number): void {
+  if (run.component) return;
   const chunk = chunkFor(run.body, 0, false);
   if (run.shown++ > 0) chunk.nodes.push("\n");
   chunk.nodes.push(<Fragment key={key}>{line}</Fragment>);

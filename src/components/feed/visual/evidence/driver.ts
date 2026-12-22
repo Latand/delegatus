@@ -249,8 +249,7 @@ async function reading(page: Page, phone: boolean) {
         const style = getComputedStyle(element);
         let alpha = 1;
         for (let at: Element | null = element; at; at = at.parentElement) alpha *= Number(getComputedStyle(at).opacity);
-        const inMark = element.closest("[data-chart-mark]");
-        const under = inMark ? rgba(getComputedStyle(inMark.querySelector("circle")!).fill) : ground(element);
+        const under = ground(element);
         const ink = rgba(element instanceof SVGElement ? style.fill : style.color);
         const seen = ratio(over(ink, under, ink[3]! * alpha), under);
         if (seen < 4.5) faint.push(`"${words.slice(0, 30)}" ${seen.toFixed(2)}`);
@@ -272,7 +271,7 @@ async function reading(page: Page, phone: boolean) {
         height: Math.round(figure.getBoundingClientRect().height),
         axisTitles: [...figure.querySelectorAll("[data-chart-axis-title]")].map((title) => title.textContent ?? ""),
         counts: [...figure.querySelectorAll("[data-chart-count]")].map((count) => count.textContent ?? ""),
-        /* Every scatter mark as drawn: its series, how many points it stands for, its centre and radius, and whether its count sits inside it. */
+        /* Every scatter mark as drawn: its series, how many points it stands for, its centre and radius, and how far its count stands from it. */
         marks: [...figure.querySelectorAll<SVGElement>("[data-chart-mark]")].map((mark) => {
           const circle = (mark.tagName === "circle" ? mark : mark.querySelector("circle")!).getBoundingClientRect();
           const count = mark.querySelector("[data-chart-count]");
@@ -280,10 +279,10 @@ async function reading(page: Page, phone: boolean) {
           if (count) range.selectNodeContents(count);
           const text = count ? range.getBoundingClientRect() : null;
           return {
-            series: mark.closest("[data-chart-series]")?.getAttribute("data-chart-series") ?? "",
+            series: mark.getAttribute("data-chart-mark-series") ?? "",
             count: Number(mark.getAttribute("data-chart-mark")),
-            x: circle.left + circle.width / 2, y: circle.top + circle.height / 2, r: circle.width / 2,
-            countInside: text ? text.left >= circle.left && text.right <= circle.right && text.top >= circle.top && text.bottom <= circle.bottom : null,
+            x: circle.left + circle.width / 2, y: circle.top + circle.height / 2, r: Number(mark.querySelector("circle")!.getAttribute("r")),
+            label: text ? { left: text.left, right: text.right, top: text.top, bottom: text.bottom } : null,
           };
         }),
         xLabels: [...figure.querySelectorAll("[data-chart-axes] > text:not([data-chart-axis-title])")].map((label) => label.textContent ?? ""),
@@ -304,6 +303,7 @@ async function reading(page: Page, phone: boolean) {
           hint,
           expand: figure.querySelector("[data-diagram-expand]") !== null,
           /* The stable-height budget: what the row reserved while it was queued, and what the drawing took. */
+          cutAtStart: scroller ? Math.round(scroller.scrollLeft) : 0,
           estimate: Number(figure.dataset.diagramEstimate),
           drawnHeight: image?.height ?? 0,
         };
@@ -340,13 +340,15 @@ async function reading(page: Page, phone: boolean) {
           columnsNotWhole: notWhole,
           columnCount: columns.length,
           cutValues,
+          /* A column's words cut through at rest: a slice that says nothing. The ground of a column that starts at the edge is no slice. */
+          slices: [...box.querySelectorAll<HTMLElement>("thead th")].filter((th) => { const at = th.getBoundingClientRect(); const edge = first?.getBoundingClientRect().right ?? outer.left; return th.cellIndex > 0 && at.left < edge - 1.5 && at.right > edge + 1.5; }).length,
           headers: box.querySelectorAll("[data-md-table-sort]").length,
           moreCue: /transparent/.test(box.style.maskImage),
           firstColumnPinned: first ? getComputedStyle(first).position === "sticky" : false,
           firstColumnWhole: firstBox ? firstBox.left >= outer.left - 0.5 && firstBox.right <= outer.right + 0.5 : false,
         };
       }),
-      sources: [...document.querySelectorAll<HTMLElement>("[data-feed-component-failed]")].map((block) => ({ cause: block.dataset.componentFailure, words: block.firstElementChild?.textContent?.trim() ?? "" })),
+      sources: [...document.querySelectorAll<HTMLElement>("[data-feed-component-failed]")].map((block) => ({ cause: block.dataset.componentFailure, words: block.querySelector("[data-component-why]")?.textContent?.trim() ?? "" })),
       openWords: document.querySelector("[data-feed-component-writing]")?.textContent?.trim() ?? "",
       cutLabels,
       titleOverlap,
@@ -471,6 +473,7 @@ export async function captureFrames(browser: Browser, server: VisualEvidenceServ
         const words = table.hint;
         if (table.scrollsSideways && ((table.inFrame && !table.hintVisible) || !words || table.hintPx < 11 || table.hintCount !== table.columnsNotWhole || (table.columnsNotWhole > 0 && !words.includes(String(table.columnsNotWhole))))) fail(`a table hides columns and the words above it do not name them (${JSON.stringify(table)})`, at);
         if (!table.scrollsSideways && table.hint) fail(`a table that fits says it scrolls (${JSON.stringify(table)})`, at);
+        if (table.slices) fail(`a table shows a slice of ${table.slices} columns beside its first (${JSON.stringify(table)})`, at);
         if (table.scrollsSideways && table.emptyBeside > 16) fail(`a table scrolls while ${table.emptyBeside} px of its row stay empty beside it`, at);
         if (table.scrollsSideways && (!table.moreCue || !table.firstColumnPinned || !table.firstColumnWhole)) fail(`a table hides columns with no cue or loses its first column (${JSON.stringify(table)})`, at);
       }
@@ -600,14 +603,21 @@ export async function captureFrames(browser: Browser, server: VisualEvidenceServ
             /* The unit the real answer gave its value axis, whole, in its title: after the label, or inside a label that already names it. */
             const unit = (JSON.parse(list.find((entry) => entry.number === 4)!.answer.match(/```chart\n([\s\S]*?)\n```/)![1]!) as { unit?: string }).unit ?? "";
             if (!chart?.axisTitles.some((title) => !title.endsWith("…") && title.toLowerCase().includes(unit.toLowerCase()))) fail(`the scatter chart's value axis does not carry its unit ${unit} (${chart?.axisTitles.join(" | ")})`);
-            /* The 2026-12-01 amendment: points drawn on one place are one mark with «×N» inside it, never a pile of discs. */
+            /* The 2026-12-01 amendment: points drawn on one place are one mark with «×N» beside it, never a pile of discs, and every mark stands where its value is. */
             const points = (JSON.parse(list.find((entry) => entry.number === 4)!.answer.match(/```chart\n([\s\S]*?)\n```/)![1]!) as { series: { data: unknown[] }[] }).series.reduce((sum, series) => sum + series.data.length, 0);
             const marks = chart?.marks ?? [];
             if (marks.reduce((sum, mark) => sum + mark.count, 0) !== points) fail(`the scatter marks stand for ${marks.reduce((sum, mark) => sum + mark.count, 0)} of ${points} points`);
             if (!marks.some((mark) => mark.count > 1)) fail("the scatter chart merges no coincident points");
-            if (marks.some((mark) => mark.count > 1 && !mark.countInside)) fail(`a merged mark's count is not inside it (${JSON.stringify(marks.filter((mark) => mark.count > 1))})`);
+            const apart = (label: { left: number; right: number; top: number; bottom: number }, mark: { x: number; y: number; r: number }) => Math.hypot(Math.max(label.left - mark.x, 0, mark.x - label.right), Math.max(label.top - mark.y, 0, mark.y - label.bottom)) - mark.r;
+            for (const mark of marks) {
+              if (mark.count > 1 && !mark.label) { fail(`a merged mark carries no count (${JSON.stringify(mark)})`); continue; }
+              if (!mark.label) continue;
+              const own = apart(mark.label, mark);
+              if (own > 9) fail(`a count stands ${own.toFixed(1)} px from its mark`);
+              for (const other of marks) if (other !== mark && apart(mark.label, other) < Math.max(1, own - 0.5)) fail(`a count stands nearer to another mark than to its own (${JSON.stringify([mark, other])})`);
+            }
             for (const [i, a] of marks.entries()) for (const b of marks.slice(i + 1)) {
-              if (a.series === b.series && Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r - 0.1) fail(`two marks of one series overlap: ${JSON.stringify([a, b])}`);
+              if (Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r - 0.1) fail(`two marks overlap: ${JSON.stringify([a, b])}`);
             }
           }
           if (number === 2 && !read.charts[0]?.xLabels.includes("23")) fail(`the zero day is not named on the axis (${read.charts[0]?.xLabels.join(" ")})`);
@@ -634,26 +644,24 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
     await page.screenshot({ path: path.join(out, file) });
     frames.push({ file, variant: record.variant, name: record.name, width: record.width, theme: record.theme, lang: record.lang, engine: record.engine, note: record.note });
   };
-  /* Where a chart's tooltip stands: inside the plot, clear of every axis label, inside its card. */
+  /* Where a chart's tooltip stands: above the plot, so it covers nothing drawn there, inside its card, clear of the title and of the table switch. */
   const tipPlace = (page: Page) => page.evaluate(() => {
-    const tip = document.querySelector("[data-chart-tooltip-box]")!.getBoundingClientRect();
+    const box = document.querySelector<HTMLElement>("[data-chart-tooltip-box]")!;
+    const tip = box.getBoundingClientRect();
     const figure = document.querySelector("[data-feed-component=chart]")!;
-    const plot = figure.querySelector("[data-chart-plot]")!.getBoundingClientRect();
     const card = figure.getBoundingClientRect();
-    const inside = (outer: DOMRect) => tip.left >= outer.left - 0.5 && tip.right <= outer.right + 0.5 && tip.top >= outer.top - 0.5 && tip.bottom <= outer.bottom + 0.5;
-    const covered = [...figure.querySelectorAll("[data-chart-axes] text, [data-chart-count]")].filter((label) => {
-      /* A count that belongs to another mark may pass under the tooltip; the hovered mark's own count may not. */
-      /* The described mark's own count may sit beside the tooltip; any other mark's count may not be under it. */
-      if (label.closest("[data-chart-active]")) return false;
-      const range = document.createRange();
-      range.selectNodeContents(label);
-      const box = range.getBoundingClientRect();
-      return box.right > tip.left && box.left < tip.right && box.bottom > tip.top && box.top < tip.bottom;
-    }).map((label) => label.textContent ?? "");
-    /* The active marks stay in sight beside the tooltip. */
-    const marks = [...figure.querySelectorAll("[data-chart-mark], svg > g > circle")].filter((mark) => { const box = mark.getBoundingClientRect(); const [x, y] = [box.left + box.width / 2, box.top + box.height / 2]; return x > tip.left && x < tip.right && y > tip.top && y < tip.bottom; }).length;
-    return { text: (document.querySelector("[data-chart-tooltip-box]") as HTMLElement).innerText.replace(/\s+/g, " "), insidePlot: inside(plot), insideCard: inside(card), axisLabelsCovered: covered, marksCovered: marks };
+    const drawn = [...figure.querySelectorAll("[data-chart-plot] svg text, [data-chart-plot] svg circle, [data-chart-plot] svg path, [data-chart-plot] svg rect")].map((mark) => mark.getBoundingClientRect()).filter((at) => at.width > 0 || at.height > 0);
+    const over = (at: DOMRect) => at.right > tip.left && at.left < tip.right && at.bottom > tip.top + 0.5 && at.top < tip.bottom - 0.5;
+    const beside = [...figure.querySelectorAll<HTMLElement>("[data-chart-title], [data-chart-table-toggle]")].filter((at) => getComputedStyle(at).visibility !== "hidden" && over(at.getBoundingClientRect())).map((at) => at.innerText);
+    return {
+      text: box.innerText.replace(/\s+/g, " "),
+      insideCard: tip.left >= card.left - 0.5 && tip.right <= card.right + 0.5 && tip.top >= card.top - 0.5 && tip.bottom <= card.bottom + 0.5,
+      cut: box.scrollWidth > box.clientWidth + 1,
+      covers: drawn.filter(over).length,
+      beside,
+    };
   });
+  const badTip = (tip: Awaited<ReturnType<typeof tipPlace>>) => !tip.insideCard || tip.cut || tip.covers > 0 || tip.beside.length > 0;
   await pool(([320, 390, 560, 768, 1440] as const).flatMap((width) => LANGS.map((lang) => ({ width, lang }))), async ({ width, lang }) => {
     const theme = width === 390 || width === 768 ? "dark" : "light";
     const tag = `${width}-${theme}-${lang}`;
@@ -672,22 +680,19 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         await page.locator("[data-chart-tooltip]").waitFor();
         await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         const tip = await tipPlace(page);
-        if (!tip.insidePlot || !tip.insideCard) failures.push(`${tag}: the chart tooltip leaves its plot (${JSON.stringify(tip)})`);
-        if (tip.axisLabelsCovered.length) failures.push(`${tag}: the chart tooltip covers axis labels: ${tip.axisLabelsCovered.join(", ")}`);
-        if (tip.marksCovered) failures.push(`${tag}: the chart tooltip covers ${tip.marksCovered} marks`);
-        /* At 320 px the legend's keys above the plot name the series, and the tooltip has the key and the value of each. */
-        if (width === 320 ? (tip.text.match(/\$/g) ?? []).length !== 2 : !/Claude/.test(tip.text) || !/Codex/.test(tip.text)) failures.push(`${tag}: the tooltip does not list every series (${tip.text})`);
+        if (badTip(tip)) failures.push(`${tag}: the chart tooltip covers something or is cut (${JSON.stringify(tip)})`);
+        if (!/Claude/.test(tip.text) || !/Codex/.test(tip.text)) failures.push(`${tag}: the tooltip does not list every series (${tip.text})`);
         if (!(lang === "uk" ? /\d+,\d\d\s?\$/ : /\$\d+\.\d\d/).test(tip.text)) failures.push(`${tag}: the tooltip's currency is not in the ${lang} format (${tip.text})`);
         await shot(page, { variant: 1, name: names[1], width, theme, lang, engine: "claude", suffix: "tooltip", note: tip.text });
         if (!phone) await page.mouse.move(2, 2); else await page.touchscreen.tap(195, 120);
-        /* Keyboard: the plot takes focus and the arrows step through the days; the tooltip keeps to the plot at every one. */
+        /* Keyboard: the plot takes focus and the arrows step through the days; the tooltip covers nothing at any of them. */
         await page.locator("[data-chart-plot]").focus();
         for (let day = 0; day < 14; day++) {
           await page.keyboard.press("ArrowRight");
           await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           if (!await page.locator("[data-chart-tooltip]").count()) { failures.push(`${tag}: the arrow keys show no tooltip`); break; }
           const at = await tipPlace(page);
-          if (!at.insidePlot || at.axisLabelsCovered.length) failures.push(`${tag}: the tooltip at day ${day + 1} leaves the plot or covers ${at.axisLabelsCovered.join(", ")}`);
+          if (badTip(at)) failures.push(`${tag}: the tooltip at day ${day + 1} covers something or is cut (${JSON.stringify(at)})`);
         }
         await page.keyboard.press("Escape");
         const legend = page.locator("[data-chart-legend] button").nth(1);
@@ -739,25 +744,14 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         await settled(page);
         const mark = await page.evaluate(() => {
           /* A mark that stands for several points: the one the «доміно» frame was about. */
-          const box = document.querySelector("g[data-chart-mark] circle")!.getBoundingClientRect();
+          const box = [...document.querySelectorAll("[data-chart-mark]")].find((entry) => Number(entry.getAttribute("data-chart-mark")) > 1)!.querySelector("circle")!.getBoundingClientRect();
           return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
         });
         if (phone) await page.touchscreen.tap(mark.x, mark.y); else await page.mouse.move(mark.x, mark.y);
-        await page.locator("[data-chart-tooltip-box], [data-chart-readout]").first().waitFor();
+        await page.locator("[data-chart-tooltip-box]").waitFor();
         await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        /* Where the plot has no ground clear of the other marks, the same words take the legend's row instead. */
-        const readout = await page.evaluate(() => {
-          const row = document.querySelector<HTMLElement>("[data-chart-readout]");
-          if (!row) return null;
-          const box = row.getBoundingClientRect();
-          const plot = document.querySelector("[data-feed-component=chart] [data-chart-plot]")!.getBoundingClientRect();
-          const card = document.querySelector("[data-feed-component=chart]")!.getBoundingClientRect();
-          return { text: row.innerText.replace(/\s+/g, " "), abovePlot: box.bottom <= plot.top + 0.5, insideCard: box.left >= card.left - 0.5 && box.right <= card.right + 0.5 };
-        });
-        const tip = readout
-          ? { text: readout.text, insidePlot: readout.abovePlot && readout.insideCard, axisLabelsCovered: [] as string[], marksCovered: 0 }
-          : await tipPlace(page);
-        if (!tip.insidePlot || tip.axisLabelsCovered.length) failures.push(`${tag}: the scatter tooltip leaves the plot or covers ${tip.axisLabelsCovered.join(", ")}`);
+        const tip = await tipPlace(page);
+        if (badTip(tip)) failures.push(`${tag}: the scatter tooltip covers something or is cut (${JSON.stringify(tip)})`);
         if (!/×\d+/.test(tip.text)) failures.push(`${tag}: the scatter tooltip does not count the points its mark stands for (${tip.text})`);
         /* The active mark is outlined itself: no ring or disc is drawn over it or beside it. */
         const extra = await page.evaluate(() => [...document.querySelectorAll("[data-feed-component=chart] svg circle")].filter((circle) => !circle.closest("[data-chart-mark]")).length);
@@ -766,23 +760,7 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         /* The unit the real answer gave its value axis. */
         const unit = (JSON.parse(examples(lang, "codex")[3]!.answer.match(/```chart\n([\s\S]*?)\n```/)![1]!) as { unit?: string }).unit ?? "";
         if (unit && !tip.text.includes(unit)) failures.push(`${tag}: the scatter tooltip does not carry the unit ${unit} (${tip.text})`);
-        /* Item 4 of the operator's 2026-12-01 decision: the tooltip touched the mark at x = 3. Every mark it does
-           not describe keeps at least 2 px of clear ground from its edge, measured from the circle, not its centre. */
-        const gap = await page.evaluate(() => {
-          const tipBox = (document.querySelector("[data-chart-tooltip-box]") ?? document.querySelector("[data-chart-readout]"))!.getBoundingClientRect();
-          let nearest = Infinity;
-          for (const mark of document.querySelectorAll("[data-feed-component=chart] [data-chart-mark]")) {
-            const box = (mark.tagName === "circle" ? mark : mark.querySelector("circle")!).getBoundingClientRect();
-            const [cx, cy, r] = [box.left + box.width / 2, box.top + box.height / 2, box.width / 2];
-            if (mark.hasAttribute("data-chart-active")) continue;
-            const dx = Math.max(tipBox.left - cx, 0, cx - tipBox.right);
-            const dy = Math.max(tipBox.top - cy, 0, cy - tipBox.bottom);
-            nearest = Math.min(nearest, Math.hypot(dx, dy) - r);
-          }
-          return nearest;
-        });
-        if (gap < 2) failures.push(`${tag}: the scatter tooltip comes within ${gap.toFixed(1)} px of a mark it does not describe`);
-        await shot(page, { variant: 4, name: names[4], width, theme, lang, engine: "codex", suffix: "tooltip", note: `${readout ? "in the legend's row: " : ""}${tip.text} · nearest other mark ${gap.toFixed(1)} px from the tooltip` });
+        await shot(page, { variant: 4, name: names[4], width, theme, lang, engine: "codex", suffix: "tooltip", note: tip.text });
         if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join(" | ")}`);
       } catch (error) { failures.push(`${tag} scatter: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); } finally { await context.close(); }
     }
@@ -798,7 +776,6 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
           const box = document.querySelector<HTMLElement>("[data-md-table-sortable]")!;
           const outer = box.getBoundingClientRect();
           const cells = [...box.querySelectorAll("tbody tr td:first-child")].map((cell) => cell.getBoundingClientRect());
-          const others = [...box.querySelectorAll("tbody tr td:nth-child(2)")].map((cell) => cell.getBoundingClientRect());
           return {
             scrolled: Math.round(box.scrollLeft),
             whole: cells.every((cell) => cell.left >= outer.left - 0.5 && cell.right <= outer.right + 0.5 && cell.width > 40),
@@ -807,7 +784,8 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
             onTop: [...box.querySelectorAll("tbody tr td:first-child")].every((cell, i) => { const hit = document.elementFromPoint(cells[i]!.left + cells[i]!.width / 2, cells[i]!.top + cells[i]!.height / 2)?.closest("td"); return !hit || hit === cell; }),
             cueRight: /transparent/.test(box.style.maskImage),
             scrollable: box.scrollWidth > box.clientWidth + 1,
-            secondColumnUnder: others.some((cell) => cell.left < cells[0]!.right - 1),
+            /* A column cut through by the pinned one's edge, once the box has come to rest. */
+            slices: [...box.querySelectorAll<HTMLElement>("thead th")].filter((th) => { const at = th.getBoundingClientRect(); return th.cellIndex > 0 && at.left < cells[0]!.right - 1.5 && at.right > cells[0]!.right + 1.5; }).length,
           };
         });
         const original = await rowsOf();
@@ -823,7 +801,9 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         };
         const lanes: Record<string, unknown>[] = [];
         const check = async (label: string) => {
+          await page.waitForTimeout(120);
           const lane = await laneColumn();
+          if (lane.slices) failures.push(`${tag}: sorted by ${label}, a slice of a column stands beside the lane column (${JSON.stringify(lane)})`);
           lanes.push({ sort: label, ...lane });
           if (!lane.whole || !lane.atLeftEdge || !lane.onTop) failures.push(`${tag}: sorted by ${label}, the lane column is not whole at the table's left edge (${JSON.stringify(lane)})`);
           if (lane.scrollable && lane.scrolled === 0 && !lane.cueRight) failures.push(`${tag}: sorted by ${label}, the table hides columns with no cue`);
@@ -910,7 +890,7 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         const record: Record<string, unknown> = { tag, variant: number, labelPxInFeed: Math.round(before.scale * 130) / 10, scrollsSideways: before.scrollable, words: before.hint };
         if (before.scrollable) {
           if (before.hint !== translate(lang, "visual.diagram.scrolls")) failures.push(`${tag}: variant ${number} scrolls sideways and does not say so in ${lang} ("${before.hint}")`);
-          if (!/calc\(100% - \d+px\), transparent/.test(before.mask) || /^linear-gradient\(to right, transparent/.test(before.mask)) failures.push(`${tag}: variant ${number} at rest does not fade at its right edge alone (${before.mask})`);
+          if (/calc\(100% - \d+px\), transparent/.test(before.mask) !== before.left < before.most - 1 || /^linear-gradient\(to right, transparent/.test(before.mask) !== before.left > 1) failures.push(`${tag}: variant ${number} at rest does not fade at the edges that hide more (${JSON.stringify(before)})`);
           /* Scrolled to its far end: the cue moves to the left edge. */
           await figure.evaluate((element) => { const scroller = element.querySelector<HTMLElement>("[data-diagram-scroll]")!; scroller.scrollLeft = scroller.scrollWidth; });
           await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -935,6 +915,9 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         const openedPx = labelOf(opening);
         if (openedPx < 11 - 0.05) failures.push(`${tag}: variant ${number} opens in the full-screen viewer at ${openedPx.toFixed(1)} px labels; the feed showed ${record.labelPxInFeed} px`);
         if (openedPx < Number(record.labelPxInFeed) - 0.3) failures.push(`${tag}: variant ${number} opens smaller than the feed's own drawing (${openedPx.toFixed(1)} against ${record.labelPxInFeed} px)`);
+        const hinted = (await viewer.locator("[data-viewer-hint]").textContent())?.trim() ?? "";
+        const moves = opening.shown[0]! > width + 1;
+        if (hinted !== translate(lang, `viewer.hint.${phone ? "touch" : "mouse"}.${moves ? "zoomed" : "fit"}`)) failures.push(`${tag}: variant ${number} opens full screen without saying how it moves and zooms ("${hinted}")`);
         await shot(page, { variant: number, name: names[number], width, theme, lang, engine, suffix: "expanded", note: `the full-screen viewer as it opens: labels at ${openedPx.toFixed(1)} px` });
         /* "0" gives the whole drawing, which has to be whole in the viewer. */
         await page.keyboard.press("0");
@@ -1026,12 +1009,12 @@ async function drawAll(page: Page, sources: string[]): Promise<{ state: string |
     await page.waitForFunction((index) => {
       const row = document.querySelectorAll("[data-feed-kind=answer]")[index]!;
       const diagram = row.querySelector("[data-feed-component=diagram]");
-      return diagram ? diagram.getAttribute("data-diagram-state") !== "queued" && (diagram.getAttribute("data-diagram-state") !== "drawn" || (diagram.querySelector("img")?.naturalWidth ?? 0) > 0) : row.querySelector("pre") !== null;
+      return diagram ? diagram.getAttribute("data-diagram-state") !== "queued" && (diagram.getAttribute("data-diagram-state") !== "drawn" || (diagram.querySelector("img")?.naturalWidth ?? 0) > 0) : row.querySelector("[data-feed-component-failed]") !== null;
     }, i, { timeout: 60_000 });
   }
   return page.evaluate(() => [...document.querySelectorAll("[data-feed-kind=answer]")].map((row) => ({
     state: row.querySelector("[data-feed-component=diagram]")?.getAttribute("data-diagram-state") ?? null,
-    raw: row.querySelector("[data-feed-component=diagram]") === null && row.querySelector("pre") !== null,
+    raw: row.querySelector("[data-feed-component=diagram]") === null && row.querySelector("[data-feed-component-failed]") !== null,
   })));
 }
 
@@ -1358,10 +1341,10 @@ export async function measureBudget(browser: Browser, server: VisualEvidenceServ
       await show(page, [...earlier, turn(L("Draw the big schema.", "Намалюй велику схему."), slow[0]!)]);
       await page.waitForFunction(() => (window as unknown as { llvVisual: { trace: () => { event: string }[] } }).llvVisual.trace().some((entry) => entry.event === "expired"), undefined, { timeout: 120_000 });
       await throttle(1);
-      await page.waitForFunction(() => document.querySelector("[data-feed-kind=answer] pre") !== null && !document.querySelector("[data-feed-component=diagram]"));
+      await page.waitForFunction(() => document.querySelector("[data-feed-component-failed]") !== null && !document.querySelector("[data-feed-component=diagram]"));
       const firstExpiry = (await trace(page)).find((entry) => entry.event === "expired");
       /* The expired diagram is its source under words that say why. */
-      const expiredWords = await page.evaluate(() => document.querySelector("[data-feed-component-failed]")?.firstElementChild?.textContent?.trim() ?? "");
+      const expiredWords = await page.evaluate(() => document.querySelector("[data-component-why]")?.textContent?.trim() ?? "");
       /* 2. The feed scrolls afterwards. */
       const scrolled = await page.evaluate(async (FEED) => {
         const scroller = document.querySelector<HTMLElement>(FEED);

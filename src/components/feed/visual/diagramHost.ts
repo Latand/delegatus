@@ -1,9 +1,10 @@
 import {
   DIAGRAM_FRAME_BASE, DIAGRAM_FRAME_ENTRY, DIAGRAM_FRAME_SANDBOX, DIAGRAM_LIMITS,
-  type DiagramReply, type DiagramRequest, type DiagramTheme,
+  type DiagramBox, type DiagramReply, type DiagramRequest, type DiagramTheme,
 } from "@/diagram-frame/protocol";
 
 import { checkDiagramSvg, withDiagramGround } from "./diagramSvg";
+import { readBoxes } from "./diagramView";
 
 /*
  * The Viewer's side of diagram rendering
@@ -15,7 +16,8 @@ import { checkDiagramSvg, withDiagramGround } from "./diagramSvg";
  */
 
 export type DiagramOutcome =
-  | { state: "drawn"; svg: string; width: number; height: number; title: string; type: string; cached: boolean }
+  /** `room` is the width the drawing was laid out for; `refitted` says the usual layout was too wide for it and this is a closer one. */
+  | { state: "drawn"; svg: string; width: number; height: number; title: string; type: string; cached: boolean; boxes: DiagramBox[]; room: number; refitted: boolean }
   | { state: "raw"; reason: string }
   /** Automatic rendering stopped after two expiries: the row offers a "draw" control. */
   | { state: "manual" };
@@ -56,7 +58,16 @@ export function diagramInputRefusal(source: string): string | null {
 export const DIAGRAM_CACHE = { entries: 64, bytes: 8 * 1024 * 1024 } as const;
 const CACHE_ENTRIES = DIAGRAM_CACHE.entries;
 const CACHE_BYTES = DIAGRAM_CACHE.bytes;
-type Drawn = Extract<DiagramOutcome, { state: "drawn" }>;
+export type Drawn = Extract<DiagramOutcome, { state: "drawn" }>;
+
+/** Whether another layout could show this drawing better in `room`: it no longer fits, or was drawn close for a room that has since grown. */
+export function outgrown(drawn: Drawn, room: number): boolean {
+  if (Math.abs(room - drawn.room) <= ROOM_SLACK) return false;
+  if (room > drawn.room) return drawn.refitted;
+  return drawn.width > room;
+}
+/** A pane a few px wider or narrower is the same room: the drawing is only scaled. */
+const ROOM_SLACK = 12;
 const cache = new Map<string, Drawn>();
 let cacheBytes = 0;
 
@@ -112,6 +123,7 @@ export function diagramFrameDocument(assetOrigin: string): string {
 
 interface Job {
   source: string;
+  room: number;
   theme: DiagramTheme;
   themeKey: string;
   manual: boolean;
@@ -151,11 +163,11 @@ export class DiagramHost {
    * Draws `source`, or says why not. The promise always settles; `cancel`
    * withdraws a request that has not started (the row left the view).
    */
-  request(source: string, theme: DiagramTheme, themeKey: string, manual = false): { outcome: Promise<DiagramOutcome>; cancel: () => void } {
+  request(source: string, theme: DiagramTheme, themeKey: string, room: number, manual = false): { outcome: Promise<DiagramOutcome>; cancel: () => void } {
     const refusal = diagramInputRefusal(source);
     if (refusal) return { outcome: Promise.resolve({ state: "raw", reason: refusal }), cancel() {} };
     const hit = cachedDiagram(themeKey, source);
-    if (hit) {
+    if (hit && !outgrown(hit, room)) {
       trace({ event: "cache-hit", source: sourceId(source) });
       return { outcome: Promise.resolve(hit), cancel() {} };
     }
@@ -163,7 +175,7 @@ export class DiagramHost {
     if (this.stopped && !manual) return { outcome: Promise.resolve({ state: "manual" }), cancel() {} };
     let job!: Job;
     const outcome = new Promise<DiagramOutcome>((settle) => {
-      job = { source, theme, themeKey, manual, settle, cancelled: false };
+      job = { source, room, theme, themeKey, manual, settle, cancelled: false };
     });
     if (manual) this.queue.unshift(job); else this.queue.push(job);
     trace({ event: "queued", source: sourceId(source) });
@@ -216,7 +228,7 @@ export class DiagramHost {
     const id = sourceId(job.source);
     const port = await this.ensureFrame();
     if (!port) return { state: "raw", reason: "frame_unavailable" };
-    const request: DiagramRequest = { id: this.nextId++, source: job.source, theme: job.theme };
+    const request: DiagramRequest = { id: this.nextId++, source: job.source, theme: job.theme, room: job.room };
     const started = performance.now();
     trace({ event: "start", source: id });
     const reply = await new Promise<DiagramReply | null>((resolve) => {
@@ -257,6 +269,7 @@ export class DiagramHost {
     const drawn: Drawn = {
       state: "drawn", svg: withDiagramGround(checked, job.theme.card), width: checked.width, height: checked.height,
       title: (typeof reply.title === "string" && reply.title) || checked.title, type: String(reply.type), cached: false,
+      boxes: readBoxes(reply.boxes, checked.width, checked.height), room: job.room, refitted: reply.refitted === true,
     };
     rememberDiagram(job.themeKey, job.source, drawn);
     trace({ event: "drawn", source: id, ms, detail: `${reply.type} parse ${reply.parseMs} render ${reply.renderMs} ${JSON.stringify(reply.counts)}` });

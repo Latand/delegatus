@@ -66,8 +66,27 @@ function ranks(edges: [string, string][]): { deep: number; wide: number } {
   return { deep: longest, wide: Math.max(1, ...perRank.values()) };
 }
 
-/** The drawing's size in CSS px at full size, estimated from its text. */
-export function estimateDiagramSize(source: string): { width: number; height: number } {
+/**
+ * The drawing's size in CSS px at full size, estimated from its text. With a
+ * `room` the usual layout is too wide for, it is the size of the closer
+ * layout the renderer tries next, and of the one from the top down for a
+ * flowchart that runs sideways.
+ */
+export function estimateDiagramSize(source: string, room = Infinity): { width: number; height: number } {
+  const usual = estimate(source);
+  if (usual.width <= room) return usual;
+  const close = { width: Math.round(usual.width * CLOSE.width), height: Math.max(MIN, Math.round(usual.height * CLOSE.height)) };
+  if (close.width <= room || !SIDEWAYS.test(source)) return close;
+  const down = estimate(source.replace(SIDEWAYS, "$1TB"));
+  const turned = { width: Math.round(down.width * CLOSE.width), height: Math.max(MIN, Math.round(down.height * CLOSE.height)) };
+  return turned.width < close.width ? turned : close;
+}
+
+/** What the renderer's closer layout keeps of the usual one's measures. */
+const CLOSE = { width: 0.78, height: 0.8 };
+const SIDEWAYS = /^(\s*(?:flowchart|graph)\s+)(?:LR|RL)\b/m;
+
+function estimate(source: string): { width: number; height: number } {
   const lines = source.split("\n").filter((line) => line.trim() && !/^\s*(%%|accTitle|accDescr|---)/.test(line));
   const head = lines.find((line) => /^\s*(sequenceDiagram|stateDiagram|flowchart|graph)\b/.test(line)) ?? "";
   let height: number;

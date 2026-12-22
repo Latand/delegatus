@@ -121,6 +121,11 @@
 .tl-prose [data-md-table-sortable][data-md-table-moved] :is(th, td):first-child { box-shadow: 6px 0 6px -6px var(--color-strong); }
 .tl-prose [data-md-table-sortable] :is(th, td) { overflow-wrap: normal; }
 .tl-prose [data-md-table-sortable] th { padding: 0 16px 0 0; }
+/* It rests where a column begins beside the first one; the last column has the room its own place needs (`useTableEdges`). */
+.tl-prose [data-md-table-sortable] { scroll-snap-type: x mandatory; }
+/* The heading's button marks the place: a snap area wider than the room beside the first column may rest anywhere inside it. */
+.tl-prose [data-md-table-sortable] th:not(:first-child) > .tl-sort { scroll-snap-align: start; }
+.tl .tl-prose [data-md-table-sortable] :is(th, td):last-child { padding-right: var(--md-table-end, 0px); }
 .tl .tl-sort { display: inline-flex; align-items: center; gap: 4px; min-width: var(--tl-hit); min-height: var(--tl-hit); padding: 0; white-space: nowrap; text-align: left; }
 /* Drawn by the style, so the headers of a long conversation's tables cost no elements. */
 .tl-sort::after { content: ""; flex: none; width: 12px; height: 12px; background: currentColor; mask: var(--tl-sort-mark, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 15 5 5 5-5'/%3E%3Cpath d='m7 9 5-5 5 5'/%3E%3C/svg%3E")) center / contain no-repeat; }

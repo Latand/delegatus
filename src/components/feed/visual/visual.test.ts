@@ -4,10 +4,11 @@ import { DIAGRAM_LIMITS } from "@/diagram-frame/protocol";
 import { appendRuntimeLiveTurnDelta, completeRuntimeLiveTurnItem, runtimeLiveTurnItems, type RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
 
 import { advanceMdStream, createMdStream, mdBlocks, sortedRowOrder } from "../markdown";
-import { CHART_LIMITS, layoutChart, niceTicks, parseChart, SCATTER_DODGE_PX, SCATTER_MERGE_PX, scatterRadius, type ChartFormat } from "./chartModel";
+import { CHART_LIMITS, layoutChart, niceTicks, parseChart, SCATTER_MERGE_PX, SCATTER_RADIUS, type ChartFormat } from "./chartModel";
 import { COMPONENTS_PER_MESSAGE, componentSpans, withoutComponentSpans } from "@/lib/visual/componentSpans";
 import { estimateDiagramSize } from "./diagramEstimate";
-import { cachedDiagram, clearDiagramCacheForTests, DIAGRAM_CACHE, diagramCacheSize, diagramInputRefusal, rememberDiagram } from "./diagramHost";
+import { cachedDiagram, clearDiagramCacheForTests, DIAGRAM_CACHE, diagramCacheSize, diagramInputRefusal, outgrown, rememberDiagram } from "./diagramHost";
+import { drawingRoom, openingLeft, readBoxes, shownScale } from "./diagramView";
 import { checkDiagramSvg, withDiagramGround } from "./diagramSvg";
 import { axisTitle, splitTitle } from "./Chart";
 import { drawnBlocks, replayTranscript, sourceCauses, type Drawn } from "./replayHarness";
@@ -293,58 +294,51 @@ describe("chart axes and marks", () => {
     expect(titled.plot.bottom).toBe(plain.plot.bottom - 16);
   });
 
-  test("scatter points drawn on top of each other are one mark with their count and value range; other series keep their own", () => {
-    const parsed = parseChart(JSON.stringify({ type: "scatter", series: [{ name: "A", data: [[1, 2.1], [1, 2.4], [1, 2.1], [2, 4.3], [2, 4.3], [2, 4.3], [4, 8.9]] }, { name: "B", data: [[1, 2.1], [2, 8.7]] }] }));
+  const scatter = (series: { name: string; data: number[][] }[], box = { width: 300, height: 220 }) => {
+    const parsed = parseChart(JSON.stringify({ type: "scatter", series }));
     if (!parsed.ok) throw new Error(parsed.reason);
-    const layout = layoutChart(parsed.chart, { width: 300, height: 220 }, new Set(), format);
+    const layout = layoutChart(parsed.chart, box, new Set(), format);
     if (layout?.kind !== "scatter") throw new Error("no layout");
-    /* 2.1 and 2.4 are a few pixels apart on this plot: one mark of three that names both values. */
-    expect(layout.series[0]!.points.map((point) => [point.vx, point.vxMax, point.vy, point.vyMax, point.count])).toEqual([[1, 1, 2.1, 2.4, 3], [2, 2, 4.3, 4.3, 3], [4, 4, 8.9, 8.9, 1]]);
-    expect(layout.series[1]!.points.map((point) => point.count)).toEqual([1, 1]);
-    /* The grouping is the same on every layout, and no two marks of a series sit on top of each other. */
-    const again = layoutChart(parsed.chart, { width: 300, height: 220 }, new Set(), format);
-    expect(again).toEqual(layout);
-    for (const series of layout.series) for (const [i, a] of series.points.entries()) for (const b of series.points.slice(i + 1)) {
-      expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(Math.max(SCATTER_MERGE_PX, scatterRadius(a.count) + scatterRadius(b.count) - 0.01));
+    /* The same marks on every layout, none touching another. */
+    expect(layoutChart(parsed.chart, box, new Set(), format)).toEqual(layout);
+    for (const [i, a] of layout.marks.entries()) for (const b of layout.marks.slice(i + 1)) expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(SCATTER_MERGE_PX);
+    return layout;
+  };
+
+  test("scatter points drawn on top of each other are one mark with their count and value range", () => {
+    const { marks } = scatter([{ name: "A", data: [[1, 2.1], [1, 2.4], [1, 2.1], [2, 4.3], [2, 4.3], [2, 4.3], [4, 8.9]] }, { name: "B", data: [[2, 8.7]] }]);
+    expect(marks.map((mark) => [mark.count, mark.parts])).toEqual([
+      [3, [{ series: 0, count: 3, vx: 1, vxMax: 1, vy: 2.1, vyMax: 2.4 }]],
+      [3, [{ series: 0, count: 3, vx: 2, vxMax: 2, vy: 4.3, vyMax: 4.3 }]],
+      [1, [{ series: 0, count: 1, vx: 4, vxMax: 4, vy: 8.9, vyMax: 8.9 }]],
+      [1, [{ series: 1, count: 1, vx: 2, vxMax: 2, vy: 8.7, vyMax: 8.7 }]],
+    ]);
+  });
+
+  test("points of two series on one place are one mark that names both", () => {
+    const { marks } = scatter([{ name: "A", data: [[1, 2], [1, 2], [3, 9]] }, { name: "B", data: [[1, 2]] }]);
+    expect(marks.map((mark) => mark.parts.map((part) => [part.series, part.count]))).toEqual([[[0, 2], [1, 1]], [[0, 1]]]);
+  });
+
+  test("every mark stands at its own value, and a count beside its own dot", () => {
+    const run = (x: number, ys: number[]) => ys.map((y) => [x, y]);
+    /* A phone's short plot, two groups close together at one round. */
+    for (const box of [{ width: 340, height: 170 }, { width: 250, height: 150 }]) {
+      const layout = scatter([{ name: "UI", data: [...run(1, [2.1, 2.4, 3.2]), ...run(2, [4, 5]), ...run(3, [7, 7])] }, { name: "Runtime", data: [...run(1, [6.8, 7.2]), ...run(2, [11, 11.4]), ...run(5, [23, 23])] }], box);
+      for (const mark of layout.marks) {
+        const tick = layout.xTicks.find((entry) => entry.text === String(mark.parts[0]!.vx));
+        if (tick) expect(mark.x).toBe(tick.at);
+        if (mark.count === 1) { expect(mark.label).toBeNull(); continue; }
+        const away = (other: { x: number; y: number }) => Math.hypot(mark.label!.x - other.x, mark.label!.y - other.y);
+        expect(away(mark)).toBeLessThan(SCATTER_RADIUS + 14);
+        for (const other of layout.marks) if (other !== mark) expect(away(other)).toBeGreaterThan(SCATTER_RADIUS + 2);
+      }
+      expect(layout.marks.filter((mark) => mark.label).length).toBeGreaterThan(4);
     }
   });
 
-  test("a mark that steps aside for another series does not land on its own", () => {
-    const run = (x: number, y: number) => [[x, y], [x, y]];
-    const parsed = parseChart(JSON.stringify({ type: "scatter", series: [{ name: "UI", data: [...run(1, 2), ...run(2, 5), ...run(3, 7)] }, { name: "Runtime", data: [...run(1, 5), ...run(2, 9), ...run(3, 13), ...run(5, 23)] }] }));
-    if (!parsed.ok) throw new Error(parsed.reason);
-    const layout = layoutChart(parsed.chart, { width: 226, height: 100 }, new Set(), format);
-    if (layout?.kind !== "scatter") throw new Error("no layout");
-    for (const { points } of layout.series) for (const [i, a] of points.entries()) for (const b of points.slice(i + 1)) {
-      expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(scatterRadius(a.count) + scatterRadius(b.count) - 0.01);
-    }
-  });
-
-  test("marks of two series that would overlap move apart sideways, within their bound, the same way every time", () => {
-    const parsed = parseChart(JSON.stringify({ type: "scatter", series: [{ name: "UI", data: [[1, 2.1], [1, 2.4], [1, 3.2], [3, 7]] }, { name: "Runtime", data: [[1, 4.8], [1, 5.2], [3, 13]] }] }));
-    if (!parsed.ok) throw new Error(parsed.reason);
-    /* A phone's short plot, where the two runs at one round would overlap. */
-    const layout = layoutChart(parsed.chart, { width: 340, height: 120 }, new Set(), format);
-    if (layout?.kind !== "scatter") throw new Error("no layout");
-    const [ui, runtime] = layout.series;
-    expect(Math.abs(ui!.points[0]!.y - runtime!.points[0]!.y)).toBeLessThan(scatterRadius(ui!.points[0]!.count) + scatterRadius(runtime!.points[0]!.count));
-    const home = layout.xTicks.find((tick) => tick.text === "1")!.at;
-    /* At one round the first series steps left and the second right; elsewhere nothing moves. */
-    expect(ui!.points[0]!.x).toBeLessThan(home);
-    expect(runtime!.points[0]!.x).toBeGreaterThan(home);
-    expect(Math.abs(ui!.points[0]!.x - home)).toBeLessThanOrEqual(SCATTER_DODGE_PX);
-    expect(Math.abs(runtime!.points[0]!.x - home)).toBeLessThanOrEqual(SCATTER_DODGE_PX);
-    expect(ui!.points.at(-1)!.x).toBe(layout.xTicks.find((tick) => tick.text === "3")!.at);
-    expect(layoutChart(parsed.chart, { width: 340, height: 120 }, new Set(), format)).toEqual(layout);
-  });
-
-  test("on a wider plot the same points that were apart stay apart", () => {
-    const parsed = parseChart(JSON.stringify({ type: "scatter", series: [{ name: "A", data: [[1, 2.1], [1, 2.4]] }] }));
-    if (!parsed.ok) throw new Error(parsed.reason);
-    const tall = layoutChart(parsed.chart, { width: 300, height: 2000 }, new Set(), format);
-    if (tall?.kind !== "scatter") throw new Error("no layout");
-    expect(tall.series[0]!.points.map((point) => point.count)).toEqual([1, 1]);
-    expect(scatterRadius(1)).toBeLessThan(scatterRadius(2));
+  test("on a taller plot the same points that were one mark stay apart", () => {
+    expect(scatter([{ name: "A", data: [[1, 2.1], [1, 2.4]] }], { width: 300, height: 2000 }).marks.map((mark) => mark.count)).toEqual([1, 1]);
   });
 });
 
@@ -376,7 +370,7 @@ describe("diagram limits and the SVG allow-list", () => {
   });
 
   test("the cache of drawn diagrams keeps at most 64 entries and 8 MiB, least recently used first out", () => {
-    const drawn = (svg: string) => ({ state: "drawn" as const, svg, width: 10, height: 10, title: "", type: "flowchart-v2", cached: false });
+    const drawn = (svg: string) => ({ state: "drawn" as const, svg, width: 10, height: 10, title: "", type: "flowchart-v2", cached: false, boxes: [], room: 400, refitted: false });
     clearDiagramCacheForTests();
     for (let i = 0; i < DIAGRAM_CACHE.entries; i++) rememberDiagram("light", `source ${i}`, drawn("<svg/>"));
     expect(diagramCacheSize().entries).toBe(DIAGRAM_CACHE.entries);
@@ -398,6 +392,32 @@ describe("diagram limits and the SVG allow-list", () => {
     rememberDiagram("light", "c", drawn("x".repeat(3 * 1024 * 1024)));
     expect(diagramCacheSize()).toEqual({ entries: 2, bytes: 6 * 1024 * 1024 });
     clearDiagramCacheForTests();
+  });
+
+  test("a drawing is shown whole while its words stay at 11 px, and is laid out again only for a room that changes what fits", () => {
+    expect(shownScale(300, 400)).toEqual({ scale: 1, fits: true });
+    expect(shownScale(drawingRoom(300), 300).fits).toBe(true);
+    expect(shownScale(drawingRoom(300) + 2, 300)).toEqual({ scale: 11 / 13, fits: false });
+    const drawn = { state: "drawn" as const, svg: "", width: 380, height: 10, title: "", type: "", cached: false, boxes: [], room: 400, refitted: false };
+    /* A splitter's few px only scale it; a pane it no longer fits asks again; a wider one does so only for a drawing that was squeezed. */
+    expect([392, 384, 370, 900].map((room) => outgrown(drawn, room))).toEqual([false, false, true, false]);
+    expect(outgrown({ ...drawn, refitted: true }, 900)).toBe(true);
+  });
+
+  test("a drawing wider than its view opens on whole boxes", () => {
+    /* A narrow group at the left, empty ground, then the row most boxes are in. */
+    const boxes = [[10, 0, 90, 20], [300, 40, 90, 20], [400, 40, 90, 20], [500, 40, 90, 20]] as [number, number, number, number][];
+    const left = openingLeft(boxes, 620, 320, 20);
+    expect(left).toBeGreaterThan(200);
+    for (const [x, , wide] of boxes.slice(1)) { expect(x).toBeGreaterThanOrEqual(left + 20); expect(x + wide).toBeLessThanOrEqual(left + 320); }
+    /* With nothing to choose between, it opens at its start; so does one that fits. */
+    expect(openingLeft([], 620, 320)).toBe(0);
+    expect(openingLeft(boxes, 620, 700)).toBe(0);
+  });
+
+  test("the boxes of a reply are held to numbers inside the drawing", () => {
+    expect(readBoxes([[1, 2, 3, 4], [1, 2, 3], ["1", 2, 3, 4], [0, 0, NaN, 4], [90, 0, 30, 4], [1, 2, -3, 4]], 100, 50)).toEqual([[1, 2, 3, 4]]);
+    expect(readBoxes("no list", 100, 50)).toEqual([]);
   });
 
   test("the ground is one host-written element right after the root tag, in the drawing's own box", () => {
@@ -428,6 +448,11 @@ describe("diagram limits and the SVG allow-list", () => {
     expect(estimateDiagramSize(`${sequence}\n  B->>C: three`).width).toBe(3 * 148 + 76);
     /* A graph laid out sideways trades the two measures. */
     expect(estimateDiagramSize("flowchart LR\n  A --> B\n  B --> C")).toEqual({ width: 40 + 3 * 170, height: 120 });
+    /* In a room it is too wide for, the closer layout the renderer tries is what is expected, turned from the top down when it runs sideways. */
+    const long = `flowchart LR\n${Array.from({ length: 8 }, (_, i) => `  n${i} --> n${i + 1}`).join("\n")}`;
+    expect(estimateDiagramSize(long, 9999)).toEqual(estimateDiagramSize(long));
+    expect(estimateDiagramSize(long, 360).width).toBeLessThan(200);
+    expect(estimateDiagramSize(long, 360).height).toBeGreaterThan(estimateDiagramSize(long).height * 2);
     /* No text makes it smaller than a row or taller than the cap. */
     expect(estimateDiagramSize("flowchart TD").height).toBe(120);
     expect(estimateDiagramSize(`flowchart TD\n${Array.from({ length: 40 }, (_, i) => `  n${i} --> n${i + 1}`).join("\n")}`).height).toBe(900);

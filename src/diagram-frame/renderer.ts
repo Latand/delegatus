@@ -1,6 +1,6 @@
 import mermaid from "mermaid";
 
-import { DIAGRAM_ADMITTED_TYPES, DIAGRAM_LIMITS, type DiagramReply, type DiagramRequest } from "./protocol";
+import { DIAGRAM_ADMITTED_TYPES, DIAGRAM_BOXES, DIAGRAM_LIMITS, type DiagramBox, type DiagramReply, type DiagramRequest } from "./protocol";
 
 /*
  * The diagram renderer. It runs ONLY inside the sandboxed render frame
@@ -26,7 +26,8 @@ function call<T>(db: Db, name: string): T {
   return (getter as () => T).call(db);
 }
 
-function configure(request: DiagramRequest): void {
+/** `close`: the same drawing with less air in it, for a room the usual one is too wide for. */
+function configure(request: DiagramRequest, close = false): void {
   const { theme } = request;
   mermaid.initialize({
     startOnLoad: false,
@@ -43,12 +44,12 @@ function configure(request: DiagramRequest): void {
        draws every short label in an oversized box, and a state's label, which
        is centred from that minimum, sits at the left
        of its box. */
-    flowchart: { htmlLabels: false, useMaxWidth: false, curve: "basis", padding: 12, nodeSpacing: 36, rankSpacing: 40, minNodeWidth: 0 },
+    flowchart: { htmlLabels: false, useMaxWidth: false, curve: "basis", minNodeWidth: 0, ...(close ? { padding: 8, nodeSpacing: 18, rankSpacing: 28, wrappingWidth: 104, diagramPadding: 2 } : { padding: 12, nodeSpacing: 36, rankSpacing: 40 }) },
     /* Long messages and notes wrap inside the room their participants give
        them: a note over two participants is otherwise drawn narrower than its
        own text. */
-    sequence: { useMaxWidth: false, mirrorActors: false, actorMargin: 24, width: 124, messageMargin: 30, wrap: true },
-    state: { useMaxWidth: false, minNodeWidth: 0 },
+    sequence: { useMaxWidth: false, mirrorActors: false, messageMargin: 30, wrap: true, ...(close ? { actorMargin: 6, width: 84, diagramMarginX: 2, wrapPadding: 3 } : { actorMargin: 24, width: 124 }) },
+    state: { useMaxWidth: false, minNodeWidth: 0, ...(close ? { nodeSpacing: 18, rankSpacing: 28, padding: 4 } : {}) },
     fontFamily: theme.font,
     fontSize: 13,
     theme: "base",
@@ -102,6 +103,42 @@ function configure(request: DiagramRequest): void {
 }
 
 let renders = 0;
+
+/** What a reader must see whole: nodes, participants, and the words on the lines. */
+const READ = ".node, rect.actor, .edgeLabel, .messageText, .note";
+
+/** Lays an SVG out unseen and reads its width and where its boxes are. */
+function measured(svg: string): { width: number; boxes: DiagramBox[] } {
+  const place = document.createElement("div");
+  place.innerHTML = svg;
+  document.body.append(place);
+  try {
+    const root = place.querySelector("svg")!;
+    const outer = root.getBoundingClientRect();
+    const boxes: DiagramBox[] = [];
+    for (const element of root.querySelectorAll(READ)) {
+      const box = element.getBoundingClientRect();
+      if (box.width < 1 || box.height < 1) continue;
+      boxes.push([box.left - outer.left, box.top - outer.top, box.width, box.height].map(Math.round) as DiagramBox);
+      if (boxes.length === DIAGRAM_BOXES) break;
+    }
+    return { width: outer.width, boxes };
+  } finally {
+    place.remove();
+  }
+}
+
+/** The margin Mermaid leaves round a state diagram has no setting: the closer layout keeps 2 px of its 8 at the sides. */
+function trimmed(svg: string): string {
+  const root = svg.slice(0, svg.indexOf(">") + 1);
+  const [, x, y, width, height] = root.match(/viewBox="([-\d.]+) ([-\d.]+) ([\d.]+) ([\d.]+)"/) ?? [];
+  if (!width || Number(width) < 60) return svg;
+  return root.replace(/viewBox="[^"]*"/, `viewBox="${Number(x) + 6} ${y} ${Number(width) - 12} ${height}"`).replace(/ width="[\d.]+"/, ` width="${Number(width) - 12}"`) + svg.slice(root.length);
+}
+
+const SIDEWAYS = /^(\s*(?:flowchart|graph)\s+)(?:LR|RL)\b/m;
+/** Another layout is tried only while this much of the deadline is unspent. */
+const REFIT_BEFORE_MS = 700;
 
 async function draw(request: DiagramRequest): Promise<DiagramReply> {
   const started = performance.now();
@@ -157,8 +194,23 @@ async function draw(request: DiagramRequest): Promise<DiagramReply> {
     /* A source over `maxTextSize` comes back as a drawn notice typed as a
        flowchart; that notice must not be shown as the diagram. */
     if (result.diagramType !== type) return { ...base, ok: false, error: "type_mismatch", type: result.diagramType };
+    let svg = result.svg;
+    let { width, boxes } = measured(svg);
+    let refitted = false;
+    const tries = width > request.room ? [source, ...(SIDEWAYS.test(source) ? [source.replace(SIDEWAYS, "$1TB")] : [])] : [];
+    for (const text of tries) {
+      if (width <= request.room || performance.now() - started > REFIT_BEFORE_MS) break;
+      configure(request, true);
+      const next = await mermaid.render(`llv-diagram-${renders++}`, text);
+      const closer = next.diagramType === "stateDiagram" ? trimmed(next.svg) : next.svg;
+      const size = measured(closer);
+      if (size.width >= width) continue;
+      ({ width, boxes } = size);
+      svg = closer;
+      refitted = true;
+    }
     const done = performance.now();
-    return { ...base, ok: true, svg: result.svg, type, title, counts, parseMs: Math.round(parsedAt - started), renderMs: Math.round(done - parsedAt) };
+    return { ...base, ok: true, svg, type, title, counts, boxes, refitted, parseMs: Math.round(parsedAt - started), renderMs: Math.round(done - parsedAt) };
   } catch {
     return { ...base, ok: false, error: "render_error", type };
   }

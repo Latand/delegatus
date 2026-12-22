@@ -40,13 +40,22 @@ export interface DiagramRequest {
   id: number;
   source: string;
   theme: DiagramTheme;
+  /** The width a drawing may take at full size where it will be shown. One
+      that needs more is laid out again, closer, and a sideways flowchart from
+      the top down. */
+  room: number;
 }
+
+/** A node or a label of a drawing, in its own px: left, top, width, height. */
+export type DiagramBox = [number, number, number, number];
+/** Most boxes a reply names; the view of a diagram with more starts by the first of them. */
+export const DIAGRAM_BOXES = 160;
 
 export type DiagramError =
   | "not_a_diagram" | "type_refused" | "parse_error" | "over_limit" | "count_unreadable" | "type_mismatch" | "render_error";
 
 export type DiagramReply =
-  | { id: number; ok: true; svg: string; type: string; title: string; counts: Record<string, number>; parseMs: number; renderMs: number }
+  | { id: number; ok: true; svg: string; type: string; title: string; counts: Record<string, number>; boxes: DiagramBox[]; refitted: boolean; parseMs: number; renderMs: number }
   | { id: number; ok: false; error: DiagramError; type?: string; counts?: Record<string, number> };
 
 /** Where the frame's renderer assets are served from, relative to the Viewer's origin. */

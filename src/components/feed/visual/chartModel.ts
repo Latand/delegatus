@@ -88,24 +88,24 @@ export interface ScatterLayout {
   plot: { left: number; top: number; right: number; bottom: number };
   yTicks: AxisTick[];
   xTicks: AxisTick[];
-  /** One mark per place a series has points; `count` says how many points it stands for. */
-  series: { index: number; points: ScatterMark[] }[];
+  marks: ScatterMark[];
 }
+
+/** The points of one series a mark stands for: their count and the run of their values. */
+export interface ScatterPart { series: number; count: number; vx: number; vxMax: number; vy: number; vyMax: number }
 
 /**
- * A scatter mark. Points of one series that would be drawn on top of each
- * other (the same value pair, or values a few pixels apart) are one mark:
- * `count` points, whose values run from `vx`..`vxMax` and `vy`..`vyMax`.
+ * A place with points on it: one dot at their middle, never moved off it.
+ * Points that would be drawn on top of each other are one mark, of several
+ * series when several have points there. `label` is where the count of a mark
+ * of several points is written: beside its dot, clear of every other mark.
  */
-export interface ScatterMark { x: number; y: number; vx: number; vy: number; vxMax: number; vyMax: number; count: number }
+export interface ScatterMark { x: number; y: number; count: number; parts: ScatterPart[]; label: { x: number; y: number } | null }
 
-/** Points of one series whose centres fall within this many pixels of a mark's first point join that mark. */
-export const SCATTER_MERGE_PX = 8;
-
-/** The radius of a scatter mark: a dot for one point, a ring wide enough for its «×N» for several. */
-export function scatterRadius(count: number): number {
-  return count < 2 ? 4.5 : count < 10 ? 10 : 13;
-}
+/** The radius of every scatter mark: how many points it stands for is written beside it. */
+export const SCATTER_RADIUS = 4.5;
+/** Marks whose centres are nearer than this would touch, so they are one. */
+export const SCATTER_MERGE_PX = 2 * SCATTER_RADIUS + 1;
 
 export type ChartLayout = CategoricalLayout | ScatterLayout;
 
@@ -247,98 +247,87 @@ function scatterLayout(chart: ScatterChart, box: ChartBox, hidden: ReadonlySet<n
   const plot = plotBox(box, yText, 12);
   const x = (v: number) => fin(plot.left + ((v - xt[0]) / (xt[xt.length - 1] - xt[0])) * (plot.right - plot.left));
   const y = (v: number) => fin(plot.bottom - ((v - yt[0]) / (yt[yt.length - 1] - yt[0])) * (plot.bottom - plot.top));
-  const merged = {
-    kind: "scatter" as const,
+  type Draft = { sx: number; sy: number; count: number; parts: ScatterPart[] };
+  const centre = (mark: Draft) => ({ x: mark.sx / mark.count, y: mark.sy / mark.count });
+  const join = (into: Draft, other: Draft): void => {
+    into.sx += other.sx; into.sy += other.sy; into.count += other.count;
+    for (const part of other.parts) {
+      const own = into.parts.find((entry) => entry.series === part.series);
+      if (!own) { into.parts.push(part); continue; }
+      own.count += part.count;
+      own.vx = Math.min(own.vx, part.vx); own.vxMax = Math.max(own.vxMax, part.vxMax);
+      own.vy = Math.min(own.vy, part.vy); own.vyMax = Math.max(own.vyMax, part.vyMax);
+    }
+  };
+  /* Until no two marks touch. Each pass is quadratic; a mark that grew is
+     checked again against every later one, and a further pass runs only then. */
+  const settle = (marks: Draft[]): Draft[] => {
+    for (let joined = true; joined;) {
+      joined = false;
+      for (let i = 0; i < marks.length; i++) for (let j = i + 1; j < marks.length; j++) {
+        const [a, b] = [centre(marks[i]!), centre(marks[j]!)];
+        if (Math.hypot(a.x - b.x, a.y - b.y) >= SCATTER_MERGE_PX) continue;
+        join(marks[i]!, marks[j]!);
+        marks.splice(j, 1);
+        j = i;
+        joined = true;
+      }
+    }
+    return marks;
+  };
+  /* Each series first, so two groups that stand apart stay two; then every
+     series together, for the places they share. */
+  const drafts = settle(shown.flatMap(({ series, index }) => {
+    const own: (Draft & { x0: number; y0: number })[] = [];
+    for (const [vx, vy] of series.data) {
+      const [px, py] = [x(vx), y(vy)];
+      const point: Draft = { sx: px, sy: py, count: 1, parts: [{ series: index, count: 1, vx, vxMax: vx, vy, vyMax: vy }] };
+      /* A point joins the first mark whose first point it would touch, so the
+         grouping never drifts along a chain of points. */
+      const mark = own.find((candidate) => Math.hypot(candidate.x0 - px, candidate.y0 - py) < SCATTER_MERGE_PX);
+      if (mark) join(mark, point); else own.push({ ...point, x0: px, y0: py });
+    }
+    return settle(own);
+  }));
+  const marks = drafts.map((mark): ScatterMark => ({ x: fin(centre(mark).x), y: fin(centre(mark).y), count: mark.count, parts: mark.parts, label: null }));
+  placeCounts(marks, { left: plot.left, right: box.width - 1, top: 0, bottom: plot.bottom });
+  return {
+    kind: "scatter",
     plot,
     yTicks: yt.map((tick, i) => ({ at: y(tick), text: yText[i] })),
     xTicks: xt.map((tick) => ({ at: x(tick), text: (format.xAxis ?? format.axis)(tick, xt) })),
-    series: shown.map(({ series, index }) => {
-      /* Points that would be drawn on top of each other (the same value pair,
-         or values a few pixels apart on this plot) read as a pile of discs:
-         they become one mark that carries their count and their value range.
-         Each point joins the first mark, in the series' own order, whose first
-         point is within SCATTER_MERGE_PX of it, so the grouping is the same on
-         every render and never drifts along a chain of points. */
-      const marks: (ScatterMark & { x0: number; y0: number; sx: number; sy: number })[] = [];
-      for (const [vx, vy] of series.data) {
-        const [px, py] = [x(vx), y(vy)];
-        const mark = marks.find((candidate) => Math.hypot(candidate.x0 - px, candidate.y0 - py) <= SCATTER_MERGE_PX);
-        if (!mark) {
-          marks.push({ x: px, y: py, x0: px, y0: py, sx: px, sy: py, vx, vy, vxMax: vx, vyMax: vy, count: 1 });
-          continue;
-        }
-        mark.count++;
-        mark.sx += px; mark.sy += py;
-        mark.vx = Math.min(mark.vx, vx); mark.vxMax = Math.max(mark.vxMax, vx);
-        mark.vy = Math.min(mark.vy, vy); mark.vyMax = Math.max(mark.vyMax, vy);
-      }
-      /* A merged mark sits at the middle of its points and is drawn larger, so
-         it can come to touch another mark of the series: those join too, the
-         later into the earlier, until no two marks of the series touch. */
-      const centre = (mark: (typeof marks)[number]) => ({ x: mark.sx / mark.count, y: mark.sy / mark.count });
-      /* Each pass is quadratic; a mark that grows is checked again against
-         every later one, and a further pass runs only when one grew. */
-      for (let joined = true; joined;) {
-        joined = false;
-        for (let i = 0; i < marks.length; i++) for (let j = i + 1; j < marks.length; j++) {
-          const [a, b] = [marks[i]!, marks[j]!];
-          const [ca, cb] = [centre(a), centre(b)];
-          if (Math.hypot(ca.x - cb.x, ca.y - cb.y) > scatterRadius(a.count) + scatterRadius(b.count)) continue;
-          a.count += b.count; a.sx += b.sx; a.sy += b.sy;
-          a.vx = Math.min(a.vx, b.vx); a.vxMax = Math.max(a.vxMax, b.vxMax);
-          a.vy = Math.min(a.vy, b.vy); a.vyMax = Math.max(a.vyMax, b.vyMax);
-          marks.splice(j, 1);
-          j = i;
-          joined = true;
-        }
-      }
-      return { index, points: marks.map(({ x0: _x0, y0: _y0, sx, sy, ...mark }) => ({ ...mark, x: fin(sx / mark.count), y: fin(sy / mark.count) })) };
-    }),
+    marks,
   };
-  dodge(merged.series);
-  return merged;
 }
 
-/** How far a scatter mark may be moved sideways from its value to clear a mark of another series. */
-export const SCATTER_DODGE_PX = 11;
+/** How a count is written, and the half of the room it takes. */
+export const countText = (count: number) => `×${count}`;
+const COUNT_HALF_HEIGHT = 5;
 
-/*
- * Marks of two series that would overlap (a run of points of one series at
- * one round, beside another's) are moved apart sideways, the one already
- * further left (or, at one x, the earlier series) to the left, each by half the overlap and never more than SCATTER_DODGE_PX
- * from its value, so two series read as two. Deterministic: the
- * same marks move the same way on every layout.
+/**
+ * Writes each count beside its own dot: right of it, then left, above, below
+ * and at the corners, in the first place that is inside the plot, clear of
+ * every other dot and count, and nearer to its own dot than to any other. A
+ * count with no such place is not written: the readout and the table have it.
  */
-function dodge(series: { index: number; points: ScatterMark[] }[]): void {
-  const all = series.flatMap((entry) => entry.points.map((mark) => ({ mark, series: entry.index, home: mark.x })));
-  /* A step never lands on the next mark of the same series: how far this one can go that way. */
-  const ownEdge = (one: (typeof all)[number], way: 1 | -1): number => {
-    let edge = way * Infinity;
-    for (const other of all) {
-      if (other === one || other.series !== one.series || Math.sign(other.mark.x - one.mark.x) !== way) continue;
-      const need = scatterRadius(one.mark.count) + scatterRadius(other.mark.count);
-      const dy = Math.abs(one.mark.y - other.mark.y);
-      if (dy >= need) continue;
-      const at = other.mark.x - way * Math.sqrt(need * need - dy * dy);
-      edge = way > 0 ? Math.max(one.mark.x, Math.min(edge, at)) : Math.min(one.mark.x, Math.max(edge, at));
-    }
-    return edge;
-  };
-  for (let pass = 0; pass < 3; pass++) {
-    for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
-      const [a, b] = [all[i]!, all[j]!];
-      if (a.series === b.series) continue;
-      const need = scatterRadius(a.mark.count) + scatterRadius(b.mark.count) + 1;
-      const dy = a.mark.y - b.mark.y;
-      if (Math.abs(dy) >= need) continue;
-      const dx = Math.sqrt(need * need - dy * dy);
-      const gap = Math.abs(a.mark.x - b.mark.x);
-      if (gap >= dx) continue;
-      /* The one already further left goes left; on the same x, the earlier series. */
-      const [left, right] = a.mark.x < b.mark.x || (a.mark.x === b.mark.x && a.series < b.series) ? [a, b] : [b, a];
-      const push = (dx - gap) / 2;
-      left.mark.x = fin(Math.max(left.home - SCATTER_DODGE_PX, left.mark.x - push, ownEdge(left, -1)));
-      right.mark.x = fin(Math.min(right.home + SCATTER_DODGE_PX, right.mark.x + push, ownEdge(right, 1)));
+function placeCounts(marks: ScatterMark[], area: { left: number; right: number; top: number; bottom: number }): void {
+  const taken: { left: number; right: number; top: number; bottom: number }[] = [];
+  const beside = (from: number, to: number, at: number) => Math.max(from - at, 0, at - to);
+  for (const mark of marks) {
+    if (mark.count < 2) continue;
+    const half = textWidth(countText(mark.count)) / 2;
+    const [side, over] = [SCATTER_RADIUS + 3 + half, SCATTER_RADIUS + 2 + COUNT_HALF_HEIGHT];
+    for (const [dx, dy] of [[side, 0], [-side, 0], [0, -over], [0, over], [side, -over], [side, over], [-side, -over], [-side, over]] as const) {
+      const [cx, cy] = [mark.x + dx, mark.y + dy];
+      const own = { left: cx - half, right: cx + half, top: cy - COUNT_HALF_HEIGHT, bottom: cy + COUNT_HALF_HEIGHT };
+      if (own.left < area.left || own.right > area.right || own.top < area.top || own.bottom > area.bottom) continue;
+      const reach = (other: ScatterMark) => Math.hypot(beside(own.left, own.right, other.x), beside(own.top, own.bottom, other.y));
+      const mine = reach(mark);
+      if (marks.some((other) => other !== mark && (reach(other) < SCATTER_RADIUS + 2 || reach(other) <= mine))) continue;
+      if (taken.some((other) => own.left < other.right + 2 && own.right > other.left - 2 && own.top < other.bottom + 1 && own.bottom > other.top - 1)) continue;
+      taken.push(own);
+      mark.label = { x: fin(cx), y: fin(cy) };
+      break;
     }
   }
 }

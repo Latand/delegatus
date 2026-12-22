@@ -1559,6 +1559,10 @@ export const en = {
   "composer.context.onlyHint": "The agent reads it and does not answer",
   "viewer.remove": "Remove",
   "viewer.picture": "Picture {n}",
+  "viewer.hint.touch.fit": "Pinch to zoom",
+  "viewer.hint.touch.zoomed": "Drag to move, pinch to zoom",
+  "viewer.hint.mouse.fit": "Scroll to zoom",
+  "viewer.hint.mouse.zoomed": "Drag to move, scroll to zoom",
   /* A send that had to bring the host back reports `spawned`/`resumed` for
      both transports, and the structured one answers with a conversation id
      or no target at all — so this line names the target it got and no
@@ -3069,11 +3073,14 @@ export const en = {
   "visual.diagram.alt": "Diagram",
   "visual.diagram.showText": "Show as text",
   "visual.diagram.showDiagram": "Show diagram",
+  "visual.hideText": "Hide text",
   "visual.diagram.waiting": "Drawing the diagram…",
   "visual.diagram.draw": "Draw",
   "visual.diagram.expand": "Expand",
   "visual.diagram.scrolls": "Scrolls sideways",
   "visual.table.scrolls": "Scrolls sideways",
+  "visual.metrics.against": "vs {what}",
+  "visual.metrics.same": "no change",
   "visual.table.moreColumns": { one: "Scrolls sideways · {count} more column", other: "Scrolls sideways · {count} more columns" },
   "visual.notDrawn.chart": "Chart not drawn",
   "visual.notDrawn.mermaid": "Diagram not drawn",

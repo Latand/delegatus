@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 
-import { useLocale, type Locale } from "@/lib/i18n";
+import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 import { parseCompare, parseMetrics, parseTimeline } from "@/lib/visual/schemas";
 
 import { currencyCode } from "./currency";
@@ -22,6 +22,18 @@ function amount(locale: Locale, value: number, unit?: string): string {
   const compact = Math.abs(value) >= 10_000 ? { notation: "compact" as const, maximumFractionDigits: 1 } : { maximumFractionDigits: 2 };
   const text = new Intl.NumberFormat(locale === "uk" ? "uk-UA" : "en-US", currency ? { style: "currency", currency, currencyDisplay: "narrowSymbol", ...compact } : compact).format(value);
   return currency || !unit ? text : `${text} ${unit}`;
+}
+
+/** Words that already compare: the card adds its own only when none stands there. */
+const COMPARES = /^(vs\.?|versus|than|from|against|over|since|compared|проти|порівняно|ніж|від|щодо)(?=\s|$)/iu;
+
+/** What a metric's change is measured against, as words that say it is a comparison. */
+export function comparison(against: string, t: TFunction): string {
+  const words = against.trim();
+  if (COMPARES.test(words)) return words;
+  /* Inside a phrase a plain word begins small; a name or an abbreviation keeps its letters. */
+  const [first = "", second = ""] = words;
+  return t("visual.metrics.against", { what: second === second.toLowerCase() && second.trim() ? first.toLowerCase() + words.slice(first.length) : words });
 }
 
 const STATE_DOT: Record<string, string> = { done: "bg-success", running: "bg-accent", failed: "bg-danger", waiting: "bg-muted" };
@@ -68,7 +80,7 @@ export function Timeline({ source, fallback }: { source: string; fallback: React
 }
 
 export function Metrics({ source, fallback }: { source: string; fallback: ReactNode }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const data = parseMetrics(source);
   if (!data) return fallback;
   return (
@@ -87,9 +99,9 @@ export function Metrics({ source, fallback }: { source: string; fallback: ReactN
               {delta !== undefined ? (
                 <div className="tl-fig-note mt-0.5">
                   <span className={good === null ? "text-secondary" : good ? "text-success" : "text-danger"}>
-                    {`${delta > 0 ? "↑" : delta < 0 ? "↓" : "→"} ${amount(locale, Math.abs(delta), item.deltaUnit)}`}
+                    {delta === 0 ? t("visual.metrics.same") : `${delta > 0 ? "↑" : "↓"} ${amount(locale, Math.abs(delta), item.deltaUnit)}`}
                   </span>
-                  {item.against ? ` ${item.against}` : ""}
+                  {item.against ? ` ${comparison(item.against, t)}` : ""}
                 </div>
               ) : null}
             </div>

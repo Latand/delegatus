@@ -207,6 +207,7 @@
 .viewer-caption { flex: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 0 8px; margin: 0; padding: 0 16px 8px; font-size: var(--text-ui); line-height: 18px; text-align: center; }
 .viewer-caption > span { min-width: 0; overflow-wrap: anywhere; }
 .viewer-caption > [data-lightbox-detail] { color: var(--color-muted); }
+.viewer-hint { order: 1; flex: none; margin: 0; padding: 10px 16px 14px; font-size: var(--text-ui); line-height: 18px; text-align: center; color: var(--color-secondary); }
 .viewer-stage { flex: 1 1 0; min-height: 0; touch-action: none; }
 .viewer-frame { display: flex; align-items: center; justify-content: center; height: 100%; overflow: hidden; }
 .viewer-frame > img { max-width: 100%; max-height: 100%; cursor: grab; }

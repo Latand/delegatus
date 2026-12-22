@@ -1,10 +1,11 @@
 "use client";
 
-import { Component, lazy, Suspense, type ReactNode } from "react";
+import { Component, lazy, Suspense, useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 
 import type { ComponentFailure, ComponentLanguage } from "@/lib/visual/componentSpans";
+import { VisualButton } from "./controls";
 import { RESERVED_HEIGHT } from "./reserved";
 
 export { RESERVED_HEIGHT };
@@ -15,8 +16,8 @@ export { RESERVED_HEIGHT };
  * Markdown renderer and only the assistant's own rows turn it on. Each
  * component loads as its own chunk on first use, and every failure (a chunk
  * that does not load, a body that fails validation, a renderer exception)
- * ends in the fallback the caller passes: today's code block with its source
- * and copy control.
+ * ends in the fallback the caller passes: the reason in one line, with the
+ * source and its copy control behind a press.
  */
 
 const ChartBlock = lazy(() => import("./ChartBlock"));
@@ -41,7 +42,8 @@ function Reserved({ lang }: { lang: ComponentLanguage }) {
 
 /**
  * A closed, registered fence, drawn. `raw` is the block as a code block, and
- * `failed` is that code block under a line that says why it was not drawn.
+ * `failed` is the line that says why it was not drawn, with that code block
+ * behind a press.
  */
 export function ComponentBlock({ lang, code, raw, failed }: { lang: ComponentLanguage; code: string; raw: ReactNode; failed: (cause: ComponentFailure) => ReactNode }) {
   return (
@@ -57,37 +59,31 @@ export function ComponentBlock({ lang, code, raw, failed }: { lang: ComponentLan
   );
 }
 
-/** A registered block shown as its source, under one line that names the component and the reason. */
+/** Why a registered block was not drawn, in one line, with its source behind a press. */
 export function ComponentSource({ lang, cause, children }: { lang: ComponentLanguage; cause: ComponentFailure; children: ReactNode }) {
   const { t } = useLocale();
+  const [open, setOpen] = useState(false);
   return (
-    <div data-feed-component-failed={lang} data-component-failure={cause} className="tl-fig">
-      <div className="tl-fig-note">{`${t(`visual.notDrawn.${lang}`)}: ${t(`visual.cause.${cause}`)}`}</div>
-      {children}
+    <div data-feed-component-failed={lang} data-component-failure={cause} className="tl-fig tl-fig-card">
+      <div className="tl-fig-head">
+        <span className="tl-fig-note min-w-0 flex-1" data-component-why="">{`${t(`visual.notDrawn.${lang}`)}: ${t(`visual.cause.${cause}`)}`}</span>
+        <VisualButton data-component-text-toggle aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "visual.hideText" : "visual.diagram.showText")}</VisualButton>
+      </div>
+      {open ? children : null}
     </div>
   );
 }
 
 /**
  * A registered fence that is still open: one line that says what is being
- * written, then its own lines, verbatim, inside a box of the component's
- * reserved height, so the component that replaces it moves nothing. Lines
- * fill the box from the top; once they pass its height the newest stay in view.
+ * written, in a box of the component's reserved height, so the component that
+ * replaces it moves nothing.
  */
-export function OpenComponentBox({ lang, children }: { lang: ComponentLanguage; children: ReactNode }) {
+export function OpenComponentBox({ lang }: { lang: ComponentLanguage }) {
   const { t } = useLocale();
-  /* Whole lines only, so none is cut at the top: the box less its padding and the line of words. */
-  const lines = Math.floor((RESERVED_HEIGHT[lang] - 44) / 18);
   return (
-    <div
-      data-feed-component-open={lang}
-      className="tl-fig tl-fig-card flex flex-col overflow-hidden"
-      style={{ height: RESERVED_HEIGHT[lang] }}
-    >
-      <div data-feed-component-writing className="tl-fig-note shrink-0 pb-1.5">{t(`visual.writing.${lang}`)}</div>
-      <div className="flex shrink-0 flex-col justify-end overflow-hidden font-mono text-ui leading-[18px] text-secondary" style={{ height: lines * 18 }}>
-        <div className="mb-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</div>
-      </div>
+    <div data-feed-component-open={lang} className="tl-fig tl-fig-card" style={{ height: RESERVED_HEIGHT[lang] }}>
+      <div className="tl-fig-head"><span data-feed-component-writing className="tl-fig-note">{t(`visual.writing.${lang}`)}</span></div>
     </div>
   );
 }
