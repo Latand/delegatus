@@ -122,6 +122,8 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
       },
     });
     expect(result.errors, JSON.stringify(result.kept)).toBe(0);
+    // Progress counts the roots this page removed, never a refused attempt.
+    expect(result.removed).toBe(2);
     expect(reboundWhileQuarantined).toBeTrue();
     expect(fs.lstatSync(movingRoot).ino).toBe(inode);
     expect(fs.existsSync(dirs.get("clear")!), JSON.stringify(result.kept)).toBe(false);
