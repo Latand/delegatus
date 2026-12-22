@@ -23,6 +23,8 @@
  * and never refuses the round write it rides on.
  */
 
+import type { Database } from "bun:sqlite";
+
 /** Rollback (§3.5): the previous release does not know these and never
     recreates them; `DROP TRIGGER IF EXISTS` on each restores the old writes. */
 export const OPERATOR_DECISION_PROJECTION_TRIGGERS = [
@@ -96,13 +98,13 @@ function decidedRounds(rounds: string): string {
     without questions only, so a question may itself be named `variants`). */
 function decisionItems(rounds: string): string {
   const decided = decidedRounds(rounds);
-  return `SELECT round, task_id, project, json_extract(question, '$.id') AS question_id, question,
+  return `SELECT round, task_id, project, json_extract(question, '$.id') AS question_id, question, question_index,
       (SELECT ${element("a")} FROM json_each(${arrayAt("round", "$.decision.answers")}) a
         WHERE json_extract(${element("a")}, '$.questionId') = json_extract(question, '$.id') LIMIT 1) AS answer
-    FROM (SELECT d.round, d.task_id, d.project, ${element("q")} AS question
+    FROM (SELECT d.round, d.task_id, d.project, ${element("q")} AS question, q.key AS question_index
       FROM (${decided}) d, json_each(${arrayAt("d.round", "$.questions")}) q)
     UNION ALL
-    SELECT round, task_id, project, 'variants', NULL, NULL
+    SELECT round, task_id, project, 'variants', NULL, NULL, NULL
     FROM (${decided})
     WHERE coalesce(json_array_length(round, '$.variants'), 0) > 0
       AND coalesce(json_array_length(round, '$.questions'), 0) = 0`;
@@ -111,7 +113,7 @@ function decisionItems(rounds: string): string {
 /** The mapping table of §3.4, one row per item that holds an answer. */
 function decisionFields(rounds: string): string {
   const kind = "json_extract(round, '$.decision.decidedBy.kind')";
-  return `SELECT round, task_id, project, question_id, question, answer,
+  return `SELECT round, task_id, project, question_id, question, question_index, answer,
       'form:' || json_extract(round, '$.id') || '/' || question_id AS decision_key,
       json_extract(round, '$.id') AS review_id,
       CASE WHEN question IS NULL THEN coalesce(json_extract(round, '$.title'), '')
@@ -142,8 +144,8 @@ function decisionFields(rounds: string): string {
     WHERE question IS NULL OR answer IS NOT NULL`;
 }
 
-const DECISION_COLUMNS = "id, decision_key, kind, project, review_id, task_id, question_id, question, options_json, recommendation, asked_in, asked_at";
-const REVISION_COLUMNS = "revision_key, decision_id, source, form_revision, answered_by, answered_via, outcome, choice_json, chose_recommended, comment, form_comment, quote, message_ref, message_conversation_id, cited_rule_id, answered_at, recorded_at";
+const DECISION_COLUMNS = "id, decision_key, kind, project, review_id, task_id, question_id, question, options_json, recommendation, asked_in, asked_at, form_title, question_index";
+const REVISION_COLUMNS = "revision_key, decision_id, source, form_revision, answered_by, answered_via, outcome, choice_json, chose_recommended, comment, form_comment, quote, message_ref, message_conversation_id, cited_rule_id, answered_at, recorded_at, answered_by_conversation_id, cited_rule_hash";
 
 /** The decision heads a rounds source yields, in `operator_decisions` column order.
     The id is the decision key: SQLite has no hash function a trigger could use. */
@@ -151,7 +153,8 @@ export function decisionRowsSql(rounds: string): string {
   return `SELECT decision_key AS id, decision_key AS decision_key, 'form' AS kind, project AS project, review_id AS review_id,
       task_id AS task_id, question_id AS question_id, question_text AS question, options_json AS options_json,
       recommendation AS recommendation, json_extract(round, '$.source.conversationId') AS asked_in,
-      coalesce(json_extract(round, '$.createdAt'), json_extract(round, '$.decision.at')) AS asked_at
+      coalesce(json_extract(round, '$.createdAt'), json_extract(round, '$.decision.at')) AS asked_at,
+      json_extract(round, '$.title') AS form_title, question_index AS question_index
     FROM (${decisionFields(rounds)})`;
 }
 
@@ -179,7 +182,9 @@ export function revisionRowsSql(rounds: string, source: string, recordedAt: stri
       NULL AS message_ref, NULL AS message_conversation_id,
       json_extract(round, '$.decision.decidedBy.ruleId') AS cited_rule_id,
       json_extract(round, '$.decision.at') AS answered_at,
-      ${recordedAt} AS recorded_at
+      ${recordedAt} AS recorded_at,
+      json_extract(round, '$.decision.decidedBy.conversationId') AS answered_by_conversation_id,
+      json_extract(round, '$.decision.decidedBy.ruleHash') AS cited_rule_hash
     FROM (${decisionFields(rounds)})`;
 }
 
@@ -249,7 +254,9 @@ export const operatorDecisionSchema = [
     recommendation TEXT,
     asked_in TEXT,
     asked_at TEXT NOT NULL,
-    superseded_by TEXT
+    superseded_by TEXT,
+    form_title TEXT,
+    question_index INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS operator_decision_revisions (
     revision_key TEXT PRIMARY KEY,
@@ -268,7 +275,9 @@ export const operatorDecisionSchema = [
     message_conversation_id TEXT,
     cited_rule_id TEXT,
     answered_at TEXT NOT NULL,
-    recorded_at TEXT NOT NULL
+    recorded_at TEXT NOT NULL,
+    answered_by_conversation_id TEXT,
+    cited_rule_hash TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS operator_decision_revisions_by_decision
     ON operator_decision_revisions(decision_id, answered_at)`,
@@ -325,6 +334,34 @@ export const operatorDecisionSchema = [
   trigger("operator_decision_task_delete", "DELETE", `${isTask("OLD")} AND json_valid(OLD.value_json)
       AND json_type(OLD.value_json, '$.prototypeReviews') = 'array'`, [taskRounds("OLD")]),
 ];
+
+/** Columns the Legatus log reads (S3), absent from tables S2 created. */
+const LOG_COLUMNS = {
+  operator_decisions: { form_title: "TEXT", question_index: "INTEGER" },
+  operator_decision_revisions: { answered_by_conversation_id: "TEXT", cited_rule_hash: "TEXT" },
+} as const;
+
+function missingLogColumns(db: Database): Array<{ table: string; column: string; type: string }> {
+  return Object.entries(LOG_COLUMNS).flatMap(([table, columns]) => {
+    const held = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(row => row.name);
+    return Object.entries(columns).filter(([column]) => !held.includes(column)).map(([column, type]) => ({ table, column, type }));
+  });
+}
+
+/** Whether both tables exist and hold every column the projection writes. */
+export const operatorDecisionColumnsCurrent = (db: Database): boolean => !missingLogColumns(db).length;
+
+/** Runs before the schema statements, in their transaction: tables S2 created
+    gain the columns, and the projection triggers leave so that the statements
+    install the ones that fill them. An older release keeps working on the
+    result, because it names its columns and finds every trigger name. */
+export function upgradeOperatorDecisionTables(db: Database): void {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operator_decisions'").get()) return;
+  const missing = missingLogColumns(db);
+  if (!missing.length) return;
+  for (const { table, column, type } of missing) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  for (const name of OPERATOR_DECISION_PROJECTION_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+}
 
 /** Every name the schema creates, for the readiness check. */
 export const operatorDecisionSchemaNames = operatorDecisionSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!);

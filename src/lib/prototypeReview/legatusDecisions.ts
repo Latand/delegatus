@@ -2,8 +2,10 @@ import { existsSync } from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import { legatusTaskForReviewSql } from "./legatusDecisionSchema";
-import type { PrototypeDecision, PrototypeReviewRound } from "./types";
-import { legatusDecisionExtras, legatusLogCutoff } from "./legatusDecisionMarks";
+import { legatusAdoption, legatusAnswers, legatusLogCutoff, legatusLogPage, legatusLogReadable } from "@/lib/decisions/legatusLog";
+import { citedRuleForOperator } from "@/lib/memory/roleStore";
+import type { PrototypeQuestion, PrototypeReviewRound } from "./types";
+import { adoptedBy, legatusAuthor } from "./legatusDecisionMarks";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -35,21 +37,10 @@ export function historicalReviewTask(reviewId: string): string | null {
   return rows.length === 1 ? rows[0]!.taskId : null;
 }
 
-interface LogRow {
-  at: string;
-  review_id: string;
-  task_id: string | null;
-  project: string;
-  subject: string;
-  author: string;
-  answers: string;
-  questions: string;
-}
-
 /** The round's current decision when someone other than Legatus made it, as the list draws it. */
 export type LegatusDecisionCurrent = { author: "operator" | "member"; at: string; chosen: Array<{ questionId: string; labels: string[] }> };
 
-function currentDecision(round: PrototypeReviewRound | undefined, questions: NonNullable<PrototypeReviewRound["questions"]>): LegatusDecisionCurrent | undefined {
+function currentDecision(round: PrototypeReviewRound | undefined, questions: ReadonlyArray<Pick<PrototypeQuestion, "id" | "options">>): LegatusDecisionCurrent | undefined {
   const decision = round?.decision;
   const kind = decision?.decidedBy?.kind;
   if (!decision || (kind !== "operator" && kind !== "member")) return undefined;
@@ -59,34 +50,37 @@ function currentDecision(round: PrototypeReviewRound | undefined, questions: Non
 
 export function readLegatusDecisions(limit: number, before?: { at: string; reviewId: string }, now = Date.now()) {
   const db = database();
-  if (!db?.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_decision_log'").get()) return { decisions: [], nextBefore: null };
-  const rows = db.query<LogRow, [string, string, string, number]>(`SELECT * FROM legatus_decision_log
-    WHERE at >= ? AND (at, review_id) < (?, ?) ORDER BY at DESC, review_id DESC LIMIT ?`)
-    .all(legatusLogCutoff(now), before?.at ?? "\uffff", before?.reviewId ?? "", limit + 1);
-  const last = rows.length > limit ? rows[limit - 1] : null;
+  if (!db || !legatusLogReadable(db)) return { decisions: [], nextBefore: null };
+  const entries = legatusLogPage(db, legatusLogCutoff(now), before, limit + 1);
+  const last = entries.length > limit ? entries[limit - 1] : null;
   // One keyed read per distinct task on the page (at most 100): the card's title and the round's current decision.
   const tasks = new Map<string, BoardTask | null>();
   const task = (id: string) => {
     if (!tasks.has(id)) { try { tasks.set(id, loadPrototypeTask(id)); } catch { tasks.set(id, null); } }
     return tasks.get(id) ?? null;
   };
-  const decisions = rows.slice(0, limit).map(row => {
-    const author = JSON.parse(row.author) as Extract<PrototypeDecision["decidedBy"], { kind: "legatus" }>;
-    const answers = JSON.parse(row.answers) as NonNullable<PrototypeDecision["answers"]>;
-    const questions = JSON.parse(row.questions) as NonNullable<PrototypeReviewRound["questions"]>;
-    const chosen = questions.map(question => {
-      const answer = answers.find(answer => answer.questionId === question.id)!;
-      const options = answer.options.map(index => question.options[index]!);
-      return { questionId: question.id, question: question.text, labels: options.map(option => option.label),
+  const decisions = entries.slice(0, limit).map(entry => {
+    const answers = legatusAnswers(db, entry);
+    const [first] = answers;
+    const author = legatusAuthor(first!);
+    const questions = answers.map(answer => ({ id: answer.question_id, options: JSON.parse(answer.options_json ?? "[]") as PrototypeQuestion["options"] }));
+    const chosen = answers.map((answer, index) => {
+      const labels = JSON.parse(answer.choice_json) as string[];
+      return { questionId: answer.question_id, question: answer.question, labels,
         // Whether every option Legatus took is the one the form recommended: «Why» may say so only then.
-        recommended: options.length > 0 && options.every(option => option.recommended === true) };
+        recommended: labels.length > 0 && labels.every(label => questions[index]!.options.some(option => option.label === label && option.recommended === true)) };
     });
-    const owner = row.task_id ? task(row.task_id) : null;
-    const round = row.task_id ? owner?.prototypeReviews?.find(entry => entry.id === row.review_id) : findSeatRound(row.review_id);
+    const taskId = first!.task_id;
+    const owner = taskId ? task(taskId) : null;
+    const round = taskId ? owner?.prototypeReviews?.find(row => row.id === entry.review_id) : findSeatRound(entry.review_id);
     const current = currentDecision(round, questions);
-    return { id: row.review_id, reviewId: row.review_id, at: row.at, project: row.project, taskId: row.task_id,
-      ...(owner ? { taskTitle: firstLineTitle(owner.text) } : {}), subject: row.subject,
-      decidedBy: author, chosen, ...(current ? { current } : {}), ...legatusDecisionExtras(row.review_id, author) };
+    const adoption = legatusAdoption(db, entry.review_id);
+    const rule = author.ruleId ? citedRuleForOperator(author.ruleId, author.ruleHash) : null;
+    return { id: entry.review_id, reviewId: entry.review_id, at: entry.at, project: first!.project, taskId,
+      ...(owner ? { taskTitle: firstLineTitle(owner.text) } : {}), subject: first!.form_title ?? first!.question,
+      decidedBy: author, chosen, ...(current ? { current } : {}),
+      ...(author.via === "deadline" ? { afterDeadline: true as const } : {}),
+      ...(adoption ? { mine: adoptedBy(adoption) } : {}), ...(rule ? { rule } : {}) };
   });
   return { decisions, nextBefore: last ? `${last.at}/${last.review_id}` : null };
 }

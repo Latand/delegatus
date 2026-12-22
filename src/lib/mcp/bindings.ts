@@ -50,6 +50,7 @@ import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
+import { recordOperatorDecisionBinding } from "./operatorDecisionTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -10524,6 +10525,14 @@ export function viewerMcpBindings(
       },
     }),
     set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
+    record_operator_decision: recordOperatorDecisionBinding({
+      authority: () => domainDependencies.attentionAuthority(),
+      seatProject: id => (domainDependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), id))
+        .find(seat => seat.conversationId === id)?.project ?? null,
+      conversationProject: id => conversationProject(agentRegistry().conversation(id as `conversation_${string}`)),
+      deliveries: id => agentRegistry().recentTerminalDeliveryOwners(id as `conversation_${string}`),
+      resolveProject: named => resolveOrchestratorToolProject(named, domainDependencies, false),
+    }),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {

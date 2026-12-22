@@ -1,6 +1,6 @@
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
-import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
-import { operatorDecisionSchema, operatorDecisionSchemaNames } from "@/lib/decisions/schema";
+import { legatusDecisionSchema, legatusLogRetired, retireLegatusLog } from "@/lib/prototypeReview/legatusDecisionSchema";
+import { operatorDecisionColumnsCurrent, operatorDecisionSchema, operatorDecisionSchemaNames, upgradeOperatorDecisionTables } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
@@ -992,7 +992,8 @@ function openRawDatabase(filename: string): Database {
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (operatorDecisionSchemaNames.every(name => names.has(name)) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db) && legatusLogRetired(db))
+            || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
           && pipelineControllerReferenceIndexesCurrent(db)
           && (pipelineControllerReferencesCurrent(db) || !mayRunStateStartupMutation(path.dirname(filename)))
@@ -1020,6 +1021,8 @@ function openRawDatabase(filename: string): Database {
         // Replace the pre-episode form projection. Its old trigger would also
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
+        upgradeOperatorDecisionTables(db);
+        retireLegatusLog(db);
         for (const sql of stateSchema) db.exec(sql);
         backfillRolePanel(db, names);
         installTaskTimes(db);

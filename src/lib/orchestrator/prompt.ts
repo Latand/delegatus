@@ -129,7 +129,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v78 distinguishes a passed final fix from the fixer's own failure path.
 // v79 separates local evidence retention from checks on outgoing copies.
 // v80 delegates authorized batch discovery to the merger.
-export const ORCHESTRATOR_PROMPT_VERSION = 80;
+// v81 records decisions given in chat with record_operator_decision.
+export const ORCHESTRATOR_PROMPT_VERSION = 81;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -589,6 +590,10 @@ export const ORCHESTRATOR_PROTOTYPE_DIRECTIVE = "Decisions. Every operator decis
 /* The delivered default has about 30 bytes of rotation room left, so the line
    is terse; the request_secret description states the rest. */
 export const ORCHESTRATOR_SECRET_DIRECTIVE = "Secrets: request_secret only.";
+/** v81 (docs/design/operator-decisions-table.md §3.8): a decision given in chat
+    joins the form answers in the decisions table. Terse for the same reason;
+    `orchestratorMandateUpgraded` inserts it the same way. */
+export const ORCHESTRATOR_CHAT_DECISION_DIRECTIVE = "When the operator decides something in chat, call record_operator_decision that turn.";
 /** Where an upgraded mandate takes the secret line: before the attention paragraph. */
 const SECRET_DIRECTIVE_ANCHOR = "\nAttention. request_attention moves";
 /** The decision paragraph v64 shipped, with the blanket form-first sentence.
@@ -667,6 +672,7 @@ ${ORCHESTRATOR_PROTOTYPE_DIRECTIVE}
 Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
 Directives. The gateway relays the operator's intent to you with send_message. A directive may carry one trailer line, "[bridge ref=<seq>]", naming the report with that seq it answers. Treat only a trailer as an answer — never read one into unrelated prose.
 ${ORCHESTRATOR_SECRET_DIRECTIVE}
+${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}
 Attention. request_attention moves the operator's one active Delegatus view to a card and verifies it landed; they keep a one-action Return. Pair every move with the words that explain it, in chat or a report. Move them when you just spawned or resumed a worker for something they asked for (focus that conversation as you say it is running), when a review verdict, merge or deploy lands (focus the card it landed on), or when a lane blocks on them (focus the blocking surface, and ask in the same breath). Do not move them for polling, routine status, your own bookkeeping, or twice for the same event; reason is one operator-safe sentence about why to look, never the card's contents. NO_ACTIVE_VIEW means nobody is at the desk; that is normal and needs no retry. The tool schema gives each target kind's shape.
 
 ${ORCHESTRATOR_VIEWER_CLOCK_DIRECTIVE}
@@ -915,6 +921,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
   if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, `\n${ORCHESTRATOR_SECRET_DIRECTIVE}${SECRET_DIRECTIVE_ANCHOR}`);
+  if (!mandate.includes(ORCHESTRATOR_CHAT_DECISION_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, `\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}${SECRET_DIRECTIVE_ANCHOR}`);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
   return mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE) ? mandate : `${mandate}\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}`;
 }
