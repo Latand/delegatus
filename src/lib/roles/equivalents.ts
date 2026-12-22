@@ -30,15 +30,15 @@ export type EquivalentRow = { roleId: RoleId; variant?: RoleVariantId };
 
 // GPT-6 Luna misses details a fix or a cleanup needs, so it lands one tier up.
 const CODEX_TO_CLAUDE: Record<string, string> = {
-  [CODEX_ASTRA_MODEL]: "opus",
-  [CODEX_GPT63_ASTRA_MODEL]: "opus",
-  [CODEX_GPT62_SOL_MODEL]: "opus",
-  [CODEX_GPT62_ASTRA_MODEL]: "opus",
-  [CODEX_GPT61_SOL_MODEL]: "opus",
-  [CODEX_GPT6_SOL_MODEL]: "opus",
-  [CODEX_GPT6_LUNA_MODEL]: "sonnet",
-  [CODEX_SOL_MODEL]: "opus",
-  [CODEX_TERRA_MODEL]: "sonnet",
+  [CODEX_ASTRA_MODEL]: "claude-opus-5-6",
+  [CODEX_GPT63_ASTRA_MODEL]: "claude-opus-5-6",
+  [CODEX_GPT62_SOL_MODEL]: "claude-opus-5-6",
+  [CODEX_GPT62_ASTRA_MODEL]: "claude-opus-5-6",
+  [CODEX_GPT61_SOL_MODEL]: "claude-opus-5-6",
+  [CODEX_GPT6_SOL_MODEL]: "claude-opus-5-6",
+  [CODEX_GPT6_LUNA_MODEL]: "claude-sonnet-5-6",
+  [CODEX_SOL_MODEL]: "claude-opus-5-6",
+  [CODEX_TERRA_MODEL]: "claude-sonnet-5-6",
   [CODEX_LUNA_MODEL]: "haiku",
 };
 
@@ -48,6 +48,8 @@ const CLAUDE_TO_CODEX: Record<string, string> = {
   fable: CODEX_GPT61_SOL_MODEL,
   sonnet: CODEX_GPT61_SOL_MODEL,
   "claude-sonnet-5-5": CODEX_GPT61_SOL_MODEL,
+  "claude-opus-5-6": CODEX_GPT61_SOL_MODEL,
+  "claude-sonnet-5-6": CODEX_GPT61_SOL_MODEL,
   haiku: CODEX_GPT6_LUNA_MODEL,
 };
 
@@ -121,7 +123,7 @@ function rowKey(row: EquivalentRow): string {
 
 /** The equivalent model on `engine`; an unknown source model maps to the target's largest. */
 export function equivalentModel(model: string, engine: RoleEngine): string {
-  if (engine === "claude") return CODEX_TO_CLAUDE[model] ?? "opus";
+  if (engine === "claude") return CODEX_TO_CLAUDE[model] ?? "claude-opus-5-6";
   if (engine === "antigravity") {
     const id = model.trim().toLowerCase();
     if (id.includes("haiku") || id.includes("luna") || id.includes("flash")) return "gemini-3.8-flash";

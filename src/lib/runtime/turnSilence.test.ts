@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import crypto from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { CODEX_SLEEP_GRACE_MS, CODEX_SLEEP_MAX_MS, TurnSilence, TURN_SILENCE_MS, turnSilenceProgress } from "./turnSilence";
@@ -381,4 +382,28 @@ test("three real processes retain a protected wait and grant fresh eligibility o
     const stderr = await new Response(child.stderr).text();
     expect(await child.exited, stderr).toBe(0);
   }
+});
+
+test("tool boundaries checkpoint without a disk sync, and the next process adopts them", async () => {
+  const flush = spyOn(fs, "fsyncSync");
+  const first = fixture("unsynced-tools");
+  try {
+    first.start();
+    first.emit({ kind: "item", turnId: "turn", phase: "started", item: { type: "commandExecution", id: "tool", status: "inProgress" } });
+    expect(flush).not.toHaveBeenCalled();
+  } finally { flush.mockRestore(); }
+  first.watchdog.stop();
+  const next = fixture("unsynced-tools"); next.start(); next.advance(TURN_SILENCE_MS); await next.expire();
+  expect(next.expired).toEqual([]); expect(next.holds).toEqual(["foreground tool awaiting its result"]);
+  next.watchdog.stop();
+});
+
+test("a checkpoint torn by a power loss before this boot does not hold a new turn", async () => {
+  const session = "torn-checkpoint";
+  const file = statePath("turn-silence", crypto.createHash("sha256").update(`fixture:${session}`).digest("hex") + ".json");
+  fs.mkdirSync(statePath("turn-silence"), { recursive: true }); fs.writeFileSync(file, "\0\0\0\0");
+  const beforeBoot = Date.now() / 1_000 - os.uptime() - 60;
+  fs.utimesSync(file, beforeBoot, beforeBoot);
+  const f = fixture(session); f.start(); f.advance(TURN_SILENCE_MS); await f.expire();
+  expect(f.expired).toEqual(["turn"]); expect(f.holds).toEqual([]);
 });

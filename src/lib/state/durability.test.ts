@@ -378,7 +378,7 @@ test("retention keeps the newest three, one per four hours for a day and one per
   expect(new Set(windows).size).toBe(7);
 });
 
-test("the size budget evicts the oldest generations first and never the newest three", () => {
+test("the size budget evicts the oldest generations first and never the newest two", () => {
   const directory = sandbox();
   const backups = backupDirectory(directory);
   const now = new Date("2026-09-19T12:00:00Z");
@@ -386,8 +386,8 @@ test("the size budget evicts the oldest generations first and never the newest t
   for (let hours = 0; hours < 72; hours += 1) {
     names.push(fakeBackup(backups, "state.sqlite", new Date(now.getTime() - hours * HOUR), 100));
   }
-  pruneBackups(backups, stateDatabases(directory), { now, budgetBytes: 250 });
-  expect(fs.readdirSync(backups).sort().reverse()).toEqual(names.slice(0, 3));
+  pruneBackups(backups, stateDatabases(directory), { now, budgetBytes: 150 });
+  expect(fs.readdirSync(backups).sort().reverse()).toEqual(names.slice(0, 2));
 });
 
 test("temp files of dead writers are swept; a live or young writer's temp file stays", () => {

@@ -781,14 +781,8 @@ export function OrchestratorPanel({
       {state.kind === "live" && !rotating && state.recoveryAlarm && !(collapsed && variant === "seat" && placement === "side") ? (
         <SeatRecoveryAlarm
           alarm={state.recoveryAlarm}
-          project={project}
-          onAcknowledged={refresh}
           opening={rotateOpening}
           onReplace={() => replaceFromAlarm(state.conversationId)}
-          onOpenConversation={(from) => {
-            if (windowFile && onOpenWindow) onOpenWindow(windowFile, from, t("composer.placeholderOrchestrator", { project: projectName }));
-            else window.location.hash = "c=" + encodeURIComponent(state.conversationId);
-          }}
         />
       ) : null}
 
