@@ -580,7 +580,7 @@ repeated for this inventory correction.
 | `scripts/registry-archive-retirement.test.ts` | 30 | owned |
 | `scripts/role-selection-eval.test.ts` | 94 | owned |
 | `scripts/sqlite-observer.test.ts` | 15 | owned |
-| `scripts/stage-checkout.test.ts` | 18, 102, 125, 175 | owned |
+| `scripts/stage-checkout.test.ts` | 18, 96, 114, 137, 187 | owned |
 | `scripts/test-child-guardian.test.ts` | 31, 79, 109, 113, 128, 148, 163, 166, 183, 208, 210, 223, 229, 250, 261 | owned |
 | `src/app/api/accounts/claude/route.test.ts` | 790 | owned |
 | `src/app/api/artifact/frame/[...rest]/route.test.ts` | 304 | owned |

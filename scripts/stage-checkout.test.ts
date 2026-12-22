@@ -88,6 +88,18 @@ test("a written-in shared checkout is put back for its only holder and never han
   expect(f.lent()).toHaveLength(1);
 });
 
+test("a stage that may not write the Git directory is told what to do instead", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), common = path.join(f.repo, ".git");
+  if (process.getuid?.() === 0) return;
+  fs.chmodSync(common, 0o500);
+  try {
+    const result = spawnSync(process.execPath, [script, f.base], { cwd: one.cwd, env: one.env, encoding: "utf8" });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("EACCES");
+  } finally { fs.chmodSync(common, 0o700); }
+});
+
 test("dependencies are linked only when the lockfiles agree", () => {
   const f = fixture(), one = f.stage("aaaaaa");
   fs.writeFileSync(path.join(one.cwd, "bun.lock"), "lock two\n");

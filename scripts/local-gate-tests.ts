@@ -1108,8 +1108,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
     const runOptions = { now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
-    // Let each side of a pair use at least one slot when the cap permits overlap.
     const baseWorkers = stageComparison(request) ? 1 : BASELINE_FILE_WORKERS;
+    // Let each side of a pair use at least one slot when the cap permits overlap.
     const pairedOptions = { ...runOptions, workers: Math.max(1, Math.min(runnerCap - 1, BASELINE_FILE_WORKERS)) };
     // A single file already gets whole-step reuse after passing; partial
     // checkpoints cannot help it, so avoid another input traversal there.

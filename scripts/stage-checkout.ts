@@ -227,5 +227,11 @@ if (import.meta.main) {
       if (lent.note) console.error(`stage-checkout: ${lent.note}`);
       console.log(lent.path);
     }
-  } catch (error) { console.error(`stage-checkout: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
+  } catch (error) {
+    console.error(`stage-checkout: ${error instanceof Error ? error.message : String(error)}`);
+    if (["EROFS", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      console.error("stage-checkout: this stage may not write the repository's Git directory. Read the commit with git show or git grep; if a check needs its files, keep one copy under TMPDIR and delete it after the check.");
+    }
+    process.exitCode = 1;
+  }
 }
