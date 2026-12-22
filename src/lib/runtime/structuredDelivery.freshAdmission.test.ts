@@ -14,6 +14,7 @@ import { FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
+import { settleDueSends } from "./sendSettlement";
 import { STRUCTURED_DELIVERY_TIMING, type StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import type { EngineHost, HostState } from "./engineHost";
 import { NativeCodexQueue, type NativeQueuedSubmission } from "./nativeCodexQueue";
@@ -530,3 +531,46 @@ test("native reconciliation and a fresh native add retain exactly one dispatch c
       && event.payload.operationId === "native-race" && event.payload.status === "delivering")).toHaveLength(1);
   } finally { sending.release(); general?.release(); await general?.run; await f.cleanup(); }
 }, 5000);
+
+test.each([12, 60])("a turn of %i minutes never expires the messages that wait for it, and each is sent once when it ends", async turnMinutes => {
+  const f = await fixture();
+  const start = Date.parse("2026-10-30T12:00:00Z");
+  let minute = 0;
+  /** What the registry shows of the turn: it can lag the host both ways. */
+  const publish = (turn: string | null) => {
+    const entry = f.registry.hostEntry(f.key)!;
+    f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, activeTurnRef: turn } });
+  };
+  const pass = async () => {
+    minute += 1;
+    f.advance(60_000);
+    setSystemTime(start + minute * 60_000);
+    await bounded(f.queue.drainFreshAdmission(f.conversationId));
+  };
+  const sweep = () => settleDueSends({ registry: f.registry, client: f.client, progress: f.progress,
+    now: () => start + minute * 60_000,
+    onDeadline: (id, _conversation, deadline) => f.progress.deadline(id, deadline?.deadlineAt ?? null, deadline?.policy ?? null) });
+  try {
+    f.report({ status: "active", activeTurnRef: "long-turn" });
+    publish("long-turn");
+    await f.admit("long-first");
+    await f.admit("long-second");
+    while (minute < turnMinutes) {
+      await pass();
+      publish(minute % 7 === 0 ? null : "long-turn");
+      await sweep();
+      for (const id of ["long-first", "long-second"]) {
+        expect({ minute, id, status: f.journal.operationResult(id)?.receipt.status }).toEqual({ minute, id, status: "queued" });
+      }
+    }
+    expect(f.sends).toEqual([]);
+    // The turn ends, and the sweep looks before the queue does.
+    f.busy(false);
+    publish(null);
+    await sweep();
+    await bounded(f.queue.drainFreshAdmission(f.conversationId));
+    await bounded(f.queue.drainFreshAdmission(f.conversationId));
+    expect(f.sends).toEqual(["long-first", "long-second"]);
+    for (const id of f.sends) expect(f.journal.operationResult(id)?.receipt.status).toBe("delivered");
+  } finally { await f.cleanup(); }
+}, 30_000);

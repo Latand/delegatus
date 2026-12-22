@@ -92,7 +92,7 @@ test("a recipient that started a turn meanwhile gets the message once that turn 
   const queue = f.queue();
   await pass(queue);
   Object.assign(f.state, { status: "active", activeTurnRef: "turn-other" });
-  f.host.sendWaitsForRunningTurn = true;
+  Object.assign(f.host, { sendWaitsForRunningTurn: true });
   await pass(queue);
   await pass(queue);
   expect(f.inputs).toEqual([]);

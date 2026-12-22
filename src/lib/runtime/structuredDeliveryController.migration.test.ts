@@ -600,7 +600,9 @@ test("production controller bounds effect reads when the runtime socket never an
       await kickStructuredDeliveryQueue();
     }
     expect(silent.requests()).toBeGreaterThan(1);
-    expect(silent.requests()).toBeLessThanOrEqual(7);
+    /* A listing that never answers is asked for once every two seconds, so a
+       message waits no longer than that after the journal is back. */
+    expect(silent.requests()).toBeLessThanOrEqual(31);
   } finally { await f.cleanup(); await silent.close(); errors.mockRestore(); }
 }, 20_000);
 

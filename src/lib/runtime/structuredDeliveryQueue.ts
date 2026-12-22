@@ -1631,6 +1631,17 @@ export class StructuredDeliveryQueue {
     }
   }
 
+  /** The recipient was just seen in a turn, so every message waiting for that
+      turn's end keeps a full settlement window from now. The first one alone
+      had it: a message behind it aged from its own admission and could be
+      closed as never executed while it was only waiting its turn. */
+  private renewTurnBoundary(waiting: readonly DeliveryEffect[]): void {
+    const deadlineAt = new Date(this.timing.now() + SEND_SETTLEMENT_WINDOW_MS).toISOString();
+    for (const effect of waiting) {
+      if (isMessageEffect(effect)) this.port.progress?.deadline(effect.operationId, deadlineAt, "turn-boundary");
+    }
+  }
+
   /** Records why a message effect is waiting. Controls carry no reservation and
       are not recorded. */
   private noteWait(
@@ -2768,14 +2779,13 @@ export class StructuredDeliveryQueue {
         continue;
       }
       if (!health.idle && !steersIntoTurn && !shouldInterrupt && !queuesDuringTurn) {
-        if (health.turnId) this.port.progress?.deadline(effect.operationId,
-          new Date(this.timing.now() + SEND_SETTLEMENT_WINDOW_MS).toISOString(), "turn-boundary");
         const interrupted = replacementIsActive && this.interruptAcknowledged.has(effect.operationId);
         const reconciled = interrupted ? await this.reconcileStalledInterrupt(effect) : "wait";
         if (reconciled === "delivered") continue;
         if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", interrupted ? { lane }
           : { detail: awaitingTurnDetail(effect, host, health, { seatInbox: canCoalesce(effect), relay: legatusRelay || effect.origin?.role === "owner-relay" }) });
         blockRest("awaiting-turn");
+        if (health.turnId) this.renewTurnBoundary(effects.slice(index));
         return true;
       }
       if (!replacesTurn && [...this.activeSteers.values()].some(steer =>
@@ -2784,6 +2794,7 @@ export class StructuredDeliveryQueue {
         && (!steersIntoTurn || steer.turnId !== health.turnId))) {
         this.noteWait(effect, "conversation-busy", { detail: "a message handed to the running turn is still settling" });
         blockRest("conversation-busy");
+        if (!health.idle && health.turnId) this.renewTurnBoundary(effects.slice(index));
         return true;
       }
       if (health.idle) this.interruptAcknowledged.delete(effect.operationId);
