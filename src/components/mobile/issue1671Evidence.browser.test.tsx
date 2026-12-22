@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright-core";
+import { chromium, webkit, type BrowserContext, type CDPSession, type Page } from "playwright-core";
 
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -16281,6 +16281,257 @@ describe("phone composer multiline growth", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 300_000);
+});
+
+describe("phone composer keeps its end in view and leaves no gap", () => {
+  /*
+   * A long draft over the on-screen keyboard, as an iPhone lays it out: the keyboard shrinks only
+   * `visualViewport.height`, and `offsetTop` is how far Safari has panned the page to reach the caret. Safari keeps
+   * that pan when the pictures sheet closes or the keyboard changes height, and the page then ends above the keyboard
+   * by exactly that much. The voice companion is on, because the room its head keeps under the feed belongs
+   * to the conversation.
+   *
+   *   draft     typing at the end, in both branches of the field's sizing; a manual scroll; a rewrap by width
+   *   pictures  0 → 1 → 3 → 0 before and after the turn ends, and a turn that ends with pictures staged
+   *
+   * WebKit runs where Playwright has it installed (the Playwright image does), Chromium everywhere:
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 bun test src/components/mobile/issue1671Evidence.browser.test.tsx \
+   *     -t "phone composer keeps its end in view"
+   *
+   * Neither engine has an on-screen keyboard here, so the pan and the keyboard are played through `visualViewport`.
+   */
+  const ENGINES = { chromium, webkit } as const;
+  type EngineName = keyof typeof ENGINES;
+  const installed = (name: EngineName) => name === "chromium" || fs.existsSync(webkit.executablePath());
+  const PHONES = [
+    { width: 440, height: 956, visible: 455, pan: 82, lang: "uk", scheme: "dark" },
+    { width: 414, height: 896, visible: 400, pan: 60, lang: "en", scheme: "light" },
+    { width: 390, height: 844, visible: 360, pan: 52, lang: "uk", scheme: "light" },
+    { width: 375, height: 667, visible: 300, pan: 40, lang: "en", scheme: "dark" },
+  ] as const;
+  const FIELD = "[data-mobile2-composer] textarea";
+  const URL_TAIL = "/?voice=product&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running";
+  const DRAFT = { uk: "Це довгий текст, який я набираю з телефона, і весь час хочу бачити його кінець. ", en: "This is a long message typed on a phone, and its end has to stay in view all the time. " } as const;
+
+  const setKeyboard = async (page: Page, visible: number | null, pan = 0) => {
+    await page.evaluate(([height, top]) => {
+      const visual = window.visualViewport!;
+      for (const [key, value] of [["height", height], ["offsetTop", top]] as const) {
+        if (height === null) delete (visual as unknown as Record<string, unknown>)[key];
+        else Object.defineProperty(visual, key, { configurable: true, value });
+      }
+      visual.dispatchEvent(new Event("resize"));
+      visual.dispatchEvent(new Event("scroll"));
+    }, [visible, pan] as const);
+    await page.waitForTimeout(250);
+  };
+  const frames = (page: Page, count = 3) => page.evaluate((left) => new Promise<void>((resolve) => {
+    const step = () => { if (--left <= 0) resolve(); else requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  }), count);
+  /** What the operator sees: the field's place in its text, and where the form lies in the visible area. */
+  const read = (page: Page) => page.evaluate(() => {
+    const rect = (selector: string) => document.querySelector(selector)?.getBoundingClientRect() ?? null;
+    const field = document.querySelector<HTMLTextAreaElement>("[data-mobile2-composer] textarea")!;
+    const style = getComputedStyle(field);
+    const form = rect('[data-testid="bounded-mobile-composer"]')!;
+    const composer = rect("[data-mobile2-composer]")!;
+    const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
+    const visual = window.visualViewport!;
+    const round = (value: number) => Math.round(value * 10) / 10;
+    return {
+      hidden: round(field.scrollHeight - field.clientHeight - field.scrollTop), scrollTop: round(field.scrollTop),
+      caret: [field.selectionStart, field.selectionEnd, field.value.length], direction: field.selectionDirection,
+      lines: round((field.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / parseFloat(style.lineHeight)),
+      sizing: style.getPropertyValue("field-sizing"), inlineHeight: field.style.height,
+      form: round(form.height), field: round(field.getBoundingClientRect().height),
+      status: round(rect('[data-testid="composer-input-unit"]')!.height - composer.height),
+      strip: round(rect('[data-testid="attachment-tray"]')?.height ?? 0), tiles: document.querySelectorAll('[data-testid="attachment-tray"] img').length,
+      feed: round(feed.getBoundingClientRect().height), band: parseFloat(getComputedStyle(feed).marginBottom),
+      visible: round(visual.height), pan: round(visual.offsetTop), scrollY: Math.round(window.scrollY),
+      gapBelow: round(visual.offsetTop + visual.height - form.bottom), overflowBelow: round(composer.bottom - form.bottom),
+      barTop: round(rect("[data-mobile2-bar]")!.top - visual.offsetTop),
+    };
+  });
+  type Reading = Awaited<ReturnType<typeof read>>;
+  /** The same geometry, to the one pixel an engine may round a fractional row by when its place on the page moves. */
+  const expectSame = (now: Reading, then: Reading) => {
+    const of = ({ form, field, status, strip, tiles, gapBelow, lines, barTop }: Reading) => ({ form, field, status, strip, tiles, gapBelow, lines, barTop });
+    const a = of(now), b = of(then);
+    expect(Object.entries(a).filter(([key, value]) => Math.abs(value - b[key as keyof typeof b]) > 1).map(([key, value]) => ({ [key]: value, was: b[key as keyof typeof b] }))).toEqual([]);
+  };
+
+  for (const engine of ["chromium", "webkit"] as const) for (const phone of PHONES) {
+    const run = installed(engine) ? browserTest : test.skip;
+    const tag = `${engine}-${phone.width}-${phone.lang}-${phone.scheme}`;
+    const withPage = async (part: string, body: (page: Page, note: (step: string) => Promise<Reading>) => Promise<void>) => {
+      const out = process.env.LLV_COMPOSER_END_OUT ?? path.resolve(".artifacts/phone-composer-end");
+      const bundle = path.join(out, `.bundle-${tag}-${part}`);
+      fs.mkdirSync(bundle, { recursive: true });
+      const server = await serveEvidenceFixture(bundle, "src/components/mobile/issue1671Evidence.fixture.tsx");
+      const browser = await ENGINES[engine].launch({ headless: true, ...(engine === "chromium" ? { args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) } : {}) });
+      const readings: Record<string, Reading> = {};
+      try {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base.replace(/\/$/, "")}${URL_TAIL}`, { width: phone.width, height: phone.height }, phone.scheme, phone.lang, "reduce", true);
+        try {
+          await page.locator(FIELD).waitFor();
+          await page.locator("[data-phone-voice-head]").waitFor();
+          await body(page, async (step) => {
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(out, `${tag}-${part}-${step}.png`) });
+            return (readings[step] = await read(page));
+          });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      } finally {
+        fs.writeFileSync(path.join(out, `${tag}-${part}.json`), `${JSON.stringify({ engine, version: browser.version(), phone, readings }, null, 2)}\n`);
+        await browser.close();
+        server.stop();
+        fs.rmSync(bundle, { recursive: true, force: true });
+      }
+    };
+
+    run(`draft: ${tag}`, () => withPage("draft", async (page, note) => {
+      const field = page.locator(FIELD);
+      /* A hand on the field: the touch events Safari sends, and the scroll they cause. The momentum after the finger
+         left arrives as scroll events alone. */
+      const drag = (to: number, coast?: number) => field.evaluate(async (element, [top, rest]) => {
+        const send = (type: string) => element.dispatchEvent(new Event(type, { bubbles: true }));
+        const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+        send("touchstart"); send("touchmove"); element.scrollTop = top!; await frame(); send("touchmove"); send("touchend");
+        if (rest !== null) { await frame(); element.scrollTop = rest!; }
+        await frame(); await frame();
+      }, [to, coast ?? null] as const);
+      for (const branch of ["native", "measured"] as const) {
+        /* The second branch is a browser without `field-sizing`: the hook measures the field itself there. */
+        if (branch === "measured") await page.addStyleTag({ content: "textarea[data-composer-field] { field-sizing: fixed !important; }" });
+        await setKeyboard(page, null);
+        await field.fill("");
+        await setKeyboard(page, phone.visible);
+        await field.fill(DRAFT[phone.lang].repeat(6).trim());
+        await field.focus();
+        await page.keyboard.press("End");
+        for (const key of " і ще") {
+          await page.keyboard.type(key);
+          await frames(page);
+          const typed = await read(page);
+          expect({ key, hidden: typed.hidden <= 1 }).toEqual({ key, hidden: true });
+          expect(typed.caret).toEqual([typed.caret[2]!, typed.caret[2]!, typed.caret[2]!]);
+        }
+        const atEnd = await note(`${branch}-typed`);
+        expect(atEnd.sizing === "content" ? atEnd.inlineHeight : "measured").toBe(branch === "native" ? "auto" : "measured");
+        expect(atEnd.scrollTop).toBeGreaterThan(40);
+        /* Whole lines, and more of them than the row and a half the companion's band left. */
+        expect(Math.abs(atEnd.lines - Math.round(atEnd.lines))).toBeLessThan(.05);
+        expect(atEnd.lines).toBeGreaterThanOrEqual(phone.visible >= 400 ? 4 : 2);
+
+        /* A rewrap follows the end that was in view, both ways. */
+        await page.setViewportSize({ width: phone.width - 60, height: phone.height });
+        await frames(page, 5);
+        expect((await note(`${branch}-narrow`)).hidden).toBeLessThanOrEqual(1);
+        await page.setViewportSize({ width: phone.width, height: phone.height });
+        await frames(page, 5);
+        expect((await read(page)).hidden).toBeLessThanOrEqual(1);
+
+        /* Scrolled up by hand, momentum included, the field stays there through a rewrap and a keyboard change. */
+        await drag(60, 23);
+        expect((await read(page)).scrollTop).toBe(23);
+        await page.setViewportSize({ width: phone.width - 60, height: phone.height });
+        await frames(page, 5);
+        expect((await note(`${branch}-scrolled-narrow`)).scrollTop).toBe(23);
+        await page.setViewportSize({ width: phone.width, height: phone.height });
+        await setKeyboard(page, phone.visible - 40);
+        await setKeyboard(page, phone.visible);
+        expect((await read(page)).scrollTop).toBe(23);
+
+        /* The next key at the end brings the end back; a selection and an edit in the middle are left alone. */
+        await page.keyboard.type("!");
+        await frames(page);
+        expect((await read(page)).hidden).toBeLessThanOrEqual(1);
+        await field.evaluate((element: HTMLTextAreaElement) => { element.setSelectionRange(3, 9, "backward"); element.scrollTop = 0; });
+        await page.setViewportSize({ width: phone.width - 60, height: phone.height });
+        await frames(page, 5);
+        await page.setViewportSize({ width: phone.width, height: phone.height });
+        await frames(page, 5);
+        expect(await read(page)).toMatchObject({ caret: [3, 9, atEnd.caret[2]! + 1], direction: "backward", scrollTop: 0 });
+        await field.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(3, 3));
+        await page.keyboard.type("x");
+        await frames(page);
+        expect(await read(page)).toMatchObject({ caret: [4, 4, atEnd.caret[2]! + 2], scrollTop: 0 });
+      }
+    }), 120_000);
+
+    run(`pictures: ${tag}`, () => withPage("pictures", async (page, note) => {
+      const field = page.locator(FIELD);
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+      const add = async (names: string[]) => {
+        await page.setInputFiles('input[type="file"]', names.map((name) => ({ name: `${name}.png`, mimeType: "image/png", buffer: png })));
+      };
+      const tiles = (count: number) => page.waitForFunction((want) => document.querySelectorAll('[data-testid="attachment-tray"] img').length === want, count);
+      const clear = async () => {
+        await page.locator('[data-testid="attachment-tray"]').getByRole("button", { name: translate(phone.lang, "img.clearAllAria") }).click();
+        await tiles(0);
+      };
+      const turn = (state: "idle" | "running") => page.evaluate((next) => (window as unknown as { evidence: { setSeatTurn(turn: string): Promise<void> } }).evidence.setSeatTurn(next), state);
+      await turn("running");
+      await setKeyboard(page, phone.visible);
+      await field.fill(DRAFT[phone.lang].repeat(6).trim());
+      const running = await note("running-0");
+      /* The pane's own edge is all that is under the form. */
+      expect(running).toMatchObject({ barTop: 0, scrollY: 0, strip: 0 });
+      expect(running.gapBelow).toBeLessThanOrEqual(1);
+      const edge = running.gapBelow;
+      expect(running.hidden).toBeLessThanOrEqual(1);
+
+      /* The pictures sheet closes and Safari leaves the page panned. */
+      const cycle = async (state: string, rest: Reading) => {
+        await add(["one"]); await tiles(1);
+        await setKeyboard(page, phone.visible, phone.pan);
+        const one = await note(`${state}-1`);
+        await add(["two", "three"]); await tiles(3);
+        const three = await note(`${state}-3`);
+        for (const staged of [one, three]) {
+          expect({ gapBelow: staged.gapBelow, barTop: staged.barTop, status: staged.status }).toEqual({ gapBelow: edge, barTop: 0, status: rest.status });
+          expect(staged.strip).toBe(64);
+          expect(staged.hidden).toBeLessThanOrEqual(1);
+          /* The row is in the box once; the last pixels of the form are the box's own. */
+          expect(Math.abs(staged.form - staged.field - (rest.form - rest.field + 70))).toBeLessThanOrEqual(1);
+          expect(staged.overflowBelow).toBeLessThanOrEqual(0);
+        }
+        expectSame(three, { ...one, tiles: 3 });
+        await clear();
+        expectSame(await note(`${state}-back-to-0`), rest);
+      };
+      await cycle("running", running);
+      await turn("idle");
+      const ended = await note("ended-0");
+      expectSame(ended, running);
+      await cycle("ended", ended);
+
+      /* The other order: the turn ends while the pictures are staged. */
+      await turn("running");
+      await add(["one", "two"]); await tiles(2);
+      await turn("idle");
+      expect((await note("ended-with-2")).gapBelow).toBe(edge);
+      await clear();
+      expectSame(await note("ended-with-2-back-to-0"), ended);
+
+      /* A page the browser scrolled as a whole goes back to its top: the shell is the whole page. */
+      await setKeyboard(page, phone.visible);
+      await page.evaluate((extra) => {
+        const spacer = document.createElement("div");
+        spacer.style.cssText = `position:absolute;left:0;top:${innerHeight + extra - 1}px;width:1px;height:1px`;
+        document.body.append(spacer);
+        window.scrollTo(0, extra);
+      }, phone.pan);
+      const back = await note("page-scrolled");
+      expect({ scrollY: back.scrollY, gapBelow: back.gapBelow, barTop: back.barTop }).toEqual({ scrollY: 0, gapBelow: edge, barTop: 0 });
+
+      await setKeyboard(page, null);
+      expect((await note("keyboard-closed"))).toMatchObject({ gapBelow: edge, barTop: 0, scrollY: 0 });
+    }), 120_000);
+  }
 });
 
 /* docs/design/model-icon-motion-brief.md, variant B: the same motion on the

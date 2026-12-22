@@ -8,6 +8,7 @@ import { useModalLayer } from "@/components/modalLayer";
 import { useMobileNavStore } from "@/components/mobile/mobileNav";
 import { createCompanionStore } from "@/hooks/useVoiceCompanion";
 import { useActiveVoiceInput, useVoiceOutputFellBack } from "@/lib/audio/voiceDevices";
+import { keyboardPan } from "@/lib/composerScroll";
 import { useLocale } from "@/lib/i18n";
 import type { Locale, VoiceCompanionAdapter } from "@/lib/voiceCompanion/contract";
 import { companionErrorMessage } from "@/lib/voiceCompanion/errors";
@@ -111,7 +112,8 @@ function backgroundOf(node: Element | null): string {
 
 function readShell(probe: HTMLElement | null): Shell {
   const width = innerWidth;
-  const height = window.visualViewport?.height ?? innerHeight;
+  /* The visible area's bottom edge: the keyboard's top, also where Safari has panned the page. */
+  const height = (window.visualViewport?.height ?? innerHeight) + keyboardPan(innerHeight, window.visualViewport);
   const tops = [...document.querySelectorAll(TOPS)].flatMap((node) => box(node) ?? []);
   const bottoms = [...document.querySelectorAll(BOTTOMS)].flatMap((node) => (box(node) ? lineAbove(node) : []));
   /* The sheet on top is the last one mounted. */

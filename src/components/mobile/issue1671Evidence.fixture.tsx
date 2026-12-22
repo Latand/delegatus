@@ -575,6 +575,17 @@ const evidence = {
   injectsEchoed: 0,
   echoInjects() { evidence.injectsEchoed = evidence.injects.length; },
   setContextTurn(turn: "idle" | "running") { evidence.contextTurn = turn; return getRuntimeBus().refresh(); },
+  /* The same turn on both planes: the runtime's own answer and the transcript facts the phone's send slot reads. */
+  async setSeatTurn(turn: "idle" | "running") {
+    const at = Date.now();
+    Object.assign(files[0]!, turn === "idle"
+      ? { activity: "idle", mtime: at / 1_000, lastTurn: { startedAt: at - 400_000, endedAt: at }, authoritativeTurn: { state: "terminal", source: "lifecycle", terminalAt: new Date(at).toISOString(), terminalKind: "completed" } }
+      : { activity: "live", mtime: at / 1_000, lastTurn: { startedAt: at - 60_000, endedAt: null }, authoritativeTurn: undefined });
+    window.dispatchEvent(new Event("llv:files-changed"));
+    evidence.seatTurn = turn;
+    await getRuntimeBus().refresh();
+  },
+  seatTurn: null as "idle" | "running" | null,
   publishContextReceipt(status: string, reason?: string) {
     const body = evidence.injects.at(-1);
     if (!body) return Promise.resolve();
@@ -1822,13 +1833,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       schemaVersion: 1, snapshotSeq: (snapshotReads += 1), retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
       sessions: [{
         conversationId: SEAT_NOISE !== null ? files[0]!.conversationId : "conversation_running", sessionKey: { engine: SEAT_NOISE !== null || CONTEXT_MODE !== null ? files[0]!.engine : "claude", sessionId: "running-session" }, hostKind: MENU_STATE === "compact" ? "codex-app-server" : (SEAT_NOISE !== null || CONTEXT_MODE !== null) && files[0]!.engine === "codex" ? "codex-app-server" : "claude-broker", host: "hosted",
-        turn: CONTEXT_MODE !== null ? evidence.contextTurn : queueRecovery || SEAT_IDLE !== null ? "idle" : "running", provenance: "structured", revision: 1, attentionIds: [],
+        turn: evidence.seatTurn ?? (CONTEXT_MODE !== null ? evidence.contextTurn : queueRecovery || SEAT_IDLE !== null ? "idle" : "running"), provenance: "structured", revision: 1, attentionIds: [],
         recentReceipts: CONTEXT_MODE !== null ? evidence.contextReceipts : [], accountId: ACCOUNT,
         parentConversationId: null, flowId: null, workflowId: null, cwd: "/repo", artifactPath: SEAT_NOISE !== null ? files[0]!.path : RUNNING_PATH,
         capabilities: CONTEXT_MODE !== null
           ? { steer: true, structuredAttention: true, ...(CONTEXT_MODE === "noinject" ? {} : { inject: true }) }
           : { steer: false, structuredAttention: true },
-        activeTurnId: CONTEXT_MODE !== null ? (evidence.contextTurn === "running" ? "turn-1" : null) : queueRecovery || SEAT_IDLE !== null ? null : "turn-1", pendingReconfigure: null,
+        activeTurnId: evidence.seatTurn !== null ? (evidence.seatTurn === "running" ? "turn-1" : null) : CONTEXT_MODE !== null ? (evidence.contextTurn === "running" ? "turn-1" : null) : queueRecovery || SEAT_IDLE !== null ? null : "turn-1", pendingReconfigure: null,
       }, ...(SEAT_HOST !== null && SEAT_PATH ? [{
         conversationId: idOf(SEAT_PATH), sessionKey: { engine: "claude", sessionId: "board-seat-session" }, hostKind: "claude-broker", host: "hosted",
         turn: SEAT_HOST_IDLE === null ? "running" : "idle", provenance: "structured", revision: 1, attentionIds: [],

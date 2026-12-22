@@ -144,6 +144,38 @@ test("with the on-screen keyboard up the transcript keeps a smaller floor, and t
   }
 });
 
+test("with the keyboard up the band the voice companion's head keeps under the feed is the conversation's, and pictures still fit", () => {
+  const windowWithViewport = window as unknown as { visualViewport?: unknown };
+  const visual = { height: 500, scale: 1, addEventListener() {}, removeEventListener() {} };
+  windowWithViewport.visualViewport = visual;
+  const replay = () => flushSync(() => { for (const entry of [...observed]) entry.callback(); });
+  try {
+    /* 372 px of conversation: a form of 148, the feed's scrollport and the 76 px under it. */
+    const { formNode } = pane({ header: 0, transcript: 224, row: 0, form: 148, box: 372, status: 76 });
+    /* A row of the feed that never yields is still the composer's to pay for. */
+    expect(latest.budget).toBe(147);
+    document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.style.marginBottom = "76px";
+    replay();
+    expect(latest.budget).toBe(223);
+    /* The staged row comes on top of the budget: form, row and band fill the box and no more. */
+    const tray = document.createElement("div");
+    tray.dataset.testid = "attachment-tray";
+    formNode.append(tray);
+    replay();
+    expect(latest.budget).toBe(223);
+    document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.style.marginBottom = "";
+    replay();
+    expect(latest.budget).toBe(147);
+    /* With the keyboard down the floor is the readable feed's, band or no band. */
+    visual.height = 900;
+    document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.style.marginBottom = "76px";
+    replay();
+    expect(latest.budget).toBe(cardComposerBudget(372, 76));
+  } finally {
+    delete windowWithViewport.visualViewport;
+  }
+});
+
 test("a row that appears beside the composer is measured again, through the transcript it took room from", () => {
   const { feed } = pane({ header: 60, transcript: 476, row: 0, form: 164, box: 700 });
   expect(latest.budget).toBe(cardComposerBudget(640, 0));

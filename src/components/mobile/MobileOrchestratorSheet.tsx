@@ -19,7 +19,7 @@ import {
   type SpeedChoice,
 } from "@/components/draft/AgentLaunchControls";
 import { useModalLayer } from "@/components/modalLayer";
-import { useKeyboardInset } from "@/hooks/useComposer";
+import { useKeyboardInset, useKeyboardPan } from "@/hooks/useComposer";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
@@ -487,6 +487,7 @@ function SeatDraftSheet({
 }: SeatSheetProps) {
   const { t } = useSeatLocale(project);
   const kbInset = useKeyboardInset();
+  const kbPan = useKeyboardPan();
   const sheetRef = useRef<HTMLFormElement>(null);
   const [mandate, setMandateState] = useState(() => readSeatDraftField(project, "mandate") || ORCHESTRATOR_SYSTEM_PROMPT);
   const [formError, setFormError] = useState<string | null>(null);
@@ -559,7 +560,7 @@ function SeatDraftSheet({
       /* The keyboard's overlap with this full-height surface (#983). Inline so
          it wins over the safe-area padding above: with the keyboard up, the
          home indicator is behind it and the only inset that matters is this. */
-      style={kbInset > 0 ? { paddingBottom: kbInset } : undefined}
+      style={kbInset + kbPan > 0 ? { paddingTop: kbPan || undefined, paddingBottom: kbInset } : undefined}
       role="presentation"
     >
       <form
@@ -890,18 +891,18 @@ function RotateDraft({
     really up over a focused textarea, `blockRef`'s element goes to the top of
     the scroller, once per typing session. */
 function useMandateKeyboardReveal(blockRef: { current: HTMLElement | null }) {
-  const kbInset = useKeyboardInset();
+  const keyboardUp = useKeyboardInset() + useKeyboardPan() > 0;
   const revealedRef = useRef(false);
   const [focused, setFocused] = useState(false);
   useEffect(() => {
-    if (!focused || kbInset <= 0) {
+    if (!focused || !keyboardUp) {
       revealedRef.current = false;
       return;
     }
     if (revealedRef.current) return;
     revealedRef.current = true;
     blockRef.current?.scrollIntoView({ block: "start" });
-  }, [focused, kbInset, blockRef]);
+  }, [focused, keyboardUp, blockRef]);
   return { onFocus: () => setFocused(true), onBlur: () => setFocused(false) };
 }
 
