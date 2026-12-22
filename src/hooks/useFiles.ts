@@ -2082,6 +2082,7 @@ let snapshotStore: FilesSnapshotStore | null = typeof window === "undefined" ? n
 let persistedEtag: string | null = null;
 let snapshotEpoch = 0;
 let snapshotSignature = browserCreationAuthority()?.signature;
+let snapshotOwner = browserCreationAuthority()?.owner;
 let persistScheduled = false;
 let firstPersistDone = false;
 
@@ -2114,19 +2115,34 @@ function restoreFilesSnapshot(cache: FilesClientCache, store: FilesSnapshotStore
 }
 
 let filesClientCache = newFilesClientCache();
-let snapshotRestore = restoreFilesSnapshot(filesClientCache, snapshotStore);
+let snapshotRestore: Promise<void> = Promise.resolve();
+let restoring = false;
+function startSnapshotRestore(): void {
+  const pending = restoreFilesSnapshot(filesClientCache, snapshotStore);
+  snapshotRestore = pending;
+  restoring = true;
+  void pending.then(() => { if (snapshotRestore === pending) restoring = false; });
+}
+startSnapshotRestore();
 
 const creationAuthorityChanged = () => {
-  const signature = browserCreationAuthority()?.signature;
+  const next = browserCreationAuthority();
+  const signature = next?.signature;
   const changed = signature !== snapshotSignature;
+  /* The same reader with another reach has nothing saved under it, and the
+     board stands empty until the fresh catalog answers: that read must not
+     wait for storage. A new reader may have a saved board, and a restore the
+     change interrupted still owes its receipts. */
+  const restore = changed && next !== null && (next.owner !== snapshotOwner || restoring);
   if (changed) {
     snapshotEpoch++;
     snapshotSignature = signature;
+    snapshotOwner = next?.owner;
     persistedEtag = null;
     firstPersistDone = false;
   }
   filesClientCache.refreshCreationAuthority();
-  if (changed && signature) snapshotRestore = restoreFilesSnapshot(filesClientCache, snapshotStore);
+  if (restore) startSnapshotRestore();
   void filesClientCache.reconcileCreations(true);
 };
 subscribeTeamAuthority(creationAuthorityChanged);
@@ -2239,12 +2255,13 @@ export function resetFilesClientCacheForTests(store: FilesSnapshotStore | null =
   filesClientCache.dispose();
   snapshotEpoch++;
   snapshotSignature = browserCreationAuthority()?.signature;
+  snapshotOwner = browserCreationAuthority()?.owner;
   snapshotStore = store;
   persistedEtag = null;
   persistScheduled = false;
   firstPersistDone = false;
   filesClientCache = newFilesClientCache();
-  snapshotRestore = restoreFilesSnapshot(filesClientCache, store);
+  startSnapshotRestore();
 }
 
 /** Test seam: write the certified answer now instead of on idle or hide. */

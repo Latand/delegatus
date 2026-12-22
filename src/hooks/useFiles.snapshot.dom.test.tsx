@@ -924,6 +924,52 @@ test("a saved board is not painted once the member's project reach moved under u
   }
 });
 
+test("a change of reach asks for the new catalog without waiting for storage, and a change of member still reads it", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const store = memoryFilesSnapshotStore();
+  const read = store.read;
+  let reads = 0;
+  let hold = false;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  store.read = async () => { reads += 1; const saved = await read(); if (hold) await held; return saved; };
+  const turns = async () => { for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  try {
+    setTeamViewForTests(memberView("member-a"));
+    setWorkspacesForTests(memberWorkspaces("atlas"));
+    resetFilesClientCacheForTests(store);
+    let requests = 0;
+    globalThis.fetch = (async () => { requests += 1; return Response.json(BODY, { headers: { ETag: ETAG } }); }) as unknown as typeof fetch;
+    flushSync(() => root.render(<Probe />));
+    await turns();
+    expect(reads).toBe(1);
+    // The same member, one project moved, with every storage read held.
+    hold = true;
+    requests = 0;
+    setWorkspacesForTests(memberWorkspaces("harbor"));
+    await turns();
+    flushSync(() => undefined);
+    expect({ reads, asked: requests > 0, text: host.textContent }).toEqual({ reads: 1, asked: true, text: "/sessions/alpha.jsonl,/sessions/beta.jsonl" });
+    // Another member may have a board saved here: that read is awaited.
+    requests = 0;
+    setTeamViewForTests(memberView("member-b"));
+    await turns();
+    expect({ reads, requests }).toEqual({ reads: 2, requests: 0 });
+    release();
+    await turns();
+    expect(requests).toBeGreaterThan(0);
+  } finally {
+    release();
+    flushSync(() => root.unmount());
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
 test("an unchanged answer re-stamps the catalog it confirms", async () => {
   const first = memberStamp("member-a", "atlas");
   const second = memberStamp("member-b", "atlas");
