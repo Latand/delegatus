@@ -915,17 +915,17 @@ async function navigateView(view: string) {
   /* The rail's visibility is kept in the frame's storage and outlives a view,
      so each view sets it: the accounts and the overview live in it. */
   const wantRail = view === "accounts" || view === "overview" || view === "history";
-  if (wantRail && byLabel(label("rail.show"))) await press(() => byLabel(label("rail.show")), 5);
-  if (!wantRail && view !== "orchestrator" && view !== "board" && byLabel(label("rail.hide"))) await press(() => byLabel(label("rail.hide")), 5);
+  if (wantRail && byLabel(label("nav.restore"))) await press(() => byLabel(label("nav.restore")), 5);
+  if (!wantRail && view !== "orchestrator" && view !== "board" && byLabel(label("nav.hide"))) await press(() => byLabel(label("nav.hide")), 5);
   if (view === "overview") {
-    await press(() => document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"] button`));
+    await press(() => document.querySelector<HTMLElement>("[data-rail-overview]"));
     return;
   }
   if (view === "orchestrator" || view === "board" || view === "autonomy" || view === "decisions") {
     /* The hero's two faces: the orchestrator docked on top with its report
        log, or docked at the side of the board. Both without the project rail. */
     goBoard();
-    if (byLabel(label("rail.hide"))) await press(() => byLabel(label("rail.hide")), 5);
+    if (byLabel(label("nav.hide"))) await press(() => byLabel(label("nav.hide")), 5);
     if (byLabel(label("orchPanel.seatExpand"))) await press(() => byLabel(label("orchPanel.seatExpand")), 5);
     const want = view === "orchestrator" ? "top" : "side";
     await waitFor(() => document.querySelector<HTMLElement>("[data-seat-placement]"), 20);
@@ -971,12 +971,12 @@ async function navigateView(view: string) {
     return;
   }
   if (view === "history") {
-    const name = label("burndown.openAria", { engine: "Claude" });
-    await press(() => byLabel(name));
-    /* The chart names its account ("Claude · Main"), which the footer's opener does not. */
+    /* The chart opens from the account's card, behind its line in the system block. */
+    await press(() => document.querySelector<HTMLElement>("[data-engine-limits='claude'] [data-account-open]"));
+    await press(() => document.querySelector<HTMLElement>("[data-account-open-chart]"));
     const chart = await waitFor(() => document.querySelector<HTMLElement>('[role="dialog"][data-burndown-dialog]'));
     await waitFor(() => chart.querySelector("svg path"));
-    const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
+    const rail = document.querySelector<HTMLElement>("[data-project-rail]");
     if (rail) {
       document.documentElement.style.setProperty("--demo-rail-right", `${Math.round(rail.getBoundingClientRect().right)}px`);
       chart.dataset.demoChart = "";
@@ -1004,12 +1004,12 @@ async function navigateView(view: string) {
     return;
   }
   if (view === "accounts") {
-    await press(() => byLabel(label("accounts.triggerAria", { engine: "Claude" })));
+    await press(() => document.querySelector<HTMLElement>("[data-engine-limits='claude'] [data-account-open]"));
     /* The accounts popover floats over the middle of the board and would cut
        its cards mid-word; here it takes the board's whole place beside the
        rail, whose limits it details. */
     const panel = await waitFor(() => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${CSS.escape(label("accounts.titleFor", { engine: "Claude" }))}"]`), 20);
-    const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
+    const rail = document.querySelector<HTMLElement>("[data-project-rail]");
     if (panel && rail) {
       document.documentElement.style.setProperty("--demo-rail-right", `${Math.round(rail.getBoundingClientRect().right)}px`);
       panel.dataset.demoDocked = "";

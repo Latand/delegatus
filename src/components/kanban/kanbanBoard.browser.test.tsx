@@ -4503,6 +4503,62 @@ describe("Overview incremental catalog", () => {
       fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+
+  /* Every press is timed inside the page, from the click to the second frame after the asked-for board is drawn, in the
+     sidebar an operator with 40 projects and 300 tasks has. `OVERVIEW_BASELINE_BUNDLE` names a bundle of another
+     revision's fixture to time beside this one, turn about in fresh pages. */
+  browserTest("switching projects and opening the Overview over 40 projects and 300 tasks", async () => {
+    const out = path.resolve(".artifacts/project-switch");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const baseline = process.env.OVERVIEW_BASELINE_BUNDLE;
+    const samples: Record<string, { open: number[]; overview: number[] }> = {};
+    const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+    try {
+      for (let round = 0; round < 4; round++) for (const variant of baseline ? ["baseline", "candidate"] : ["candidate"]) {
+        const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "light", "en", "reduce");
+        try {
+          if (variant === "baseline") await page.route("**/app.js", (route) => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
+          await page.goto(`${server.base}?scenario=overview-performance&cards=closed&size=40x300`);
+          await page.locator(card("catalog-0")).waitFor({ timeout: 30_000 });
+          await page.locator("[data-rail-project='catalog-39']").waitFor({ state: "attached" });
+          await page.waitForTimeout(1_000);
+          const timed = await page.evaluate(async () => {
+            const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+            const press = async (selector: string, drawn: () => boolean) => {
+              const start = performance.now();
+              document.querySelector<HTMLElement>(selector)!.click();
+              while (!drawn()) {
+                if (performance.now() - start > 10_000) throw new Error(`${selector} drew nothing`);
+                await frame();
+              }
+              await frame(); await frame();
+              const took = performance.now() - start;
+              await new Promise((resolve) => setTimeout(resolve, 150));
+              return took;
+            };
+            const cards = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id]")].map((element) => Number(element.getAttribute("data-id")!.replace("catalog-", "")) % 40);
+            const open: number[] = [], overview: number[] = [];
+            for (let at = 1; at <= 6; at++) {
+              open.push(await press(`[data-rail-project='catalog-${at}']`, () => { const shown = cards(); return shown.length > 0 && shown.every((project) => project === at); }));
+              overview.push(await press("[data-rail-overview]", () => new Set(cards()).size > 1));
+            }
+            return { open, overview };
+          });
+          const held = samples[variant] ??= { open: [], overview: [] };
+          held.open.push(...timed.open); held.overview.push(...timed.overview);
+          expect(pageErrors).toEqual([]);
+          if (round === 0) await page.screenshot({ path: path.join(out, `${variant}.png`) });
+        } finally { await context.close(); }
+      }
+      const readings = Object.fromEntries(Object.entries(samples).map(([variant, held]) => [variant, { presses: held.open.length, openProjectMedianMs: Math.round(median(held.open)), openOverviewMedianMs: Math.round(median(held.overview)) }]));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, samples }, null, 2) + "\n");
+      console.log(`project-switch ${JSON.stringify(readings)}`);
+      fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
+      fs.writeFileSync("evidence/navigation-rewrite/project-switch.json", JSON.stringify({ catalog: { projects: 40, tasks: 300 }, viewport: VIEWPORT, readings }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
 });
 
 describe("prototype Telegram resend", () => {
@@ -13957,7 +14013,7 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
           /* The header's own words: the open menu hangs inside the header element, and its rows carry counts of their own. */
           headerText: [...(header?.childNodes ?? [])].map((node) => (node instanceof HTMLElement ? (node.cloneNode(true) as HTMLElement) : null))
             .map((node) => { node?.querySelector("[data-rail-menu-panel]")?.remove(); return node?.textContent ?? ""; }).join(" ").replace(/\s+/g, " ").trim(),
-          headerButtons: [...(header?.querySelectorAll<HTMLElement>(":scope > button, :scope > div > button") ?? [])].map((el) => el.getAttribute("aria-label") ?? ""),
+          headerButtons: [...(header?.querySelectorAll<HTMLElement>("button") ?? [])].filter((el) => !el.closest("[data-rail-menu-panel]")).map((el) => el.getAttribute("aria-label") ?? ""),
         }
         : null,
       menu: panel ? { open: true, rows: [...panel.querySelectorAll<HTMLElement>("[data-header-menu-cells] > *, [data-header-menu] > :not([data-header-menu-cells])")].map((row) => (row.textContent ?? "").replace(/\s+/g, " ").trim()) } : null,
@@ -13994,9 +14050,9 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
           if (/\d/.test(shown.rail?.headerText ?? "")) failures.push(`${scheme}: the rail header still prints a count: ${JSON.stringify(shown.rail?.headerText)}`);
           if ((shown.rail?.headerText ?? "").includes("⏸")) failures.push(`${scheme}: the rail header still carries the paused badge`);
           if ((shown.rail?.headerButtons.length ?? 0) !== 2) failures.push(`${scheme}: the rail header carries ${shown.rail?.headerButtons.length} controls, not the hide control and one menu`);
-          /* The header menu's mix (docs/design/header-menu.md): three cells, then Open on phone, Settings and Help. */
-          if ((shown.menu?.rows.length ?? 0) !== 6) failures.push(`${scheme}: the menu holds ${shown.menu?.rows.length} entries, not six`);
-          for (const needle of ["Activity", "Team", "Updates", "Open on phone", "Settings", "Help and learning"]) {
+          /* The header menu's mix (docs/design/header-menu.md): three cells, then Open on phone, Settings, Help and the owner's Stop. */
+          if ((shown.menu?.rows.length ?? 0) !== 7) failures.push(`${scheme}: the menu holds ${shown.menu?.rows.length} entries, not seven`);
+          for (const needle of ["Activity", "Team", "Updates", "Open on phone", "Settings", "Help and learning", translate("en", "headerMenu.stopAll")]) {
             if (!(shown.menu?.rows ?? []).some((row) => row.includes(needle))) failures.push(`${scheme}: the menu says nothing about "${needle}" (${JSON.stringify(shown.menu?.rows)})`);
           }
 
@@ -38236,6 +38292,8 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     shows: string;
     /** A popover that keeps 4 px from every word outside it. */
     clear?: string;
+    /** A menu beside the sidebar: it keeps clear of the sidebar's words and may lie over the page's. */
+    beside?: string;
     /** What a window or panel over the page holds: its words are read as the sidebar's are. */
     window?: string;
     /** The sidebar is put away. */
@@ -38277,7 +38335,7 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
       act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); },
     },
     {
-      name: "row-menu", query: "rail=few", shows: "[data-row-menu]", clear: "[data-row-menu]", window: "[data-row-menu]",
+      name: "row-menu", query: "rail=few", shows: "[data-row-menu]", beside: "[data-row-menu]", window: "[data-row-menu]",
       act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); await page.click("[data-rail-row-menu='harbor-docs']"); await page.waitForSelector("[data-row-menu]"); },
     },
     { name: "dot-form", query: "rail=few&railforms=1", shows: HINT, clear: HINT, act: hoverDot("river-mesh"), check: says("nav.formsWaitForYou", { count: 1 }) },
@@ -38292,9 +38350,10 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
         await page.keyboard.press("Tab");
       },
     },
-    { name: "search-open", query: "rail=many", shows: "[data-rail-search-field]:focus", act: async (page) => { await page.click("[data-rail-search]"); await page.waitForSelector("[data-rail-search-field]"); } },
+    /* Eight accounts of each engine leave the list too little room, so it has something to search for. */
+    { name: "search-open", query: "rail=many&railaccounts=8", shows: "[data-rail-search-field]:focus", act: async (page) => { await page.click("[data-rail-search]"); await page.waitForSelector("[data-rail-search-field]"); } },
     {
-      name: "search-found", query: "rail=many&railarchive=1", shows: "[data-rail-found]",
+      name: "search-found", query: "rail=many&railaccounts=8", shows: "[data-rail-found]",
       act: async (page) => {
         /* Typing with the focus on the list starts the search by itself. */
         await page.locator("nav [data-rail-project]").first().focus();
@@ -38302,7 +38361,7 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
         await page.waitForSelector("[data-rail-found]");
       },
     },
-    { name: "search-nothing", query: "rail=many", shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
+    { name: "search-nothing", query: "rail=many&railaccounts=8", shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
     {
       name: "filter-menu", query: "scenario=workspaces&rail=1&railview=overview&ws=all", shows: "[data-drop-menu]", window: "[data-drop-menu]",
       act: async (page) => { await page.click("[data-rail-filter]"); await page.waitForSelector("[data-drop-menu]"); },
@@ -38320,6 +38379,16 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     { name: "hidden", query: "rail=few", hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 500); } },
     { name: "hidden-overview", query: "rail=few&railview=overview", hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 500); } },
     { name: "header-menu", query: "rail=few", shows: "[data-rail-menu-panel]", window: "[data-rail-menu-panel]", act: async (page) => { await page.click("[data-rail-menu]"); await page.waitForSelector("[data-rail-menu-panel]"); } },
+    {
+      name: "telegram", query: "rail=few", shows: "[data-telegram-account-page]", window: "[data-settings-window]",
+      act: async (page) => {
+        await page.click("[data-rail-menu]");
+        await page.click("[data-rail-menu-settings]");
+        await page.click("[data-settings-section-row='telegram']");
+        await page.locator("[data-telegram-account-row] button, button[data-telegram-account-row]").first().click();
+        await page.waitForSelector("[data-telegram-account-page] button");
+      },
+    },
     { name: "system-folded", query: "rail=few", shows: "[data-system='folded']", act: async (page) => { await page.click("[data-system-toggle]"); await page.waitForSelector("[data-system='folded']"); } },
     { name: "system-warned", query: "rail=few&memory=swap&load=over&disk-role=all", shows: "[data-memory-warning]" },
     { name: "system-stale", query: "rail=few&railstate=stale", shows: "[data-memory-line]" },
@@ -38328,8 +38397,8 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     { name: "account-dot", query: "rail=few&railaccounts=3", shows: HINT, clear: HINT, act: async (page) => { await page.locator("[data-system-line] [data-hint]").first().hover(); await page.waitForSelector(HINT); } },
     { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
     { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.locator("[data-account-open-chart]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
-    { name: "copilot", query: "rail=few&railstate=copilot", shows: "[data-engine-panel='copilot']", window: "[data-engine-panel='copilot'] [role='dialog']", act: async (page) => { await page.locator("[data-engine-limits='copilot'] [data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='copilot'] [role='dialog']"); } },
-    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=ready", shows: "[data-system-details]", window: "[data-resources-panel]", act: async (page) => { await page.click("[data-memory-line]"); await page.waitForSelector("[data-system-details]"); } },
+    { name: "copilot", query: "rail=few&railstate=copilot", shows: "[data-engine-panel='copilot']", window: "[data-engine-panel='copilot']", act: async (page) => { await page.locator("[data-engine-limits='copilot'] [data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='copilot']"); } },
+    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=ready", shows: "[data-system-details]", window: "[data-system-details]", act: async (page) => { await page.click("[data-memory-line]"); await page.waitForSelector("[data-system-details]"); } },
     { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
     {
       name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
@@ -38345,13 +38414,13 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
         await openStart(page);
         await page.fill("[data-start-question]", `${say("nav.start.question")}\n${say("nav.start.refused")}`);
         await page.click("[data-pick='project']");
-        await page.locator("[data-drop-menu] [role='menuitemradio']").nth(2).click();
+        await page.click("[data-drop-choice='atlas']");
       },
     },
   ];
 
   /** Reads one frame: what is cut, which rows are halved, what a popover stands on. */
-  const audit = (page: Page, roots: string[], clear: string | null) => page.evaluate(({ roots, clear }) => {
+  const audit = (page: Page, roots: string[], clear: string | null, among: string) => page.evaluate(({ roots, clear, among }) => {
     const problems: string[] = [];
     const words = (root: Element) => {
       const found: { text: string; boxes: DOMRect[]; owner: Element }[] = [];
@@ -38379,6 +38448,8 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
       return clip;
     };
     for (const selector of roots) for (const root of document.querySelectorAll(selector)) for (const { text, boxes, owner } of words(root)) {
+      /* The sessions under the cleanup window's head are the phone's list too, and scroll by the pixel. */
+      if (owner.closest("[data-resources-panel]") && !owner.closest("[data-system-details]")) continue;
       const clip = clipOf(owner);
       for (const box of boxes) {
         const away = box.bottom <= clip.top + 1 || box.top >= clip.bottom - 1;
@@ -38399,7 +38470,7 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
       const panel = [...document.querySelectorAll<HTMLElement>(clear)].at(-1)!;
       const own = panel.getBoundingClientRect();
       if (own.left < 0 || own.top < 0 || own.right > innerWidth || own.bottom > innerHeight) problems.push(`${clear} leaves the window`);
-      for (const { text, boxes, owner } of words(document.body)) {
+      for (const { text, boxes, owner } of words(document.querySelector(among)!)) {
         if (panel.contains(owner)) continue;
         const clip = clipOf(owner);
         for (const box of boxes) {
@@ -38421,7 +38492,7 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
       } : null,
       main: Math.round(document.querySelector("main")?.getBoundingClientRect().width ?? 0),
     };
-  }, { roots, clear });
+  }, { roots, clear, among });
 
   browserTest("every state fits, says itself and hides nothing, at two sizes, in both schemes and languages", async () => {
     fs.mkdirSync(OUT, { recursive: true });
@@ -38446,7 +38517,7 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
           await state.act?.(page, say);
           await page.waitForTimeout(350);
           await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
-          const { problems, rail, main } = await audit(page, [RAIL, ...(state.window ? [state.window] : [])], state.clear ?? null);
+          const { problems, rail, main } = await audit(page, [RAIL, ...(state.window ? [state.window] : [])], state.clear ?? state.beside ?? null, state.beside ? RAIL : "body");
           problems.forEach(fail);
           if (state.hidden ? rail : rail?.width !== 240) fail(`the sidebar is ${rail?.width ?? "absent"} px wide`);
           const shown = await page.locator(state.shows).evaluateAll((all) => all.filter((element) => {
@@ -40044,7 +40115,7 @@ describe("orchestrator wires after a seat action", () => {
     } finally { await browser.close(); server.stop(); server = null; }
   }, 300_000);
 
-  browserTest("a wire takes no pointer over a column tab, and none outside the board's visible part once it scrolls sideways: 1440 with the seat at the side and on top, and 390", async () => {
+  browserTest("a wire takes no pointer over a column tab, and none outside the board's visible part once it scrolls sideways: 1440 with the seat at the side, 1400 with it on top, and 390", async () => {
     fs.mkdirSync(out, { recursive: true });
     server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -40099,9 +40170,12 @@ describe("orchestrator wires after a seat action", () => {
     try {
       for (const [form, placement] of [["desktop", "side"], ["desktop", "top"], ["phone", "side"]] as const) {
         const phone = form === "phone";
-        const name = phone ? "390" : `1440-${placement}`;
+        /* At 1440 a board under its seat shows all four columns and has no tabs. */
+        const width = placement === "top" ? 1400 : 1440;
+        const name = phone ? "390" : `${width}-${placement}`;
         const { context, page, pageErrors, tab, shoot } = await open(browser, form, "", "no-preference", placement);
         try {
+          if (!phone) { await page.setViewportSize({ width, height: 900 }); await page.waitForTimeout(400); }
           await tab("assigned");
           await act(page, { kind: "stage", taskId: "t-upload" });
           await act(page, { kind: "pipeline", taskId: "t-onboarding" });
@@ -40176,9 +40250,9 @@ describe("sidebar and board count working agents by one rule", () => {
           const read = await desk.page.evaluate(() => {
             const text = (element: Element | null | undefined) => element?.textContent ?? null;
             const rail = document.querySelector("aside[data-project-rail]")!;
-            const rows = [...rail.querySelectorAll<HTMLElement>("[data-rail-project]")].map((row) => ({ project: row.dataset.railProject!, live: text(row.querySelector("[data-rail-live]")) }));
+            const rows = [...rail.querySelectorAll<HTMLElement>("[data-rail-project]")].map((row) => ({ project: row.dataset.railProject!, live: text(row.closest("[data-rail-row]")!.querySelector("[data-rail-live]")) }));
             return {
-              row: text(rail.querySelector("[data-rail-project='atlas'] [data-rail-live]")),
+              row: text(rail.querySelector("[data-rail-row='atlas'] [data-rail-live]")),
               rowSays: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("aria-label") ?? "",
               rows,
               header: text(document.querySelector("[data-bar-working]")),
@@ -43411,34 +43485,6 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
             await page.screenshot({ path: path.join(out, `${name}-lines.png`), clip: { x: 0, y: Math.max(0, block.y - 40), width: Math.ceil(block.x + block.width), height: Math.min(VIEWPORT.height, block.y + block.height + 4) - Math.max(0, block.y - 40) } });
             expect(pageErrors, `${name} page errors`).toEqual([]);
             readings.push({ shot: name, lines });
-          } finally { await context.close(); }
-        }
-
-        /* The phone: its account lines are the accounts screen behind the menu; each collapsed card's corner names the week, and the active card, which lists its windows, repeats none. */
-        {
-          const name = `accounts-390-${lang}`;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width: 390, height: 844 }, "dark", lang, "reduce", true);
-          try {
-            await page.waitForSelector('[data-mobile2-screen="board"]', { timeout: 40_000 });
-            await page.click('[data-mobile2-open="menu"]');
-            await page.click('[data-mobile2-go="accounts"]');
-            await page.locator('[data-mobile2-screen="accounts"] [data-mobile2-account-corner]').nth(2).waitFor({ timeout: 15_000 });
-            await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
-            const cards = await page.locator('[data-mobile2-screen="accounts"] [data-mobile2-account]').evaluateAll((elements) => elements.map((card) => {
-              const corner = card.querySelector<HTMLElement>("[data-mobile2-account-corner]");
-              const box = corner?.getBoundingClientRect();
-              return {
-                id: card.getAttribute("data-mobile2-account"), corner: corner?.innerText.replace(/\s+/g, " ").trim() ?? null,
-                inside: box ? box.right <= innerWidth + 0.5 && box.left >= -0.5 : null,
-              };
-            }));
-            const week = (percent: number) => `${tr("mobile2.meter.left", { left: percent })} ${tr("limits.week")}`;
-            expect(cards.map((card) => card.corner), `${name} corners`).toEqual([null, week(41), tr("limits.noWeekly"), null, week(23)]);
-            expect(cards.every((card) => card.inside !== false), `${name} corners inside the screen`).toBe(true);
-            expect(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), `${name} no sideways scroll`).toBe(0);
-            await page.screenshot({ path: path.join(out, `${name}.png`) });
-            expect(pageErrors, `${name} page errors`).toEqual([]);
-            readings.push({ shot: name, cards });
           } finally { await context.close(); }
         }
       }

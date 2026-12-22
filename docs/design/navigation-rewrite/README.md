@@ -37,7 +37,7 @@ Legatus; the project list with its filter; the system block.
 - **Legatus** carries the number of open forms with a ringed dot, and nothing
   while there are none. A press leads to the one Legatus list.
 - **The filter** at the head of the list names the workspace on show. Its menu
-  holds All projects, each workspace, Unassigned and, last and under a rule,
+  holds All, each workspace, Unassigned and, last and under a rule,
   Archive. An installation with one choice shows the word Projects instead.
 - **System** has a line per account with what is left of its week, and one for
   memory and processor. The 5-hour amount and the reset time are in the popover

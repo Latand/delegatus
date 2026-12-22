@@ -89,7 +89,6 @@ function sidebar({ files: shown = files, ...extra }: Props = {}) {
       newAgentOpen={false}
       onNewAgent={() => selected.push("new-agent")}
       onHide={() => {}}
-      system={false}
       {...extra}
     />
   );

@@ -114,7 +114,6 @@ async function render(extra: Partial<React.ComponentProps<typeof Sidebar>> = {},
         newAgentOpen={false}
         onNewAgent={() => {}}
         onHide={() => {}}
-        system={false}
         files={files}
         projectCatalog={catalog}
         pipelines={[]}

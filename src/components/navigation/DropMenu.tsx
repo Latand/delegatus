@@ -23,6 +23,8 @@ const NOTE = 15;
 const FRAME = 10;
 /** The line under a cut list, as `WholeRows` keeps it. */
 const BELOW = 30;
+/** Room for six rows and that line. */
+const ENOUGH = 220;
 
 /** A short list of choices that drops from the control that names the current one. */
 export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220, of = "project" }: {
@@ -44,8 +46,8 @@ export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220,
   const wanted = heights.reduce((sum, height) => sum + height, FRAME);
   const under = window.innerHeight - box.bottom - 12;
   const over = box.top - 12;
-  /* Under the control; over it only where that side has more room and the list needs it. */
-  const upward = wanted > under && over > under;
+  /* Under the control, where it hides nothing that was read before it; over it only where a few rows would not fit there. */
+  const upward = wanted > under && under < ENOUGH && over > under;
   const room = upward ? over : under;
   const cut = wanted > room;
   let height = wanted;

@@ -45,12 +45,12 @@ function cpuColor(loadPercent: number): string {
 function MemoryRow({ label, usedPercent, color, note }: { label: string; usedPercent: number; color: string; note: string }) {
   const width = Math.max(1.5, Math.min(100, usedPercent));
   return (
-    <div className="mt-1.5 first:mt-0">
+    <div data-meter-line="" className="mt-1.5 first:mt-0">
       <div className="flex items-baseline justify-between">
-        <span className="text-[11px] font-semibold text-primary">{label}</span>
-        <span className="text-[11px] tabular-nums text-muted">{note}</span>
+        <span data-meter-label="" className="text-[11px] font-semibold text-primary">{label}</span>
+        <span data-meter-value="" className="text-[11px] tabular-nums text-muted">{note}</span>
       </div>
-      <div className="mt-1 h-[4px] overflow-hidden rounded-full bg-sunken">
+      <div data-meter-bar={Math.round(width)} className="mt-1 h-[4px] overflow-hidden rounded-full bg-sunken">
         <div
           className="h-full rounded-full transition-[width] duration-700 ease-out"
           style={{ width: width + "%", backgroundColor: color }}

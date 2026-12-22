@@ -3743,15 +3743,17 @@ function pollResponse(body: string, init?: RequestInit): Response {
 /* A production-shaped, invented catalog for the landing board's poll cost.
    Keep inactive history: the Overview still projects it before filtering. */
 if (OVERVIEW_PERFORMANCE) {
+  /* `&size=40x300`: another number of projects and of tasks, a conversation for each task. */
+  const [projectCount, taskCount] = (params.get("size") ?? "194x1331").split("x").map(Number) as [number, number];
   files.length = 0; tasks.length = 0; pipelines.length = 0; flows.length = 0;
-  for (let i = 0; i < 1071; i++) {
-    const project = `catalog-${i % 194}`;
+  for (let i = 0; i < Math.min(1071, taskCount); i++) {
+    const project = `catalog-${i % projectCount}`;
     files.push(conversation(`catalog-${i}`, `Catalog worker ${i}`, {
       project, ...(i < 12 ? working() : {}),
     }));
   }
-  for (let i = 0; i < 1331; i++) {
-    const project = `catalog-${i % 194}`;
+  for (let i = 0; i < taskCount; i++) {
+    const project = `catalog-${i % projectCount}`;
     const member = files[i];
     tasks.push(task(`catalog-${i}`, i < 12 ? "assigned" : "done", `Catalog task ${i}`, "", 60 + i, member ? [member] : [], { project }));
     if (member) pipelines.push(pipeline(`catalog-${i}`, `Catalog task ${i}`, `catalog-${i}`, i < 12 ? "running" : "completed",
@@ -5265,7 +5267,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         tasks,
         /* The Telegram step is chosen per project, so the guide needs one with a folder; the seat's first message keeps the
            folder it had before Confirm, since a seat read keyed on another folder answers from its own older cache. */
-        ...(TELEGRAM_STEP || FM_SEAT ? { projectCwds: { [PROJECT]: "/repo/atlas" } } : {}),
+        ...(TELEGRAM_STEP || FM_SEAT || RAIL ? { projectCwds: { [PROJECT]: "/repo/atlas" } } : {}),
       };
     const retiredBoard = SCENARIO === "retired-review" && params.get("surface") === "direct-board"
       ? { files: [orchestrator, ...directFiles], flows: [], pipelines: [], tasks: [], conversationAliases: { "old-direct-subject": "direct-subject" },
@@ -5343,7 +5345,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.presence.push({ mode: body.mode, visiblePaths: body.visiblePaths, focusedPath: body.focusedPath ?? null });
     return json({ ok: true, ...(SELF_UPDATE_RELOAD ? { serving: ++presenceAnswers === 1 ? "aaaaaaa" : "bbbbbbb" } : {}) });
   }
-  if (TELEGRAM_STEP && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
+  if ((TELEGRAM_STEP || RAIL) && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
+  if (RAIL && url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
   if (TELEGRAM_STEP && url.pathname === "/api/onboarding") {
     return json({ marker: { schemaVersion: 1, completedAt: iso(2 * MIN), dismissedAt: null, reason: null, steps: { engines: "done", project: "done" }, lastHealth: null, walk: "done" }, seatTickCheckMinutes: 5 });
   }

@@ -59,7 +59,8 @@ export function SidebarMenu({ project }: { project: string | null }) {
       {open ? (
         <div
           data-rail-menu-panel=""
-          className={`absolute right-0 top-8 ${Z.popover} w-[232px] rounded-[10px] border border-border bg-card p-1 shadow-2`}
+          /* Under the header, across the sidebar: the hide control stands to the right of ⋯. */
+          className={`absolute -right-8 top-8 ${Z.popover} w-[232px] rounded-[10px] border border-border bg-card p-1 shadow-2`}
         >
           <HeaderMenuPanel project={project} onClose={close} />
         </div>
