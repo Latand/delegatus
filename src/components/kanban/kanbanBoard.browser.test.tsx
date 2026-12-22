@@ -19427,7 +19427,7 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
    *     «Not on a task» divider, the origin chip against the card's text edge
    *     and baseline, the left edges of everything in an open conversation and
    *     in the seat, the gaps between the seat's header items, Fold's inset,
-   *     and the rail's filter row.
+   *     and the head of the rail's list.
    *
    *   AGENT_REPLY_STAMP=after AGENT_REPLY_PNG_DIR=… CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies wider"
@@ -19658,7 +19658,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
     const w = window as unknown as { __box: (el: Element | null) => { top: number; left: number; right: number; bottom: number; width: number; height: number } | null };
     const aside = document.querySelector("aside")!;
     const asideBox = w.__box(aside)!;
-    const header = aside.querySelector("header");
     /* The head of the list: its filter, or its name where there is nothing to filter by. */
     const input = aside.querySelector("[data-rail-list-head] > :first-child");
     const folder = aside.querySelector('[data-testid="rail-create-project"]');
@@ -19676,8 +19675,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
       rowRight: asideBox.right - 1 - w.__box(first)!.right,
       input: { top: inputBox.top, height: inputBox.height },
       folder: folderBox ? { top: folderBox.top, width: folderBox.width, height: folderBox.height } : null,
-      headerToFilter: inputBox.top - w.__box(header)!.bottom,
-      filterToFirstRow: w.__box(first)!.top - inputBox.bottom,
     };
   });
 
@@ -19800,8 +19797,8 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
             const edges = [reader.head, reader.avatar, reader.statusRow, reader.liveTailPill, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
             if (edges.some((value) => Math.abs(value - reader.avatar!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
             const rail = await readRail(board.page);
-            if (rail.folder && (Math.abs(rail.folder.top - rail.input.top) > 0.5 || Math.abs(rail.folder.height - rail.input.height) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the field ${JSON.stringify(rail.input)}`);
-            if (Math.abs(rail.headerToFilter - rail.filterToFirstRow) > 0.5 || Math.abs(rail.filterLeft - rail.rowLeft) > 0.5) failures.push(`${label}: the rail's filter row ${JSON.stringify(rail)}`);
+            if (rail.folder && (Math.abs(rail.folder.top + rail.folder.height / 2 - rail.input.top - rail.input.height / 2) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the list's head ${JSON.stringify(rail.input)}`);
+            if (Math.abs(rail.filterLeft - rail.rowLeft) > 0.5 || Math.abs((rail.folderRight ?? 0) - rail.rowRight) > 0.5) failures.push(`${label}: the head of the rail's list ${JSON.stringify(rail)}`);
           }
           if (board.pageErrors.length) failures.push(`${label} board: page errors ${board.pageErrors.join(" | ")}`);
         } finally {
@@ -40185,7 +40182,8 @@ describe("orchestrator wires after a seat action", () => {
           expect(shown).toEqual(phone ? ["t-upload"] : ["t-onboarding", "t-upload"]);
           const tabs = await tabsTake(page, phone);
           runs.push({ form: name, frame: "tabs", wires: shown, tabs });
-          expect(tabs.length).toBe(4);
+          /* The phone has a fifth tab, the timeline. */
+          expect(tabs.length).toBe(phone ? 5 : 4);
           expect(tabs.filter((reading) => reading.lost > 0)).toEqual([]);
           if (!phone) {
             /* The board scrolled all the way right: the cards it carried out under its left edge have no wire. */
@@ -40255,7 +40253,7 @@ describe("sidebar and board count working agents by one rule", () => {
               row: text(rail.querySelector("[data-rail-row='atlas'] [data-rail-live]")),
               rowSays: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("aria-label") ?? "",
               rows,
-              header: text(document.querySelector("[data-bar-working]")),
+              header: document.querySelector("[data-bar-working]")?.getAttribute("aria-label") ?? null,
               column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
             };
           });
@@ -47692,7 +47690,7 @@ describe("a project row's menu in the rail, variant 2", () => {
               await page.locator("[data-rail-row-menu='paper-kite']").click();
               await page.locator("[data-row-menu='paper-kite']").waitFor();
               const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
-              if (JSON.stringify(closed) !== JSON.stringify(["rename", "move", "crown", "archive", "delete"])) failures.push(`${tag} member: closed rows ${JSON.stringify(closed)}`);
+              if (JSON.stringify(closed) !== JSON.stringify(["rename", "move", "crown", "share", "links", "archive", "delete"])) failures.push(`${tag} member: closed rows ${JSON.stringify(closed)}`);
               await frame(page, tag, "member", [words(lang, "rail.row.ownerRenames"), words(lang, "rail.row.ownerMoves"), words(lang, "rail.row.ownerArchives"), words(lang, "rail.row.workspaceCrowns")], desk, "[data-row-menu]", true);
               if (pageErrors.length) failures.push(`${tag} member: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }

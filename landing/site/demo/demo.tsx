@@ -915,7 +915,11 @@ async function navigateView(view: string) {
   /* The rail's visibility is kept in the frame's storage and outlives a view,
      so each view sets it: the accounts and the overview live in it. */
   const wantRail = view === "accounts" || view === "overview" || view === "history";
-  if (wantRail && byLabel(label("nav.restore"))) await press(() => byLabel(label("nav.restore")), 5);
+  if (wantRail && byLabel(label("nav.restore"))) {
+    await press(() => byLabel(label("nav.restore")), 5);
+    /* The sidebar takes the focus when it comes back; a picture needs no ring on it. */
+    (await waitFor(() => document.querySelector<HTMLElement>("[data-rail-hide]:focus"), 10).catch(() => null))?.blur();
+  }
   if (!wantRail && view !== "orchestrator" && view !== "board" && byLabel(label("nav.hide"))) await press(() => byLabel(label("nav.hide")), 5);
   if (view === "overview") {
     await press(() => document.querySelector<HTMLElement>("[data-rail-overview]"));
