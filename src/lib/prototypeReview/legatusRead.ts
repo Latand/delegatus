@@ -16,6 +16,15 @@ import { legatusReportApproval } from "@/lib/issueReports/policy";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { agentRegistry } from "@/lib/agent/registry";
 import { findSeatRound, existingDelegatedReportConsent } from "./seatRounds";
+import type { PrototypeReviewRound } from "./types";
+
+/** The one form of an agenda project a read answers: the taskless round this very
+ * seat conversation published. It grants reading alone; decidePrototype keeps
+ * its own refusal, and the seat, grant, epoch and receipt checks still apply. */
+function publishedBySeat(round: PrototypeReviewRound, seat: NonNullable<ReturnType<typeof currentLegatusSeat>>): boolean {
+  return round.taskId === null && round.source.conversationId === seat.conversationId
+    && canonicalProject(round.project) === canonicalProject(seat.project);
+}
 
 /** A known task (including null for a seat form) is a keyed read for media,
  * wake pages and disclosure checks. Only the initial by-id read needs discovery. */
@@ -43,7 +52,9 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   const approval = purpose === "agenda" && seatRound?.questions?.some(q => q.id === ISSUE_REPORT_QUESTION_ID)
     && conversationId && isCurrentOperatorSeat(conversationId, agentRegistry()) ? legatusReportApproval(round) : null;
   const operatorOnly = purpose === "agenda" ? legatusOperatorOnlyForm(round, !!approval) : operatorOnlySeatQuestions(round);
-  if ((isLegatusProject(project) && !(approval && project === seat.project)) || operatorOnly
+  // The publisher may read its own form back; a wake lists only what Legatus may decide.
+  const ownRead = purpose === "read" && publishedBySeat(round, seat);
+  if ((!ownRead && ((isLegatusProject(project) && !(approval && project === seat.project)) || operatorOnly))
     || (approval && !existingDelegatedReportConsent(approval.digest))) throw new PrototypeError("Legatus cannot read this form", 403);
   if (!round.decision) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);

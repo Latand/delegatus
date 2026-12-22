@@ -1827,7 +1827,12 @@ unchanged, and so does the privacy-publication gate.
    scanned tree. They are never hard links: the three steps prepare their
    copies from one checkout at the same time, a new link moves the ctime of
    the shared inode, and dg-run refuses a file whose ctime moved while it
-   hashed it ("source changed during snapshot"). For eslint and touched tests the copy also carries
+   hashed it ("source changed during snapshot"). For the compiler and eslint
+   the copy also leaves out recorded evidence, prose and media, which neither
+   opens (286 MB becomes 178 MB on 2026-12-22); a test may read any tracked
+   file, so every other step gets them all. The copy is removed when the step
+   ends or is stopped, and the next step removes the copy of one that was
+   killed. For eslint and touched tests the copy also carries
    `.delegatus-gate/base.patch`, a binary diff from the base tree (less the
    same paths) to that tree. The base is public main content; a step gets it
    only when its command names the base. Before sending,
