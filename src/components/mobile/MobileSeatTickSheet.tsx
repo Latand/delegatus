@@ -2,11 +2,11 @@
 
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Timer } from "lucide-react";
-import { type CSSProperties } from "react";
+import { useCallback, type CSSProperties } from "react";
 
 import { useKeyboardInset } from "@/hooks/useComposer";
 
-import { SeatTickActions, SeatTickBody, useSeatTickDraft } from "../orchestrator/SeatTickBody";
+import { SeatTickActions, SeatTickBack, SeatTickBody, useSeatTickDraft, useSeatTickPage } from "../orchestrator/SeatTickBody";
 import { SeatTickSwitch } from "../orchestrator/SeatTickSwitch";
 import { seatTickReading } from "../orchestrator/seatTickView";
 import { useSeatTickSettings } from "../orchestrator/useSeatTickSettings";
@@ -42,6 +42,12 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
   const read = useSeatTickSettings(project, true);
   /* One draft, read by the body's fields and by the footer's Save. */
   const state = useSeatTickDraft(read);
+  /* The page shown. Its way back is pinned under the sheet title, outside the
+     scrolling body, as the settings sheet pins its own. */
+  const sheet = useCallback(() => document.querySelector<HTMLElement>('[data-mobile2-sheet="tick"]'), []);
+  const scroller = useCallback(() => document.querySelector<HTMLElement>('[data-mobile2-sheet="tick"] [data-mobile2-sheet-body]'), []);
+  const { page, setPage } = useSeatTickPage(sheet, scroller);
+  const back = useCallback(() => setPage("root"), [setPage]);
 
   return (
     <div
@@ -52,6 +58,9 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
         name="tick"
         title={t("seatTick.sheetTitle", { project: projectName })}
         onClose={onClose}
+        /* Escape steps back from a section's page; × and the scrim close. */
+        onEscape={page === "root" ? undefined : back}
+        pinned={page === "root" ? undefined : <SeatTickBack project={project} page={page} phone onBack={back} />}
         footer={state.dirty || (read.error && read.errorScope !== "turbo") ? <SeatTickActions read={read} state={state} surface="mobile" /> : null}
       >
         <div data-testid="mobile-seat-tick-sheet">
@@ -61,6 +70,8 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
             read={read}
             state={state}
             surface="mobile"
+            page={page}
+            onPage={setPage}
             /* Null here: the actions are in the footer above, at the thumb. */
             actions={null}
           />

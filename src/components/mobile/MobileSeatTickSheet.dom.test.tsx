@@ -22,8 +22,10 @@ import type { FileEntry } from "@/lib/types";
  *    desktop chip carries;
  *  - tapping it opens the tick sheet, whose × returns to the seat sheet — the
  *    way out is the way in, and neither is a history entry;
- *  - the sheet's footer holds Save, so it rides above the keyboard rather than
- *    scrolling with the interval field;
+ *  - the sheet opens on the root list; a row opens its section's page with
+ *    «← Back» pinned under the sheet title, and × closes the whole sheet;
+ *  - the sheet's footer holds Save on every page, so it rides above the
+ *    keyboard rather than scrolling with the interval field;
  *  - a save adopts the record the route read back, and a refusal rolls the
  *    display back with the server's own text.
  */
@@ -253,6 +255,15 @@ async function openTick(root: Root): Promise<void> {
   expect(tickSheet()).not.toBeNull();
 }
 
+/** Opens a section's page from the root list, stepping back to it first. */
+async function go(root: Root, page: string): Promise<void> {
+  const back = body().querySelector("[data-seat-tick-back]") as HTMLButtonElement | null;
+  if (back) { flushSync(() => back.click()); await settle(root); }
+  flushSync(() => (body().querySelector(`[data-seat-tick-open="${page}"]`) as HTMLButtonElement).click());
+  await settle(root);
+  expect(body().querySelector("[data-seat-tick-body]")?.getAttribute("data-seat-tick-page")).toBe(page);
+}
+
 test("the live seat sheet carries the tick as a row, above Edit the mandate, with the same summary and dot", async () => {
   getAnswer = record();
   await mount();
@@ -299,7 +310,10 @@ test("an enabled tick with no recent check reads as stale on the row while its f
   expect(rowSwitch().getAttribute("aria-valuenow")).toBe("2");
   expect(row()!.querySelector("[data-seat-tick-dot]")?.getAttribute("data-seat-tick-dot")).toBe("warn");
   await openTick(root);
+  expect(body().querySelector('[data-seat-tick-open="status"] [data-seat-tick-row-value]')?.textContent).toBe("stale");
+  await go(root, "status");
   expect(body().querySelector("[data-seat-tick-status-detail]")?.textContent).toContain("Checks run every 5 min");
+  await go(root, "wakes");
   expect(body().querySelector("[data-seat-tick-enabled]")?.getAttribute("aria-checked")).toBe("true");
 });
 
@@ -314,8 +328,19 @@ test("the row opens the tick sheet, whose Save rides the footer, and whose × pu
   expect(sheet.querySelector("h2")?.textContent).toBe("Seat tick · Atlas");
   /* Nothing changed, so there is no Save and no footer. */
   expect(save()).toBeNull();
-  /* The status comes first, then the form bound to the stored record. */
-  expect(sheet.querySelector("[data-mobile2-sheet-body] [data-seat-tick-status]")).not.toBeNull();
+  /* The sheet opens on the root list, with no way back to show. */
+  expect(sheet.querySelector("[data-mobile2-sheet-body] [data-seat-tick-list]")).not.toBeNull();
+  expect(sheet.querySelector("[data-seat-tick-back]")).toBeNull();
+  const rows = [...sheet.querySelectorAll("[data-seat-tick-open]")];
+  expect(rows.every((entry) => entry.className.includes("min-h-11"))).toBe(true);
+  expect(sheet.querySelector("[data-seat-tick-list] [role=switch], [data-seat-tick-list] input")).toBeNull();
+  /* A row opens its page; its way back is pinned outside the scrolling body. */
+  await go(root, "wakes");
+  const back = sheet.querySelector("[data-seat-tick-back]") as HTMLButtonElement;
+  expect(back.textContent).toBe("← Back");
+  expect(sheet.querySelector("[data-mobile2-sheet-body] [data-seat-tick-back]")).toBeNull();
+  expect(sheet.querySelector("[data-seat-tick-page-title]")?.textContent).toBe("Wakes");
+  expect(dom.document.activeElement as unknown as HTMLElement).toBe(back as unknown as HTMLElement);
   /* Changing a field brings Save into the footer, outside the scrolling body:
      that is what keeps it above the keyboard when a field is focused. */
   type(reason(), "still waiting on Monday");
@@ -327,7 +352,14 @@ test("the row opens the tick sheet, whose Save rides the footer, and whose × pu
   /* The form is bound to the stored record. */
   expect(body().querySelector("[data-seat-tick-enabled]")?.getAttribute("aria-checked")).toBe("false");
   expect(reason().value).toBe("nothing to do until Monday");
+  /* Back returns to the list and to the row that was opened. */
+  press(back);
+  await settle(root);
+  expect(sheet.querySelector("[data-seat-tick-back]")).toBeNull();
+  expect(dom.document.activeElement?.getAttribute("data-seat-tick-open")).toBe("wakes");
 
+  /* × on a page closes the whole sheet. */
+  await go(root, "status");
   flushSync(() => (sheet.querySelector("[data-mobile2-close]") as HTMLButtonElement).click());
   await settle(root);
   expect(tickSheet()).toBeNull();
@@ -338,8 +370,17 @@ test("the row opens the tick sheet, whose Save rides the footer, and whose × pu
 test("a save on the phone adopts the record the route read back", async () => {
   const root = await mount();
   await openTick(root);
+  await go(root, "wakes");
   type(interval(), "15");
   type(reason(), "watching a release");
+  /* The edit stays on the way back: Save is in the footer on the root list too,
+     and the wakes row carries the unsaved mark and the drafted cadence. */
+  press(body().querySelector("[data-seat-tick-back]") as HTMLButtonElement);
+  await settle(root);
+  expect(save()).not.toBeNull();
+  expect(body().querySelector('[data-seat-tick-open="wakes"] [data-seat-tick-row-unsaved]')?.textContent).toBe("Unsaved changes");
+  expect(body().querySelector('[data-seat-tick-open="wakes"] [data-seat-tick-row-value]')?.textContent).toBe("every 15 min");
+  expect(body().querySelectorAll("[data-seat-tick-row-unsaved]")).toHaveLength(1);
   const stored = record({ changed: true });
   stored.settings = { ...stored.settings, wakeIntervalMinutes: 15, reason: "watching a release", updatedAt: new Date().toISOString() };
   stored.effective = { ...stored.effective, wakeIntervalMinutes: 15, reason: "watching a release", isDefault: false, configured: true };
@@ -349,6 +390,8 @@ test("a save on the phone adopts the record the route read back", async () => {
 
   expect(puts()).toHaveLength(1);
   expect(puts()[0]!.body).toEqual({ project: PROJECT, wakeIntervalMinutes: 15, reason: "watching a release" });
+  expect(body().querySelector("[data-seat-tick-row-unsaved]")).toBeNull();
+  await go(root, "status");
   expect(summary()).toContain("every 15 min");
   expect(save()).toBeNull();
   expect(body().querySelector("[data-seat-tick-error]")).toBeNull();
@@ -362,29 +405,31 @@ if (overLimitResult.ok) throw new Error("Expected the production instructions li
 const OVER_LIMIT_REFUSAL = overLimitResult.error;
 
 test.each([
-  ["en", REQUIRED_REFUSAL, "«Instructions for every wake» is required when disabling wakes or changing the cadence. Write what the agent should do"],
-  ["uk", REQUIRED_REFUSAL, "«Вказівки на кожне пробудження» потрібні, щоб вимкнути пробудження або змінити інтервал."],
-  ["en", OVER_LIMIT_REFUSAL, "«Instructions for every wake» is 501 characters; the limit is 500."],
-  ["uk", OVER_LIMIT_REFUSAL, "«Вказівки на кожне пробудження» перевищують ліміт 500 символів: 501."],
-] as const)("a refused save on the phone rolls the display back and shows the panel's own field name (%s)", async (locale, refusal, shown) => {
+  ["en", REQUIRED_REFUSAL, "Instructions are required to pause wakes or change the cadence: write what the agent should do"],
+  ["uk", REQUIRED_REFUSAL, "Для вимкнення або зміни інтервалу потрібні вказівки"],
+  ["en", OVER_LIMIT_REFUSAL, "Instructions exceed 500 characters (501)."],
+  ["uk", OVER_LIMIT_REFUSAL, "Вказівки перевищують 500 символів (501)."],
+] as const)("a refused save on the phone rolls the display back and says why in the panel's own words (%s)", async (locale, refusal, shown) => {
   setLocale(locale);
   try {
     getAnswer = record();
     const root = await mount();
     await openTick(root);
+    await go(root, "wakes");
     type(interval(), "30");
     putAnswers = [{ status: 400, body: { error: refusal } }];
     press(save());
     await settle(root);
 
     expect(puts()).toHaveLength(1);
-    expect(summary()).toContain(locale === "en" ? "every 60 min" : "кожні 60 хв");
     const error = body().querySelector("[data-seat-tick-error]");
     expect(error?.getAttribute("role")).toBe("alert");
     expect(error?.textContent).toContain(shown);
     expect(error?.textContent).not.toContain("(reason)");
     /* The field being corrected keeps what was typed into it. */
     expect(interval().value).toBe("30");
+    await go(root, "status");
+    expect(summary()).toContain(locale === "en" ? "every 60 min" : "кожні 60 хв");
   } finally {
     setLocale("en");
   }
@@ -403,7 +448,9 @@ const mInterval = () => body().querySelector("[data-seat-tick-maintenance-interv
 test("the tick sheet carries the maintenance group with phone-sized targets and no Save of its own", async () => {
   const root = await mount();
   await openTick(root);
+  await go(root, "maintenance");
   const sheet = tickSheet()!;
+  expect(sheet.querySelector("[data-seat-tick-page-title]")?.textContent).toBe("Board maintenance");
   expect(sheet.querySelector("[data-mobile2-sheet-body] [data-seat-tick-maintenance]")).not.toBeNull();
   /* One Save for the panel: there is no second one in the group. */
   expect(sheet.querySelector("[data-seat-tick-maintenance-save]")).toBeNull();
@@ -413,15 +460,23 @@ test("the tick sheet carries the maintenance group with phone-sized targets and 
   expect(mInterval()!.className).toContain("h-11");
   expect(mInterval()!.value).toBe("3");
   expect(mGroup()!.getAttribute("data-seat-tick-maintenance")).toBe("off");
-  /* The agent picker's controls are phone-sized too. */
-  const model = body().querySelector("[data-seat-tick-agent-model]") as HTMLSelectElement;
-  expect(model.className).toContain("h-11");
-  expect(model.value).toBe("gpt-6.1-sol");
+  /* The agent picker's choices are phone-sized too, each with its mark. */
+  const model = body().querySelector("[data-seat-tick-agent-model]") as HTMLElement;
+  expect(model.getAttribute("role")).toBe("radiogroup");
+  const checked = model.querySelector('[role="radio"][aria-checked="true"]') as HTMLElement;
+  expect(checked.getAttribute("data-seat-tick-agent-model-option")).toBe("gpt-6.1-sol");
+  expect(checked.className).toContain("min-h-11");
+  expect(checked.querySelector('[data-glyph="sol"]')).not.toBeNull();
+  for (const option of body().querySelectorAll("[data-seat-tick-agent-engine-option]")) {
+    expect(option.className).toContain("min-h-11");
+    expect(option.querySelector(`[data-engine-mark="${option.getAttribute("data-seat-tick-agent-engine-option")}"]`)).not.toBeNull();
+  }
 });
 
 test("a save on the phone carries maintenance in the footer Save, in one request with the tick", async () => {
   const root = await mount();
   await openTick(root);
+  await go(root, "maintenance");
   press(mSwitch());
   type(mInterval()!, "2");
   expect(save()).not.toBeNull();
@@ -434,6 +489,7 @@ test("a save on the phone carries maintenance in the footer Save, in one request
   expect(puts()).toHaveLength(1);
   expect(puts()[0]!.body).toEqual({ project: PROJECT, maintenance: { enabled: true, intervalHours: 2 } });
   expect(mGroup()!.getAttribute("data-seat-tick-maintenance")).toBe("on");
+  await go(root, "status");
   expect(body().querySelector("[data-seat-tick-maintenance-summary]")?.textContent).toBe("Maintenance every 2 h · never run");
   expect(save()).toBeNull();
 });
@@ -441,6 +497,7 @@ test("a save on the phone carries maintenance in the footer Save, in one request
 test("a refused save on the phone shows the module's words beside the Save, in the footer", async () => {
   const root = await mount();
   await openTick(root);
+  await go(root, "maintenance");
   press(mSwitch());
   type(mInterval()!, "9");
   putAnswers = [{ status: 400, body: { error: "maintenance must be an object" } }];
@@ -463,7 +520,10 @@ test("N need you opens the last run's card through the board's own task-open eve
   };
   const root = await mount();
   await openTick(root);
-  expect(mGroup()!.textContent).toContain("Done");
+  expect(body().querySelector('[data-seat-tick-open="maintenance"] [data-seat-tick-row-value]')?.textContent).toBe("2 need you");
+  await go(root, "maintenance");
+  expect(mGroup()!.textContent).toContain("2 changed");
+  await go(root, "status");
   const link = body().querySelector("[data-seat-tick-status] [data-seat-tick-status-link=\"card\"]") as HTMLButtonElement;
   expect(link.textContent).toBe("2 need you");
   expect(link.className).toContain("min-h-11");
@@ -570,6 +630,7 @@ test("a drag made while the row's previous write is in flight is written after i
 
 test("auto-rotation shares Save and adopts the stored threshold", async () => {
   const root = await mount(); await openTick(root);
+  await go(root, "autoRotate");
   press(body().querySelector("[data-seat-tick-auto-rotate-enabled]") as HTMLButtonElement);
   type(body().querySelector("[data-seat-tick-auto-rotate-threshold]") as HTMLInputElement, "60");
   const stored = record({ changed: true });
@@ -589,8 +650,9 @@ test("an auto-rotation refusal is shown beside Save and conditional captions fol
     thresholdPercent: 60, state: "failed", error: "fixture launch refused", told: { report: true, card: true }, nextAttemptAt: ago(-55),
   } };
   const root = await mount(); await openTick(root);
+  await go(root, "autoRotate");
   expect(body().querySelector("[data-seat-tick-auto-rotate-window-unknown]")).not.toBeNull();
-  expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent).toContain("did not replace the orchestrator");
+  expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent).toContain("current orchestrator continues");
   expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent).not.toContain("fixture launch refused");
   press(body().querySelector("[data-seat-tick-auto-rotate-enabled]") as HTMLButtonElement);
   putAnswers = [{ status: 400, body: { error: "autoRotate.enabled must be a boolean" } }];
@@ -600,6 +662,7 @@ test("an auto-rotation refusal is shown beside Save and conditional captions fol
 
 test("auto-rotation captions are absent without a failure or an unknown window", async () => {
   const root = await mount(); await openTick(root);
+  await go(root, "autoRotate");
   expect(body().querySelector("[data-seat-tick-auto-rotate-window-unknown]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")).toBeNull();
 });

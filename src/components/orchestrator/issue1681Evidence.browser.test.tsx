@@ -57,6 +57,18 @@ const EVIDENCE = path.resolve(process.env.LLV_EVIDENCE_DIR
   ? path.join(process.env.LLV_EVIDENCE_DIR, "seat-tick") : "evidence/issue-1681");
 const OUT = path.resolve(".artifacts/issue-1681");
 
+/** The menu opens on its list of sections; each section is a page of its own,
+    reached through its row and left through the back control. */
+async function openSection(page: Page, key: string) {
+  const back = page.locator("[data-seat-tick-back]:visible");
+  if (await back.count()) {
+    await back.first().click();
+    await page.locator("[data-seat-tick-list]:visible").first().waitFor();
+  }
+  await page.locator(`[data-seat-tick-open="${key}"]:visible`).first().click();
+  await page.locator(`[data-seat-tick-page="${key}"]:visible`).first().waitFor();
+}
+
 async function launchBrowser() {
   const originalTmp = process.env.TMPDIR;
   const browserTmp = process.env.LLV_BROWSER_TMPDIR;
@@ -137,13 +149,14 @@ async function desktop(browser: Browser, base: string, width: number, height: nu
   const popover = (await rectOf(page, "[data-seat-tick-popover]"))!;
   const measured = await page.evaluate(() => {
     const box = document.querySelector("[data-seat-tick-popover]") as HTMLElement;
-    const details = document.querySelector("[data-seat-tick-details]") as HTMLDetailsElement;
     return {
       portalled: box.parentElement === document.body,
       state: (document.querySelector("[data-seat-tick-body]") as HTMLElement).dataset.seatTickState ?? "",
       summary: document.querySelector("[data-seat-tick-summary]")?.textContent ?? "",
       detail: document.querySelector("[data-seat-tick-status-detail]")?.textContent ?? "",
-      detailsOpen: details.open,
+      /* The menu opens on its list: Details is a page of its own, not drawn until opened. */
+      detailsOpen: document.querySelector("[data-seat-tick-details]") !== null,
+      list: document.querySelector("[data-seat-tick-list]") !== null,
       pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
       /* The dock clips its own children; a popover inside it would be cut. */
       insideDock: (document.querySelector("[data-fixture-dock]") as HTMLElement).contains(box),
@@ -233,9 +246,8 @@ async function phone(browser: Browser, base: string, locale: "en" | "uk" = "en",
     return {
       seatSheets: document.querySelectorAll('[data-mobile2-sheet="seat"]').length,
       title: box.querySelector("h2")?.textContent ?? "",
-      /* The body scrolls; the footer does not, which is what keeps Save at the
-         thumb and above the keyboard. */
-      bodyScrolls: body.scrollHeight > body.clientHeight,
+      /* The list of sections fits the body's first screen. */
+      listFits: body.scrollHeight <= body.clientHeight + 1 && body.querySelector("[data-seat-tick-list]") !== null,
       saveInBody: body.contains(document.querySelector("[data-seat-tick-save]")),
       sheetShare: box.getBoundingClientRect().height / window.innerHeight,
       pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
@@ -244,6 +256,11 @@ async function phone(browser: Browser, base: string, locale: "en" | "uk" = "en",
   await shot(page, `phone-${locale}-${tick}-tick-sheet`);
 
   /* The panel's one Save appears with the first change, in the footer. */
+  await openSection(page, "wakes");
+  const wakesBody = await page.evaluate(() => {
+    const body = document.querySelector('[data-mobile2-sheet="tick"] [data-mobile2-sheet-body]') as HTMLElement;
+    return { backPinned: !body.contains(document.querySelector("[data-seat-tick-back]")) && document.querySelector('[data-mobile2-sheet="tick"] [data-seat-tick-back]') !== null };
+  });
   await page.locator("[data-seat-tick-interval]").fill("45");
   await page.waitForSelector("[data-seat-tick-save]");
   const save = (await rectOf(page, "[data-seat-tick-save]"))!;
@@ -276,7 +293,7 @@ async function phone(browser: Browser, base: string, locale: "en" | "uk" = "en",
     viewport,
     row: { ...row, ...rowRead },
     rowMeetsTouchTarget: row.height >= 44,
-    sheet: { ...sheet, ...opened },
+    sheet: { ...sheet, ...opened, ...wakesBody },
     save,
     saveBeforeChange,
     saveAboveKeyboard: saveWithKeyboard.y + saveWithKeyboard.height <= viewport.height - keyboard,
@@ -369,6 +386,7 @@ browserTest("#1681 rendered: the chip at 1280 and at the narrowest desktop, and 
     expect(read.popover.insideDock, `${key} popover outside the clipping dock`).toBe(false);
     expect(read.popover.state, `${key} rendered state`).toBe("stale");
     expect(read.popover.detailsOpen, `${key} Details closed by default`).toBe(false);
+    expect(read.popover.list, `${key} the menu opens on its list of sections`).toBe(true);
     expect(read.controlsShareALine, `${key} the tick and Rotate on one line`).toBe(true);
     expect(read.row.dockOverflow, `${key} the row fits the dock it is in`).toBe(false);
     expect(read.closesOnEscape, `${key} Escape closes`).toBe(true);
@@ -401,7 +419,8 @@ browserTest("#1681 rendered: the chip at 1280 and at the narrowest desktop, and 
   expect(read.row.switchState, "the switch shows the actual state").toBe("stale");
   expect(read.sheet.seatSheets, "the tick sheet replaces the seat sheet").toBe(0);
   expect(read.sheet.title, "the sheet names the seat and the project").toBe(translate("en", "seatTick.sheetTitle", { project: "Atlas" }));
-  expect(read.sheet.bodyScrolls, "the sheet's body scrolls").toBe(true);
+  expect(read.sheet.listFits, "the list of sections fits the sheet's first screen").toBe(true);
+  expect(read.sheet.backPinned, "a section's back row is pinned above the scrolling body").toBe(true);
   expect(read.saveBeforeChange, "no Save while nothing changed").toBe(0);
   expect(read.sheet.saveInBody, "Save is in the footer, not the scrolling body").toBe(false);
   expect(read.sheet.sheetShare, "the sheet takes at most 88 % of the height").toBeLessThanOrEqual(0.89);
@@ -419,8 +438,8 @@ browserTest("#1681 rendered: the chip at 1280 and at the narrowest desktop, and 
  * never committed) for a person to look at; the assertions are the geometry
  * and the claims that do not need a person:
  *
- *   - the status block is first and fits whole in the first screen, both
- *     surfaces (the critique's M1 and M2: maintenance was below the fold);
+ *   - the menu opens on its list of sections; the Status page's block fits
+ *     whole in the first screen, both surfaces (the critique's M1 and M2);
  *   - nothing overflows sideways and no text is clipped;
  *   - on the phone every control is at least 44 px (switches keep their 28 px
  *     track in a 44 px row);
@@ -449,30 +468,55 @@ const PANEL_STATES = [
 ] as const;
 type PanelState = typeof PANEL_STATES[number];
 
-/** What a panel's first screen and whole content measure, read inside the page. */
-function readPanel(scroller: HTMLElement) {
-  const status = scroller.querySelector("[data-seat-tick-status]") as HTMLElement;
-  const group = scroller.querySelector("[data-seat-tick-maintenance]") as HTMLElement;
-  const top = scroller.getBoundingClientRect().top;
-  const clipped = [...scroller.querySelectorAll("[data-seat-tick-status] span, [data-seat-tick-maintenance-row] span, [data-seat-tick-maintenance-about], button")]
+/** What the page shown in a panel measures, read inside the page. */
+function readPage(scroller: HTMLElement) {
+  const clipped = [...scroller.querySelectorAll("[data-seat-tick-status] span, [data-seat-tick-maintenance-row] span, [data-seat-tick-maintenance-about], [data-seat-tick-row-value], [data-seat-tick-row-hint], button")]
     .filter((element) => (element as HTMLElement).scrollWidth > (element as HTMLElement).clientWidth + 1 && getComputedStyle(element).textOverflow === "ellipsis")
     .map((element) => element.textContent);
   const right = Math.max(...[...scroller.querySelectorAll("*")].map((element) => element.getBoundingClientRect().right));
+  const top = scroller.getBoundingClientRect().top;
+  const status = scroller.querySelector("[data-seat-tick-status]") as HTMLElement | null;
   return {
     contentHeight: scroller.scrollHeight,
     visibleHeight: scroller.clientHeight,
-    statusBottom: Math.round(status.getBoundingClientRect().bottom - top + scroller.scrollTop),
-    groupTop: Math.round(group.getBoundingClientRect().top - top + scroller.scrollTop),
+    statusBottom: status ? Math.round(status.getBoundingClientRect().bottom - top + scroller.scrollTop) : null,
+    statusText: status?.textContent ?? null,
     saveCount: scroller.ownerDocument.querySelectorAll("[data-seat-tick-save]").length,
     intervalShown: scroller.querySelector("[data-seat-tick-interval]") !== null,
     untilShown: scroller.querySelector("[data-seat-tick-until]") !== null,
     reasonShown: scroller.querySelector("[data-seat-tick-reason]") !== null,
     maintenanceIntervalShown: scroller.querySelector("[data-seat-tick-maintenance-interval]") !== null,
     agentShown: scroller.querySelector("[data-seat-tick-agent]") !== null,
-    statusText: status.textContent ?? "",
     contentRight: Math.round(right),
     pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
     clipped,
+  };
+}
+
+/** The root list, then Status, Wakes and Maintenance, each read where it is drawn. */
+async function readPanel(page: Page, scroller: string) {
+  const root = await page.locator(scroller).evaluate(readPage);
+  await openSection(page, "status");
+  const status = await page.locator(scroller).evaluate(readPage);
+  await openSection(page, "wakes");
+  const wakes = await page.locator(scroller).evaluate(readPage);
+  await openSection(page, "maintenance");
+  const maintenance = await page.locator(scroller).evaluate(readPage);
+  const pages = [root, status, wakes, maintenance];
+  return {
+    contentHeight: root.contentHeight,
+    visibleHeight: root.visibleHeight,
+    statusBottom: status.statusBottom!,
+    statusText: status.statusText ?? "",
+    saveCount: Math.max(...pages.map((entry) => entry.saveCount)),
+    intervalShown: wakes.intervalShown,
+    untilShown: wakes.untilShown,
+    reasonShown: wakes.reasonShown,
+    maintenanceIntervalShown: maintenance.maintenanceIntervalShown,
+    agentShown: maintenance.agentShown,
+    contentRight: Math.max(...pages.map((entry) => entry.contentRight)),
+    pageOverflow: pages.some((entry) => entry.pageOverflow),
+    clipped: pages.flatMap((entry) => entry.clipped),
   };
 }
 
@@ -486,10 +530,10 @@ async function panelDesktop(browser: Browser, base: string, theme: Theme, locale
   await page.goto(`${base}/?surface=desktop&dock=440&${state.query}`);
   await page.waitForSelector("[data-seat-tick-chip]");
   await page.click("[data-seat-tick-chip]");
-  await page.waitForSelector("[data-seat-tick-maintenance]");
+  await page.waitForSelector("[data-seat-tick-list]");
   await page.waitForTimeout(500);
   const popover = page.locator("[data-seat-tick-popover]");
-  const measured = await popover.evaluate(readPanel);
+  const measured = await readPanel(page, "[data-seat-tick-popover]");
   const capped = await popover.evaluate((element) => ({ maxHeight: getComputedStyle(element).maxHeight, height: element.getBoundingClientRect().height }));
   const tag = `${theme}-${locale}-${state.key}`;
   await popover.screenshot({ path: path.join(SHOTS, `desktop-1440-${tag}-popover-full.png`) });
@@ -514,14 +558,16 @@ async function panelPhone(browser: Browser, base: string, theme: Theme, locale: 
   await page.waitForSelector("[data-seat-tick-row]");
   await page.locator("[data-seat-tick-row]").click();
   await page.waitForSelector('[data-mobile2-sheet="tick"]');
-  await page.waitForSelector("[data-seat-tick-maintenance]");
+  await page.waitForSelector("[data-seat-tick-list]");
   await page.waitForTimeout(500);
   const sheet = page.locator('[data-mobile2-sheet="tick"]');
-  const measured = await page.locator('[data-mobile2-sheet="tick"] [data-mobile2-sheet-body]').evaluate(readPanel);
-  const targets = await page.evaluate(() => [...document.querySelectorAll('[data-mobile2-sheet="tick"] [data-mobile2-sheet-body] button, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] input, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] select, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] textarea, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] summary')]
+  const targetsOn = () => page.evaluate(() => [...document.querySelectorAll('[data-mobile2-sheet="tick"] [data-mobile2-sheet-body] button, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] input, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] select, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] textarea, [data-mobile2-sheet="tick"] [data-mobile2-sheet-body] summary')]
     .filter((element) => !element.hasAttribute("role") || element.getAttribute("role") !== "switch")
     .map((element) => ({ name: element.getAttribute("aria-label") ?? element.textContent?.trim().slice(0, 30) ?? element.tagName, height: Math.round(element.getBoundingClientRect().height) }))
     .filter((entry) => entry.height < 44));
+  const rootTargets = await targetsOn();
+  const measured = await readPanel(page, '[data-mobile2-sheet="tick"] [data-mobile2-sheet-body]');
+  const targets = [...rootTargets, ...await targetsOn()];
   const tag = `${theme}-${locale}-${state.key}`;
   await sheet.screenshot({ path: path.join(SHOTS, `phone-390-${tag}-sheet-full.png`) });
   /* As it opens: the real 844 px phone. */
@@ -534,8 +580,8 @@ async function panelPhone(browser: Browser, base: string, theme: Theme, locale: 
   return { theme, locale, state: state.key, viewport, ...measured, smallTargets: targets, errors };
 }
 
-/** One edit in each group: the Save appears, and the maintainer's agent
-    changes through its three selects. */
+/** One edit on the Maintenance page: the Save appears, and the maintainer's
+    agent changes through its engine and model radios and its effort select. */
 async function panelDirty(browser: Browser, base: string, theme: Theme, locale: Locale, surface: "desktop" | "phone") {
   const phone = surface === "phone";
   const viewport = phone ? { width: 390, height: 844 } : { width: 1440, height: 1100 };
@@ -553,14 +599,17 @@ async function panelDirty(browser: Browser, base: string, theme: Theme, locale: 
     await page.waitForSelector("[data-seat-tick-chip]");
     await page.click("[data-seat-tick-chip]");
   }
+  await page.waitForSelector("[data-seat-tick-list]");
+  await openSection(page, "maintenance");
   await page.waitForSelector("[data-seat-tick-agent]");
   const before = await page.locator("[data-seat-tick-save]").count();
-  await page.locator("[data-seat-tick-agent-model]").selectOption("gpt-6-luna");
+  await page.locator('[data-seat-tick-agent-model-option="gpt-6-luna"]').click();
   await page.locator("[data-seat-tick-agent-effort]").selectOption("high");
   await page.waitForSelector("[data-seat-tick-save]");
   const picker = await page.evaluate(() => ({
-    engine: (document.querySelector("[data-seat-tick-agent-engine]") as HTMLSelectElement).value,
-    model: (document.querySelector("[data-seat-tick-agent-model]") as HTMLSelectElement).value,
+    engine: document.querySelector("[data-seat-tick-agent-engine]")!.getAttribute("data-seat-tick-agent-engine"),
+    model: document.querySelector("[data-seat-tick-agent-model]")!.getAttribute("data-seat-tick-agent-model"),
+    marks: [...document.querySelectorAll("[data-seat-tick-agent-model-option]")].every((option) => option.querySelector("[data-glyph], [data-engine-mark]") !== null),
     efforts: [...document.querySelectorAll("[data-seat-tick-agent-effort] option")].map((option) => (option as HTMLOptionElement).value),
     about: document.querySelector("[data-seat-tick-maintenance-about]")?.textContent ?? "",
     saveCount: document.querySelectorAll("[data-seat-tick-save]").length,
@@ -650,13 +699,14 @@ browserTest("#2396 rendered: the seat tick panel at 1440 and 390, light and dark
     expect(read.smallTargets, `${key} controls under 44 px`).toEqual([]);
     expect(read.saveCount, `${key} no Save while nothing changed`).toBe(0);
   }
-  /* The fields follow the draft: the defaults show no Until and no Reason, an
-     off tick shows no interval, and maintenance off shows no interval. */
+  /* The fields follow the draft: the defaults show no Until, an off tick
+     shows no interval, and maintenance off shows no interval. Instructions
+     stand at every cadence, the defaults included. */
   const find = <T extends { theme: string; locale: string; state: string }>(rows: T[], theme: Theme, locale: Locale, state: string) =>
     rows.find((row) => row.theme === theme && row.locale === locale && row.state === state)!;
   for (const rows of [desktops, phones] as const) {
     const defaults = find(rows as never[], "light", "en", "default-never") as (typeof desktops)[number];
-    expect([defaults.intervalShown, defaults.untilShown, defaults.reasonShown]).toEqual([true, false, false]);
+    expect([defaults.intervalShown, defaults.untilShown, defaults.reasonShown]).toEqual([true, false, true]);
     const custom = find(rows as never[], "light", "en", "custom-done") as (typeof desktops)[number];
     expect([custom.intervalShown, custom.untilShown, custom.reasonShown, custom.maintenanceIntervalShown]).toEqual([true, true, true, true]);
     const off = find(rows as never[], "light", "en", "off-off") as (typeof desktops)[number];
@@ -670,6 +720,7 @@ browserTest("#2396 rendered: the seat tick panel at 1440 and 390, light and dark
     expect(read.saveBefore, `${key} no Save before the change`).toBe(0);
     expect(read.saveCount, `${key} one Save after it`).toBe(1);
     expect([read.engine, read.model], `${key} the picked runtime`).toEqual(["codex", "gpt-6-luna"]);
+    expect(read.marks, `${key} every model option carries its mark`).toBe(true);
     /* Luna's own ladder: no `ultra`. */
     expect(read.efforts, `${key} the model's own ladder`).toEqual(["low", "medium", "high", "xhigh", "max"]);
   }
@@ -719,15 +770,17 @@ browserTest("context auto-rotation rendered in the shared tick panel, English an
           const phone = layout.surface === "phone";
           await page.waitForSelector(phone ? "[data-seat-tick-row]" : "[data-seat-tick-chip]");
           await page.click(phone ? '[data-mobile2-open="tick"]' : "[data-seat-tick-chip]");
+          await openSection(page, "autoRotate");
           await page.waitForSelector("[data-seat-tick-auto-rotate-threshold]");
           expect(await page.locator("[data-seat-tick-auto-rotate-enabled]").getAttribute("aria-checked")).toBe("true");
           // The failure line speaks the operator's language and keeps the engine's error out.
           const failed = await page.locator("[data-seat-tick-auto-rotate-failed]").innerText();
           expect(failed).not.toContain("fixture launch refused");
-          expect(failed).toContain(locale === "en" ? "did not replace the orchestrator; the current one keeps working. Next try after" : "не замінила оркестратора, поточний працює далі. Наступна — після");
-          expect((await page.locator("[data-seat-tick-auto-rotate]").innerText()).toLowerCase()).toContain(translate(locale, "seatTick.autoRotate.head").toLowerCase());
+          const [, between] = translate(locale, "seatTick.autoRotate.lastFailed").split(/\{time\}|\{next\}/);
+          expect(failed).toContain(between!);
+          expect((await page.locator("[data-seat-tick-page-title]:visible").first().innerText()).toLowerCase()).toBe(translate(locale, "seatTick.autoRotate.head").toLowerCase());
           expect(await page.locator("[data-seat-tick-auto-rotate-about]").innerText()).toBe(translate(locale, "seatTick.autoRotate.about"));
-          expect(await page.locator("[data-seat-tick-auto-rotate] label").innerText()).toBe(translate(locale, "seatTick.autoRotate.thresholdLabel"));
+          expect(await page.locator("[data-seat-tick-auto-rotate] label").first().innerText()).toBe(translate(locale, "seatTick.autoRotate.thresholdLabel"));
           await page.locator("[data-seat-tick-auto-rotate-threshold]").fill("65");
           await page.locator("[data-seat-tick-auto-rotate]").scrollIntoViewIfNeeded();
           await page.locator("[data-seat-tick-save]").scrollIntoViewIfNeeded();
@@ -808,6 +861,7 @@ browserTest("automatic releases rendered in the shared tick panel, English and U
           const phone = layout.surface === "phone";
           await page.waitForSelector(phone ? "[data-seat-tick-row]" : "[data-seat-tick-chip]");
           await page.click(phone ? '[data-mobile2-open="tick"]' : "[data-seat-tick-chip]");
+          await openSection(page, "release");
           await page.waitForSelector("[data-seat-tick-release]");
           expect(await page.locator("[data-seat-tick-release-enabled]").getAttribute("aria-checked")).toBe("true");
           expect(await page.locator("[data-seat-tick-release-ask]").isChecked()).toBe(true);
@@ -849,12 +903,14 @@ browserTest("automatic releases rendered in the shared tick panel, English and U
           await page.goto(`${base}/?surface=${layout.surface}&dock=${layout.dock}&locale=${locale}&release=unknown&face=default`);
           await page.waitForSelector(phone ? "[data-seat-tick-row]" : "[data-seat-tick-chip]");
           await page.click(phone ? '[data-mobile2-open="tick"]' : "[data-seat-tick-chip]");
+          await openSection(page, "release");
           await page.waitForSelector("[data-seat-tick-release]");
           expect(await page.locator("[data-seat-tick-release-reason]").count()).toBe(0);
           await page.goto(`${base}/?surface=${layout.surface}&dock=${layout.dock}&locale=${locale}&release=mismatch&face=default`);
           await page.waitForSelector(phone ? "[data-seat-tick-row]" : "[data-seat-tick-chip]");
           await page.click(phone ? '[data-mobile2-open="tick"]' : "[data-seat-tick-chip]");
-          await page.waitForSelector("[data-seat-tick-release-reason]");
+          /* The mismatch leads the Status page and stands beside the setting on Releases. */
+          await openSection(page, "status");
           const topMismatch = await page.locator("[data-seat-tick-release-reason-top]").evaluate(element => {
             const rect = element.getBoundingClientRect();
             const host = document.querySelector("[data-seat-tick-popover]") ?? document.querySelector('[data-mobile2-sheet="tick"]')!;
@@ -864,6 +920,7 @@ browserTest("automatic releases rendered in the shared tick panel, English and U
           });
           expect(topMismatch.text).toBe(translate(locale, "seatTick.release.wait.versionMismatch"));
           expect(topMismatch.fullTextVisible, `${locale} ${theme} ${layout.width}: ${JSON.stringify(topMismatch)}`).toBe(true);
+          await openSection(page, "release");
           const mismatch = await page.locator("[data-seat-tick-release-reason]").evaluate(element => {
             const rect = element.getBoundingClientRect();
             const host = document.querySelector("[data-seat-tick-popover]") ?? document.querySelector('[data-mobile2-sheet="tick"]')!;

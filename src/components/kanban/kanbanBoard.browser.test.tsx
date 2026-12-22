@@ -28155,6 +28155,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
         await page.locator("[data-open-seat-tick]").click();
         await page.waitForSelector("[data-seat-tick-popover]", { timeout: 10_000 });
       }
+      /* The menu opens on its list of sections; the instructions are on Wakes. */
+      await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
       await page.waitForFunction(() => { const field = document.querySelector<HTMLTextAreaElement>("[data-seat-tick-reason]"); return field !== null && !field.disabled; });
       return phone ? "sheet" : "popover";
     }
@@ -28167,12 +28169,12 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
         const texts = cardTexts(lang);
         const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(texts)))))}`;
         const initial = records(lang);
-        const counter = (count: number) => lang === "en" ? `${count} / 500 characters, all lines` : `${count} / 500 символів у всіх рядках`;
+        const counter = (count: number) => translate(lang, "seatTick.instructionsCharacterCount", { count });
         /* The hint names the older lines and the notes only where they are. */
-        const hint = (unknown: boolean, notes: boolean) => (lang === "en"
-          ? ["The agent receives these instructions on every wake.", unknown && "The field includes older lines with no recorded author.", notes && "The notes below can be removed. The 500-character limit counts the field and the notes together.", "A\u00A0schedule change needs instructions. Schedule resets and expiry keep them."]
-          : ["Агент отримує ці вказівки на кожне пробудження.", unknown && "У\u00A0полі є й\u00A0старіші рядки без записаного автора.", notes && "Нотатки нижче можна прибрати. Ліміт 500 символів рахує поле й\u00A0нотатки разом.", "Для зміни розкладу потрібні вказівки. Скидання розкладу та завершення строку дії зберігають їх."]
-        ).filter(Boolean).join(" ");
+        const hint = (unknown: boolean, notes: boolean) => [
+          translate(lang, "seatTick.reasonHint"), unknown && translate(lang, "seatTick.reasonHintUnknown"),
+          notes && translate(lang, "seatTick.reasonHintNotes"), translate(lang, "seatTick.reasonHintSchedule"),
+        ].filter(Boolean).join(" ");
 
         /* No instructions stored: the hint names no notes and no older lines. */
         stored = { ...structuredClone(initial.legacy), reason: null };
@@ -28198,8 +28200,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(counter(495));
             expect((await measure(page, `${name}-legacy-near`)).hint).toBe(hint(true, false));
             await field.fill(`${initial.legacy.reason}\nчитай`);
-            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(`${counter(501)} · ${lang === "en" ? "Over limit by 1" : "Ліміт перевищено на 1"}`);
-            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(lang === "en" ? "All of it is the text in the field\u00A0— shorten it." : "Усе це\u00A0— текст у\u00A0полі; скоротіть його.");
+            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(`${counter(501)} · ${translate(lang, "seatTick.instructionsOverLimit", { over: 1 })}`);
+            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(translate(lang, "seatTick.instructionsOverLimitField"));
             await measure(page, `${name}-legacy-over`);
             const shortened = `${initial.legacy.reason!.slice(0, 300).trimEnd()}\nчитай`;
             await field.fill(shortened);
@@ -28227,22 +28229,20 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const rows = page.locator("[data-seat-tick-instruction-line]");
             expect(await rows.count()).toBe(2);
             expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(counter(472));
-            expect(await rows.nth(0).textContent()).toContain(lang === "en" ? "150\u00A0chars" : "150\u00A0симв.");
-            expect(await rows.nth(0).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(lang === "en" ? "Orchestrator" : "Оркестратор");
-            expect(await rows.nth(1).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(lang === "en" ? "Agent session" : "Сесія агента");
-            expect(await page.locator("[data-seat-tick-instruction-lines]").evaluate(node => node.previousElementSibling?.textContent)).toBe(lang === "en" ? "Notes from the orchestrator and agents" : "Нотатки оркестратора й\u00A0агентів");
+            expect(await rows.nth(0).textContent()).toContain(translate(lang, "seatTick.instruction.characters", { count: 150 }));
+            expect(await rows.nth(0).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(translate(lang, "seatTick.instruction.seat"));
+            expect(await rows.nth(1).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(translate(lang, "seatTick.instruction.agent"));
+            expect(await page.locator("[data-seat-tick-instruction-lines]").evaluate(node => node.previousElementSibling?.textContent)).toBe(translate(lang, "seatTick.instruction.notesHead"));
             expect((await measure(page, `${name}-notes-near`)).hint).toBe(hint(false, true));
             await field.fill(`${own!.text}${words[lang].more}`);
             const over = 472 + words[lang].more.length;
             /* The notes figure is the rows' 150 + 60; the field takes the rest of the counter. */
-            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(lang === "en"
-              ? `Field: ${over - 210}\u00A0· notes below: 210. Shorten the field or remove a\u00A0note.`
-              : `Поле\u00A0— ${over - 210}\u00A0· нотатки нижче\u00A0— 210. Скоротіть поле або приберіть нотатку.`);
+            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(translate(lang, "seatTick.instructionsOverLimitSplit", { field: over - 210, notes: 210 }));
             expect(await page.locator("[data-seat-tick-character-count]").getAttribute("data-seat-tick-character-count")).toBe(String(over));
             await measure(page, `${name}-notes-over`);
             await rows.nth(1).locator('[data-seat-tick-remove-note="remove"]').click();
-            expect(await rows.nth(1).locator("[data-seat-tick-note-removed-label]").textContent()).toBe(lang === "en" ? "Removed when you save" : "Буде прибрано після збереження");
-            expect(await rows.nth(1).locator('[data-seat-tick-remove-note="undo"]').textContent()).toBe(lang === "en" ? "Undo" : "Повернути");
+            expect(await rows.nth(1).locator("[data-seat-tick-note-removed-label]").textContent()).toBe(translate(lang, "seatTick.instruction.removed"));
+            expect(await rows.nth(1).locator('[data-seat-tick-remove-note="undo"]').textContent()).toBe(translate(lang, "seatTick.instruction.undo"));
             expect(over - 61, `${name} the removal keeps the counter on screen`).toBeGreaterThanOrEqual(450);
             expect(await page.locator("[data-seat-tick-character-count]").getAttribute("data-seat-tick-character-count")).toBe(String(over - 61));
             await measure(page, `${name}-notes-removed`);
@@ -28359,8 +28359,11 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             await openPanel(page, phone);
             const field = page.locator("[data-seat-tick-reason]");
             await settingsReadStarted;
-            expect(await field.isDisabled(), `${label} instructions stay disabled during the initial settings read`).toBe(true);
+            /* Until the full read answers the menu offers no section, so nothing can be typed over defaults. */
+            expect(await page.locator("[data-seat-tick-open]").count(), `${label} no section is offered during the initial settings read`).toBe(0);
+            expect(await field.count(), `${label} no instructions field during the initial settings read`).toBe(0);
             releaseSettingsRead();
+            await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
             await page.waitForFunction(() => {
               const field = document.querySelector<HTMLTextAreaElement>("[data-seat-tick-reason]");
               return field !== null && !field.disabled;
@@ -28376,8 +28379,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const requestsBeforeOverage = putRequests;
             await field.fill(`${text}x`);
             expect(await page.locator("[data-seat-tick-character-count]").getAttribute("data-seat-tick-character-count")).toBe("501");
-            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toContain(lang === "en" ? "501 / 500 characters" : "501 / 500 символів");
-            expect(await page.locator("[data-seat-tick-over-limit]").textContent()).toContain(lang === "en" ? "Over limit by 1" : "Ліміт перевищено на 1");
+            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toContain(translate(lang, "seatTick.instructionsCharacterCount", { count: 501 }));
+            expect(await page.locator("[data-seat-tick-over-limit]").textContent()).toContain(translate(lang, "seatTick.instructionsOverLimit", { over: 1 }));
             const viewportWidth = await page.evaluate(() => ({ viewport: innerWidth, page: document.documentElement.scrollWidth }));
             expect(viewportWidth.page, `${label} over-limit page has no horizontal overflow`).toBeLessThanOrEqual(viewportWidth.viewport);
             expect(putRequests, `${label} counter appears before a request`).toBe(requestsBeforeOverage);
@@ -28386,10 +28389,10 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const overLimitMessage = page.locator("[data-seat-tick-error]");
             await overLimitMessage.waitFor();
             const overLimitError = await overLimitMessage.textContent();
-            expect(overLimitError).toContain(lang === "en" ? "«Instructions for every wake» is 501 characters" : "«Вказівки на кожне пробудження» перевищують ліміт 500 символів: 501");
+            expect(overLimitError).toContain(translate(lang, "seatTick.instructionsOverLimitError", { count: 501 }));
             expect(overLimitError, `${label} refusal names the field the panel shows`).not.toContain("(reason)");
             expect(await field.inputValue(), `${label} the refused draft stays in the field`).toBe(`${text}x`);
-            expect(await page.locator("[data-seat-tick-character-count]").textContent(), `${label} the counter survives the refusal`).toContain(lang === "en" ? "501 / 500 characters" : "501 / 500 символів");
+            expect(await page.locator("[data-seat-tick-character-count]").textContent(), `${label} the counter survives the refusal`).toContain(translate(lang, "seatTick.instructionsCharacterCount", { count: 501 }));
             const overLimitReading = await page.locator("[data-seat-tick-character-count]").textContent();
             await page.screenshot({ path: path.join(SHOTS, `${label}-over-limit-refusal.png`) });
             await field.fill("");
@@ -28398,7 +28401,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const requiredMessage = page.locator("[data-seat-tick-error]");
             await requiredMessage.waitFor();
             const requiredError = await requiredMessage.textContent();
-            expect(requiredError).toContain(lang === "en" ? "«Instructions for every wake» is required" : "«Вказівки на кожне пробудження» потрібні");
+            expect(requiredError).toContain(translate(lang, "seatTick.instructionsRequiredError"));
             expect(requiredError, `${label} refusal names the field the panel shows`).not.toContain("(reason)");
             if (lang === "en") expect(requiredError).not.toContain("the seat");
             expect(await field.inputValue(), `${label} the emptied field stays empty after the refusal`).toBe("");
@@ -28416,8 +28419,9 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             else await page.waitForSelector(card("t-tick-notice"), { timeout: 30_000 });
             await openPanel(page, phone);
             await settingsReadStarted;
-            expect(await page.locator("[data-seat-tick-reason]").isDisabled(), `${label} reopened instructions wait for the settings read`).toBe(true);
+            expect(await page.locator("[data-seat-tick-open]").count(), `${label} the reopened menu waits for the settings read`).toBe(0);
             releaseSettingsRead();
+            await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
             await page.waitForFunction((expected) => {
               const field = document.querySelector<HTMLTextAreaElement>("[data-seat-tick-reason]");
               return field !== null && field.value === expected;
@@ -28434,12 +28438,12 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
   }, 180_000);
 
   async function instructionReading(page: Page, lang: "en" | "uk") {
+    /* The menu opens on its list of sections; the instructions are on Wakes. */
+    await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
     const field = page.locator("[data-seat-tick-reason]");
     await field.scrollIntoViewIfNeeded();
-    const label = lang === "en" ? "Instructions for every wake" : "Вказівки на кожне пробудження";
-    const helper = lang === "en"
-      ? "The agent receives these instructions on every wake."
-      : "Агент отримує ці вказівки на кожне пробудження.";
+    const label = translate(lang, "seatTick.reasonLabel");
+    const helper = translate(lang, "seatTick.reasonHint");
     expect(await field.getAttribute("aria-describedby")).toBeTruthy();
     expect(await field.locator("..").textContent()).toContain(label);
     const hint = page.locator("[data-seat-tick-instructions-hint]");
@@ -29068,7 +29072,7 @@ describe("seat tick switch: four stops in the seat header and the phone's seat r
                 await page.waitForSelector(phone ? '[data-testid="mobile-seat-tick-sheet"]' : "[data-seat-tick-popover]", { timeout: 10_000 });
                 await page.waitForTimeout(500);
                 must(writes.length === sent.length, `${key}: the click wrote ${JSON.stringify(writes.slice(sent.length))}`);
-                must(await page.locator("[data-seat-tick-enabled]").count() === 1, `${key}: the settings did not open with their form`);
+                must(await page.locator("[data-seat-tick-list]").count() === 1, `${key}: the settings did not open with their list of sections`);
                 const whole = await page.screenshot(phone ? {} : { clip: { x: 760, y: 0, width: 680, height: 620 } });
                 await sharp(whole).resize({ width: phone ? 390 : 680 }).png({ compressionLevel: 9, palette: true }).toFile(path.join(FRAMES, `settings-${key}.png`));
                 await sheet(path.join(FRAMES, `motion-${key}.png`), motion, scheme, 290);
@@ -41490,6 +41494,8 @@ describe("worktree recovery from the board maintenance panel", () => {
           }
           const seat = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat]");
           await seat.locator("[data-seat-tick-thumb]").click();
+          /* The menu opens on its list of sections; maintenance is its own page. */
+          await page.locator('[data-seat-tick-open="maintenance"]:visible').first().click();
           const panel = page.locator("[data-seat-tick-maintenance]:visible").first();
           await panel.waitFor();
           expect(await page.locator("[data-worktree-recovery]").count()).toBe(0);
@@ -43525,9 +43531,17 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           /* The tick stands behind the header's settings. */
           await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
           await page.click("[data-seat-settings-popover] [data-seat-tick-chip]");
-          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
+          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-list]", { timeout: 10_000 });
           await page.waitForTimeout(400);
           await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          /* Every section page the list opens says Legatus too; the panel is back on its list before Escape. */
+          for (const key of await page.locator("[data-seat-tick-popover] [data-seat-tick-open]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-seat-tick-open")!))) {
+            await page.click(`[data-seat-tick-popover] [data-seat-tick-open="${key}"]`);
+            await page.waitForSelector(`[data-seat-tick-popover] [data-seat-tick-page="${key}"]`, { timeout: 10_000 });
+            await legatus(page, `tick-panel-${key}`, "[data-seat-tick-popover]", shot(page, `tick-panel-${key}`), false);
+            await page.click("[data-seat-tick-popover] [data-seat-tick-back]");
+            await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-list]", { timeout: 10_000 });
+          }
           /* One Escape closes the panel alone, also once a poll has re-rendered the header
              under it. The first combination waits that poll out, for both panels. */
           const polled = base === "1440-uk-light";
@@ -45936,6 +45950,16 @@ describe("full autonomy", () => {
           await page.screenshot({ path: path.join(out, `${label}-off.png`) });
           if (dockWidth) await page.locator(host).screenshot({ path: path.join(out, `${label}-host-off.png`) });
           await chip.locator("[data-seat-tick-thumb]").click();
+          /* The menu opens on its list of sections; Full autonomy is its own page. */
+          const section = async (key: string) => {
+            await page.locator(`[data-seat-tick-open="${key}"]:visible`).first().click();
+            await page.locator(`[data-seat-tick-page="${key}"]:visible`).first().waitFor();
+          };
+          const toRoot = async () => {
+            await page.locator("[data-seat-tick-back]:visible").first().click();
+            await page.locator("[data-seat-tick-list]:visible").first().waitFor();
+          };
+          await section("autonomy");
           const toggle = page.locator("[data-seat-tick-autonomy-enabled]:visible");
           await toggle.scrollIntoViewIfNeeded();
           await toggle.click();
@@ -45963,7 +45987,9 @@ describe("full autonomy", () => {
           expect(tailLines).not.toBeNull();
           expect(tailLines!.tail.split("\u00a0").length).toBeGreaterThanOrEqual(3);
           expect(tailLines!.tops).toBe(1);
-          // Escape closes the settings surface, exposing the chip in its actual header.
+          // Escape steps back to the list, a second one closes the settings surface, exposing the chip in its actual header.
+          await page.keyboard.press("Escape");
+          await page.locator("[data-seat-tick-list]:visible").first().waitFor();
           await page.keyboard.press("Escape");
           const active = page.locator(`${host} ${control}[data-seat-tick-autonomy=on]:visible`).first();
           await active.waitFor();
@@ -45994,8 +46020,8 @@ describe("full autonomy", () => {
           await page.screenshot({ path: path.join(out, `${label}-reduced.png`) });
           if (dockWidth) await page.locator(host).screenshot({ path: path.join(out, `${label}-host-reduced.png`) });
           await active.locator("[data-seat-tick-thumb]").click();
+          await section("details");
           const details = page.locator("[data-seat-tick-details]:visible");
-          await details.locator("summary").click();
           const log = page.locator("[data-seat-tick-autonomy-log]:visible");
           await log.scrollIntoViewIfNeeded();
           expect(await log.textContent()).toContain("Reopen the export-layout form");
@@ -46004,7 +46030,7 @@ describe("full autonomy", () => {
           if (lang === "uk") expect(setBy).toContain("змінив(ла)");
           // A logged decision is the seat's entry, not an edit of the settings: the general line names the operator session and Details shows no conversation id.
           const generalSetBy = await details.locator("p").filter({ hasText: lang === "uk" ? /^Змінив\(ла\) / : /^Set by / }).first().textContent();
-          expect(generalSetBy).toContain(lang === "uk" ? "власна сесія оператора" : "the operator's own session");
+          expect(generalSetBy).toContain(translate(lang, "seatTick.actor.gateway"));
           expect(generalSetBy).not.toMatch(/designated seat|призначений оркестратор/);
           expect(await details.textContent()).not.toContain("conversation_seat");
           const emphasis = await log.locator("p").evaluateAll(nodes => nodes.map(node => ({ text: node.textContent ?? "", weight: Number(getComputedStyle(node).fontWeight), inner: [...node.querySelectorAll("span")].map(span => Number(getComputedStyle(span).fontWeight)) })));
@@ -46013,6 +46039,8 @@ describe("full autonomy", () => {
           expect(emphasis.find(entry => /^(How to undo|Як повернути):/.test(entry.text))?.inner[0]).toBeGreaterThanOrEqual(600);
           await seek(page);
           await page.screenshot({ path: path.join(out, `${label}-undo.png`) });
+          await toRoot();
+          await section("autonomy");
           await duration.selectOption("unlimited");
           await page.locator("[data-seat-tick-save]:visible").click();
           await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('select[data-seat-tick-autonomy-duration]')?.selectedOptions[0]?.value === "keep");
@@ -46028,6 +46056,8 @@ describe("full autonomy", () => {
           await toggle.scrollIntoViewIfNeeded();
           await seek(page);
           await page.screenshot({ path: path.join(out, `${label}-ended.png`) });
+          await page.keyboard.press("Escape");
+          await page.locator("[data-seat-tick-list]:visible").first().waitFor();
           await page.keyboard.press("Escape");
           const ended = await measure();
           expect(ended.ring).toBeNull();
@@ -46123,16 +46153,18 @@ describe("turbo mode «Форсаж»", () => {
             const on = shot !== "off" && shot !== "dialog" && shot !== "dialog-credits" && shot !== "disabled";
             if (on) await chip.locator("[data-seat-tick-turbo-mark]").waitFor();
             await chip.locator("[data-seat-tick-thumb]").click();
+            /* The menu lists Turbo after Full autonomy and before Wakes, and opens it as its own page. */
+            await page.locator('[data-seat-tick-open="turbo"]:visible').first().waitFor();
+            const order = await page.locator("[data-seat-tick-open]:visible").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-seat-tick-open")));
+            expect(order.indexOf("turbo")).toBe(order.indexOf("autonomy") + 1);
+            expect(order.indexOf("turbo")).toBeLessThan(order.indexOf("wakes"));
+            await page.locator('[data-seat-tick-open="turbo"]:visible').first().click();
             const control = page.locator("[data-turbo-control]:visible").first();
             await control.waitFor();
             expect(await control.getAttribute("aria-checked")).toBe(String(on));
             expect(await control.getAttribute("data-turbo")).toBe(shot === "dialog" || shot === "dialog-credits" ? "off" : shot === "on-credits" ? "on" : shot);
-            // The control sits in the autonomy section, which leads the editable sections.
-            const section = await page.locator("[data-seat-tick-autonomy-section]:visible").first().evaluate((node, turboSelector) => ({
-              holdsControl: !!node.querySelector(turboSelector),
-              beforeWakes: !!node.compareDocumentPosition(document.querySelector("[data-seat-tick-enabled]")!) && (node.compareDocumentPosition(document.querySelector("[data-seat-tick-enabled]")!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-            }), "[data-turbo-control]");
-            expect(section).toEqual({ holdsControl: true, beforeWakes: true });
+            // The control sits on the Turbo page.
+            expect(await page.locator('[data-seat-tick-page="turbo"]:visible [data-turbo-control]').count()).toBe(1);
             if (shot === "dialog" || shot === "dialog-credits") {
               await control.click();
               const dialog = page.locator("[data-turbo-dialog]");
@@ -46192,9 +46224,9 @@ describe("turbo mode «Форсаж»", () => {
               const caption = await page.locator("[data-turbo-about]:visible").first().textContent();
               await page.screenshot({ path: path.join(out, `${label}-${shot}.png`) });
               if (dockWidth) await page.locator(host).screenshot({ path: path.join(out, `${label}-${shot}-host.png`) });
-              /* The autonomy section head keeps one line beside its toggle, in uk too. */
-              const headLines = await page.locator("[data-seat-tick-autonomy-section]:visible").first().evaluate(node => {
-                const range = document.createRange(); range.selectNodeContents(node.querySelector("p")!);
+              /* The Turbo row's label keeps one line beside its switch, in uk too. */
+              const headLines = await page.locator("[data-turbo-head]:visible").first().evaluate(node => {
+                const range = document.createRange(); range.selectNodeContents(node);
                 return range.getClientRects().length;
               });
               expect(headLines).toBe(1);
@@ -46202,7 +46234,8 @@ describe("turbo mode «Форсаж»", () => {
               else if (on) expect(status).not.toMatch(/не перемкнено|not switched/);
               readings.push({ surface, scheme, lang, shot, status, caption, headLines, pageErrors: [...pageErrors] });
               if (shot === "on") {
-                await page.locator("[data-seat-tick-details]:visible > summary").click();
+                await page.locator("[data-seat-tick-back]:visible").first().click();
+                await page.locator('[data-seat-tick-open="details"]:visible').first().click();
                 const detail = page.locator("[data-turbo-switch-details]:visible");
                 await detail.scrollIntoViewIfNeeded();
                 const detailText = (await detail.textContent()) ?? "";
@@ -46229,6 +46262,7 @@ describe("turbo mode «Форсаж»", () => {
           const chip = page.locator(`[data-orchestrator-dock] ${chipSelector}:visible`).first();
           await chip.waitFor();
           await chip.locator("[data-seat-tick-thumb]").click();
+          await page.locator('[data-seat-tick-open="turbo"]:visible').first().click();
           await page.locator("[data-turbo-control]:visible").first().waitFor();
           const edge = await page.evaluate(() => {
             const popover = document.querySelector("[data-seat-tick-popover]")!;
@@ -47083,6 +47117,8 @@ describe("role memory curator in the seat tick panel", () => {
               }
               const seat = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat]");
               await seat.locator("[data-seat-tick-thumb]").click();
+              /* The menu opens on its list of sections; the curator is its own page. */
+              await page.locator('[data-seat-tick-open="curation"]:visible').first().click();
               const panel = page.locator("[data-seat-tick-curation]:visible").first();
               await panel.waitFor();
               await panel.scrollIntoViewIfNeeded();
@@ -47093,44 +47129,46 @@ describe("role memory curator in the seat tick panel", () => {
                 expect(await panel.locator("[data-seat-tick-curation-conversation]").getAttribute("href")).toBe("#c=conversation_curator_fixture");
                 expect(await panel.locator("[data-seat-tick-curation-counts]").innerText()).toBe(lang === "en" ? "3 calls · 8 changed · 2 rewritten · 1 merged · 5 archived" : "3 виклики · 8 змінено · 2 переписано · 1 об’єднано · 5 заархівовано");
                 expect(await last.innerText()).toContain(lang === "en" ? "done" : "готово");
-                expect(await next.innerText()).toContain(lang === "en" ? "about" : "близько");
+                expect(await next.innerText()).toContain("≈");
               } else if (state === "off") {
-                expect(await next.innerText()).toContain(lang === "en" ? "none while curator is off" : "немає, поки куратор вимкнений");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.off"));
                 expect(await last.innerText()).toContain(lang === "en" ? "never" : "ще не було");
               } else if (state === "running") {
-                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toContain(lang === "en" ? "Running since" : "Працює з");
+                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toMatch(new RegExp(`${translate(lang, "seatTick.curation.runningLabel")}\\s*${translate(lang, "seatTick.curation.runningSince", { time: "" })}`));
                 expect(await panel.locator("[data-seat-tick-curation-live-conversation]").getAttribute("href")).toBe("#c=conversation_curator_live");
                 expect(await last.innerText()).toContain(lang === "en" ? "done" : "готово");
                 expect(await panel.locator("[data-seat-tick-curation-conversation]").getAttribute("href")).toBe("#c=conversation_curator_fixture");
-                expect(await next.innerText()).toContain(lang === "en" ? "after the current run" : "після поточного запуску");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.live-run"));
               } else if (state === "starting") {
-                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toContain(lang === "en" ? "Starting since" : "Запускається з");
+                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toMatch(new RegExp(`${translate(lang, "seatTick.curation.startingLabel")}\\s*${translate(lang, "seatTick.curation.startingSince", { time: "" })}`));
                 expect(await panel.locator("[data-seat-tick-curation-live-conversation]").getAttribute("href")).toBe("#c=conversation_curator_starting");
                 expect(await last.innerText()).toContain(lang === "en" ? "never" : "ще не було");
-                expect(await next.innerText()).toContain(lang === "en" ? "after the current run" : "після поточного запуску");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.live-run"));
               } else if (state === "failed") {
-                expect(await last.innerText()).toContain(lang === "en" ? "failed" : "не вдалося");
+                expect(await last.innerText()).toContain(translate(lang, "seatTick.maintenance.status.failed", { time: "" }).trim());
                 expect(await last.locator("[data-seat-tick-curation-counts]").count()).toBe(0);
               } else if (state === "read-error" || state === "read-error-known") {
                 expect(await last.innerText()).toContain(state === "read-error-known"
                   ? (lang === "en" ? "done" : "готово") : (lang === "en" ? "unknown" : "невідомо"));
                 expect(await last.innerText()).not.toContain(lang === "en" ? "never" : "ще не було");
                 expect(await last.locator("[data-seat-tick-curation-counts]").count()).toBe(0);
-                expect(await panel.innerText()).toContain(lang === "en" ? "Could not refresh curator status." : "Не вдалося оновити статус куратора.");
+                expect(await panel.innerText()).toContain(translate(lang, "seatTick.curation.readTimeout"));
                 if (state === "read-error-known") expect(await last.locator("a").getAttribute("href")).toBe("#c=conversation_curator_fixture");
               } else {
                 expect(await last.innerText()).toContain(lang === "en" ? "never" : "ще не було");
-                expect(await next.innerText()).toContain(lang === "en" ? "waiting for role memory rules" : "очікує на правила пам’яті ролей");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.no-rules"));
               }
               const fits = await panel.evaluate(element => element.scrollWidth <= element.clientWidth);
               expect(fits).toBe(true);
               expect(pageErrors).toEqual([]);
               await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-curation.png`) });
               if (readFailed) {
+                await page.locator("[data-seat-tick-back]:visible").first().click();
+                await page.locator('[data-seat-tick-open="status"]:visible').first().click();
                 const status = page.locator("[data-seat-tick-status]:visible").first();
                 await status.scrollIntoViewIfNeeded();
-                expect(await status.innerText()).toContain(lang === "en" ? "scheduled checks keep failing" : "перевірки тікера завершуються помилкою");
-                expect(await status.innerText()).not.toContain(lang === "en" ? "source gap" : "джерело недоступне");
+                expect(await status.innerText()).toContain(translate(lang, "seatTick.blocker.checkErrors", { since: "" }).trim());
+                expect(await status.innerText()).not.toContain(translate(lang, "seatTick.blocker.sourceGap", { source: "", since: "", gap: "" }).split(":")[0]!);
                 expect(await status.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
                 await status.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-ticker-status.png`) });
               }
@@ -47143,6 +47181,292 @@ describe("role memory curator in the seat tick panel", () => {
       fs.writeFileSync("evidence/role-memory-curator/rendered.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
     } finally { await browser.close(); }
   }, 120_000);
+});
+
+describe("seat ticker menu: list with sub-pages", () => {
+  browserTest("the root list, its sub-pages and the shared Save fit desktop and the phone in en and uk, light and dark", async () => {
+    const { defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+    const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ? path.resolve(process.env.LLV_EVIDENCE_DIR) : path.resolve(".artifacts"), "seat-ticker-menu");
+    fs.mkdirSync(out, { recursive: true });
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "seat-ticker-menu-"));
+    const now = new Date("2026-12-20T12:06:00Z");
+    const at = (time: string) => `2026-12-20T${time}:00Z`;
+    const actor = { kind: "gateway" as const, project: null, conversationId: null, seatEpoch: null };
+    const model = (id: string, label: string) => ({ id, label, shortLabel: label, use: id, efforts: ["low", "medium", "high"] });
+    const instructionLines = [
+      { text: "Check the queue before a release.", author: actor, at: at("10:00") },
+      { text: "Wait for the build check.", author: { ...actor, kind: "manager" as const }, at: at("11:30") },
+      { text: "Update the change notes.", author: { ...actor, kind: "agent" as const }, at: at("11:40") },
+    ];
+    const record = seatTickSettingsAnswer("atlas", false, actor, {
+      now: () => now.getTime(),
+      settings: () => ({
+        ...defaultSeatTickSettings("atlas"), enabled: true, wakeIntervalMinutes: 10,
+        updatedAt: at("10:00"), reason: instructionLines.map((line) => line.text).join("\n"), instructionLines,
+        autonomy: { enabled: true, startedAt: at("10:00"), until: at("18:00"), endedAt: null, endReason: null, updatedAt: at("10:00"), why: null, decisions: [], setBy: actor },
+      }),
+    });
+    const run = { claimedAt: at("11:00"), endedAt: at("11:04"), state: "succeeded", conversationId: "review", failure: null };
+    const launchChoices = [
+      { engine: "claude", models: [model("opus", "Opus"), model("claude-sonnet-5-5", "Sonnet 5.5"), model("claude-haiku-5-5", "Haiku 5.5"), model("claude-fable-5-2", "Fable 5.2")] },
+      { engine: "codex", models: [model("gpt-6.3-astra", "GPT-6.3 Astra"), model("gpt-6.2-sol", "GPT-6.2 Sol"), model("gpt-6.1-terra", "GPT-6.1 Terra"), model("gpt-6-luna", "GPT-6 Luna")] },
+      { engine: "antigravity", models: [model("gemini-4-neon", "Gemini 4 Neon"), model("gemini-4-argon", "Gemini 4 Argon"), model("gemini-3.8-flash", "Gemini 3.8 Flash")] },
+    ];
+    const responses = {
+      "/api/roles": { revision: "fixture", health: "ok", launchChoices,
+        roles: [{ id: "maintainer", name: "Maintainer", config: { engine: "claude", model: "opus", effort: "high" } }] },
+      "/api/monitor/seat-tick/settings": {
+        ...record,
+        state: { lastCheckAt: at("12:04"), lastWakeAt: at("11:58"), lastWakeReasons: ["interval"], outstandingWake: null, retryGuard: [], accountingGap: null, sourceGap: null },
+        turbo: { available: true, active: true, history: [], episode: {
+          enabled: true, startedAt: at("11:30"), until: at("15:00"), credits: { approved: false, accounts: [] }, switches: [], plan: [],
+        }, preview: { accounts: [], conversations: { total: 0, stages: 0, agents: 0 } } },
+        maintenance: { ...record.maintenance, enabled: true, intervalHours: 3, waitingOn: "interval", nextRunAt: at("14:00"),
+          lastRun: { ...run, taskId: "maintenance", attentionCount: 2, counts: { tasks: 4 } } },
+        curation: { ...record.curation, enabled: true, intervalHours: 6, waitingOn: null, nextRunAt: at("17:40"),
+          lastRun: { ...run, claimedAt: at("11:40"), endedAt: at("11:42"), counts: { calls: 1, changed: 2, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } },
+        autoRotate: { ...record.autoRotate, enabled: true, thresholdPercent: 77, maxAgeHours: 24, defaultAgeHours: 6, maxAgeLimit: 168, windowKnown: true,
+          compaction: { compactAtTokens: 367_372, rotateAtTokens: 330_634 } },
+        release: { ...record.release, available: true, enabled: true, minChanges: 30, askBeforePublish: true,
+          status: { observation: { count: 12, lastTag: "v1.18.0", reason: "release-version-mismatch" } } },
+      },
+    };
+    const ROWS = ["status", "autonomy", "turbo", "wakes", "maintenance", "curation", "autoRotate", "release", "details"];
+    const server = await serveEvidenceFixture(bundle, undefined, responses);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: process.env.LLV_CHROME_TMPDIR ?? process.env.TMPDIR } });
+    const readings: unknown[] = [];
+    /* Geometry of the panel as drawn: overflow, text ranges under a sticky or
+       pinned band (the back band read at the top of the scroll, the Save band at
+       its bottom), values or titles that wrap, values or hints cut short. */
+    const measure = (panel: Locator, phone: boolean) => panel.evaluate((root, phone) => {
+      const scroller = (phone ? root.querySelector("[data-mobile2-sheet-body]") : root) as HTMLElement;
+      const bands = (selector: string) => [...root.querySelectorAll(selector)].map((element) => element.getBoundingClientRect());
+      const texts = () => {
+        const view = scroller.getBoundingClientRect();
+        const found: { text: string; rect: DOMRect }[] = [];
+        const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const text = node.textContent?.trim();
+          const host = node.parentElement;
+          if (!text || !host || host.closest("[data-seat-tick-back-row],[data-seat-tick-actions],.sr-only")) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0 && rect.bottom > view.top && rect.top < view.bottom) found.push({ text: text.slice(0, 48), rect });
+          }
+        }
+        return found;
+      };
+      const hit = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const overlaps: string[] = [];
+      const start = scroller.scrollTop;
+      scroller.scrollTop = 0;
+      for (const entry of texts()) for (const band of bands("[data-seat-tick-back-row]")) if (hit(entry.rect, band)) overlaps.push(`back: ${entry.text}`);
+      scroller.scrollTop = scroller.scrollHeight;
+      for (const entry of texts()) for (const band of bands(phone ? "[data-seat-tick-save]" : "[data-seat-tick-actions]")) if (hit(entry.rect, band)) overlaps.push(`save: ${entry.text}`);
+      scroller.scrollTop = start;
+      const lines = (element: Element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const tops = [...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => rect.top);
+        return tops.length ? Math.max(...tops) - Math.min(...tops) : 0;
+      };
+      const wrapped = [...root.querySelectorAll("[data-seat-tick-row-value],[data-seat-tick-row-title]")].filter((element) => lines(element) > 6).map((element) => element.textContent);
+      const clipped = [...root.querySelectorAll("[data-seat-tick-row-value],[data-seat-tick-row-hint]")]
+        .filter((element) => (element as HTMLElement).scrollWidth > (element as HTMLElement).clientWidth + 0.5).map((element) => element.textContent);
+      const rows = [...root.querySelectorAll("[data-seat-tick-open]")];
+      const body = scroller.getBoundingClientRect();
+      return {
+        width: Math.round(root.getBoundingClientRect().width),
+        overflowY: scroller.scrollHeight - scroller.clientHeight,
+        overflowX: scroller.scrollWidth - scroller.clientWidth,
+        overlaps, wrapped, clipped,
+        filled: root.querySelectorAll("button.bg-brand").length,
+        rows: rows.map((row) => row.getAttribute("data-seat-tick-open")),
+        rowHeights: rows.map((row) => Math.round(row.getBoundingClientRect().height)),
+        rowsBelowFold: rows.filter((row) => row.getBoundingClientRect().bottom > body.bottom + 0.5).length,
+        unsaved: [...root.querySelectorAll("[data-seat-tick-row-unsaved]")].map((mark) => mark.closest("[data-seat-tick-open]")?.getAttribute("data-seat-tick-open")),
+        text: (root as HTMLElement).innerText,
+      };
+    }, phone);
+    /* A section page's edges as inked: where «← Back» and the page's first text
+       start (glyph origin minus the glyph's left bearing, so the arrow's own side
+       space counts), and on the maintenance page the space above the «Agent»
+       heading (from the control before it) against the space below it (to the
+       «Engine» label). Ink comes from canvas text metrics in each node's font. */
+    const pageEdges = (panel: Locator) => panel.evaluate((root) => {
+      const ink = (node: Text) => {
+        const host = node.parentElement!;
+        const style = getComputedStyle(host);
+        const context = document.createElement("canvas").getContext("2d")!;
+        context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const text = node.textContent!.trim();
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = [...range.getClientRects()].find((entry) => entry.width > 0)!;
+        const whole = context.measureText(text);
+        const baseline = rect.top + whole.fontBoundingBoxAscent;
+        return { left: rect.left - context.measureText(text.slice(0, 1)).actualBoundingBoxLeft, top: baseline - whole.actualBoundingBoxAscent, bottom: baseline + whole.actualBoundingBoxDescent };
+      };
+      const firstText = (scope: Element | null, skip?: string) => {
+        if (!scope) return null;
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const host = node.parentElement;
+          if (!node.textContent?.trim() || !host || host.closest(".sr-only") || (skip && host.closest(skip))) continue;
+          if (host.getClientRects().length) return node as Text;
+        }
+        return null;
+      };
+      const back = firstText(root.querySelector("[data-seat-tick-back]"));
+      const first = firstText(root.querySelector("[data-seat-tick-body]"), "[data-seat-tick-back-row]");
+      const backLeft = back ? ink(back).left : null, firstLeft = first ? ink(first).left : null;
+      const agent = root.querySelector("[data-seat-tick-agent]");
+      let agentGap: { above: number; below: number } | null = null;
+      if (agent) {
+        const heading = ink(firstText(agent.firstElementChild)!);
+        const engine = ink(firstText(agent.children[1]?.firstElementChild ?? null)!);
+        agentGap = { above: Math.round(heading.top - agent.previousElementSibling!.getBoundingClientRect().bottom), below: Math.round(engine.top - heading.bottom) };
+      }
+      return { backInk: backLeft === null ? null : Math.round(backLeft), firstInk: firstLeft === null ? null : Math.round(firstLeft), backOffset: backLeft === null || firstLeft === null ? null : Math.round((backLeft - firstLeft) * 10) / 10, agentGap };
+    });
+    try {
+      for (const [surface, width, height] of [["desktop", 1440, 900], ["desktop", 1000, 700], ["phone", 390, 844]] as const) {
+        for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+          const phone = surface === "phone";
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&tick=driver`, { width, height }, theme, lang, "reduce", phone, 1, now);
+          try {
+            page.setDefaultTimeout(8000);
+            await page.addStyleTag({ content: "[data-attention-toast] { display: none !important; }" });
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            else {
+              await page.locator("[data-kanban-seat]").waitFor();
+              if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.locator("[data-kanban-seat] [data-seat-collapse]").click();
+            }
+            const seat = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat]");
+            await seat.locator("[data-seat-tick-thumb]").first().click();
+            const panel = page.locator(phone ? '[data-mobile2-sheet="tick"]' : "[data-seat-tick-popover]").first();
+            await panel.locator("[data-seat-tick-list]").waitFor();
+            await page.evaluate(() => document.fonts.ready);
+            const frame = async (state: string, extra: Record<string, unknown> = {}) => {
+              await page.mouse.move(0, 0);
+              const reading = await measure(panel, phone);
+              const name = `${surface}-${width}-${lang}-${theme}-${state}`;
+              await panel.screenshot({ path: path.join(out, `${name}.png`), animations: "disabled" });
+              const { text, width: panelWidth, ...kept } = reading;
+              readings.push({ frame: `${name}.png`, surface, width, height, lang, theme, state, panelWidth, ...kept, ...extra, pageErrors: [...pageErrors] });
+              expect(text).not.toContain("undefined");
+              expect(reading.overflowX).toBeLessThanOrEqual(0);
+              expect(reading.overlaps).toEqual([]);
+              expect(pageErrors).toEqual([]);
+              return reading;
+            };
+            const open = async (key: string) => {
+              await panel.locator(`[data-seat-tick-open="${key}"]`).click();
+              await panel.locator(`[data-seat-tick-body][data-seat-tick-page="${key}"]`).waitFor();
+              expect(await page.locator("[data-seat-tick-back]:visible").first().innerText()).toBe(translate(lang, "seatTick.nav.back"));
+            };
+            const back = async () => {
+              await page.locator("[data-seat-tick-back]:visible").first().click();
+              await panel.locator("[data-seat-tick-list]").waitFor();
+            };
+
+            /* The root: nine rows, nothing to switch or type, one line each, no Save. */
+            expect(await panel.locator("[data-seat-tick-list] [role=switch], [data-seat-tick-list] input, [data-seat-tick-list] select, [data-seat-tick-list] textarea").count()).toBe(0);
+            const rest = await frame("root");
+            expect(rest.rows).toEqual(ROWS);
+            expect(await panel.locator('[data-seat-tick-open="status"] [data-seat-tick-row-value]').innerText()).not.toBe(translate(lang, "seatTick.unknown"));
+            expect(rest.wrapped).toEqual([]);
+            expect(rest.clipped).toEqual([]);
+            expect(rest.filled).toBe(0);
+            expect(rest.overflowY).toBeLessThanOrEqual(1);
+            if (phone) {
+              expect(rest.rowsBelowFold).toBe(0);
+              for (const rowHeight of rest.rowHeights) expect(rowHeight).toBeGreaterThanOrEqual(44);
+            } else expect(rest.width).toBe(320);
+            expect(await panel.locator('[data-seat-tick-open="autoRotate"] [data-seat-tick-row-value]').innerText()).toBe(translate(lang, "seatTick.autoRotate.rootEveryHours", { n: 24 }));
+
+            /* Every page: no sideways overflow, nothing under its bands, no «undefined». */
+            for (const key of ROWS) {
+              await open(key);
+              const reading = await measure(panel, phone);
+              expect(reading.overflowX).toBeLessThanOrEqual(0);
+              expect(reading.overlaps).toEqual([]);
+              expect(reading.text).not.toContain("undefined");
+              readings.push({ surface, width, height, lang, theme, state: `page-${key}`, overflowX: reading.overflowX, overflowY: reading.overflowY, overlaps: reading.overlaps });
+              await back();
+            }
+
+            const engines = () => panel.locator("[data-seat-tick-agent-engine-option]");
+            const models = () => panel.locator("[data-seat-tick-agent-model-option]");
+            const checkPicker = async (engine: string) => {
+              const offered = launchChoices.find((choice) => choice.engine === engine)!.models.map((entry) => entry.id);
+              expect(await engines().evaluateAll((options) => options.map((option) => option.getAttribute("data-seat-tick-agent-engine-option")))).toEqual(["claude", "codex", "antigravity"]);
+              for (const option of await engines().all()) expect(await option.locator("[data-engine-mark]").count()).toBe(1);
+              expect(await models().evaluateAll((options) => options.map((option) => option.getAttribute("data-seat-tick-agent-model-option")))).toEqual(offered);
+              for (const option of await models().all()) expect(await option.locator("[data-glyph], [data-engine-mark]").count()).toBeGreaterThan(0);
+              expect(await panel.locator("[data-seat-tick-agent-effort]").count()).toBe(1);
+            };
+
+            if (!phone) {
+              await open("maintenance");
+              await checkPicker("claude");
+              const maintenanceEdges = await pageEdges(panel);
+              await frame("maintenance", maintenanceEdges);
+              expect(Math.abs(maintenanceEdges.backOffset!)).toBeLessThanOrEqual(2);
+              expect(maintenanceEdges.agentGap!.above).toBeGreaterThan(maintenanceEdges.agentGap!.below);
+              await back();
+              await open("autoRotate");
+              expect(await panel.locator("[data-seat-tick-auto-rotate-threshold]").inputValue()).toBe("77");
+              expect(await panel.locator("[data-seat-tick-auto-rotate-age]").inputValue()).toBe("24");
+              expect(await panel.locator("[data-seat-tick-auto-rotate-age-hint]").isVisible()).toBe(true);
+              expect(await panel.locator("[data-seat-tick-auto-rotate-compaction]").isVisible()).toBe(true);
+              const rotateEdges = await pageEdges(panel);
+              await frame("auto-rotate", rotateEdges);
+              expect(Math.abs(rotateEdges.backOffset!)).toBeLessThanOrEqual(2);
+              await back();
+            } else {
+              await open("maintenance");
+              await panel.locator('[data-seat-tick-agent-engine-option="codex"]').click();
+              await page.locator('[data-mobile2-sheet="tick"] [data-seat-tick-save]').waitFor();
+              await checkPicker("codex");
+              /* The back row is pinned outside the scrolling body, the Save in the footer. */
+              expect(await panel.locator("[data-mobile2-sheet-body] [data-seat-tick-back-row]").count()).toBe(0);
+              expect(await panel.locator("[data-mobile2-sheet-body] [data-seat-tick-save]").count()).toBe(0);
+              const subEdges = await pageEdges(panel);
+              const sub = await frame("subpage", subEdges);
+              expect(sub.filled).toBe(1);
+              expect(Math.abs(subEdges.backOffset!)).toBeLessThanOrEqual(2);
+              expect(subEdges.agentGap!.above).toBeGreaterThan(subEdges.agentGap!.below);
+              await back();
+            }
+
+            /* Unsaved: the maintenance model and the rotation hours edited, the root marks those two rows only. */
+            if (width !== 1000) {
+              if (!phone) {
+                await open("maintenance");
+                await panel.locator('[data-seat-tick-agent-model-option="claude-sonnet-5-5"]').click();
+                await back();
+              }
+              await open("autoRotate");
+              await panel.locator("[data-seat-tick-auto-rotate-age]").fill("12");
+              await back();
+              const edited = await frame("unsaved");
+              expect(edited.unsaved).toEqual(["maintenance", "autoRotate"]);
+              expect(edited.filled).toBe(1);
+              expect(await page.locator("[data-seat-tick-save]:visible").count()).toBe(1);
+            }
+          } finally { await context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "seat ticker menu: list with sub-pages", readings }, null, 2) + "\n");
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 600_000);
 });
 
 describe("relay reply-chain conversation list", () => {
@@ -54199,6 +54523,8 @@ describe("seat tick summary arrives before panel details", () => {
             expect(await page.locator("[data-seat-tick-interval]:visible").count()).toBe(0);
             await frame("panel-failed");
           } else {
+            /* The full read offers the list of sections; the cadence is on Wakes. */
+            await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
             await page.locator("[data-seat-tick-interval]:visible").waitFor();
             if (refuseWrite) {
               await frame("panel-write-refused");
@@ -54261,6 +54587,9 @@ describe("seat tick delivery confirmation", () => {
             expect(await control.getAttribute("title"), tag).toContain(clause);
             expect(await control.getAttribute("aria-valuetext"), tag).toContain(clause);
             await control.locator("[data-seat-tick-thumb]").click();
+            /* The root's Status row carries the same tone; its page holds the full line. */
+            await page.locator(`[data-seat-tick-open="status"]:visible [data-seat-tick-dot="${expired ? "warn" : "pending"}"]`).first().waitFor({ timeout: 10_000 });
+            await page.locator('[data-seat-tick-open="status"]:visible').first().click();
             const status = page.locator("[data-seat-tick-status]:visible").first();
             await status.locator(`[data-seat-tick-summary] ${dot}`).waitFor({ timeout: 10_000 });
             await page.evaluate(() => document.fonts.ready);
