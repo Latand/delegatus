@@ -5,6 +5,7 @@ import path from "node:path";
 import { stateDir } from "@/lib/configDir";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { stateDatabaseBusy, StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
@@ -26,6 +27,15 @@ type Entry = ConversationCatalogEntry;
 type Metadata = { path: string; size: number; mtime: number; engine: string; sourceTitle: string; kind: string; title: string; displayed: string; project: string };
 type Hydrated = { entry: Entry; text: ConversationSearchText };
 class ProjectionChanged extends Error {}
+interface SearchOptions {
+  signal?: AbortSignal;
+  projectTitle?: (entry: FileEntry) => void;
+  readText?: (entry: Entry) => Promise<ConversationSearchText>;
+  prepareOnly?: boolean;
+}
+/** `examined` counts the leading catalog entries that were matched; the rest
+ * still have to be searched. */
+export interface ConversationSearchProgress { matches: Entry[]; examined: number }
 
 export function conversationSearchMatchSql(count: number): string {
   return `SELECT path,size,mtime,engine,sourceTitle,kind,title,displayed,project,
@@ -60,18 +70,31 @@ export class ConversationSearchProjection {
   private preparation?: Promise<void>;
   constructor(private filename: string, private limits = { entries: MAX_ENTRIES, bytes: MAX_BYTES }) {}
 
-  search(catalog: readonly Entry[], query: string, options: {
-    signal?: AbortSignal;
-    projectTitle?: (entry: FileEntry) => void;
-    readText?: (entry: Entry) => Promise<ConversationSearchText>;
-    prepareOnly?: boolean;
-  } = {}): Promise<Entry[]> {
+  /** Searches the whole catalog or rejects. */
+  async search(catalog: readonly Entry[], query: string, options: SearchOptions = {}): Promise<Entry[]> {
+    return (await this.run(catalog, query, options)).matches;
+  }
+
+  /** Searches in catalog order until the budget runs out and reports how far it
+   * got. The budget covers the queue, the writer lock and the matching. A search
+   * that reached its turn examines at least one batch, so a caller that resumes
+   * from `examined` always advances. */
+  searchWithin(catalog: readonly Entry[], query: string, budgetMs: number, options: Omit<SearchOptions, "prepareOnly"> = {}): Promise<ConversationSearchProgress> {
+    return this.run(catalog, query, options, Math.max(0, budgetMs));
+  }
+
+  private run(catalog: readonly Entry[], query: string, options: SearchOptions, budgetMs?: number): Promise<ConversationSearchProgress> {
     if (this.retiring) return Promise.reject(new Error("conversation search projection retired"));
     if (this.pending >= 64) return Promise.reject(new Error("conversation search queue is full"));
     this.pending++;
     const signal = AbortSignal.any([AbortSignal.timeout(options.prepareOnly ? PREPARE_MS : SEARCH_MS), ...(options.signal ? [options.signal] : [])]);
+    const cutAt = budgetMs === undefined ? Number.POSITIVE_INFINITY : performance.now() + budgetMs;
     let started = false;
+    let abandoned = false;
+    let examined = 0;
+    const matches: Entry[] = [];
     const result = this.tail.then(() => withViewerOperation("catalog.search", async () => {
+      if (abandoned) return { matches, examined };
       started = true;
       signal.throwIfAborted();
       await this.open(signal);
@@ -82,8 +105,10 @@ export class ConversationSearchProjection {
         this.db!.query(`INSERT OR IGNORE INTO search_unvisited(path) VALUES ${paths.map(() => "(?)").join(",")}`).run(...paths);
       }
       const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-      const matches: Entry[] = [];
+      let attempted = false;
       for (let start = 0; start < catalog.length; start += BATCH) {
+        if (attempted && performance.now() >= cutAt) break;
+        attempted = true;
         signal.throwIfAborted();
         try {
           const batch = catalog.slice(start, start + BATCH);
@@ -158,6 +183,7 @@ export class ConversationSearchProjection {
             this.db!.query(`DELETE FROM search_unvisited WHERE path IN (${placeholders})`).run(...batch.map(entry => entry.path));
             if (!options.prepareOnly) matches.push(...withViewerOperation("catalog.search", select));
           }
+          examined = start + batch.length;
           // Hydration and SQLite both have bounded slices, even on a warm cache.
           await new Promise<void>(resolve => setImmediate(resolve));
         } catch (error) {
@@ -168,8 +194,14 @@ export class ConversationSearchProjection {
       }
       this.db!.exec("DELETE FROM search_unvisited");
       signal.throwIfAborted();
-      return matches;
-    })).finally(() => { this.pending--; });
+      return { matches, examined };
+    })).catch((error: unknown) => {
+      // A budgeted search keeps what it matched when a lock or its own deadline
+      // stops it. The caller's cancellation and real failures still reject.
+      if (budgetMs !== undefined && !options.signal?.aborted
+        && (error instanceof FileTransactionBusyError || signal.aborted)) return { matches, examined };
+      throw error;
+    }).finally(() => { this.pending--; });
     this.tail = result.catch(() => undefined);
     return new Promise((resolve, reject) => {
       const aborted = () => {
@@ -177,7 +209,14 @@ export class ConversationSearchProjection {
         // closes all its owned reads, then rejects through result below.
         if (!started) { cleanup(); reject(signal.reason); }
       };
-      const cleanup = () => signal.removeEventListener("abort", aborted);
+      // The turn never came within the budget: nothing was examined.
+      const cut = budgetMs === undefined ? undefined : setTimeout(() => {
+        if (started) return;
+        abandoned = true;
+        cleanup();
+        resolve({ matches: [], examined: 0 });
+      }, budgetMs);
+      const cleanup = () => { clearTimeout(cut); signal.removeEventListener("abort", aborted); };
       signal.addEventListener("abort", aborted, { once: true });
       void result.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
       if (signal.aborted) aborted();
