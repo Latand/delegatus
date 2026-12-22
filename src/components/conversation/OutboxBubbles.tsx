@@ -107,6 +107,7 @@ export interface MessageRowActions {
   /** Takes a PROVEN-failed injection's words back to the composer's draft. */
   onEdit?: (id: string) => void;
   onCheck?: (entry: OutboxEntry) => void;
+  onInterruptQueue?: () => Promise<void>;
   /** Replay the ADMITTED operation from the journal's own recorded request. */
   onRetryOperation?: (entry: OutboxEntry) => void;
   /** End the admitted operation: the operator decides it must not arrive. */
@@ -526,6 +527,7 @@ export function useOutboxRowActions(cardId: string, entries: readonly OutboxEntr
   const recovery = useMessageRowRecovery(cardId);
   return {
     sendBlockedReason,
+    onInterruptQueue: recovery?.interruptQueue,
     onCancel: (id) => cancelOutbox(cardId, id),
     onRetry: (id) => { if (!sendBlockedReason) retryOutbox(cardId, id); },
     /* The row goes and its words come back, appended to whatever the operator

@@ -5,7 +5,7 @@ import { ENGINE_MODELS } from "@/lib/agent/models";
 import { GLYPH_STATE, GLYPH_TURN_MS, glyphTier, modelGlyphKind, modelGlyphName } from "./modelGlyph";
 
 test("every catalogued Claude and Codex model has its glyph, by family", () => {
-  expect(ENGINE_MODELS.claude.map((option) => modelGlyphKind("claude", option.id))).toEqual(["opus", "fable", "fable", "fable", "sonnet", "sonnet", "haiku", "haiku", "haiku"]);
+  expect(ENGINE_MODELS.claude.map((option) => modelGlyphKind("claude", option.id))).toEqual(["opus", "sonnet", "opus", "opus", "fable", "fable", "fable", "sonnet", "sonnet", "haiku", "haiku", "haiku"]);
   expect(ENGINE_MODELS.codex.map((option) => [option.id, modelGlyphKind("codex", option.id)])).toEqual([
     ["gpt-6.3-astra", "astra"],
     ["gpt-6.2-sol", "sol"],

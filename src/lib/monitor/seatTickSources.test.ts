@@ -2784,14 +2784,20 @@ test("a readable page limit keeps catch-up debt when another child ledger has a 
   const backlog = new Date(f.now - 2 * 60 * MINUTE_MS).toISOString();
   let gathered = await childGather(f, {}, { ...emptySeatTickState(), unreachableSince: backlog, unreachableBacklogSince: backlog });
   expect(gathered.childrenCatchUpPending).toBe(true);
-  expect(gathered.children).toEqual(expect.arrayContaining([expect.objectContaining({ conversationId: f.workers[1]!.id })]));
   const outcomesByWorker = new Map(f.workers.map(worker => [worker.id, new Set<string>()]));
   const record = (children: typeof gathered.children) => {
     for (const child of children) if (child.outcomeId) outcomesByWorker.get(child.conversationId)?.add(child.outcomeId);
   };
   record(gathered.children);
   for (let pass = 0; gathered.childrenCatchUpPending && pass < 20; pass++) {
-    gathered = await childGather(f, {}, gathered.state);
+    // Each page leaves the ready queue only once a landed wake has shown it.
+    const accounting = new SeatTickAccounting(gathered.state.accounting!.filename, f.project);
+    const commit = { proposal: false, reasons: [], fingerprint: "page", eventsThrough: 0,
+      children: gathered.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []) };
+    const wake = { clientMessageId: `page-${pass}`, conversationId: f.seatId, seatEpoch: 7, operationId: null, commit };
+    expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
+    expect(accounting.settle(wake.clientMessageId, { ...accounting.readState(), outstandingWake: null, lastWakeAt: new Date(f.now).toISOString() }, "landed")).toBe(true);
+    gathered = await childGather(f, {}, accounting.readState());
     record(gathered.children);
   }
   expect(gathered.childrenCatchUpPending).toBe(false);
@@ -3293,6 +3299,104 @@ test("a lane that parked before it ran a stage carries why it never started (#17
      the settlement it always had. */
   const afterAStage = lane({ srcConversationId: CONVERSATION, state: "needs_decision", stateDetail: "the reviewer asked" });
   expect((await gather({ pipelines: [afterAStage] })).ownLanes).toMatchObject([{ settled: "needs_decision" }]);
+});
+
+function decisionLane(attempt: number, pending = false, unchangedMovement = false) {
+  return lane({
+    srcConversationId: CONVERSATION,
+    state: pending ? "running" : "needs_decision",
+    cursor: { stageId: "build", state: pending ? "pending" : "running", input: null, activatedBy: null },
+    runs: [{ stageId: "build", attempts: Array.from({ length: attempt }, (_, index) => {
+      const startedAt = new Date(NOW + index * 10 * MINUTE_MS).toISOString();
+      return pending && index + 1 === attempt
+        ? { n: attempt, state: "pending", startedAt: null, completedAt: null }
+        : unchangedMovement && index + 1 === attempt
+          ? { n: attempt, state: "needs_decision", startedAt: null, completedAt: null }
+        : { n: index + 1, state: "needs_decision", startedAt, completedAt: new Date(Date.parse(startedAt) + MINUTE_MS).toISOString() };
+    }) }],
+  });
+}
+
+async function decisionParkWake(input: Awaited<ReturnType<typeof gather>>) {
+  const { seatTickWakeMessage } = await import("./report");
+  const decision = seatTickDecision(input);
+  expect(reasonsOf(decision)).toEqual(["own-lane-settled"]);
+  if (decision.verdict.kind !== "wake") throw new Error("Missing decision park wake");
+  const text = seatTickWakeMessage({ project: PROJECT, ...decision.verdict, signals: input.signals, now: input.now });
+  const commit = seatTickWakeCommitPlan(decision.verdict, {
+    fingerprint: input.changeFingerprint, eventsThrough: decision.state.eventsThrough ?? 0, frozenText: text, bridgeReports: true,
+  })!;
+  return { decision, commit, land: (deliveredText = text) => seatTickWakeCommit({
+    ...decision.state, outstandingWake: { ...WAKE, commit, text: deliveredText },
+  }, commit, input.now) };
+}
+
+test("each new decision attempt wakes the seat and an unlanded park stays eligible", async () => {
+  const { deepFreeze } = await import("@/lib/deepFreeze");
+  let state = withCursor(0, { seatEpoch: 7, lastWakeAt: new Date(NOW - MINUTE_MS).toISOString() });
+  const versions = new Set<string>();
+  for (const attempt of [1, 2, 3]) {
+    const now = NOW + ((attempt - 1) * 10 + 2) * MINUTE_MS;
+    if (attempt > 1) {
+      const resumed = await gather({ pipelines: [decisionLane(attempt, true)], now: now - 2 * MINUTE_MS }, state);
+      expect(resumed.ownLanes).toEqual([]);
+    }
+    /* resolve-decision can create an attempt that parks before it moves. Keep
+       the prior attempt's movement timestamp while changing the decision key. */
+    const pipelines = [deepFreeze(decisionLane(attempt, false, attempt > 1))];
+    const input = await gather({ pipelines, now }, state);
+    const key = `pipeline_a1:needs_decision:build:${attempt}`;
+    const wake = await decisionParkWake(input);
+    expect(wake.commit.announcedLanes).toEqual([key]);
+    expect(wake.commit.reportsOwed).toMatchObject([{ key: "lane:pipeline_a1:parked" }]);
+    expect(wake.commit.acknowledgmentLines?.map(proof => proof.key)).toContain(`lane:${key}`);
+    const versionsShown = wake.commit.itemsShown ?? [];
+    /* A park whose attempt has not moved is also a persisted stall. The stall
+       keeps its own version on that line, and the decision attempt earns a
+       separate credit beside it, shown on the same line. */
+    const decisionCredits = versionsShown.filter(version => version.startsWith("decision:"));
+    const lineVersions = versionsShown.filter(version => !version.startsWith("decision:"));
+    expect(lineVersions).toHaveLength(1);
+    expect(decisionCredits).toEqual(attempt > 1 ? [`decision:${key}`] : []);
+    for (const credit of decisionCredits) {
+      expect(wake.commit.itemLines?.find(line => line.version === credit)?.line).toContain("parked on a decision");
+    }
+    versions.add(lineVersions[0]!);
+
+    if (attempt === 2) {
+      expect(wake.decision.state.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:1"]);
+      expect(wake.land("The park bullet was cut.").announcedLanes).toEqual(wake.decision.state.announcedLanes);
+      const retry = await decisionParkWake(await gather({ pipelines, now: now + MINUTE_MS }, wake.decision.state));
+      expect(retry.commit.announcedLanes).toEqual([key]);
+      expect(retry.commit.itemsShown).toEqual(versionsShown);
+      state = retry.land();
+    } else {
+      state = wake.land();
+    }
+    expect(state.announcedLanes).toEqual([key]);
+    const unchanged = await gather({ pipelines, now: now + 2 * MINUTE_MS }, state);
+    expect(unchanged.ownLanes).toEqual([]);
+    expect(reasonsOf(seatTickDecision(unchanged))).toEqual([]);
+  }
+  expect(versions.size).toBe(3);
+});
+
+test("a legacy decision credit allows one announcement for the current park", async () => {
+  const pipelines = [decisionLane(1)];
+  const now = NOW + 63 * MINUTE_MS;
+  const legacy = withCursor(0, {
+    seatEpoch: 7,
+    lastWakeAt: new Date(NOW + 2 * MINUTE_MS).toISOString(),
+    announcedLanes: ["pipeline_a1:needs_decision"],
+  });
+  const resolved = await gather({ pipelines: [decisionLane(2, true)], now }, legacy);
+  expect(resolved.ownLanes).toEqual([]);
+  const wake = await decisionParkWake(await gather({ pipelines, now }, legacy));
+  const landed = wake.land();
+  expect(landed.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:1"]);
+  const unchanged = await gather({ pipelines, now: now + MINUTE_MS }, landed);
+  expect(unchanged.ownLanes).toEqual([]);
+  expect(reasonsOf(seatTickDecision(unchanged))).toEqual([]);
 });
 
 /* #1938: a spent review budget whose last fix wrote a new head is its own
