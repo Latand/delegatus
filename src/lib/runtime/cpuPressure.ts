@@ -11,13 +11,13 @@ import { delegatusSetting } from "./cpuPlacement";
 /*
  * CPU-pressure admission for heavy work (docs/design/cpu-placement.md).
  *
- * Stages, workflows, installs, builds and local heavy checks wait when
+ * Stages and workflows wait when
  * `some avg10` reaches the hold threshold. The pressure hold lifts after a
  * full release window below the release threshold, or when the ticket reaches
  * the persistent queue's ten-minute wait bound. Order and spacing still apply,
- * and heavy checks also need a free slot. Operator sends, receipt reconciliation
- * and recovery never ask. A failed sample permits a start in this gate.
- * `scripts/gate-slot.sh` samples separately and falls back to load per CPU.
+ * and operator sends, receipt reconciliation and recovery never ask.
+ * A failed sample permits a start in this gate. Check permits use the
+ * separate measured-load policy in gateCpuPressure.ts.
  */
 
 export interface CpuPressurePolicy { holdAt: number; releaseBelow: number; releaseAfterMs: number; deferAfterMs: number }

@@ -70,7 +70,7 @@ export function publicationDeadlineKind(output: string): "execution" | "admissio
     if (member) localChecksStarted = true;
     if (line === "gate-slot: publication CPU admission expired before checks started" ||
       line === "gate-slot: no verdict: legacy heavy-command ownership is unverified; retry after the older gate drains or upgrade its wrapper. This check did not start.") admissionExpired = true;
-    if (/^gate-slot: CPU admission queue lock deadline exceeded after \d+ ms; checks did not start$/.test(line)) admissionExpired = true;
+    if (/^gate-slot: (?:CPU admission queue lock deadline exceeded after \d+ ms|no verdict: waiting for load reached the 10-minute admission limit); checks did not start$/.test(line)) admissionExpired = true;
     if (/^pre-push: Cloud checks refused \[timeout\]: Cloud (?:check|session) deadline expired; remote cleanup confirmed\b/.test(line)) deadline = true;
     if (/^command timed out after \d+ms/.test(line)
       || line === "pre-push: no verdict from privacy admission"

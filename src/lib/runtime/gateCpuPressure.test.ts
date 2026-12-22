@@ -1,64 +1,55 @@
 import { expect, test } from "bun:test";
 import { DEFAULT_CPU_PRESSURE_POLICY } from "./cpuPressure";
-import { GateCpuPressure, GATE_LOAD_PER_CPU_LIMIT } from "./gateCpuPressure";
+import { GateCpuPressure, gateLoadTarget, GATE_LOAD_PER_CPU_LIMIT } from "./gateCpuPressure";
 
-function fixture() {
-  let now = 0, psi: number | null = 30, load = 0;
-  const gate = new GateCpuPressure(DEFAULT_CPU_PRESSURE_POLICY, {
-    now: () => now, pressure: async () => psi, loadPerCpu: () => load,
+function fixture(env: Partial<NodeJS.ProcessEnv> = {}, policy = DEFAULT_CPU_PRESSURE_POLICY as typeof DEFAULT_CPU_PRESSURE_POLICY | null) {
+  let now = 0, psi: number | null = 0, load = 0;
+  const gate = new GateCpuPressure(policy, env, {
+    now: () => now, pressure: () => psi, loadPerCpu: () => load,
   });
   return { gate, at: (time: number) => { now = time; }, psi: (value: number | null) => { psi = value; }, load: (value: number) => { load = value; } };
 }
 
-test("measured pressure holds beyond ten minutes and releases only after a sustained low sample", async () => {
+test("either system load or PSI can block an otherwise available permit", () => {
   const f = fixture();
-  const reason = await f.gate.check();
-  expect(reason).toContain("measured CPU pressure");
+  expect(f.gate.checkNow()).toBeNull();
+  f.load(0.9);
+  expect(f.gate.checkNow()).toContain("Waiting for load below 0.85 per CPU");
+  f.psi(30);
+  f.load(0.8);
+  const reason = f.gate.checkNow();
+  expect(reason).toContain("waiting for load");
   f.at(600_001);
-  expect(await f.gate.check()).toBe(reason);
+  expect(f.gate.checkNow()).toBe(reason);
   f.psi(19); f.at(610_000);
-  expect(await f.gate.check()).toBe(reason);
+  expect(f.gate.checkNow()).toBe(reason);
   f.psi(20); f.at(619_999);
-  expect(await f.gate.check()).toBe(reason);
+  expect(f.gate.checkNow()).toBe(reason);
   f.psi(19); f.at(620_000);
-  expect(await f.gate.check()).toBe(reason);
+  expect(f.gate.checkNow()).toBe(reason);
   f.at(630_000);
-  expect(await f.gate.check()).toBeNull();
+  expect(f.gate.checkNow()).toBeNull();
 });
 
-test("missing PSI uses measured load per CPU including its exact threshold", async () => {
-  const f = fixture(); f.psi(null);
-  for (const load of [GATE_LOAD_PER_CPU_LIMIT, 1, 4]) {
-    f.load(load);
-    expect(await f.gate.check()).toContain("measured CPU load below 0.75 per CPU");
+test("missing PSI falls back to load at the default and configured thresholds", () => {
+  expect(gateLoadTarget({})).toBe(0.85);
+  for (const [env, target] of [[{}, GATE_LOAD_PER_CPU_LIMIT], [{ LLV_GATE_LOAD_TARGET: "0.66" }, 0.66]] as const) {
+    const f = fixture(env); f.psi(null);
+    for (const load of [target, 1, 4]) {
+      f.load(load);
+      expect(f.gate.checkNow()).toContain(`Waiting for load below ${target} per CPU`);
+    }
+    f.load(target - 0.001);
+    expect(f.gate.checkNow()).toBeNull();
   }
-  f.load(GATE_LOAD_PER_CPU_LIMIT - 0.001);
-  expect(await f.gate.check()).toBeNull();
+  for (const raw of ["", "0", "85", "NaN"]) expect(() => gateLoadTarget({ LLV_GATE_LOAD_TARGET: raw })).toThrow("LLV_GATE_LOAD_TARGET");
 });
 
-test("unreadable and malformed measurements wait; a recovered measurement admits", async () => {
-  const f = fixture();
-  for (const psi of [null, NaN, Infinity]) {
-    f.psi(psi); f.load(NaN);
-    expect(await f.gate.check()).toBe("Waiting for a readable CPU pressure or load sample");
+test("unreadable load holds admission even with low PSI or PSI disabled", () => {
+  for (const policy of [DEFAULT_CPU_PRESSURE_POLICY, null]) {
+    const f = fixture({}, policy); f.load(NaN);
+    expect(f.gate.checkNow()).toBe("Waiting for load: missing 1-minute load average");
     f.load(0);
-    expect(await f.gate.check()).toBeNull();
+    expect(f.gate.checkNow()).toBeNull();
   }
-  const gate = new GateCpuPressure(DEFAULT_CPU_PRESSURE_POLICY, {
-    now: () => 0, pressure: async () => { throw new Error("unreadable"); }, loadPerCpu: () => { throw new Error("unavailable"); },
-  });
-  expect(await gate.check()).toContain("readable CPU pressure or load sample");
-});
-
-test("off skips measurement; a pending sample yields to other work", async () => {
-  const off = new GateCpuPressure(null, { now: () => 0, pressure: async () => { throw new Error("must not read"); }, loadPerCpu: () => NaN });
-  expect(await off.check()).toBeNull();
-  let resolve!: (sample: number) => void;
-  const gate = new GateCpuPressure(DEFAULT_CPU_PRESSURE_POLICY, {
-    now: () => 0, pressure: () => new Promise<number>(done => { resolve = done; }), loadPerCpu: () => NaN,
-  });
-  const pending = gate.check();
-  await new Promise<void>(done => setTimeout(done, 0));
-  resolve(0);
-  expect(await pending).toBeNull();
 });
