@@ -132,37 +132,38 @@ Per-request cost: a single pass over at most 4,000 stored samples plus the backf
 
 - **Scale.** 100% is the plot's top edge and 0% its bottom edge, with no inset (`src/components/burndownPlot.ts`). A mark on an edge is held inside it by its own half width, so a line at either level is whole. Every mark lies inside the plot, and a clip path covers the rest. The names 100%, 50% and 0% stand beside the plot and the days of the week under it, so neither takes room inside.
 - **Projection.** `computePace` (`src/lib/burndown.ts`) returns one `projection`, and the line, its label and the sentence below the chart all read it. `runs-out`: the line continues from the last reading at the observed pace to 0%, and the label is the date and time. `lasts`: the line ends on the right edge, and the label and the sentence say how much is left at the reset. `spent`: no line, and the label dates the moment the week reached 0%. A stale reading, a single reading or a refill gives no projection.
-- **Label.** Beside the point it goes to the nearest place that no line runs through (`labelSpot`); on the time axis it is centred under the point. Either way it is moved only as far as keeps it inside the plot's width.
+- **Label.** Inside the plot it goes to the place nearest its point, level with it when possible, that keeps 4 px from every stroke: the curve, the projection, the even-pace line, the 50% line, the frame, the ticks and the dots (`labelSpot`). It leaves the hatch free when it can. In a row of its own under the days it is centred under the point and moved only as far as keeps it inside the plot's width. The days always keep their names, today included.
 - **Selection.** Moving the pointer over the plot, a tap, or a drag on touch selects the window, no-data span or idle span under the x position. The target is the whole plot height, so it meets the 44-px floor. Stretches are half-open, so the one after a boundary owns it, and idle ones stay selectable down to `RESET_JITTER_S` (120 s). The plot gets `tabIndex=0` with the aria-label «5-hour windows, arrow keys move» or «5-годинні вікна, стрілки перемикають». ←/→ move between stretches, and Home/End jump to the first and the current one. The first Esc closes the popover and the second closes the dialog.
-- **Even pace.** A quiet solid hairline from corner to corner, so only an assumption or the projection is dashed.
+- **Even pace.** A quiet solid hairline from corner to corner, so only an assumption or the projection is broken.
+- **Dots.** A filled dot is something that happened, a ring is something assumed or projected. Red belongs to a limit hit: on a curve that is itself red the dot on now is neutral, and at 0% now has no dot, because the curve's own end says it.
 - **Popover.** It uses `TooltipBubble` beside the selected column, inside the plot, on the side of the curve with room (`popoverSpot`): it hides neither the curve nor the projection nor the projection's label, slides away from the column only as far as that needs, and prefers the place under the curve. The status comes first and identifiers are absent. Each fact is a line of its own, so no wrapped line ends in a separator. Times are local, like the rest of the chart (`clockOf`, `dayOf`, `fmtReadingMoment`, `formatResetEta`).
 
 | State | Line 1 (dot + status) | Then | Last (only when) |
 |---|---|---|---|
 | running | ● en `{used}% used · running` / uk `використано {used}% · триває` | `12:00 – 17:00`, then `ends in 2h` / `закінчиться через 2 год` | readings started more than `GAP_S` after `start`: en `readings {from} – {to}` / uk `зчитування {from} – {to}` |
 | ended | ● en `{used}% used` / uk `використано {used}%` | `Dec 9, 20:00 – Dec 10, 01:00`, and after an early end: en `ended early` / uk `закінчилося раніше` | as above, also when the last reading is earlier than `endedAt − GAP_S` |
-| hit | ● en `5-hour limit hit {at}` / uk `5-годинний ліміт вичерпано {at}` | one line per source, then the span and an early end, as above | — |
+| hit | ● en `5-hour limit hit {at}` / uk `5-годинний ліміт вичерпано {at}` | `the provider refused a request` when an event marked it, then the span and an early end, as above | — |
 | no data, no-readings | ○ en `No readings` / uk `Немає зчитувань` | span | en `5-hour windows here are unknown` / uk `5-годинні вікна тут невідомі` |
 | no data, no-reset-moment | ○ en `No 5-hour window data` / uk `Немає даних про 5-годинні вікна` | span | en `Readings before {date} carry no reset time` / uk `Зчитування до {date} не мають часу скидання` |
 | idle | ○ en `No 5-hour window open` / uk `5-годинне вікно не відкрите` | span | — |
 
-`{at}` is `fmtReadingMoment` («at 14:12» / «о 14:12»). A source line is en `from a reading: 100% used` / uk `за зчитуванням: використано 100%`, or en `the provider refused a request` / uk `провайдер відмовив у запиті`. The panel counts percent left, so a source always says that its percent is used. A weekly hit inside the selected span comes first as en `Weekly limit hit {at}` / uk `Тижневий ліміт вичерпано {at}` with its own source lines, and the span's status follows.
+`{at}` is `fmtReadingMoment` («at 14:12» / «о 14:12»). A hit known from a reading alone adds no line, since the first one already says that the limit was used up. A provider event adds en `the provider refused a request` / uk `провайдер відмовив у запиті`. A weekly hit inside the selected span comes first as en `Weekly limit hit {at}` / uk `Тижневий ліміт вичерпано {at}`, and the span\'s status follows.
 
 Dot tone uses the chart's thresholds (`paceColor`, `BurndownPanel.tsx:26`). A hit, or 10% or less left, is danger. 30% or less left is warning. A running window is accent, an ended one muted, and no data or idle is a hollow muted ring. Each tone also has its own words, so colour never carries a state alone.
 
-- **Limit-hit mark.** A danger dot of radius 3 with a card-coloured ring lies on the curve at the moment of the hit. It has `data-burndown-hit` and `data-source="reading|provider-event|both"`, and the popover names its source.
+- **Limit-hit mark.** A danger dot of radius 3 with a card-coloured ring lies on the curve at the moment of the hit. It has `data-burndown-hit` and `data-source="reading|provider-event|both"`.
 - **No data.** A thin 45° hatch over the plot height, with `data-burndown-nodata` and `data-reason`. The curve's dotted span draws over it.
 - **Legend.** One row with only what nothing else on the panel names: even pace, the window as the variant draws it, no data and limit hit when they are drawn. The sentence names the curve and the label names the projection. A chart without windows keeps the keys for remaining and estimated.
-- **No 5-hour window reported** (`fiveHour === null`). No grid is drawn. One muted line under the readout, in the slot `sinceText` uses, reads en `This account reported no 5-hour window this week.` / uk `Цього тижня акаунт не повідомляв 5-годинного вікна.` Weekly hits still draw on the curve. Each is a selectable mark (pointer within 6 px, or the arrow keys on the plot, aria-label en `Weekly limit hits, arrow keys move` / uk `Вичерпання тижневого ліміту, стрілки перемикають`) whose one-line popover is the weekly-hit line with its source.
+- **No 5-hour window reported** (`fiveHour === null`). No grid is drawn. One muted line under the readout, in the slot `sinceText` uses, reads en `This account reported no 5-hour window this week.` / uk `Цього тижня акаунт не повідомляв 5-годинного вікна.` Weekly hits still draw on the curve. Each is a selectable mark (pointer within 6 px, or the arrow keys on the plot, aria-label en `Weekly limit hits, arrow keys move` / uk `Вичерпання тижневого ліміту, стрілки перемикають`) whose popover is the weekly-hit line.
 - **Prototype switch.** The prototype build reads `localStorage["llvProto.limitsGrid"]` (`"1"`, `"2"` or `"3"`, default `"1"`) once on mount and writes `data-proto-grid-variant` on the SVG. The publish stage keeps the chosen variant and deletes the switch.
 
 ### 5.2 Variants (they differ in the window's mark and in the run-out moment)
 
-**Variant 1: Ticks.** A 7-px hairline tick stands on the 0% edge at each window's start. The projection is a thin dashed line ending in a dot, with the date beside it. Selecting a window tints its span.
+**Variant 1: Ticks.** A 7-px hairline tick stands on the 0% edge at each window's start, just inside the frame when the window opened with the week. The projection is a thin dashed line to a ring, with the date beside it. Selecting a window tints its span.
 
-**Variant 2: Tone.** Each window is a faint neutral tint over the plot height with no outline; neighbours alternate between two strengths, so two that touch read as two. The projection is a solid line that fades towards a hollow dot, and the date stands on the time axis under it, in place of the day names it covers.
+**Variant 2: Tone.** Each window is a faint neutral tint over the plot height with no outline; neighbours alternate between two strengths, so two that touch read as two. The projection is a row of round dots that fades towards a ring, and the date stands under it in a row of its own below the days. What is left at the reset is a level, so it stands beside its point inside the plot.
 
-**Variant 3: The curve.** Nothing is added to the plot. The curve is full width inside a window and a hairline between windows, with a bead where each window starts. The projection is a bold dashed line to a larger dot with a two-line label, and it is the chart's accent. Selecting a window fills the area under its piece of the curve.
+**Variant 3: The curve.** The curve is full width inside a window and a hairline between windows and along 0%. A 5-px tick hangs under the curve where each window starts, apart from the curve and every dot (`tickSpot`); it stands over the curve only where nothing under it is free, as on the 0% edge. The projection is a bold dashed line to a larger ring with a larger date, and it is the chart's accent. Selecting a window fills the area under its piece of the curve.
 
 ## 6. Fixture for the existing driver
 
@@ -198,7 +199,7 @@ Covered states:
   - `[data-burndown-hit]` counts are 1 and 3, with the expected `data-source` values.
   - The legend has the grid keys and no overlap between key text ranges.
 - It hovers the pointer at the centre of the hit window (H: 60–55; I: 29–24) and waits for `[data-burndown-window-popover]`. It then requires:
-  - Line 1 contains the hit stem of `translate(lang, …)`, and each source is a line of its own.
+  - Line 1 contains the hit stem of `translate(lang, …)`, and a provider's refusal has a line of its own.
   - Every text range is inside the viewport and inside or beside the dialog.
   - Nothing covers the popover, and it does not overlap the readout's text ranges.
   - Contrast is at least 4.5:1.
@@ -210,7 +211,7 @@ Covered states:
 
 ### 6.3 Phone and the variants' frames
 
-The block "account burndown chart on the phone" in `src/components/mobile/issue1671Evidence.browser.test.tsx` opens each week in each variant: `claude-h` at 390, 430 and 1280 px in both languages and schemes, the other weeks at 390 and 1280 px. It fails when a mark crosses the frame, when the curve at 100% or the projection at 0% is off the plot's edge, when a lasting projection ends short of the right edge, when the label leaves the panel, touches a line or names a moment the sentence does not, when two texts meet, when the legend wraps, or when a popover hides the curve, the projection, the label or other text. A drag must move the selection. The frames are cropped to the panel: `weekly/v{1,2,3}-*.png` under `LLV_ACCOUNT_CHART_OUT`.
+The block "account burndown chart on the phone" in `src/components/mobile/issue1671Evidence.browser.test.tsx` opens each week in each variant: `claude-h` at 390, 430 and 1280 px in both languages and schemes, the other weeks at 390 and 1280 px. It fails when a mark crosses the frame, when the curve at 100% or the projection at 0% is off the plot's edge, when a lasting projection ends short of the right edge, when the projection is solid, when the label leaves the panel, comes within 4 px of a line or names a moment the sentence does not, when a day loses its name, when a tick meets a dot or the frame, when a spent week marks now with a dot, when two texts meet, when the legend wraps, or when a popover hides the curve, the projection, the label or other text. A drag must move the selection. The frames are cropped to the panel: `weekly/v{1,2,3}-*.png` under `LLV_ACCOUNT_CHART_OUT`.
 
 ## 7. Tests the implementation must add or update (behaviour, by path)
 

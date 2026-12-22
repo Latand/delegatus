@@ -113,7 +113,7 @@
  * opens once per prototype variant (`llvProto.limitsGrid` 1, 2, 3), and the
  * case requires the window, no-data and hit marks the fixture names, the grid
  * legend keys without overlap, 3:1 on the hit mark and the hatch, the popover
- * over the hit window naming the hit and its source (and, for I, the early end)
+ * over the hit window naming the hit (and, for I, the refusal and the early end)
  * inside the dialog, uncovered, clear of the readout and at 4.5:1, then focus
  * on the running window, ArrowLeft to the stretch before it and an Escape that
  * closes only the popover. Every other account draws no grid, and Account G
@@ -6366,12 +6366,9 @@ async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang:
     translate(lang, key, params).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
   must(pop.state === "hit", `${tag}: the hovered popover is «${pop.state}»`);
   must(pop.lines[0]!.includes(stem("burndown.grid.hit", { at: "\u0001" })), `${tag}: line 1 «${pop.lines[0]}» lacks the hit stem`);
-  for (const source of expected.sources) {
-    const word = translate(lang, source === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider");
-    must(pop.lines.includes(word), `${tag}: no line of ${JSON.stringify(pop.lines)} is «${word}»`);
-  }
+  must(pop.lines.includes(translate(lang, "burndown.grid.sourceProvider")) === expected.sources.includes("provider-event"), `${tag}: ${JSON.stringify(pop.lines)} does not match the sources ${JSON.stringify(expected.sources)}`);
   if (expected.earlyEnd) must(pop.lines.includes(translate(lang, "burndown.grid.endedEarly")), `${tag}: ${JSON.stringify(pop.lines)} does not say the window ended early`);
-  must(pop.lines.length <= 5, `${tag}: the popover has ${pop.lines.length} lines`);
+  must(pop.lines.length <= 4, `${tag}: the popover has ${pop.lines.length} lines`);
   if (hover.dialog) {
     const d = hover.dialog;
     for (const r of pop.rects) {

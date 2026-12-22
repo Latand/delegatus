@@ -17080,8 +17080,10 @@ describe("account burndown chart on the phone", () => {
   /* The weekly chart of a week with 5-hour windows (docs/design/limits-chart-5h-windows.md §6.3): the `backup` row's chart
      answers with one week of the grid fixture per page, in each prototype variant, on the phone's accounts screen and in the
      desktop footer, in both languages and schemes. Fails when a mark crosses the plot's frame, 100% or 0% is not the frame's
-     edge, the projection ends anywhere but at 0% or at the reset, its label leaves the panel, touches a line or names a moment
-     the sentence does not, two texts under the plot meet, or a popover hides the curve, the projection, its label or other text.
+     edge, the projection ends anywhere but at 0% or at the reset or is drawn solid, its label leaves the panel, comes within
+     4 px of a line or names a moment the sentence does not, a day of the week loses its name, a window's tick meets a dot or
+     the frame, a spent week marks now like a limit hit, two texts meet, or a popover hides the curve, the projection, its
+     label or other text.
      Frames, cropped to the panel: `<LLV_ACCOUNT_CHART_OUT>/weekly/v{1,2,3}-*.png`. */
   browserTest("the weekly chart draws the 5-hour windows and the projection in each prototype variant on desktop and phone", async () => {
     const { accountRowRoutes } = await import("@/components/accountRowFrames");
@@ -17136,7 +17138,31 @@ describe("account burndown chart on the phone", () => {
       }
       const over = (b: Box) => points.filter((p) => p.x > b.left && p.x < b.right && p.y > b.top && p.y < b.bottom).length;
       const label = dialog.querySelector<HTMLElement>("[data-burndown-forecast]");
-      const labelText = label ? [...label.querySelectorAll("span")].at(-1)!.textContent ?? "" : null;
+      const labelText = label?.textContent ?? null;
+      /* The least room between the label's letters and any stroke of the scale, the curve, the projection or a tick. */
+      const labelGap = (() => {
+        if (!label) return null;
+        const b = box(label);
+        let least = Infinity;
+        for (const mark of chart.querySelectorAll<SVGGeometryElement>("path, line, rect[data-burndown-frame], circle")) {
+          if (mark.closest("defs") || mark.hasAttribute("data-burndown-selected")) continue;
+          const style = getComputedStyle(mark);
+          const half = style.stroke === "none" ? 0 : Number.parseFloat(style.strokeWidth) / 2;
+          const length = mark.getTotalLength();
+          for (let at = 0; at <= length; at += 1) {
+            const p = mark.getPointAtLength(at);
+            const x = frame.left + p.x, y = frame.top + p.y;
+            least = Math.min(least, Math.hypot(Math.max(b.left - x, 0, x - b.right), Math.max(b.top - y, 0, y - b.bottom)) - half);
+          }
+        }
+        return least;
+      })();
+      /* Upright window ticks against every dot and the frame: the least room to each, in px. */
+      const dots = [...chart.querySelectorAll<SVGCircleElement>("circle:not([data-burndown-ring])")].map((dot) => ({ x: dot.cx.baseVal.value, y: dot.cy.baseVal.value, r: dot.r.baseVal.value + (getComputedStyle(dot).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(dot).strokeWidth) / 2) }));
+      const ticks = [...chart.querySelectorAll<SVGLineElement>("line[data-burndown-window]")].map((tick) => {
+        const x = tick.x1.baseVal.value, top = tick.y1.baseVal.value, bottom = tick.y2.baseVal.value;
+        return { side: Math.min(x, frame.right - frame.left - x) - 0.5, dot: Math.min(Infinity, ...dots.map((dot) => Math.hypot(dot.x - x, dot.y - Math.max(top, Math.min(bottom, dot.y))) - dot.r - 0.5)) };
+      });
       const end = chart.querySelector<SVGCircleElement>("[data-burndown-projection-end]")?.getBBox() ?? null;
       const projected = chart.querySelector<SVGPathElement>("[data-burndown-projected]");
       const projectedEnd = projected ? projected.getPointAtLength(projected.getTotalLength()) : null;
@@ -17152,19 +17178,24 @@ describe("account burndown chart on the phone", () => {
         noData: [...chart.querySelectorAll("[data-burndown-nodata]")].map((node) => node.getAttribute("data-reason")),
         hits: [...chart.querySelectorAll("[data-burndown-hit]")].map((node) => node.getAttribute("data-source")),
         size: { w: frame.right - frame.left, h: frame.bottom - frame.top },
+        labelGap, ticks,
+        days: [...dialog.querySelectorAll("[data-burndown-day]")].map((day) => ({ text: day.textContent ?? "", today: day.hasAttribute("data-today") })),
+        now: chart.querySelectorAll("[data-burndown-now]").length,
+        dash: projected ? getComputedStyle(projected).strokeDasharray : null,
         outside, pairs, legendRows,
         /** The top of the first stroke, at 100%: the frame's own edge. */
         firstTop: known && known.tagName === "path" ? known.getBBox().y - Number.parseFloat(getComputedStyle(known).strokeWidth) / 2 : null,
         projection: chart.querySelector("[data-burndown-projection]")?.getAttribute("data-burndown-projection") ?? null,
         projectedEnd: projectedEnd ? { x: projectedEnd.x, y: projectedEnd.y } : null,
         /** The box of the dot the projection ends in, with its stroke. */
-        end: end ? { left: end.x, right: end.x + end.width, bottom: end.y + end.height, half: chart.querySelector("[data-burndown-projection-end][stroke]") ? 0.75 : 0 } : null,
+        end: end ? { left: end.x, right: end.x + end.width, bottom: end.y + end.height, half: Number.parseFloat(getComputedStyle(chart.querySelector("[data-burndown-projection-end]")!).strokeWidth) / 2 } : null,
         label: label ? { text: labelText!, box: box(label), overCurve: label.getBoundingClientRect().bottom <= frame.bottom ? over(box(label)) : 0 } : null,
         readout: dialog.querySelector("[data-burndown-readout]")?.textContent ?? "",
         panel: box(dialog),
         inner: { w: innerWidth, h: innerHeight },
         popover: popover && bubble ? {
-          state: popover.getAttribute("data-state"), text: popover.textContent ?? "", box: box(bubble), overCurve: over(box(bubble)),
+          state: popover.getAttribute("data-state"), lines: popover.querySelectorAll("[data-line]").length,
+          rows: new Set([...popover.querySelectorAll("[data-line]")].flatMap((line) => { const range = document.createRange(); range.selectNodeContents(line.querySelector(".text-balance") ?? line); return [...range.getClientRects()].filter((r) => r.width > 10).map((r) => Math.round(r.top)); })).size, text: popover.textContent ?? "", box: box(bubble), overCurve: over(box(bubble)),
           foreign: texts.filter((item) => meet(item.box, box(bubble))).map((item) => item.text),
         } : null,
       };
@@ -17206,8 +17237,17 @@ describe("account burndown chart on the phone", () => {
         must(rest.pairs.length === 0, `texts meet: ${rest.pairs.join("; ")}`);
         must(rest.legendRows === 1, `the legend takes ${rest.legendRows} rows`);
         must(rest.firstTop !== null && Math.abs(rest.firstTop) < 0.1, `the curve at 100% starts ${rest.firstTop} px under the frame's top`);
-        if (expected.kind === "spent") must(rest.projection === null, "a spent week draws a projection");
-        else {
+        // Six whole days fit any week; its two ends are named when they are long enough, and the hour-old week's today is such an end.
+        const todays = rest.days.filter((day) => day.today).length;
+        must(rest.days.length >= 6 && (week === "hour" ? todays <= 1 : todays === 1), `the days read ${JSON.stringify(rest.days)}`);
+        must(rest.labelGap !== null && rest.labelGap >= 4, `the label stands ${rest.labelGap?.toFixed(1)} px from a line`);
+        for (const [i, tick] of rest.ticks.entries()) must(tick.side >= 2 && tick.dot >= (variant === 3 ? 1.5 : 0.3), `window ${i + 1}'s tick is ${tick.dot.toFixed(1)} px from a dot and ${tick.side.toFixed(1)} px from the frame`);
+        if (expected.kind === "spent") {
+          must(rest.projection === null, "a spent week draws a projection");
+          must(rest.now === 0, "a spent week marks now with a dot beside the one that says when it ran out");
+        } else {
+          must(rest.now === 1, "now has no dot");
+          must(rest.dash !== null && rest.dash !== "none", "the projection is a solid line");
           must(rest.projection === expected.kind, `the projection is «${rest.projection}»`);
           const { end, projectedEnd, size } = rest;
           must(end !== null && projectedEnd !== null && projectedEnd.x > end.left && projectedEnd.x < end.right && projectedEnd.y < end.bottom, `the line ends at ${JSON.stringify(projectedEnd)}, off its dot ${JSON.stringify(end)}`);
@@ -17221,7 +17261,7 @@ describe("account burndown chart on the phone", () => {
           must(expected.kind === "lasts" ? rest.readout.includes(/\d+%/u.exec(rest.label.text)![0]) : rest.readout.includes(rest.label.text), `the label «${rest.label.text}» is not in the sentence «${rest.readout}»`);
         }
         const plain = week === "claude-h";
-        if (!phone && locale === "uk" && theme === "dark") await frame(plain ? "desktop" : week === "codex-i" ? "spent" : week);
+        if (locale === "uk" && theme === "dark" && !(phone && plain)) await frame(`${phone ? "phone-" : ""}${plain ? "desktop" : week === "codex-i" ? "spent" : week}`);
         if (!phone && plain && locale === "uk" && theme === "light") await frame("light");
         if (!phone && plain && locale === "en" && theme === "light") await frame("light-en");
 
@@ -17243,6 +17283,7 @@ describe("account burndown chart on the phone", () => {
           const pop = read.popover;
           if (!pop) { must(false, `${target.name} opened no popover`); continue; }
           must(pop.text.includes(target.says), `the ${target.name} popover reads «${pop.text}»`);
+          if (target.name === "hit") must(pop.lines === 2 && pop.rows <= 3, `the hit popover takes ${pop.rows} rows for ${pop.lines} facts`);
           must(pop.overCurve === 0, `the ${target.name} popover hides ${pop.overCurve} px of the curve or its projection`);
           must(pop.foreign.length === 0, `the ${target.name} popover lies over ${JSON.stringify(pop.foreign)}`);
           must(read.outside.length === 0, `with ${target.name} selected, marks cross the frame: ${read.outside.join("; ")}`);

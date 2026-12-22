@@ -134,7 +134,7 @@ export const LIMITS_GRID_EXPECT: Record<"claude-h" | "codex-i", {
   hitWindow: { index: number; fromAgo: number; toAgo: number };
   /** Whether the hovered window ended early, so the popover says so. */
   earlyEnd: boolean;
-  /** Sources the hovered window's popover names. */
+  /** Sources of the hovered window's hit; its popover names a provider's refusal. */
   sources: LimitHitSource[];
 }> = {
   "claude-h": { windows: 10, noData: ["no-readings"], hitSources: ["reading"], hitWindow: { index: 1, fromAgo: 60, toAgo: 55 }, earlyEnd: false, sources: ["reading"] },

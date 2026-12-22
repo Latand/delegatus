@@ -484,7 +484,7 @@ test("an open popover takes the first Escape even when focus sits elsewhere in t
   expect(closed).toBe(1);
 });
 
-test("the popover is status first: a hit names its moment and sources, an early end says so", async () => {
+test("the popover is status first: a hit names its moment and a provider's refusal, an early end says so", async () => {
   payload = payloadFor("claude", "account-a", gridWeekly());
   await render({ engine: "claude" });
   await key("Home");
@@ -493,8 +493,8 @@ test("the popover is status first: a hit names its moment and sources, an early 
   expect(popover()?.state).toBe("hit");
   expect(popover()?.tone).toBe("danger");
   expect(popover()?.lines[0]).toMatch(/^5-hour limit hit .*at\u00a0\d\d:\d\d$/u);
-  expect(popover()?.lines.slice(1, 3)).toEqual(["from a reading: 100% used", "the provider refused a request"]);
-  expect(popover()?.lines).toHaveLength(4);
+  expect(popover()?.lines[1]).toBe("the provider refused a request");
+  expect(popover()?.lines).toHaveLength(3);
   await key("ArrowRight");
   await key("ArrowRight");
   expect(popover()?.state).toBe("ended");
@@ -504,6 +504,18 @@ test("the popover is status first: a hit names its moment and sources, an early 
   await key("ArrowRight");
   expect(popover()?.lines[0]).toBe("22% used");
   expect(popover()?.lines).toHaveLength(2);
+});
+
+test("a hit known from a reading alone says two things: when the limit was hit and the window's bounds", async () => {
+  const weekly = gridWeekly();
+  weekly.fiveHour!.windows[0]!.hit = { at: NOW - 26 * H, sources: ["reading"] };
+  payload = payloadFor("claude", "account-a", weekly);
+  await render({ engine: "claude" });
+  await key("Home");
+  await key("ArrowRight");
+  await key("ArrowRight");
+  expect(popover()?.state).toBe("hit");
+  expect(popover()?.lines).toEqual([expect.stringMatching(/^5-hour limit hit .*\d\d:\d\d$/u), expect.stringMatching(/\d\d:\d\d – .*\d\d:\d\d$/u)]);
 });
 
 test("a window read only part of the way adds the span its readings cover as a third line", async () => {
@@ -523,7 +535,7 @@ test("a weekly hit inside the selected stretch takes the first line and the stre
   await key("End");
   await key("ArrowLeft");
   await key("ArrowLeft");
-  expect(popover()?.lines).toEqual([expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d$/u), "from a reading: 100% used", "No readings", expect.any(String)]);
+  expect(popover()?.lines).toEqual([expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d$/u), "No readings", expect.any(String)]);
   expect(popover()?.tone).toBe("danger");
   expect(document.querySelectorAll('svg[role="img"] [data-burndown-hit]')).toHaveLength(2);
 });
@@ -543,7 +555,7 @@ test("the popover speaks Ukrainian in the Ukrainian locale", async () => {
     await key("ArrowRight");
     await key("ArrowRight");
     expect(popover()?.lines[0]).toMatch(/^5-годинний ліміт вичерпано .*о\u00a0\d\d:\d\d$/u);
-    expect(popover()?.lines.slice(1, 3)).toEqual(["за зчитуванням: використано 100%", "провайдер відмовив у запиті"]);
+    expect(popover()?.lines[1]).toBe("провайдер відмовив у запиті");
   } finally {
     setLocale(previous);
   }
@@ -674,7 +686,7 @@ test("a week whose only 5-hour knowledge is one legacy reading opens its no-rese
   expect(popover()?.lines[0]).toBe("No 5-hour window data");
 });
 
-test("a weekly-only account keeps its note, draws the weekly hit and names its source in a popover, with no 5-hour window", async () => {
+test("a weekly-only account keeps its note, draws the weekly hit and dates it in a popover, with no 5-hour window", async () => {
   const hitAt = NOW - 8 * H;
   payload = payloadFor("codex", "account-a", gridWeekly({ fiveHour: null, hits: [{ at: hitAt, sources: ["reading"] }] }));
   const host = await render();
@@ -686,7 +698,7 @@ test("a weekly-only account keeps its note, draws the weekly hit and names its s
   expect(host.querySelector('[data-burndown-key="hit"]')).not.toBeNull();
   expect(plotOf().getAttribute("aria-label")).toBe("Weekly limit hits, arrow keys move");
   await key("End");
-  expect(popover()).toEqual({ state: "weekly-hit", tone: "danger", lines: [expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d$/u), "from a reading: 100% used"] });
+  expect(popover()).toEqual({ state: "weekly-hit", tone: "danger", lines: [expect.stringMatching(/^Weekly limit hit .*\d\d:\d\d$/u)] });
   await key("Escape");
   expect(popover()).toBeNull();
   // A pointer on the dot opens the same popover; away from it, nothing.
@@ -741,11 +753,17 @@ for (const variant of ["1", "2", "3"]) {
     expect(to!.x).toBeCloseTo(size("cx"), 1);
     expect(to!.y).toBeCloseTo(size("cy"), 1);
     expect(size("cy") + size("r") + size("stroke-width") / 2).toBe(PLOT.height);
-    const text = [...forecast(host)!.querySelectorAll("span")].at(-1)!.textContent!;
+    // Never one solid stroke: that is what the measured curve looks like.
+    expect(host.querySelector("[data-burndown-projected]")!.getAttribute("stroke-dasharray")).toMatch(/^\d+ \d+$/u);
+    const text = forecast(host)!.textContent!;
     const at = new Date((NOW + 2 * 86_400) * 1000);
     expect(text).toBe(`${at.toLocaleDateString("en-US", { day: "numeric", month: "short" })} ${at.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })}`.replace(/ /gu, "\u00a0"));
     expect(readout(host)).toContain(`at this rate, 0% by ${text}`);
-    expect(forecast(host)!.closest("[data-burndown-plot]")).not.toBeNull();
+    // Variant 2's date has a row of its own under the days, and takes the place of none.
+    expect(forecast(host)!.closest("[data-burndown-plot]") === null).toBe(variant === "2");
+    const days = [...host.querySelectorAll("[data-burndown-day]")];
+    expect(days.length).toBeGreaterThanOrEqual(6);
+    expect(days.filter((day) => day.hasAttribute("data-today"))).toHaveLength(1);
   });
 
   test(`variant ${variant}: a pace that lasts ends on the right edge with what is left, and claims no run-out`, async () => {
@@ -760,6 +778,7 @@ for (const variant of ["1", "2", "3"]) {
     expect(size("cx") + size("r") + size("stroke-width") / 2).toBe(PLOT.width);
     expect(to!.y).toBeCloseTo(PLOT.height * 0.49, 1);
     expect(forecast(host)!.textContent).toBe("51% left at reset");
+    expect(forecast(host)!.closest("[data-burndown-plot]")).not.toBeNull();
     expect(readout(host)).toContain("at this rate it lasts to the reset with 51% left");
     expect(readout(host)).not.toContain("0% by");
   });
@@ -774,6 +793,13 @@ for (const variant of ["1", "2", "3"]) {
     const curve = [...host.querySelectorAll("[data-burndown-known]")].at(-1)!;
     expect(points(curve).at(-1)!.y).toBe(PLOT.height - Number(curve.getAttribute("stroke-width")) / 2);
     expect(forecast(host)!.textContent).toMatch(/^ran out .+\d\d:\d\d$/u);
+    // One red dot at the week's end, on the moment it ran out, and none on now.
+    expect(host.querySelectorAll('svg[role="img"] [data-hit-kind="weekly"]')).toHaveLength(1);
+    expect(host.querySelector("[data-burndown-now]")).toBeNull();
+    // The running window has nothing to spend, so variant 3 thickens no stretch of the edge for it.
+    const thick = [...host.querySelectorAll("[data-burndown-piece]")].map((piece) => points(piece).filter((point) => point.y > PLOT.height - 2).length);
+    expect(thick.every((onEdge) => onEdge <= 1)).toBe(true);
+    expect(thick.length > 0).toBe(variant === "3");
     expect(readout(host)).toBe(`0% left· ${forecast(host)!.textContent}`);
   });
 
@@ -830,19 +856,52 @@ test("a stale reading draws no projection and no label", async () => {
   expect(forecast(host)).toBeNull();
 });
 
-test("the variants mark a window in their own way: a tick, a tint, or the curve itself with a bead at its start", async () => {
+test("now is not red on a nearly spent week, where red marks a limit hit", async () => {
+  payload = payloadFor("claude", "account-a", pacedWeek(6));
+  const host = await render({ engine: "claude" });
+  const now = host.querySelector("[data-burndown-now]")!;
+  expect(host.querySelector("[data-burndown-known]")!.getAttribute("stroke")).toBe("var(--color-danger)");
+  expect(now.getAttribute("fill")).toBe("var(--color-primary)");
+  expect(host.querySelector("[data-burndown-projection-end]")!.getAttribute("fill")).toBe("var(--surface-card)");
+});
+
+for (const variant of ["1", "3"]) {
+  test(`variant ${variant}: the tick of a window that has just opened with the week stands whole beside the frame and off every dot`, async () => {
+    localStorage.setItem("llvProto.limitsGrid", variant);
+    const start = NOW - H;
+    payload = payloadFor("claude", "account-a", {
+      windowStart: start, resetsAt: start + 7 * 86_400, windowSeconds: 7 * 86_400,
+      samples: Array.from({ length: 7 }, (_, i) => ({ t: start + i * 600, remaining: 100 - i / 2 })),
+      fiveHour: { windowSeconds: 5 * H, windows: [{ start: start + 300, end: start + 300 + 5 * H, endedAt: start + 300 + 5 * H, usedPercent: 22, firstReadingAt: start + 420, lastReadingAt: NOW - 60, readings: 9, hit: null }], noData: [] },
+      hits: [],
+    });
+    const host = await render({ engine: "claude" });
+    const tick = host.querySelector('svg[role="img"] [data-burndown-window]')!;
+    const at = (name: string) => Number(tick.getAttribute(name));
+    expect(at("x1")).toBeGreaterThanOrEqual(3);
+    expect(at("y2") - at("y1")).toBeGreaterThanOrEqual(5);
+    expect(at("y1")).toBeGreaterThan(0);
+    expect(at("y2")).toBeLessThanOrEqual(PLOT.height);
+    for (const dot of host.querySelectorAll('svg[role="img"] circle')) {
+      const [cx, cy, r] = ["cx", "cy", "r"].map((name) => Number(dot.getAttribute(name))) as [number, number, number];
+      expect(Math.hypot(cx - at("x1"), cy - Math.max(at("y1"), Math.min(at("y2"), cy)))).toBeGreaterThan(r + 1);
+    }
+  });
+}
+
+test("the variants mark a window in their own way: a tick on the edge, a tint, or a tick beside a thickened curve", async () => {
   const shapes: Record<string, string[]> = {};
   for (const variant of ["1", "2", "3"]) {
     localStorage.setItem("llvProto.limitsGrid", variant);
-    payload = payloadFor("claude", "account-a", gridWeekly());
+    payload = payloadFor("claude", "account-a", pacedWeek(40));
     const host = await render({ engine: "claude" });
     shapes[variant] = [...new Set([...host.querySelectorAll('svg[role="img"] [data-burndown-window]')].map((node) => node.tagName.toLowerCase()))];
-    expect(host.querySelectorAll('svg[role="img"] [data-burndown-bead]')).toHaveLength(variant === "3" ? 4 : 0);
+    expect(host.querySelectorAll('svg[role="img"] [data-burndown-piece]')).toHaveLength(variant === "3" ? 4 : 0);
     await act(async () => { root?.unmount(); });
     root = null;
     document.body.replaceChildren();
   }
-  expect(shapes).toEqual({ 1: ["line"], 2: ["rect"], 3: ["g"] });
+  expect(shapes).toEqual({ 1: ["line"], 2: ["rect"], 3: ["line"] });
 });
 
 /* A plot 400 × 200 with a curve falling from its top left to (200, 118), as a week at 40% left after three days. */
