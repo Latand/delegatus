@@ -55,6 +55,18 @@ export function keyboardInset(layoutHeight: number, visual: VisualViewportSize |
   return Math.max(0, layoutHeight - visibleViewportHeight(layoutHeight, visual));
 }
 
+/** How far a browser with the on-screen keyboard up has panned the visible area
+    down the layout viewport, in px. Safari pans to reach the caret and keeps
+    the pan when the keyboard then changes height or the pictures sheet closes,
+    so a column that ends at the visible height ends that much above the
+    keyboard, with its first row out of sight. Never more than the keyboard's
+    overlap, which is all the room there is to pan through, and zero under a
+    pinch zoom, whose pan is the operator's own. */
+export function keyboardPan(layoutHeight: number, visual: (VisualViewportSize & { offsetTop?: number }) | null | undefined): number {
+  if (!visual || Math.abs(visual.scale - 1) > 0.01) return 0;
+  return Math.min(keyboardInset(layoutHeight, visual), Math.max(0, Math.round(visual.offsetTop ?? 0)));
+}
+
 /* The composer surfaces' shared grow cap (~6 rows): the fixed desktop ceiling,
    and the phone ceiling's grow floor while the visible viewport has room for
    it alongside the chrome below. */
@@ -187,6 +199,19 @@ export function cardComposerBudget(boxHeight: number, rows = 0, floorShare = TRA
   const others = Math.max(0, rows);
   const share = Math.floor(boxHeight * (1 - floorShare)) - others;
   return Math.max(Math.min(COMPOSER_REST_PX, boxHeight - others), share);
+}
+
+/** The same with the on-screen keyboard up, where the transcript keeps the
+    smaller floor. `band` is the blank room the voice companion's head keeps at
+    the end of the feed, one of the `rows`: it is part of the conversation the
+    floor is for. Taken off the composer's share as well, its 76 px left an
+    iPhone's field its one-row floor, a line and a half of a long draft
+    (2026-12-13). The box still holds everything there is: `strip`, the staged
+    pictures' row the form grows by, stays inside it. */
+export function keyboardComposerBudget(boxHeight: number, rows = 0, band = 0, strip = 0): number {
+  const share = cardComposerBudget(boxHeight, rows, KEYBOARD_TRANSCRIPT_FLOOR_SHARE);
+  if (!(band > 0)) return share;
+  return Math.max(share, Math.min(cardComposerBudget(boxHeight, rows - band, KEYBOARD_TRANSCRIPT_FLOOR_SHARE), boxHeight - rows - strip));
 }
 
 /* THE ORCHESTRATOR SEAT'S OWN BUDGET (#1734). The seat on top of the board is a

@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useImageAttachments } from "@/components/imageAttachments";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
+import { scrolledByHand } from "@/hooks/useAutosizePinned";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { cardComposerCeiling, keyboardInset, MOBILE_STAGED_STRIP_PX, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { cardComposerCeiling, caretAtEnd, keyboardInset, keyboardPan, MOBILE_STAGED_STRIP_PX, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import { draftFromLiveField } from "@/lib/composerLiveOverlay";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
@@ -40,17 +41,61 @@ function useLayoutViewportHeight(active: boolean): number {
   return useSyncExternalStore(active ? subscribeViewport : noViewportSubscription, () => window.innerHeight, () => 800);
 }
 
+/* The visible area can also move without changing size: Safari pans it to reach
+   the caret, and tells the visual viewport's `scroll`. */
+function subscribeVisibleArea(onChange: () => void) {
+  const stop = subscribeViewport(onChange);
+  const visual = window.visualViewport;
+  visual?.addEventListener("scroll", onChange);
+  return () => {
+    stop();
+    visual?.removeEventListener("scroll", onChange);
+  };
+}
+
 /**
  * The on-screen keyboard's overlap with the layout viewport (#983): how much of
- * a full-height (100dvh) surface the keyboard covers when the browser refuses
- * to shrink the layout viewport (iOS Safari). The mobile focus root pads this
+ * a full-height (100dvh) surface's bottom the keyboard covers when the browser
+ * refuses to shrink the layout viewport (iOS Safari), less what the browser
+ * has panned into view (`useKeyboardPan`). The mobile focus root pads this
  * away so the composer's controls stay above the keyboard and the browser
  * never scrolls the window to reach the focused field. Zero whenever the two
  * viewports agree — keyboard closed, resizes-content honored, no
  * visualViewport, desktop — so every other layout is byte-identical.
  */
 export function useKeyboardInset(): number {
-  return useSyncExternalStore(subscribeViewport, () => keyboardInset(window.innerHeight, window.visualViewport), () => 0);
+  return useSyncExternalStore(subscribeVisibleArea, () => keyboardInset(window.innerHeight, window.visualViewport) - keyboardPan(window.innerHeight, window.visualViewport), () => 0);
+}
+
+/** How much of a full-height surface's top the browser has panned out of sight
+    with the keyboard up. A surface pads it beside `useKeyboardInset`, and what
+    it holds is then exactly the visible area, wherever that was left. */
+export function useKeyboardPan(): number {
+  return useSyncExternalStore(subscribeVisibleArea, () => keyboardPan(window.innerHeight, window.visualViewport), () => 0);
+}
+
+/**
+ * Keeps the page itself at its top. A full-height phone surface is the whole
+ * page, so a page scroll is only ever the browser's, left behind by its reach
+ * for the focused field, and shows as an empty band above the keyboard. A pan
+ * that outlives the keyboard is the same thing and is asked back once; with
+ * the keyboard up Safari may need the pan, so the surface pads it.
+ */
+export function usePageAtTop(): void {
+  useEffect(() => {
+    const settle = () => {
+      const visual = window.visualViewport;
+      if (visual && Math.abs(visual.scale - 1) > 0.01) return;
+      const leftOver = keyboardInset(window.innerHeight, visual) === 0 && (visual?.offsetTop ?? 0) >= 1;
+      if (window.scrollY > 0 || leftOver) window.scrollTo(0, 0);
+    };
+    const stop = subscribeVisibleArea(settle);
+    window.addEventListener("scroll", settle);
+    return () => {
+      stop();
+      window.removeEventListener("scroll", settle);
+    };
+  }, []);
 }
 
 export interface ComposerStatus {
@@ -285,13 +330,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     return wholeLineCeiling(ceiling, parseFloat(style.lineHeight), chrome);
   }, [isMobile, field, ceiling]);
 
-  const insertSpoken = (spoken: string) => {
+  /* `live` is a segment of a dictation still under way: it lands while the
+     operator may be reading back, so a field they scrolled by hand stays. */
+  const insertSpoken = (spoken: string, live = false) => {
     /* An operator editing inside the typed draft while dictation continues
        keeps the caret there; the words are appended after it. */
     const field = inputRef.current;
     const editing = field && field.ownerDocument.activeElement === field
       && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
-      ? [field.selectionStart, field.selectionEnd] as const : null;
+      ? [field.selectionStart, field.selectionEnd, field.selectionDirection] as const : null;
+    const reading = live && field && scrolledByHand(field) ? field.scrollTop : null;
     setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
@@ -308,13 +356,15 @@ export function useComposer({ initialText, persistText, submit, disabled = false
       const el = inputRef.current;
       if (!el) return;
       if (editing && el === field && el.ownerDocument.activeElement === el) {
-        el.setSelectionRange(editing[0], editing[1]);
+        /* Only a caret the new text pushed to the end is brought back: one the
+           operator has moved since is theirs. */
+        if (caretAtEnd(el.selectionStart, el.selectionEnd, el.value.length)) el.setSelectionRange(...editing);
         return;
       }
       el.focus({ preventScroll: true });
       const end = el.value.length;
       el.setSelectionRange(end, end);
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = reading !== null && el === field && scrolledByHand(el) ? reading : el.scrollHeight;
     });
   };
   /* onUnclaimedText catches the cap auto-stop, whose transcript no stop()
@@ -331,8 +381,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   };
   const dictation = useDictation({
     onError: (message) => setStatus({ kind: "err", text: message }),
-    onUnclaimedText: insertSpoken,
-    onLiveCommit: insertSpoken,
+    onUnclaimedText: (text) => insertSpoken(text),
+    onLiveCommit: (text) => insertSpoken(text, true),
     onRecoveredText: replaceSpoken,
     scope: dictationScope,
   });
@@ -348,7 +398,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      pins to the bottom on every update so the latest spoken words stay visible;
      while typing it pins only when the caret is at the end. */
   const autosize = useMemo(
-    () => ({ active: viewActive, field, maxPx, pinned: Boolean(dictation.liveText) }),
+    () => ({ active: viewActive, field, maxPx, pinned: Boolean(dictation.liveText), liveTail: dictation.liveText.length }),
     [viewActive, field, maxPx, dictation.liveText],
   );
 

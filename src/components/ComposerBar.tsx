@@ -6,7 +6,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 import { ChevronDown, Loader2, Mic, Play, Square, X } from "@/components/icons";
 import type { LucideIcon } from "lucide-react";
-import { useAutosizePinned } from "@/hooks/useAutosizePinned";
+import { scrolledByHand, useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
 import { composeLiveField } from "@/lib/composerLiveOverlay";
@@ -63,9 +63,12 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
     // draft in front of them: a caret inside the text both values share stays put.
     const keep = live && el.ownerDocument.activeElement === el
       && Math.max(el.selectionStart, el.selectionEnd) <= sharedPrefix(el.value, value)
-      ? [el.selectionStart, el.selectionEnd] as const : null;
+      ? [el.selectionStart, el.selectionEnd, el.selectionDirection] as const : null;
+    // Writing the value may scroll the field; a place read back by hand stays.
+    const top = live && scrolledByHand(el) ? el.scrollTop : null;
     el.value = value;
-    if (keep) el.setSelectionRange(keep[0], keep[1]);
+    if (keep) el.setSelectionRange(...keep);
+    if (top !== null) el.scrollTop = top;
   }, [value, dictation.liveText, autosize.field]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
