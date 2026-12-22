@@ -595,7 +595,6 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
     baseRef: pipeline.baseRef ?? "",
     lastPassedCommit: pipeline.lastPassedCommit ?? "",
     publishedCommit: pipeline.publishedCommit ?? null,
-    ...(pipeline.pullRequestFrames ? { pullRequestFrames: { ...pipeline.pullRequestFrames } } : {}),
     pausedState: pipeline.pausedState ?? null,
     stateDetail: pipeline.stateDetail ?? null,
     srcPath: pipeline.srcPath ?? null,
@@ -1483,7 +1482,7 @@ function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
   const taskLinks = loadTasksByIds(new Set(pipeline.taskIds)).flatMap(task => task.workLinks ?? []);
   if (issueDeliveryHoldsArchive(pipeline, nowMs, taskLinks)) return false;
   // The receipt sweep reads the hot collection, even after closure or hiding.
-  if (pipeline.merge?.effectUncertain || pipeline.pullRequestFrames) return false;
+  if (pipeline.merge?.effectUncertain) return false;
   if (!pipelineActivitySettled(pipeline)) return false;
   if (pipeline.unconfirmedHosts?.length) return false;
   if (["completed", "closed"].includes(pipeline.state) && !pipeline.closeTeardown && !pipeline.terminalReap?.settledAt

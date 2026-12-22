@@ -13,8 +13,8 @@ import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 import { pipelinePublicationTextSafe } from "./git";
-import { finalVisualPass, FIX_FIXTURES, ownsScreenshotSection, prepareFrames, removeFrameRef, screenshotBody } from "./pullRequestFrames";
-import { findPipelineRecord, loadPipelinesForList, pipelineArtifactsDir } from "./store";
+import { withoutFrameSection } from "./pullRequestFrames";
+import { pipelineArtifactsDir } from "./store";
 import { settledPublicationForHead } from "./publicationEvidence";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -25,19 +25,13 @@ function isFinalBudgetFix(attempt: PipelineStageAttempt): boolean {
   return attempt.activatedBy?.edge === "fail" && attempt.activatedBy.budgetSpent === true;
 }
 
-// Discover visual work in the existing recheck scan. A head lookup alone
-// needs neither a stage graph nor a second traversal of the attempt history.
-function publicationReview(pipeline: Pipeline, head: string) {
-  let recheck: PipelineStageAttempt | undefined;
-  let visualCandidate = false;
-  for (const run of pipeline.runs) for (const a of run.attempts) {
-    if (a.historical) continue;
-    if (a.verdict?.status === "pass" && (a.verdict.frames || a.effectiveRole.roleId === "visual-critic")) visualCandidate = true;
-    if (a.activatedBy?.budgetRecheck && (a.reviewHeadSha ?? a.reviewedHead ?? a.report?.provenance.head) === head
-      && a.completedAt && a.verdict && !a.verdict.blocked && ["passed", "failed", "needs_decision"].includes(a.state)
-      && (!recheck || a.completedAt.localeCompare(recheck.completedAt!) > 0)) recheck = a;
-  }
-  return { recheck, visualCandidate };
+function terminalRecheck(pipeline: Pipeline, head: string): PipelineStageAttempt | undefined {
+  return pipeline.runs.flatMap(run => run.attempts)
+    .filter(a => !a.historical && a.activatedBy?.budgetRecheck
+      && (a.reviewHeadSha ?? a.reviewedHead ?? a.report?.provenance.head) === head
+      && a.completedAt && a.verdict && !a.verdict.blocked
+      && ["passed", "failed", "needs_decision"].includes(a.state))
+    .sort((a, b) => b.completedAt!.localeCompare(a.completedAt!))[0];
 }
 
 function recheckResult(attempt: PipelineStageAttempt): string {
@@ -193,7 +187,7 @@ async function inspectRepositoryText(part: "title" | "body", file: string, gate:
 const HEAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 14_000];
 const HEAD_RETRY_BUDGET_MS = 30_000;
 type HeadRetryTiming = { now(): number; sleep(ms: number): Promise<void> };
-export type StagePullRequestRecovery = { allowTerminalRefresh?: boolean; observedFrameHead?: string; authorize?: () => boolean };
+export type StagePullRequestRecovery = { allowTerminalRefresh?: boolean; authorize?: () => boolean };
 
 /** Called under the settlement's lane lock and cancellation fence, outside
  * the state mutation lease. Discovery recovers a create whose reply was lost. */
@@ -202,8 +196,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   const delivery = pipeline.delivery;
   const pendingRefresh = delivery && delivery.pendingPullRequestRefresh?.epoch === delivery.epoch
     && delivery.pendingPullRequestRefresh.sha === acceptedHead ? delivery.pendingPullRequestRefresh : undefined;
-  const observed = recovery.observedFrameHead;
-  const terminalRefresh = recovery.allowTerminalRefresh === true && Boolean(pendingRefresh || observed)
+  const terminalRefresh = recovery.allowTerminalRefresh === true && Boolean(pendingRefresh)
     && (pipeline.state === "completed" || pipeline.state === "needs_decision");
   const releasedCompletedRefresh = terminalRefresh && pipeline.state === "completed"
     && !delivery?.active && delivery?.publish === "disabled";
@@ -214,8 +207,6 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
      the delivery remote pushes to. */
   const pushName = githubRepositoryOfRemote(delivery.target.remote);
   const prName = deliveryPullRequestRepository(delivery.target);
-  if (!pushName && (pipeline.stages.some(stage => stage.effectiveRole.roleId === "visual-critic")
-    || pipeline.runs.some(run => run.attempts.some(a => a.verdict?.frames)))) return { ok: true };
   if (!prName || !pushName) return { ok: false, error: "the delivery remote has no supported pull request service" };
   // Preview admits recorded repository renames; settlement uses the same view.
   const canonical = canonicalRepository();
@@ -224,20 +215,11 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   const crossRepository = repository !== pushRepository;
   if (crossRepository && delivery.target.pr === undefined) return { ok: false, error: "a fork delivery names no pull request; the lane cannot open one in the fork" };
   const branch = delivery.target.branch.replace(/^refs\/heads\//, "");
-  const { recheck, visualCandidate } = publicationReview(pipeline, acceptedHead);
-  const budgetRefresh = !observed && pendingRefresh?.kind !== "review-pass"
+  const recheck = terminalRecheck(pipeline, acceptedHead);
+  const budgetRefresh = pendingRefresh?.kind !== "review-pass"
     && (isFinalBudgetFix(attempt) || Boolean(recheck) || Boolean(pendingRefresh));
-  const reviewRefresh = !observed && (pendingRefresh?.kind === "review-pass" || (!budgetRefresh && passedReviewOfHead(pipeline, attempt, acceptedHead)));
-  let visual: ReturnType<typeof finalVisualPass>;
-  // Deferred result edits own only the result block. The independent
-  // screenshot poll handles head changes against its own receipt.
-  if (observed || (visualCandidate && !terminalRefresh)) {
-    try { visual = finalVisualPass(pipeline, attempt); }
-    catch { return { ok: false, error: FIX_FIXTURES }; }
-  }
-  if (observed && (!visual || !pipeline.pullRequestFrames || !recovery.authorize
-    || delivery.target.pr !== pipeline.pullRequestFrames.number || !/^[a-f0-9]{40}$/.test(observed))) return { ok: false, error: "No verified screenshot delivery" };
-  const refresh = budgetRefresh || reviewRefresh || !!visual;
+  const reviewRefresh = pendingRefresh?.kind === "review-pass" || (!budgetRefresh && passedReviewOfHead(pipeline, attempt, acceptedHead));
+  const refresh = budgetRefresh || reviewRefresh;
   // Summary/output are internal reports. Deferred refreshes also derive the
   // public result from the durable producer, including records from old controllers.
   const publicResult = (producer = stagePullRequestProducer(pipeline, attempt)) =>
@@ -309,7 +291,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       !Number.isSafeInteger(pr?.number) || pr.number < 1 || (linked !== undefined && pr.number !== linked) ? "number" : null,
       pr?.state !== "OPEN" ? `state (expected OPEN, received ${["CLOSED", "MERGED"].includes(pr?.state) ? pr.state : "unknown"})` : null,
       pr?.headRefName !== branch ? "headRefName" : null,
-      pr?.headRefOid !== (observed ?? acceptedHead) ? "headRefOid" : null,
+      pr?.headRefOid !== acceptedHead ? "headRefOid" : null,
       pr?.isCrossRepository !== crossRepository ? `isCrossRepository (expected ${crossRepository ? "the fork" : "same repository"})` : null,
       crossRepository && canonical(`${pr?.headRepositoryOwner?.login}/${pr?.headRepository?.name}`.toLowerCase()).toLowerCase() !== pushRepository
         ? "headRepository (expected the delivery remote's repository)" : null,
@@ -324,11 +306,11 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   };
   const find = async (): Promise<Found> => {
     let found = await readOnce(30_000);
-    if (observed || found.ok || !found.retryHead || !justPublished) return found;
+    if (found.ok || !found.retryHead || !justPublished) return found;
     // A stale PR head can remain unchanged across every retry. If the exact
     // published branch and its ancestry already prove the delivery, hand the
     // result to the Git-evidence path without spending the retry budget.
-    if (!visual && found.staleHead) {
+    if (found.staleHead) {
       const proven = await gitProvesPublication(found.staleHead);
       if (proven || !ownsPublication()) return found;
     }
@@ -353,8 +335,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   };
   const findWithGitEvidence = async (verifiedNumber?: number): Promise<Found> => {
     const found = await find();
-    // Git cannot prove the screenshots or their head label reached the PR.
-    if (observed || visual || found.ok) return found;
+    if (found.ok) return found;
     if (!ownsPublication()) return found;
     let staleHeadIsAncestor = false;
     const refusalMatches = () => {
@@ -435,10 +416,9 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     let number = found.number;
     if (number !== null && attempt.pullRequestInspection) attempt.error = attempt.pullRequestInspection.detail;
     const incomplete = refresh && number !== null && (found.body === undefined || found.title === undefined);
-    if ((visual || pendingRefresh) && incomplete) return { ok: false, error: "the deferred pull request body refresh needs a complete PR body and title read" };
-    if (observed && (number === null || !ownsScreenshotSection(found.body!, pipeline.pullRequestFrames!))) return { ok: true };
+    if (pendingRefresh && incomplete) return { ok: false, error: "the deferred pull request body refresh needs a complete PR body and title read" };
     const reviewBody = reviewRefresh && found.body !== undefined ? replaceStaleReviewResult(found.body, acceptedHead) : undefined;
-    const writeRefresh = budgetRefresh || reviewBody !== undefined || (!!visual && number !== null);
+    const writeRefresh = budgetRefresh || reviewBody !== undefined;
     if (number === null || writeRefresh) {
       const producer = stagePullRequestProducer(pipeline, attempt);
       const rawSummary = producer.report?.summary?.trim() || producer.output?.trim() || "";
@@ -454,33 +434,23 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         .map(a => a.report?.summary?.trim() || a.output?.trim() || "");
       if (pendingRefresh) legacyReports.push(pendingRefresh.summary);
       // Older publication code could normalize the report before writing it.
-      const initialBody = reviewBody ?? (budgetRefresh ? replaceLatestResult(found.body ?? "", update,
-        legacyReports.flatMap(report => [report, publicationSummary(report)])) : number !== null && visual ? found.body! : publicationSummary(summary));
-      if (visual) await fs.mkdir(pipelineArtifactsDir(pipeline.id), { recursive: true, mode: 0o700 });
+      const body = reviewBody ?? (budgetRefresh ? replaceLatestResult(found.body ?? "", update,
+        legacyReports.flatMap(report => [report, publicationSummary(report)])) : publicationSummary(summary));
+      const alreadyUpdated = writeRefresh && number !== null && found.body === body;
+      const title = found.title ?? publicationTitle(pipeline.task, summary, pipeline.prTitle);
+      const hints = [...publicationLanguageHints("title", title), ...publicationLanguageHints("body", body),
+        ...publicationLanguageHints("body", rawSummary), ...publicationLanguageHints("body", summary)];
+      if (hints.length) attempt.publicationLanguageHints = { at: attempt.publicationLanguageHints?.at ?? new Date().toISOString(),
+        hints: [...new Map(hints.map(hint => [`${hint.part}:${hint.line}`, hint])).values()] };
+      for (const [part, value] of [["title", title], ["body", body]] as const) {
+        const inspected = await inspectPullRequestText(part, value);
+        if (!inspected.ok) return inspected;
+      }
+      // Keep every original combined check: a match can span both parts.
+      const combined = await inspectPullRequestText("title/body", `${title}\n${body}`);
+      if (!combined.ok) return combined;
       const directory = await fs.mkdtemp(path.join(pipelineArtifactsDir(pipeline.id), "pull-request-"));
       try {
-        let body = initialBody;
-        let prepared: Awaited<ReturnType<typeof prepareFrames>> | undefined;
-        if (visual && number !== null) {
-          try {
-            prepared = await prepareFrames(pipeline, visual, pushRepository, repository, number, directory, exec, ownsPublication);
-            if (observed && prepared.receipt !== pipeline.pullRequestFrames) return { ok: false, error: "The screenshot set changed" };
-            body = screenshotBody(body, visual.frames, prepared.receipt, observed ?? acceptedHead);
-          } catch { return { ok: false, error: "Could not prepare the verified screenshot set. Check the evidence, markers and delivery. " + FIX_FIXTURES }; }
-        }
-        const alreadyUpdated = writeRefresh && number !== null && found.body === body;
-        const title = found.title ?? publicationTitle(pipeline.task, summary, pipeline.prTitle);
-        const hints = [...publicationLanguageHints("title", title), ...publicationLanguageHints("body", body),
-          ...publicationLanguageHints("body", rawSummary), ...publicationLanguageHints("body", summary)];
-        if (hints.length) attempt.publicationLanguageHints = { at: attempt.publicationLanguageHints?.at ?? new Date().toISOString(),
-          hints: [...new Map(hints.map(hint => [`${hint.part}:${hint.line}`, hint])).values()] };
-        for (const [part, value] of [["title", title], ["body", body]] as const) {
-          const inspected = await inspectPullRequestText(part, value);
-          if (!inspected.ok) return inspected;
-        }
-        // Keep every original combined check: a match can span both parts.
-        const combined = await inspectPullRequestText("title/body", `${title}\n${body}`);
-        if (!combined.ok) return combined;
         const bodyFile = path.join(directory, "body.md");
         const titleFile = path.join(directory, "title.txt");
         await fs.writeFile(bodyFile, body, { mode: 0o600 });
@@ -500,7 +470,6 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
             }
           }
         }
-        if (inspection && visual) return inspection;
         if (inspection) {
           // Check both parts before falling back: an inspection failure in
           // one part cannot conceal a content finding in the other.
@@ -533,27 +502,12 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
           delete attempt.pullRequestInspection;
           return { ok: true };
         }
-        if (prepared) {
-          const unchanged = async () => {
-            // A changed head invalidates this snapshot immediately. Do not
-            // restart the publication retry clock for a screenshot fence.
-            const row = await readOnce(30_000);
-            return row.ok && row.number === number && row.body === found.body && row.title === title && ownsPublication();
-          };
-          if (!await unchanged()) return { ok: false, error: "The PR changed during screenshot inspection" };
-          try { await prepared.publish(); }
-          catch { return { ok: false, error: "The screenshot ref could not be verified. Check ownership and retry publication." }; }
-          if (!alreadyUpdated && !await unchanged()) return { ok: false, error: "The PR changed during screenshot publication" };
-        }
         if ((incomplete && !pendingRefresh) || alreadyUpdated) {
           delivery.target.pr = number!;
           if (incomplete) attempt.error = `pull request publication privacy gate inspection-error: existing PR inputs ${JSON.stringify({
             body: typeof found.body === "string" ? "available" : "missing", title: typeof found.title === "string" ? "available" : "missing" })}`;
           delete attempt.pullRequestInspection;
-          if (alreadyUpdated) {
-            if (prepared) prepared.receipt.displayedHead = observed ?? acceptedHead;
-            delete delivery.pendingPullRequestRefresh;
-          }
+          if (alreadyUpdated) delete delivery.pendingPullRequestRefresh;
           return { ok: true };
         }
         const creating = number === null;
@@ -581,17 +535,8 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         number = recovered.number;
         if (number === null) return { ok: false, error: written.code === 0
           ? "the forge answered without a linked delivery pull request" : "the delivery pull request could not be opened" };
-        // A new PR gets its number from the verified read. Re-enter once
-        // with that exact link so the side ref and body use the same path.
-        if (creating && visual) {
-          if (!ownsPublication()) return { ok: false, error: "Screenshot publication lost its owner" };
-          delivery.target.pr = number;
-          return await ensureStagePullRequest(pipeline, attempt, exec, acceptedHead, timing, recovery);
-        }
-        if (prepared && !ownsPublication()) return { ok: false, error: "Screenshot publication lost its owner" };
-        if (writeRefresh && recovered.body !== body)
+        if (writeRefresh && withoutFrameSection(recovered.body) !== withoutFrameSection(body))
           return { ok: false, error: "the delivery pull request body refresh could not be verified; the stage cannot pass without it" };
-        if (prepared) prepared.receipt.displayedHead = observed ?? acceptedHead;
       } finally { await fs.rm(directory, { recursive: true, force: true }); }
     }
     delivery.target.pr = number;
@@ -602,59 +547,4 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   } catch { return { ok: false, error: refresh
     ? "the delivery pull request body refresh could not be verified; the stage cannot pass without it"
     : "the delivery pull request could not be verified; the stage cannot pass without it" }; }
-}
-
-/** Delivery release and worktree removal can precede a manual merge. Poll a
- * bounded batch independently of merge policy, including closed lanes. */
-export async function sweepPullRequestFrames(rows: readonly Pipeline[],
-  ports: Pick<import("@/lib/forge/autoMerge").AutoMergePorts, "exec" | "run" | "loadPipelines" | "mutate" | "log">, now: number) {
-  const exec = ports.exec;
-  if (!exec) return;
-  const due = rows.filter(row => row.pullRequestFrames && Date.parse(row.pullRequestFrames.nextCheckAt ?? row.createdAt) <= now)
-    .sort((a, b) => (a.pullRequestFrames!.nextCheckAt ?? "").localeCompare(b.pullRequestFrames!.nextCheckAt ?? "")).slice(0, 4);
-  for (const row of due) {
-    const receipt = row.pullRequestFrames!;
-    let editingBody = false;
-    const matches = (live?: Pipeline) => live?.pullRequestFrames?.commit === receipt.commit
-      && live.pullRequestFrames.displayedHead === receipt.displayedHead && live.delivery?.epoch === row.delivery?.epoch
-      && live.state === row.state && live.lastPassedCommit === row.lastPassedCommit
-      && (!editingBody || !live.delivery?.pendingPullRequestRefresh)
-      && live.delivery?.ownerId === row.delivery?.ownerId && live.delivery?.active === row.delivery?.active
-      && live.delivery?.target.remote === row.delivery?.target.remote && live.delivery?.target.pr === row.delivery?.target.pr
-      && live.pullRequestFrames.number === receipt.number && live.pullRequestFrames.prRepository === receipt.prRepository
-      && live.pullRequestFrames.repository === receipt.repository && live.pullRequestFrames.nextCheckAt === receipt.nextCheckAt;
-    const authorize = () => matches(ports.loadPipelines === loadPipelinesForList
-      ? findPipelineRecord(row.id) ?? undefined : ports.loadPipelines().find(p => p.id === row.id));
-    let removed = false;
-    let displayedHead = receipt.displayedHead;
-    try {
-      const view = JSON.parse(await ports.run(["pr", "view", String(receipt.number), "--repo", receipt.prRepository,
-        "--json", "number,state,headRefOid"]));
-      if (!authorize()) continue;
-      if (view.number !== receipt.number || !["CLOSED", "MERGED", "OPEN"].includes(view.state)) throw new Error();
-      if (view.state === "CLOSED" || view.state === "MERGED") {
-        await removeFrameRef(row, receipt, exec, authorize);
-        removed = true;
-      } else if (view.state === "OPEN" && view.headRefOid !== displayedHead && /^[a-f0-9]{40}$/.test(view.headRefOid)
-        && !row.delivery?.pendingPullRequestRefresh && (row.state === "completed" || row.state === "needs_decision")) {
-        editingBody = true;
-        if (!authorize()) continue;
-        const working = structuredClone(row);
-        if (!await fs.stat(working.worktreeDir).then(stat => stat.isDirectory(), () => false)) working.worktreeDir = row.repoDir;
-        const attempt = working.runs.flatMap(run => run.attempts).find(a => a.verdict?.frames);
-        if (attempt) {
-          const result = await ensureStagePullRequest(working, attempt, exec, row.lastPassedCommit, undefined,
-            { allowTerminalRefresh: true, observedFrameHead: view.headRefOid, authorize });
-          if (!result.ok) throw new Error();
-          displayedHead = working.pullRequestFrames?.displayedHead;
-        }
-      }
-    } catch { ports.log?.("[auto merge] screenshot refresh or cleanup could not be verified"); }
-    await ports.mutate(row.id, live => {
-      if (!matches(live)) return false;
-      if (removed) delete live.pullRequestFrames;
-      else live.pullRequestFrames = { ...receipt, displayedHead, nextCheckAt: new Date(now + 60_000).toISOString() };
-      return true;
-    });
-  }
 }

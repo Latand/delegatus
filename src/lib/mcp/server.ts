@@ -5250,7 +5250,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).meta({ allOf: [{ if: { properties: { action: { const: "resolve-decision" } }, required: ["action"] }, then: { required: ["answer", "expectedStageId", "expectedAttempt", "expectedRevision"], properties: { expectedAttempt: { minimum: 1 }, clientRequestId: { maxLength: 200, "x-length-unit": "UTF-16 code units" } } } }] }),
   recorded_check: recordedCheckInput.extend({ clientRequestId: clientRequestIdSchema }).strict(),
   stage_report: z.object({
-    frames: renderedFrames.optional().describe("Final inspected screenshots for this pass. Use paths relative to LLV_EVIDENCE_DIR, SHA-256 of each file, viewport width, language and theme. Set syntheticOnly true only after verifying the entire image contains synthetic fixture data only."),
+    frames: renderedFrames.optional().describe("On a pass that checked rendered screens: the final screenshots you looked at, for the pull request. Path relative to LLV_EVIDENCE_DIR, SHA-256 of the file, viewport width in pixels, language and theme. Optional: a pass without frames stands."),
     result: storedUtf16Text(MAX_STAGE_RESULT_CHARS, 0, collapseSpaces, "whitespace collapse and trimming").optional().describe("One line for the task's timeline: what this stage concluded, in the operator's language. Raw maximum 160 Unicode code points; after whitespace collapse and trimming, hard maximum 160 UTF-16 code units. Recommended target 120 normalized units."),
     taskSummary: taskSummaryInputSchema.optional().describe("For a stage that can finish its lane: the task as it now stands, for the person returning to it. Applied to the lane's tasks when the lane completes on this pass."),
     clientRequestId: clientRequestIdSchema,

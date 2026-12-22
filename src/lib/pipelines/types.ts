@@ -158,6 +158,7 @@ export type StageFindingSeverity = typeof STAGE_FINDING_SEVERITIES[number];
 export type StageFinding = { severity: StageFindingSeverity | null; text: string };
 
 export type StageVerdict = {
+  /** The final screenshots a passing visual check looked at. */
   frames?: import("./verdict").RenderedFrame[];
   status: StageVerdictStatus;
   /** Explicit inability to proceed. Prose never classifies this state. */
@@ -1342,11 +1343,6 @@ export type Pipeline = {
       not a stage's; recording what landed lets a steady state skip the remote
       probe entirely. Null while nothing is published. */
   publishedCommit?: string | null;
-  /** Verified side ref. Retained after delivery release for close/merge cleanup. */
-  pullRequestFrames?: {
-    repository: string; prRepository: string; number: number;
-    commit: string; head: string; digest: string; displayedHead?: string; nextCheckAt?: string;
-  };
   /** Fresh publication producer attempts spent by this lane. Kept separately
       from attempt history so controller recovery reads the budget in constant work. */
   publicationProducerRepairs?: number;

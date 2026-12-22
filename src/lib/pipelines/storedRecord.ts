@@ -1,4 +1,3 @@
-import { boundedRepository } from "@/lib/forge/workLinks";
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
 import { isHostTerminationProgress } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
@@ -1103,13 +1102,6 @@ function isPipelineShape(value: unknown): value is Pipeline {
     typeof pipeline.lastPassedCommit === "string" &&
     (pipeline.publication === undefined || pipeline.publication === "internal" || pipeline.publication === "remote-branch") &&
     (pipeline.publishedCommit === undefined || isNullableString(pipeline.publishedCommit)) &&
-    (pipeline.pullRequestFrames === undefined || Boolean(pipeline.pullRequestFrames
-      && boundedRepository(pipeline.pullRequestFrames.repository) && boundedRepository(pipeline.pullRequestFrames.prRepository)
-      && Number.isSafeInteger(pipeline.pullRequestFrames.number) && pipeline.pullRequestFrames.number > 0
-      && /^[a-f0-9]{40}$/.test(pipeline.pullRequestFrames.commit) && /^[a-f0-9]{40}$/.test(pipeline.pullRequestFrames.head)
-      && /^[a-f0-9]{64}$/.test(pipeline.pullRequestFrames.digest)
-      && (pipeline.pullRequestFrames.displayedHead === undefined || /^[a-f0-9]{40}$/.test(pipeline.pullRequestFrames.displayedHead))
-      && (pipeline.pullRequestFrames.nextCheckAt === undefined || Number.isFinite(Date.parse(pipeline.pullRequestFrames.nextCheckAt))))) &&
     (pipeline.publicationProducerRepairs === undefined
       || Number.isSafeInteger(pipeline.publicationProducerRepairs) && Number(pipeline.publicationProducerRepairs) >= 0) &&
     Array.isArray(pipeline.stages) &&

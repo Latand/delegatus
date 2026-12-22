@@ -11,16 +11,20 @@ import sharp from "sharp";
 
 import { operatorMessageCopy, reviewCopy } from "@/components/conversation/operatorMessageCopy";
 import { translate } from "@/lib/i18n";
+import { stateDir } from "@/lib/configDir";
+import { frameRecorder } from "@/lib/pipelines/frameReceipts";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { isOperatorOwnedDirectory } from "@/lib/stateOwnership";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
 import { stubVoiceDevices as stubVoiceDevicesForSettings } from "@/test-helpers/voiceDevicesStub";
+import { envClass } from "../../../scripts/gate-runner/env-classes";
 import { createGateSandbox } from "../../../scripts/local-gate";
 
 /** Native transport evidence projected through the production composer in
  * both canonical browser drivers. Operation IDs are preserved from capture. */
 export async function captureNativeReceiptFrames(browser: Browser, out: string, input: string, widths: number[]) {
   fs.mkdirSync(out, { recursive: true });
-  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx");
+  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx", {}, { outsideData: true });
     type Observation = { phase: string; admission: string; entries: {
       text: string; images: unknown[]; receipt: import("@/components/runtime/runtimeModel").RuntimeReceipt;
     }[] };
@@ -261,11 +265,50 @@ async function closeAll(scope: CaseScope) {
   }));
 }
 
+/* A lane's frames go into a public pull request only with proof that a driver
+   took them of its fixture (docs/design/pull-request-frames.md). The record is
+   written for a page one of this process's own fixture servers served. A run
+   that reads the operator's state, or a file its caller named, records none. */
+const recorder = (() => {
+  const evidence = process.env.LLV_EVIDENCE_DIR;
+  const listed = evidence ? frameRecorder(process.cwd(), evidence, Bun.main) : null;
+  if (!listed || isOperatorOwnedDirectory(stateDir())) return null;
+  const callerFile = Object.keys(process.env).some((name) => process.env[name] && envClass(name) === "input-path" && !name.endsWith("_BINARY"));
+  return callerFile ? null : listed;
+})();
+const recordedOrigins = new Map<string, (bytes: Uint8Array) => void>();
+let recording = false;
+
+/* Every page and locator shares one Playwright class, so a single hook on the
+   first page covers each way a case takes a frame. */
+function recordFrames(browser: Browser): Browser {
+  if (!recorder || recording) return browser;
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...args) => {
+    const context = await newContext(...args);
+    context.once("page", (first) => {
+      if (recording) return;
+      recording = true;
+      for (const [prototype, pageOf] of [[Object.getPrototypeOf(first), (self: unknown) => self as Page],
+        [Object.getPrototypeOf(first.locator("html")), (self: unknown) => (self as Locator).page()]] as const) {
+        const screenshot = prototype.screenshot as (...options: unknown[]) => Promise<Buffer>;
+        prototype.screenshot = async function (this: unknown, ...options: unknown[]) {
+          const bytes = await screenshot.apply(this, options);
+          recordedOrigins.get(URL.parse(pageOf(this).url())?.origin ?? "")?.(bytes);
+          return bytes;
+        };
+      }
+    });
+    return context;
+  };
+  return browser;
+}
+
 /* The drivers launch through this, so the case that opened a browser can close it. */
 export const caseChromium = {
-  launch: (...args: Parameters<typeof chromium.launch>) => owned(() => chromium.launch(...args), (browser) => browser.close()),
+  launch: (...args: Parameters<typeof chromium.launch>) => owned(async () => recordFrames(await chromium.launch(...args)), (browser) => browser.close()),
   launchServer: (...args: Parameters<typeof chromium.launchServer>) => owned(() => chromium.launchServer(...args), (server) => server.kill()),
-  connect: (wsEndpoint: string, options?: ConnectOptions) => owned(() => chromium.connect(wsEndpoint, options), (browser) => browser.close()),
+  connect: (wsEndpoint: string, options?: ConnectOptions) => owned(async () => recordFrames(await chromium.connect(wsEndpoint, options)), (browser) => browser.close()),
 };
 
 export function browserCaseDeadline(declared: number): number {
@@ -848,8 +891,9 @@ export async function serveEvidenceFixture(
   outDir: string,
   entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
   responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1" } = {},
+  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
 ): Promise<{ base: string; stop: () => void }> {
+  const record = options.outsideData ? undefined : recorder?.fixture(entryFixture);
   const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
@@ -879,9 +923,12 @@ export async function serveEvidenceFixture(
       );
     },
   });
-  adopt(() => server.stop(true));
   const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
-  return { base: `http://${hostname}:${server.port}/`, stop: () => server.stop(true) };
+  const origin = `http://${hostname}:${server.port}`;
+  if (record) recordedOrigins.set(origin, record);
+  const stop = () => { recordedOrigins.delete(origin); return server.stop(true); };
+  adopt(stop);
+  return { base: `${origin}/`, stop };
 }
 
 export async function openFixture(

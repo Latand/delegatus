@@ -5,15 +5,15 @@ import type { TaskSummaryContent } from "@/lib/tasks/types";
 import { MAX_STAGE_RESULT_CHARS, MAX_STAGE_FINDING_CHARS, MAX_STAGE_REPORT_FINDINGS, MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
 import { STAGE_FINDING_SEVERITIES, type StageFinding, type StageFindingSeverity, type StageVerdict, type StageVerdictStatus } from "./types";
 
-// Evidence paths are local. Only constrained display metadata reaches Markdown.
+/** Final frames of a visual check. The path is local to the evidence folder;
+    only the constrained caption fields ever reach a pull request. */
 export const renderedFrames = z.array(z.object({
   path: z.string().max(512).regex(/^(?:[\w-][\w. -]*\/)*[\w-][\w. -]*\.(?:png|jpe?g|webp)$/i),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   width: z.number().int().positive().max(65535),
   lang: z.string().regex(/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,3}$/),
   theme: z.string().regex(/^[a-zA-Z][a-zA-Z0-9-]{0,31}$/),
-  syntheticOnly: z.boolean().optional(),
-}).strict()).min(1).max(200);
+})).max(60);
 export type RenderedFrame = z.infer<typeof renderedFrames>[number];
 
 const MAX_FINDINGS = MAX_STAGE_REPORT_FINDINGS;
@@ -120,11 +120,10 @@ export function stageVerdictFrom(
   if (Object.keys(record).some((key) => !ALLOWED_KEYS.has(key))) return null;
   if (record.status !== "pass" && record.status !== "fail" && record.status !== "needs_decision") return null;
   const verdict: StageVerdict = { status: record.status };
-  if (record.frames !== undefined) {
-    const frames = renderedFrames.safeParse(record.frames);
-    if (!frames.success || verdict.status !== "pass") return null;
-    verdict.frames = frames.data;
-  }
+  /* Screenshots illustrate a pass and never decide it: a list that cannot be
+     read is dropped, and the pull request says there are no frames. */
+  const frames = record.status === "pass" ? renderedFrames.safeParse(record.frames) : undefined;
+  if (frames?.success && frames.data.length) verdict.frames = frames.data;
   if (record.blocked !== undefined) {
     if (typeof record.blocked !== "boolean") return null;
     verdict.blocked = record.blocked;
@@ -169,7 +168,7 @@ function completionVerdictFrom(value: unknown): StageVerdict | null {
   const record = value as Record<string, unknown>;
   return stageVerdictFrom({
     status: record.status,
-    frames: record.frames,
+    ...(Object.hasOwn(record, "frames") ? { frames: record.frames } : {}),
     ...(Object.hasOwn(record, "findings") ? { findings: record.findings } : {}),
     ...(Object.hasOwn(record, "confidence") ? { confidence: record.confidence } : {}),
     ...(Object.hasOwn(record, "blocked") ? { blocked: record.blocked } : {}),
@@ -413,7 +412,6 @@ export function normalizeStageCompletion(input: StageCompletionInput): Normalize
     ...(input.blocked !== undefined ? { blocked: input.blocked } : {}),
     ...(input.blockedReason !== undefined ? { blockedReason: input.blockedReason } : {}),
   });
-  if (!verdict && input.frames !== undefined) return refusal("Only a pass may report frames. Check evidence-relative paths, hashes and viewport metadata.");
   if (!verdict) return refusal("the reported verdict is invalid: blocked must be boolean; blocked:true requires fail and a non-empty blockedReason of at most " + MAX_STAGE_REPORT_SUMMARY_CHARS + " UTF-16 code units; blockedReason requires blocked:true");
   const summary = typeof input.summary === "string" ? input.summary.trim() : "";
   if (summary.length > MAX_STAGE_REPORT_SUMMARY_CHARS) return refusal(textLengthError("summary", summary.length, MAX_STAGE_REPORT_SUMMARY_CHARS, "UTF-16 code units"));

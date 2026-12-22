@@ -27,7 +27,6 @@ import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
-import { FIX_FIXTURES, NO_FRAME_REMOTE, visualPassPolicy } from "./pullRequestFrames";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import { stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
@@ -7598,8 +7597,6 @@ async function commitPassedStage(
       }
     }
   }
-  if (attempt.verdict?.frames) attempt.reviewedHead ??= attempt.reviewHeadSha
-    ?? attempt.report?.provenance.head ?? protectedHead ?? result.sha;
   /* #1938: a handoff recorded before reviewed heads were captured names none.
      Its review committed nothing, so the head this fix started from is the
      one that review judged. */
@@ -7757,19 +7754,6 @@ async function settleStageVerdict(
     await park(pipeline, parsed.failureReason, attempt);
     return;
   }
-  const framePolicy = visualPassPolicy(pipeline, attempt, parsed.verdict);
-  if (framePolicy === FIX_FIXTURES) {
-    // A fail edge with a spent budget can advance after an unreviewed fix.
-    // Privacy refusals always stop here, before any publication.
-    attempt.verdict = { status: "fail", blocked: true, blockedReason: FIX_FIXTURES, findings: [`P1 — ${FIX_FIXTURES}`],
-      rankedFindings: [{ severity: "P1", text: FIX_FIXTURES }] };
-    attempt.state = "failed";
-    attempt.completedAt = ports.now();
-    setCursorState(pipeline, stage.id, "pending");
-    await park(pipeline, FIX_FIXTURES, attempt);
-    return;
-  }
-  if (framePolicy === NO_FRAME_REMOTE) attempt.output = [attempt.output, NO_FRAME_REMOTE].filter(Boolean).join("\n");
   attempt.verdict = parsed.verdict;
   try {
     const scopeReview = parsed.verdict.status !== "pass"
@@ -14918,7 +14902,6 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
             || current.delivery.pendingFirstPullRequest?.epoch !== firstPr.epoch
             || current.delivery.pendingFirstPullRequest.sha !== firstPr.sha) return;
           if (result.ok) {
-            if (candidate.pullRequestFrames) current.pullRequestFrames = candidate.pullRequestFrames;
             if (candidate.delivery!.target.pr !== undefined) current.delivery!.target.pr = candidate.delivery!.target.pr;
             if (candidate.delivery!.pendingFirstPullRequest) current.delivery!.pendingFirstPullRequest = structuredClone(candidate.delivery!.pendingFirstPullRequest);
             else delete current.delivery!.pendingFirstPullRequest;
