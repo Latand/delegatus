@@ -149,9 +149,6 @@ if (args[0] === "--namespace-guardian") {
   fs.writeFileSync(ledger, "", { mode: 0o600 });
   const guardianOwner = captureProcessIdentity(process.pid);
   const budget = cpuWaitBudget(process.env);
-  // The push deadline survives check isolation. The supervisor has already
-  // converted its remaining execution time to timeoutMs for this invocation.
-  const guardianBudget = process.env.LLV_GATE_PUSH_DEADLINE ? [String(timeoutMs + 30_000)] : [];
   const closeBeforeDispatch = async () => {
     budget.close();
     fs.rmSync(directory, { recursive: true, force: true });
@@ -162,7 +159,7 @@ if (args[0] === "--namespace-guardian") {
   let guardian: Bun.Subprocess<"ignore", "pipe", "inherit">;
   try {
     guardian = Bun.spawn([...(isolated ? isolatedExec("guardian") : [process.execPath]), path.join(import.meta.dir, "test-child-guardian.ts"),
-      ledger, JSON.stringify(guardianOwner), ...guardianBudget], {
+      ledger, JSON.stringify(guardianOwner), String(timeoutMs)], {
       env: runnerEnvironment(budget.env, "guardian", broker.address), stdin: "ignore", stdout: "pipe", stderr: "inherit",
     });
     await awaitGuardian(guardian, timeoutMs);
@@ -239,6 +236,7 @@ if (args[0] === "--namespace-guardian") {
   await cleanup;
   clearInterval(parentTimer); stopTimer();
   try {
+    if (interrupted === 124) fs.writeFileSync(`${ledger}.deadline`, "");
     fs.writeFileSync(`${ledger}.done`, "done");
     await Promise.race([guardian.exited, Bun.sleep(OWNED_GUARDIAN_FINISH_MS).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
   } finally { budget.close(); }

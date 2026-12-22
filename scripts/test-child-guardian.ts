@@ -6,7 +6,7 @@ import { cpuBudgetTimer, cpuInheritedWaitMs } from "../src/lib/runtime/cpuAdmiss
 import { waitForOwnedScopeDrain } from "../src/lib/testing/ownedDrain";
 import { ownedProcessCommand, ownedProcessReport } from "../src/lib/testing/ownedProcessReport";
 
-const [ledger, ownerJson, supervisedBudget] = process.argv.slice(2);
+const [ledger, ownerJson, declaredLimit = "900000"] = process.argv.slice(2);
 const owner = JSON.parse(ownerJson!) as ProcessIdentity;
 const recorded = recordedSupervisorObligation();
 const input = fs.openSync(ledger!, "r");
@@ -62,13 +62,12 @@ let interrupted = false;
 process.on("SIGTERM", () => { interrupted = true; });
 process.on("SIGINT", () => { interrupted = true; });
 let expired = false;
-// The portable supervisor owns an execution deadline and a private queue
-// ledger. Give it time to finish cleanup after its own timer fires.
-const allowance = supervisedBudget === undefined ? 15 * 60_000 : Number(supervisedBudget);
-if (!Number.isSafeInteger(allowance) || allowance <= 0) throw new Error("invalid guardian budget");
-const expire = () => { expired = true; };
-const bound = supervisedBudget ? undefined : setTimeout(expire, allowance);
-const stopTimer = supervisedBudget ? cpuBudgetTimer(allowance, () => cpuInheritedWaitMs(), expire) : () => clearTimeout(bound);
+// The owned runner enforces the declared limit, less its queue waits. This
+// bound only covers a runner that did not: give that runner time to finish
+// cleanup after its own timer fires.
+const limit = Number(declaredLimit);
+if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("invalid guardian limit");
+const stopTimer = cpuBudgetTimer(limit + 30_000, () => cpuInheritedWaitMs(), () => { expired = true; });
 let ready = false;
 try {
   while (!interrupted && !expired && !recordedSupervisorRefusal(recorded) && processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid) && !fs.existsSync(`${ledger}.done`)) {
@@ -85,7 +84,10 @@ try {
   // after the same bounded drain the cgroup check uses; a stop or deadline
   // cleans up at once. Keep walking new descendants while it drains.
   const running = () => [...owned.values()].filter(identity => processIdentityMayRun(identity));
-  const survivors = interrupted || expired || recordedSupervisorRefusal(recorded) ? running() : await waitForOwnedScopeDrain({
+  // The runner marks a command it ended at the limit. What that command left
+  // is ended here as part of the deadline; it is not an ownership leak.
+  const stoppedAtLimit = fs.existsSync(`${ledger}.deadline`);
+  const survivors = interrupted || expired || stoppedAtLimit || recordedSupervisorRefusal(recorded) ? running() : await waitForOwnedScopeDrain({
     members: () => { read(); return running(); },
     wait: milliseconds => Bun.sleep(milliseconds),
     // A stop that arrives while draining ends the wait at once.
@@ -99,7 +101,8 @@ try {
   // here with the run. It outlived nothing, and the run already fails for its
   // own cause. A child left behind by a test that finished is judged above,
   // after the drain, and by the enclosing runner itself.
-  if (survivors.length) console.error(interrupted
+  if (expired || stoppedAtLimit) console.error(`owned test child guardian: declared limit of ${limit} ms reached; ending the command's own processes`);
+  else if (survivors.length) console.error(interrupted
     ? `owned test child guardian: run stopped; ending its processes: ${survivors.map(identity => identity.pid).join(", ")}`
     : `owned test child guardian: surviving owned processes: ${survivors.map(identity => identity.pid).join(", ")}`);
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
@@ -116,5 +119,5 @@ try {
       throw new Error("recorded child cleanup has an unverified identity");
     writeEnvelope(`${ledger}.cleanup.json`, { owner, complete: true, cancellation });
   }
-  process.exitCode = survivors.length || expired ? 1 : 0;
+  process.exitCode = expired || (survivors.length && !stoppedAtLimit) ? 1 : 0;
 } finally { stopTimer(); fs.closeSync(input); }
