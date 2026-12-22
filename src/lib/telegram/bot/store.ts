@@ -7,6 +7,7 @@ import { outboundState } from "./outbound";
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 
 import {
+  suggestChatAlias,
   validChatAlias,
   type TelegramBotAttribution,
   type TelegramBotMemberStatus,
@@ -823,20 +824,37 @@ export class TelegramBotStore {
     return this.chat(trimmed);
   }
 
-  /** The operator's allowlist edit. An empty alias clears it, and posting is
-      then off too: an alias is how agents name the chat. */
+  /** The operator's allowlist edit. An empty alias with posting on gets an
+      automatic one (the title's slug, numbered while taken), so the switch
+      works on its own; an empty alias with posting off clears it. */
   setChatSettings(chatId: string, settings: { alias: string | null; postAllowed: boolean }): "ok" | "chat_unknown" | "alias_invalid" | "alias_taken" {
-    const alias = settings.alias === null || settings.alias.trim() === "" ? null : settings.alias.trim().toLowerCase();
+    let alias = settings.alias === null || settings.alias.trim() === "" ? null : settings.alias.trim().toLowerCase();
     if (alias !== null && !validChatAlias(alias)) return "alias_invalid";
     return this.transaction(() => {
-      if (!this.chat(chatId)) return "chat_unknown";
+      const current = this.chat(chatId);
+      if (!current) return "chat_unknown";
+      if (alias === null && settings.postAllowed) alias = this.freeChatAlias(chatId, current.title);
       if (alias !== null) {
         const holder = this.db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM chats WHERE alias = ?1").get(alias);
         if (holder && holder.chat_id !== chatId) return "alias_taken";
       }
-      this.db.query("UPDATE chats SET alias = ?2, post_allowed = ?3 WHERE chat_id = ?1").run(chatId, alias, alias !== null && settings.postAllowed ? 1 : 0);
+      this.db.query("UPDATE chats SET alias = ?2, post_allowed = ?3 WHERE chat_id = ?1").run(chatId, alias, settings.postAllowed ? 1 : 0);
       return "ok";
     });
+  }
+
+  /** An alias nobody holds: the title's slug, else `chat-<id tail>`, with a
+      number after it while another chat has it. */
+  private freeChatAlias(chatId: string, title: string): string {
+    const tail = `chat-${chatId.replace(/^-/, "").slice(-6)}`;
+    const base = suggestChatAlias(title) || tail;
+    const taken = this.db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM chats WHERE alias = ?1");
+    for (let index = 1; index < 100; index += 1) {
+      const candidate = index === 1 ? base : `${base.slice(0, 28)}-${index}`;
+      const holder = taken.get(candidate);
+      if (!holder || holder.chat_id === chatId) return candidate;
+    }
+    return tail;
   }
 
   /* ---- messages --------------------------------------------------------- */

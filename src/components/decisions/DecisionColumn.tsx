@@ -5,15 +5,16 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ChevronRight } from "@/components/icons";
 import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
-import { usePrototypeNoticesFor, useSecretRequestCount } from "@/components/prototypeReview/prototypeReviewStore";
+import { useAllPrototypeNotices, usePrototypeNoticesFor, useSecretRequestCount } from "@/components/prototypeReview/prototypeReviewStore";
 import { SCROLL_FADE } from "@/components/scrollFade";
 import { useLocale } from "@/lib/i18n";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
+import { NearestDeadline, noticeTimers, timerDeadline } from "./AnswerTimer";
 import { DecisionCard, DecisionRecord, DecisionRow, WithdrawDecision } from "./DecisionCard";
 import { useDecisionOrigin } from "./decisionOrigin";
 import { SecretRequestCard } from "./SecretRequestCard";
-import { useOperatorDecisions } from "./useOperatorDecisions";
+import { ALL_DECISIONS, useOperatorDecisions } from "./useOperatorDecisions";
 import { WaitCard } from "./WaitCard";
 
 /*
@@ -39,11 +40,20 @@ export function defaultDecisionTab(open: number): DecisionTab {
   return open > 0 ? "decisions" : "reports";
 }
 
-/** The column's order: the newest asked first. The read lists them oldest
-    first, so equal times keep the later one of the read on top. */
-export function newestDecisionsFirst(decisions: readonly OperatorDecisionView[]): OperatorDecisionView[] {
+/** The column's order: the nearest running deadline first, forms with no
+    running deadline (cancelled, only the operator's, none yet) after them, the
+    newest asked first. The read lists them oldest first, so equal times keep
+    the later one of the read on top. */
+export function decisionsByDeadline(decisions: readonly OperatorDecisionView[]): OperatorDecisionView[] {
   const at = (decision: OperatorDecisionView) => { const time = Date.parse(decision.createdAt); return Number.isNaN(time) ? 0 : time; };
-  return [...decisions].reverse().sort((a, b) => at(b) - at(a));
+  return [...decisions].reverse().sort((a, b) => compareByDeadline(timerDeadline(a.timer), timerDeadline(b.timer), at(a), at(b)));
+}
+
+function compareByDeadline(deadlineA: number | null, deadlineB: number | null, createdA: number, createdB: number): number {
+  if (deadlineA !== null && deadlineB !== null) return deadlineA - deadlineB || createdB - createdA;
+  if (deadlineA !== null) return -1;
+  if (deadlineB !== null) return 1;
+  return createdB - createdA;
 }
 
 /** How many decisions wait in a project: the page's one poll already counts
@@ -110,11 +120,11 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   const [held, setHeld] = useState<string | null>(null);
   /* The same set the header, the tab and the badge count: a form without an
      answer, and a secret request. A saved answer is a record, listed apart. */
-  const decisions = newestDecisionsFirst(read.decisions ?? []).filter(decision => records === Boolean(decision.decision));
+  const decisions = decisionsByDeadline(read.decisions ?? []).filter(decision => records === Boolean(decision.decision));
   const rows = [
-    ...decisions.map(decision => ({ id: decision.id, at: Date.parse(decision.createdAt) || 0, decision })),
-    ...(records ? [] : read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
-  ].sort((a, b) => b.at - a.at);
+    ...decisions.map(decision => ({ id: decision.id, at: Date.parse(decision.createdAt) || 0, deadline: timerDeadline(decision.timer), decision })),
+    ...(records ? [] : read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, deadline: null, secret })),
+  ].sort((a, b) => compareByDeadline(a.deadline, b.deadline, a.at, b.at));
   const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows.find(row => "decision" in row) ?? null;
   if (expanded && expanded.id !== held) setHeld(expanded.id);
   /* A request that named a form brings it into the column's view; a first
@@ -187,7 +197,9 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
           onRevoke={() => read.answer(decision.id, { chosen: [], comment: "",
           answers: (decision.questions ?? []).map(question => ({ questionId: question.id, options: [0] })) }, decision)}
           revokeError={read.error?.reviewId === decision.id && read.error.kind !== "retry" ? read.error.message : null} />
-        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} withdraw={withdraw(decision)} />
+        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} withdraw={withdraw(decision)}
+          onTimer={(action) => void read.timer(decision, action)} timerBusy={read.timing === decision.id}
+          timerError={read.timerError?.reviewId === decision.id ? read.timerError.message : null} />
       : <DecisionRow key={decision.id} decision={decision} onOpen={() => open(decision.id)} />;
     });
   }
@@ -267,9 +279,14 @@ export function SavedAnswers({ project, touch = false }: { project: string; touc
 }
 
 /** One line under the seat's header while decisions wait and the column is
-    out of sight: «Потрібні ви · N ›», opening them. */
-export function DecisionStripLine({ count, onOpen, touch = false }: { count: number; onOpen: () => void; touch?: boolean }) {
+    out of sight: «Потрібні ви · N ›», opening them, with the nearest deadline
+    among `project`'s forms; `ALL_DECISIONS` (Legatus's seat, whose count is
+    every project's) reads every project's. */
+export function DecisionStripLine({ count, onOpen, touch = false, project }: { count: number; onOpen: () => void; touch?: boolean; project?: string }) {
   const { t } = useLocale();
+  const everyProject = useAllPrototypeNotices();
+  const scoped = usePrototypeNoticesFor(project === ALL_DECISIONS ? null : project ?? null);
+  const notices = project === ALL_DECISIONS ? everyProject : scoped;
   if (!count) return null;
   return (
     <button
@@ -281,6 +298,7 @@ export function DecisionStripLine({ count, onOpen, touch = false }: { count: num
     >
       <MessageCircleQuestionMark className="h-4 w-4 shrink-0 text-accent" aria-hidden />
       <span className="min-w-0 flex-1 truncate text-ui font-semibold text-primary">{t("decisions.waiting", { count })}</span>
+      <NearestDeadline timers={noticeTimers(notices)} />
       <ChevronRight className="h-4 w-4 shrink-0 text-accent" aria-hidden />
     </button>
   );

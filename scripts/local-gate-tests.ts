@@ -2,7 +2,7 @@ import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./g
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { decodeXML } from "entities";
 import { SaxesParser } from "saxes";
@@ -67,6 +67,10 @@ const MIN_PHASE_BUDGET_MS = 15 * 60_000;
 const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
 const BASELINE_FILE_WORKERS = 3;
+/** Every base sample needs a checkout of its own. A comparison started by hand
+ * in a stage holds one at a time beside the stage's worktree; a publication
+ * step, whose TMPDIR is its own, may hold one per worker. */
+const stageComparison = (env: NodeJS.ProcessEnv) => /[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6}[\\/]tmp[\\/]?$/.test(env.TMPDIR ?? "");
 const NESTED_FILE_WORKERS = 2;
 
 /** Expand larger selections gradually. Head, baseline and confirmations
@@ -78,6 +82,9 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
 export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
+  // These launch tests wait for a second Bun test process. Reserve its
+  // slot before the parent starts spending the test's wall-clock budget.
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|rolePrivacyEffects(?:\.part[23])?|routing|terminalBudget)\.test\.ts$/.test(relative)) return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
     || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
     || relative === "src/lib/git/agentHistoryGuard.test.ts";
@@ -1101,6 +1108,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
     const runOptions = { now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
+    const baseWorkers = stageComparison(request) ? 1 : BASELINE_FILE_WORKERS;
     // Let each side of a pair use at least one slot when the cap permits overlap.
     const pairedOptions = { ...runOptions, workers: Math.max(1, Math.min(runnerCap - 1, BASELINE_FILE_WORKERS)) };
     // A single file already gets whole-step reuse after passing; partial
@@ -1243,10 +1251,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         installed = sourceDependencies;
       }
     } catch { log("touched-tests: baseline reuse disabled: tool inputs could not be fingerprinted"); }
-    const verifyBaselineDependencies = () => {
+    // The sample has been read: its checkout goes now, so a comparison holds
+    // one per running base worker however many files and rounds it samples.
+    const finishBaselineSample = (_file: string, target: string) => {
       if (baselineDependenciesShared && (!installed || installedFingerprint(root) !== installed)) {
         throw new Error("baseline dependency tree changed during a sample; comparison refused");
       }
+      try { rmSync(path.dirname(target), { recursive: true, force: true }); }
+      catch { /* a sealed directory goes with the comparison's sandbox */ }
     };
     const environment = environmentFingerprint(inherited);
     const context = [9, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets.fileMs, runnerCap];
@@ -1281,8 +1293,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     let baselineDeadline: BudgetExhausted | undefined;
     try {
       if (freshFiles.length) fresh = await runFiles(root, freshFiles, sandbox, inherited, "baseline", {
-        ...runOptions, allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
-        afterFile: verifyBaselineDependencies, onFile: recordBaseline,
+        ...runOptions, workers: Math.min(runOptions.workers, baseWorkers), allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
+        afterFile: finishBaselineSample, onFile: recordBaseline,
       });
     } catch (error) {
       if (!(error instanceof BudgetExhausted)) throw error;
@@ -1308,8 +1320,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       for (const file of repeatBase) cache.remove(cacheKey(file));
       const sides = await Promise.allSettled([
         runFiles(root, repeatFiles, sandbox, inherited, "head file retry", retryOptions),
-        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions,
-          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: verifyBaselineDependencies }),
+        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions, workers: Math.min(retryOptions.workers, baseWorkers),
+          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: finishBaselineSample }),
       ]);
       const read = (side: PromiseSettledResult<TestRun>) => {
         if (side.status === "fulfilled") return side.value;
@@ -1352,7 +1364,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       try {
         return await runFiles(root, retryFiles, sandbox, inherited,
           `${side} rerun`, { ...pairedOptions, confirmationDeadline: deadline,
-            ...(side === "base" ? { rootForFile: file => prepareBaseline(deadline, file), afterFile: verifyBaselineDependencies } : {}) });
+            ...(side === "base" ? { workers: Math.min(pairedOptions.workers, baseWorkers), rootForFile: file => prepareBaseline(deadline, file), afterFile: finishBaselineSample } : {}) });
       } finally { if (side === "head") verifySourceInputs(); }
     });
     verifySourceInputs();

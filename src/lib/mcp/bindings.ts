@@ -22,6 +22,7 @@ import { AsyncResource } from "node:async_hooks";
 import { z } from "zod";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
+import { recordTeamEvent } from "@/lib/team/events";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
@@ -56,21 +57,20 @@ import { autonomyActive, proactiveActive, autonomyMandate, autonomyReportKey, pe
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { endedTurbo, turboActive, turboMandate, turboNeedsPlan, turboProgress } from "@/lib/monitor/turbo";
 import { turboChangeContext } from "@/lib/monitor/turboRuntime";
-import { changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
+import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
 import { pipelinePublishesRemoteBranch } from "@/lib/pipelines/publication";
 import { recordSeatProjectSuccessions, seatLaunchCwd } from "@/lib/orchestrator/seatProjectIdentity";
-import { namedProjectDirectory, projectHint, resolveNamedProject, ProjectNameRefusal, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
+import { namedProjectDirectory, resolveNamedProject, ProjectNameRefusal, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
-import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
-import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
-import { autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
+import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
 import { readDeliveryProgress, type DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
@@ -130,8 +130,6 @@ import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { attentionCallerAuthority, processAncestry, type AttentionCallerAuthority, type AttentionCallerSources } from "@/lib/attention/callerAuthority";
 import { UNREAD_FRAME_RECT } from "@/lib/attention/frames";
 import {
-  ATTENTION_ARRIVAL_TIMEOUT_MS,
-  awaitAttentionArrival,
   noticeCapableViewOpen,
   raiseAttentionRequest,
   resolveDirectedAttentionView,
@@ -351,6 +349,7 @@ import {
 import { parseSelectedContextRef } from "@/lib/selection/selectedContext";
 import { noWriterAdmitted } from "@/lib/state/admissionWitness";
 import { stateLockDeferral } from "@/lib/state/lockWait";
+import { isRetryableReportSend } from "@/lib/bridge/reportRetry";
 import { RETRYABLE_TELEGRAM_BOT_CODES, readTelegramBotRefusals, type TelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
 import { voiceTools } from "./voiceTools";
@@ -1103,10 +1102,6 @@ export interface ViewerMcpDomainDependencies {
       desktop to move (docs/design/needs-attention.md §6). Optional: production
       reads presence. */
   noticeCapableViewOpen?: () => boolean;
-  /** #873: block until the directed view lands or the handoff closes as a
-      bounded failure. Optional so partial harnesses fall back to the real
-      awaiter; tests override it only to shorten its clocks. */
-  awaitAttentionArrival?: typeof awaitAttentionArrival;
   /** Who is running this MCP server. Resolved from process ancestry and the
       registry's recorded hosts merged with the admission-injected spawn
       capability, never from anything the caller says. Under B+ it ATTRIBUTES —
@@ -2638,6 +2633,19 @@ async function withTaskCallLease<R>(context: McpToolCallContext = {}, operation:
   finally { deadline.signal.removeEventListener("abort", expire); deadline.release(); lease.expire(); }
 }
 
+/** The board stores human edits as operator actions and names the member
+    in the team activity feed, as the task routes do. */
+function actionMember() {
+  const caller = currentMcpHttpCaller()?.oauthMember;
+  return caller?.action ? caller.memberId : undefined;
+}
+
+function recordActionTask(action: "task.created" | "task.changed", task: BoardTask) {
+  const memberId = actionMember();
+  if (memberId) recordTeamEvent({ actor: { kind: "member", memberId }, action, project: task.project,
+    subject: { kind: "task", id: task.id, title: task.text.split("\n")[0] ?? null } });
+}
+
 async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   /* A new task runs on the machine that creates it (M.4); "here" is the only
      machine a create names. */
@@ -2662,7 +2670,16 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
        attaches only stored images within its reach. */
     const attachmentExists = reach === null ? undefined
       : (att: Parameters<typeof attachmentPath>[0]) => fs.existsSync(attachmentPath(att)) && attachmentWithinReach(att, reach, state.tasks);
-    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
+    const member = actionMember();
+    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
+      explicit: true, actor: member ? "operator" : "agent", noteAuthor: member ? { kind: "operator" } : caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: member ? { kind: "operator" as const } : pauseResumeActorOf(dependencies) } : {}) });
+    // Ordinary creates only consume note on a finding. Keep the connector's
+    // initial note in the same transaction and receipt as the new card.
+    if (member && outcome.ok && !outcome.replay && input.note != null) {
+      const noted = patchTask(outcome.tasks, outcome.task.id, { note: input.note }, outcome.task.createdAt, { actor: "operator" });
+      if (!noted.ok) return { state: undefined, result: noted };
+      outcome = { ...outcome, tasks: noted.tasks, task: noted.task };
+    }
     // Publish the new owner task and its seat-tick eligibility atomically.
     // Replays and matched findings retain the task's existing status.
     if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && dependencies
@@ -2685,6 +2702,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   }), { subject: "tasks" }));
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task);
+  if (!result.replay) recordActionTask("task.created", result.task);
   if (!result.replay) logMaintenanceWrite(maintainer, result.matched ? "update_task" : "create_task", prior, result.task, fields);
   if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
   return { ...taskAcknowledgement(result.task, args, fields), replay: result.replay, ...(result.matched !== undefined ? { matched: result.matched } : {}), ...(result.notes ? { notes: result.notes } : {}), ...taskTextLanguageWarnings(args.text, dependencies) };
@@ -2737,7 +2755,7 @@ function admitTaskDuePatch(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   const taskId = required(args, "taskId");
   const task = taskSelectionSource()?.read(taskId);
   if (!task) return; // The ordinary command owns the missing-task refusal.
-  const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: "agent", dueStepLane: dueStepLaneOf(dependencies) });
+  const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: actionMember() ? "operator" : "agent", dueStepLane: dueStepLaneOf(dependencies) });
   if (!result.ok) throw new McpUnadmittedRefusal(result.error, { code: result.code ?? "TASK_INVALID_FIELD", field: result.field, status: result.status });
 }
 
@@ -2793,10 +2811,11 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const retiredSeat = !!maintainer && closingOrHiding && !!prior && !!dependencies.registrySnapshot && retiredSeatTask(prior, dependencies.registrySnapshot());
     assertMaintenanceWrite(maintainer ? maintenanceCaller(dependencies) : null, args, prior, false, open?.id, liveAgent, retiredSeat);
     const before = fieldValues(prior);
-    const noteAuthor = caller.kind === "manager"
+    const member = actionMember();
+    const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
       ? { kind: "orchestrator" as const, conversationId: caller.conversationId }
       : { kind: "agent" as const, conversationId: caller.conversationId };
-    const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
+    const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: member ? "operator" : "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: member ? { kind: "operator" } : pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
@@ -2820,6 +2839,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     throw new Refusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   }
   if (updated) {
+    recordActionTask("task.changed", updated);
     logMaintenanceWrite(maintainer, "update_task", prior, updated, changedFields);
     if (changedFields.includes("text") || changedFields.includes("details")) keepReportPicturesSoon([updated.text, updated.details]);
   }
@@ -3125,8 +3145,12 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   const before = readPipelineById(dependencies, pipelineId);
   const beforeFields = fieldValues(before);
   if (action === "retry-stage") retryStageLaunch(request, before);
-  /* Decisions, pause/resume and graph edits carry the server-attributed actor. */
-  const result = action === "skip-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
+  /* Decisions, pause/resume, graph edits and retry-stage carry the server-attributed
+     actor: releasing a delivered stage launch is the creator's, seat's or operator's. */
+  const member = actionMember();
+  const result = member
+    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertWorkspaceMcpCall, member)
+    : action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
       pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
@@ -4894,13 +4918,6 @@ function reportDestinations(seq: number, telegram: ReportTelegramDelivery | null
   };
 }
 
-/** Codes a replay of the same key may re-send on. `send_uncertain` is never
-    one: a second public post is worse than a missing one. */
-function isRetryableReportSend(code: string | null | undefined): boolean {
-  return !!code && code !== "send_uncertain" && code !== "send_partial"
-    && RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode);
-}
-
 /**
  * Post a report's stored Telegram copy through the bot service, silently and
  * as HTML, using the stored origin's bot receipt and idempotent under the given
@@ -4985,8 +5002,12 @@ async function productionSendReportTelegram(input: ReportTelegramSend, control: 
       ...(result.refusals ? { refusals: readTelegramBotRefusals(result.refusals).map(r => ({ bot: r.bot.username ?? r.bot.name, code: r.code })) } : {}) };
   } catch (error) {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
+      /* `admission: "refused"` proves the route never ran, so no bot attempt is
+         counted. Without it the handler may have posted: the attempt counts, and
+         the replay's unchanged bot key reads that receipt before any send. */
+      const deferred = error.details.reportSendDeferred === true || error.details.admission === "refused";
       return { ok: false, code: error.details.reportSendDeferred === true ? "telegram_failed" : error.details.code, message: error.message,
-        ...(error.details.reportSendDeferred === true ? { deferred: true } : {}),
+        ...(deferred ? { deferred: true } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals).map(r => ({ bot: r.bot.username ?? r.bot.name, code: r.code })) } : {}) };
     }
     return { ok: false, code: "telegram_failed", message: error instanceof Error ? error.message : String(error) };
@@ -5988,6 +6009,9 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     ...(settings.turbo || settings.turboHistory?.length || verbose ? { turbo: turboToolAnswer(settings, now, verbose) } : {}),
     release: { ...RELEASE_DEFAULTS, ...settings.release, effectiveAskBeforePublish: (settings.release?.askBeforePublish ?? true) && !autonomyActive(settings.autonomy, now), status: releaseStatus(project) },
     autoRotate: { enabled: settings.autoRotate?.enabled ?? false, thresholdPercent: settings.autoRotate?.thresholdPercent ?? 50,
+      // The age limit acts only while auto-rotation is on; a compact read of an off switch stays small.
+      ...(settings.autoRotate?.enabled || verbose ? { maxAgeHours: autoRotateMaxAgeHours(settings.autoRotate) } : {}),
+      ...(settings.autoRotate?.enabled ? autoRotationCompactionAnswer(project, settings.autoRotate.thresholdPercent) : {}),
       ...(verbose ? { setBy: settings.autoRotate?.setBy ?? null, updatedAt: settings.autoRotate?.updatedAt ?? null, why: settings.autoRotate?.why ?? null } : {}),
       ...autoRotationFailureAnswer(project) },
     ...(curation.partial ? { partial: true, omissions: curation.omissions } : {}),
@@ -8663,35 +8687,24 @@ async function focusTargetProject(
 }
 
 /**
- * Typed focus for every agent session (B+ item 2), as an immediate VERIFIED
- * handoff (#873): move the operator's one active Viewer to a typed target, and
- * answer only once it is there.
+ * An agent asks the operator to look at a typed target. The request is a
+ * notice: it reaches every open Viewer (the caption on a desktop, the notices
+ * sheet on a phone), the operator goes there by pressing it, and no view moves
+ * on its own. The answer says so.
  *
- * The production incident this shape closes: the call used to commit a
- * `pending` record, offer it to every follow-capable device, and return success
- * while the camera sat still until some browser's next poll auto-followed. Now
- * the server resolves exactly one latest-interaction active view UP FRONT, the
- * record is born `accepted` for that device — no confirmation surface, no
- * actionable pending/offered state — and the response is written only after the
- * arrival landed on the record, or after a bounded explicit failure closed it.
- *
- * The record keeps a one-action way back: the return point is captured on the
- * device before the move and a single Return control restores it exactly. What
- * replaced the old worker refusal is ATTRIBUTION: `raisedBy` is derived
- * server-side from the durable caller identity and stored on the record, so a
- * worker's ask is visibly a worker's ask and can never masquerade as the
- * operator's own root agent. The root identity is still resolved server-side,
- * which is why no rootId appears in this schema.
+ * `raisedBy` is derived server-side from the durable caller identity and
+ * stored on the record, so a worker's ask is visibly a worker's ask and can
+ * never masquerade as the operator's own root agent. The root identity is
+ * still resolved server-side, which is why no rootId appears in this schema.
  */
 async function requestAttention(
   args: McpToolArgs,
   dependencies: ViewerMcpDomainDependencies,
-  context: McpToolCallContext = {},
 ): Promise<McpToolPayload> {
   /* ── The authority gate, BEFORE any resolution or durable write ──────────
-     This call moves the operator's screen with no confirmation surface left
-     in front of it, so who may make it is decided first, from server-derived
-     evidence only: the durable caller identity (process ancestry merged with
+     This call puts a notice in front of the operator, so who may make it is
+     decided first, from server-derived evidence only: the durable caller
+     identity (process ancestry merged with
      the admission-injected spawn capability) against the validated
      orchestrator seats, which already fail closed on revoked, superseded,
      conflicting, unknown and cross-project designations. A refused caller
@@ -8718,8 +8731,8 @@ async function requestAttention(
      resolves to the key its seat is read under (#1874). */
   const project = canonicalOrchestratorProject(await focusTargetProject(target, text(args.project), dependencies));
 
-  /* The project half of the same gate: an orchestrator directs its OWN
-     project's screen estate. A seat naming a different project is refused
+  /* The project half of the same gate: an orchestrator speaks for its OWN
+     project. A seat naming a different project is refused
      here, still before anything durable exists. */
   const projectVerdict = permitAttentionHandoff(authority, seats, project);
   if (!projectVerdict.allowed) {
@@ -8728,167 +8741,70 @@ async function requestAttention(
 
   /* ── Restart replay (#873 review, finding 3) ─────────────────────────────
      The operation's durable identity is derived from the clientRequestId and
-     written ON the record at creation — before any browser can navigate — so
-     a run interrupted anywhere after that point leaves a record this re-run
-     can find. Adoption means: no second record, no second navigation; the
-     re-run simply waits out the SAME handoff and reports how it ended. */
+     written ON the record at creation, so a run interrupted anywhere after
+     that point leaves a record this re-run can find. Adoption means: no second
+     record and no second notice. */
   const operationKey = mcpOperationId("request_attention", requestId(args));
   const findByOperation = dependencies.findAttentionByOperation
     ?? ((key: string) => readAttentionFile().requests.find((request) => request.operationKey === key) ?? null);
-  let request = findByOperation(operationKey);
-  let created: ReturnType<typeof raiseAttentionRequest> | null = null;
-  /* No desktop to move and a phone open: the request reaches the phone as a
-     quiet notice and moves nothing there (docs/design/needs-attention.md §6).
-     There is no arrival to wait for, so the call answers at once. */
-  const noticeAnswer = (notice: AttentionRequestV1, raised: typeof created) => redactPayload({
+  const existing = findByOperation(operationKey);
+  /* An agent's request never moves the operator's view: not across projects,
+     not inside the project they are in, not on a screen with no project open.
+     It is raised as a notice the operator may press, so there is no arrival to
+     wait for and the call answers at once. `viewMoved` is read off the record,
+     where a move made for an earlier release's request left its return point. */
+  const answer = (notice: AttentionRequestV1, raised: ReturnType<typeof raiseAttentionRequest> | null) => redactPayload({
     attentionId: notice.id,
     request: notice,
     delivered: "notice",
+    viewMoved: notice.returnPoints.length > 0,
     handoff: null,
+    /* True when this run adopted a record an interrupted earlier run of the
+       SAME operation already raised — the restart-replay path. */
     recovered: raised === null,
+    /* A newer request from the same root replaces its own unanswered ones, and
+       an overfull queue drops the oldest routine entry. Both are named so the
+       agent can say so out loud instead of leaving a dropped ask silent. */
     superseded: raised?.superseded ?? [],
     dropped: raised?.dropped ?? [],
     ...mutationReceipt(operationKey),
   });
-  if (request?.delivery === "notice") return noticeAnswer(request, null);
-  if (!request) {
-    /* Resolved BEFORE anything durable is written: with no view that can move,
-       the honest answer is a refusal, not a pending ask nobody could ever act
-       on. Ambiguity is already settled deterministically inside the resolver —
-       latest interaction wins — and background/inactive devices are named
-       nowhere, so no competing offer can reach them. The SESSION is part of
-       the answer: two tabs share a device id, and only the named tab may run
-       the move. */
-    const view = resolveDirectedAttentionView();
-    /* The project boundary: the operator is in another project than the
-       target's, so the request reaches them as the notification and moves
-       nothing. Both keys are canonical, so an alias of the same project is the
-       same project. A view with no project open (the overview) has none to
-       protect. */
-    const crossesProject = view !== null && view.project !== null
-      && canonicalOrchestratorProject(view.project) !== project;
-    if ((!view && (dependencies.noticeCapableViewOpen ?? noticeCapableViewOpen)()) || crossesProject) {
-      dependencies.adoptRootSession();
-      const raised = dependencies.raiseAttentionRequest({
-        origin: "root-agent",
-        raisedBy,
-        target,
-        frameAtCreation: {
-          project,
-          rect: isGeometricTarget(target) ? geometricFrameRect(target) : UNREAD_FRAME_RECT,
-          boardRevision: null,
-        },
-        intent,
-        reason,
-        /* Named nowhere: the phone reads the notice and never answers it, so a
-           desktop that opens before the record ends can still follow it. */
-        offeredTo: [],
-        delivery: "notice",
-        operationKey,
-        ...(zoom ? { zoom } : {}),
-        ...(contextLabel ? { contextLabel } : {}),
-      });
-      return noticeAnswer(raised.request, raised.adopted ? null : raised);
-    }
-    if (!view) {
-      throw new McpToolRefusal(
-        "no active Viewer can be moved right now: no visible, active desktop board or phone is open",
-        { code: "NO_ACTIVE_VIEW" },
-      );
-    }
-
-    /* Before the request is written, not after: the request names the root by
-       the identity this call may have just extended with a fresh session. */
-    dependencies.adoptRootSession();
-    created = dependencies.raiseAttentionRequest({
-      origin: "root-agent",
-      raisedBy,
-      target,
-      /* Geometric targets ARE their own frame; everything else records that no
-         board was read, so a vanished anchor reports `lost` rather than landing
-         the operator at the world origin. */
-      frameAtCreation: {
-        project,
-        rect: isGeometricTarget(target) ? geometricFrameRect(target) : UNREAD_FRAME_RECT,
-        boardRevision: null,
-      },
-      intent,
-      reason,
-      directedAt: view.deviceId,
-      directedAtSession: view.viewSessionId,
-      operationKey,
-      ...(zoom ? { zoom } : {}),
-      ...(contextLabel ? { contextLabel } : {}),
-    });
-    request = created.request;
-    /* `adopted` means another process won the transactional race for this
-       operation between the read above and the create — its record is the
-       one, and this run reports it rather than counting a creation. */
-    if (created.adopted) created = null;
+  if (existing) return answer(existing, null);
+  /* Resolved BEFORE anything durable is written: with no desktop and no phone
+     open, the honest answer is a refusal, not a notice nobody could see. */
+  if (!resolveDirectedAttentionView() && !(dependencies.noticeCapableViewOpen ?? noticeCapableViewOpen)()) {
+    throw new McpToolRefusal(
+      "no Viewer is open to show the request on: no visible, active desktop board or phone",
+      { code: "NO_ACTIVE_VIEW" },
+    );
   }
-
-  if (waitFor === "accepted") return redactPayload({
-    attentionId: request.id, request, accepted: true,
-    arrival: request.state === "following" || (request.state === "returned" && request.returnPoints.length > 0)
-      ? "arrived" : ["expired", "dismissed", "returned"].includes(request.state) ? "failed" : "pending",
-    handoff: null, recovered: created === null,
-    superseded: created?.superseded ?? [], dropped: created?.dropped ?? [],
-    ...mutationReceipt(operationKey),
-  });
-
-  /* Inside the caller's own transport deadline, so the bounded failure is OURS
-     to report rather than a timeout the caller reads as silence. */
-  const budget = context.deadlineAt === undefined
-    ? ATTENTION_ARRIVAL_TIMEOUT_MS
-    : Math.max(1_000, Math.min(ATTENTION_ARRIVAL_TIMEOUT_MS, context.deadlineAt - Date.now() - 2_000));
-  const waitForArrival = dependencies.awaitAttentionArrival ?? awaitAttentionArrival;
-  const outcome = await waitForArrival(request.id, {
-    timeoutMs: budget,
-    ...(context.signal ? { signal: context.signal } : {}),
-  });
-  /* The directed view stood down at the project boundary after this call
-     chose it (the operator changed project while the request was in flight):
-     the request is the notice, the view did not move. */
-  if (outcome.kind === "notice") return noticeAnswer(outcome.request, created);
-  const deviceId = request.acknowledgedBy ?? null;
-  if (outcome.kind === "failed") {
-    const messages: Record<typeof outcome.code, string> = {
-      TARGET_LOST: "the view arrived nowhere: the target no longer resolves to anything on the board",
-      HANDOFF_TIMEOUT: "the chosen view did not complete the handoff in time; the request was closed, nothing is left pending",
-      HANDOFF_ABORTED: "the call was cancelled before the view arrived; the request was closed, nothing is left pending",
-      REQUEST_LOST: "the attention record disappeared before the view arrived",
-    };
-    throw new McpToolRefusal(messages[outcome.code], {
-      code: outcome.code,
-      attentionId: request.id,
-      deviceId,
-      ...(outcome.request ? { state: outcome.request.state, ...(outcome.request.expiredCause ? { expiredCause: outcome.request.expiredCause } : {}) } : {}),
-    });
-  }
-
-  return redactPayload({
-    attentionId: outcome.request.id,
-    request: outcome.request,
-    /* The durable postcondition the success stands on: the record has already
-       landed, the one executing view is named down to the browser session, and
-       the pre-move return point is captured. */
-    handoff: {
-      deviceId,
-      viewSessionId: outcome.request.directedSessionId ?? null,
-      state: outcome.request.state,
-      resolution: outcome.request.resolution ?? null,
-      arrivedAt: outcome.request.stateChangedAt,
+  /* Before the request is written, not after: the request names the root by
+     the identity this call may have just extended with a fresh session. */
+  dependencies.adoptRootSession();
+  const raised = dependencies.raiseAttentionRequest({
+    origin: "root-agent",
+    raisedBy,
+    target,
+    /* Geometric targets ARE their own frame; everything else records that no
+       board was read. */
+    frameAtCreation: {
+      project,
+      rect: isGeometricTarget(target) ? geometricFrameRect(target) : UNREAD_FRAME_RECT,
+      boardRevision: null,
     },
-    /* True when this run adopted a record an interrupted earlier run of the
-       SAME operation already raised — the restart-replay path. */
-    recovered: created === null,
-    /* A newer request from the same root replaces its own unanswered ones, and
-       an overfull queue drops the oldest routine entry. Both are named so the
-       agent can say so out loud instead of leaving a dropped ask silent. */
-    superseded: created?.superseded ?? [],
-    dropped: created?.dropped ?? [],
-    ...mutationReceipt(operationKey),
+    intent,
+    reason,
+    /* Named nowhere: a surface shows the notice and never answers it. */
+    offeredTo: [],
+    delivery: "notice",
+    operationKey,
+    ...(zoom ? { zoom } : {}),
+    ...(contextLabel ? { contextLabel } : {}),
   });
+  /* `adopted` means another process won the transactional race for this
+     operation between the read above and the create — its record is the one,
+     and this run reports it rather than counting a creation. */
+  return answer(raised.request, raised.adopted ? null : raised);
 }
 
 /** Round reads and receipt replays retain the same current project/seat fence. */
@@ -9256,8 +9172,8 @@ export function viewerMcpToolPolicy(
     permit: (tool, args) => {
       if (!hostHealthProbe && tool !== "send_message_to_orchestrator" && typeof domainDependencies.attentionAuthority === "function") {
         const caller = authorityOf(domainDependencies);
-        if (caller.kind === "worker" && ownerRelayHandoffOnlyGrant(caller.conversationId)) {
-          return { allowed: false, code: "tool_not_permitted", error: "Guest-origin owner relays may use Viewer only for the verified project-seat handoff." };
+        if (caller.kind === "worker" && ownerRelayHandoffOnlyGrant(caller.conversationId) && !ownerHandoffSeatRead(tool, args, caller.conversationId)) {
+          return { allowed: false, code: "tool_not_permitted", error: "Guest-origin owner relays may use Viewer only to read project seats (get_orchestrator, list_tasks, list_pipelines, and conversation_messages messages of a designated seat) and for the verified project-seat handoff." };
         }
       }
       // An admitted agent's read surface is independent of role/seat identity.
@@ -9279,6 +9195,25 @@ export function viewerMcpToolPolicy(
       return policy.permit(tool, args);
     },
   };
+}
+
+/** The reads a handoff-only owner relay needs to choose the receiving seat:
+ * project seats, their tasks and lanes, and the messages of a designated
+ * seat's own conversation. Its chat reply is fixed text from the handoff
+ * receipt, so nothing it reads reaches the guest chat. */
+const OWNER_HANDOFF_SEAT_READS: ReadonlySet<string> = new Set(["get_orchestrator", "list_tasks", "list_pipelines"]);
+function ownerHandoffSeatRead(tool: string, args: McpToolArgs, conversationId: string): boolean {
+  // A trusted requester hands off within its granted project and reads no seats,
+  // including after its grant lapsed: the run's saved tier still names it.
+  if (hasRequesterRelayCustody(conversationId) || liveOwnerRelayRequest(conversationId)?.tier === "requester") return false;
+  if (OWNER_HANDOFF_SEAT_READS.has(tool)) return true;
+  if (tool !== "conversation_messages") return false;
+  const kinds = args.kinds;
+  if (args.transcriptPath !== undefined || args.selectedContext !== undefined || typeof args.conversationId !== "string"
+    || kinds !== undefined && !(Array.isArray(kinds) && kinds.every(kind => kind === "message"))) return false;
+  try {
+    return activeOrchestratorSeats().some(seat => seat.conversationId === args.conversationId && !isLegatusProject(seat.project));
+  } catch { return false; }
 }
 
 /* ── ORIGINAL-KEY RECOVERY (#1490) ──────────────────────────────────────── */
@@ -9394,21 +9329,6 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
   }
 }
 
-/** An owner relay may name a project as the owner said it, in any spelling.
- * Only one designated project fitting that name resolves; several stay a question. */
-function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependencies, refusal: unknown): string {
-  if (!(refusal instanceof McpToolRefusal) || refusal.details.code !== "unknown_project") throw refusal;
-  const directory = namedProjectDirectory(dependencies);
-  const matches = spokenProjectMatches(named, directory, new Set([...directory.active].filter(project => !isLegatusProject(project))));
-  if (matches.length === 1) return matches[0]!;
-  if (!matches.length) throw refusal;
-  const candidateNames = matches.map(project => ({ project, name: directory.labels.get(project) ?? project, ...directory.detail(project) }));
-  throw new McpToolRefusal(`ambiguous project: ${candidateNames.map(row => `${row.name} [${projectHint(row)}]`).join(", ")}; ask which project`, {
-    code: "ambiguous_project", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
-    candidates: matches, candidateNames,
-  });
-}
-
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
   requireOrchestratorRelayCaller(dependencies);
   if (text(args.machine) && isLinkedLegatusTarget(text(args.project))) refuseLinkedLegatus();
@@ -9445,13 +9365,8 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const named = forRecovery ? null : args.project === undefined && forward
     ? forward.project : orchestratorSendProject(args, ownerConversationId);
   let project: string | null = null;
-  if (named !== null) {
-    try { project = resolveOrchestratorToolProject(named, dependencies); }
-    catch (error) {
-      if (!ownerConversationId || args.project === undefined) throw error;
-      project = ownerSpokenProject(named, dependencies, error);
-    }
-  }
+  // The agent chose the project from the seat list; an unknown name goes back to it as a refusal.
+  if (named !== null) project = resolveOrchestratorToolProject(named, dependencies);
   if (forward && project && (canonicalOrchestratorProject(forward.project) !== project || !forward.messages.length))
     throw new McpToolRefusal("The forward needs message text and the project named by the owner.", { code: "owner_forward_unresolved" });
   // Admission over a link precedes the local report-seat check: only a seat
@@ -10384,7 +10299,11 @@ export function viewerMcpBindings(
         if (context?.curatorResponse) context.curatorResponse.assertCurrent = authority.assertCurrent;
         context?.assertCaller?.();
         if (args.action !== "read") {
-          const assertCurrent = () => { context?.assertCaller?.(); authority.assertCurrent(); };
+          const assertCurrent = () => {
+            if (context) throwIfCallEnded(context);
+            context?.assertCaller?.();
+            authority.assertCurrent();
+          };
           const operation = { ...authority.operation, assertCurrent };
           assertCurrent();
           const saved = readCurationOperation(operation);
@@ -10392,7 +10311,7 @@ export function viewerMcpBindings(
           await withViewerOperation("memory.import.curation", () => waitForStateLock("memory.import.curate", () => {
             assertCurrent();
             return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation });
-          }));
+          }, { signal: context?.signal }));
           assertCurrent();
           // Ancillary maintenance is attempted once, outside the apply retry.
           // Its failure never turns a committed editorial write into a refusal.
@@ -10404,8 +10323,12 @@ export function viewerMcpBindings(
           assertCurrent();
           return curationOperationResult(readCurationOperation(operation)!);
         }
-        const assertReadCurrent = () => { context?.assertCaller?.(); authority.assertCurrent(); };
-        const result = await readCuration(pass, typeof args.scope === "string" ? args.scope : undefined, typeof args.cursor === "string" ? args.cursor : undefined, undefined, assertReadCurrent);
+        const assertReadCurrent = () => {
+          if (context) throwIfCallEnded(context);
+          context?.assertCaller?.();
+          authority.assertCurrent();
+        };
+        const result = await readCuration(pass, typeof args.scope === "string" ? args.scope : undefined, typeof args.cursor === "string" ? args.cursor : undefined, undefined, assertReadCurrent, context?.signal);
         assertReadCurrent();
         return result;
       } catch (error) {
@@ -10489,7 +10412,7 @@ export function viewerMcpBindings(
       return budgeted("agent_activity", args, 24_000, () => reads.agent_activity(args, context));
     }, { receiptScope: (args: McpToolArgs) => conversationReadReceiptScope(args, domainDependencies) }),
     lifecycle_events: (args, context) => lifecycleEvents(args, viewerControlForCall(controlDependencies, context), domainDependencies),
-    request_attention: (args, context) => requestAttention(args, domainDependencies, context),
+    request_attention: (args) => requestAttention(args, domainDependencies),
     publish_prototype_review: Object.assign((args: McpToolArgs,context?: McpToolCallContext) => {
       const capability = callerCapability();
       if (!capability) throw new Error("prototype publication requires an identified caller");

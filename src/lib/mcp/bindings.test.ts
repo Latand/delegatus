@@ -5066,9 +5066,14 @@ test("seat_tick_settings acknowledges auto-rotation and records the server-deriv
   expect(changed.changedFields).toEqual(["autoRotate"]);
   expect((store.get("viewer") as import("@/lib/monitor/seatTickSettings").SeatTickSettings)?.autoRotate).toMatchObject({ enabled: true, thresholdPercent: 60, setBy: { kind: "manager", conversationId: TICK_SEAT, seatEpoch: 1 }, why: "operator requested in chat" });
   const read = await bindings.seat_tick_settings({ clientRequestId: "tick-auto-read" });
-  expect(read.autoRotate).toEqual({ enabled: true, thresholdPercent: 60 });
+  expect(read.autoRotate).toEqual({ enabled: true, thresholdPercent: 60, maxAgeHours: 6 });
   const verbose = await bindings.seat_tick_settings({ clientRequestId: "tick-auto-verbose", verbose: true });
   expect(verbose.autoRotate).toMatchObject({ setBy: { kind: "manager", conversationId: TICK_SEAT }, why: "operator requested in chat" });
+  await bindings.seat_tick_settings({ clientRequestId: "tick-auto-age", autoRotate: { maxAgeHours: "12", why: "operator asked for rotation twice a day" } });
+  expect((store.get("viewer") as import("@/lib/monitor/seatTickSettings").SeatTickSettings)?.autoRotate).toMatchObject({ enabled: true, thresholdPercent: 60, maxAgeHours: 12 });
+  expect((await bindings.seat_tick_settings({ clientRequestId: "tick-auto-age-read" })).autoRotate).toEqual({ enabled: true, thresholdPercent: 60, maxAgeHours: 12 });
+  await bindings.seat_tick_settings({ clientRequestId: "tick-auto-off", autoRotate: { enabled: false, why: "operator turned it off" } });
+  expect((await bindings.seat_tick_settings({ clientRequestId: "tick-auto-off-read" })).autoRotate).toEqual({ enabled: false, thresholdPercent: 60 });
 });
 
 

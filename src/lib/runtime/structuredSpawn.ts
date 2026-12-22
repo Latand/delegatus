@@ -12,7 +12,7 @@ import { FileTransactionAdmissionError } from "@/lib/state/fileTransaction";
 import { nextBuildPhase, stateMutationActivationOpen } from "@/lib/state/stateMutationBarrier";
 import { BACKUP_DIRECTORY, listBackups } from "@/lib/state/durability";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
-import { findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
+import { findPipelineLaunchOwner, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { guardedDiskCleanerProfile, type CleanerSandboxObservation } from "@/lib/agent/cleanerLaunchPolicy";
@@ -27,7 +27,11 @@ import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
 import { planAgentCpu, workloadForMemberships } from "./cpuPlacement";
+import { requestAttemptTempSweep } from "@/lib/tempSweep";
 import { attemptTempConfigParent } from "./attemptTempPaths";
+import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
+import { resolveSignalTooling } from "./agentSignalSandbox";
+import { releaseStageCheckouts } from "@/lib/checkouts/stageCheckouts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -229,6 +233,8 @@ export function materializeStructuredHostAccess(
   }
 
   const resolvedScratchParent = scratchParent ?? statePath("scratch");
+  const caches = packageCacheDefaults(sourceEnv, resolvedScratchParent);
+  for (const name of PACKAGE_CACHE_KEYS) baseEnv[name] ||= caches[name];
   fs.mkdirSync(resolvedScratchParent, { recursive: true, mode: 0o700 });
   const scratchDirectory = fs.mkdtempSync(path.join(resolvedScratchParent, restricted ? "llv-read-only-stage-" : "llv-stage-"));
   let configDirectory: string | undefined;
@@ -256,26 +262,19 @@ export function materializeStructuredHostAccess(
         store.register({ ...owner, directory: scratchDirectory, createdAt }, { ...owner, directory: configDirectory, createdAt });
       } finally { store.close(); }
     }
+    const releaseCheckouts = () => releaseStageCheckouts(scratchDirectory,
+      () => path.join(path.dirname(resolveSignalTooling().gate), "stage-checkout.ts"));
     const cleanup = owner ? () => {
+      releaseCheckouts();
       try {
         const store = new AttemptTempStore();
         try { for (const directory of [scratchDirectory, configDirectory!]) store.release(directory); }
         finally { store.close(); }
+        if (owner.pipelineId) requestAttemptTempSweep();
       } catch { console.error("[attempt temp] release checkpoint deferred to settlement tick"); }
-    } : () => fs.rmSync(scratchDirectory, { recursive: true, force: true });
+    } : () => { releaseCheckouts(); fs.rmSync(scratchDirectory, { recursive: true, force: true }); };
     if (configDirectory) baseEnv.LLV_AGENT_SANDBOX_ROOT = configDirectory;
     if (!restricted) {
-      if (owner?.pipelineId) {
-        const home = sourceEnv.HOME || os.homedir();
-        const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-        const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-          ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-          : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-        baseEnv.BUN_INSTALL_CACHE_DIR = sourceEnv.BUN_INSTALL_CACHE_DIR || path.join(bunRoot, "install", "cache");
-        baseEnv.UV_CACHE_DIR = sourceEnv.UV_CACHE_DIR || uvRoot;
-        const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-        baseEnv.GOMODCACHE = sourceEnv.GOMODCACHE || path.join(goPath, "pkg", "mod");
-      }
       return {
         env: {
           ...baseEnv,
@@ -294,15 +293,6 @@ export function materializeStructuredHostAccess(
     // Restricted stages may read the shared caches. The sandbox still denies
     // writes outside its granted roots, so package-manager cache paths do not
     // silently fall back beneath this attempt's isolated HOME/XDG roots.
-    const home = sourceEnv.HOME || os.homedir();
-    const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-    const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-      ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-      : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-    baseEnv.BUN_INSTALL_CACHE_DIR ||= path.join(bunRoot, "install", "cache");
-    baseEnv.UV_CACHE_DIR ||= uvRoot;
-    const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-    baseEnv.GOMODCACHE ||= path.join(goPath, "pkg", "mod");
     const codex = ownerRelayHandoffOnly
       ? { permissionProfile: READ_ONLY_STAGE_PERMISSION_PROFILE,
           permissionProfileConfig: `permissions.${READ_ONLY_STAGE_PERMISSION_PROFILE}={extends=":read-only",filesystem={${JSON.stringify(scratchDirectory)}="write",${JSON.stringify(evidenceDirectory)}="write"}}` }
@@ -338,7 +328,15 @@ export function tempOwnerForConversation(registry: AgentRegistry, conversationId
   const id = conversationId?.startsWith("conversation_") ? registry.canonicalConversationId(conversationId as ViewerConversationId) : null;
   const owners = (id ? registry.conversationMemberships(id) : []).filter(member => member.kind === "pipeline");
   const lanes = new Set(owners.map(owner => owner.containerId));
-  const pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  let pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  // A reserved launch can already be in the lane before membership is visible.
+  // Never infer ownership from a checkout or resolve conflicting memberships.
+  if (!lanes.size && id && launchId) {
+    const lane = findPipelineLaunchOwner(launchId);
+    const matches = lane?.runs.flatMap(run => run.attempts.filter(attempt => attempt.launchId === launchId));
+    const conversation = matches?.length === 1 && matches[0]!.conversationId;
+    if (lane && conversation && registry.canonicalConversationId(conversation as ViewerConversationId) === id) pipelineId = lane.id;
+  }
   if (stageReceipt && pipelineId && id) {
     // A restarted host has its own operation or session id. Only the
     // restored stage guard and the matching conversation may bind that
