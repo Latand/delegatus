@@ -57270,8 +57270,13 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       await settled();
     };
     const spend = (variant: 1 | 2 | 3) => async (page: Page) => {
-      await page.locator("[data-br-spend=webhook]").click();
       const panel = page.locator("[data-br-spend-pop]");
+      /* Resting on the tokens shows the spend until the pointer leaves the card; a press keeps it. */
+      await page.locator("[data-br-spend=webhook]").hover();
+      await panel.waitFor();
+      await page.mouse.move(700, 58);
+      await panel.waitFor({ state: "detached" });
+      await page.locator("[data-br-spend=webhook]").click();
       await panel.waitFor();
       const shape = await panel.evaluate((at) => {
         const box = at.getBoundingClientRect();

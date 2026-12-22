@@ -51,6 +51,8 @@ The same in all three unless a column says otherwise.
 - **2: the column's ⋯ is hidden at rest.** It comes with the pointer or the focus, because the "needs you" number is the header's one button.
 - **2: the chain stands at the row's left edge** as a thin joined line. The stage it has reached and the next one are named in the row's foot; the other names are in the opened card.
 - **3 has no pipeline controls but Pause in its menu.** That keeps the menu short and puts retry, skip and close one window further away.
+- **Spend opens when the pointer rests on the tokens** and goes when it leaves the card; a press or a tap keeps it.
+- **1 and 2: a closed phone card shows no pictures.** One tap opens the card with them; 3 shows them on the closed card.
 - **1024 px with the sidebar open:** the columns scroll sideways, as they do today.
 - Every link into the large window is drawn but leads nowhere here, and so are the menu's commands.
 

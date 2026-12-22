@@ -90,13 +90,27 @@ export function useModelName() {
 
 /** Tokens per engine: one mark, one number, the same for both. It is text that answers a press, with no box of its own. */
 export function Tokens({ task, open, onToggle }: { task: Task; open: boolean; onToggle: (id: string | null) => void }) {
+  const mark = useRef<HTMLSpanElement>(null);
+  const kept = useRef(false);
+  const wait = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(wait.current), []);
+  /* Opened by the pointer resting here, the spend goes when the pointer leaves the card; opened by a press, it stays until the next one. */
+  useEffect(() => {
+    if (!open) { kept.current = false; return; }
+    const card = mark.current?.closest("[data-br-card]");
+    const leave = () => { if (!kept.current) onToggle(null); };
+    card?.addEventListener("pointerleave", leave);
+    return () => card?.removeEventListener("pointerleave", leave);
+  }, [open, onToggle]);
+  const press = () => { clearTimeout(wait.current); const close = open && kept.current; kept.current = !close; onToggle(close ? null : task.id); };
   if (!task.spent?.length) return null;
   const sum = totals(task.spent);
   return (
-    <span className="br-tokens" role="button" tabIndex={0} aria-expanded={open} data-br-spend={task.id}
+    <span ref={mark} className="br-tokens" role="button" tabIndex={0} aria-expanded={open} data-br-spend={task.id}
       aria-label={text("Витрати задачі: ", "Task spend: ") + sum.engines.map((row) => `${row.name} ${tokensOf(row.tokens)}`).join(", ")}
-      onClick={(event) => { event.stopPropagation(); onToggle(open ? null : task.id); }}
-      onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); onToggle(open ? null : task.id); } }}>
+      onPointerEnter={(event) => { if (event.pointerType === "mouse" && !open) wait.current = setTimeout(() => onToggle(task.id), 180); }} onPointerLeave={() => clearTimeout(wait.current)}
+      onClick={(event) => { event.stopPropagation(); press(); }}
+      onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); press(); } }}>
       {sum.engines.map((row) => <span key={row.engine} className="br-token"><EngineMark engine={row.engine} size={12} />{tokensOf(row.tokens)}</span>)}
     </span>
   );
