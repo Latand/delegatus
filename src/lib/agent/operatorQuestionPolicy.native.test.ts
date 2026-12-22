@@ -7,8 +7,11 @@ import { NativeCodexToolHost, type NativeToolCall } from "@/lib/runtime/fixtures
 import { setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { codexProcessCleanupArgs } from "./processCleanupPolicy";
 
-const binary = process.env.LLV_CODEX_BINARY ?? "codex";
-test("native Codex denies async seat questions and preserves worker questions", async () => {
+/* The gate runs this file once per supported Codex. A machine without Codex
+   has nothing to verify here. */
+const binary = process.env.LLV_CODEX_BINARY ?? Bun.which("codex") ?? "";
+const nativeTest = test.skipIf(!binary);
+nativeTest("native Codex denies async seat questions and preserves worker questions", async () => {
   const { codexOperatorQuestionPolicy } = await import("./operatorQuestionPolicy");
   for (const seat of [false, true]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-question-native-"));
@@ -107,7 +110,7 @@ async function withNativeHost(run: (host: NativeCodexToolHost, root: string) => 
   finally { host.close(); fs.rmSync(root, { recursive: true, force: true }); }
 }
 
-test("native Codex refuses a launched worker's message to the user, fresh and resumed", async () => {
+nativeTest("native Codex refuses a launched worker's message to the user, fresh and resumed", async () => {
   await withNativeHost(async host => {
     const fresh = await host.run([report, question], launchedBy("conversation_launcher"));
     expect(host.offered.has(MESSAGE_TOOL)).toBe(true);
@@ -129,7 +132,7 @@ test("native Codex refuses a launched worker's message to the user, fresh and re
   });
 }, 90_000);
 
-test("native Codex keeps the message tool in a conversation a person talks to, seats included", async () => {
+nativeTest("native Codex keeps the message tool in a conversation a person talks to, seats included", async () => {
   await withNativeHost(async host => {
     for (const options of [{ launchedWorker: null }, { operatorDecisionForms: true, ...launchedBy("conversation_previous_seat") }]) {
       const fresh = await host.run([report], options);
@@ -142,7 +145,7 @@ test("native Codex keeps the message tool in a conversation a person talks to, s
   });
 }, 90_000);
 
-test("the worker refusal joins configured hooks and keeps their order", async () => {
+nativeTest("the worker refusal joins configured hooks and keeps their order", async () => {
   await withNativeHost(async (host, root) => {
     const log = (name: string) => path.join(root, `${name}.jsonl`);
     const account = (["config", "file"] as const).map(name => {
