@@ -158,11 +158,12 @@ export function PictureViewer({ images, index, onIndex, startBefore = false, act
     const zoom = (openScale / (image.offsetWidth / image.naturalWidth)) * 1.01;
     const frame = frameRef.current;
     if (zoom <= 1.012 || !frame) return;
-    /* The point that stays put under the zoom is the one that brings `left` (and the top, when the picture is taller than the frame) to the frame's edge. */
+    /* The point that stays put under the zoom is the one that brings `left` and the top to the frame's edges. */
     const hold = (side: number, size: number, from: number) => (side / 2 - (size / 2 - from) * zoom) / (zoom - 1);
     const left = (openLeft?.(frame.clientWidth / (openScale * 1.01)) ?? 0) * (image.offsetWidth / image.naturalWidth);
+    /* A side the picture does not fill keeps it in the middle. */
     zoomBy(zoom, {
-      x: hold(frame.clientWidth, image.offsetWidth, left),
+      x: image.offsetWidth * zoom > frame.clientWidth ? hold(frame.clientWidth, image.offsetWidth, left) : 0,
       y: image.offsetHeight * zoom > frame.clientHeight ? hold(frame.clientHeight, image.offsetHeight, 0) : 0,
     });
   };

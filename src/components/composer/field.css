@@ -211,6 +211,8 @@
 .viewer-caption > span { min-width: 0; overflow-wrap: anywhere; }
 .viewer-caption > [data-lightbox-detail] { color: var(--color-muted); }
 .viewer-hint { order: 1; flex: none; margin: 0; padding: 10px 16px 14px; font-size: var(--text-ui); line-height: 18px; text-align: center; color: var(--color-secondary); }
+/* On the narrowest phone one of the two hints takes two lines: both get the room, so the picture keeps its size as they change. */
+@media (max-width: 360px) { .viewer-hint { min-height: 60px; box-sizing: border-box; } }
 .viewer-stage { flex: 1 1 0; min-height: 0; touch-action: none; }
 .viewer-frame { display: flex; align-items: center; justify-content: center; height: 100%; overflow: hidden; }
 .viewer-frame > img { max-width: 100%; max-height: 100%; cursor: grab; }

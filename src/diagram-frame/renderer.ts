@@ -53,7 +53,7 @@ function configure(request: DiagramRequest, air: Air = "usual"): void {
        two participants stand as far apart as the words between them need, and
        no word crosses a lifeline. */
     sequence: { useMaxWidth: false, mirrorActors: false, messageMargin: 30, wrap: false, diagramMarginX: MARGIN, wrapPadding: tight ? 3 : 4, ...(tight ? { actorMargin: 3, width: 46 } : close ? { actorMargin: 8, width: 84 } : { actorMargin: 24, width: 124 }) },
-    state: { useMaxWidth: false, minNodeWidth: 0, ...(close ? { nodeSpacing: tight ? 10 : 18, rankSpacing: tight ? 24 : 28, padding: 4 } : {}) },
+    state: { useMaxWidth: false, minNodeWidth: 0, ...(close ? { nodeSpacing: tight ? 8 : 18, rankSpacing: tight ? 24 : 28, padding: 4 } : {}) },
     fontFamily: theme.font,
     fontSize: 13,
     theme: "base",
@@ -146,7 +146,7 @@ function wrapped(source: string, type: string, air: Air, theme: DiagramRequest["
       .replace(/^(\s*(?:note\s[^:\n]+|[^\s:][^:\n]*?-{1,2}(?:>>|>|x|\))[^:\n]*)):(.+)$/gim, (_, head, said) => `${head}: ${lines(said, /^\s*note/i.test(head) ? room - 12 : room, theme)}`);
   }
   if (air === "usual") return source;
-  if (type === "stateDiagram") return source.replace(/^(\s*\S+\s*-->\s*[^\s:]+\s*):(.+)$/gm, (_, head, label) => `${head}: ${lines(label, air === "tight" ? 60 : room, theme)}`);
+  if (type === "stateDiagram") return source.replace(/^(\s*\S+\s*-->\s*[^\s:]+\s*):(.+)$/gm, (_, head, label) => `${head}: ${lines(label, air === "tight" ? 48 : room, theme)}`);
   return source.replace(/\|("?)([^|"\n]+)\1\|/g, (_, quote, label) => `|${quote}${lines(label, room, theme)}${quote}|`);
 }
 

@@ -961,7 +961,9 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         if (openedPx < 11 - 0.05) failures.push(`${tag}: variant ${number} opens in the full-screen viewer at ${openedPx.toFixed(1)} px labels; the feed showed ${record.labelPxInFeed} px`);
         if (openedPx < Number(record.labelPxInFeed) - 0.3) failures.push(`${tag}: variant ${number} opens smaller than the feed's own drawing (${openedPx.toFixed(1)} against ${record.labelPxInFeed} px)`);
         const hinted = (await viewer.locator("[data-viewer-hint]").textContent())?.trim() ?? "";
-        const moves = opening.shown[0]! > width + 1;
+        const stage = await viewer.locator("img").evaluate((image) => { const box = image.closest(".viewer-frame")!.getBoundingClientRect(); const own = image.getBoundingClientRect(); return { width: box.width, height: box.height, aside: Math.abs((own.left + own.right) / 2 - (box.left + box.right) / 2) }; });
+        const moves = opening.shown[0]! > stage.width + 1 || opening.shown[1]! > stage.height + 1;
+        if (opening.shown[0]! <= stage.width && stage.aside > 1) failures.push(`${tag}: variant ${number} fits across the full-screen viewer and stands ${Math.round(stage.aside)} px aside`);
         if (hinted !== translate(lang, `viewer.hint.${phone ? "touch" : "mouse"}.${moves ? "zoomed" : "fit"}`)) failures.push(`${tag}: variant ${number} opens full screen without saying how it moves and zooms ("${hinted}")`);
         await shot(page, { variant: number, name: names[number], width, theme, lang, engine, suffix: "expanded", note: `the full-screen viewer as it opens: labels at ${openedPx.toFixed(1)} px` });
         /* "0" gives the whole drawing, which has to be whole in the viewer. */
