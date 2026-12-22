@@ -590,7 +590,7 @@ test(`persisted automatic ${state} sender alarm is retired after process restart
     expect(exit, stderr).toBe(0);
     expect(JSON.parse(stdout)).toMatchObject({ alarm: { state: "cancelled", reason: legacy.reason, text: legacy.text },
       started: recovery === "different-recipient" ? 1 : 0,
-      warningStatus: recovery === "delivered" || recovery === "different-recipient" ? "delivered" : warning ? "uncertain" : null });
+      warningStatus: recovery === "delivered" || recovery === "different-recipient" ? "delivered" : warning ? "failed" : null });
     if (recovery !== "owner-compaction") {
       expect(active.registry.deliverySnapshotForOperation(automatic.operationId).deliveryOperationOwners[automatic.operationId]?.clientMessageId)
         .toBe(spawnNoticeMessageId(child.conversationId, `legacy-turn-${state}`));

@@ -354,7 +354,7 @@ test(`production journal queue refuses a revoked owner's first prompt without a 
     await kickStructuredDeliveryQueue();
     expect(send).not.toHaveBeenCalled();
     if (phase === "during delivering journal write") expect(writer.mock.calls.some(call => call[1] === "delivering")).toBe(true);
-    expect(f.journal.operationResult(operationId)?.receipt.status).toBe(phase === "before dispatch" ? "uncertain" : "failed");
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
   } finally {
     writer.mockRestore(); send.mockRestore(); await f.cleanup();
     if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;

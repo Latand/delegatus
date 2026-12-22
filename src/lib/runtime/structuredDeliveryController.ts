@@ -1450,12 +1450,14 @@ export async function bindStructuredDeliveryQueue(
             status === "uncertain" ? "failed" : status,
             details?.reason ?? null,
             /* The disposition the record has to keep: actuation began, so a
-               resend can duplicate it. The dead-stage refusal proves loss only
-               with its queued-only journal fence and no earlier unverified
-               actuation. Other failures carry no new disposition. */
+               resend can duplicate it. A failure proves loss only with a
+               journal fence that found the send still queued and no earlier
+               unverified actuation, of this send or of the one it retries.
+               Other failures carry no new disposition. */
             status === "uncertain" ? "unverified"
               : status === "failed" && (details?.reason === DEAD_STAGE_HOST_REASON
-                || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true)
+                || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true
+                || options?.requirePristineAdmission === true && !result.receipt.presentationOperationId)
                 && options?.fromStatuses?.length && options.fromStatuses.every(value => value === "pending" || value === "queued")
                 && result.receipt.deliveryUnverified !== true ? "lost" : undefined,
             /* The journal receipt, not these details: it carries the route the

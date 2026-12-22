@@ -1194,6 +1194,45 @@ test("late canonical delivery remains observable after seat rotation", async () 
   } finally { active.close(); }
 });
 
+test.each(["kept", "compacted"] as const)("a late arrival closes both the count and the sender's warning (reservation %s)", async (retention) => {
+  const active = fixture(`late-arrival-${retention}`, { engine: "claude", sqlite: true });
+  try {
+    const sender = secondConversation(active, "late-arrival-sender");
+    const origin = { kind: "agent" as const, role: "reviewer", conversationId: sender.conversationId };
+    const { operationId, deliveryId } = acceptSend(active, { text: "review the release", clientMessageId: `late-arrival-${retention}`, origin });
+    const other = acceptSend(active, { text: "never arrived", clientMessageId: `still-unproven-${retention}`, origin });
+    const ledger = new FileClaudeDeliveryLedger();
+    ledger.recordQueued(active.generationId, { id: operationId, text: "review the release" }, "queued-next-turn");
+    for (const send of [{ operationId, deliveryId }, other]) {
+      active.journal.transitionOperation(send.operationId, "delivering");
+      active.journal.transitionOperation(send.operationId, "uncertain", { reason: SEND_UNVERIFIED_REASON });
+      active.registry.recordDeliveryOutcome(send.deliveryId, "failed", SEND_UNVERIFIED_REASON, "unverified");
+      failureNotices.recordSendFailureNotice(active.registry, send.operationId, "uncertain", SEND_UNVERIFIED_REASON);
+    }
+    if (retention === "compacted") {
+      setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+      active.registry.compactDeliveryReservations();
+      setSystemTime();
+    }
+    expect(!!active.registry.heldDeliveryById(deliveryId)).toBe(retention === "kept");
+    expect(active.registry.incomingDeliveryHealth(active.conversationId)?.uncertain).toBe(2);
+
+    /* The recipient's turn ran past every deadline before it took the message. */
+    ledger.confirmDelivered(active.generationId, operationId, "late-user-turn");
+    const effects = active.journal.effectBatch(100);
+    const read = (id: string) => resolveSendReceipt(id, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
+    expect(await read(operationId)).toMatchObject({ state: "delivered", resend: "not-needed" });
+    expect(await read(other.operationId)).toMatchObject({ state: "failed", resend: "verify-first" });
+    expect(active.registry.incomingDeliveryHealth(active.conversationId)?.uncertain).toBe(1);
+    expect(active.registry.unconfirmedDeliveryOwners(active.conversationId).map(owner => owner.command.operationId)).toEqual([other.operationId]);
+    expect(failureNotices.readSendFailureNotice(operationId)?.state).toBe("cancelled");
+    expect(failureNotices.readSendFailureNotice(other.operationId)?.state).toBe("pending");
+    expect(active.journal.effectBatch(100)).toEqual(effects);
+    /* This file shares one notice store; later tests count its open warnings. */
+    failureNotices.cancelSendFailureNotice(other.operationId);
+  } finally { active.close(); }
+});
+
 test("a late canonical acknowledgement corrects the progress record that ended uncertain, kept across reopen, and sends nothing", async () => {
   /* Review of incident 2026-10-06: the receipt read corrected the delivery
      record and left the progress record saying `uncertain` beside it, and

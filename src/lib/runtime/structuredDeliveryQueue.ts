@@ -3,7 +3,7 @@ import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
 import type { ConfirmedSendEvidence } from "./confirmedSend";
 import { SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
-import { DELIVERY_UNVERIFIED_AFTER_ACTUATION, INJECTION_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION, INJECTION_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 import { withHostStopOrigin } from "./hostExit";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { composeBatch, type InboxMember } from "./inboxBatch";
@@ -63,6 +63,8 @@ interface StructuredOperationStatus {
       so an executor that did not issue the interrupt still reports it. */
   delivery?: string | null;
   interruptedTurnId?: string | null;
+  /** The send this operation retries. */
+  presentationOperationId?: string;
 }
 
 export interface StructuredDeliveryQueuePort {
@@ -2426,7 +2428,7 @@ export class StructuredDeliveryQueue {
         return this.fenceUnavailable();
       }
       if (settled.value) {
-        await this.terminalizeUnverified(effect.operationId, DELIVERY_FENCED_BY_SETTLEMENT);
+        await this.fenceSettled(effect.operationId, durableStatuses.get(effect.operationId));
         continue;
       }
       const host = this.resolveHost(effect.conversationId);
@@ -3798,6 +3800,23 @@ export class StructuredDeliveryQueue {
       case "differs": return "abandoned";
       default: return "unproven";
     }
+  }
+
+  /**
+   * Ends a send the delivery record settled first. One the journal still holds
+   * as admitted was never handed to anybody and is named as not sent. A retry
+   * keeps the unverified ending: it is reported under the send it replaces,
+   * and that one may have arrived.
+   */
+  private async fenceSettled(operationId: string, durable: StructuredOperationStatus | null | undefined): Promise<void> {
+    if (neverDispatched(durable) && !durable?.presentationOperationId) {
+      try {
+        await this.transitionUnlessSettled(operationId, "failed", { reason: DELIVERY_NEVER_HANDED_OVER },
+          { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+        return;
+      } catch { /* The journal could not prove it, so nothing here may claim it. */ }
+    }
+    await this.terminalizeUnverified(operationId, DELIVERY_FENCED_BY_SETTLEMENT);
   }
 
   /**
