@@ -32,6 +32,8 @@ work identically for live and deleted checkouts:
    repo is the path prefix before the first `worktrees`/`.worktrees` segment;
    specialized `.claude`/`.codex` containers are left to #2/#4. The
    first container wins, so a worktree-of-a-worktree groups under the outermost repo.
+   `worktreeFromSharedCheckout` follows it: the checkouts `scripts/stage-checkout.ts`
+   lends, at `<repo>/.git/delegatus-checkouts/<name>`.
 4. `worktreeFromCodexPath` — Codex worktrees at `~/.codex/worktrees/<hash>/<Repo>`
 
 Only then the **disk-dependent** resolvers, as fallbacks:
@@ -253,17 +255,24 @@ variable the project's instruction files name". Here that is `LLV_STATE_DIR`:
 besides HOME, XDG_CONFIG_HOME and TMPDIR, isolate `LLV_STATE_DIR` for every
 test run.
 
-Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR` and `GOMODCACHE` when
+Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `GOMODCACHE`,
+`GOCACHE` and `GOTOOLCHAIN` when
 isolating HOME or the XDG directories. Use the shared package caches in place and leave
 uv at its default link mode. Never copy a cache into scratch. A check that
-needs a clean cache can explicitly set its own cache directory under TMPDIR and record that
-choice in its report. If a check modifies installed files, use
+needs a clean cache can set an empty cache under the check directory, remove it
+when the check and its subprocesses finish, and record the choice in its report.
+If a check modifies installed files, use
 `UV_LINK_MODE=copy` for that environment only. A restricted stage that needs
-to install can explicitly select a cache under TMPDIR.
+to install can select a writable cache under the check directory.
 
-Reuse one scratch copy of large state across probes. Use a Git worktree for
-repository probes, or hardlink files that each probe only reads. Delete each
-probe directory as soon as its run and subprocesses finish.
+Never copy the repository into scratch. `bun scripts/stage-checkout.ts <commit>`
+prints a clean checkout shared by every stage on the machine, for reading and
+running only; `--edit <commit>` prints a private one, removed when the stage ends.
+Start a dg-run job with `bun scripts/stage-checkout.ts --job [<commit>] -- dg-run
+[options] -- <command>`: it freezes the working tree (or the commit) as hard links
+to the shared checkout and removes that source when the job ends. No `-C`.
+Reuse one scratch copy of large state across probes, or hardlink files that each
+probe only reads. Delete each probe directory as soon as its run finishes.
 
 ## This repository is public — publication surfaces carry no identities
 

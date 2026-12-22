@@ -314,7 +314,7 @@ test("a pass bounds release work and a later pass drains the remaining backlog",
   for (const dir of h.dirs) for (const file of [dir, path.join(dir, ".next/DELEGATUS_RELEASE_READY"), path.join(dir, ".next/BUILD_ID")]) fs.utimesSync(file, at, at);
   Object.assign(h.ports, { maxCandidates: 2 });
   const first = await h.run();
-  expect(first.removed).toHaveLength(1);
+  expect(first.removed).toHaveLength(2);
   expect(first.kept.some(row => row.reason === "pass-budget")).toBeTrue();
   const second = await h.run();
   expect(second.removed).toHaveLength(2);
@@ -604,8 +604,8 @@ test("a process entering cache trash during owner IPC is refused at the closed g
   expect(exists(path.join(h.dirs[0]!, ".next/cache/fetch-cache/runtime"))).toBeTrue();
 }, 30_000);
 
-test("recent and newest-K releases are kept; K follows LLV_SELF_UPDATE_KEEP_RELEASES", async () => {
-  const h = fixture(); h.ports.env = { LLV_SELF_UPDATE_KEEP_RELEASES: "1" };
+test("recent releases stay and count toward the newest K; K follows LLV_SELF_UPDATE_KEEP_RELEASES", async () => {
+  const h = fixture(); h.ports.env = { LLV_SELF_UPDATE_KEEP_RELEASES: "2" };
   fs.utimesSync(path.join(h.dirs[1]!, ".next/BUILD_ID"), new Date(h.now), new Date(h.now));
   const report = await h.run();
   expect(report.kept).toContainEqual(expect.objectContaining({ dir: h.dirs[1], reason: "recent" }));
@@ -613,13 +613,14 @@ test("recent and newest-K releases are kept; K follows LLV_SELF_UPDATE_KEEP_RELE
   expect(report.removed).toHaveLength(5);
 });
 
-test("the cleaner retains the newest 15, the running release and pinned data", async () => {
+test("the cleaner retains the configured newest three, the running release, its rollback target and pinned data", async () => {
   const h = fixture(20), git = h.ports.git!;
   h.ports.git = async (args, cwd) => {
     const result = await git(args, cwd);
     return args[0] === "worktree" && args[1] === "list" ? { ...result, stdout: `worktree ${h.root}\0HEAD main\0\0${result.stdout}` } : result;
   };
-  const running = h.dirs[1]!, pinned = h.dirs[2]!;
+  const running = h.dirs[1]!, pinned = h.dirs[2]!, rollback = h.dirs[5]!;
+  h.inputs.rollbackPointers = [JSON.stringify({ dir: rollback })];
   fs.writeFileSync(h.record.releasePointer, JSON.stringify({ dir: running }));
   fs.writeFileSync(path.join(pinned, ".delegatus-keep"), "");
   const journal: Array<{ phase: string; directory: string; bytes: number; proof: string }> = [];
@@ -627,12 +628,12 @@ test("the cleaner retains the newest 15, the running release and pinned data", a
     journal: (phase, directory, bytes, proof) => journal.push({ phase, directory, bytes, proof }) };
   const report = await h.run();
   expect(report.errors).toEqual([]);
-  const removed = [h.dirs[0]!, h.dirs[3]!, h.dirs[4]!];
+  const removed = h.dirs.slice(0, -3).filter(dir => ![running, pinned, rollback].includes(dir));
   expect(report.removed.map(row => row.dir)).toEqual(removed);
   expect(journal).toEqual(removed.flatMap(directory => ["intent", "removed"].map(phase => expect.objectContaining({
-    phase, directory, bytes: expect.any(Number), proof: expect.stringContaining("beyond newest 15"),
+    phase, directory, bytes: expect.any(Number), proof: expect.stringContaining("beyond newest 3"),
   }))));
-  for (const dir of [running, pinned, ...h.dirs.slice(-15)]) expect(exists(dir)).toBeTrue();
+  for (const dir of [running, pinned, rollback, ...h.dirs.slice(-3)]) expect(exists(dir)).toBeTrue();
   expect(exists(path.join(running, ".next/cache/webpack/cache"))).toBeTrue();
 }, 30_000);
 
@@ -756,7 +757,7 @@ test("release retention leaves Cleaner quarantine to Cleaner recovery and restor
   try {
   fs.mkdirSync(state, { recursive: true });
   createCleanerJournal(originalPass);
-  const proof = "verified release beyond newest 15 with owner and process checks clear";
+  const proof = "verified release beyond newest 3 with owner and process checks clear";
   cleanerJournal(originalPass, "release")("intent", h.dirs[1]!, 4096, proof);
   const trashJournal = path.join(state, "release-trash-interrupted-cleaner.json");
   quarantined = quarantineTree(h.dirs[1]!, trashJournal, { sha: h.shas[1]!, age: h.now - 20 * DAY }, { passId: originalPass, proof });
@@ -1257,6 +1258,80 @@ test.each(["active", "rollback", "process", "mount"] as const)("late %s protecti
   const report = await h.run();
   expect(acquired).toBeTrue(); expect(fs.existsSync(target)).toBeTrue();
   expect(report.removed.some(row => row.dir === target)).toBeFalse();
+});
+
+const ageCandidate = (h: ReturnType<typeof realReleaseFixture>) => {
+  const old = new Date(h.now - 4 * DAY);
+  for (const file of [h.candidate, ".next", ".next/DELEGATUS_RELEASE_READY", ".next/BUILD_ID"].map(file => path.resolve(h.candidate, file)))
+    if (fs.existsSync(file)) fs.utimesSync(file, old, old);
+};
+
+test.each([true, false])("a release holding the build's loose type file expires once its owner answers the claim; fences=%s", async fences => {
+  const h = realReleaseFixture();
+  fs.mkdirSync(path.join(h.root, "source/.git/info"), { recursive: true });
+  fs.appendFileSync(path.join(h.root, "source/.git/info/exclude"), "next-env.d.ts\n");
+  fs.writeFileSync(path.join(h.candidate, "next-env.d.ts"), "generated\n");
+  ageCandidate(h);
+  // The serving owner fences a named release and nothing else, as the update service does.
+  h.ports.current = claim => ({ record: h.record, inputs: h.inputs, fenced: fences && claim === h.candidate });
+  const report = await h.run();
+  expect(report.errors).toEqual([]);
+  expect(fs.existsSync(h.candidate)).toBe(!fences);
+  if (!fences) expect(fs.readFileSync(path.join(h.candidate, "next-env.d.ts"), "utf8")).toBe("generated\n");
+});
+
+test.each([true, false])("bytecode Python left beside a release's script leaves with it; without its script it stays; script=%s", async script => {
+  const h = realReleaseFixture();
+  fs.mkdirSync(path.join(h.candidate, "__pycache__"));
+  fs.writeFileSync(path.join(h.candidate, "__pycache__", script ? "source.cpython-312.pyc" : "unknown.cpython-312.pyc"), "bytecode");
+  if (script) {
+    // The script the bytecode belongs to is tracked in the release.
+    fs.writeFileSync(path.join(h.root, "source/source.py"), "print()\n");
+    h.git(["add", "."]); h.git(["-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qm", "script"]);
+    const sha = h.git(["rev-parse", "HEAD"]), directory = path.join(h.record.releasesDir, sha.slice(0, 12));
+    h.git(["worktree", "remove", "--force", h.candidate]);
+    h.git(["worktree", "add", "--detach", directory, sha]);
+    h.candidate = directory;
+    fs.mkdirSync(path.join(directory, ".next")); fs.mkdirSync(path.join(directory, "__pycache__"));
+    fs.writeFileSync(path.join(directory, ".next/DELEGATUS_RELEASE_READY"), sha); fs.writeFileSync(path.join(directory, ".next/BUILD_ID"), "fixture");
+    fs.writeFileSync(path.join(directory, "__pycache__/source.cpython-312.pyc"), "bytecode");
+  }
+  ageCandidate(h);
+  const report = await h.run();
+  expect(report.errors).toEqual([]);
+  expect(fs.existsSync(h.candidate)).toBe(!script);
+  if (!script) expect(report.kept).toContainEqual(expect.objectContaining({ dir: h.candidate, reason: "uncommitted" }));
+});
+
+test.each(["registered", "tampered", "renamed"] as const)("the Cleaner retires a %s release built without a ready marker only when the checkout recorded it", async kind => {
+  const h = realReleaseFixture();
+  fs.unlinkSync(path.join(h.candidate, ".next/DELEGATUS_RELEASE_READY"));
+  let candidate = h.candidate;
+  if (kind === "tampered") fs.writeFileSync(path.join(candidate, ".git"), fs.readFileSync(path.join(h.active, ".git")));
+  if (kind === "renamed") {
+    // A worktree someone made here under a name that is no commit of a deploy.
+    candidate = path.join(h.record.releasesDir, "abcdefabcdef");
+    h.git(["worktree", "move", h.candidate, candidate]);
+  }
+  h.candidate = candidate;
+  ageCandidate(h);
+  h.ports.cleaner = { id: fixtureCleanerId("77777777", "7777", "4777", "8777", "777777777777"), allowed: () => true, dryRun: false, journal: () => {} };
+  const report = await h.run();
+  expect(fs.existsSync(candidate)).toBe(kind !== "registered");
+  if (kind === "registered") expect(report.removed.map(row => row.dir)).toEqual([candidate]);
+  else expect(report.kept).toContainEqual({ dir: candidate, reason: "release ownership unproven", bytes: 0 });
+});
+
+test("releases of the last day count toward the configured number and kept ones never spend the turn of removable ones", async () => {
+  const h = fixture(10);
+  h.ports.env = { LLV_SELF_UPDATE_KEEP_RELEASES: "3" };
+  h.ports.maxCandidates = 6;
+  for (const dir of h.dirs.slice(-3)) fs.utimesSync(path.join(dir, ".next/BUILD_ID"), new Date(h.now - 1000), new Date(h.now - 1000));
+  const report = await h.run();
+  expect(report.errors).toEqual([]);
+  // dirs[0] is the running release: six older ones leave in one pass.
+  expect(h.dirs.filter(exists)).toEqual([h.dirs[0]!, ...h.dirs.slice(-3)]);
+  expect(report.kept.filter(row => row.reason === "recent")).toHaveLength(3);
 });
 
 test("a clean disposable release still expires", async () => {

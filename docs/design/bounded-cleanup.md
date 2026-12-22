@@ -361,7 +361,17 @@ Protected, never removed:
 | **Used by a running process** | §3.4 scan: any process whose cwd, exe, root, open file, mapped file, argv token or environment value is inside or names the release path. Read once to choose, and again immediately before each removal |
 | **Pinned** | `git worktree lock` on the release (the porcelain `locked` line). A locked release is skipped and reported |
 | **Recent** | built within the last 24 h. Age is the newest of `.next/DELEGATUS_RELEASE_READY`, `.next/BUILD_ID` and the directory's own mtime (package: the container's `package.json`) |
-| **Newest K** | the `K` most recent remaining candidates by the same age, `K = LLV_SELF_UPDATE_KEEP_RELEASES`, default 3, minimum 1 |
+| **Newest K** | the `K` most recent candidates by the same age beside the active, rollback, pinned and used ones, `K = LLV_SELF_UPDATE_KEEP_RELEASES`, default 3, minimum 1. A recent release counts as one of them. The disk cleaner uses the same `K` |
+
+A release the cleaner removes must be one a deploy made: a detached worktree of
+the install checkout, named by its commit, that either carries the ready marker
+or that the checkout's own Git registration and the release's Git file name in
+both directions (`releaseRegisteredBy`). The checkout deploy builds in place and
+writes no marker, so a missing marker proves nothing against a release.
+
+A pass handles what may leave first and spends its remaining allowance on
+measuring what stays. Loose generated files, such as `next-env.d.ts`, are
+removed only while the serving owner's claim fences the release.
 
 The "recent" and "newest K" rules cover processes that use a release
 without a visible reference at the moment of the scan. A pipeline stage's brief
@@ -371,7 +381,7 @@ check. On the busiest recent day there were eight deploys, so 24 hours plus
 three covers any stage that lives less than a day past the deploy that
 superseded its release.
 
-**Bound.** Retained releases = protected ∪ recent ∪ newest K. With eight
+**Bound.** Retained releases = protected ∪ recent ∪ newest K, where the recent ones fill K first. With eight
 deploys a day that is about ten directories. After cache reclamation each is
 about 0.9 GB (sources, `node_modules`, `.next` without `cache/webpack`, `dist`),
 so about 9 GB, against 91 GB and 49 releases on 2026-10-14. Past the bound,
