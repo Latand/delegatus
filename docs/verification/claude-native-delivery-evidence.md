@@ -76,11 +76,17 @@ result on 2.1.334, and it refused 2.1.354 behind a wrapper that removes
 | Delayed consumption | proven |
 | Interruption | proven |
 | Permission answers and cancellation | proven |
-| Restart, with settled and with unconfirmed inputs | proven |
+| Restart, with settled and with unconfirmed inputs, during a held API response and during a running tool call | proven |
 | Operation ids, original receipts and image payloads are preserved | proven |
 | Ambiguous evidence stays unconfirmed and causes no second write | proven |
 | Running state follows CLI result boundaries; a later send is written once | proven |
 | Without admission a message waits for the end of the turn | proven |
+
+After a restart inside a batch, a later message is written once and delivered,
+also after a second restart. The inputs already written to the stopped process
+stay unconfirmed: the CLI had not sent them to the API, and Delegatus never
+writes them again. A CLI stopped before it saved the first message of a new
+conversation leaves no session to resume, with or without native delivery.
 
 A turn answered by the real provider was not exercised. How a model acts on a
 message it reads in the middle of a turn is therefore unproven.
@@ -232,7 +238,10 @@ inputs keep their writer custody. A bounded observation set retains timed-out
 or ambiguously consumed inputs; an exact late proof repairs only its originals.
 Restart loses positive in-memory writer custody and reconstructs the stronger
 fence from every unresolved durable intent. It cannot reset uncertainty into
-permission to write again.
+permission to write again. When the recorded writer process is proven dead, that
+fence covers its own inputs only: they stay unconfirmed and are never written
+again, and new inputs go to the successor. A writer that is alive or cannot be
+identified still closes the session to new inputs.
 
 The native stream reducer pauses stdout at 512 accepted work items, retaining
 the unparsed suffix and resuming after its bounded persistence window drains.

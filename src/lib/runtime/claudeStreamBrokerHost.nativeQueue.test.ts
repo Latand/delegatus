@@ -121,13 +121,17 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
         transition: async (...args) => { current.transitionOperation(...args); },
       }, () => host!).drain();
       const accepted = proof === "consumed" || proof === "durable-arrival" || proof === "terminal";
+      // A dead writer's unproven input stays fenced without holding the queue behind it.
+      const drains = proof !== "writer-unverified";
+      const held = proof === "consumed" || proof === "durable-arrival";
       host = await f.open(true);
       expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
-      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal");
+      expect(host.resumeDeliveryUnresolved).toBe(held || !drains);
       await drain(journal);
-      if (accepted) {
+      if (drains) {
         await f.until(() => journal!.operationResult(followup.operationId)?.receipt.status === "delivered");
-        expect(await host.send(original)).toMatchObject({ outcome: "turn-started", turnId: original.id });
+        if (accepted) expect(await host.send(original)).toMatchObject({ outcome: "turn-started", turnId: original.id });
+        else await expect(host.send(original)).rejects.toThrow("uncertain");
         await f.finish(host, [followup.operationId]);
         expect(host.resumeDeliveryUnresolved).toBe(false);
         // Later progress on a different turn hides the original open request.
@@ -144,18 +148,18 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
       journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
       f.store.invalidate(sessionId);
       host = await f.open(true);
-      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal" && !accepted);
+      expect(host.resumeDeliveryUnresolved).toBe(!drains);
       const heldTurns = f.store.load(sessionId).filter(event => event.kind === "item" && event.turnId === original.id);
-      expect(heldTurns).toHaveLength(accepted && proof !== "terminal" ? 1 : 0);
+      expect(heldTurns).toHaveLength(held ? 1 : 0);
       journal.executeOperation(followup);
       await drain(journal);
       expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({
-        conversationId, operationId: followup.operationId, status: accepted ? "delivered" : "queued",
+        conversationId, operationId: followup.operationId, status: drains ? "delivered" : "queued",
       });
       expect(new FileClaudeDeliveryLedger(f.ledgerDirectory).load(sessionId)[0]).toMatchObject({
         entry: { id: original.id }, delivered: accepted, native: { inputUuid },
       });
-      expect(f.wire.map(frame => frame.message)).toHaveLength(accepted ? 1 : 0);
+      expect(f.wire.map(frame => frame.message)).toHaveLength(drains ? 1 : 0);
     } finally {
       await host?.release();
       journal?.close();
@@ -163,8 +167,8 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
     }
   }, 30_000);
 
-test.each(["dead", "parallel", "unverified", "sidechain", "answered", "foreign", "unmatched"] as const)(
-  "a tool cut isolates only the departed writer's unconfirmed input (%s)", async scenario => {
+test.each(["tool-result", "tool-running", "answered", "no-transcript", "writer-alive"] as const)(
+  "a dead writer's unconfirmed inputs stay fenced while a later input is written once (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-cut-"));
     const sessionId = nativeUuid(700);
     const f = await admissionFixture(directory, sessionId);
@@ -180,24 +184,23 @@ test.each(["dead", "parallel", "unverified", "sidechain", "answered", "foreign",
         contentDigest: ledger.load(sessionId)[0]!.entry.contentDigest,
       })).toBe("accepted");
       const old = { id: "resume-input", text: "fixture resume" };
+      const departed = { pid: process.pid, startIdentity: scenario === "writer-alive"
+        ? procBackend.processIdentity(process.pid)! : "departed-writer" };
       await ledger.recordNativeIntent(sessionId, old, "turn-started", {
         sessionId, writerId: nativeUuid(701), version: 1, inputUuid: nativeUuid(702), intent: "may-have-written",
-        process: { pid: process.pid, startIdentity: scenario === "unverified"
-          ? procBackend.processIdentity(process.pid)! : "departed-writer" },
-      });
+        process: departed });
+      const follower = { id: "resume-follower", text: "fixture follower" };
+      await ledger.recordNativeIntent(sessionId, follower, "queued-next-turn", {
+        sessionId, writerId: nativeUuid(701), version: 1, inputUuid: nativeUuid(705), intent: "may-have-written", process: departed });
       f.store.append(sessionId, { seq: 1, kind: "turn-started", turnId: wake.id });
       const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
       fs.mkdirSync(path.dirname(transcript), { recursive: true });
-      fs.writeFileSync(transcript, [
-        /* Parallel calls are written interleaved: each call row is followed by its own result row. */
-        ...(scenario === "parallel" ? [
-          { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "first" }] } },
-          { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "first", content: "done" }] } },
-        ] : []),
+      if (scenario !== "no-transcript") fs.writeFileSync(transcript, [
         { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "lookup" }] } },
-        { type: "user", isSidechain: scenario === "sidechain",
-          message: { role: "user", content: [{ type: "tool_result", tool_use_id: scenario === "unmatched" ? "other" : "lookup", content: "done" }] } },
-        { type: "api-request", id: "next", sessionId: scenario === "foreign" ? nativeUuid(705) : sessionId },
+        ...(scenario === "tool-running" ? [] : [
+          { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "lookup", content: "done" }] } },
+          { type: "api-request", id: "next" },
+        ]),
         ...(scenario === "answered" ? [{ type: "assistant", message: { role: "assistant", stop_reason: "end_turn" } }] : []),
       ].map(row => JSON.stringify({ sessionId, ...row, timestamp: "2026-07-12T12:00:00Z" })).join("\n") + "\n");
       const next = { id: "operator-next", text: "fixture next", expectedTurnId: null };
@@ -205,8 +208,8 @@ test.each(["dead", "parallel", "unverified", "sidechain", "answered", "foreign",
       expect(f.store.load(sessionId)[1]).toMatchObject({ seq: 2, kind: "delta" });
       expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
       expect(await host.send(wake)).toMatchObject({ outcome: "turn-started", turnId: wake.id });
-      await expect(host.send(old)).rejects.toThrow("uncertain");
-      if (scenario !== "dead" && scenario !== "parallel") {
+      for (const input of [old, follower]) await expect(host.send(input)).rejects.toThrow("uncertain");
+      if (scenario === "writer-alive") {
         expect(await host.send(next)).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
         expect(f.wire).toHaveLength(0);
         return;
@@ -215,11 +218,11 @@ test.each(["dead", "parallel", "unverified", "sidechain", "answered", "foreign",
       await f.finish(host, [next.id]);
       await host.release();
       f.store.invalidate(sessionId);
-      fs.writeFileSync(transcript, "");
       host = await f.open(true);
-      await expect(host.send(old)).rejects.toThrow("uncertain");
+      for (const input of [old, follower]) await expect(host.send(input)).rejects.toThrow("uncertain");
       expect(host.resumeDeliveryUnresolved).toBeFalse();
-      expect(ledger.load(sessionId).map(row => [row.entry.id, row.delivered])).toEqual([[wake.id, true], [old.id, false], [next.id, true]]);
+      expect(ledger.load(sessionId).map(row => [row.entry.id, row.delivered]))
+        .toEqual([[wake.id, true], [old.id, false], [follower.id, false], [next.id, true]]);
       expect(f.wire).toHaveLength(1);
     } finally {
       await host?.release();
@@ -254,10 +257,6 @@ test.each([false, true])("native intent refusal preserves the correct write fenc
       expect(await host.send({ id: "later", text: "fixture later" })).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
       expect(f.wire).toHaveLength(1);
       expect(ledger.load(sessionId).map(row => row.entry.id)).toEqual(["active", "rejected"]);
-      await host.release(); host = await f.open(true);
-      await expect(host.send({ id: "rejected", text: "fixture rejected" })).rejects.toThrow("uncertain");
-      expect(await host.send({ id: "fresh", text: "fixture fresh" })).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
-      expect(f.wire).toHaveLength(1);
       const journal = new RuntimeJournal(path.join(directory, "receipt-runtime.sqlite"), { structuredHosts: true });
       const progressFile = path.join(directory, "progress.sqlite");
       const progress = new DeliveryProgressStore(progressFile);
@@ -277,6 +276,13 @@ test.each([false, true])("native intent refusal preserves the correct write fenc
         expect(readDeliveryProgress(["receipt-refusal"], progressFile).get("receipt-refusal")?.refusal)
           .toMatchObject({ component: "claude-native-broker", stage: "admission", reason: "native-evidence-uncertain" });
       } finally { progress.close(); journal.close(); }
+      expect(f.wire).toHaveLength(1);
+      // The successor of the dead writer keeps that input fenced and takes a new one.
+      await host.release(); host = await f.open(true);
+      await expect(host.send({ id: "rejected", text: "fixture rejected" })).rejects.toThrow("uncertain");
+      expect(await host.send({ id: "fresh", text: "fixture fresh" })).toMatchObject({ outcome: "turn-started", turnId: "fresh" });
+      await f.finish(host, ["fresh"]);
+      expect(f.wire).toHaveLength(2);
     } else {
       const follower = host.send({ id: "follower", text: "fixture follower" }); pending.push(follower);
       await f.until(() => f.wire.length === 2);
@@ -880,6 +886,10 @@ test.skipIf(!binary).each([
           await wait(() => store.load(host!.identity.sessionId).some(event => event.kind === "turn-ended" && event.turnId === pending[2]!.operationId));
           if (journal.operationResult(pending[2]!.operationId)?.receipt.status === "delivered") {
             expect(ledger.load(host.identity.sessionId)[3]!.delivered).toBe(true);
+          }
+          // Stopping the running turn loses none of the inputs written behind it.
+          if (mode === "native-enabled-interruption") {
+            expect(pending.map(input => journal.operationResult(input.operationId)?.receipt.status)).toEqual(["delivered", "delivered", "delivered"]);
           }
           for (const input of [incumbent, ...pending]) expect(journal.executeOperation(input).replayed).toBe(true);
           await queue.drain();
@@ -1911,7 +1921,7 @@ test.skipIf(!binary)("installed CLI burst retains terminal ownership", async () 
 },60000);
 
 
-test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer delivery-controller process restart preserves %s originals", async cut => {
+test.skipIf(!binary).each(["completed", "unconfirmed", "held-response", "running-tool"] as const)("native Viewer delivery-controller process restart preserves %s originals", async cut => {
   const { startNativeClaudeRuntime } = await import("./fixtures/claudeNativeRuntime");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-controller-"));
   const requests: Array<{ messages: unknown[] }> = [];
@@ -1922,15 +1932,19 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     const body = await request.json() as { tools?: unknown; messages: unknown[] };
     if (new URL(request.url).pathname !== "/v1/messages" || body.tools === undefined) return new Response("{}", { status: 404 });
     requests.push(body);
-    await held;
+    const tool = cut === "running-tool" && requests.length === 1;
+    if (!tool) await held;
     const message = { id: `msg_controller_${requests.length}`, type: "message", role: "assistant", model: "fixture-model", content: [],
       stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
     return new Response([
       event("message_start", { type: "message_start", message }),
-      event("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
-      event("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "fixture response" } }),
+      event("content_block_start", { type: "content_block_start", index: 0, content_block: tool
+        ? { type: "tool_use", id: "toolu_controller", name: "Bash", input: {} } : { type: "text", text: "" } }),
+      event("content_block_delta", { type: "content_block_delta", index: 0, delta: tool
+        ? { type: "input_json_delta", partial_json: JSON.stringify({ command: "touch tool-started; sleep 30", description: "wait" }) }
+        : { type: "text_delta", text: "fixture response" } }),
       event("content_block_stop", { type: "content_block_stop", index: 0 }),
-      event("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_delta", { type: "message_delta", delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
       event("message_stop", { type: "message_stop" }),
     ].join(""), { headers: { "content-type": "text/event-stream" } });
   } });
@@ -1951,6 +1965,18 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     for (let i = 0; i < 1200 && !before.wire.some(frame => frame.type === "user"); i++) {
       await Bun.sleep(25); before = await runtime.call("/snapshot");
     }
+    if (cut === "running-tool") {
+      for (let i = 0; i < 1200 && !fs.existsSync(path.join(directory, "tool-started")); i++) await Bun.sleep(25);
+      expect(fs.existsSync(path.join(directory, "tool-started"))).toBe(true);
+    }
+    if (cut === "held-response") {
+      // The cut falls inside a request. A CLI stopped before it saved the first
+      // message of a new conversation leaves no session to resume.
+      const transcript = claudeTranscriptPath(directory, before.rows[0]!.native!.sessionId, path.join(directory, ".claude", "projects"));
+      const saved = () => requests.length > 0 && fs.existsSync(transcript) && fs.readFileSync(transcript, "utf8").includes("fixture restart-decision");
+      for (let i = 0; i < 1200 && !saved(); i++) await Bun.sleep(25);
+      expect(saved()).toBe(true);
+    }
     expect(before.health.protocolVersion).toBe(admittedVersion);
     expect(before.wire.filter(frame => frame.type === "user")).toHaveLength(1);
     {
@@ -1964,7 +1990,7 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
       if (cut === "unconfirmed") {
         for (let i = 0; i < 1200 && before.nativeQueued; i++) { await Bun.sleep(25); before = await runtime.call("/snapshot"); }
         expect(before.nativeQueued).toBe(false);
-      } else {
+      } else if (cut === "completed") {
         release();
         for (let i = 0; i < 1200 && (!before.rows.every(row => row.nativeResult) || before.health.status !== "idle"
           || before.memory.deliveredNativeTurnId !== before.rows.at(-1)!.native!.inputUuid); i++) { await Bun.sleep(25); before = await runtime.call("/snapshot"); }
@@ -1991,17 +2017,34 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     }
     for (const row of before.rows) await runtime.call("/command", command(row.entry.id));
     expect((await runtime.call("/snapshot")).wire.filter(frame => frame.type === "user")).toEqual([]);
-    if (cut === "completed") {
-      await runtime.call("/command", command("restart-later"));
-      let after = await runtime.call("/snapshot");
-      for (let i = 0; i < 1200 && !after.rows.find(row => row.entry.id === "restart-later")?.nativeResult; i++) { await Bun.sleep(25); after = await runtime.call("/snapshot"); }
-      expect(after.rows.map(row => row.entry.id)).toEqual(["restart-decision", "restart-first", "restart-second", "restart-later"]);
-      expect(after.wire.filter(frame => frame.type === "user")).toHaveLength(1);
-    } else {
-      expect(restored.nativeQueued).toBe(false);
+    if (cut !== "completed") {
       expect(restored.rows.slice(1).every(row => !row.delivered && !row.nativeNoWrite)).toBe(true);
       expect(restored.health.activeTurnRef).toBeNull();
     }
+    // Each later input reaches stdin once, after this restart and after another
+    // one, while the inputs of the dead writer keep their original outcome.
+    for (const id of ["restart-later", "restart-last"]) {
+      await runtime.call("/command", command(id));
+      let after = await runtime.call("/snapshot");
+      for (let i = 0; i < 1200 && !after.rows.find(row => row.entry.id === id)?.nativeResult; i++) { await Bun.sleep(25); after = await runtime.call("/snapshot"); }
+      const later = after.rows.find(row => row.entry.id === id)!;
+      expect(later.nativeResult).toBeDefined();
+      expect(after.wire.filter(frame => frame.type === "user").map(frame => frame.uuid)).toEqual([later.native!.inputUuid]);
+      expect(after.nativeQueued).toBe(true);
+      for (let i = 0; i < 1200 && after.journal.recentOperations?.find(row => row.operationId === id)?.status !== "delivered"; i++) {
+        await Bun.sleep(25); after = await runtime.call("/snapshot");
+      }
+      const status = (operationId: string) => after.journal.recentOperations?.find(row => row.operationId === operationId)?.status;
+      expect(status(id)).toBe("delivered");
+      expect(["restart-first", "restart-second"].map(status)).toEqual(Array(2).fill(cut === "completed" ? "delivered" : "uncertain"));
+      if (id === "restart-later") {
+        await runtime.stop(); runtime = undefined;
+        runtime = await startNativeClaudeRuntime(options);
+      }
+    }
+    const final = await runtime.call("/snapshot");
+    expect(final.rows.map(row => row.entry.id)).toEqual(["restart-decision", "restart-first", "restart-second", "restart-later", "restart-last"]);
+    if (cut !== "completed") expect(final.rows.slice(1, 3).every(row => !row.delivered)).toBe(true);
   } finally {
     release();
     if (runtime && process.env.LLV_EVIDENCE_DIR) {
