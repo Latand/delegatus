@@ -330,19 +330,28 @@ if (args[0] === "--namespace-guardian") {
   const identity = producerCommandIdentity(child.pid);
   producerReport("service", identity, { service: serviceEvidence, boundary: launch.namespace ? "namespace" : "direct" });
   let commandExit: number | null = null, commandSignal: string | null = null;
+  let commandSettled!: () => void;
+  const commandClosed = new Promise<void>(resolve => { commandSettled = resolve; });
   let cancellation: ProducerReport["cancellation"] = null;
   let settled = false;
   let stopExecutionTimer = () => {};
   const finish = async (code: number) => {
     if (settled) return;
     settled = true;
+    // Closing the broker ends a test as if its admission had failed. Stop the
+    // command first, so its worker entry cleans up for the cancellation.
+    const cancelled = commandExit === null && commandSignal === null && cancellation !== null;
+    if (cancelled) {
+      child.kill("SIGTERM");
+      await Promise.race([commandClosed, Bun.sleep(1_000)]);
+    }
     clearInterval(taskTimer);
     stopExecutionTimer();
     await stopNotify();
     try { if (saveTasks().denied > 0) code = GATE_TASK_LIMIT_EXIT; }
     catch (error) { console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); code = 1; }
     // Only a command that finished on its own leaves members worth draining.
-    const commandFinished = commandExit !== null || commandSignal !== null;
+    const commandFinished = !cancelled && (commandExit !== null || commandSignal !== null);
     const survivors = await serviceSurvivors(members, async () => {
       try { await broker.close(); } finally { budget.close(); }
     }, commandFinished ? undefined : 0);
@@ -350,7 +359,7 @@ if (args[0] === "--namespace-guardian") {
     // Its pending children are expected; the waiting client returns only after
     // that cleanup. A normal exit with children still refuses the check.
     if (survivors.length) {
-      const waitingForDeadlineCleanup = code === 124 && commandExit === null;
+      const waitingForDeadlineCleanup = code === 124 && !commandFinished;
       const diagnostic = `owned runner: ${waitingForDeadlineCleanup ? "processes awaiting deadline cleanup" : "surviving owned processes"}: ${survivors.map(member => `${member.pid} (${member.startIdentity})`).join(", ")}`;
       const token = process.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
       if (launch.output && token && !waitingForDeadlineCleanup) {
@@ -372,7 +381,11 @@ if (args[0] === "--namespace-guardian") {
     process.exit(survivors.length && code === 0 ? 1 : code);
   };
   child.once("error", error => { console.error(`owned runner: command could not start: ${error.message}`); void finish(1); });
-  child.once("exit", (code, signal) => { commandExit = code; commandSignal = signal; void finish(commandStatus(code, signal)); });
+  child.once("exit", (code, signal) => {
+    commandExit = code; commandSignal = signal;
+    commandSettled();
+    void finish(commandStatus(code, signal));
+  });
   // Reading counters needs no new task, including when fork/clone is refused.
   const taskTimer = setInterval(() => {
     try { if (tasks.sample().denied > 0) void finish(GATE_TASK_LIMIT_EXIT); }
@@ -384,7 +397,10 @@ if (args[0] === "--namespace-guardian") {
     if (refusal) cancellation ??= supervisorCancellation(refusal);
     if (refusal || !alive(launch.owner) || (launch.parent && !alive(launch.parent))) void finish(refusal === "deadline" ? 124 : 137);
   }, 100);
-  stopExecutionTimer = cpuBudgetTimer(launch.timeoutMs, budget.elapsed, () => { console.error("owned runner: deadline expired"); void finish(124); });
+  stopExecutionTimer = cpuBudgetTimer(launch.timeoutMs, budget.elapsed, () => {
+    cancellation ??= supervisorCancellation("deadline");
+    console.error("owned runner: deadline expired"); void finish(124);
+  });
   // A kernel watchdog bounds a hung supervisor while its execution timer
   // excludes queue waits. RuntimeMaxSec cannot be extended on older systemd.
   // A short-lived helper can fail under pressure while the command is healthy.
