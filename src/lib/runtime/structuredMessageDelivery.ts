@@ -143,7 +143,13 @@ export type StructuredMessageResult =
      Without it a hold was the one acceptance a caller could never ask about
      afterwards, which put `queued` back at the end of the story. */
   | { ok: true; structured: true; target: string | null; outcome: "held"; operationId: string; spawned?: boolean; waitReason?: string; detail?: string; deadlineAt?: string }
-  | { ok: false; structured: true; outcome: "failed"; error: string; status: number; operationId?: string; receipt?: RuntimeOperationReceipt; successorConversationId?: string; transportUncertain?: true; code?: string; seatConversationId?: string; admission?: "refused" };
+  | { ok: false; structured: true; outcome: "failed"; error: string; status: number; operationId?: string; receipt?: RuntimeOperationReceipt; successorConversationId?: string; transportUncertain?: true; code?: string; seatConversationId?: string; admission?: "refused";
+      /** With `CONTINUATION_ORPHAN_GRACE_CODE`: when the orphaned host is stopped unless it settles first. */
+      retryAt?: string };
+
+/** An automatic continuation refused because the conversation's orphaned host
+    is still inside its bounded grace. A retry after `retryAt` stops it. */
+export const CONTINUATION_ORPHAN_GRACE_CODE = "continuation-orphan-grace";
 
 export interface StructuredMessageDependencies {
   /** Trusted caller fence, repeated immediately before first-prompt dispatch. */
@@ -1655,7 +1661,9 @@ export async function enqueueStructuredMessage(
           session = await readRuntimeSession(client, { conversationId: owner.conversation.id });
         }
       } catch (error) {
-        return continuationRefused(`host recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+        const refused = continuationRefused(`host recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+        return error instanceof StructuredOrphanGraceError
+          ? { ...refused, code: CONTINUATION_ORPHAN_GRACE_CODE, retryAt: new Date(error.until).toISOString() } : refused;
       }
     }
     if (!await dependencies.idleContinuationAllowed()) return continuationRefused("stage eligibility changed during host recovery");

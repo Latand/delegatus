@@ -659,6 +659,9 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
+    /** The delivery layer refused because an orphaned host of this
+        conversation was inside its grace; from this time on a retry stops it. */
+    orphanStopAt?: string;
   };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {

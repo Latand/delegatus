@@ -22,8 +22,8 @@ import { structuredContentDigest, type StructuredImageRef } from "./structuredCo
 
 import { sendReceiptFor } from "./sendSettlement";
 import { DeliveryProgressStore } from "./deliveryProgress";
-import { deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
-import { recoverDeadStructuredConversation } from "./structuredRecovery";
+import { CONTINUATION_ORPHAN_GRACE_CODE, deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
+import { recoverDeadStructuredConversation, StructuredOrphanGraceError } from "./structuredRecovery";
 
 const artifactPath = "/sessions/11111111-1111-\x34111-8111-111111111111.jsonl";
 const conversationId = "conversation_11111111-1111-\x34111-8111-111111111111";
@@ -5096,6 +5096,32 @@ test.each([
     expect(recoveries).toBe(scenario === "unknown-admission" ? 0 : 1);
     expect(state.commands).toBe(0);
     expect(Object.values(registry.readOnlySnapshot().heldDeliveries)).toHaveLength(scenario === "unknown-admission" ? 1 : 0);
+  } finally { journal.close(); registry.close(); }
+});
+
+
+/* 2026-12-19: a restart-cut continuation met an orphaned host inside its
+   grace. The controller can only act on the stop time if the refusal names it
+   as data; its text is for people. */
+test.each([true, false])("a restart-cut continuation refused by an orphan's grace names when the orphan is stopped (grace: %s)", async grace => {
+  const { registry, conversation, journal, session, state, client } = idleContinuationFixture();
+  Object.assign(session, { host: "unhosted", writerClaim: null });
+  journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: { ...session } });
+  const until = Date.parse("2026-12-19T06:50:17.435Z");
+  const detail = `the orphaned host still has in-flight work (an open turn); it is stopped at ${new Date(until).toISOString()} unless it settles first`;
+  try {
+    const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+      clientMessageId: `restart-orphan-${grace}`, text: "Continue", origin: { kind: "agent", role: "pipeline" } }, {
+      enabled: () => true, registry: () => registry, client: () => client, kick: () => {},
+      idleContinuationAllowed: () => state.eligible, republish: async () => false,
+      recover: async () => { throw grace ? new StructuredOrphanGraceError(detail, until) : new Error(detail); },
+    });
+    expect(result).toMatchObject({ ok: false, admission: "refused", error: expect.stringContaining("host recovery failed: the orphaned host") });
+    if (result?.ok !== false) throw new Error("expected a refusal");
+    if (grace) expect({ code: result.code, retryAt: result.retryAt }).toEqual({ code: CONTINUATION_ORPHAN_GRACE_CODE, retryAt: new Date(until).toISOString() });
+    else expect({ code: result.code, retryAt: result.retryAt }).toEqual({ code: undefined, retryAt: undefined });
+    expect(state.commands).toBe(0);
+    expect(Object.values(registry.readOnlySnapshot().heldDeliveries)).toHaveLength(0);
   } finally { journal.close(); registry.close(); }
 });
 

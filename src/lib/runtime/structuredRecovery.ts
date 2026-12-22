@@ -319,8 +319,11 @@ export class StructuredRecoverySynchronizingError extends Error {
     in flight. A seat waits for a verified boundary or engine exit. Other
     orphans get a bounded grace. The caller holds its message and retries. */
 export class StructuredOrphanGraceError extends Error {
-  constructor(detail: string) {
+  /** When the orphan is stopped unless it settles first (epoch ms). */
+  readonly until: number;
+  constructor(detail: string, until: number) {
     super(detail);
+    this.until = until;
     this.name = "StructuredOrphanGraceError";
   }
 }
@@ -804,7 +807,7 @@ async function recoverCandidate(
           assertRestartCutEvidenceDecided(orphanKey);
         },
       }, dependencies.orphanStop);
-      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail);
+      if (stop.state === "grace") throw new StructuredOrphanGraceError(stop.detail, stop.until);
       if (stop.state === "refused") {
         const holding = now() < stop.until;
         /* The seat hears of it once, when the refusal is first seen, and again

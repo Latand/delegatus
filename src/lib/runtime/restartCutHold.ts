@@ -13,6 +13,7 @@
 const shared = process as typeof process & {
   __llvRestartCutHeldHostKeys?: Set<string>;
   __llvRestartCutUnresolvedHostKeys?: Set<string>;
+  __llvRestartCutRecognitionComplete?: boolean;
 };
 
 function heldHostKeys(): Set<string> {
@@ -48,4 +49,15 @@ export function restartCutEvidenceHolds(hostKey: string): boolean {
 /** Automatic stage replay requires resolved evidence, regardless of queue admission. */
 export function restartCutEvidenceUnresolved(hostKey: string): boolean {
   return unresolvedHostKeys().has(hostKey);
+}
+
+/** A full startup pass of this process has recorded every cut its census
+    found. Rows it could not decide stay unresolved above. The rest of that
+    pass (adoption, delivery drains) can run for minutes after this. */
+export function markRestartCutRecognitionComplete(): void {
+  shared.__llvRestartCutRecognitionComplete = true;
+}
+
+export function restartCutRecognitionComplete(): boolean {
+  return shared.__llvRestartCutRecognitionComplete === true;
 }

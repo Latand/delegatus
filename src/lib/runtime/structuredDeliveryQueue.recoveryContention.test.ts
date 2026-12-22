@@ -719,7 +719,7 @@ test.each(["orphan grace", "orphan stop hold", "release hold"] as const)("a clas
   const tracked = trackedQueue({ effect: sendEffect(`recovery-wait-${wait}`), progress, recover: async () => {
     calls++;
     if (calls > 16) return false;
-    if (wait === "orphan grace") throw new StructuredOrphanGraceError("native work is within its bounded grace");
+    if (wait === "orphan grace") throw new StructuredOrphanGraceError("native work is within its bounded grace", Date.now() + 120_000);
     if (wait === "orphan stop hold") throw new StructuredOrphanStopRefusedError("stop is within its bounded hold", Date.now() + 120_000, true);
     throw new StructuredRecoveryHeldForUpdateError("release admission is held");
   } });
