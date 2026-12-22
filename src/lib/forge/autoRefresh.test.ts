@@ -1631,7 +1631,7 @@ for (const status of ["BEHIND", "UNSTABLE"]) for (const check of ["ci", "optiona
     console.log("outdated-red-probe", status, check, JSON.stringify(counts));
     expect(counts).toEqual({ plans: 1, pushes: 1, refreshes: 0, merges: 0 });
     const updated = pushes[0]!.commit;
-    expect(h.merge("queued-0")!.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: updated, base: MAIN_1 }]);
+    expect(h.merge("queued-0")!.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: updated, base: MAIN_1, attempt: 0 }]);
     h.advance(MERGE_POLL_MS);
     await h.sweep();
     expect(h.merge("queued-0")).toMatchObject({ state: "waiting-checks", head: updated,
@@ -2093,7 +2093,7 @@ test("a recorded update whose push failed is pushed again as the same commit", a
   const recorded = structuredClone(h.merge("queued-0")!);
   expect(recorded).toMatchObject({ state: "updating", readFailures: 1 });
   expect(recorded.reason).toBe("Base update temporarily unavailable: details withheld for privacy");
-  expect(recorded.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: pushes[0]!.commit, base: MAIN_1 }]);
+  expect(recorded.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: pushes[0]!.commit, base: MAIN_1, attempt: 0 }]);
   expect(h.prs.get(11)!.head).toBe(HEAD_A);
   h.advance(MERGE_POLL_MS);
   await h.sweep();
@@ -2376,7 +2376,8 @@ test.each(["recorded", "legacy"] as const)("update slot: a retried red lane wait
     nextReadAt: null, head: null, headSeenAt: null, lastChecks: null });
   for (let poll = 0; poll < 5; poll++) {
     await h.sweep();
-    expect(h.merge("queued-0")).toMatchObject({ state: "checking", reason: expect.stringContaining("waiting for the update of PR #12"), updates: [{ attempt: 0 }] });
+    expect(h.merge("queued-0")).toMatchObject({ state: "checking", updates: [{ attempt: 0 }] });
+    expect(h.merge("queued-0")!.reason).toContain("waiting for the update of PR #12");
     h.advance(MERGE_POLL_MS);
   }
   expect(lanePushes()).toBe(1);
