@@ -82,6 +82,16 @@ Explicit environment selections remain authoritative and require their owner
 to supply missing setup. Approval failures retain their existing typed reason
 and never establish readiness.
 
+An environment's script is read from the reply's `install_script`, or from a
+nested `version` or `latest_version` object whose `id` equals the reply's
+`version_id`. A version that was never approved and leaves the script null or
+out reads as empty, since no setup ever ran there. A script that stays
+unreadable on an approved version, or any non-text or oversized value, ends in
+`setup_script_unavailable`, whose reason names the part (active or draft) and
+the shape the provider sent (absent, null, not text, over 64 KiB), never its
+value. One unreadable catalog entry does not hide a later readable one; it
+only stops creating another environment beside it.
+
 ### Preparation callers
 
 `prepareCloudEnvironment` in `src/lib/projects/codexCloudEnvironments.ts` is the
@@ -202,6 +212,16 @@ provider requests. `POST` sets or clears an account override using
 reads accept `after` and `limit`, and writes require `clientRequestId` for durable
 receipt replay. The response includes the override revision needed for a later
 write. Setting an ID schedules validation and initially reports discovering.
+
+`expectedRevision` is the override row's revision, shown as `overrideRevision`
+on every read row and 0 until an override exists. It is never the `revision` of
+an automatic binding, which each preparation advances. A refused write answers
+`conflict` with the current `overrideRevision` (also when no override row
+exists yet) and a `reason` naming this rule. The preparation that runs under an
+override copies its outcome onto the override row without moving the row's
+revision: `ready` with `validatedAt`, or `unavailable` with the automatic
+row's code, reason and retries. A row still discovering past its `deadlineAt`
+reads `unavailable` with `setup_deadline_exceeded`; it never stays discovering.
 
 Workspace checks and operator/designated-project-seat authority run on the
 server. Actor attribution comes from the request capability. The MCP binding
