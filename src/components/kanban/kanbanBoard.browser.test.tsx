@@ -18673,14 +18673,15 @@ describe("the orchestrator's expand button opens it in the agent window, like an
   }, 900_000);
 });
 
-describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dragged wider, one inset per container", () => {
+describe("#2179 #2185 agent replies in the column of the operator's block, a seat dragged wider, one inset per container", () => {
   /*
    * Over the fixture's `agent-report` scenario, where the orchestrator has
    * just answered with a long report (a list, a code block and a table), at
    * 1440 and 1280 in Chromium:
    *
-   *   - the agent's reply runs wider than the operator's bubble, and stays
-   *     inside a readable measure on the widest seat;
+   *   - the operator's message is a block across the transcript's column, and
+   *     the agent's reply stands inside its edges, in a readable measure on
+   *     the widest seat;
    *   - the seat on top takes a width grip on its right edge: a drag widens it
    *     (both edges move, it stays centred), the arrows move it by 40 px, and
    *     the width comes back after a reload for this project only. At 1280 the
@@ -18694,7 +18695,7 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
    *     and the rail's filter row.
    *
    *   AGENT_REPLY_STAMP=after AGENT_REPLY_PNG_DIR=… CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies wider"
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies in the column"
    *
    * `AGENT_REPLY_STAMP=before` only records (it is how the merge base was
    * read); `after` also gates. Readings go to
@@ -18967,12 +18968,13 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
           await shot(page, `seat-${label}-default-table`, SEAT);
           await showReport(page);
           if (STAMP === "after") {
-            const widest = Math.max(0, ...seat.bubbleWidths);
-            if (!(seat.reportWidth !== null && seat.reportWidth > widest + 40)) failures.push(`${label}: the agent's reply (${seat.reportWidth}px) is not wider than the operator's bubble (${widest}px)`);
-            /* Boxes: the head's avatar, the transcript's avatar, the strip's first control, the composer and the model row. */
-            const { headAvatar, feedAvatar, stripBox, composerBox, modelRow } = seat.insets;
-            const insets = [feedAvatar, stripBox, composerBox, modelRow].filter((value): value is number => typeof value === "number");
-            if (insets.length < 4 || insets.some((value) => Math.abs(value - headAvatar!) > 1)) failures.push(`${label}: the seat's rows are on different left edges ${JSON.stringify(seat.insets)}`);
+            /* The own message is a tinted block across the column; the reply's text stands inside its edges. */
+            const own = Math.min(...seat.bubbleWidths);
+            if (!(seat.reportWidth !== null && Number.isFinite(own) && own >= seat.reportWidth && own - seat.reportWidth <= 60)) failures.push(`${label}: the operator's block (${own}px) does not span the column of the agent's reply (${seat.reportWidth}px)`);
+            /* The transcript stands on its rail, with one edge for its text; the rows around it keep the container's edge. */
+            const { headAvatar, feedAvatar, reportText, composerBox, modelRow } = seat.insets;
+            if (feedAvatar === null || reportText === null || Math.abs(feedAvatar - reportText) > 1 || reportText <= headAvatar!) failures.push(`${label}: the reply's head and text are on different left edges ${JSON.stringify(seat.insets)}`);
+            if (composerBox === null || modelRow === null || Math.abs(composerBox - modelRow) > 1 || Math.abs(composerBox - headAvatar!) > 1) failures.push(`${label}: the seat's rows are on different left edges ${JSON.stringify(seat.insets)}`);
             if (seat.insets.foldRight === null || Math.abs(seat.insets.foldRight - seat.insets.headAvatar!) > 1) failures.push(`${label}: Fold sits ${seat.insets.foldRight}px from the right, the avatar ${seat.insets.headAvatar}px from the left`);
           }
 
