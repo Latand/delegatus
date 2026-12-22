@@ -8,6 +8,7 @@ import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   LIVE_TURN_ITEM_LIMIT,
   LIVE_TURN_OVERFLOW_LIMIT,
+  liveRecordId,
   runtimeLiveTurnItems,
   type RuntimeLiveTurn,
   type RuntimeLiveTurnItem,
@@ -260,7 +261,7 @@ export function visibleRuntimeLiveTurnItems(
     // A projected thought already displays this delta in source order.
     if (live.itemId && reasoningClaims.has(live.itemId)) return false;
     if (live.phase === "streaming") return sessionTurn !== "idle" || !transcriptMovedPast(live);
-    if (live.itemId && (persistedClaims.has(live.itemId) || currentClaims.has(live.itemId))) return false;
+    if (live.itemId && [live.itemId, liveRecordId(live.itemId)].some((id) => persistedClaims.has(id) || currentClaims.has(id))) return false;
     if (claimedByViewedPath(live, pathClaims)) return false;
     let owner = live.itemId
       ? canonical.findIndex((item, index) => !claimed.has(index) && item.sourceId === live.itemId)

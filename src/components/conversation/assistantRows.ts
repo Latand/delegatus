@@ -4,7 +4,7 @@ import { useState } from "react";
 import { assistantEchoText, type FeedEntry, type Item } from "../feed/parse";
 import type { RuntimeTurnAxis } from "@/lib/runtime/contracts";
 import { newestTranscriptInstant, transcriptInstant } from "../feed/transcriptOrder";
-import { LIVE_TURN_ITEM_LIMIT, LIVE_TURN_OVERFLOW_LIMIT, runtimeLiveTurnItems, type RuntimeLiveTurn, type RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+import { LIVE_TURN_ITEM_LIMIT, LIVE_TURN_OVERFLOW_LIMIT, liveRecordId, runtimeLiveTurnItems, type RuntimeLiveTurn, type RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 
 interface PendingAnswer {
   key: string; live: RuntimeLiveTurnItem; wire: RuntimeLiveTurnItem; order: number; turnId: string; occurrence: number;
@@ -184,9 +184,12 @@ export function projectAssistantHandoff(previous: AssistantHandoff | null, liveT
     const echo = !entry.live.itemId ? echoes.find(echo => echo.rows.every(row => !claimedRows.has(row.key))
       && pendingEchoMatches(echo.text, entry)
       && (at(entry.live) === null || echo.at === null || echo.at >= at(entry.live)!)) : undefined;
-    const matches = entry.live.itemId ? (rowsById.get(entry.live.itemId) ?? []).filter(({ key }) => !claimedRows.has(key)) : echo?.rows ?? [];
+    const recordId = entry.live.itemId && liveRecordId(entry.live.itemId);
+    // One part of a record takes the row of its own words, not the whole record's.
+    const matches = recordId ? (rowsById.get(recordId) ?? []).filter(({ key, item }) => !claimedRows.has(key)
+      && (recordId === entry.live.itemId || textKey(assistantEchoText(item) ?? "") === textKey(entry.live.text))) : echo?.rows ?? [];
     // A loaded row or a durable claim carries this id: the record owns the reply.
-    const owned = Boolean(entry.live.itemId) && (claims.has(entry.live.itemId!) || rowsById.has(entry.live.itemId!));
+    const owned = Boolean(recordId) && (claims.has(recordId!) || rowsById.has(recordId!));
     if (!matches.length && entry.live.itemId && !owned && entry.live.phase === "awaiting-echo") {
       // A legacy Codex agent_message can precede its identified response mirror.
       // Keep the live node until that mirror gives ownership, suppressing just

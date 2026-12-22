@@ -624,6 +624,10 @@ export function appendRuntimeLiveTurnDelta(
   return bounded(turnId, items);
 }
 
+const PART_ID = /:part:\d+$/;
+/** The transcript record a prose row's words are in: its own id, or the record it is one part of. */
+export const liveRecordId = (itemId: string): string => itemId.replace(PART_ID, "");
+
 /* A completed record with several text parts projects one row per part, in
    order, where it used to join them with a newline: the transcript draws one
    row per part, and a visual component lives inside one. Each part settles
@@ -636,7 +640,7 @@ function projectAssistantParts(
   let items = current;
   identity.parts.forEach((part, index) => {
     items = projectAssistantText(items, {
-      itemId: identity.itemId ? `${identity.itemId}:${index}` : null,
+      itemId: identity.itemId ? `${identity.itemId}:part:${index}` : null,
       text: part,
       messageId: identity.messageId,
       parts: [],

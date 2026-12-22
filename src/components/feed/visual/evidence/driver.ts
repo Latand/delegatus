@@ -929,17 +929,17 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         if (openedPx < 11 - 0.05) failures.push(`${tag}: variant ${number} opens in the full-screen viewer at ${openedPx.toFixed(1)} px labels; the feed showed ${record.labelPxInFeed} px`);
         if (openedPx < Number(record.labelPxInFeed) - 0.3) failures.push(`${tag}: variant ${number} opens smaller than the feed's own drawing (${openedPx.toFixed(1)} against ${record.labelPxInFeed} px)`);
         await shot(page, { variant: number, name: names[number], width, theme, lang, engine, suffix: "expanded", note: `the full-screen viewer as it opens: labels at ${openedPx.toFixed(1)} px` });
-        /* The 100% control gives the whole drawing, which has to be whole in the viewer. */
-        await viewer.getByRole("button", { name: translate(lang, "lightbox.resetZoom") }).click();
+        /* "0" gives the whole drawing, which has to be whole in the viewer. */
+        await page.keyboard.press("0");
         await page.waitForTimeout(150);
         const fit = await measure();
         if (!fit.whole) failures.push(`${tag}: variant ${number} is not whole in the full-screen viewer at 100% (${JSON.stringify(fit)})`);
         await shot(page, { variant: number, name: names[number], width, theme, lang, engine, suffix: "expanded-fit", note: `the whole drawing at 100%: labels at ${labelOf(fit).toFixed(1)} px` });
-        /* From 100%, zoomed until the labels are at least the 11 px floor: the viewer's own control. */
+        /* From 100%, zoomed until the labels are at least the 11 px floor: the viewer's own key. */
         let labelPx = labelOf(fit);
         let presses = 0;
         while (labelPx < 11 && presses < 8) {
-          await viewer.getByRole("button", { name: translate(lang, "lightbox.zoomIn") }).click();
+          await page.keyboard.press("+");
           presses++;
           await page.waitForTimeout(150);
           labelPx = labelOf(await measure());
@@ -1242,6 +1242,16 @@ function limitSize(type: "flowchart" | "sequence" | "state", tag: string): strin
   return lines.join("\n");
 }
 
+/** The reader goes back to the tail: a diagram is asked for only within one viewport of what is on screen. */
+const toTail = (page: Page) => page.evaluate(async (FEED) => {
+  const scroller = document.querySelector<HTMLElement>(FEED)!;
+  for (let i = 0; i < 3; i++) {
+    scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, bubbles: true }));
+    scroller.scrollTop = scroller.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+}, FEED);
+
 /** How far the expiry scenario slows the processor, so that a limit-size flowchart runs past the 2 s deadline every time. */
 const SLOWED = 60;
 
@@ -1332,15 +1342,6 @@ export async function measureBudget(browser: Browser, server: VisualEvidenceServ
         ask: L(`How is lane ${i + 1} doing?`, `Як справи в лінії ${i + 1}?`),
         answer: L(`Lane ${i + 1} is in review. Two findings are open and the builder is on the second one. Nothing waits for you.`, `Лінія ${i + 1} на рев'ю. Відкрито два зауваження, збирач працює над другим. Від вас нічого не потрібно.`),
       }));
-      /* The reader goes back to the tail: a diagram is asked for only within one viewport of what is on screen. */
-      const toTail = () => page.evaluate(async (FEED) => {
-        const scroller = document.querySelector<HTMLElement>(FEED)!;
-        for (let i = 0; i < 3; i++) {
-          scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, bubbles: true }));
-          scroller.scrollTop = scroller.scrollHeight;
-          await new Promise((resolve) => requestAnimationFrame(resolve));
-        }
-      }, FEED);
       const slow = [limitSize("flowchart", "slow one"), limitSize("flowchart", "slow two")];
       const small = [laneSchema(L), stateDiagram(L), sequence(L)];
       /* 1. A diagram built to exceed the deadline: limit size, on a processor slowed 60 times. At 20 times a
@@ -1368,7 +1369,7 @@ export async function measureBudget(browser: Browser, server: VisualEvidenceServ
       }, FEED);
       /* 3. The next diagram in the conversation draws, in a fresh frame. */
       await show(page, [...earlier, turn(L("Draw the big schema.", "Намалюй велику схему."), slow[0]!), turn(L("Draw the lane schema.", "Намалюй схему лінії."), small[0]!)]);
-      await toTail();
+      await toTail(page);
       await page.waitForFunction(() => document.querySelectorAll('[data-diagram-state="drawn"]').length === 1, undefined, { timeout: 60_000 });
       const nextDrawn = (await trace(page)).filter((entry) => entry.event === "drawn").at(-1);
       /* 4. A second expiry stops automatic rendering: the remaining diagrams offer "draw". */
@@ -1380,7 +1381,7 @@ export async function measureBudget(browser: Browser, server: VisualEvidenceServ
         turn(L("Draw the states of a stage.", "Намалюй стани етапу."), small[1]!),
         turn(L("Draw how a message travels.", "Намалюй шлях повідомлення."), small[2]!),
       ]);
-      await toTail();
+      await toTail(page);
       await page.waitForFunction(() => (window as unknown as { llvVisual: { trace: () => { event: string }[] } }).llvVisual.trace().filter((entry) => entry.event === "expired").length === 2, undefined, { timeout: 120_000 });
       await throttle(1);
       await page.waitForFunction(() => document.querySelectorAll('[data-diagram-state="manual"]').length >= 1, undefined, { timeout: 30_000 });
@@ -1583,23 +1584,47 @@ const words = (n: number, lang: Lang) => lang === "uk"
   : `Step ${n}: the lane is in review, two findings are open, the builder is on the second one, nothing waits for you, and the next step starts as soon as the checks are done.`;
 const paragraphs = (from: number, count: number, lang: Lang) => Array.from({ length: count }, (_, i) => words(from + i, lang)).join("\n\n");
 
+/** Puts `llvWords(start)` in the page: the box of the first line of the newest answer text that begins with `start`. */
+const findWords = (page: Page) => page.evaluate(() => {
+  Object.assign(window, { llvWords: (start: string): DOMRect | null => {
+    let found: DOMRect | null = null;
+    for (const answer of document.querySelectorAll("[data-feed-kind=answer]")) {
+      const walker = document.createTreeWalker(answer, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const at = (node.textContent ?? "").indexOf(start);
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, at);
+        range.setEnd(node, at + start.length);
+        found = range.getBoundingClientRect();
+      }
+    }
+    return found;
+  } });
+});
+
 /** Follows a paragraph after every paint and answers how far it ever stood from where it was. */
 async function watchWords(page: Page, start: string): Promise<() => Promise<number>> {
   await page.evaluate((start) => {
-    const found = [...document.querySelectorAll<HTMLElement>("[data-feed-kind=answer] p, [data-feed-kind=answer] div")].filter((element) => element.textContent?.startsWith(start)).at(-1);
+    const find = () => (window as unknown as { llvWords: (start: string) => DOMRect | null }).llvWords(start);
+    const found = find();
     if (!found) throw new Error(`no paragraph begins with ${start}`);
     const feed = document.querySelector("[data-tail-lines-start]")!.getBoundingClientRect();
-    const top = found.getBoundingClientRect().top;
+    const top = found.top;
     if (top < feed.top || top > feed.bottom) throw new Error("the paragraph is not on screen");
     const watch = { most: 0, on: true };
-    const channel = new MessageChannel();
-    /* A message posted in the frame is handled once that frame is painted. */
-    channel.port1.onmessage = () => {
-      const now = [...document.querySelectorAll<HTMLElement>("[data-feed-kind=answer] p, [data-feed-kind=answer] div")].filter((element) => element.textContent?.startsWith(start)).at(-1);
-      watch.most = Math.max(watch.most, now ? Math.abs(now.getBoundingClientRect().top - top) : Infinity);
-      if (watch.on) requestAnimationFrame(() => channel.port2.postMessage(0));
-    };
-    requestAnimationFrame(() => channel.port2.postMessage(0));
+    /* What each frame paints: a box that changes size in every frame is measured after the feed's own
+       observers have put their scroll right, and before the paint. */
+    const probe = document.body.appendChild(document.createElement("div"));
+    probe.style.cssText = "position:fixed;left:-9px;top:0;width:1px;height:1px";
+    probe.setAttribute("data-diagram-frame", "");
+    const tick = () => { probe.style.width = probe.style.width === "1px" ? "2px" : "1px"; };
+    new ResizeObserver(() => {
+      const now = find();
+      const by = now ? Math.abs(now.top - top) : 1e6;
+      watch.most = Math.max(watch.most, by);
+      if (watch.on) requestAnimationFrame(tick);
+    }).observe(probe);
     Object.assign(window, { llvWatch: watch });
   }, start);
   return () => page.evaluate(async () => {
@@ -1614,11 +1639,11 @@ async function watchWords(page: Page, start: string): Promise<() => Promise<numb
 async function readAt(page: Page, start: string, share: number): Promise<void> {
   await page.evaluate(async ([start, share, FEED]) => {
     const feed = document.querySelector<HTMLElement>(FEED)!;
-    const place = () => [...document.querySelectorAll<HTMLElement>("[data-feed-kind=answer] p, [data-feed-kind=answer] div")].filter((element) => element.textContent?.startsWith(start)).at(-1)!;
+    const place = () => (window as unknown as { llvWords: (start: string) => DOMRect | null }).llvWords(start)!;
     for (let turn = 0; turn < 3; turn++) {
       feed.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       const bounds = feed.getBoundingClientRect();
-      feed.scrollTop += place().getBoundingClientRect().top - bounds.top - bounds.height * share;
+      feed.scrollTop += place().top - bounds.top - bounds.height * share;
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     }
   }, [start, share, FEED] as [string, number, string]);
@@ -1647,11 +1672,18 @@ export async function measureReadersPlace(browser: Browser, server: VisualEviden
         : name === "streams below" ? [...earlier, { ask, answer: paragraphs(4, 12, lang) }, { ask, answer: null }]
         : name === "tail" ? [...earlier, { ask, answer: `${words(1, lang)}\n\n${diagram}\n\n${words(4, lang)}` }]
         : [...earlier, { ask, answer: own }];
+      await findWords(page);
+      /* The host holds its queue from its first request on: one drawing before the case. */
+      await drawAll(page, [`flowchart TD\n  first --> drawing`]);
       await holdDiagrams(page, true);
       await show(page, turns);
       await page.waitForFunction((count) => document.querySelectorAll("[data-feed-kind=answer]").length === count, turns.filter((turn) => turn.answer !== null).length);
+      if (name !== "streams below") await page.locator("[data-feed-component=diagram]").waitFor();
       const read = words(4, lang).slice(0, 7);
       if (name !== "tail") await readAt(page, read, name === "streams below" ? 0.3 : 0.12);
+      else await toTail(page);
+      /* The feed settles a gesture first. */
+      await page.waitForTimeout(500);
       const queued = await page.locator('[data-diagram-state="queued"]').count();
       const done = await watchWords(page, read);
       let grew: number | null = null;

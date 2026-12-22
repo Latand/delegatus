@@ -63,6 +63,11 @@ function shownScale(width: number, room: number | null): { scale: number; fits: 
   return { scale: fits ? Math.min(1, room / width) : DIAGRAM_LABEL_FLOOR, fits };
 }
 
+/** A queued row keeps this much over the estimate, and a drawing keeps the row's height while it is short of it by no more than twice as much: the text below a diagram stays where it was when the drawing lands. */
+const SPARE = 26;
+/** The line under a drawing that scrolls sideways. */
+const HINT = 18;
+
 /** Why a diagram the frame refused is shown as its source. */
 function failureOf(reason: string): ComponentFailure {
   if (reason === "source_bytes" || reason === "source_lines" || reason === "over_limit") return "too-large";
@@ -136,7 +141,9 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
   if (outcome?.state === "raw") return failed(failureOf(outcome.reason));
 
   /* What the queued row holds: the estimated drawing at the scale it would be shown at here. */
-  const estimate = Math.round(guess.height * shownScale(guess.width, room).scale);
+  const expected = shownScale(guess.width, room);
+  const estimate = Math.round(guess.height * expected.scale) + SPARE;
+  const queuedHeight = estimate + 4 + (expected.fits ? 0 : HINT);
   /* One figure through every state: the row that waited is the row that is drawn. */
   let state: "drawn" | "manual" | "queued" = "queued";
   let content: ReactNode;
@@ -144,14 +151,15 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
     state = "drawn";
     /* Shown whole when that keeps its labels at 11 px or more; otherwise at
        that size in a box that scrolls sideways, fades at the edge it hides
-       content behind and says so, with the whole drawing one press away. */
+       content behind and says so under it, with the whole drawing one press away. */
     const { scale, fits } = shownScale(drawn.width, room);
     const [width, height] = [Math.round(drawn.width * scale), Math.round(drawn.height * scale)];
+    const kept = estimate >= height && estimate - height <= 2 * SPARE ? queuedHeight - (fits ? 0 : HINT) : undefined;
     const name = drawn.title || t("visual.diagram.alt");
     content = (
       <>
         <div className={HEAD}>
-          <span data-diagram-hint className="tl-fig-note min-w-0 flex-1">{!asText && !fits ? t("visual.diagram.scrolls") : null}</span>
+          <span className="flex-1" />
           {asText ? null : (
             <VisualButton data-diagram-expand onClick={() => setExpanded(true)}>
               <Maximize2 aria-hidden className="h-3 w-3 shrink-0" />
@@ -168,8 +176,8 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
             data-diagram-scroll
             data-diagram-scale={scale}
             data-diagram-fits={fits ? "" : undefined}
-            className={`max-w-full pt-1 ${fits ? "overflow-hidden" : "overflow-x-auto"}`}
-            style={fits ? undefined : edgeFade(edges, 40)}
+            className={`flex max-w-full items-center pt-1 ${fits ? "overflow-hidden" : "overflow-x-auto"}`}
+            style={{ minHeight: kept, ...(fits ? {} : edgeFade(edges, 40)) }}
             tabIndex={fits ? undefined : 0}
           >
             {/* eslint-disable-next-line @next/next/no-img-element -- an inert blob: SVG image; next/image cannot serve it */}
@@ -180,11 +188,12 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
               height={height}
               draggable={false}
               onClick={() => setExpanded(true)}
-              className={`block max-w-none cursor-zoom-in select-none ${fits ? "mx-auto" : ""}`}
+              className={`block max-w-none shrink-0 cursor-zoom-in select-none ${fits ? "mx-auto" : ""}`}
               style={{ width, height }}
             />
           </div>
         )}
+        {!asText && !fits ? <p data-diagram-hint className="tl-fig-note">{t("visual.diagram.scrolls")}</p> : null}
         {expanded ? <Lightbox src={url} alt={name} openScale={scale} onClose={() => setExpanded(false)} /> : null}
       </>
     );
@@ -199,7 +208,7 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
           {manual ? <VisualButton data-diagram-draw onClick={() => setAsked((n) => n + 1)}>{t("visual.diagram.draw")}</VisualButton> : null}
         </div>
         {/* Waiting for the reader, the source is shown whole; queued, it holds the estimated height. */}
-        <pre className="overflow-hidden whitespace-pre-wrap pt-1 font-mono text-ui text-secondary [overflow-wrap:anywhere]" style={manual ? undefined : { height: estimate + 4, boxSizing: "border-box" }}>{source}</pre>
+        <pre className="overflow-hidden whitespace-pre-wrap pt-1 font-mono text-ui text-secondary [overflow-wrap:anywhere]" style={manual ? undefined : { height: queuedHeight, boxSizing: "border-box" }}>{source}</pre>
       </>
     );
   }

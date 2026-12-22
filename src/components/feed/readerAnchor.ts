@@ -41,7 +41,7 @@ export interface ReaderAnchor {
   offset: number;
   /** The row itself: a live row's key changes when its record lands. */
   row: HTMLElement;
-  inner: { el: Element; offset: number } | null;
+  inner: { el: Element | Text; offset: number } | null;
 }
 
 /** On-screen height over layout height: 1 on the phone, below 1 for a pane
@@ -53,15 +53,29 @@ export function layoutScale(scroller: HTMLElement): number {
 
 /** A closed `<details>` leaves its summary's other label in the DOM with no
     box, and its rectangle then reads as zeros. */
-export function hasBox(el: Element): boolean {
-  return el.getClientRects().length > 0;
+export function hasBox(el: Element | Text): boolean {
+  return boxed(el).getClientRects().length > 0;
+}
+
+const isText = (node: Node): node is Text => node.nodeType === 3;
+
+/** Plain words have no element of their own: their box is their range's. */
+function boxed(el: Element | Text): Element | Range {
+  if (!isText(el)) return el;
+  const range = el.ownerDocument.createRange();
+  range.selectNodeContents(el);
+  return range;
+}
+
+function topOf(el: Element | Text): number {
+  return boxed(el).getBoundingClientRect().top;
 }
 
 const INNER_DEPTH = 10;
 const STUCK = ".tl-node, .tl-head";
 const INNER_CHILD_CAP = 400;
 
-function innerBlock(row: HTMLElement, top: number, scale: number): ReaderAnchor["inner"] {
+function innerBlock(row: HTMLElement, top: number, scale: number): { el: Element; offset: number } | null {
   let node: Element = row;
   for (let depth = 0; depth < INNER_DEPTH; depth += 1) {
     if (!node.children.length || node.children.length > INNER_CHILD_CAP) break;
@@ -78,14 +92,33 @@ function innerBlock(row: HTMLElement, top: number, scale: number): ReaderAnchor[
   return node === row ? null : { el: node, offset: (node.getBoundingClientRect().top - top) / scale };
 }
 
+const FIGURE = ".tl-prose > [data-feed-component], .tl-prose > [data-feed-component-reserved], .tl-prose > [data-feed-component-open]";
+
+/** The words under a figure the top edge crosses. A figure takes its own height
+    late (a diagram once it is drawn, a block once it closes), and with its top
+    off the screen it is the text below it that is being read. */
+function underFigure(row: HTMLElement, inner: Element | null, next: HTMLElement | undefined, top: number, height: number): { row: HTMLElement; el: Element | Text | null } | null {
+  const figure = inner?.closest(FIGURE);
+  if (!figure || !row.contains(figure) || topOf(figure) >= top) return null;
+  const read = (el: Element | Text) => topOf(el) < top + height;
+  for (let el = figure.nextSibling as Element | Text | null; el; el = el.nextSibling as Element | Text | null) {
+    if ((isText(el) && !el.data.trim()) || !hasBox(el)) continue;
+    return read(el) ? { row, el } : null;
+  }
+  return next && hasBox(next) && read(next) ? { row: next, el: null } : null;
+}
+
 export function readerAnchorAt(scroller: HTMLElement, path: string): ReaderAnchor | null {
   const viewportTop = scroller.getBoundingClientRect().top;
-  const row = firstRowPastTop(readingRows(scroller), viewportTop);
-  const key = row?.dataset.feedKey;
+  const rows = readingRows(scroller);
+  const row = firstRowPastTop(rows, viewportTop);
   const scale = layoutScale(scroller);
-  return row && key
-    ? { path, key, offset: (row.getBoundingClientRect().top - viewportTop) / scale, row, inner: innerBlock(row, viewportTop, scale) }
-    : null;
+  if (!row?.dataset.feedKey) return null;
+  const inner = innerBlock(row, viewportTop, scale);
+  const at = (el: Element | Text) => (topOf(el) - viewportTop) / scale;
+  const under = underFigure(row, inner?.el ?? null, rows[rows.indexOf(row) + 1], viewportTop, scroller.clientHeight * scale);
+  const held = under?.row ?? row;
+  return { path, key: held.dataset.feedKey ?? row.dataset.feedKey, offset: at(held), row: held, inner: under ? under.el && { el: under.el, offset: at(under.el) } : inner };
 }
 
 /** The anchor of a press on a control that stands under the text it closes
@@ -110,7 +143,7 @@ export function anchorDrift(scroller: HTMLElement, anchor: ReaderAnchor): number
   const scale = layoutScale(scroller);
   const inner = anchor.inner;
   if (inner && inner.el.isConnected && scroller.contains(inner.el) && hasBox(inner.el)) {
-    return (inner.el.getBoundingClientRect().top - top) / scale - inner.offset;
+    return (topOf(inner.el) - top) / scale - inner.offset;
   }
   const row = anchor.row.isConnected && scroller.contains(anchor.row) ? anchor.row : rowForAnchor(scroller, anchor.key);
   return row && hasBox(row) ? (row.getBoundingClientRect().top - top) / scale - anchor.offset : null;

@@ -1,7 +1,7 @@
 "use client";
 
 
-import { createContext, Fragment, useContext, useEffect, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 
 import { classifyArtifact } from "@/lib/artifact/classify";
