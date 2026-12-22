@@ -1089,9 +1089,12 @@ test.skipIf(!binary).each([
         await queue.drain();
         await wait(() => journal.operationResult(input.operationId)?.receipt.status === "delivered");
         await wait(() => store.load(host!.identity.sessionId).filter(frame => frame.kind === "turn-ended").length
-          === commands.indexOf(input) + 1);
-        expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+          >= commands.indexOf(input) + 1);
       }
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      // The queue may write the next input as soon as a turn ends, never before.
+      expect(store.load(host.identity.sessionId).flatMap(frame => frame.kind === "turn-started" || frame.kind === "turn-ended" ? [[frame.kind, frame.turnId]] : []))
+        .toEqual(commands.flatMap(input => [["turn-started", input.operationId], ["turn-ended", input.operationId]]));
       expect(rawKinds.filter(kind => kind === "result")).toHaveLength(3);
       const subsequent = command("native-subsequent", "interrupt-active");
       journal.executeOperation(subsequent);
