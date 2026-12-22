@@ -349,6 +349,7 @@ import {
 import { parseSelectedContextRef } from "@/lib/selection/selectedContext";
 import { noWriterAdmitted } from "@/lib/state/admissionWitness";
 import { stateLockDeferral } from "@/lib/state/lockWait";
+import { isRetryableReportSend } from "@/lib/bridge/reportRetry";
 import { RETRYABLE_TELEGRAM_BOT_CODES, readTelegramBotRefusals, type TelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
 import { voiceTools } from "./voiceTools";
@@ -4903,13 +4904,6 @@ function reportDestinations(seq: number, telegram: ReportTelegramDelivery | null
   };
 }
 
-/** Codes a replay of the same key may re-send on. `send_uncertain` is never
-    one: a second public post is worse than a missing one. */
-function isRetryableReportSend(code: string | null | undefined): boolean {
-  return !!code && code !== "send_uncertain" && code !== "send_partial"
-    && RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode);
-}
-
 /**
  * Post a report's stored Telegram copy through the bot service, silently and
  * as HTML, using the stored origin's bot receipt and idempotent under the given
@@ -4994,8 +4988,12 @@ async function productionSendReportTelegram(input: ReportTelegramSend, control: 
       ...(result.refusals ? { refusals: readTelegramBotRefusals(result.refusals).map(r => ({ bot: r.bot.username ?? r.bot.name, code: r.code })) } : {}) };
   } catch (error) {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
+      /* `admission: "refused"` proves the route never ran, so no bot attempt is
+         counted. Without it the handler may have posted: the attempt counts, and
+         the replay's unchanged bot key reads that receipt before any send. */
+      const deferred = error.details.reportSendDeferred === true || error.details.admission === "refused";
       return { ok: false, code: error.details.reportSendDeferred === true ? "telegram_failed" : error.details.code, message: error.message,
-        ...(error.details.reportSendDeferred === true ? { deferred: true } : {}),
+        ...(deferred ? { deferred: true } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals).map(r => ({ bot: r.bot.username ?? r.bot.name, code: r.code })) } : {}) };
     }
     return { ok: false, code: "telegram_failed", message: error instanceof Error ? error.message : String(error) };
