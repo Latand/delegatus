@@ -154,6 +154,8 @@ import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type Runt
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
+import { sendFailureNoticeOpen } from "@/lib/runtime/sendFailureNotice";
+import { DELIVERY_NEVER_HANDED_OVER } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { admitRecoveredLaunch, admitReservedLaunch, productionLaunchMembershipPorts, settleFailedLaunch } from "@/lib/tasks/launchMembership";
 import { proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
@@ -4626,6 +4628,14 @@ function dropCompactedHeldDelivery(file: RegistryFile, delivery: HeldDelivery): 
   delete file.heldDeliveries[delivery.id];
 }
 
+/** Counted in the recipient's alarm, or named by a warning its sender still has open. */
+function deliveryOwnerHeldByAlarm([operationId, owner]: [string, DeliveryOperationOwner]): boolean {
+  if (owner.incomingUncertaintyObserved) return true;
+  if (owner.terminalState !== "failed" || owner.command.origin?.kind !== "agent") return false;
+  // A warning that cannot be read may still be open.
+  try { return sendFailureNoticeOpen(operationId); } catch { return true; }
+}
+
 function compactDeliveryOperationOwners(
   file: RegistryFile,
   onlyConversationId?: ViewerConversationId,
@@ -4656,7 +4666,16 @@ function compactDeliveryOperationOwners(
       Number(right.terminalDisposition === "unverified") - Number(left.terminalDisposition === "unverified")
       || right.createdAt.localeCompare(left.createdAt)
       || rightId.localeCompare(leftId));
-    for (const [operationId, owner] of owners.slice(DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT)) {
+    /* A receipt an open alarm still refers to is the only thing that can close
+       that alarm, so the others go first. The bound holds either way: when the
+       alarms alone fill it, the oldest of them leave. */
+    const excess = owners.length - DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT;
+    const dropped: typeof owners = [];
+    for (let index = owners.length - 1; index >= 0 && dropped.length < excess; index -= 1) {
+      if (!deliveryOwnerHeldByAlarm(owners[index]!)) dropped.push(...owners.splice(index, 1));
+    }
+    if (dropped.length < excess) dropped.push(...owners.splice(DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT));
+    for (const [operationId, owner] of dropped) {
       recordDroppedDeliveryEvidence(file, owner.conversationId, owner.clientMessageId);
       delete file.deliveryOperationOwners[operationId];
     }
@@ -15506,9 +15525,28 @@ export class AgentRegistry {
             recordIncomingDeliveryOwner(file, owner);
             recordDeliveryRoute(owner, outcome.route);
           }
+          if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
+            && outcome.state === "failed" && outcome.disposition === "lost" && outcome.error === DELIVERY_NEVER_HANDED_OVER
+            && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
+            && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON) {
+            owner.terminalDisposition = "lost";
+            owner.terminalReason = outcome.error;
+            recordIncomingDeliveryOwner(file, owner);
+          }
           return null;
         }
         if (delivery.state === "delivered") return clone(delivery);
+        /* An outage ended this send as unverified before its journal could be
+           asked. The journal has since proved it was never handed over, so the
+           record says so and the alarm stops counting it. */
+        if (delivery.state === "failed" && outcome.state === "failed" && outcome.disposition === "lost"
+          && outcome.error === DELIVERY_NEVER_HANDED_OVER && !terminalDeliveryFailureIsAbsorbing(delivery)
+          && file.deliveryOperationOwners[outcome.operationId]?.terminalDisposition !== "lost") {
+          delivery.error = outcome.error;
+          delivery.primaryFailure = undefined;
+          syncDeliveryOperationOwnerState(file, delivery, "lost", true);
+          return clone(delivery);
+        }
         const retryRecovered = delivery.state === "failed"
           && outcome.state === "delivered"
           && !terminalDeliveryFailureIsAbsorbing(delivery);
