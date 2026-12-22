@@ -115,6 +115,23 @@ test.each([[false, false], [false, true], [true, false], [true, true]] as const)
   expect(fs.readFileSync(sourcePath, "utf8")).toBe(original);
 });
 
+/* The settings file is where the launched CLI reads the value from, and it
+   outranks the account's own settings, so a named value must not be replaced. */
+test.each([
+  ["no settings", null, null, "legacy"],
+  ["shared settings without a value", null, { EXTRA: "kept" }, "legacy"],
+  ["a value in the shared settings", null, { MCP_PROTOCOL_NEGOTIATION: "auto" }, "auto"],
+  ["a value in the account's own settings", { MCP_PROTOCOL_NEGOTIATION: "auto" }, null, undefined],
+] as const)("Claude launches ask MCP servers no protocol version unless the owner chose: %s", (_case, accountEnv, sharedEnv, expected) => {
+  const accountHome = home();
+  const sharedPath = path.join(home(), "settings.json");
+  if (accountEnv) fs.writeFileSync(path.join(accountHome, "settings.json"), JSON.stringify({ env: accountEnv }));
+  if (sharedEnv) fs.writeFileSync(sharedPath, JSON.stringify({ env: sharedEnv }));
+  const installed = applyClaudeSpawnPolicy(accountHome, { baseSettingsPath: sharedEnv ? sharedPath : null, publicationEnv: { NODE_ENV: "test" } });
+  const settings = JSON.parse(fs.readFileSync(installed.settingsPath, "utf8"));
+  expect(settings.env.MCP_PROTOCOL_NEGOTIATION).toBe(expected);
+});
+
 test("Claude spawn policy installs a multi-agent deny hook with Viewer lineage guidance", async () => {
   const accountHome = home();
 
@@ -214,7 +231,7 @@ test("Claude spawn policy seeds a fresh account from the shared user settings sn
   };
 
   expect(settings.model).toBe("shared-model");
-  expect(settings.env).toEqual({ SHARED: "kept", ...agentPublicationIdentityEnv(process.env) });
+  expect(settings.env).toEqual({ SHARED: "kept", MCP_PROTOCOL_NEGOTIATION: "legacy", ...agentPublicationIdentityEnv(process.env) });
   expect(settings.hooks.PreToolUse).toHaveLength(2);
 });
 

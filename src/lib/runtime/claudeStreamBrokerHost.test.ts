@@ -565,6 +565,52 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+/* A Viewer too busy to answer within the CLI's 5 s version probe. The fake
+   behaves as Claude Code 2.1.354 does with the settings file it was handed:
+   with the probe on, a probe timeout followed by a refused `initialize` is
+   reported as the probe's; with it off, `initialize` waits and the CLI reports
+   what the server did. */
+test.each([
+  { viewer: "answers late", failure: null },
+  { viewer: "never answers", failure: 'MCP server "viewer" connection timed out after 30000ms' },
+])("a Claude launch against a Viewer that $viewer starts one CLI and reports the Viewer's own outcome", async ({ failure }) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-mcp-slow-"));
+  const child = new FakeClaude(new RecordingDeliveryLedger());
+  const captured: { args?: string[] } = {};
+  let spawns = 0, asked = 0;
+  child.stdin.prependListener("data", chunk => {
+    if (JSON.parse(String(chunk)).request?.subtype !== "mcp_status") return;
+    const settings = JSON.parse(fs.readFileSync(captured.args![captured.args!.indexOf("--settings") + 1]!, "utf8"));
+    const probes = settings.env.MCP_PROTOCOL_NEGOTIATION !== "legacy";
+    child.viewerStatus = probes ? [{ name: "viewer", status: "failed", error: "Version negotiation probe timed out after 5000ms" }]
+      : ++asked < 3 ? [{ name: "viewer", status: "pending" }]
+      : failure ? [{ name: "viewer", status: "failed", error: failure }]
+      : [{ name: "viewer", status: "connected", tools: [{ name: "stage_report" }] }];
+  });
+  const spawn = fakeSpawn(child, captured);
+  let host: ClaudeStreamBrokerHost | null = null;
+  try {
+    const launch = ClaudeStreamBrokerHost.start({ cwd: home, claudeConfigDir: home, sessionId: "00000000-0000-0000-0000-000000000000",
+      signalProcess: (_pid, signal) => { child.kill(signal as NodeJS.Signals); }, env: { NODE_ENV: "test" },
+      eventStore: new MemoryEventStore(), deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: (...args) => { spawns++; return spawn(...args); } });
+    if (failure) {
+      await expect(launch).rejects.toThrow(`Viewer MCP launch failed: ${failure}`);
+      expect(child.signals).toContain("SIGTERM");
+    } else {
+      host = await launch;
+      expect((await host.health()).status).toBe("idle");
+    }
+    expect(spawns).toBe(1);
+    expect(asked).toBe(3);
+    expect(child.inputs.some(input => input.type === "user")).toBe(false);
+  } finally {
+    await (host as ClaudeStreamBrokerHost | null)?.release();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("ledger replay retains the first UUID allocation and accepts its legacy upgrade and a later distinct echo", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-allocation-replay-"));
   try {
@@ -5250,7 +5296,9 @@ describe("ClaudeStreamBrokerHost", () => {
       });
       const settingsArg = captured.args![captured.args!.indexOf("--settings") + 1]!;
       const settings = JSON.parse(accountSettings ? fs.readFileSync(settingsArg, "utf8") : settingsArg);
-      expect(settings.env).toEqual(agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email }));
+      expect(settings.env).toEqual({ ...agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email }),
+        // Only a launch with a settings file is given MCP servers.
+        ...(accountSettings ? { MCP_PROTOCOL_NEGOTIATION: "legacy" } : {}) });
     } finally { await host.release(); fs.rmSync(configDir, { recursive: true, force: true }); }
   });
 
@@ -5606,7 +5654,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const adoptedMcpPath = adoptedCapture.args![adoptedCapture.args!.indexOf("--mcp-config") + 1]!;
     const adoptedMcp = JSON.parse(fs.readFileSync(adoptedMcpPath, "utf8"));
     expect(freshSettings.theme).toBe("shared-dark");
-    expect(freshSettings.env).toEqual({ SHARED_SETTING: "kept", ...agentPublicationIdentityEnv({}) });
+    expect(freshSettings.env).toEqual({ SHARED_SETTING: "kept", MCP_PROTOCOL_NEGOTIATION: "legacy", ...agentPublicationIdentityEnv({}) });
     expect(freshSettings.hooks.PreToolUse.map((group) => group.matcher)).toEqual(["Read", "Bash", "Task|Agent|Workflow|TeamCreate|TeamDelete|SendMessage"]);
     // Each hosted generation has its own FIFO hook receipt queue. Native
     // settings and policy remain identical across fresh/adopted launches.
