@@ -104,7 +104,7 @@ export const SCATTER_MERGE_PX = 8;
 
 /** The radius of a scatter mark: a dot for one point, a ring wide enough for its «×N» for several. */
 export function scatterRadius(count: number): number {
-  return count < 2 ? 4.5 : count < 10 ? 8.5 : 11;
+  return count < 2 ? 4.5 : count < 10 ? 10 : 13;
 }
 
 export type ChartLayout = CategoricalLayout | ScatterLayout;
@@ -300,17 +300,30 @@ function scatterLayout(chart: ScatterChart, box: ChartBox, hidden: ReadonlySet<n
 }
 
 /** How far a scatter mark may be moved sideways from its value to clear a mark of another series. */
-export const SCATTER_DODGE_PX = 9;
+export const SCATTER_DODGE_PX = 11;
 
 /*
  * Marks of two series that would overlap (a run of points of one series at
  * one round, beside another's) are moved apart sideways, the one already
  * further left (or, at one x, the earlier series) to the left, each by half the overlap and never more than SCATTER_DODGE_PX
- * from its value, so two series never read as one pile. Deterministic: the
+ * from its value, so two series read as two. Deterministic: the
  * same marks move the same way on every layout.
  */
 function dodge(series: { index: number; points: ScatterMark[] }[]): void {
   const all = series.flatMap((entry) => entry.points.map((mark) => ({ mark, series: entry.index, home: mark.x })));
+  /* A step never lands on the next mark of the same series: how far this one can go that way. */
+  const ownEdge = (one: (typeof all)[number], way: 1 | -1): number => {
+    let edge = way * Infinity;
+    for (const other of all) {
+      if (other === one || other.series !== one.series || Math.sign(other.mark.x - one.mark.x) !== way) continue;
+      const need = scatterRadius(one.mark.count) + scatterRadius(other.mark.count);
+      const dy = Math.abs(one.mark.y - other.mark.y);
+      if (dy >= need) continue;
+      const at = other.mark.x - way * Math.sqrt(need * need - dy * dy);
+      edge = way > 0 ? Math.max(one.mark.x, Math.min(edge, at)) : Math.min(one.mark.x, Math.max(edge, at));
+    }
+    return edge;
+  };
   for (let pass = 0; pass < 3; pass++) {
     for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
       const [a, b] = [all[i]!, all[j]!];
@@ -324,8 +337,8 @@ function dodge(series: { index: number; points: ScatterMark[] }[]): void {
       /* The one already further left goes left; on the same x, the earlier series. */
       const [left, right] = a.mark.x < b.mark.x || (a.mark.x === b.mark.x && a.series < b.series) ? [a, b] : [b, a];
       const push = (dx - gap) / 2;
-      left.mark.x = fin(Math.max(left.home - SCATTER_DODGE_PX, left.mark.x - push));
-      right.mark.x = fin(Math.min(right.home + SCATTER_DODGE_PX, right.mark.x + push));
+      left.mark.x = fin(Math.max(left.home - SCATTER_DODGE_PX, left.mark.x - push, ownEdge(left, -1)));
+      right.mark.x = fin(Math.min(right.home + SCATTER_DODGE_PX, right.mark.x + push, ownEdge(right, 1)));
     }
   }
 }

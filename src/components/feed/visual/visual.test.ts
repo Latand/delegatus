@@ -309,6 +309,17 @@ describe("chart axes and marks", () => {
     }
   });
 
+  test("a mark that steps aside for another series does not land on its own", () => {
+    const run = (x: number, y: number) => [[x, y], [x, y]];
+    const parsed = parseChart(JSON.stringify({ type: "scatter", series: [{ name: "UI", data: [...run(1, 2), ...run(2, 5), ...run(3, 7)] }, { name: "Runtime", data: [...run(1, 5), ...run(2, 9), ...run(3, 13), ...run(5, 23)] }] }));
+    if (!parsed.ok) throw new Error(parsed.reason);
+    const layout = layoutChart(parsed.chart, { width: 226, height: 100 }, new Set(), format);
+    if (layout?.kind !== "scatter") throw new Error("no layout");
+    for (const { points } of layout.series) for (const [i, a] of points.entries()) for (const b of points.slice(i + 1)) {
+      expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(scatterRadius(a.count) + scatterRadius(b.count) - 0.01);
+    }
+  });
+
   test("marks of two series that would overlap move apart sideways, within their bound, the same way every time", () => {
     const parsed = parseChart(JSON.stringify({ type: "scatter", series: [{ name: "UI", data: [[1, 2.1], [1, 2.4], [1, 3.2], [3, 7]] }, { name: "Runtime", data: [[1, 4.8], [1, 5.2], [3, 13]] }] }));
     if (!parsed.ok) throw new Error(parsed.reason);

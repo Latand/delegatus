@@ -145,6 +145,21 @@ describe("feed markdown lists", () => {
     }
   });
 
+  test("a table's row stands in its place from its first bar, and the table keeps its sorting", () => {
+    const table = "| Lane | Cost |\n| --- | --- |\n| one | 1.00 |\n| two | 2.00 |";
+    const from = table.indexOf("| two") + 1;
+    const state = createMdStream();
+    for (let end = 1; end <= table.length; end += 1) {
+      const drawn = renderToStaticMarkup(<>{advanceMdStream(state, table.slice(0, end), true, { components: true })}</>);
+      if (end < from) continue;
+      expect(drawn).not.toContain("|");
+      expect(drawn.match(/<tr/g)).toHaveLength(3);
+      expect(drawn.match(/data-md-table-sort=/g)).toHaveLength(2);
+    }
+    const live = renderToStaticMarkup(<>{advanceMdStream(state, table, true, { components: true })}</>);
+    expect(live).toBe(renderToStaticMarkup(<>{mdBlocks(table, 0, { components: true })}</>));
+  });
+
   test("the streaming machine settles on the same markup as the one-shot pass", () => {
     const text = "Plan:\n- one\n- two\n\ndone";
     const state = createMdStream();

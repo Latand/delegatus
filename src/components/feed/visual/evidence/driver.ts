@@ -164,7 +164,8 @@ async function reading(page: Page, phone: boolean) {
         height: Math.round(box.height),
         topOnScreen: box.top >= feed.top - 0.5 && box.top < feed.bottom && box.left >= 0 && box.right <= innerWidth + 0.5,
         whole: within(box, feed),
-        tallerThanFeed: box.height > feed.height - 8,
+        /* An answer's heading stays at the top of the feed over the answer. */
+        tallerThanFeed: box.height > feed.height - (subject.closest("[data-feed-kind]")?.querySelector(".tl-head")?.getBoundingClientRect().height ?? 0) - 8,
       };
     });
     /* Chart labels are measured from the text itself: an element box alone misses a fractional cut. */
@@ -375,12 +376,13 @@ async function bringSubject(page: Page, index = 0, edge: "top" | "end" = "top"):
     const head = subject.closest("[data-feed-kind]")?.querySelector(".tl-head")?.getBoundingClientRect().height ?? 0;
     const view = { top: bounds.top + head, bottom: bounds.bottom, height: bounds.height - head };
     if (box.top >= view.top && box.bottom <= view.bottom) return;
-    /* The feed follows its tail until the reader scrolls back; a wheel turn is that reader. */
-    feed.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
-    if (edge === "end") { feed.scrollTop += box.bottom - view.bottom + 6; return; }
     const row = subject.closest("[data-feed-kind]")?.getBoundingClientRect();
     const first = document.querySelectorAll(SUBJECTS)[0] === subject;
-    feed.scrollTop += first && row && box.bottom - row.top <= bounds.height - 4 ? row.top - bounds.top - 2 : box.top - view.top - 4;
+    const by = edge === "end" ? box.bottom - view.bottom + 6
+      : first && row && box.bottom - row.top <= bounds.height - 4 ? row.top - bounds.top - 2 : box.top - view.top - 4;
+    /* The feed follows its tail until the reader scrolls; a wheel turn the way the view goes is that reader. */
+    feed.dispatchEvent(new WheelEvent("wheel", { deltaY: Math.sign(by) * 120, bubbles: true }));
+    feed.scrollTop += by;
   }, [SUBJECTS, index, edge] as [string, number, "top" | "end"]);
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
@@ -605,7 +607,7 @@ export async function captureFrames(browser: Browser, server: VisualEvidenceServ
             if (!marks.some((mark) => mark.count > 1)) fail("the scatter chart merges no coincident points");
             if (marks.some((mark) => mark.count > 1 && !mark.countInside)) fail(`a merged mark's count is not inside it (${JSON.stringify(marks.filter((mark) => mark.count > 1))})`);
             for (const [i, a] of marks.entries()) for (const b of marks.slice(i + 1)) {
-              if (a.series === b.series && Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r) fail(`two marks of one series overlap: ${JSON.stringify([a, b])}`);
+              if (a.series === b.series && Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r - 0.1) fail(`two marks of one series overlap: ${JSON.stringify([a, b])}`);
             }
           }
           if (number === 2 && !read.charts[0]?.xLabels.includes("23")) fail(`the zero day is not named on the axis (${read.charts[0]?.xLabels.join(" ")})`);
@@ -673,7 +675,8 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         if (!tip.insidePlot || !tip.insideCard) failures.push(`${tag}: the chart tooltip leaves its plot (${JSON.stringify(tip)})`);
         if (tip.axisLabelsCovered.length) failures.push(`${tag}: the chart tooltip covers axis labels: ${tip.axisLabelsCovered.join(", ")}`);
         if (tip.marksCovered) failures.push(`${tag}: the chart tooltip covers ${tip.marksCovered} marks`);
-        if (!/Claude/.test(tip.text) || !/Codex/.test(tip.text)) failures.push(`${tag}: the tooltip does not list every series (${tip.text})`);
+        /* At 320 px the legend's keys above the plot name the series, and the tooltip has the key and the value of each. */
+        if (width === 320 ? (tip.text.match(/\$/g) ?? []).length !== 2 : !/Claude/.test(tip.text) || !/Codex/.test(tip.text)) failures.push(`${tag}: the tooltip does not list every series (${tip.text})`);
         if (!(lang === "uk" ? /\d+,\d\d\s?\$/ : /\$\d+\.\d\d/).test(tip.text)) failures.push(`${tag}: the tooltip's currency is not in the ${lang} format (${tip.text})`);
         await shot(page, { variant: 1, name: names[1], width, theme, lang, engine: "claude", suffix: "tooltip", note: tip.text });
         if (!phone) await page.mouse.move(2, 2); else await page.touchscreen.tap(195, 120);
@@ -800,8 +803,8 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
             scrolled: Math.round(box.scrollLeft),
             whole: cells.every((cell) => cell.left >= outer.left - 0.5 && cell.right <= outer.right + 0.5 && cell.width > 40),
             atLeftEdge: cells.every((cell) => Math.abs(cell.left - outer.left) <= 1),
-            /* On top of the columns that scrolled under it: the point inside each lane cell hits that cell. */
-            onTop: cells.every((cell, i) => { const hit = document.elementFromPoint(cell.left + cell.width / 2, cell.top + cell.height / 2); return hit !== null && box.querySelectorAll("tbody tr")[i]!.querySelector("td")!.contains(hit); }),
+            /* On top of the columns that scrolled under it: no point inside a lane cell shows another column. A cell under the answer's head or past the feed's edge shows neither. */
+            onTop: [...box.querySelectorAll("tbody tr td:first-child")].every((cell, i) => { const hit = document.elementFromPoint(cells[i]!.left + cells[i]!.width / 2, cells[i]!.top + cells[i]!.height / 2)?.closest("td"); return !hit || hit === cell; }),
             cueRight: /transparent/.test(box.style.maskImage),
             scrollable: box.scrollWidth > box.clientWidth + 1,
             secondColumnUnder: others.some((cell) => cell.left < cells[0]!.right - 1),

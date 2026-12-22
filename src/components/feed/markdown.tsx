@@ -10,7 +10,6 @@ import { artifactContentUrl, type FileGrant } from "@/components/preview/artifac
 import { openArtifactPreview } from "@/components/preview/previewBus";
 import { resolveLink, resolveRelative, type FileLinkTarget } from "@/lib/artifact/linkTarget";
 
-import { ChevronDown, ChevronsUpDown, ChevronUp } from "lucide-react";
 
 import { getLocale } from "@/lib/i18n";
 
@@ -23,7 +22,7 @@ import { tr } from "./parse";
 import type { VisualCall } from "@/lib/visual/tool";
 import { componentLanguage, COMPONENTS_PER_MESSAGE, componentSpans, FENCE_CLOSE_RE, FENCE_OPEN_RE, unitIsReview, type ComponentFailure, type ComponentLanguage } from "@/lib/visual/componentSpans";
 import { ComponentBlock, ComponentSource, OpenComponentBox } from "./visual/registry";
-import { edgeFade, useScrollEdges } from "./visual/scrollEdges";
+import { edgeFade, type ScrollEdges } from "./visual/scrollEdges";
 
 /* A link/image target: one unbroken run, in which a backslash escapes the
    character after it — the spelling agents use for parens inside a URL
@@ -389,6 +388,9 @@ function DocumentCell({ children }: { children: ReactNode }) {
   return <div className="w-max max-w-[36ch]">{children}</div>;
 }
 
+/** A cell this short is always under that measure: it needs no box of its own, and a long conversation has thousands. */
+const SHORT_CELL = 24;
+
 /** Above this many rows a table renders unsorted, as today: sort cost per click. */
 const SORTABLE_ROWS = 500;
 
@@ -430,10 +432,18 @@ export function sortedRowOrder(body: string[][], column: number, direction: "asc
   });
 }
 
-/* Whether a sortable table is wider than its box, and how many of its columns
-   are not whole in it (cut at the right edge or past it). */
-function useHiddenColumns(ref: RefObject<HTMLDivElement | null>, watch: unknown, enabled: boolean): { overflows: boolean; hidden: number } {
-  const [state, setState] = useState({ overflows: false, hidden: 0 });
+interface TableEdges extends ScrollEdges {
+  /** The table is wider than its box. */
+  overflows: boolean;
+  /** How many of its columns are not whole in it. */
+  hidden: number;
+}
+const WHOLE_TABLE: TableEdges = { overflows: false, hidden: 0, start: false, end: false };
+
+/* What of a sortable table its box hides, kept current as it scrolls and resizes. */
+function useTableEdges(watch: unknown, enabled: boolean): { ref: RefObject<HTMLDivElement | null>; edges: TableEdges } {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [edges, setEdges] = useState<TableEdges>(WHOLE_TABLE);
   useEffect(() => {
     const element = ref.current;
     if (!element || !enabled) return;
@@ -442,16 +452,17 @@ function useHiddenColumns(ref: RefObject<HTMLDivElement | null>, watch: unknown,
       const right = element.scrollLeft + element.clientWidth + 1;
       let hidden = 0;
       if (overflows) for (const cell of element.querySelectorAll<HTMLElement>("thead th")) if (cell.offsetLeft + cell.offsetWidth > right) hidden++;
-      setState((current) => (current.overflows === overflows && current.hidden === hidden ? current : { overflows, hidden }));
+      const next = { overflows, hidden, start: element.scrollLeft > 1, end: right < element.scrollWidth };
+      setEdges((now) => (now.overflows === overflows && now.hidden === hidden && now.start === next.start && now.end === next.end ? now : next));
     };
-    read();
     element.addEventListener("scroll", read, { passive: true });
+    /* It also reads once as it starts, with the layout already done. */
     const observer = new ResizeObserver(read);
     observer.observe(element);
     for (const child of element.children) observer.observe(child);
     return () => { element.removeEventListener("scroll", read); observer.disconnect(); };
-  }, [ref, watch, enabled]);
-  return state;
+  }, [watch, enabled]);
+  return { ref, edges };
 }
 
 /** A row's cells. `\\|` is a bar inside one. */
@@ -483,8 +494,7 @@ export function MdTable({ rows, document = false, first = 0, sortable = false }:
      fades at the edge it hides columns behind (`timeline.css`). Cells carry
      their own borders here: a collapsed border stays behind when its cell is
      pinned. */
-  const { ref: scroller, edges } = useScrollEdges<HTMLDivElement>(`${rows.length}:${head?.length ?? 0}`, canSort);
-  const { overflows, hidden } = useHiddenColumns(scroller, `${rows.length}:${head?.length ?? 0}:${sort?.column}:${sort?.direction}`, canSort);
+  const { ref: scroller, edges } = useTableEdges(`${rows.length}:${head?.length ?? 0}:${sort?.column}:${sort?.direction}`, canSort);
   const table = (
     <div
       ref={scroller}
@@ -516,9 +526,6 @@ export function MdTable({ rows, document = false, first = 0, sortable = false }:
                         className="tl-sort"
                       >
                         <span>{md(cell, drawn)}</span>
-                        {direction === "asc" ? <ChevronUp aria-hidden />
-                          : direction === "desc" ? <ChevronDown aria-hidden />
-                            : <ChevronsUpDown aria-hidden />}
                       </button>
                     ) : document ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
                   </th>
@@ -530,11 +537,14 @@ export function MdTable({ rows, document = false, first = 0, sortable = false }:
         <tbody>
           {body.map((row, i) => (
             <tr key={i}>
-              {row.map((cell, j) => (
-                <td key={j} className="border border-border px-2.5 py-1 align-top">
-                  {wide ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
-                </td>
-              ))}
+              {row.map((cell, j) => {
+                const short = canSort && cell.length <= SHORT_CELL && !cell.includes("![");
+                return (
+                  <td key={j} className={`border border-border px-2.5 py-1 align-top ${short ? "whitespace-nowrap" : ""}`}>
+                    {wide && !short ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>
@@ -547,9 +557,9 @@ export function MdTable({ rows, document = false, first = 0, sortable = false }:
      when the last column comes into view. */
   return (
     <div data-md-table="" className="tl-fig">
-      {overflows ? (
-        <div data-md-table-hint={hidden} className="tl-fig-note pb-1">
-          {hidden > 0 ? tr("visual.table.moreColumns", { count: hidden }) : tr("visual.table.scrolls")}
+      {edges.overflows ? (
+        <div data-md-table-hint={edges.hidden} className="tl-fig-note pb-1">
+          {edges.hidden > 0 ? tr("visual.table.moreColumns", { count: edges.hidden }) : tr("visual.table.scrolls")}
         </div>
       ) : null}
       {table}
@@ -867,6 +877,13 @@ function resetMdStream(state: MdStreamState): void {
   state.review = false;
 }
 
+/** The table row still being written, with the cells it does not have yet left empty: it stands in its place from its first bar. */
+function writtenRow(head: string, line: string): string {
+  const cells = tableCells(line);
+  while (cells.length < tableCells(head).length) cells.push("");
+  return `| ${cells.map((cell) => cell.replaceAll("|", "\\|")).join(" | ")} |`;
+}
+
 /** What an open run looks like right now, and whether that is a block element. */
 function runNode(run: MdRun, closing: boolean, interrupted = false, tail: string | null = null): { node: ReactNode; block: boolean } {
   if (run.kind === "images") return { node: <MdImageRow key={`i${run.key}`} images={run.images} />, block: true };
@@ -874,7 +891,8 @@ function runNode(run: MdRun, closing: boolean, interrupted = false, tail: string
     /* One row cannot say whether it is a header: rendering it as a table now
        would move it into the header when the separator row lands. */
     if (!closing && run.rows.length < 2) return { node: lineNode(run.rows[0], `p${run.key}`), block: false };
-    return { node: <MdTable key={`t${run.key}`} rows={run.rows} sortable={run.sortable} />, block: true };
+    const rows = tail === null ? run.rows : [...run.rows, writtenRow(run.rows[0], tail)];
+    return { node: <MdTable key={`t${run.key}`} rows={rows} sortable={run.sortable} />, block: true };
   }
   if (closing) {
     run.joined ??= run.code.join("\n");
@@ -1131,7 +1149,6 @@ export function advanceMdStream(state: MdStreamState, text: string, streaming: b
 }
 
 function advance(state: MdStreamState, text: string, streaming: boolean): ReactNode {
-
   const rest = text.slice(state.stableChars);
   const lines = rest.split("\n");
   const complete = streaming ? lines.length - 1 : lines.length;
@@ -1166,7 +1183,10 @@ function advance(state: MdStreamState, text: string, streaming: boolean): ReactN
     }
     /* An open component fence holds the line being written inside its box. */
     if (!closes && open) paintRun(state, false, false, last);
-    if (!closes && !open) {
+    /* So does a table the row being written: at the end of an answer that row has no newline to wait for. */
+    const row = state.run?.kind === "table" && state.run.rows.length > 1 && /^\s*\|/.test(last);
+    if (row) paintRun(state, false, false, last);
+    if (!closes && !open && !row) {
       const parts: ReactNode[] = [];
       if (state.sep) parts.push("\n");
       /* Inside a fence the tail is code; elsewhere the inline pass renders it,

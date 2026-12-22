@@ -24,10 +24,17 @@ import { RESERVED_HEIGHT } from "./reserved";
 const SERIES = Array.from({ length: 8 }, (_, i) => `var(--mark-series-${i + 1})`);
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Whether a label already names its unit as a word of its own ("Lane duration in hours", "Тривалість, год"). */
+/** Whether a label already names its unit as a word of its own ("Lane duration in hours", "Тривалість, год"), also with another ending ("Раунди" and "раундів"). */
 function names(label: string, unit: string): boolean {
-  const escaped = unit.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return escaped !== "" && new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, "iu").test(label);
+  const own = unit.trim().toLowerCase();
+  const escaped = own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!escaped) return false;
+  if (new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, "iu").test(label)) return true;
+  return (label.toLowerCase().match(/\p{L}+/gu) ?? []).some((word) => {
+    let same = 0;
+    while (same < word.length && word[same] === own[same]) same++;
+    return same >= 4 && word.length - same <= 3 && own.length - same <= 3;
+  });
 }
 
 /** What an axis says it measures: its label and a unit the ticks or the label do not already carry (a currency sign is on every tick). */
@@ -61,10 +68,12 @@ function formats(locale: Locale, chart: ChartSpec) {
   const day = new Intl.DateTimeFormat(tag, { day: "numeric", timeZone: "UTC" });
   const y = number(chart.unit);
   const x = number(chart.type === "scatter" ? chart.xUnit : undefined);
+  /* Beside its own name a value needs no unit the name already says: "Review rounds 1", not "1 rounds". */
+  const bare = number(chart.type === "scatter" && !(chart.xLabel && chart.xUnit && names(chart.xLabel, chart.xUnit)) ? chart.xUnit : undefined);
   const category = (label: string) => (dates ? short.format(new Date(label)) : label);
   return {
     value: y.value,
-    xValue: x.value,
+    xValue: chart.type === "scatter" && chart.xLabel ? bare.value : x.value,
     category,
     categoryLong: (label: string) => (dates ? long.format(new Date(label)) : label),
     yTitle: axisTitle(chart.type === "scatter" ? chart.yLabel : undefined, chart.unit),
@@ -141,6 +150,8 @@ function Axes({ layout, width, xTitle = null, yTitle = null }: { layout: Categor
 
 /** Below this card width a scatter tooltip drops the axis names it repeats. */
 const NARROW_PLOT = 480;
+/** Under this width a plot has no room for a tooltip with names beside a mark in its middle. */
+const TIGHT_PLOT = 300;
 
 /** Ink the tooltip keeps off: a point, or a mark of radius `r` around it. */
 interface Spot { x: number; y: number; r?: number }
@@ -299,6 +310,9 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
   /* The tooltip's words in the legend's row, for a scatter mark with no clear ground around it in the plot. */
   let readout: ReactNode = null;
   if (layout?.kind === "categorical" && chart.type !== "scatter") {
+    /* With several series the legend names each key right above the plot, so the tooltip can leave the names out
+       where it would otherwise have no room beside the day it reads and cover its marks. */
+    const tight = width < TIGHT_PLOT && chart.series.length > 1;
     const at = active && active.index < count ? active.index : null;
     const pick = (clientX: number, element: SVGSVGElement) => {
       const box = element.getBoundingClientRect();
@@ -337,13 +351,13 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
     if (at !== null) {
       tip = (
         <PlotTip clear={{ left: layout.centers[at], right: layout.centers[at] }} y={null} plot={layout.plot} width={width} marks={ink}>
-          <div data-chart-tooltip className="mb-1 font-semibold text-primary">{format.categoryLong(chart.x[at])}</div>
-          <div className="grid grid-cols-[12px_max-content_1fr] items-center gap-x-2 gap-y-px">
+          <div data-chart-tooltip className="mb-1 font-semibold text-primary">{(tight ? format.category : format.categoryLong)(chart.x[at])}</div>
+          <div className={`grid items-center gap-x-2 gap-y-px ${tight ? "grid-cols-[12px_max-content]" : "grid-cols-[12px_max-content_1fr]"}`}>
             {chart.series.map((series, index) => (hidden.has(index) ? null : (
               <div key={index} className="contents">
                 <Key index={index} line />
                 <span className="text-right font-semibold tabular-nums whitespace-nowrap text-primary">{format.value(series.data[at])}</span>
-                <span className="whitespace-nowrap text-secondary">{series.name}</span>
+                {tight ? null : <span className="whitespace-nowrap text-secondary">{series.name}</span>}
               </div>
             )))}
           </div>
@@ -365,6 +379,7 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
     const hit = active ? layout.series.find((series) => series.index === active.series)?.points[active.index] ?? null : null;
     /* A value, or the run of values a merged mark stands for. */
     const span = (from: number, to: number, write: (value: number) => string) => (from === to ? write(from) : `${write(from)} – ${write(to)}`);
+    const xRead = (label: string | undefined, mark: { vx: number; vxMax: number }) => [label, span(mark.vx, mark.vxMax, format.xValue)].filter(Boolean).join(" ");
     plot = (
       <svg
         width={width}
@@ -391,7 +406,7 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
                 <g key={i} data-chart-mark={point.count} data-chart-active={on ? "" : undefined}>
                   <circle cx={point.x} cy={point.y} r={scatterRadius(point.count)} fill="var(--surface-card)" stroke={on ? "var(--color-primary)" : SERIES[series.index]} strokeWidth={on ? 2.5 : 1.75} />
                   <circle cx={point.x} cy={point.y} r={scatterRadius(point.count) - 1} fill={SERIES[series.index]} fillOpacity={0.16} />
-                  <text data-chart-count={point.count} x={point.x} y={point.y + 3.3} textAnchor="middle" className="fill-primary text-[9.5px] font-semibold tabular-nums">{`×${point.count}`}</text>
+                  <text data-chart-count={point.count} x={point.x} y={point.y + 3.9} textAnchor="middle" className="fill-primary text-[11px] font-semibold tabular-nums">{`×${point.count}`}</text>
                 </g>
               );
             })}
@@ -411,7 +426,7 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
             <span className="[overflow-wrap:anywhere]">{chart.series[active.series].name}</span>
             {hit.count > 1 ? <span className="tabular-nums text-secondary">{`×${hit.count}`}</span> : null}
           </span>
-          <span className="font-semibold tabular-nums whitespace-nowrap text-primary">{`${span(hit.vx, hit.vxMax, format.xValue)} · ${span(hit.vy, hit.vyMax, format.value)}`}</span>
+          <span className="font-semibold tabular-nums text-primary">{`${xRead(chart.xLabel, hit)} · ${span(hit.vy, hit.vyMax, format.value)}`}</span>
         </div>
       );
       tip = (
@@ -424,7 +439,7 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
           {/* On a narrow plot the axis names stay on the axes and the tooltip carries the two values alone, so it is
               small enough to find ground clear of every other mark. */}
           {width < NARROW_PLOT ? (
-            <div data-chart-tooltip-compact className="font-semibold tabular-nums whitespace-nowrap text-primary">{`${span(hit.vx, hit.vxMax, format.xValue)} · ${span(hit.vy, hit.vyMax, format.value)}`}</div>
+            <div data-chart-tooltip-compact className="font-semibold tabular-nums text-primary">{`${xRead(chart.xLabel, hit)} · ${span(hit.vy, hit.vyMax, format.value)}`}</div>
           ) : (
             <div className="grid grid-cols-[max-content_1fr] gap-x-2 gap-y-px">
               <span className="text-right font-semibold tabular-nums whitespace-nowrap text-primary">{span(hit.vx, hit.vxMax, format.xValue)}</span>
@@ -507,7 +522,7 @@ export function Chart({ chart, fallback }: { chart: ChartSpec; fallback: ReactNo
             else if (event.key === "Escape") setActive(null);
           }}
           onBlur={() => setActive(null)}
-          className="relative mt-1.5 min-h-[140px] w-full min-w-0 flex-1 basis-0 rounded-[6px] "
+          className="relative mt-1.5 min-h-[130px] w-full min-w-0 flex-1 basis-0 rounded-[6px]"
         >
           {plot}
           {tip}
