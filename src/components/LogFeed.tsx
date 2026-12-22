@@ -71,6 +71,7 @@ import { LivePoint, type LiveStep } from "./feed/timeline/LivePoint";
 import { useOpenedSteps } from "./feed/timeline/opened";
 import { Point } from "./feed/timeline/parts";
 import { TimelineContext } from "./feed/timeline/surface";
+import { DiagramFrameScope } from "./feed/visual/diagramScope";
 import { openedIn } from "./feed/timeline/Timeline";
 import { stickHeadsNearTop } from "./feed/timeline/stuckHeads";
 import { TimelineRow } from "./feed/timeline/TimelineRow";
@@ -1925,6 +1926,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <MandateConversationContext.Provider value={memoryKey}>
     <SpeechScope.Provider value={file?.path ?? null}>
     <TimelineContext.Provider value={surface}>
+    <DiagramFrameScope scope={file.path}>
     <div className="flex min-h-0 flex-1 flex-col">
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
     <div className="relative flex min-h-0 flex-1 flex-col bg-canvas">
@@ -2300,6 +2302,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       stepsHost,
     ) : null}
     </div>
+    </DiagramFrameScope>
     </TimelineContext.Provider>
     </SpeechScope.Provider>
     </MandateConversationContext.Provider>

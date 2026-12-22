@@ -93,6 +93,24 @@ test("static assets check Host while retaining their keyless loading behavior", 
   }
 });
 
+test("the diagram render frame's renderer loads without credentials, answers any origin, and still checks Host", () => {
+  process.env.LLV_TOKEN = ACCESS_KEY;
+  for (const pathname of ["/diagram-frame/renderer.js", "/diagram-frame/chunk-abc123.js"]) {
+    const refused = proxy(new NextRequest(`http://localhost:8898${pathname}`, { headers: { host: "foreign.example.test" } }));
+    expect(refused.status).toBe(403);
+    expect(refused.headers.get("access-control-allow-origin")).toBeNull();
+    /* The sandboxed frame's request: an opaque origin, no cookie, no key. */
+    const admitted = proxy(new NextRequest(`http://localhost:8898${pathname}`, { headers: { host: "localhost:8898", origin: "null" } }));
+    expect(admitted.headers.get("x-middleware-next")).toBe("1");
+    expect(admitted.headers.get("access-control-allow-origin")).toBe("*");
+    expect(admitted.headers.get("access-control-allow-credentials")).toBeNull();
+  }
+  /* Only that prefix: a neighbouring page still needs the key. */
+  for (const pathname of ["/diagram-frames", "/diagram-frame"]) {
+    expect(proxy(new NextRequest(`http://localhost:8898${pathname}`, { headers: { host: "localhost:8898" } })).status).toBe(403);
+  }
+});
+
 test("Next's compiled matcher covers every App Router entry except the self-gated streams and upload routes", async () => {
   const { unstable_doesMiddlewareMatch } = await import("next/experimental/testing/server");
   const matches = (pathname: string) => unstable_doesMiddlewareMatch({ config, nextConfig: { basePath: "" }, url: pathname });

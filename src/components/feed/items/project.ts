@@ -5,7 +5,7 @@ import { timestampMilliseconds } from "../duration";
 import type { FeedEntry, ImageSource, Item, ToolEvent } from "../parse";
 import { editFacts, humanCommand, label, type CallFacts } from "./call";
 import { claudeCall } from "./claude";
-import { agentLinks, NONE } from "./facts";
+import { agentLinks, NONE, shownFigure } from "./facts";
 import { liveItem } from "./live";
 import { ownPicture } from "./pictures";
 import type { CallItem, CallState, ConversationItem, MessageItem, NoticeEvent, PicturesItem } from "./types";
@@ -93,7 +93,7 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
     case "inbox-image": return message({ files: [ownPicture({ name: item.name, path: item.path }, item)] });
     /* An engine that gave no readable text gives no thought. */
     case "think": return item.text.trim() ? { ...base, kind: "thought", text: item.text } : null;
-    case "tool": return callItem(entry, item, key);
+    case "tool": return shownFigure(callItem(entry, item, key));
     case "note":
       if (item.event === "plan") return { ...base, kind: "answer", text: item.text, turnMs: null, streaming: false };
       return notice(item.event ?? "note", item.event === "interrupted" ? "" : item.text);
@@ -184,10 +184,12 @@ function unwrapScripts(items: ConversationItem[]): ConversationItem[] {
   const replaced = new Map<ConversationItem, CallItem>();
   let script: CallItem | null = null;
   let children: CallItem[] = [];
+  /* A figure the script showed stands for it as a call does, and costs nothing of its own. */
+  let figures = 0;
   const close = () => {
-    if (script && children.length && (script.state !== "failed" || children.some((child) => child.state === "failed"))) {
+    if (script && (children.length || figures) && (script.state !== "failed" || children.some((child) => child.state === "failed"))) {
       drop.add(script);
-      if (script.context) {
+      if (script.context && children.length) {
         const shares = splitRound(script.context.tokens, children.map((child) => child.context?.tokens ?? 1));
         children.forEach((child, index) => replaced.set(child, change(child, {
           context: { tokens: shares[index]!, estimated: script!.context!.estimated || children.length > 1 },
@@ -195,12 +197,14 @@ function unwrapScripts(items: ConversationItem[]): ConversationItem[] {
       }
     }
     children = [];
+    figures = 0;
   };
   for (const item of items) {
     if (isScript(item)) {
       close();
       script = item as CallItem;
     } else if (script && item.kind === "call" && item.id.startsWith("exec-")) children.push(item);
+    else if (script && item.kind === "visual" && item.id.startsWith("exec-")) figures += 1;
   }
   close();
   return items.flatMap((item) => drop.has(item) ? [] : [replaced.get(item) ?? item]);
@@ -228,7 +232,7 @@ function settle(items: ConversationItem[], running: boolean): ConversationItem[]
 const LATE_MAX = 200;
 
 /**
- * A call belongs where it began. An engine can record it only when it ends,
+ * A call, and the figure one shows, belongs where it began. An engine can record it only when it ends,
  * after words that came later; put back, it joins the block it was part of and
  * neither splits that block nor starts one after the words.
  */
@@ -236,7 +240,7 @@ export function placeByStart(items: readonly ConversationItem[]): ConversationIt
   const out: ConversationItem[] = [];
   for (const item of items) {
     let at = out.length;
-    if (item.kind === "call" && item.at !== null) {
+    if ((item.kind === "call" || item.kind === "visual") && item.at !== null) {
       const floor = Math.max(0, out.length - LATE_MAX);
       for (; at > floor; at -= 1) {
         const before = out[at - 1]!;

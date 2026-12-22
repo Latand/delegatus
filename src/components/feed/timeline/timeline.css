@@ -96,6 +96,35 @@
 .tl-links { display: flex; flex-wrap: wrap; gap: 0 16px; }
 .tl-links a { display: inline-flex; align-items: center; min-height: var(--tl-hit); font-size: var(--text-ui); color: var(--color-accent); }
 
+/* ── Figures: charts, diagrams, tables and cards ──────────────────────── */
+
+/* One an agent wrote as a block and one it showed with a call are the same box. */
+.tl-fig { max-width: 100%; margin: 8px 0; white-space: normal; color: var(--color-primary); }
+.tl-figure { padding-top: 0; }
+.tl-fig-card { min-width: 0; padding: 10px 12px; border-radius: var(--radius-control); background: var(--color-card); }
+.tl-fig-card[data-recommended] { box-shadow: inset 0 0 0 1px var(--color-accent); }
+.tl-fig-title { font-size: var(--text-body); font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.tl-fig-words { font-size: var(--text-body); line-height: 20px; overflow-wrap: anywhere; }
+.tl-fig-note { font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); overflow-wrap: anywhere; }
+.tl[data-phone] :is(.tl-fig-title, .tl-fig-words) { font-size: 14px; }
+.tl-fig-head { display: flex; align-items: center; gap: 6px; min-height: var(--tl-hit); }
+.tl .tl-fig-key { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; min-height: var(--tl-hit); padding: 0 8px; border-radius: 6px; font-size: var(--text-ui); line-height: 16px; text-align: left; color: var(--color-secondary); }
+.tl .tl-fig-key[aria-pressed="false"] { color: var(--color-muted); text-decoration: line-through; }
+.tl-fig-key[aria-pressed="false"] > :first-child { opacity: 0.35; }
+.tl .tl-fig-button { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: var(--tl-hit); min-height: var(--tl-hit); padding: 0; border-radius: 6px; }
+.tl-fig-button > span { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 0 8px; border: 1px solid var(--color-border); border-radius: 6px; font-size: var(--text-ui); font-weight: 500; line-height: 16px; }
+.tl[data-phone] .tl-fig-button > span { min-height: 32px; padding: 0 10px; }
+@media (hover: hover) { .tl .tl-fig-key:hover, .tl-fig-button:hover > span { background: var(--color-sunken); } }
+/* A sortable table is read by its columns: each keeps its content's width, the
+   first stays in place while the rest scroll under it. */
+.tl-prose [data-md-table-sortable] :is(th, td):first-child { position: sticky; left: 0; z-index: 1; background: var(--color-canvas); }
+.tl-prose [data-md-table-sortable][data-md-table-moved] :is(th, td):first-child { box-shadow: 6px 0 6px -6px var(--color-strong); }
+.tl-prose [data-md-table-sortable] :is(th, td) { overflow-wrap: normal; }
+.tl-prose [data-md-table-sortable] th { padding: 0 16px 0 0; }
+.tl .tl-sort { display: inline-flex; align-items: center; gap: 4px; min-height: var(--tl-hit); padding: 0; white-space: nowrap; text-align: left; }
+.tl-sort > svg { flex: none; width: 12px; height: 12px; }
+.tl-sort[data-sorted] { color: var(--color-primary); }
+
 /* ── Answers and thoughts ─────────────────────────────────────────────── */
 
 /* The picture leaves with its head: both stop 10px above the row's end. */

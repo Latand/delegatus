@@ -1,3 +1,4 @@
+import { defineVisualReplayCases } from "@/components/feed/visual/replayCases";
 import { wakeResponseEvidenceFromEvents } from "../monitor/seatWakeResponse";
 import { CODEX_SLEEP_GRACE_MS, CODEX_SLEEP_MAX_MS, TurnSilence, TURN_SILENCE_MS, TURN_SILENCE_REASON, turnSilenceProgress } from "./turnSilence";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
@@ -5449,9 +5450,10 @@ describe("CodexAppServerHost", () => {
     const events = eventStore.load(parentThreadId);
     expect(events.filter((event) => event.kind !== "session-status")).toEqual([
       { kind: "turn-started", turnId: parentTurnId, seq: 2, accountingAt: expect.any(String) },
-      { kind: "delta", turnId: parentTurnId, text: "The parent answer ", seq: 3, codexSilence: expect.objectContaining({ output: true }) },
-      { kind: "delta", turnId: parentTurnId, text: "stays one ", seq: 4, codexSilence: expect.objectContaining({ output: true }) },
-      { kind: "delta", turnId: parentTurnId, text: "continuous stream.", seq: 5, codexSilence: expect.objectContaining({ output: true }) },
+      /* Each delta names the agent message it belongs to: one message is one text part. */
+      { kind: "delta", turnId: parentTurnId, text: "The parent answer ", seq: 3, partKey: "parent-item", codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "delta", turnId: parentTurnId, text: "stays one ", seq: 4, partKey: "parent-item", codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "delta", turnId: parentTurnId, text: "continuous stream.", seq: 5, partKey: "parent-item", codexSilence: expect.objectContaining({ output: true }) },
     ]);
     /* The parent's own record of the delegation is untouched, and the child's
        turn neither idles the parent's session nor steals its active turn. */
@@ -5459,7 +5461,7 @@ describe("CodexAppServerHost", () => {
 
     const live = events.reduce<RuntimeLiveTurn | null>(
       (turn, event) => event.kind === "delta"
-        ? appendRuntimeLiveTurnDelta(turn, event.turnId, event.text)
+        ? appendRuntimeLiveTurnDelta(turn, event.turnId, event.text, null, event.partKey ?? null)
         : turn,
       null,
     );
@@ -8302,3 +8304,32 @@ test.each(["reasoning", "agentMessage", "commandExecution"])("meaningful native 
     expect(await host.health()).toMatchObject({ status: "dead" });
   } finally { setSystemTime(); await host.release(); }
 });
+
+/* docs/investigations/intelligent-ui.md, cases 6, 8 and 9: one turn streamed in
+   Codex's own shape (agent-message deltas with their item ids and the
+   completed items) through this host's parser. */
+{
+  let turns = 0;
+  defineVisualReplayCases("codex", async (parts) => {
+    const turn = ++turns;
+    const threadId = `visual-replay-thread-${turn}`;
+    const turnId = `visual-replay-turn-${turn}`;
+    const eventStore = new MemoryEventStore();
+    const server = new FakeAppServer(threadId);
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore, spawnProcess: fakeSpawn(server) });
+    const lines: string[] = [];
+    try {
+      server.notify("turn/started", { threadId, turn: { id: turnId } });
+      parts.forEach((deltas, index) => {
+        const itemId = `visual-replay-item-${turn}-${index}`;
+        for (const delta of deltas) server.notify("item/agentMessage/delta", { threadId, turnId, itemId, delta });
+        server.notify("item/completed", { threadId, turnId, item: { type: "agentMessage", id: itemId, text: deltas.join("") } });
+        lines.push(JSON.stringify({ type: "response_item", timestamp: "2026-11-30T16:40:00.000Z",
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: deltas.join("") }] } }));
+      });
+      server.notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+      await Bun.sleep(0);
+      return { events: eventStore.load(threadId), lines };
+    } finally { await host.release(); }
+  });
+}

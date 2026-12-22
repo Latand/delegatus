@@ -190,9 +190,9 @@ describe("a management grant", () => {
     expect((await connect(member, "delegatus.read offline_access")).consentPage).toContain("It cannot change anything");
   });
 
-  test("tools/list names every Delegatus MCP tool beside the ten observer tools", async () => {
+  test("tools/list names every Delegatus MCP tool beside the ten observer tools, and leaves out the figures Delegatus draws", async () => {
     const { access } = await connect(owner);
-    expect(await listed(access)).toEqual([...MCP_TOOL_NAMES, ...OBSERVER_TOOL_NAMES].sort());
+    expect(await listed(access)).toEqual([...MCP_TOOL_NAMES, ...OBSERVER_TOOL_NAMES].filter((name) => name !== "show_visual").sort());
   });
 
   test("the owner creates a task and pauses a pipeline in any project; each mutation is audited without its arguments", async () => {

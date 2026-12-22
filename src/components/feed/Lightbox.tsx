@@ -18,6 +18,8 @@ interface Props {
   detail?: string;
   /** The picture's place among the pictures its feed row draws. */
   at?: number;
+  /** The scale, against the picture's own size, the viewer opens the first picture at when that is larger than fit: the picture starts at the size the feed showed it, at its left edge, and pans from there. */
+  openScale?: number;
   /** Told each picture the viewer moves to, so the surface that opened it can follow. */
   onShow?: (image: GalleryImage) => void;
   /** What the surface that opened the picture can do with that one picture. */
@@ -80,13 +82,13 @@ function openAt(images: readonly GalleryImage[], opened: GalleryImage, owner: un
  * list is read once, when the viewer opens: it holds still under the operator
  * while a live feed keeps growing.
  */
-export function Lightbox({ src, alt, caption, detail, at, onShow, action, onClose }: Props) {
+export function Lightbox({ src, alt, caption, detail, at, openScale, onShow, action, onClose }: Props) {
   const gallery = useContext(GalleryContext);
   const owner = useContext(OwnerContext);
   const [{ images, start, before }] = useState(() => openAt(gallery?.() ?? [], { src, alt, caption, detail, at }, owner));
   const [index, setIndex] = useState(start);
   return (
-    <PictureViewer images={images} index={index} startBefore={before} action={index === start ? action : undefined} onClose={onClose}
+    <PictureViewer images={images} index={index} startBefore={before} action={index === start ? action : undefined} openScale={openScale} onClose={onClose}
       onIndex={(next) => { setIndex(next); onShow?.(images[next]!); }} />
   );
 }
@@ -112,7 +114,7 @@ const TRACK_PARTS = 10;
  *
  * `onRemove` is given for pictures that wait to be sent.
  */
-export function PictureViewer({ images, index, onIndex, startBefore = false, action, onRemove, onClose }: {
+export function PictureViewer({ images, index, onIndex, startBefore = false, action, openScale, onRemove, onClose }: {
   images: readonly GalleryImage[];
   index: number;
   onIndex: (next: number) => void;
@@ -120,6 +122,8 @@ export function PictureViewer({ images, index, onIndex, startBefore = false, act
   startBefore?: boolean;
   /** What the surface that opened the picture can do with that one picture. */
   action?: ReactNode;
+  /** See `Lightbox`. */
+  openScale?: number;
   onRemove?: (index: number) => void;
   onClose: () => void;
 }) {
@@ -135,7 +139,20 @@ export function PictureViewer({ images, index, onIndex, startBefore = false, act
   useOverlayEscape(onClose);
 
   const step = (direction: -1 | 1) => show(index + direction);
-  const { frameRef, imageRef, bind, fit, view, moving, zoomBy, reset } = useImageGesture({ maxScale: MAX_SCALE, zoomedScale: () => 2, swipe: { step, close: onClose } });
+  const { frameRef, imageRef, bind, fit, view, moving, measured, zoomBy, reset } = useImageGesture({ maxScale: MAX_SCALE, zoomedScale: () => 2, swipe: { step, close: onClose } });
+
+  /* Opened at the size the feed showed the picture at, when fit would shrink it
+     below that: zoomed about its left edge, so it reads from its start. */
+  const settled = useRef(!openScale);
+  const settleOpen = (image: HTMLImageElement | null) => {
+    if (settled.current || !openScale || !measured || !image?.complete || !image.naturalWidth || !image.offsetWidth) return;
+    settled.current = true;
+    /* A little over, so the whole-pixel size the browser lays the picture out at never opens it under the feed's size. */
+    const zoom = (openScale / (image.offsetWidth / image.naturalWidth)) * 1.01;
+    if (zoom > 1.012) zoomBy(zoom, { x: -image.offsetWidth / 2, y: 0 });
+  };
+  useLayoutEffect(() => { settleOpen(imageRef.current); });
+
   /* Every move, by key, by the track or by a swipe, starts the next picture unzoomed, on its changed side. */
   const show = (next: number) => {
     if (next < 0 || next >= images.length || next === index) return;
@@ -268,6 +285,7 @@ export function PictureViewer({ images, index, onIndex, startBefore = false, act
                   data-moving={moving ? "" : undefined}
                   data-fit={fit ? "" : undefined}
                   draggable={false}
+                  onLoad={current ? (event) => settleOpen(event.currentTarget) : undefined}
                   style={current ? { transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})` } : undefined}
                 />
               );

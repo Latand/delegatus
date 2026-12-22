@@ -1,4 +1,5 @@
 import type { McpCallLink } from "@/lib/mcp/presentation";
+import type { VisualCall } from "@/lib/visual/tool";
 
 import type { FeedEntry, ImageSource, Item, NoteEvent, TurnErrorReason } from "../parse";
 import type { CallFacts } from "./call";
@@ -58,6 +59,18 @@ export type AnswerItem = Base & {
   streaming: boolean;
   /** Characters the live turn dropped before this text. */
   omitted?: number;
+  /** A live row whose stream named no text part: it may hold the text of
+      several, so it draws no figure until its record replaces it. */
+  plain?: true;
+};
+
+/** A figure an agent showed with a tool call. It is content, as an answer is:
+    no block of calls takes it in and none counts it. */
+export type VisualItem = Base & {
+  kind: "visual";
+  /** The engine's id of the call. */
+  id: string;
+  visual: VisualCall;
 };
 
 export type ThoughtItem = Base & { kind: "thought"; text: string };
@@ -125,4 +138,4 @@ export type UnknownItem = Base & {
 export type PlaceItem = Base & { kind: "place"; place: object };
 
 export type ConversationItem =
-  | MessageItem | AnswerItem | ThoughtItem | CallItem | NoticeItem | PicturesItem | CardItem | UnknownItem | PlaceItem;
+  | MessageItem | AnswerItem | VisualItem | ThoughtItem | CallItem | NoticeItem | PicturesItem | CardItem | UnknownItem | PlaceItem;

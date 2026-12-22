@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import type { Browser, LaunchOptions } from "playwright-core";
+import type { VisualEvidenceServer } from "@/components/feed/visual/evidence/driver";
 
 import { translate } from "@/lib/i18n";
 import { browserCase, caseChromium as chromium, openFixture, serveEvidenceFixture, ownedBrowserSocketEnvironment } from "@/components/kanban/issue1695BrowserHarness";
@@ -8810,4 +8811,81 @@ describe("the timeline feed", () => {
     } finally { await browser.close(); served.stop(); }
     expect(faults).toEqual([]);
   }, 120_000);
+});
+
+/* The figures of an agent's answer (docs/investigations/intelligent-ui.md;
+   docs/design/intelligent-ui/README.md): the eight examples, written by real
+   Claude and Codex turns, as blocks of the text and as calls of `show_visual`,
+   and their accompanying states in the production conversation pane, with the
+   safety, budget, loading and reader's-place measurements. The fixture and what
+   each case does are in src/components/feed/visual/evidence/. The frames,
+   named `visual-*`, and `visual-measurements.json` stand beside the timeline's
+   own frames. LLV_VISUAL_FRAMES=06-390,12- renders only the frames whose file
+   name contains one of the terms. */
+describe("figures in the feed", () => {
+  const visualTest = browserCase(process.env.LLV_CONVERSATION_BROWSER_TEST === "1" && process.env.LLV_INTELLIGENT_UI === "1");
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "timeline");
+  const only = (process.env.LLV_VISUAL_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+  const wanted = (name: string) => !only.length || only.some((term) => name.includes(term));
+  const record = (name: string, value: unknown) => {
+    const file = path.join(out, "visual-measurements.json");
+    const all = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown> : {};
+    all[only.length ? `${name}:${only.join(",")}` : name] = value;
+    fs.writeFileSync(file, JSON.stringify(all, null, 2) + "\n");
+  };
+  type Driver = typeof import("@/components/feed/visual/evidence/driver");
+  /* `sharedThread` turns off Chrome's own process for sandboxed frames, so the
+     render frame shares the page's thread and the page's CPU throttle reaches it. */
+  const run = async (name: string, body: (driver: Driver, browser: Browser, server: VisualEvidenceServer) => Promise<{ failures: string[] }>, sharedThread = false) => {
+    const driver = await import("@/components/feed/visual/evidence/driver");
+    fs.mkdirSync(out, { recursive: true });
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-visual-"));
+    const server = await driver.serveVisualEvidence(directory);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env,
+      ...(sharedThread ? { args: [...(LAUNCH.args ?? []), "--disable-features=IsolateSandboxedIframes"] } : {}) });
+    try {
+      const { failures, ...read } = await body(driver, browser, server);
+      record(name, read);
+      driver.writeFrameIndex(out);
+      expect(failures).toEqual([]);
+      return read;
+    } finally { await browser.close(); sockets.close(); server.stop(); fs.rmSync(directory, { recursive: true, force: true }); }
+  };
+
+  visualTest("frames: eight examples by text and by tool, live and reloaded, and six states, at 320, 390, 768 and 1440, light and dark, uk and en", async () => {
+    const read = await run("frames", (driver, browser, server) => driver.captureFrames(browser, server, out, wanted)) as { frames: { variant: number; width: number; theme: string; lang: string; file: string }[] };
+    /* Each example has its frame by each way, live and reloaded, in every look. */
+    if (!only.length) {
+      const files = new Set(read.frames.map((frame) => frame.file));
+      for (let example = 1; example <= 8; example++) for (const way of ["", "-tool"]) for (const width of [320, 390, 768, 1440]) for (const theme of ["light", "dark"]) for (const lang of ["uk", "en"]) for (const phase of ["", "-live"]) {
+        expect(files).toContain(`visual-0${example}${way}-${width}-${theme}-${lang}${phase}.png`);
+      }
+    }
+  }, 2_400_000);
+
+  visualTest("interactions: tooltips, hidden series, table view, sorting with the first column pinned, show as text, a wide diagram scrolled and expanded", async () => {
+    await run("interactions", (driver, browser, server) => driver.captureInteractions(browser, server, out, wanted));
+  }, 1_800_000);
+
+  visualTest("real turns: each engine's answers in both languages streamed live, then reloaded, with the same components", async () => {
+    await run("realLive", (driver, browser, server) => driver.measureRealLive(browser, server, out, wanted));
+  }, 1_800_000);
+
+  visualTest("a figure that comes late or grows moves no word being read, and the diagram library waits for a diagram", async () => {
+    await run("readersPlace", (driver, browser, server) => driver.measureReadersPlace(browser, server));
+    await run("loading", (driver, browser, server) => driver.measureLoading(browser, server));
+  }, 900_000);
+
+  visualTest("safety: hostile diagrams, the host document, asset and diagram-derived requests, structural limits, types off the allow-list", async () => {
+    await run("safety", (driver, browser, server) => driver.measureSafety(browser, server, out));
+  }, 900_000);
+
+  visualTest("budget at 390 px, frame on the page's thread: limit-size diagrams at 4x throttle, expiry and the draw control", async () => {
+    await run("budget", (driver, browser, server) => driver.measureBudget(browser, server, out, wanted), true);
+  }, 1_800_000);
+
+  visualTest("default browser at 390 px: where the layout runs, and twelve diagrams reopened", async () => {
+    await run("defaultBrowser", (driver, browser, server) => driver.measureDefaultBrowser(browser, server));
+  }, 900_000);
 });

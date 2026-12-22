@@ -1,7 +1,8 @@
 import { describeMcpCall, isViewerMcpServer, mcpCallStandsAlone } from "@/lib/mcp/presentation";
+import { readVisualCall, SHOW_VISUAL } from "@/lib/visual/tool";
 
 import type { CallFacts } from "./call";
-import type { AgentLink, CallItem } from "./types";
+import type { AgentLink, CallItem, VisualItem } from "./types";
 
 /* What a call's facts lead to, for a recorded call and a live one alike. */
 
@@ -26,6 +27,14 @@ export function agentLinks(facts: CallFacts, viewer: CallItem["viewer"], nativeI
     links: NONE,
     alone: facts.act === "start" || facts.act === "message",
   };
+}
+
+/** The figure a call shows, or the call itself: one that was refused, was
+    stopped or cannot be drawn is an ordinary call. */
+export function shownFigure(call: CallItem): CallItem | VisualItem {
+  if (call.viewer?.tool !== SHOW_VISUAL || call.state === "failed" || call.state === "cancelled") return call;
+  const read = readVisualCall(call.viewer.args);
+  return read.ok ? { kind: "visual", key: call.key, anchorKey: call.anchorKey, at: call.at, id: call.id, visual: read.visual } : call;
 }
 
 export function viewerCall(facts: CallFacts, args: Record<string, unknown>, result: Record<string, unknown> | null): CallItem["viewer"] {

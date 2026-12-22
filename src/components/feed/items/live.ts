@@ -1,4 +1,5 @@
 import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+import { visualArgs } from "@/lib/visual/tool";
 
 import { normalizeEdit } from "../diff";
 import { timestampMilliseconds } from "../duration";
@@ -6,7 +7,7 @@ import { isToolSchemaLoader } from "../tools";
 import { boundedToolArguments } from "../toolRedaction";
 import { claudeCall } from "./claude";
 import { codexCall } from "./codex";
-import { agentLinks, viewerCall } from "./facts";
+import { agentLinks, shownFigure, viewerCall } from "./facts";
 import type { CallItem, CallState, ConversationItem } from "./types";
 
 /* The turn as the engine streams it, brought to the same items as the
@@ -17,7 +18,7 @@ const STATES: Record<string, CallState> = { run: "running", ok: "done", err: "fa
 
 function liveCall(source: RuntimeLiveTurnItem, tool: NonNullable<RuntimeLiveTurnItem["tool"]>, at: number | null, id: string): CallItem {
   const facts = (tool.engine === "codex" ? codexCall : claudeCall)(tool.name, tool.args, normalizeEdit(tool.name, tool.args));
-  const viewer = viewerCall(facts, boundedToolArguments(tool.args), null);
+  const viewer = viewerCall(facts, visualArgs(tool.name, tool.args) ?? boundedToolArguments(tool.args), null);
   const ended = timestampMilliseconds(source.completedAt);
   const state = STATES[tool.status] ?? "unknown";
   return {
@@ -39,9 +40,9 @@ export function liveItem(source: RuntimeLiveTurnItem, index: number): Conversati
   if (source.omittedItems && !source.tool && !source.text.trim()) {
     item = { ...base, kind: "notice", key: `l:${id}`, event: "earlier", text: "", label: "", failure: null, count: source.omittedItems, entry: null };
   } else if (source.tool) {
-    item = isToolSchemaLoader(source.tool.name) ? null : liveCall(source, source.tool, at, id);
+    item = isToolSchemaLoader(source.tool.name) ? null : shownFigure(liveCall(source, source.tool, at, id));
   } else if (source.text.trim()) {
-    item = { ...base, kind: "answer", key: `a:${id}`, text: source.text, turnMs: null, streaming: source.phase === "streaming", ...(source.omittedChars ? { omitted: source.omittedChars } : {}) };
+    item = { ...base, kind: "answer", key: `a:${id}`, text: source.text, turnMs: null, streaming: source.phase === "streaming", ...(source.omittedChars ? { omitted: source.omittedChars } : {}), ...(source.partKey ? {} : { plain: true as const }) };
   }
   items.set(source, item);
   return item;

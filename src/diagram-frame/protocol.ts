@@ -1,0 +1,58 @@
+/*
+ * What the Viewer and the diagram render frame say to each other over their
+ * MessageChannel port, and the limits both sides enforce
+ * (docs/investigations/intelligent-ui.md, section 3, "Limits").
+ */
+
+export const DIAGRAM_LIMITS = {
+  /** Checked by the host before anything is sent. */
+  sourceBytes: 4 * 1024,
+  sourceLines: 50,
+  flowchart: { nodes: 50, edges: 40 },
+  sequence: { entries: 60, participants: 12 },
+  /* Lowered from 30 and 40 by the prototype's own measurement: at that size a
+     state diagram took 1.3 to 2.2 s on the page's thread at 4x throttle and
+     expired once (docs/design/intelligent-ui/README.md). */
+  state: { nodes: 20, edges: 25 },
+  /** Measured by the host; a late reply is dropped. */
+  deadlineMs: 2_000,
+  /** The reply's SVG, before the XML pass. */
+  svgBytes: 1024 * 1024,
+} as const;
+
+/** Mermaid detector ids: `flowchart`/`graph`, `sequenceDiagram`, both state keywords. */
+export const DIAGRAM_ADMITTED_TYPES = ["flowchart-v2", "sequence", "stateDiagram"] as const;
+
+export interface DiagramTheme {
+  dark: boolean;
+  font: string;
+  canvas: string;
+  card: string;
+  sunken: string;
+  border: string;
+  strong: string;
+  text: string;
+  secondary: string;
+  accentSoft: string;
+}
+
+export interface DiagramRequest {
+  id: number;
+  source: string;
+  theme: DiagramTheme;
+}
+
+export type DiagramError =
+  | "not_a_diagram" | "type_refused" | "parse_error" | "over_limit" | "count_unreadable" | "type_mismatch" | "render_error";
+
+export type DiagramReply =
+  | { id: number; ok: true; svg: string; type: string; title: string; counts: Record<string, number>; parseMs: number; renderMs: number }
+  | { id: number; ok: false; error: DiagramError; type?: string; counts?: Record<string, number> };
+
+/** Where the frame's renderer assets are served from, relative to the Viewer's origin. */
+export const DIAGRAM_FRAME_BASE = "/diagram-frame/";
+export const DIAGRAM_FRAME_ENTRY = "renderer.js";
+/** The frame's sandbox: scripts and nothing else, so its origin is opaque. The
+    document preview's frame uses the same policy (`FRAME_SANDBOX` in
+    src/lib/artifact/frameScope.ts, a server module this one cannot import). */
+export const DIAGRAM_FRAME_SANDBOX = "allow-scripts";

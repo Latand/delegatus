@@ -1267,6 +1267,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** The underlying stream resumes after an interrupting replay. A discarded
    * start still owns its unwritten tail during a replay verdict or shutdown. */
   private assistantCandidate: { id: string | null; userUuid: string | null } | "discard" | null = null;
+  /** The main assistant message whose content blocks are streaming: the prefix of each text delta's part key. */
+  private streamedMessageId: string | null = null;
   private activeUserUuid: string | null = null;
   /** A discovery-time stream that cannot yet be told from a replay; nothing of it is written until it can. */
   private heldStream: HeldStream | null = null;
@@ -3169,6 +3171,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()
           && this.beginHeldStream(messageId, line)) return;
         if (main) {
+          this.streamedMessageId = assistant?.role === "assistant" ? messageId : null;
           this.assistantCandidate = assistant?.role === "assistant" && !this.manualCompaction ? { id: messageId, userUuid } : null;
           if (this.activeTurnId) this.partialTurns.delete(this.activeTurnId);
         }
@@ -3190,7 +3193,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       if (event?.type === "content_block_delta" && text !== null) {
         if (this.activeTurnId) this.partialTurns.add(this.activeTurnId);
-        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text });
+        /* The text part this fragment belongs to: the message being streamed
+           and the content block's index in it. */
+        const partKey = main && this.streamedMessageId && Number.isSafeInteger(event.index) ? `${this.streamedMessageId}:${event.index as number}` : null;
+        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text, ...(partKey ? { partKey } : {}) });
       }
       if (main && event?.type === "message_stop") this.assistantCandidate = null;
       return;
@@ -3213,7 +3219,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       const text = claudeTextContent(assistant?.content);
       if (text && (!this.activeTurnId || !this.partialTurns.has(this.activeTurnId))) {
-        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text });
+        /* A record that arrives whole is one text part of its message. */
+        const messageId = this.mainAssistantEnvelope(message) ? stringField(assistant, "id") : null;
+        const recordId = stringField(message, "uuid");
+        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text, ...(messageId && recordId ? { partKey: `${messageId}:record:${recordId}` } : {}) });
       }
       this.emit({ kind: "item", turnId: this.activeTurnId, item: message, phase: "completed", accountingAt: new Date().toISOString() });
       return;

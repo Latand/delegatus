@@ -29,6 +29,8 @@ import type { CallFacts } from "./items/call";
 import { claudeCall, isClaudeBookkeeping } from "./items/claude";
 import { codexCall, isCodexBookkeeping } from "./items/codex";
 import { familyOf, isToolSchemaLoader, summarizeTool, type FeedEngine, type ToolFamily } from "./tools";
+import { visualArgs } from "@/lib/visual/tool";
+import { componentSpans, insideComponentSpan, withoutComponentSpans, type ComponentSpan } from "@/lib/visual/componentSpans";
 
 /* Feed labels resolve against the active locale at build/render time; a locale
    flip rebuilds the feed (see LogFeed's memo), so cached items re-localize. */
@@ -988,6 +990,10 @@ function boundedMcpRecord(value: unknown): Record<string, unknown> {
   };
   return rec(visit(value, "", 0));
 }
+
+/** The arguments of a Delegatus call. A figure is drawn from them, so it keeps
+    them whole within its tool's own limit; its text is the agent's answer. */
+const mcpArgs = (tool: string, args: unknown): Record<string, unknown> => visualArgs(tool, args) ?? boundedMcpRecord(args);
 
 function parseMemCitation(matchText: string, entriesText: string, idsText: string): MemCitationItem {
   const entries = entriesText
@@ -2048,8 +2054,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     frontier.turnOpen = true;
   };
 
-  const pushBlobIfHuge = (text: string, sourceId?: string): boolean => {
-    if (!looksLikeBlob(text)) return false;
+  const pushBlobIfHuge = (text: string, sourceId?: string, measured: string = text): boolean => {
+    if (!looksLikeBlob(measured)) return false;
     const item: Item = {
       kind: "blob",
       bytes: text.length,
@@ -2091,14 +2097,18 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     fallback: (segment: string) => void,
     emit: (item: Item) => void = push,
     sourceId?: string,
+    /* Closed component fences of an assistant text part: a citation match
+       that begins inside one is no match, so no cut falls inside it. */
+    opaque: readonly ComponentSpan[] = [],
   ): boolean => {
+    const citations = () => [...text.matchAll(MEM_CITATION_RE)].filter((match) => !insideComponentSpan(opaque, match.index ?? 0));
     const emitOwned = (item: ReviewCardItem | MemCitationItem, fullText: string) => {
       const owned = sourceId ? { ...item, sourceId } : item;
       if (owned.raw !== fullText) assistantEchoTexts.set(owned, fullText);
       emit(owned);
     };
     MEM_CITATION_RE.lastIndex = 0;
-    const hasCitation = MEM_CITATION_RE.test(text);
+    const hasCitation = opaque.length ? citations().length > 0 : MEM_CITATION_RE.test(text);
     MEM_CITATION_RE.lastIndex = 0;
     if (!hasCitation) {
       const review = parseReview(text.trim(), ts);
@@ -2119,7 +2129,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         fallback(trimmed);
       }
     };
-    for (const match of text.matchAll(MEM_CITATION_RE)) {
+    for (const match of opaque.length ? citations() : text.matchAll(MEM_CITATION_RE)) {
       const whole = match[0];
       const index = match.index ?? 0;
       pushTextPart(text.slice(last, index));
@@ -2155,7 +2165,13 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       if (frontier.turnOpen) frontier.turnResponseSeq = emitted.lastSeq;
       return emitted;
     };
-    if (pushBlobIfHuge(text, sourceId)) return remember({ firstSeq, lastSeq: emittedThisRecord.at(-1)!, entrySeqs: emittedThisRecord.slice(emittedFrom) });
+    /* One assistant text part is the unit a visual component lives in
+       (docs/investigations/intelligent-ui.md, section 2). Its closed
+       component fences are found once, by the scanner the renderer uses: the
+       blob test measures the unit without them, and the citation matcher
+       treats them as opaque. A unit the review parser recognises has none. */
+    const spans = componentSpans(text);
+    if (pushBlobIfHuge(text, sourceId, spans.length ? withoutComponentSpans(text, spans) : text)) return remember({ firstSeq, lastSeq: emittedThisRecord.at(-1)!, entrySeqs: emittedThisRecord.slice(emittedFrom) });
     const engine = feedEngine(cfg.engine);
     if (pushStructured(ts, text, (segment) => push({
       kind: "prose",
@@ -2163,7 +2179,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       text: segment,
       engine,
       ...(sourceId ? { sourceId } : {}),
-    }), push, sourceId)) {
+    }), push, sourceId, spans)) {
       return remember({ firstSeq, lastSeq: emittedThisRecord.at(-1)!, entrySeqs: emittedThisRecord.slice(emittedFrom) });
     }
     push({ kind: "prose", ts, text, engine, ...(sourceId ? { sourceId } : {}) });
@@ -2270,7 +2286,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       ...(poll ? { poll: true } : {}),
       ...(opts.mcp ? { mcp: {
         ...opts.mcp,
-        args: boundedMcpRecord(opts.mcp.args),
+        args: mcpArgs(opts.mcp.toolName, opts.mcp.args),
         result: opts.mcp.result ? boundedMcpRecord(opts.mcp.result) : null,
       } } : {}),
       facts: (cfg.fmt === "codex" ? codexCall : claudeCall)(opts.tool, args, diff),
@@ -2479,7 +2495,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
         : item);
     const literal = occurrences.map((call) => {
-      const bounded = boundedMcpRecord(call.args);
+      const bounded = mcpArgs(viewerMcpToolUse(call.method)?.toolName ?? "", call.args);
       return { fields: Object.entries(bounded).map(([key, value]) => [key, canonical(value)] as const), whole: canonical(bounded) };
     });
     const claimed = new Set<number>();

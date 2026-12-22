@@ -19,12 +19,12 @@ import { MandateCard } from "../cards/MandateCard";
 import { MemCitationCard } from "../cards/MemCitationCard";
 import { parseProtocolPayload, ProtocolMessageBody } from "../cards/ProtocolMessage";
 import { ReviewCard } from "../cards/ReviewCard";
-import { noticeTitle, unknownTitle, type AnswerItem, type CardItem, type MessageItem, type NoticeItem, type PicturesItem, type ThoughtItem, type UnknownItem } from "../items";
+import { noticeTitle, unknownTitle, type AnswerItem, type CardItem, type MessageItem, type NoticeItem, type PicturesItem, type ThoughtItem, type UnknownItem, type VisualItem } from "../items";
 import { resolveDeliveredItem } from "../deliveredItem";
 import { MemoryOnMessage } from "../MemoryOnMessage";
 import { useMessageProvenance } from "../messageProvenance";
 import type { Item } from "../parse";
-import { md, mdBlocks, mdImages, MdMessageSourceContext, StreamingMd } from "../markdown";
+import { md, mdBlocks, mdImages, MdMessageSourceContext, StreamingMd, VisualFigure } from "../markdown";
 import { SpeakButton } from "../SpeakButton";
 import { ENGINE_LABEL } from "../engineLabel";
 import { UserMessageRow } from "../UserMessageRow";
@@ -49,6 +49,9 @@ function AnswerNode({ role, deputy }: { role: FrameRole | null; deputy: boolean 
     </span>
   );
 }
+
+/** The agent's own words are the one text whose blocks are drawn. */
+const FIGURES = { components: true };
 
 /** `continues`: more of the answer above, so it has no head of its own;
     `whole` is all of an answer whose head stands here. */
@@ -91,12 +94,19 @@ export function AnswerRow({ item, speakText, speechId, continues = false, whole,
         )}
         {item.omitted ? <div data-live-turn-omitted-chars="" className="tl-elapsed">{t("feed.liveOmittedChars", { chars: item.omitted })}</div> : null}
         <div className={`tl-prose${deputy ? " tl-ink-second" : ""}`} data-tts-body="">
-          <MdMessageSourceContext.Provider value={cwd}>{arrived ? <StreamingMd text={item.text} streaming={item.streaming} /> : mdBlocks(item.text)}</MdMessageSourceContext.Provider>
+          <MdMessageSourceContext.Provider value={cwd}>{arrived ? <StreamingMd text={item.text} streaming={item.streaming} components={!item.plain} /> : mdBlocks(item.text, 0, FIGURES)}</MdMessageSourceContext.Provider>
         </div>
       </div>
     </Point>
   );
 }
+
+/** A figure the agent showed with a call, drawn as the same block in an answer is. */
+export const VisualRow = ({ item }: { item: VisualItem }) => (
+  <Point tone="small" data-visual={item.visual.kind}>
+    <div className="tl-prose tl-figure"><VisualFigure visual={item.visual} /></div>
+  </Point>
+);
 
 /** What the agent thinks, in its place, as plain quiet text. */
 export function ThoughtRow({ item }: { item: ThoughtItem }) {

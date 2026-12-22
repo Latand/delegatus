@@ -3,7 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { translate, type Locale, type TFunction } from "@/lib/i18n";
-import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+import { projectEngineHostEvent } from "@/lib/runtime/engineHostEvents";
+import { projectRuntimeLiveTurnItem, runtimeLiveTurnItems, type RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+import { VISUAL_CALL_MAX } from "@/lib/visual/tool";
 
 import {
   blockTitle, callDetail, callTitle, createItemsSession, markBlocks, noticeTitle, unknownTitle,
@@ -351,6 +353,97 @@ describe("a Codex script", () => {
     expect(calls(read("codex", [codex.script(1, "s"), codex.scriptOutput(2, "s", "done")]))).toMatchObject([{ facts: { kind: "script" }, state: "done" }]);
     const failed = calls(read("codex", [codex.script(1, "s"), child(2, "a"), codex.scriptOutput(6, "s", "Script failed\nTypeError: load is not a function")]));
     expect(failed.map((item) => [item.id, item.state])).toEqual([["s", "failed"], ["exec-a", "done"]]);
+  });
+});
+
+/* ------------------------------------------------ a figure an agent shows */
+
+describe("a figure shown by the tool", () => {
+  const args = { kind: "chart", title: "Orders", data: { type: "bar", x: ["Mon", "Tue"], series: [{ name: "Orders", data: [3, 5] }] } };
+  const answered = (failed: boolean) => failed ? "Not shown. data.x: expected array" : "Shown.";
+  /** The call as each engine records it: Claude's, Codex's own, Codex's older pair, and one a Codex script made. */
+  const shapes: Record<string, (at: number, callId: string, input: object, failed?: boolean) => [Engine, object[]]> = {
+    "Claude": (at, callId, input, failed = false) => ["claude", [claude.call(at, callId, "mcp__viewer__show_visual", input), claude.result(at, callId, answered(failed), failed ? { is_error: true } : {})]],
+    "Codex": (at, callId, input, failed = false) => ["codex", [codex.item(at, at, {
+      type: "McpToolCall", id: callId, server: "viewer", tool: "show_visual", arguments: input, status: failed ? "failed" : "completed",
+      result: { content: [{ type: "text", text: answered(failed) }], ...(failed ? { isError: true } : {}) },
+    })]],
+    "Codex, older records": (at, callId, input, failed = false) => ["codex", ["mcp_tool_call_begin", "mcp_tool_call_end"].map((type) => ({
+      type: "event_msg", timestamp: clock(at), payload: { type, call_id: callId, invocation: { server: "viewer", tool: "show_visual", arguments: input },
+        ...(type.endsWith("end") ? { result: { Ok: { content: [{ type: "text", text: answered(failed) }], isError: failed } } } : {}) },
+    }))],
+    "Codex, from a script": (at, callId, input, failed = false) => {
+      const [, own] = shapes.Codex!(at, `exec-${callId}`, input, failed);
+      return ["codex", [codex.script(at, callId), ...own, codex.scriptOutput(at, callId, "done")]];
+    },
+  };
+  const each = test.each(Object.keys(shapes));
+  const say = (engine: Engine, at: number, name: string) => engine === "claude"
+    ? [claude.call(at, name, "Bash", { command: `bun run ${name}` }), claude.result(at, name, "ok")] : [codex.command(at, at, name, `bun run ${name}`, "ok")];
+
+  each("%s: it stands in its place in time as content", (shape) => {
+    const [engine, records] = shapes[shape]!(3, "fig", args);
+    const items = read(engine, [...say(engine, 1, "a"), ...say(engine, 2, "b"), ...records, ...say(engine, 4, "c"), ...say(engine, 5, "d")]);
+    expect(items.map((item) => item.kind)).toEqual(["call", "call", "visual", "call", "call"]);
+    const figure = items[2] as Extract<ConversationItem, { kind: "visual" }>;
+    expect(figure).toMatchObject({ at: ms(3), visual: { kind: "chart", title: "Orders" } });
+    expect(JSON.parse(figure.visual.source)).toEqual({ ...args.data, title: "Orders" });
+    /* It parts the calls around it as text does, and no block counts it. */
+    const rows = markBlocks(items, false);
+    expect(rows.map((row) => row.kind)).toEqual(["block", "item", "block"]);
+    expect(rows.flatMap((row) => row.kind === "block" ? [blockTitle(row, en)] : [])).toEqual(["2 steps", "2 steps"]);
+  });
+
+  each("%s: a refused one is a failed call", (shape) => {
+    const [engine, records] = shapes[shape]!(3, "fig", { ...args, data: { type: "bar", series: args.data.series } }, true);
+    expect(read(engine, records).map((item) => [item.kind, (item as CallItem).state])).toEqual([["call", "failed"]]);
+  });
+
+  /* The feed cuts a record at 4,000 characters in one string and 24,000 in
+     total, folds a list past 40 entries and a value past a few levels. */
+  const largest = (letter: string) => {
+    const size = (call: object) => JSON.stringify(call).length;
+    const lines = Array.from({ length: 40 }, (_, at) => `  A${at} --> B${at}`);
+    const diagram = (words: string) => ({ kind: "mermaid", title: "", data: ["flowchart TD", ...lines, `  %% ${words}`].join("\n") });
+    /* A diagram is also bounded in bytes, so a two-byte letter leaves fewer of them. */
+    const room = letter === "a" ? VISUAL_CALL_MAX - size(diagram("")) : Math.floor((4096 - Buffer.byteLength(diagram("").data)) / 2);
+    const plot = (count: number) => {
+      const points = Array.from({ length: count }, (_, at) => at % 10);
+      return { kind: "chart", title: "", data: { type: "line", x: points.map((_, at) => String(at)), series: ["a", "b"].map((name) => ({ name: name === "a" ? letter.repeat(20) : name, data: points })) } };
+    };
+    const count = Array.from({ length: 400 }, (_, at) => at + 1).findLast((length) => size(plot(length)) <= VISUAL_CALL_MAX)!;
+    const rows = (words: string) => ({ kind: "table", title: "", data: { columns: ["a", "b", "c", "d"], rows: Array.from({ length: 60 }, (_, at) => [at, words, letter.repeat(20), at]) } });
+    const cells = Math.floor((VISUAL_CALL_MAX - size(rows(""))) / 60);
+    return [diagram(letter.repeat(room)), plot(count), rows(letter.repeat(cells))];
+  };
+
+  each("%s: the largest accepted call is drawn whole", (shape) => {
+    for (const letter of ["a", "ї"]) for (const call of largest(letter)) {
+      if (letter === "a") expect(JSON.stringify(call).length).toBeGreaterThan(VISUAL_CALL_MAX - 100);
+      const [engine, records] = shapes[shape]!(1, "fig", call);
+      const [figure] = read(engine, records) as Extract<ConversationItem, { kind: "visual" }>[];
+      expect(figure?.kind).toBe("visual");
+      if (call.kind === "mermaid") expect(figure!.visual.source).toBe(call.data as string);
+      else if (call.kind === "chart") expect(JSON.parse(figure!.visual.source)).toEqual(call.data);
+      else expect(figure!.visual.source.split("\n")).toHaveLength(62);
+    }
+  });
+
+  test.each(["claude", "codex"] as const)("%s: the live row is the recorded one, before and after the answer", (engine) => {
+    for (const call of [args, ...largest("ї")]) {
+      const event = (phase: "started" | "completed", item: Record<string, unknown>) => projectEngineHostEvent("conversation_one", `${engine}:one`,
+        { kind: "item", turnId: "turn", phase, seq: 1, item } as Parameters<typeof projectEngineHostEvent>[2])!.payload.item as Record<string, unknown>;
+      const started = engine === "claude"
+        ? event("completed", { type: "assistant", uuid: "u", message: { id: "m", role: "assistant", content: [{ type: "tool_use", id: "fig", name: "mcp__viewer__show_visual", input: call }] } })
+        : event("started", { type: "mcpToolCall", id: "fig", server: "viewer", tool: "show_visual", arguments: call, status: "inProgress" });
+      const live = runtimeLiveTurnItems(projectRuntimeLiveTurnItem(null, "turn", started, engine === "claude" ? "completed" : "started", "2026-01-05T10:00:01.000Z"));
+      const [, records] = shapes[engine === "claude" ? "Claude" : "Codex"]!(1, "fig", call);
+      const [running] = session(engine).read([], 0, { running: true, live }).items as Extract<ConversationItem, { kind: "visual" }>[];
+      const [settled] = read(engine, records) as Extract<ConversationItem, { kind: "visual" }>[];
+      expect(running?.kind).toBe("visual");
+      expect(running!.visual).toEqual(settled!.visual);
+      expect(running!.key).toBe(settled!.key);
+    }
   });
 });
 

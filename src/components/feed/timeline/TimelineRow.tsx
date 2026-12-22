@@ -5,7 +5,7 @@ import { memo } from "react";
 import { recordOf, type Row } from "../items";
 import { GalleryOwnerProvider } from "../Lightbox";
 import { AloneCall, BlockRows, detailKey } from "./Calls";
-import { AnswerRow, CardRow, MessageRow, NoticeRow, PicturesRow, ThoughtRow, UnknownRow } from "./Messages";
+import { AnswerRow, CardRow, MessageRow, NoticeRow, PicturesRow, ThoughtRow, UnknownRow, VisualRow } from "./Messages";
 
 /* One row of the timeline: an item, or a block of calls. Memoized, and handed
    the same objects while nothing about it changed, so a new item draws itself
@@ -43,6 +43,7 @@ function Body({ row, opened, held, continues, whole, wholeMs, speakText, speechI
   const { item } = row;
   switch (item.kind) {
     case "answer": return <AnswerRow item={wholeMs !== undefined && wholeMs !== item.turnMs ? { ...item, turnMs: wholeMs } : item} speakText={speakText} speechId={speechId} continues={continues} whole={whole} resumesAsk={resumesAsk} />;
+    case "visual": return <VisualRow item={item} />;
     case "thought": return <ThoughtRow item={item} />;
     case "message": return <MessageRow item={item} />;
     case "call": return <AloneCall call={item} open={opened.has(detailKey(item))} />;

@@ -8,9 +8,11 @@ import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
 import { isAlertRouteRequest } from "@/lib/telegram/bot/alertRoute";
+import { DIAGRAM_FRAME_BASE } from "@/diagram-frame/protocol";
 
 const AUTH_COOKIE = "llv_auth";
 const FRAME_PREFIX = "/api/artifact/frame/";
+const DIAGRAM_FRAME_PREFIX = DIAGRAM_FRAME_BASE;
 const PEER_ROOT = "/api/peer";
 const isPeerRoute = (pathname: string) => pathname === PEER_ROOT || pathname.startsWith(`${PEER_ROOT}/`);
 const COOKIE_MAX_AGE_SECONDS = 2_592_000;
@@ -90,6 +92,17 @@ export function proxy(request: NextRequest): NextResponse {
   // These assets previously bypassed the proxy matcher. Keep them loadable
   // without credentials, after checking Host like every other route.
   if (request.nextUrl.pathname.startsWith("/_next/static/") || request.nextUrl.pathname === "/favicon.ico") return NextResponse.next();
+  // The diagram render frame's renderer (docs/investigations/intelligent-ui.md,
+  // section 3). The sandboxed frame has an opaque origin and fetches it as an
+  // anonymous ES module, which is a CORS request: it carries no credential, so
+  // it is admitted like the build's other public files, and answers to any
+  // origin without allowing credentials.
+  if (request.nextUrl.pathname.startsWith(DIAGRAM_FRAME_PREFIX)) {
+    const response = NextResponse.next();
+    response.headers.set("Access-Control-Allow-Origin", "*");
+    response.headers.set("X-Content-Type-Options", "nosniff");
+    return response;
+  }
   const perimeter = perimeterCheck(request);
   if (perimeter.response) return perimeter.response;
   // The peer family and the host alert route carry their own guards, so the
