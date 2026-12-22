@@ -445,7 +445,10 @@ class Application(Gtk.Application):
                         self.later(self.show_result, result)
                 else:
                     self.failures += 1
-                    if self.failures >= 2:
+                    # A slow server is still running: the page stays however
+                    # long it takes. Slow probes count, so a server that then
+                    # exits shows as stopped on the next probe.
+                    if self.failures >= 2 and not result.slow:
                         self.later(self.show_state, 'stopped')
             self.worker(work)
         return True
