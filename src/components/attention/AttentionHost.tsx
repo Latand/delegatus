@@ -5,15 +5,12 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { viewBus } from "@/hooks/viewPresenceBus";
 import { stableDeviceId } from "@/hooks/useViewPresence";
 import { playCue } from "@/lib/audio/app";
-import { requestCrossesProject } from "@/lib/attention/projectBoundary";
-import { focusTargetAnchorKeys } from "@/lib/attention/targets";
-import { canonicalClientProject } from "@/lib/projects/clientAliases";
+import { requestMovesNoView } from "@/lib/attention/projectBoundary";
 import type { AttentionRequestV1, FocusResolutionKind, ReturnPoint } from "@/lib/attention/types";
 import { useLocale } from "@/lib/i18n";
 import { useAttentionOffers, type PostOutcome, type ViewportCapture } from "@/components/overlay/useAttentionOffers";
 
-import { cancelArrivalPulse, startArrivalPulse } from "./arrivalPulse";
-import { ringCrossProjectNotice } from "./crossProjectNotice";
+import { ringAgentNotice } from "./agentNotice";
 import { FocusReturnChip, LaneWithdrawnNote } from "./FocusReturnChip";
 import { focusHandoffBus, type FocusHandoffBus } from "./focusHandoffBus";
 import { claimHandoff, clearHandoffClaim, readHandoffClaim } from "./handoffClaim";
@@ -26,10 +23,12 @@ import { cleanTitle } from "@/lib/title";
  *
  * Two operator decisions shape this file, and both are load-bearing:
  *
- * DESKTOP FOLLOWS IMMEDIATELY. An explicit focus event from the root agent
- * moves the view; there is no consent step, no preview, and no action row. The
- * confirmation cluster that used to live here is gone. A brief arrival reason
- * accompanies the small Back control in the board chrome.
+ * AN AGENT MOVES NOTHING. An agent's request is rung as a notice
+ * (`ringAgentNotice`) and the operator goes there by pressing it: the view
+ * never moves or scrolls under them, in any project or on any screen. Only a
+ * request the operator raised themselves is followed, at once and with no
+ * consent step; a brief arrival reason accompanies the small Back control in
+ * the board chrome.
  *
  * MOBILE IS CHAT-ONLY. The phone never renders, offers, accepts or navigates a
  * focus request. That is enforced by withholding the device id — the same
@@ -54,9 +53,6 @@ import { cleanTitle } from "@/lib/title";
 
 export interface AttentionHostProps {
   mobile: boolean;
-  /** The project alias table the board already polls, so a key that moved
-      still names the project the operator is in. */
-  projectAliases?: Readonly<Record<string, string>>;
   /** Test seams. Production passes none of these. */
   bus?: FocusHandoffBus;
   deviceId?: string | null;
@@ -68,9 +64,6 @@ export interface AttentionHostProps {
   pollMs?: number;
   timing?: HandoffTiming;
   observe?: () => FocusObservation;
-  /** How long the arrival pulse stays on the landed target. Production uses
-      {@link ARRIVAL_PULSE_MS}. */
-  pulseMs?: number;
 }
 
 /**
@@ -145,9 +138,7 @@ function observeLiveView(): FocusObservation {
 
 const subscribeIdentity = (listener: () => void) => viewBus.subscribe(listener);
 
-const NO_ALIASES: Readonly<Record<string, string>> = {};
-
-export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focusHandoffBus, deviceId: forcedDeviceId, viewSessionId: forcedViewSessionId, claimStorage, fetchFn, pollMs, timing, observe, pulseMs }: AttentionHostProps) {
+export function AttentionHost({ mobile, bus = focusHandoffBus, deviceId: forcedDeviceId, viewSessionId: forcedViewSessionId, claimStorage, fetchFn, pollMs, timing, observe }: AttentionHostProps) {
   const { t } = useLocale();
   const [resolvedDeviceId, setResolvedDeviceId] = useState<string | null>(forcedDeviceId ?? null);
   useEffect(() => {
@@ -222,16 +213,6 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
      and there is nothing to reconcile with a decision. */
   const unconfirmedArrivals = useRef(new Map<string, FocusResolutionKind>());
 
-  /* The project boundary, asked where the move would take effect: the project
-     open on this bus at that moment, never the one the request was raised
-     against. The alias table is read through a ref so the answer is the latest
-     one without restarting anything. */
-  const aliasesRef = useRef(projectAliases);
-  useEffect(() => { aliasesRef.current = projectAliases; }, [projectAliases]);
-  const crossesProject = useCallback((request: AttentionRequestV1): boolean => (
-    requestCrossesProject(request, viewBus.getContext().project, (project) => canonicalClientProject(project, aliasesRef.current))
-  ), []);
-
   /* The latch behind "follow an explicit focus event, exactly once" (below),
      declared here because the stand-down paths release it. */
   const followed = useRef(new Set<string>());
@@ -240,7 +221,7 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
 
   const offers = useAttentionOffers({
     deviceId,
-    holdsBack: crossesProject,
+    holdsBack: requestMovesNoView,
     /* The phone still draws the board, so it still gets a lane the moment the
        server admits it (#1836) — the rows alone, never an offer. */
     recordsOnly: mobile,
@@ -284,24 +265,6 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
       if (outcome.resolution !== "lost" && generation === arrivalGeneration.current) {
         setLandedId(request.id);
       }
-      /* WHERE the view was taken (#1836 item 4). The camera has landed or the
-         reader has opened, and on a board of a hundred cards neither says
-         which one was the point — so the target itself says so, for a few
-         seconds, and then settles on its own.
-
-         Never for a move the operator made themselves: they know where they
-         went, and marking it would make their own navigation look like
-         something asking to be looked at. The board answers which element it
-         drew the anchor as; a surface that draws none marks nothing. */
-      if (outcome.resolution !== "lost" && !outcome.aborted && request.origin !== "operator") {
-        const index = bus.board()?.index;
-        const anchors = outcome.destination?.anchorKeys.length
-          ? outcome.destination.anchorKeys
-          : focusTargetAnchorKeys(request.target);
-        if (index?.pulseSelectorFor) {
-          startArrivalPulse(anchors.map((key) => index.pulseSelectorFor!(key)), pulseMs === undefined ? {} : { durationMs: pulseMs });
-        }
-      }
       const arrival = await offers.arrive(request, outcome.resolution);
       /* The record says `following` only when the server said so. A move that
          happened on this screen but never reached the record is NOT a follow:
@@ -329,9 +292,9 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
       if (!unconfirmedArrivals.current.has(request.id)) leaving.current.delete(request.id);
       if (!keepReturnPoint) forgetReturnProject(browserStorage(), deviceId, request.id);
     }
-  }, [offers, bus, deviceId, timing, claimStore, observeView, pulseMs]);
+  }, [offers, bus, deviceId, timing, claimStore, observeView]);
 
-  /* Closing a move that was never made. A refusal is the server having
+  /* Closing a move that is not made. A refusal is the server having
      decided, and the record has moved on; a transport failure decided nothing,
      so the request is released from the once-only latch on the next poll tick,
      which stands down again, at the poll's pace rather than in a tight loop. Left latched, the record would stay `accepted` by this
@@ -343,11 +306,10 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
   }, [offers]);
 
   const onAccept = useCallback(async (request: AttentionRequestV1) => {
-    /* The operator may have changed project since this was offered. Nothing is
-       accepted, so nothing moves and the record stays as it is; the
-       notification carries them there if they choose. */
-    if (crossesProject(request)) {
-      ringCrossProjectNotice(request);
+    /* An agent's request an earlier release had offered here: nothing is
+       accepted, so nothing moves and the record stays as it is. */
+    if (requestMovesNoView(request)) {
+      ringAgentNotice(request);
       return;
     }
     const before = currentViewport();
@@ -361,23 +323,13 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
       leaving.current.delete(request.id);
       return;
     }
-    /* The accept was a round trip, and the operator may have changed project
-       during it. The boundary is asked again where the move would take effect:
-       nothing is remembered, claimed or moved, and the record, which is now
-       accepted by this device, goes back to a notice. */
-    if (crossesProject(request)) {
-      ringCrossProjectNotice(request);
-      leaving.current.delete(request.id);
-      await standDownOrRetry(request);
-      return;
-    }
     /* Written after the server confirmed ownership, so a rejected device
        never stores a return point it will never use. The claim makes the same
        viewport durable against a remount mid-move. */
     rememberReturnProject(browserStorage(), deviceId, request.id, before.project);
     claimHandoff(claimStore, request.id, () => before);
     await completeHandoff(request);
-  }, [offers, deviceId, completeHandoff, claimStore, crossesProject, standDownOrRetry]);
+  }, [offers, deviceId, completeHandoff, claimStore]);
 
   /**
    * A DIRECTED request (#873): the server already resolved this device as the
@@ -387,12 +339,11 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
    * the pre-move viewport captured before anything happens.
    */
   const onDirected = useCallback(async (request: AttentionRequestV1) => {
-    /* The server chose this view while the operator was in the target's
-       project. If they have left it since, nothing moves: the request becomes
-       the notification and the agent is told so. Before the claim and before
-       anything is captured, because no move starts. */
-    if (crossesProject(request)) {
-      ringCrossProjectNotice(request);
+    /* An agent's request an earlier release directed at this view: nothing
+       moves, the request becomes the notice and the record says so. Before the
+       claim and before anything is captured, because no move starts. */
+    if (requestMovesNoView(request)) {
+      ringAgentNotice(request);
       clearHandoffClaim(claimStore, request.id);
       await standDownOrRetry(request);
       return;
@@ -414,12 +365,9 @@ export function AttentionHost({ mobile, projectAliases = NO_ALIASES, bus = focus
        does once the server confirms. */
     rememberReturnProject(browserStorage(), deviceId, request.id, claim.viewport.project);
     await completeHandoff(request, !claim.first);
-  }, [deviceId, completeHandoff, claimStore, crossesProject, standDownOrRetry]);
+  }, [deviceId, completeHandoff, claimStore, standDownOrRetry]);
 
   const onReturn = useCallback(async (request: AttentionRequestV1) => {
-    /* Going back is not an arrival: whatever is still lit was marking the
-       place being left, and it must not follow the operator home. */
-    cancelArrivalPulse();
     const point = request.returnPoints.find((entry) => entry.deviceId === deviceId);
     if (point) {
       const restored = await restoreFocusPoint(point, readReturnProject(browserStorage(), deviceId, request.id), bus, timing ?? {}, request.id);

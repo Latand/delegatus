@@ -2844,14 +2844,20 @@ test("a readable page limit keeps catch-up debt when another child ledger has a 
   const backlog = new Date(f.now - 2 * 60 * MINUTE_MS).toISOString();
   let gathered = await childGather(f, {}, { ...emptySeatTickState(), unreachableSince: backlog, unreachableBacklogSince: backlog });
   expect(gathered.childrenCatchUpPending).toBe(true);
-  expect(gathered.children).toEqual(expect.arrayContaining([expect.objectContaining({ conversationId: f.workers[1]!.id })]));
   const outcomesByWorker = new Map(f.workers.map(worker => [worker.id, new Set<string>()]));
   const record = (children: typeof gathered.children) => {
     for (const child of children) if (child.outcomeId) outcomesByWorker.get(child.conversationId)?.add(child.outcomeId);
   };
   record(gathered.children);
   for (let pass = 0; gathered.childrenCatchUpPending && pass < 20; pass++) {
-    gathered = await childGather(f, {}, gathered.state);
+    // Each page leaves the ready queue only once a landed wake has shown it.
+    const accounting = new SeatTickAccounting(gathered.state.accounting!.filename, f.project);
+    const commit = { proposal: false, reasons: [], fingerprint: "page", eventsThrough: 0,
+      children: gathered.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []) };
+    const wake = { clientMessageId: `page-${pass}`, conversationId: f.seatId, seatEpoch: 7, operationId: null, commit };
+    expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
+    expect(accounting.settle(wake.clientMessageId, { ...accounting.readState(), outstandingWake: null, lastWakeAt: new Date(f.now).toISOString() }, "landed")).toBe(true);
+    gathered = await childGather(f, {}, accounting.readState());
     record(gathered.children);
   }
   expect(gathered.childrenCatchUpPending).toBe(false);

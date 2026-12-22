@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, expect, test } from "bun:test";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { procBackend } from "@/lib/proc";
@@ -88,6 +89,7 @@ function stagedLaunch() {
 /** The stranded shape the incident left behind: a send that did not say it was
     the launch's own opened the lazy move, and the first message sits behind it. */
 function strand(registry: AgentRegistry, conversationId: ViewerConversationId, launchId: string) {
+  recordFullAccount(registry, "claude", "pooled");
   const migration = registry.requestConversationMigrationToActiveAccount(conversationId).migration;
   expect(migration).toMatchObject({ targetId: "routed", phase: "requested" });
   const held = registry.holdDelivery(conversationId, "the launch's mandate", `spawn_${launchId}`);
