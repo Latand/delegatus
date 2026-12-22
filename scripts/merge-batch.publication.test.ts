@@ -38,7 +38,7 @@ test("the pinned main privacy scanner rejects an identity before the batch can p
   expect(trustedDirs.length).toBeGreaterThan(0);
   expect(trustedDirs.every((directory) => directory !== built.work)).toBe(true);
   expect(f.calls.some((args) => args[1] === "create")).toBe(false);
-  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/merge-batch/" + built.branch.split("/").at(-1)])).toBe("");
+  expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).toBe("");
 });
 
 test("a stale branch privacy scanner cannot block publication after pinned main passes", async () => {

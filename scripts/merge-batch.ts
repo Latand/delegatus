@@ -7,7 +7,7 @@ import { configuredGateLockDirectory } from "../src/lib/runtime/cpuAdmission";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
+import { BATCH_BRANCH_PREFIX, isMergeBatchHead, isMergeBatchRunBranch, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
 import { redactBounded } from "../src/lib/monitor/redact";
@@ -698,7 +698,7 @@ export class MergeBatch {
   read(): RunState {
     const state = JSON.parse(readFileSync(this.stateFile, "utf8")) as RunState;
     if (state.version !== 3 || realpathSync(state.repo) !== realpathSync(this.repo)
-      || !/^merge-batch\/[a-f0-9-]{36}$/.test(state.branch)
+      || !isMergeBatchRunBranch(state.branch)
       || git(state.work, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) !== git(this.repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])) {
       throw new Error("Batch state does not belong to this repository");
     }
@@ -882,7 +882,7 @@ export class MergeBatch {
       seen.add(number);
       const pin = limit?.find(pair => pair.number === number);
       const result = limit && !pin ? "outside scope" : pin && !view.headRefOid.startsWith(pin.reviewed) ? "head moved"
-        : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
+        : isMergeBatchHead(view.headRefName) ? "batch branch"
         : await this.eligibility(snapshot, view, required);
       if (typeof result === "string") excluded.push({ number, reason: result });
       else {
@@ -1008,7 +1008,7 @@ export class MergeBatch {
     const base = git(this.repo, ["rev-parse", "origin/main"]);
     if (selected && selected.main !== base) throw new Error("Main changed, reselect");
     const root = mkdtempSync(join(dirname(this.stateFile), "merge-batch-"));
-    const branch = `${MERGE_BATCH_BRANCH_PREFIX}${randomUUID()}`;
+    const branch = `${BATCH_BRANCH_PREFIX}${randomUUID()}`;
     const work = join(root, "checkout");
     git(this.repo, ["worktree", "add", "-b", branch, work, base]);
     // The worktree sweep removes only checkouts with a record of who made them.

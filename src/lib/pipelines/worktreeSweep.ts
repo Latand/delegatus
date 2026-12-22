@@ -9,6 +9,7 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import { statePath } from "@/lib/configDir";
 import { structuredClaimIdentity, type AgentRegistryEntry } from "@/lib/agent/registry";
 import type { ForgeCacheFile } from "@/lib/forge/cache";
+import { isMergeBatchRunBranch } from "@/lib/forge/mergeBatchTitle";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { fsyncPath, writeJsonDurably } from "@/lib/state/durableJson";
@@ -854,7 +855,7 @@ function mergeBatchOwnership(directory: string, branch: string | null, scan: Pro
   const privacy = /^privacy-main-[^/]+$/.test(path.basename(directory));
   const runDirectory = checkout ? path.dirname(parent) : privacy ? parent : null;
   const batchLayout = checkout && path.basename(parent).startsWith("merge-batch-");
-  let owned = batchLayout && /^merge-batch\/[a-f0-9-]{36}$/.test(branch ?? "");
+  let owned = batchLayout && isMergeBatchRunBranch(branch);
   /* Only state naming this checkout records that the merge batch made it;
      the layout and branch name above prove nothing about who created it. */
   let recorded = false;
@@ -885,8 +886,8 @@ function mergeBatchOwnership(directory: string, branch: string | null, scan: Pro
       const stat = fs.statSync(accessible(file));
       if (!stat.isFile()) throw new Error("unreadable batch state");
       state = JSON.parse(fs.readFileSync(accessible(file), "utf8"));
-      if (!state || (state.version !== 1 && state.version !== 3) || typeof state.work !== "string" || typeof state.branch !== "string"
-        || !/^merge-batch\/[a-f0-9-]{36}$/.test(state.branch) || !Array.isArray(state.rows)) throw new Error("invalid batch state");
+      if (!state || (state.version !== 1 && state.version !== 3) || typeof state.work !== "string"
+        || !isMergeBatchRunBranch(state.branch) || !Array.isArray(state.rows)) throw new Error("invalid batch state");
     } catch (error) {
       if (knownLayout && (locked || (error as NodeJS.ErrnoException).code !== "ENOENT"))
         return { owned, hold: "merge batch ownership is unreadable or locked", recorded };
