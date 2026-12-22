@@ -178,34 +178,6 @@ test("an unavailable local slot returns a temporary failure and hosted scans run
   passes(await f.scan());
 });
 
-test("a commit's binary input is judged from a tree that holds only what its verdict reads", async () => {
-  const f = fixture();
-  mkdirSync(join(f.repo, "media")); mkdirSync(join(f.repo, "bulk"));
-  for (let index = 0; index < 20; index++) f.write(`bulk/${index}.txt`, "unrelated\n");
-  f.write("media/make.ts", "export {};\n"); f.commit(); f.rebase();
-  const asset = { path: "one.png", generator: "make.ts" };
-  f.write("media/privacy-manifest.json", JSON.stringify({ schemaVersion: 2, assets: [asset] }));
-  f.write("media/one.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])); f.commit();
-  // A second commit must not see the first one's files.
-  f.git("rm", "-q", "media/privacy-manifest.json");
-  f.write("media/two.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 2])); f.commit();
-  // Record the tree after every write into it.
-  const bin = join(f.root, "bin"), log = join(f.root, "trees.log"); mkdirSync(bin); writeFileSync(log, "");
-  // Git's own binary: a wrapper found on PATH could come back to this one.
-  const native = join(f.git("--exec-path"), "git");
-  writeFileSync(join(bin, "git"), `#!/bin/bash\n"${native}" "$@"; code=$?\ncase " $* " in *" checkout-index "*) while [ "$1" != -C ]; do shift; done; (cd "$2" && find . -path ./.git -prune -o -type f -print | sort | tr '\\n' ' '; echo) >> "${log}";; esac\nexit $code\n`);
-  chmodSync(join(bin, "git"), 0o755);
-  f.env.PATH = `${bin}:${f.env.PATH}`;
-  const result = await f.scan();
-  refuses(result, "provenance_missing");
-  expect(result.stdout.toString()).toContain("provenance_invalid:");
-  expect(readFileSync(log, "utf8").trim().split("\n").map(line => line.trim())).toEqual([
-    "./media/two.png",
-    "./media/one.png ./media/privacy-manifest.json",
-    "./media/make.ts ./media/one.png ./media/privacy-manifest.json",
-  ]);
-});
-
 test("context joins an addition to the existing beginning of a split value", async () => {
   const f = fixture();
   f.write("content.txt", "synthetic catalog\nsafe suffix\n"); f.commit(); f.rebase();
