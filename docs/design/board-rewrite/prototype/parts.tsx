@@ -21,11 +21,59 @@ const NBSP = "\u00a0";
 
 /* ── State ─────────────────────────────────────────────────────────────── */
 
-/** 8 px, and at most three short lines over it on hover or focus. */
+/** What the dot's popover never covers: the card's state, its question, its pictures and its buttons. The title goes under it only on a phone row that has no other room. */
+const KEPT = ".v1-head, .v1-say, .v1-plain, .v2-lead, .v2-question, .v3-state, .v3-ask, .br-dot, .br-answer, .br-shot, .br-more";
+
+/**
+ * Puts the popover inside the dot's own card: over empty space when there is
+ * room for it, else over whole lines that say less than the state. It stands as
+ * three lines or lies as one, whichever covers less and stays nearer the dot.
+ */
+function placePop(dot: HTMLElement) {
+  const pop = dot.querySelector<HTMLElement>(".br-dot-pop")!;
+  const card = dot.closest<HTMLElement>("[data-br-card]");
+  if (!card) return;
+  const own = card.getBoundingClientRect();
+  const view = card.closest(".br-body")?.getBoundingClientRect() ?? own;
+  const room = { left: own.left + 4, right: own.right - 4, top: Math.max(own.top, view.top) + 3, bottom: Math.min(own.bottom, view.bottom) - 3 };
+  const lines = ink(card, pop, ".br-token, .br-shot, .br-more, .v3-beads > span");
+  const kept = lines.filter((line) => line.holder.closest(KEPT));
+  const loose = lines.filter((line) => !line.holder.closest(KEPT));
+  const meets = (a: Edge, b: Edge) => a.left < b.right + 6 && a.right > b.left - 6 && a.top < b.bottom + 1 && a.bottom > b.top - 1;
+  const at = dot.getBoundingClientRect();
+  let best: { box: Edge; row: boolean; cost: number } | null = null;
+  pop.style.cssText = "display: flex; visibility: hidden";
+  for (const row of [false, true]) {
+    pop.toggleAttribute("data-row", row);
+    const { width, height } = pop.getBoundingClientRect();
+    const lefts = [at.left - 8, room.right - width, ...lines.flatMap((line) => [line.left - 11, line.right + 8])];
+    for (const left of lefts) for (let top = room.top; top + height <= room.bottom; top += 0.5) {
+      const box = { left, right: left + width, top, bottom: top + height };
+      const under = new Set<Ink>();
+      for (let grew = true; grew;) {
+        grew = false;
+        for (const line of loose) if (!under.has(line) && meets(box, line)) {
+          under.add(line); grew = true;
+          box.left = Math.min(box.left, line.left - 4); box.right = Math.max(box.right, line.right + 4);
+          box.top = Math.min(box.top, line.top); box.bottom = Math.max(box.bottom, line.bottom);
+        }
+      }
+      if (box.left < room.left || box.right > room.right || box.top < room.top || box.bottom > room.bottom || kept.some((line) => meets(box, line))) continue;
+      const away = Math.hypot(Math.max(box.left - at.right, at.left - box.right, 0), Math.max(box.top - at.bottom, at.top - box.bottom, 0));
+      const cost = away + [...under].reduce((sum, line) => sum + (line.holder.closest(".br-title") ? 1000 : 60), 0);
+      if (!best || cost < best.cost) best = { box, row, cost };
+    }
+  }
+  pop.toggleAttribute("data-row", best?.row ?? false);
+  pop.style.cssText = best ? `left: ${best.box.left - at.left}px; top: ${best.box.top - at.top}px; min-width: ${best.box.right - best.box.left}px; min-height: ${best.box.bottom - best.box.top}px` : "";
+}
+
+/** 8 px, and at most three short lines in its popover on hover or focus. */
 export function Dot({ task }: { task: Task }) {
   const id = useId();
   return (
-    <span className="br-dot" data-doing={task.doing} role="img" tabIndex={0} aria-label={say(task.state)} aria-describedby={id} onClick={(event) => event.stopPropagation()}>
+    <span className="br-dot" data-doing={task.doing} role="img" tabIndex={0} aria-label={say(task.state)} aria-describedby={id} onClick={(event) => event.stopPropagation()}
+      onPointerEnter={(event) => placePop(event.currentTarget)} onFocus={(event) => placePop(event.currentTarget)}>
       <span className="br-dot-pop" id={id} role="tooltip">{task.dot.map((line, index) => <span key={index}>{say(line)}</span>)}</span>
     </span>
   );
@@ -120,19 +168,21 @@ export function Tokens({ task, open, onToggle }: { task: Task; open: boolean; on
 /* ── Whole lines ───────────────────────────────────────────────────────── */
 
 interface Edge { left: number; right: number; top: number; bottom: number }
+interface Ink extends Edge { holder: Element }
 
-/** Every line of text and every picture under `root`, except what `skip` holds. */
-export function ink(root: Element, skip?: Element | null): Edge[] {
-  const found: Edge[] = [];
+/** Every line of text and every picture under `root`, except what `skip` holds; `also` names more marks to count. */
+export function ink(root: Element, skip?: Element | null, also?: string): Ink[] {
+  const found: Ink[] = [];
+  const add = (holder: Element, { left, right, top, bottom }: DOMRect) => { found.push({ holder, left, right, top, bottom }); };
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
     if (!node.textContent?.trim() || skip?.contains(node)) continue;
     const range = document.createRange();
     range.selectNodeContents(node);
-    for (const box of range.getClientRects()) if (box.width > 1 && box.height > 1) found.push(box);
+    for (const box of range.getClientRects()) if (box.width > 1 && box.height > 1) add(node.parentElement!, box);
   }
-  for (const element of root.querySelectorAll("svg, .br-dot, .br-node, .br-answer, .v2-spine > i")) if (!skip?.contains(element)) found.push(element.getBoundingClientRect());
+  for (const element of root.querySelectorAll(`svg, .br-dot, .br-node, .br-answer, .v2-spine > i${also ? `, ${also}` : ""}`)) if (!skip?.contains(element)) add(element, element.getBoundingClientRect());
   return found;
 }
 
@@ -223,28 +273,26 @@ function Rows({ groups, onDone }: { groups: Groups; onDone: () => void }) {
   ));
 }
 
-/** `bottom` hangs the menu over a line: it stands on that line and grows upwards. */
-export interface MenuPlace { left: number; top: number; width: number; bottom?: number }
+export interface MenuPlace { left: number; top: number; width: number }
 
 /** The desktop menu. `place` puts it where it hides neither the card it is about nor half a line of another. */
-export function FloatMenu({ label, groups, place, onClose }: { label: string; groups: Groups; place: (height: number) => MenuPlace; onClose: () => void }) {
+export function FloatMenu({ label, groups, place, onClose }: { label: string; groups: Groups; place: () => MenuPlace; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<MenuPlace | null>(null);
   useLayoutEffect(() => {
     const height = ref.current!.offsetHeight;
-    const spot = place(height);
+    const spot = place();
     const lines = ink(document.querySelector("[data-br-board]") ?? document.body, ref.current).filter((line) => line.right > spot.left && line.left < spot.left + spot.width);
-    if (spot.bottom !== undefined) { setAt({ ...spot, top: above(spot.bottom - height, lines) }); return; }
     setAt({ ...spot, top: Math.max(56, above(Math.min(spot.top, innerHeight - height - 12), lines)) });
     // The place is chosen once, when the menu opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useCoverWhole(ref, at && at.bottom === undefined ? `${at.top}` : null);
+  useCoverWhole(ref, at && `${at.top}`);
   /* An unfolded section lifts the menu as far as it needs; folding it puts the menu back. */
   useEffect(() => {
     const panel = ref.current!;
     if (!at) return;
-    const watch = new ResizeObserver(() => { panel.style.top = `${Math.max(8, Math.min(at.top, (at.bottom ?? innerHeight - 8) - panel.offsetHeight))}px`; });
+    const watch = new ResizeObserver(() => { panel.style.top = `${Math.max(8, Math.min(at.top, innerHeight - 8 - panel.offsetHeight))}px`; });
     watch.observe(panel);
     return () => watch.disconnect();
   }, [at]);
@@ -264,7 +312,7 @@ export function FloatMenu({ label, groups, place, onClose }: { label: string; gr
     return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", key, true); };
   }, [onClose]);
   return createPortal(
-    <div ref={ref} className="br br-menu" role="menu" aria-label={label} data-br-menu="" style={at ? { left: at.left, top: at.top, width: at.width, minHeight: at.bottom === undefined ? undefined : at.bottom - at.top } : { left: 0, top: 0, width: 300, visibility: "hidden" }}>
+    <div ref={ref} className="br br-menu" role="menu" aria-label={label} data-br-menu="" style={at ? { left: at.left, top: at.top, width: at.width } : { left: 0, top: 0, width: 300, visibility: "hidden" }}>
       <Rows groups={groups} onDone={onClose} />
     </div>, document.body);
 }

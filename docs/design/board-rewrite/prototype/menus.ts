@@ -25,13 +25,15 @@ const hold = (task: Task): Entry => task.doing === "pause"
   : { icon: Pause, name: text("Поставити на паузу", "Pause") };
 const at = (task: Task) => (task.stages ?? []).find((stage) => stage.state !== "done" && stage.state !== "todo")?.name ?? "Build";
 
+const again = (task: Task): Entry => ({
+  icon: RotateCcw, name: text("Повторити або пропустити", "Retry or skip"),
+  inside: [{ icon: RotateCcw, name: text(`Повторити ${at(task)}`, `Retry ${at(task)}`) }, { icon: SkipForward, name: text(`Пропустити ${at(task)}`, `Skip ${at(task)}`) }],
+});
+
 /** Variant 1: the pipeline first, then the task. */
 export function chainMenu(task: Task): Groups {
   return [
-    ...(task.stages ? [[hold(task), stages(), {
-      icon: RotateCcw, name: text("Повторити або пропустити", "Retry or skip"),
-      inside: [{ icon: RotateCcw, name: text(`Повторити ${at(task)}`, `Retry ${at(task)}`) }, { icon: SkipForward, name: text(`Пропустити ${at(task)}`, `Skip ${at(task)}`) }],
-    } satisfies Entry]] : []),
+    ...(task.stages ? [[hold(task), stages(), again(task)]] : []),
     [rename(), describe(), look(), move(task)],
     [hide(), ...(task.stages ? [close()] : [])],
   ];
@@ -42,11 +44,7 @@ export function needMenu(task: Task): Groups {
   const lit = (entry: Entry, on: boolean): Entry => ({ ...entry, fits: on });
   return [
     [lit(ask(), task.doing === "ask"), talks(task), ...(task.stages ? [stages()] : [])],
-    ...(task.stages ? [[
-      lit(hold(task), task.doing === "pause"),
-      lit({ icon: RotateCcw, name: text(`Повторити ${at(task)}`, `Retry ${at(task)}`) }, task.doing === "fail"),
-      { icon: SkipForward, name: text(`Пропустити ${at(task)}`, `Skip ${at(task)}`) },
-    ]] : []),
+    ...(task.stages ? [[lit(hold(task), task.doing === "pause"), lit(again(task), task.doing === "fail")]] : []),
     [rename(), describe(), look(), move(task)],
     [hide(), ...(task.stages ? [close()] : [])],
   ];

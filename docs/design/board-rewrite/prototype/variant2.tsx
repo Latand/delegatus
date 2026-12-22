@@ -5,12 +5,12 @@
    of it, with its answer; everything else says its state and what comes next. */
 
 import { MessageCircleQuestion, MoreHorizontal } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode, type RefObject } from "react";
 
 import { COLUMN_NAMES, TASKS, links, standsAt, type ColumnId, type Task } from "./data";
-import { Attached, ColumnMore, Fold, Links, Strip, Summary, usePhoneColumns, type Layout } from "./frame";
+import { Attached, ColumnMore, Fold, Links, Strip, Summary, menuBeside, usePhoneColumns, type Layout } from "./frame";
 import { needMenu } from "./menus";
-import { Answer, Capsule, Dot, FloatMenu, More, Node, Sheet, Title, Tokens, noPrice, placeName, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board, type MenuPlace } from "./parts";
+import { Answer, Capsule, Dot, FloatMenu, More, Node, Sheet, Title, Tokens, noPrice, placeName, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board } from "./parts";
 import { Scene } from "./scenes";
 import { say, shotsOf, text } from "./say";
 
@@ -58,16 +58,15 @@ function Spend({ task }: { task: Task }) {
   );
 }
 
-/** The opened row's stages: one standing joined list, in place of the foot. */
+/** The opened row's stages: one standing joined list, in place of the foot. The task's own dot and the bold name mark where it stands; the state above has said the rest. */
 function Stages({ task }: { task: Task }) {
-  const word = (at: string, asks: boolean) => (at !== "here" ? "" : asks ? text("чекає на вас", "waits for you") : text("зараз", "now"));
   return (
     <ol className="v2-stages">
       {links(task).map((link) => (
-        <li key={link.name[1]} data-at={link.at}>
+        <li key={link.name[1]} data-at={link.at} aria-current={link.at === "here" ? "step" : undefined}>
           {link.at === "here" && task.doing !== "done" ? <i aria-hidden /> : <Node state={link.at === "ahead" ? "todo" : "done"} />}
           {link.stage ? <a {...toWindow}>{say(link.name)}</a> : <span>{say(link.name)}</span>}
-          <span>{link.stage?.took ? say(link.stage.took) : link.stage && task.doing !== "done" ? word(link.at, Boolean(task.question)) : ""}</span>
+          <span>{link.stage?.took ? say(link.stage.took) : ""}</span>
         </li>
       ))}
     </ol>
@@ -144,18 +143,7 @@ function Column({ id, board, layout }: { id: ColumnId; board: Board; layout: Lay
   );
 }
 
-/** Under the row it is about, or, when the window ends too soon, over it with its foot on the ⋯: it touches its row and leaves it in view either way. */
-function menuBy(anchor: HTMLElement): (height: number) => MenuPlace {
-  return (height) => {
-    const row = (anchor.closest("[data-br-card]") ?? anchor).getBoundingClientRect();
-    /* As wide as the row, so no covered row leaves its dot or its tokens beside the menu. */
-    const { width, left } = row;
-    if (innerHeight - row.bottom > height + 16 || row.top - 12 - height < 56) return { left, top: row.bottom + 2, width };
-    return { left, top: row.top - 12 - height, bottom: row.top - 12, width };
-  };
-}
-
-export function Desktop2() {
+export function Desktop2({ root }: { root: RefObject<HTMLDivElement | null> }) {
   const board = useBoard();
   return (
     <div className="v2-board" data-spending={board.spend ? "" : undefined}>
@@ -163,7 +151,7 @@ export function Desktop2() {
       <Column id="work" board={board} layout="narrow" />
       <Strip id="waiting" />
       <Column id="done" board={board} layout="narrow" />
-      {board.menu ? <FloatMenu key={board.menu.task.id} label={say(board.menu.task.title)} groups={needMenu(board.menu.task)} place={menuBy(board.menu.anchor)} onClose={() => board.setMenu(null)} /> : null}
+      {board.menu ? <FloatMenu key={board.menu.task.id} label={say(board.menu.task.title)} groups={needMenu(board.menu.task)} place={menuBeside(root, board.menu.anchor)} onClose={() => board.setMenu(null)} /> : null}
     </div>
   );
 }

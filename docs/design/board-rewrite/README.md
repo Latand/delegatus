@@ -19,7 +19,7 @@ A 2 px bar in the header divides the column: amber is only what waits for your a
 
 **2. What it needs.** What do I have to do?
 A column is one sheet of short rows, and only a real question to you rises out of it, with Answer under it and one "needs you" number in the header that filters the column.
-Every other row says its state and what comes next, and names its stage once; the menu keeps one order for every card and lights the row that fits.
+The working column is the widest, so the question, its answer and the rows under it stay in view together. Every other row says its state and what comes next, and names its stage once; the menu keeps one order for every card and lights the row that fits.
 
 **3. Story.** What happened?
 The newest event leads in larger type with its time and up to three pictures, except on a card with a question to you, where the question is larger; cards that changed since the last look are lighter than those already seen.
@@ -39,11 +39,11 @@ The same in all three unless a column says otherwise.
 | Colour and icon pickers | Card menu, "Look". In 3, "Colour and icon" inside "Edit card". |
 | Dates on the face | Dropped. An overdue date is a few words in the state line and never colours the card; the creation date is under "Technical details". |
 | Timeline | Desktop: the bar's "Timeline", as today. Phone: the fifth tab. |
-| Skip and retry a stage | 1: menu, "Retry or skip". 2: two rows of the menu's second group. 3: the large window, through "Open stages". |
+| Skip and retry a stage | 1 and 2: menu, "Retry or skip". 3: the large window, through "Open stages". |
 | Close the pipeline | 1 and 2: last row of the menu. 3: the large window, through "Open stages". |
 | Past attempts | The large window, through "Open stages" |
 | Conversations, composer and graph in the card | The large window, from a stage's name, the conversations link or "Ask" |
-| Status pill | An 8 px dot; hover or focus gives at most three short lines |
+| Status pill | An 8 px dot; hover or focus gives at most three short facts |
 | ⋯ always on the face | Desktop: over the card's top edge under the pointer or the focus, and on the opened card; the right button opens the same menu. Phone: long press, or ⋯ on the opened card. |
 
 ## Choices worth judging
@@ -52,7 +52,13 @@ The same in all three unless a column says otherwise.
 - **2: the chain stands at the row's left edge** as a thin joined line. It runs through the state dot in equal steps. The state names the stage, the foot the next one; the opened card lists them all.
 - **3 has no pipeline controls but Pause in its menu.** That keeps the menu short and puts retry, skip and close one window further away.
 - **Spend opens when the pointer rests on the tokens** and goes when it leaves the card; a press or a tap keeps it. It opens inside its own card in all three, so no other card loses its title.
-- **An open menu touches its card,** which is outlined, with its ⋯ pressed. In 2 the menu hangs over the row, as wide as the row, when there is no room under it.
+- **An open menu touches its card,** which is outlined, with its ⋯ pressed. From
+  the working column it stands to the right, over the empty Waiting strip and
+  the Done column, so the question and its Answer stay in view.
+- **The dot's popover stays inside its own card.** It takes empty space when there
+  is some, else it covers whole lines and never the state it explains. It lies in
+  one row or stands in three, whichever hides less. On the phone it may cover the
+  title of a two-line row.
 - **1 and 2: a closed phone card shows its first picture whole and their number;** 3 shows two. A card without pictures stays short.
 - **1024 px with the sidebar open:** the columns scroll sideways, as they do today.
 - Every link into the large window is drawn but leads nowhere here, and so are the menu's commands.
@@ -61,7 +67,7 @@ The same in all three unless a column says otherwise.
 
 The kanban driver has one case for this page. It draws each variant's frames,
 reads them for cut, overlapping or pale text, stray buttons, menu and popover
-bounds and a title that moves, and writes them to
+bounds, words a menu or popover cuts and a title that moves, and writes them to
 `$LLV_EVIDENCE_DIR/board-rewrite/`:
 
 ```

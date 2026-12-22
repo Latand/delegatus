@@ -57228,7 +57228,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         for (const [what, list] of Object.entries(reading) as [string, string[]][]) for (const line of new Set(list)) failures.push(`${label} ${what} · ${line}`);
         if (!(await page.locator(".br-tag").innerText()).includes(String(variant))) failures.push(`${label}: no variant number`);
         if (!phone && (name === "desktop-dark-uk" || !act)) tasks.push((await page.locator("[data-br-card]").evaluateAll((cards) => cards.map((card) => (card as HTMLElement).dataset.brCard))).join(" "));
-        await page.screenshot({ path: path.join(out, `${label}.png`) });
+        await page.screenshot({ path: path.join(name.startsWith("read") ? bundle : out, `${label}.png`) });
         failures.push(...pageErrors.map((error) => `${label} page error · ${error}`));
       } catch (error) {
         await page.screenshot({ path: path.join(out, `${label}-stopped.png`) }).catch(() => {});
@@ -57247,6 +57247,13 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       expectThat(await page.locator("[data-opened]").count() === 1, `v${variant}: more than one card open`);
       expectThat(await page.locator(`[data-br-card=${id}] .br-links a`).count() === 2, `v${variant}: Ask or the conversations are not one press away`);
     };
+    /* The opened question says that it waits for the operator in its state and beside Answer, and nowhere else. */
+    const asked = (variant: 1 | 2 | 3) => async (page: Page) => {
+      await open(variant, "signature")(page);
+      const words = await page.locator("[data-br-card=signature]").innerText();
+      const times = words.match(/your answer|for you|is yours|вас|ваш|після відповіді/gi) ?? [];
+      expectThat(times.length >= 1 && times.length <= 2, `v${variant} opened question: ${times.join(", ")}`);
+    };
     /* What tells one state from another before anything is opened. */
     const rest = (variant: 1 | 2 | 3) => async (page: Page) => {
       const seen = await page.evaluate(() => {
@@ -57259,25 +57266,73 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
           steps: [...new Set(chains.flatMap((at) => at.slice(1).map((y, index) => Math.round(y - at[index]!))))],
           loose: [...document.querySelectorAll(".v2-now")].filter((now) => { const line = [...now.querySelectorAll(".v2-spine > b")].map((b) => b.getBoundingClientRect()); const marks = [...now.querySelectorAll(".v2-spine > i, .br-dot")].map((m) => m.getBoundingClientRect()); return line.some((b) => b.height && (b.top < Math.min(...marks.map((m) => m.top)) || b.bottom > Math.max(...marks.map((m) => m.bottom)))); }).length,
           edges: ["inbox", "done"].map((id) => new Set([...document.querySelectorAll(`[data-column=${id}] .br-title`)].map((title) => Math.round(title.getBoundingClientRect().left))).size),
+          /* A state sentence that wraps leaves no single word on its last line. */
+          alone: [...document.querySelectorAll<HTMLElement>("[data-br-card] :is(.v1-say, .v1-plain, .v2-lead, .v3-state) > span:not(.br-dot, .br-capsule, .br-tokens)")].filter((line) => {
+            const node = line.firstChild!;
+            const tops = [...node.textContent!.matchAll(/[^ ]+/g)].map((word) => { const range = document.createRange(); range.setStart(node, word.index); range.setEnd(node, word.index + word[0].length); return Math.round(range.getBoundingClientRect().top); });
+            return new Set(tops).size > 1 && tops.filter((top) => top === tops.at(-1)).length === 1;
+          }).map((line) => line.textContent),
+          /* The failed check and its count stand once on the closed card. */
+          failure: ["помил", "перевірка"].map((word) => document.querySelector<HTMLElement>("[data-br-card=overdue]")!.innerText.toLowerCase().split(word).length - 1),
+          paused2: document.querySelector("[data-br-card=clients] .v2-lead")?.textContent ?? "",
           english: /Watching/.test(document.body.innerText) && document.documentElement.lang === "uk",
         };
       });
       if (variant === 1) expectThat(seen.working === "Build" && seen.paused === "На паузі" && seen.amber === 1 / 8, `v1 states: ${JSON.stringify(seen)}`);
       if (variant === 2) expectThat(seen.steps.length === 1 && seen.loose === 0, `v2 chains: ${JSON.stringify(seen)}`);
+      if (variant === 2) expectThat(seen.paused2.startsWith("На паузі"), `v2 paused: ${seen.paused2}`);
+      expectThat(!seen.alone.length && seen.failure.every((times) => times === 1), `v${variant} words: ${JSON.stringify([seen.alone, seen.failure])}`);
       expectThat(seen.edges.every((edges) => edges === 1) && !seen.english, `v${variant} at rest: ${JSON.stringify(seen)}`);
     };
-    /* The dot's own popover, at the lane that publishes. */
-    const dot = (variant: 1 | 2 | 3) => async (page: Page) => {
-      await page.locator("[data-br-card=report] .br-dot").focus();
-      const pop = await page.locator("[data-br-card=report] .br-dot-pop").evaluate((at) => { const box = at.getBoundingClientRect(); return { lines: at.childElementCount, whole: box.width > 0 && box.right <= innerWidth && box.bottom <= innerHeight, tall: Math.round(box.height) }; });
-      expectThat(pop.whole && pop.lines <= 3 && pop.tall <= 64, `v${variant} dot popover: ${JSON.stringify(pop)}`);
+    /* Words a panel over the board covers in part, or leaves closer than a hair; with `card`, also its state when covered at all (its title too, but on the phone), and the panel out of its card. */
+    const underPanel = (page: Page, panel: string, card?: string) => page.evaluate(([panel, card]) => {
+      const at = document.querySelector<HTMLElement>(panel!)!;
+      const box = at.getBoundingClientRect();
+      const out: string[] = [];
+      const own = card ? document.querySelector<HTMLElement>(card) : null;
+      if (own) { const edge = own.getBoundingClientRect(); if (!box.width || box.left < edge.left || box.right > edge.right || box.top < edge.top || box.bottom > edge.bottom) out.push("outside its card"); }
+      const walker = document.createTreeWalker(document.querySelector("[data-br-board]")!, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const holder = walker.currentNode.parentElement!;
+        if (!walker.currentNode.textContent!.trim() || at.contains(holder) || holder.closest("svg, .br-dot-pop")) continue;
+        const body = holder.closest(".br-body")?.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        for (const line of range.getClientRects()) {
+          if (line.width < 2 || (body && (line.bottom <= body.top || line.top >= body.bottom))) continue;
+          const [x, y] = [Math.min(line.right, box.right) - Math.max(line.left, box.left), Math.min(line.bottom, box.bottom) - Math.max(line.top, box.top)];
+          if (x <= 0 || y <= 0) continue;
+          const whole = x >= line.width - 0.5 && y >= line.height - 0.5;
+          if (!whole) out.push(`cut: ${walker.currentNode.textContent!.slice(0, 40)}`);
+          else if (own?.contains(holder) && holder.closest(`${innerWidth < 640 ? "" : ".br-title, "}.v1-head, .v1-say, .v1-plain, .v2-lead, .v3-state`)) out.push(`hidden: ${walker.currentNode.textContent!.slice(0, 40)}`);
+        }
+      }
+      return out;
+    }, [panel, card] as const);
+    /* Every dot's own popover, ending at the lane that publishes: inside its card, over no part of a word, with the state still to read. */
+    const dots = (last: string) => async (page: Page) => {
+      const label = await page.locator(".br-tag").innerText();
+      const ids = await page.locator("[data-br-board] [data-br-card]").evaluateAll((cards) => cards.map((card) => (card as HTMLElement).dataset.brCard!));
+      for (const id of [...ids.filter((id) => id !== last), last]) {
+        if (id === last) { await page.locator(".br-body").evaluateAll((bodies) => bodies.forEach((body) => { body.scrollTop = 0; })); await page.waitForTimeout(400); }
+        const dot = page.locator(`[data-br-card=${id}] .br-dot`);
+        await dot.evaluate((at) => (at as HTMLElement).blur());
+        const scrolled = await dot.evaluate((at) => { const card = at.closest("[data-br-card]")!; const body = card.closest(".br-body")!; if (card.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom - 2 || card.getBoundingClientRect().top < body.getBoundingClientRect().top) { card.scrollIntoView({ block: "center" }); return true; } return false; });
+        /* A column settles on whole lines 160 ms after its scroll. */
+        if (scrolled) await page.waitForTimeout(400);
+        await page.keyboard.press("Shift");
+        await dot.focus();
+        const pop = await dot.locator(".br-dot-pop").evaluate((at) => ({ lines: at.childElementCount, seen: getComputedStyle(at).display === "flex", placed: Boolean((at as HTMLElement).style.left) }));
+        const under = await underPanel(page, `[data-br-card=${id}] .br-dot-pop`, `[data-br-card=${id}]`);
+        expectThat(pop.seen && pop.placed && pop.lines <= 3 && !under.length, `${label} dot of ${id}: ${JSON.stringify({ ...pop, under })}`);
+      }
     };
     const menu = (variant: 1 | 2 | 3, phone: boolean) => async (page: Page) => {
       const card = page.locator(`[data-br-card=${MENU[variant]}]`);
       if (phone) await card.dispatchEvent("contextmenu");
       else {
-        /* The paused card stands low in the column, so its frame is scrolled to the tasks around it. */
-        if (variant > 1) await page.locator(`[data-br-card=${variant === 2 ? "webhook" : "report"}]`).evaluate((at) => { const body = at.closest(".br-body")!; body.scrollTop += at.getBoundingClientRect().top - body.getBoundingClientRect().top - 11; });
+        /* The paused card stands low in variant 3, so its frame is scrolled to the tasks around it. */
+        if (variant === 3) await page.locator("[data-br-card=report]").evaluate((at) => { const body = at.closest(".br-body")!; body.scrollTop += at.getBoundingClientRect().top - body.getBoundingClientRect().top - 11; });
         await card.hover();
         await page.locator(`[data-br-more=${MENU[variant]}]`).click();
       }
@@ -57288,13 +57343,13 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         const groups = [...at.querySelectorAll(".br-menu-group")];
         const danger = rows.findIndex((row) => row.dataset.tone === "danger");
         return {
-          width: at.getBoundingClientRect().width, scrolls: at.scrollHeight > at.clientHeight + 1 || at.scrollWidth > at.clientWidth + 1, groups: groups.length,
+          width: at.getBoundingClientRect().width, scrolls: at.scrollHeight > at.clientHeight + 1 || at.scrollWidth > at.clientWidth + 1, groups: groups.length, rows: rows.length,
           bare: rows.filter((row) => !row.querySelector("svg")).length, twoLines: rows.filter((row) => row.querySelector("span")!.getClientRects().length > 1 || row.offsetHeight > 48).length,
           moveFirst: /Перемістити|Move/.test(groups[0]!.textContent!), dangerLast: danger < 0 || danger === rows.length - 1,
           bottom: at.getBoundingClientRect().bottom <= innerHeight + 1,
         };
       });
-      expectThat((phone || shape.width <= (variant === 2 ? 360 : 320)) && !shape.scrolls && shape.groups >= 3 && !shape.bare && !shape.twoLines && !shape.moveFirst && shape.dangerLast && shape.bottom, `v${variant} ${phone ? "phone" : "desktop"} menu: ${JSON.stringify(shape)}`);
+      expectThat((phone || shape.width <= 320) && shape.rows <= 11 && !shape.scrolls && shape.groups >= 3 && !shape.bare && !shape.twoLines && !shape.moveFirst && shape.dangerLast && shape.bottom, `v${variant} ${phone ? "phone" : "desktop"} menu: ${JSON.stringify(shape)}`);
       if (phone) return;
       /* The menu touches the card it is about, covers none of it, and the card stays outlined with its ⋯ pressed. */
       const owner = await panel.evaluate((at, id) => {
@@ -57310,6 +57365,10 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         };
       }, MENU[variant]);
       expectThat(owner.marked && owner.pressed && owner.stubs === 0 && owner.away >= 0 && owner.away <= 13, `v${variant} menu's card: ${JSON.stringify(owner)}`);
+      const cut = await underPanel(page, "[data-br-menu]");
+      expectThat(!cut.length, `v${variant} menu cuts: ${cut.join("; ")}`);
+      /* The question of the day and its Answer stay in view beside the menu. */
+      if (variant === 2) expectThat(await page.locator("[data-br-card=signature]").evaluate((card) => [card, card.querySelector(".br-answer")!].every((part) => { const box = part.getBoundingClientRect(); return box.top >= card.closest(".br-body")!.getBoundingClientRect().top && box.bottom <= innerHeight && document.elementFromPoint(box.right - 4, box.top + box.height / 2)?.closest("[data-br-card]") === card; })), "v2 menu hides the question");
       /* A section unfolds inside the menu, which neither scrolls nor leaves the window. */
       const fold = panel.locator("[aria-expanded=false]").last();
       await fold.click();
@@ -57356,7 +57415,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       for (const variant of [1, 2, 3] as const) {
         await Promise.all([
           frame(variant, "desktop-dark-uk", DESKTOP, "dark", "uk", rest(variant)),
-          frame(variant, "desktop-light-en", DESKTOP, "light", "en", open(variant, OPEN[variant])),
+          frame(variant, "desktop-light-en", DESKTOP, "light", "en", variant === 2 ? asked(variant) : open(variant, OPEN[variant])),
           frame(variant, "menu-dark-uk", DESKTOP, "dark", "uk", menu(variant, false)),
           frame(variant, "spend-dark-uk", DESKTOP, "dark", "uk", spend(variant)),
         ]);
@@ -57364,9 +57423,15 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
           frame(variant, "phone-dark-uk", PHONE, "dark", "uk", upright(variant)),
           frame(variant, "phone-menu-dark-uk", PHONE, "dark", "uk", menu(variant, true)),
           /* Beyond the six: the dot's popover, the narrow desktop and the opened phone card, in the other theme and language. */
-          frame(variant, "extra-dot-dark-uk", DESKTOP, "dark", "uk", dot(variant)),
+          frame(variant, "extra-dot-dark-uk", DESKTOP, "dark", "uk", dots("report")),
           frame(variant, "extra-1024-light-uk", { width: 1024, height: 768 }, "light", "uk"),
           frame(variant, "extra-phone-open-light-en", PHONE, "light", "en", open(variant, "webhook")),
+        ]);
+        /* Read, and framed in passing: the opened question in Ukrainian and every dot in English and on the phone. */
+        await Promise.all([
+          frame(variant, "read-asked-light-uk", DESKTOP, "light", "uk", asked(variant)),
+          frame(variant, "read-dot-light-en", DESKTOP, "light", "en", dots("report")),
+          frame(variant, "read-dot-phone-dark-uk", PHONE, "dark", "uk", dots("report")),
         ]);
       }
       expect(tasks).toHaveLength(6);
@@ -57387,5 +57452,5 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       sockets.close();
       fs.rmSync(bundle, { recursive: true, force: true });
     }
-  }, 240_000);
+  }, 360_000);
 });
