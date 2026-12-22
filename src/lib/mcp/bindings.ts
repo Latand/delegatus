@@ -6540,13 +6540,23 @@ async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDepend
   if (args.action === "owner_tools") return proposeOwnerToolsSwitch(args, control, context);
   if (args.state !== undefined) throw new McpToolRefusal("state is only for action owner_tools.", { code: "invalid_arguments", retryable: false });
   if (ownerRelayCaller(dependencies)) throw new McpToolRefusal("Group history cannot be read while answering in Telegram.", { code: "owner_history_refused" });
-  if (ownerHistoryFilterKeys.some(key => args[key] !== undefined)
-    && (args.action !== "messages" || !ownerHistoryFiltersSchema.safeParse(args).success)) {
-    throw new McpToolRefusal("Use valid filters on action messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
+  const action = String(args.action);
+  // Memory actions take topicId alone; message reads take every filter.
+  const filterKeys = action.startsWith("memory_") ? ownerHistoryFilterKeys.filter(key => key !== "topicId") : ownerHistoryFilterKeys;
+  if (filterKeys.some(key => args[key] !== undefined)
+    && (!["messages", "private_messages"].includes(action) || !ownerHistoryFiltersSchema.safeParse(args).success)) {
+    throw new McpToolRefusal("Use valid filters on action messages or private_messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
   }
-  if ((args.query !== undefined || args.kind !== undefined) && args.action !== "chats")
-    throw new McpToolRefusal("query and kind are only for action chats.", { code: "invalid_arguments", retryable: false });
-  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", "query", "kind", ...ownerHistoryFilterKeys]
+  const kinds = action === "chats" ? ["group", "business", "clone_private"] : action === "memory_save" ? ["pinned", "searchable"] : [];
+  if ((args.query !== undefined && action !== "chats") || (args.kind !== undefined && !kinds.includes(String(args.kind))))
+    throw new McpToolRefusal("query is only for action chats; kind is group, business or clone_private on chats, and pinned or searchable on memory_save.", { code: "invalid_arguments", retryable: false });
+  // C5–C7 actions; the group history route keeps its own strict arguments.
+  const ownerChat = /^(private|business|memory)_/.test(action);
+  const ownerChatKeys = ["q", "content", "file", "filename", "mimeType", "sendAs", "replyId", "title", "page", "documentId"];
+  if (!ownerChat && ownerChatKeys.some(key => args[key] !== undefined))
+    throw new McpToolRefusal(`${ownerChatKeys.join(", ")} are only for the private_*, business_* and memory_* actions.`, { code: "invalid_arguments", retryable: false });
+  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", "query", "kind", ...ownerHistoryFilterKeys,
+    ...ownerChat ? [...ownerChatKeys, "clientRequestId"] : []]
     .filter(key => args[key] !== undefined).map(key => [key, args[key]])) };
   const deadline = Math.min(Date.now() + 30_000, context?.deadlineAt ?? Infinity);
   for (;;) {

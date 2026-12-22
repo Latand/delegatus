@@ -16,7 +16,7 @@ import { ownerMediaPreparingSchema, ownerMediaRefusalSchema } from "./protocol";
 import { assertOwnerHistoryCooldown, ownerChatMembershipNote, ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason,
   OWNER_HISTORY_PRIVACY, setOwnerHistoryCooldown, type OwnerHistoryPorts } from "./ownerHistory";
 import type { PairedRelay } from "./store";
-import { ownerGroupHandlePattern, parseOwnerGroupHandle, resolveOwnerGroupSource } from "./ownerChats";
+import { ownerGroupHandlePattern, parseOwnerGroupHandle, resolveOwnerGroupSource } from "./ownerGroupHandles";
 import { MAX_LARGE_MEDIA_FILE_BYTES } from "./mediaInputValidation";
 import { reserveDiskSpace } from "./diskBudget";
 
@@ -88,7 +88,7 @@ export class OwnerMediaRegistry {
   private readonly history: OwnerHistoryPorts;
   constructor(private readonly options: OwnerMediaOptions = {}) { this.history = options.history ?? ownerHistoryProduction; }
 
-  /** The target a chat handle reads through (ownerChats.ts); without a chat, the destination itself. */
+  /** The target a chat handle reads through (ownerGroupHandles.ts); without a chat, the destination itself. */
   private destination(chat?: string) {
     if (!this.history.switches().owner_tools) fail("switch_off");
     const destination = ownerHistoryDestination(this.history);

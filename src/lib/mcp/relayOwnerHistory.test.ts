@@ -9,6 +9,11 @@ import { productionDomainDependencies, viewerMcpBindings } from "./bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { historyOwnerRun } from "@/lib/externalRelay/ownerHistory.caller.fixture";
 import { McpPageCursorStore } from "./pageCursors";
+import { internalServiceHeaders } from "@/lib/agent/callerClaims";
+import { ownerChatDouble } from "@/lib/externalRelay/ownerChats.fixture";
+import { ownerChatKey, ownerChatProduction } from "@/lib/externalRelay/ownerChats";
+import { rootConversation } from "@/lib/externalRelay/ownerRoot.fixture";
+import { resetTeamStoreForTests } from "@/lib/team/store";
 
 test("history always observes fresh data, never reads or writes receipts even with an explicit key", async () => {
   let calls = 0;
@@ -188,6 +193,70 @@ test("D1a: chats and its handles pass the real MCP schema, binding and Viewer ro
     expect(bodies).toHaveLength(2);
   } finally {
     setCallerConversationResolverForTests(null);
+    for (const spy of spies) spy.mockRestore();
+    await double.close();
+  }
+});
+
+test("C5–C7 through the MCP tool and the Viewer route: a fence that is off is named, an open one reaches Celestia once per key", async () => {
+  const double = await ownerChatDouble();
+  let listed: string[] = [];
+  const spies = [spyOn(ownerHistoryProduction, "switches").mockReturnValue({ owner_tools: true }),
+    spyOn(ownerHistoryProduction, "relays").mockReturnValue([double.relay]),
+    spyOn(ownerHistoryProduction, "timeZone").mockReturnValue("UTC"),
+    spyOn(ownerChatProduction, "descriptorFeatures").mockImplementation(async () => listed)];
+  // The operator's own root: these actions refuse an ordinary worker.
+  const root = rootConversation();
+  const headers = { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: root.token, ...internalServiceHeaders("mcp") };
+  const control = { post: async (route: string, body: unknown) => {
+    const response = await POST(new NextRequest(`http://127.0.0.1${route}`, { method: "POST",
+      headers, body: JSON.stringify(body) }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    return response.json();
+  } };
+  try {
+    const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
+    const save = { action: "memory_save", chat: "-101", clientRequestId: "mcp-save", kind: "searchable", title: "Synthetic title", content: "Synthetic note", topicId: 3 };
+    for (const [args, fence] of [[{ action: "private_chats" }, "relay_owner_clone_private"], [{ action: "business_chats" }, "relay_owner_business"],
+      [{ action: "chats", kind: "business" }, "relay_owner_business"], [{ action: "chats", kind: "clone_private" }, "relay_owner_clone_private"],
+      [save, "relay_owner_memory"]] as const) {
+      expect(await service.callTool("relay_owner_history", args)).toMatchObject({ ok: true, available: false, reason: "fence_off", fence });
+    }
+    expect(double.state.requests).toBe(0);
+    listed = ["relay_owner_clone_private", "relay_owner_business", "relay_owner_memory"];
+    expect(await service.callTool("relay_owner_history", save)).toMatchObject({ ok: true, available: true, status: "saved", topicId: 3 });
+    expect(await service.callTool("relay_owner_history", save)).toMatchObject({ ok: true, available: true, status: "saved" });
+    expect(double.state.effects).toBe(1);
+    expect(double.state.exchanges.at(-1)!.body).toMatchObject({ write_key: ownerChatKey("memory_save", root.conversation, "-101", "mcp-save"), topic_id: 3 });
+    const chats = await service.callTool("relay_owner_history", { action: "private_chats", limit: 2 });
+    expect(chats).toMatchObject({ ok: true, available: true, chats: [{ chat: "701" }, { chat: "702" }] });
+    if (!chats.ok || typeof chats.nextCursor !== "string") throw new Error("missing MCP cursor");
+    expect(await service.callTool("relay_owner_history", { action: "private_chats", limit: 2, cursor: chats.nextCursor }))
+      .toMatchObject({ ok: true, available: true, chats: [{ chat: "703" }], nextCursor: null });
+    // chats with a kind is the same list as the C5 or C6 action, continued by the same cursor.
+    for (const [kind, action] of [["business", "business_chats"], ["clone_private", "private_chats"]]) {
+      const direct = await service.callTool("relay_owner_history", { action, q: "synthetic", limit: 1 });
+      const listed = await service.callTool("relay_owner_history", { action: "chats", kind, query: "synthetic", limit: 1 });
+      if (!direct.ok || !listed.ok || typeof listed.nextCursor !== "string") throw new Error("missing directory page");
+      expect([listed.action, listed.chats]).toEqual([direct.action, direct.chats]);
+      expect(await service.callTool("relay_owner_history", { action: "chats", kind, query: "synthetic", limit: 1, cursor: listed.nextCursor }))
+        .toMatchObject({ ok: true, available: true, action, chats: [{ chat: kind === "business" ? "902" : "702" }] });
+    }
+    expect(await service.callTool("relay_owner_history", { action: "chats", kind: "business", chat: "-101" })).toMatchObject({ ok: true, available: false, reason: "invalid_arguments" });
+    // An argument of one family never slips silently into another.
+    for (const wrong of [{ action: "chats", q: "synthetic" }, { action: "chats", kind: "pinned" }, { ...save, kind: "group" }, { action: "private_chats", query: "synthetic" },
+      { action: "messages", chat: "-101", content: "Synthetic" }, { action: "business_chats", kind: "business" }])
+      expect(await service.callTool("relay_owner_history", wrong)).toMatchObject({ ok: false, code: "invalid_arguments", retryable: false });
+    // The route takes the action from op alone; a body action cannot select another operation.
+    const smuggled = await POST(new NextRequest("http://127.0.0.1/api/external-relay/owner-history", { method: "POST",
+      headers,
+      body: JSON.stringify({ op: "memory_list", action: "memory_delete", chat: "-101", documentId: 5001 }) }));
+    expect(await smuggled.json()).toMatchObject({ available: false, action: "memory_list", reason: "invalid_arguments" });
+    expect(await service.callTool("relay_owner_history", { action: "memory_list", chat: "-101", since: "2026-12-18T00:00:00Z" }))
+      .toMatchObject({ ok: false, code: "invalid_arguments" });
+  } finally {
+    resetTeamStoreForTests();
     for (const spy of spies) spy.mockRestore();
     await double.close();
   }

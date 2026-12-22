@@ -11,15 +11,13 @@ import { selectOwnerDestination, type OwnerDestinationReason } from "./ownerDest
 import { readRelayStore, type PairedRelay } from "./store";
 import { readRelaySwitches } from "./switches";
 import { cloneDirectory, type DiscoveredCloneChat } from "./cloneDirectory";
-import { OWNER_CHAT_KINDS, ownerGroupHandle, ownerHistorySources, ownerTargetTag, parseOwnerGroupHandle,
-  resolveOwnerGroupSource, resolveOwnerTargetTag, type OwnerHistorySource } from "./ownerChats";
+import { ownerGroupHandle, ownerHistorySources, ownerTargetTag, parseOwnerGroupHandle,
+  resolveOwnerGroupSource, resolveOwnerTargetTag, type OwnerHistorySource } from "./ownerGroupHandles";
 
 export const OWNER_HISTORY_PRIVACY = "Use this history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A bridge report may say that the answer is in this conversation.";
-export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "business_not_enabled" | "clone_private_not_enabled" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "not_in_owner_chat" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
+export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "not_in_owner_chat" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
 const notes: Record<Exclude<OwnerHistoryReason, "not_in_owner_chat">, string> = {
   switch_off: "Telegram group history is disabled by this installation's owner-tools switch.",
-  business_not_enabled: "The paired service does not offer the owner's Telegram Business chats yet.",
-  clone_private_not_enabled: "The paired service does not offer the clone's private chats yet.",
   no_relay: "Pair Celestia with this installation first.", paused: "The Celestia pairing is paused.",
   no_target: "No enabled Celestia target is answered by this installation.", invalid_owner: "The pairing has no valid Telegram owner.",
   not_configured: "Configure the selected Celestia target first.", time_zone_unknown: "Open Delegatus in your browser so it can learn your time zone.",
@@ -55,7 +53,7 @@ const chatPattern = /^-[1-9][0-9]{0,18}$/;
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 const calendarDate = z.string().regex(datePattern);
 const continuationWindow = z.object({ tz: z.string().refine(isTimeZone), from: calendarDate.optional(), to: calendarDate.optional() });
-// t is the 8-hex tag of a non-destination target (ownerChats.ts); absent for the destination's groups.
+// t is the 8-hex tag of a non-destination target (ownerGroupHandles.ts); absent for the destination's groups.
 const targetTag = z.string().regex(/^[a-f0-9]{8}$/).optional();
 const legacyContinuation = continuationWindow.extend({ v: z.literal(1), chat: z.string().regex(chatPattern), t: targetTag,
   from: calendarDate, to: calendarDate, after: ownerHistoryDecimalCursor }).strict();
@@ -75,7 +73,7 @@ const continuationSchema = z.union([legacyContinuation, scopedContinuation]).tra
 });
 export const ownerHistoryInputSchema = z.object({ action: z.enum(["groups", "messages", "chats"]), chat: z.string().optional(),
   from: z.string().optional(), to: z.string().optional(), cursor: z.string().max(400).optional(), limit: z.number().int().optional(),
-  query: z.string().trim().min(1).max(256).optional(), kind: z.enum(OWNER_CHAT_KINDS).optional(),
+  query: z.string().trim().min(1).max(256).optional(), kind: z.literal("group").optional(),
   ...ownerHistoryFiltersSchema.shape }).strict();
 export interface OwnerHistoryPorts { switches(): { owner_tools: boolean }; relays(): PairedRelay[]; timeZone(): string | null; now(): number; clock?: HistoryClock;
   cloneTarget?(relays: PairedRelay[]): { relay: PairedRelay; targetId: string } | null;
@@ -289,8 +287,6 @@ async function postableChats(ports: OwnerHistoryPorts): Promise<Set<string> | nu
  * is stored; the page is rebuilt from the service on every call.
  */
 async function readOwnerChats(args: OwnerHistoryInput, ports: OwnerHistoryPorts, destination: { relay: PairedRelay; targetId: string }): Promise<OwnerHistoryOutcome> {
-  if (args.kind === "business") return unavailable("business_not_enabled");
-  if (args.kind === "clone_private") return unavailable("clone_private_not_enabled");
   if (args.chat !== undefined || args.from !== undefined || args.to !== undefined
     || ownerHistoryFilterKeys.some(key => args[key] !== undefined)) return unavailable("invalid_arguments");
   let offset = 0, query = args.query;
