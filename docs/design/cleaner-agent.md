@@ -44,7 +44,7 @@ three classes:
   conversation working inside a root, or in the scratch directory itself, holds
   it; one working further up, such as in the home directory, does not.
 - The checkout install's release owner can remove a registered, verified
-  release beyond the newest 15. Serving, rollback, in-flight, locked or
+  release beyond the newest `LLV_SELF_UPDATE_KEEP_RELEASES` (3). Serving, rollback, in-flight, locked or
   dirty releases and revisions without a surviving Git ref are kept.
   The existing release gate closes access to the quarantined tree before
   the final process and owner checks. Interrupted release removal checks mount
