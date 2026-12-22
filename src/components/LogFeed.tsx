@@ -1046,9 +1046,14 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     if (magnet) glue();
   }, [feed.items, magnet, tail.prependGen]); // eslint-disable-line react-hooks/exhaustive-deps
   /* All older rows stand: the followed tail is aligned as it is now, however
-     the field or the last rows grew while they were being mounted. */
+     the field or the last rows grew while they were being mounted. Finding it
+     in place starts no new settling window: a jump that comes next stands. */
   useLayoutEffect(() => {
-    if (rampsDone && magnetRef.current) glue();
+    const el = scroller.current;
+    if (!rampsDone || !el || !magnetRef.current) return;
+    const top = el.scrollTop, settledSince = glueAtRef.current;
+    glue();
+    if (el.scrollTop === top) glueAtRef.current = settledSince;
   }, [rampsDone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* Height also changes without the item list changing — images decode, the

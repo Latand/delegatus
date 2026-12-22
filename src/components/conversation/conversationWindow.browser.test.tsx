@@ -8066,7 +8066,12 @@ describe("the timeline feed", () => {
   const SIZES = [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 568 }];
   const LOOKS = [["en", "light"], ["uk", "dark"], ["en", "dark"], ["uk", "light"]] as const;
   const FEED = "[data-log-feed-scroller]";
-  const rest = (page: import("playwright-core").Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  /* A frame shows its pictures: the ones on screen are decoded first. */
+  const rest = (page: import("playwright-core").Page) => page.evaluate(async () => {
+    const shown = [...document.images].filter((image) => { const at = image.getBoundingClientRect(); return at.width && at.bottom > 0 && at.top < window.innerHeight; });
+    await Promise.all(shown.map((image) => image.decode().catch(() => undefined)));
+    await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+  });
 
   /** What a frame must hold at every place the feed can rest. */
   const measure = (page: import("playwright-core").Page) => page.evaluate(async (selector) => {
@@ -8080,6 +8085,8 @@ describe("the timeline feed", () => {
       await new Promise((resolve) => setTimeout(resolve, 180));
       const pill = box(wayBack);
       for (const control of scroller.querySelectorAll<HTMLElement>("button, a[href], summary")) {
+        /* An open menu lies over the page, the way back included, until it is closed. */
+        if (control.closest("[popover]")) continue;
         const at = box(control);
         if (at.width && at.width < scroller.clientWidth / 2 && at.right > pill.left + 1 && at.left < pill.right - 1 && at.bottom > pill.top + 1 && at.top < pill.bottom - 1)
           faults.push(`the way back lies on "${control.getAttribute("aria-label") ?? control.textContent?.slice(0, 30)}"`);

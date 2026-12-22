@@ -43,6 +43,9 @@ function recordedInput(item: CallItem, line: string | undefined): CallInput | nu
   try {
     const record = JSON.parse(line) as Record<string, unknown>;
     const args = record.payload ? codexInput(record) : claudeInput(record, item.id);
+    /* A command still running is known only from its record. It reads the same as a finished one. */
+    const command = args?.cmd ?? args?.command;
+    if (callEvent(item)?.family === "shell" && typeof command === "string" && command) return { kind: "command", text: command, cwd: "" };
     return args ? argumentFields(args) : null;
   } catch {
     return null;

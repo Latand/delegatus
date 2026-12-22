@@ -62,7 +62,8 @@
 .tl-why > * { flex: none; }
 .tl-why > .tl-cause { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tl[data-phone] .tl-why { flex-wrap: wrap; }
-.tl[data-phone] .tl-why > :first-child { min-width: 0; max-width: calc(100% - 1em); }
+.tl[data-phone] .tl-why > :first-child { min-width: 0; max-width: calc(100% - .3em); }
+.tl[data-phone] .tl-why > :nth-child(2) { white-space: normal; }
 .tl[data-phone] .tl-why > .tl-cause { flex: 1 0 100%; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .tl[data-phone] .tl-failed > .tl-cut { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .tl[data-phone] .tl-row { margin-right: -13px; }

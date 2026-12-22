@@ -161,6 +161,21 @@ describe("one scene, two engines", () => {
     }
   });
 
+  test("a running command opens to its command in both engines, as a finished one does", () => {
+    for (const command of ["bun test bank.test.ts --coverage", "sed -n '1,40p' src/bank.ts"]) {
+      const records = {
+        claude: [claude.call(1, "run", "Bash", { command })],
+        codex: [{ type: "response_item", timestamp: clock(1), payload: { type: "function_call", name: "exec_command", call_id: "run", arguments: JSON.stringify({ cmd: command }) } }],
+      };
+      for (const engine of ["claude", "codex"] as const) {
+        const lines = records[engine].map((record) => JSON.stringify(record));
+        const [item] = calls(session(engine).read(lines, 0, { running: true }).items);
+        expect(item!.state).toBe("running");
+        expect(callDetail(item!, lines[item!.line!])).toMatchObject({ input: { kind: "command", text: command }, output: null });
+      }
+    }
+  });
+
   test("a script replaced by the call it made stays in the same block", () => {
     const names = new Map<string, string>();
     const say = codex.text(0, "Looking.");
