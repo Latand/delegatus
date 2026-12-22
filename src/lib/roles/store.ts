@@ -21,14 +21,15 @@ import {
 import { ROLE_DEFAULTS } from "./defaults";
 import { ROLE_VARIANT_DEFAULTS, shippedVariantConfig } from "./paramConfig";
 import { smallStore } from "@/lib/state/smallStore";
+import { isRoleEngine, roleEngineRefusal } from "./locks";
 import { mappingRowRefusal } from "./sizing";
-import { ROLE_IDS, ROLE_VARIANT_IDS, SCHEMA_2_VARIANT_IDS, SCHEMA_3_VARIANT_IDS, type RegistryRoleDefinitions, type RoleConfig, type RoleDefinition, type RoleId, type RoleMappingReset, type RoleMappingRetirementRecord, type RoleOverride, type RoleOverridesFile, type RoleRegistryHealth, type RoleRegistrySnapshot, type RoleVariantId, type VariantRoleId } from "./types";
+import { ROLE_IDS, ROLE_VARIANT_IDS, SCHEMA_2_VARIANT_IDS, SCHEMA_3_VARIANT_IDS, type RegistryRoleDefinitions, type RoleConfig, type RoleDefinition, type RoleEngine, type RoleId, type RoleMappingReset, type RoleMappingRetirementRecord, type RoleOverride, type RoleOverridesFile, type RoleRegistryHealth, type RoleRegistrySnapshot, type RoleVariantId, type VariantRoleId } from "./types";
 
 /** The newest schema this build reads and writes. A file is written at the
     lowest schema that holds its rows (see RoleOverridesFile). */
-export const ROLE_OVERRIDES_SCHEMA_VERSION = 6;
+export const ROLE_OVERRIDES_SCHEMA_VERSION = 7;
 const ROLE_REGISTRY_REVISION_VERSION = 1;
-const READABLE_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, 6];
+const READABLE_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, 6, 7];
 
 /** Shipped runtime of each builder variant; a saved variant mapping merges over it. */
 export const BUILDER_VARIANT_DEFAULTS = ROLE_VARIANT_DEFAULTS.builder;
@@ -55,7 +56,7 @@ function isPartialConfig(value: unknown): value is Partial<RoleConfig> {
   if (Object.keys(value).some((key) => key !== "engine" && key !== "model" && key !== "effort" && key !== "serviceTier" && key !== "agentMemoryMaxBytes")) return false;
   if (!validAgentMemoryMax((value as Partial<RoleConfig>).agentMemoryMaxBytes)) return false;
   const { engine, model, effort, serviceTier } = value as Partial<RoleConfig>;
-  if (engine !== undefined && engine !== "claude" && engine !== "codex" && engine !== "antigravity") return false;
+  if (engine !== undefined && !isRoleEngine(engine)) return false;
   if (model !== undefined && (typeof model !== "string" || model.length > 128)) return false;
   if (effort !== undefined && (typeof effort !== "string" || effort.length > 32)) return false;
   if (serviceTier !== undefined && (typeof serviceTier !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(serviceTier))) return false;
@@ -76,8 +77,9 @@ function isAnyVariantId(value: string): boolean {
 
 function isOverride(value: unknown): value is RoleOverride {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  if (Object.keys(value).some((key) => key !== "config" && key !== "promptScaffold" && key !== "variants")) return false;
+  if (Object.keys(value).some((key) => key !== "engineLock" && key !== "config" && key !== "promptScaffold" && key !== "variants")) return false;
   const override = value as RoleOverride;
+  if (override.engineLock !== undefined && !isRoleEngine(override.engineLock)) return false;
   if (override.promptScaffold !== undefined && (typeof override.promptScaffold !== "string" || override.promptScaffold.length > MAX_SCAFFOLD_LENGTH)) return false;
   if (override.config !== undefined && !isPartialConfig(override.config)) return false;
   if (override.variants !== undefined) {
@@ -104,6 +106,17 @@ function isCompatibleConfig(id: string, config: RoleConfig): boolean {
 
 function isCompatibleOverride(id: RoleId, override: RoleOverride): boolean {
   const defaults = ROLE_DEFAULTS.find((role) => role.id === id)!;
+  // Check the final mapping, including resets and variants absent from the patch.
+  if (override.engineLock) {
+    const engines = [override.config?.engine ?? defaults.config.engine];
+    if (hasVariants(id)) {
+      for (const key of ROLE_VARIANT_IDS[id]) engines.push(override.variants?.[key]?.engine ?? shippedVariantConfig(id, key)!.engine);
+    }
+    for (const engine of engines) {
+      const refusal = roleEngineRefusal(id, engine, override.engineLock);
+      if (refusal) throw new RoleStoreError(refusal);
+    }
+  }
   if (!isCompatibleConfig(id, { ...defaults.config, ...override.config })) return false;
   if (override.variants === undefined) return true;
   /* Variants belong to the parameter combinations of the builder and the
@@ -189,7 +202,8 @@ export function hasRoleOverrides(): boolean {
   return fs.existsSync(file);
 }
 
-function schemaVersionFor(overrides: Partial<Record<RoleId, RoleOverride>>): 1 | 2 | 3 | 4 | 5 | 6 {
+function schemaVersionFor(overrides: Partial<Record<RoleId, RoleOverride>>): RoleOverridesFile["schemaVersion"] {
+  if (Object.values(overrides).some(row => row?.engineLock)) return 7;
   if (Object.values(overrides).some(row => row?.config?.agentMemoryMaxBytes !== undefined || Object.values(row?.variants ?? {}).some(config => config?.agentMemoryMaxBytes !== undefined))) return 6;
   if (Object.values(overrides).some(row => row?.config?.serviceTier || Object.values(row?.variants ?? {}).some(config => config?.serviceTier))) return 5;
   const variantKeys = Object.values(overrides).flatMap((override) => override?.variants ? Object.keys(override.variants) : []);
@@ -251,6 +265,7 @@ export function roleMappingResets(file: Pick<RoleOverridesFile, "retirements">):
     `promptScaffold: null` restores the shipped prompt text; setting a scaffold
     stays outside the product (docs/design/agent-prompt-contract.md §2.10 I). */
 export type RoleMappingPatch = {
+  engineLock?: RoleEngine | null;
   config?: RoleConfig | null;
   variants?: Partial<Record<RoleVariantId, RoleConfig | null>>;
   promptScaffold?: null;
@@ -273,8 +288,12 @@ export function parseRoleMappingPatch(raw: unknown): Partial<Record<RoleId, Role
     if (!isRoleId(id)) return `unknown role: ${id}`;
     if (!value || typeof value !== "object" || Array.isArray(value)) return `overrides.${id} must be an object`;
     const entry = value as Record<string, unknown>;
-    if (Object.keys(entry).some((key) => key !== "config" && key !== "variants" && key !== "promptScaffold")) return `overrides.${id} carries config, variants and promptScaffold only`;
+    if (Object.keys(entry).some((key) => key !== "engineLock" && key !== "config" && key !== "variants" && key !== "promptScaffold")) return `overrides.${id} carries engineLock, config, variants and promptScaffold only`;
     const row: RoleMappingPatch = {};
+    if (entry.engineLock !== undefined) {
+      if (entry.engineLock !== null && !isRoleEngine(entry.engineLock)) return `overrides.${id}.engineLock must be claude, codex, antigravity or null`;
+      row.engineLock = entry.engineLock;
+    }
     if (entry.promptScaffold !== undefined) {
       if (entry.promptScaffold !== null) return "promptScaffold can only be reset to the shipped text";
       row.promptScaffold = null;
@@ -321,6 +340,8 @@ export function applyRoleMappingPatch(
   for (const [id, change] of Object.entries(patch) as [RoleId, RoleMappingPatch][]) {
     const shipped = ROLE_DEFAULTS.find((role) => role.id === id)!.config;
     const row: RoleOverride = { ...next[id] };
+    if (change.engineLock === null) delete row.engineLock;
+    else if (change.engineLock !== undefined) row.engineLock = change.engineLock;
     if (change.promptScaffold === null) delete row.promptScaffold;
     if (change.config !== undefined) {
       const config = change.config;
@@ -504,6 +525,7 @@ export function mergeRoleDefinitions(overrides: Partial<Record<RoleId, RoleOverr
     const override = overrides[role.id];
     return {
       ...role,
+      ...(override?.engineLock ? { engineLock: override.engineLock } : {}),
       config: { ...role.config, ...override?.config },
       promptScaffold: override?.promptScaffold ?? role.promptScaffold,
       ...(hasVariants(role.id) ? {

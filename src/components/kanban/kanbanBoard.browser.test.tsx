@@ -6956,7 +6956,7 @@ describe("shipped role defaults rendered evidence", () => {
              select (the table), a visible and spoken state on a not-ready engine (the card), and no model name
              cut by the select's arrow. */
           const layout = await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout");
-          expect(layout).toBe(width >= 740 ? "table" : "card");
+          expect(layout).toBe(width >= 740 ? "table" : width >= 550 ? "dense" : "card");
           const geometry = await page.evaluate(() => {
             const ARROW = 24;
             const canvas = document.createElement("canvas").getContext("2d")!;
@@ -6995,8 +6995,7 @@ describe("shipped role defaults rendered evidence", () => {
               expect(row.labelRoom).toBeGreaterThanOrEqual(0);
               expect(row.optionRoom).toBeGreaterThanOrEqual(0);
             }
-            /* The visual critic is locked to Claude: its other segments say so instead. */
-            expect(row.agyLabel).toBe(row.id === "visual-critic" ? translate(locale, "onboarding.agents.engineLocked", { role: translate(locale, "onboarding.agents.role.visualCritic"), engine: "Claude" }) : notReady);
+            expect(row.agyLabel).toBe(notReady);
             expect(row.agyDot).toBe(true);
           }
           expect(pageErrors).toEqual([]);
@@ -7020,7 +7019,7 @@ describe("shipped role defaults rendered evidence", () => {
         try {
           const row = page.locator('[data-mapping-row="builder"]');
           await row.waitFor();
-          expect(await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout")).toBe(width >= 740 ? "table" : "card");
+          expect(await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout")).toBe(width >= 740 ? "table" : width >= 550 ? "dense" : "card");
           expect(await row.locator("[data-engine-segment=antigravity]").getAttribute("aria-checked")).toBe("true");
           const reading = await row.evaluate((node) => {
             const ARROW = 24;
@@ -50555,7 +50554,7 @@ describe("first-run guide: variant 1 on the real components", () => {
        the driver to unfold More, change a row, and press Continue and open the table with its receipt. */
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
-    { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
+    { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic starts on Codex", uk: "Ролі · лише Codex: критик вигляду запускається на Codex" } },
     { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: nothing moves to Gemini, the rows still need Claude or Codex", uk: "Ролі · лише Antigravity: на Gemini нічого не переноситься, рядкам ще потрібен Claude або Codex" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
     { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
@@ -51596,7 +51595,7 @@ describe("first-run guide: variant 1 on the real components", () => {
           }) : [];
           const signedInRoles = ROLES_SIGNED_IN[spec.token] ?? [];
           /* The rule of section 5 on a fresh catalogue with one engine or all of them signed in. */
-          const movable = (row: { id: string }, engine: string) => row.id === "visual-critic" ? engine === "claude" : row.id !== "orchestrator" || engine !== "antigravity";
+          const movable = (row: { id: string }, engine: string) => row.id !== "orchestrator" || engine !== "antigravity";
           const mappingOrder = MAPPING_GROUPS.flatMap((group) => group.rows.map(mappingRowId));
           /* The roles the step lists at once (each role's own row, the rarely used ones aside), and the ones under More. */
           const ROLES_MAIN = MAPPING_GROUPS.filter((group) => group.id !== "rare").flatMap((group) => group.rows.filter((row) => !row.variant).map(mappingRowId));

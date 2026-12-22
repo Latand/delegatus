@@ -80,6 +80,9 @@ export function changedMappingRows(before: readonly RoleDefinition[], after: rea
   for (const next of after) {
     const previous = before.find((role) => role.id === next.id);
     if (!previous) continue;
+    if (previous.engineLock !== next.engineLock) {
+      rows.push({ row: `${next.id}:engineLock`, before: previous.engineLock ?? null, after: next.engineLock ?? null });
+    }
     if (differs(previous.config, next.config)) rows.push({ row: next.id, before: previous.config, after: next.config });
     for (const key of Object.keys(next.variants ?? {}) as RoleVariantId[]) {
       if (differs(previous.variants?.[key], next.variants?.[key])) {

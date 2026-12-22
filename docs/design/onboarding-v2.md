@@ -504,8 +504,11 @@ in, and writes the adjustment when the person presses Continue.
    rule after a builder row reached Gemini unasked). The confirmation names the
    rows and Gemini, and the server refuses the write without it.
 3. A row locked to an engine that is missing stays where it is and says what
-   it needs. The visual critic is locked to Claude
-   (`src/lib/roles/locks.ts`); the orchestrator runs on Claude or Codex only.
+   it needs. Every role ships unlocked. The visual critic defaults to Claude
+   and stays read-only across engines. Set `overrides[roleId].engineLock` through
+   `role_presets` or `PUT /api/roles` to restrict a role to `claude`, `codex` or
+   `antigravity`. The base and all variants must use that engine after the write.
+   Send `null` to unlock. The orchestrator runs on Claude or Codex only.
 
 What that gives:
 
@@ -513,7 +516,7 @@ What that gives:
 |---|---|
 | Claude and Codex (with or without Antigravity) | every row on its shipped runtime |
 | Claude only | the 10 Codex rows move to their Claude equivalents |
-| Codex only | 8 Claude rows move to Codex; the visual critic stays on Claude and reads "needs Claude" |
+| Codex only | all Claude rows move to Codex, including the visual critic |
 | Antigravity only | nothing moves; every row whose engine is out stays and says what it needs |
 | Nothing | the shipped table, with one sentence saying nothing is signed in |
 
@@ -1441,7 +1444,7 @@ step to the list and touches none of the files that pull request rewrites.
     reads the same when it is opened again. "changed", with Reset, for a row
     that differs from what the accounts give it; Reset gives the row back to
     the rule. "needs Claude" for a row whose engine has no signed-in account:
-    the visual critic without Claude, the orchestrator with Antigravity
+    a role explicitly locked to Claude without Claude, the orchestrator with Antigravity
     alone, and a row a person points at a signed-out engine. A group's line
     counts its rows, the ones moved and the ones that wait, and the first
     paragraph names the roles that wait. A pick the person made stays theirs
