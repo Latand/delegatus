@@ -34,15 +34,7 @@
  *   &alarmSeat=           with `alarm=`: `project` or `legatus` keeps the alarm on
  *                         that one seat (default: both)
  *   &alarmCount=N         with `alarm=`: N messages wait or lack a confirmation
- *                         (default 2 waiting, 3 unconfirmed). The review answers
- *                         at most three of them, the rest as no longer kept.
- *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
- *                         are still kept and only beyond the list's bound
- *                         (default 0: all of them are no longer kept)
- *   &alarmDelivery=1      with `alarm=recovered`: the review lists five rows whose
- *                         operator messages carry their delivery evidence
- *                         (accepted, unknown, confirmed, lost) beside an agent's
- *                         row, and counts the two still unconfirmed
+ *                         (default 2 waiting, 3 unconfirmed)
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -922,8 +914,6 @@ const serverFetch = window.fetch.bind(window);
 const ALARM = params.get("alarm");
 const ALARM_SEAT = params.get("alarmSeat");
 const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
-const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
-const ALARM_DELIVERY = params.get("alarmDelivery") === "1";
 const fixtureWrites: Array<{ method: string; path: string }> = [];
 (window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
 /* The standing recovery alarm the seat read carries, as the server builds it. */
@@ -939,42 +929,6 @@ function recoveryAlarmFor(project: string, conversationId: string, seatEpoch: nu
     unconfirmed: ALARM === "recovered" ? ALARM_COUNT ?? 3 : null, waiting: ALARM === "recovered" ? null : ALARM_COUNT ?? 2,
     nextAttemptAt: ALARM === "failed" ? new Date((now + 4 * MIN) * 1_000).toISOString() : null,
   };
-}
-/* The review behind `recovered`: the messages its count is kept from, with
-   fixed operation ids, so a frame can show the very rows the count names. */
-const UNCONFIRMED_SAMPLES = [
-  { ago: 31 * MIN, sender: { kind: "operator" }, settled: true, images: 0, uk: "Перевір, чи нічний деплой пройшов без відкату.", en: "Check that the night deploy went through without a rollback." },
-  { ago: 24 * MIN, sender: { kind: "agent", role: "reviewer", project: "delegatus" }, settled: true, images: 1, uk: "Рев’ю PR готове: дві правки в тестах, знімок екрана додано.", en: "The PR review is ready: two test fixes, a screenshot attached." },
-  { ago: 15 * MIN, sender: { kind: "operator" }, settled: false, images: 0, uk: "Постав shop-web на паузу до ранку.", en: "Pause shop-web until the morning." },
-];
-function unconfirmedFor(project: string) {
-  const path = seats[project];
-  const alarm = path ? recoveryAlarmFor(project, idOf(path), LEGATUS_ROTATED && project === LEGATUS_KEY ? 2 : 1) : null;
-  if (!alarm || alarm.kind !== "unconfirmed-messages") return null;
-  const total = alarm.unconfirmed ?? 0;
-  const tag = project === LEGATUS_KEY ? "legatus" : NAMES[project] ?? "seat";
-  const rows = UNCONFIRMED_SAMPLES.slice(0, Math.min(total, UNCONFIRMED_SAMPLES.length)).map((sample, index) => ({
-    operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
-    text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
-  }));
-  if (ALARM_DELIVERY) {
-    /* One operator row per delivery state the server reports, oldest first, around an agent's row. */
-    const states = [
-      { ago: 41 * MIN, delivery: { state: "accepted", wait: "awaiting-turn" }, uk: "Додай у звіт посилання на PR.", en: "Add the PR link to the report." },
-      { ago: 24 * MIN, sender: UNCONFIRMED_SAMPLES[1]!.sender, images: 1, uk: UNCONFIRMED_SAMPLES[1]!.uk, en: UNCONFIRMED_SAMPLES[1]!.en },
-      { ago: 19 * MIN, delivery: { state: "unknown" }, uk: UNCONFIRMED_SAMPLES[0]!.uk, en: UNCONFIRMED_SAMPLES[0]!.en },
-      { ago: 15 * MIN, delivery: { state: "confirmed", proof: "codex-queue" }, uk: UNCONFIRMED_SAMPLES[2]!.uk, en: UNCONFIRMED_SAMPLES[2]!.en },
-      { ago: 9 * MIN, delivery: { state: "lost", proof: "rejected" }, uk: "Запусти рев’ю ще раз.", en: "Run the review again." },
-    ];
-    const listed = states.map((sample, index) => ({
-      operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender ?? { kind: "operator" },
-      text: say(sample.uk, sample.en), images: sample.images ?? 0, settled: true, ...(sample.delivery ? { delivery: sample.delivery } : {}),
-    }));
-    return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total: listed.length, rows: listed, notListed: 0, notKept: 0,
-      unconfirmedListed: listed.filter(row => !row.delivery || row.delivery.state === "unknown").length };
-  }
-  const notListed = Math.min(ALARM_BEYOND, total - rows.length);
-  return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
 }
 /* ── ?autonomy=on|off|unread (the «How far Legatus decides alone» block) ──
    Synthetic forms only: the log's rows are generated from a fixed list, newest
@@ -1077,11 +1031,6 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       recoveryAlarm: recoveryAlarmFor(project, idOf(path), rotated ? 2 : 1),
       ...(rotated ? { currentTask: null, previous: [{ conversationId: LEGATUS_BEFORE, path: null, title: null, engine: "codex", heldFrom: iso(3 * 86_400), heldTo: iso(86_000), taskId: null, hasNotes: false }] } : {}),
     });
-  }
-  if (url.pathname === "/api/orchestrator/seat/unconfirmed" && method === "GET") {
-    if (LEGATUS_STATE === "member") return json({ error: "only the owner reviews a seat's messages" }, 403);
-    const review = unconfirmedFor(url.searchParams.get("project") ?? D);
-    return review ? json(review) : json({ error: "no unconfirmed messages are recorded for this seat" }, 404);
   }
   /* Legatus's own seat as the status read answers it: what its settings name. */
   if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {

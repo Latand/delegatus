@@ -9,7 +9,6 @@ import { chromium, type Locator, type Browser, type BrowserContext, type Connect
 import postcss from "postcss";
 import sharp from "sharp";
 
-import { operatorMessageCopy, reviewCopy } from "@/components/conversation/operatorMessageCopy";
 import { translate } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
@@ -5740,21 +5739,14 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
  * Then its action is clicked and the RESULT is read where the operator would
  * see it: Replace must leave the rotate draft drawn, on screen and not covered
  * (a draft present in the page but hidden by a folded seat fails), on the seat
- * the alarm names; Review must list exactly the fixture's unconfirmed messages
- * by their operation ids, whole on the screen. Nothing may be written (no
- * rotate, send or designation request). The clock is fixed at 2026-12-05
- * 10:00 UTC. A second set renders the Ukrainian counts 1 and 5 (`alarmCount=`),
- * the plural forms the default fixture's 2 and 3 never reach. A third renders,
- * in both languages, the review's rest past its three rows: none of it kept,
- * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
- * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
+ * the alarm names. Nothing may be written (no rotate, send or designation
+ * request). The clock is fixed at 2026-12-05 10:00 UTC. `alarm=recovered`, a
+ * seat that responds with messages left unconfirmed, must draw no panel on any
+ * of the surfaces. A second set renders the Ukrainian counts 1 and 5
+ * (`alarmCount=`), the plural forms the default fixture's 2 never reaches. A
+ * third opens Legatus's screen with an incident open (`legatus=incident`)
  * while its recovery is lost: the incident section stays drawn and the seat's
  * word says «unresponsive», never the incident's word above the alarm.
- * A fifth (`alarmDelivery=1`) opens the review whose operator rows carry their
- * delivery evidence (accepted, unknown, confirmed, lost) beside an agent's row,
- * at 390 px on the phone and 1280 px on the desktop, both languages and themes:
- * the title counts only the unconfirmed rows, each row names its state and
- * evidence, and every row lies whole and uncut, none over another.
  */
 export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
   only: string[] = []) {
@@ -5762,58 +5754,63 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   const readings: Record<string, unknown> = {};
   const failures: string[] = [];
   const alarms = ["unfinished", "failed", "recovered"] as const;
-  const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
   /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
   const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
-  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean; delivery?: boolean };
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; incident?: boolean };
   const cases: Case[] = [];
   for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
     for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
       cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
-  for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
+  for (const alarm of ["failed"] as const) for (const count of [1, 5])
     cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
-  for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
-    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
   for (const lang of ["uk", "en"] as const)
     cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
-  for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
-    const width = phone ? 390 : 1280;
-    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-delivery-${width}-${lang}-${theme}`, alarm: "recovered", seat: "project", width, lang, theme, count: 5, delivery: true });
-  }
-  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident, delivery } of cases) {
+  for (const { name, alarm, seat, width, lang, theme, count, incident } of cases) {
     if (only.length && !only.some((term) => name.includes(term))) continue;
     const alarmSeat = seat === "project" ? "project" : "legatus";
-    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}${delivery ? "&alarmDelivery=1" : ""}`,
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}`,
       { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
     const fail = (what: string) => failures.push(`${name}: ${what}`);
     try {
       const page = opened.page;
+      /* A seat that responds draws no panel, so its frame waits for the surface itself. */
+      const settled = alarm === "recovered";
+      const seen = (surface: string, drawn: string) => page.waitForSelector(settled ? surface : drawn, { timeout: 20_000 });
       if (phone) {
         await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
         if (seat === "legatus") {
           await page.click('[data-mobile2-open="projects"]');
           await page.click("[data-mobile2-legatus]");
-          await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-legatus-screen] [data-mobile2-seat-card]", "[data-legatus-screen] [data-seat-recovery-alarm]");
         } else if (seat === "overview") {
           await page.click('[data-mobile2-open="projects"]');
           await page.click('[data-mobile2-project="__overview__"]');
-          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-mobile2-bar]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        } else if (seat === "board") await seen("[data-mobile2-bar]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        else await seen("[data-mobile2-seat-card]", "[data-mobile2-seat-card] [data-seat-recovery-alarm]");
       } else {
         await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
         const toast = page.locator("[data-attention-toast-dismiss]");
         if (await toast.count()) await toast.first().click();
         if (seat === "legatus") {
           await page.click("[data-attention-count]");
-          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-legatus-screen] [data-legatus-seat]", "[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]");
         } else if (seat === "overview") {
           await page.click("[data-rail-overview]");
-          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-rail-overview]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        } else if (seat === "board") await seen("[data-rail-overview]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        else await seen("[data-kanban-seat]", "[data-kanban-seat] [data-seat-recovery-alarm]");
       }
       await page.waitForTimeout(600);
+      if (settled) {
+        /* The messages carry their own state in the conversation and the composer counts them. */
+        await page.screenshot({ path: path.join(out, `${name}.png`) });
+        const panels = await page.evaluate(() => document.querySelectorAll('[data-seat-recovery-alarm], [data-seat-unconfirmed-review]').length);
+        readings[name] = { panels };
+        if (panels) fail(`${panels} panels drawn for a seat that responds`);
+        if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+        continue;
+      }
       const read = () => page.evaluate(() => {
         const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
         const box = alarm.getBoundingClientRect();
@@ -5859,7 +5856,6 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
       if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
       if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
-      const wantsKind = action[alarm];
       const subject = seat === "project" ? "orchestrator" : "legatus";
       if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
       if (reading.role !== "alert") fail(`role ${reading.role}`);
@@ -5876,21 +5872,19 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       if (reading.textCut) fail("a text line is cut by the alarm's frame");
       if (reading.textUnderButton) fail("text runs under the button");
       if (!reading.buttonUncovered) fail("something is drawn over the button");
-      if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
+      if (reading.action?.kind !== "replace") fail(`the action is ${reading.action?.kind}, wanted replace`);
       if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
-      const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
-        : translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+      const expectedLabel = translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
       if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
       /* The status word beside a lost seat says so; a working or finished word there contradicts the alarm. */
       const unresponsive = translate(lang, "orchPanel.badgeUnresponsive");
-      if (alarm !== "recovered" && reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
+      if (reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
       if (count) {
-        const want = alarm === "recovered" ? translate(lang, "seatAlarm.unconfirmed", { count }) : translate(lang, "seatAlarm.queue", { count });
+        const want = translate(lang, "seatAlarm.queue", { count });
         if (!reading.lines.includes(want)) fail(`the count ${count} does not read «${want}»: ${JSON.stringify(reading.lines)}`);
       }
       // The click: open the existing flow and send nothing.
       await page.click("[data-seat-recovery-action]");
-      if (wantsKind === "review") await page.waitForSelector('[data-seat-unconfirmed-review="read"], [data-seat-unconfirmed-review="failed"]', { timeout: 10_000 }).catch(() => undefined);
       await page.waitForTimeout(900);
       const after = await page.evaluate(() => {
         const visible = (element: Element | null) => {
@@ -5906,7 +5900,6 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         };
         const confirm = document.querySelector("[data-orchestrator-confirm]");
         const form = confirm?.closest("form") ?? null;
-        const rows = [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
         return {
           draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
           /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
@@ -5914,103 +5907,17 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
             ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
           draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
-          review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
-          rows: rows.map((row) => {
-            const acknowledge = row.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]");
-            return { id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row),
-              acknowledge: acknowledge && { label: acknowledge.textContent?.trim(), height: acknowledge.getBoundingClientRect().height, shown: visible(acknowledge)?.shown } };
-          }),
-          notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
-          notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
-          notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
-          notKeptText: document.querySelector("[data-seat-unconfirmed-not-kept]")?.textContent ?? null,
           writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
         };
       });
       await page.screenshot({ path: path.join(out, `${name}-after.png`) });
-      if (wantsKind === "replace") {
-        if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
-        else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
-        if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
-        if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
-      } else {
-        const tag = seat === "project" ? "delegatus" : "legatus";
-        const total = count ?? 3;
-        const want = Array.from({ length: delivery ? 5 : Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
-        if (after.review !== "read") fail(`the review did not read: ${after.review}`);
-        if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
-        const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
-        if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
-        const label = translate(lang, "seatAlarm.list.acknowledge");
-        for (const row of after.rows) {
-          if (!row.acknowledge?.shown || row.acknowledge.label !== label || (phone && row.acknowledge.height < 44))
-            fail(`the acknowledgement for ${row.id} is missing, mistranslated or below the touch target`);
-        }
-        /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
-        const notListed = delivery ? 0 : Math.min(beyond ?? 0, Math.max(0, total - 3));
-        const notKept = delivery ? 0 : Math.max(0, total - 3) - notListed;
-        const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
-        const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
-        if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
-        if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
-        for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
-          if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
-        if (delivery) {
-          /* Each row brought into view in turn: its whole box on the screen, nothing over it, its text inside its frame. */
-          const deliveryRows: Array<{ id: string | null; meta: string; whole: boolean; uncovered: boolean; cut: boolean; box: { top: number; bottom: number } }> = [];
-          for (const id of want) {
-            await page.evaluate((rowId) => document.querySelector(`[data-seat-unconfirmed-row="${rowId}"]`)?.scrollIntoView({ block: "center" }), id);
-            await page.waitForTimeout(120);
-            await page.screenshot({ path: path.join(out, `${name}-row-${want.indexOf(id) + 1}.png`) });
-            deliveryRows.push(await page.evaluate((rowId) => {
-              const row = document.querySelector<HTMLElement>(`[data-seat-unconfirmed-row="${rowId}"]`)!;
-              const box = row.getBoundingClientRect();
-              const ranges: DOMRect[] = [];
-              const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                if (!node.textContent?.trim()) continue;
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                ranges.push(...range.getClientRects());
-              }
-              const hit = document.elementFromPoint(box.left + box.width / 2, box.top + Math.min(box.height / 2, 12));
-              return { id: rowId, meta: row.querySelector(".text-label")?.textContent ?? "",
-                whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
-                uncovered: !!hit && (hit === row || row.contains(hit)),
-                cut: ranges.some((r) => r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5),
-                box: { top: Math.round(box.top + scrollY), bottom: Math.round(box.bottom + scrollY) } };
-            }, id));
-          }
-          const review = await page.evaluate(() => {
-            const title = document.querySelector<HTMLElement>("[data-seat-unconfirmed-review] > strong");
-            title?.scrollIntoView({ block: "center" });
-            const box = title?.getBoundingClientRect();
-            return { title: title?.textContent ?? null, whole: !!box && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
-              rows: [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")].map((row) => {
-                const box = row.getBoundingClientRect();
-                return { top: box.top, bottom: box.bottom };
-              }) };
-          });
-          const wantTitle = reviewCopy(lang, 2);
-          if (review.title !== wantTitle) fail(`the review title reads «${review.title}», wanted «${wantTitle}»`);
-          if (!review.whole) fail("the review title is not whole on the screen");
-          for (let index = 1; index < review.rows.length; index++)
-            if (review.rows[index]!.top < review.rows[index - 1]!.bottom - 0.5) fail(`row ${index + 1} overlaps row ${index}`);
-          const states = [{ state: "accepted", wait: "awaiting-turn" }, null, { state: "unknown" },
-            { state: "confirmed", proof: "codex-queue" }, { state: "lost", proof: "rejected" }] as const;
-          deliveryRows.forEach((row, index) => {
-            const state = states[index];
-            const label = state ? Object.values(operatorMessageCopy(lang, state as Parameters<typeof operatorMessageCopy>[1])).filter(Boolean).join(" · ")
-              : translate(lang, "seatAlarm.list.ended");
-            if (!row.meta.endsWith(` · ${label}`)) fail(`row ${row.id} reads «${row.meta}», wanted it to end with «${label}»`);
-            if (!row.whole || !row.uncovered || row.cut) fail(`row ${row.id} is not whole, is covered or has cut text ${JSON.stringify(row)}`);
-          });
-          readings[`${name}-delivery`] = { title: review.title, rows: deliveryRows };
-        }
-      }
+      if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
+      else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
+      if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+      if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
       const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
-      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: "replace", ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
     } catch (error) {
       fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
