@@ -29,6 +29,20 @@ export function continuationPublicationUnsettled(pipeline: Pipeline): boolean {
   return (operation?.state === "pending" || operation?.state === "running") && continuationAttempt(pipeline, operation.sha) !== null;
 }
 
+/** A takeover ends the old lane's right to publish, so a head still waiting
+    for its push would never settle and would hold the lane's retry and answer
+    forever. Nothing has run yet: the reservation closes as superseded and the
+    lane shows its own stop again. A running push keeps its fence. Answers the
+    journal entry, or null when no such reservation exists. */
+export function retireContinuationPublication(pipeline: Pipeline, cause: string): string | null {
+  const operation = pipeline.delivery?.operation;
+  if (operation?.state !== "pending" || !pipeline.runs.some((run) => run.attempts.some((attempt) => attempt.headContinuation?.sha === operation.sha))) return null;
+  const result = { ok: false as const, error: cause, outcome: "superseded" as const };
+  pipeline.delivery!.operation = { ...operation, state: "settled", result };
+  settleContinuationDetail(pipeline, operation.sha, result);
+  return `publication of the failed stage's head superseded before execution: ${cause}`;
+}
+
 /** Why the stage is parked, read before a publication request replaces the
     lane's detail. A repeated request keeps the reason the first one recorded. */
 export function parkedReasonBeforeContinuation(pipeline: Pipeline, attempt: PipelineStageAttempt): string | null {

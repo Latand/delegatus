@@ -304,6 +304,100 @@ test("an answered decision waits for the publication of the stage's head instead
   } finally { await f.cleanup(); }
 }, 90_000);
 
+const operator = { kind: "operator" } as never;
+
+/** Another lane for the same branch, as creation records it. */
+async function competingLane(name: string, owner = lane()) {
+  const { buildPipeline, createPipelineWithDelivery } = await import("./store");
+  const other = buildPipeline({ id: name, task: "Compare", project: owner.project, repoDir: owner.repoDir, now: owner.createdAt,
+    srcPath: null, srcConversationId: null, stages: structuredClone(owner.stages) } as never);
+  other.state = "paused"; other.pausedState = "running";
+  await createPipelineWithDelivery(other, owner.delivery!.target as never);
+  return loadPipelines().find(row => row.id === name)!;
+}
+
+test.each(["retry", "answer", "paused"] as const)("a takeover before the push starts leaves the old lane free to continue (%s)", async route => {
+  const f = await partialCloudBuilder(`continuation-takeover-${route}`);
+  try {
+    const { h } = f, id = lane().id, head = await f.head();
+    const mine = () => loadPipelines().find(row => row.id === id)!;
+    if (route === "answer") {
+      const record = lane(), parked = record.runs[0]!.attempts.at(-1)!;
+      parked.state = "needs_decision"; parked.verdict = { status: "needs_decision", findings: [failReason] };
+      savePipelines([record]);
+    }
+    expect((await rawPatchPipeline(id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    expect((await rawPatchPipeline(id, { action: "retry-stage" }, h.ports, operator)).status).toBe(409);
+    if (route === "paused") expect((await rawPatchPipeline(id, { action: "pause", reason: "hold" }, h.ports, operator)).error).toBeUndefined();
+    const { takeoverPipelineDelivery } = await import("./store");
+    expect((await competingLane("continuation-taker")).delivery!.disposition).toBe("comparison");
+    expect((await takeoverPipelineDelivery("continuation-taker", id, mine().delivery!.epoch, "take the branch", null)).error).toBeUndefined();
+    await f.settle(h);
+    const released = mine();
+    if (route === "paused") expect((await rawPatchPipeline(id, { action: "resume" }, h.ports, operator)).error).toBeUndefined();
+    expect((await rawPatchPipeline(id, { action: "publish", acceptedSha: head }, h.ports, operator)).status).toBe(409);
+    expect((await rawPatchPipeline(id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports, operator)).error).toBeUndefined();
+    const next = route === "answer"
+      ? await rawPatchPipeline(id, { action: "resolve-decision", clientRequestId: "answer-after-takeover", answer: "Continue.",
+        expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(mine()) }, h.ports, operator)
+      : await rawPatchPipeline(id, { action: "retry-stage" }, h.ports, operator);
+    expect(next.error).toBeUndefined();
+    await f.settle(h);
+    expect(mine().runs[0]!.attempts).toHaveLength(2);
+    expect(mine().lastPassedCommit).toBe(f.base);
+    expect(await f.remoteHead()).toBe(f.base);
+    // The request ended with the takeover, and the lane said so above its own reason.
+    expect(released.delivery).toMatchObject({ active: false, operation: { state: "settled", result: { ok: false, outcome: "superseded" } } });
+    if (route !== "paused") {
+      expect(released.stateDetail).toContain("delivery was taken over by continuation-taker");
+      expect(released.stateDetail).toEndWith(failReason);
+    }
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a lane closed before the push starts publishes nothing and frees its branch", async () => {
+  const f = await partialCloudBuilder("continuation-close");
+  try {
+    const { h } = f, id = lane().id, head = await f.head();
+    const mine = () => loadPipelines().find(row => row.id === id)!;
+    expect((await rawPatchPipeline(id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    expect((await rawPatchPipeline(id, { action: "close" }, h.ports, operator)).error).toBeUndefined();
+    await f.settle(h);
+    expect(mine()).toMatchObject({ state: "closed", lastPassedCommit: f.base, delivery: { active: false } });
+    expect(await f.remoteHead()).toBe(f.base);
+    // Closing is final, so no retry can wait on the publication.
+    const retry = await rawPatchPipeline(id, { action: "retry-stage" }, h.ports, operator);
+    expect(retry.error).toBeDefined();
+    expect(retry.error).not.toContain("still being published");
+    expect((await competingLane("continuation-after-close", mine())).delivery).toMatchObject({ disposition: "owner", active: true });
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a restart mid-publication settles the request of a local-only lane too", async () => {
+  const f = await partialCloudBuilder("continuation-internal-restart");
+  try {
+    const { h } = f, head = await f.head();
+    savePipelines([{ ...lane(), publication: "internal" }]);
+    expect((await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    const { publishPipelineBranch } = await import("./git");
+    await publishPipelineBranch(lane(), async (command, args, cwd, env, options) => {
+      if (args[0] === "push") throw new Error("publisher interrupted");
+      return h.ports.exec(command, args, cwd, env, options);
+    }, { acceptedSha: head });
+    const record = lane(), executor = record.delivery!.operation!.executor!;
+    expect(record.delivery!.operation!.state).toBe("running");
+    delete executor.finished; delete executor.result; executor.pid = 999_999;
+    savePipelines([record]);
+    expect((await rawPatchPipeline(lane().id, { action: "retry-stage" }, h.ports, operator)).status).toBe(409);
+    await f.settle(h);
+    expect(lane().delivery!.operation!.state).toBe("settled");
+    expect(lane().stateDetail).toEndWith(failReason);
+    expect((await rawPatchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports, operator)).error).toBeUndefined();
+    expect((await rawPatchPipeline(lane().id, { action: "retry-stage" }, h.ports, operator)).error).toBeUndefined();
+    expect(lane().lastPassedCommit).toBe(f.base);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 test("the lane keeps its own reason after a landed publication, a refused one and a repeat", async () => {
   const f = await partialCloudBuilder("continuation-reason");
   try {

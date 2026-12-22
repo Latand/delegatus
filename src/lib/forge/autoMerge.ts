@@ -688,10 +688,15 @@ function headBeforeLocalOutput(pipeline: Pipeline): string | null {
 
 /** The published head may become ready for review only when the lane accepted
  * it. A parked lane can publish the head of a stage that did not pass, for a
- * Cloud retry to continue; that head never leaves draft. */
+ * Cloud retry to continue; that head never leaves draft unless a later pass
+ * accepts it. A completed lane may hold its last output commit locally, so
+ * there only such a head is refused, not every head behind the accepted one. */
 function publishedHeadAccepted(pipeline: Pipeline): boolean {
   const published = pipeline.publishedCommit;
-  return Boolean(published) && (published === pipeline.lastPassedCommit || published === headBeforeLocalOutput(pipeline));
+  if (!published) return false;
+  if (published === pipeline.lastPassedCommit || published === headBeforeLocalOutput(pipeline)) return true;
+  return pipeline.state === "completed" && (published === reviewedHead(pipeline)
+    || !pipeline.runs.some((run) => run.attempts.some((attempt) => attempt.headContinuation?.sha === published)));
 }
 
 /** A terminal declared-output commit can remain local. The same proof admits
@@ -859,11 +864,12 @@ async function reconcileDraftReadiness(
       const livePr = ports.pullRequestOf(live);
       return livePr?.number === number && livePr.repository === repository ? live : null;
     };
-    const setDraft = (draft: boolean) => ports.write(
+    /** `accepted` is the accepted head the ready decision was made on. */
+    const setDraft = (draft: boolean, accepted?: string) => ports.write(
       ["pr", "ready", String(number), "--repo", repository, ...(draft ? ["--undo"] : [])],
       repository, () => {
         const live = currentOwner();
-        if (!live || (!draft && !publishedHeadAccepted(live))) throw new Error("Lane delivery changed before updating draft readiness");
+        if (!live || (!draft && (live.lastPassedCommit !== accepted || !publishedHeadAccepted(live)))) throw new Error("Lane delivery changed before updating draft readiness");
       },
     );
     try {
@@ -910,7 +916,7 @@ async function reconcileDraftReadiness(
         continue;
       }
 
-      await setDraft(false);
+      await setDraft(false, live.lastPassedCommit);
       const after = await readMergeReadiness(repository, number, ports.run);
       const latest = currentOwner();
       if (!latest) continue;

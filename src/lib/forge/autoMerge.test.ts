@@ -2052,6 +2052,39 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.prs.get(11)?.isDraft).toBe(false);
   });
 
+  test("a completed lane whose last output commit stayed local gets its PR readied", async () => {
+    // The record a privacy rewrite of the PR text leaves: the final read-only
+    // stage committed its report locally and has no completion time.
+    const record = lane("local-output");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.stages[1]!.outputs = ["review.md"];
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_A;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test.each([
+    ["nothing accepted it", null, true],
+    ["a passed review judged it", HEAD_X, false],
+  ] as const)("a completed lane still on a failed attempt's published head: %s", async (_name, reviewed, draft) => {
+    const record = lane("completed-failed-head");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.runs[0]!.attempts[0]!.headContinuation = { sha: HEAD_X, parentSha: HEAD_A, at: iso(T0), by: "operator" };
+    if (reviewed) record.runs[1]!.attempts[0]!.reviewHeadSha = reviewed;
+    // A later stage moved the accepted head, so the parent no longer matches.
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(draft);
+  });
+
   test("a head that stops being accepted before the ready write keeps the PR a draft", async () => {
     const [record] = draftLanes([11]);
     const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record!], prs: [openPr(11, { isDraft: true })] });

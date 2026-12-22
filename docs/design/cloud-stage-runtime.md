@@ -210,8 +210,10 @@ committed work. The supported route is explicit:
    is journaled as not accepted or reviewed.
 3. When the publication has settled, call `retry-stage`. Until then
    `retry-stage` and `resolve-decision` answer 409, because replacing the parked
-   attempt would cancel the push. The new Cloud attempt
-   starts from the published head and records `cloud.continuedFrom`.
+   attempt would cancel the push. Call `override-stage` before `publish` or after
+   the publication has settled: between the two it cancels the push, and the head
+   has to be published again. The new Cloud attempt starts from the published
+   head and records `cloud.continuedFrom`.
 
 The publication changes custody of a head and nothing else. `lastPassedCommit`,
 the attempt's fail verdict and the parked state stay as they were, and the head
@@ -219,7 +221,9 @@ is recorded on that attempt as `headContinuation` (SHA, the accepted head it was
 built on, time, requester kind and the reason the stage was parked). While the
 push runs the lane says so; when it settles, also after a Viewer restart, the
 lane shows its own reason again, and a push that did not land names its cause
-first. Asking again retries it.
+first. Asking again retries it. When another lane takes the branch over before
+the push starts, the request ends there and the old lane can be retried or
+answered; it no longer owns the branch, so it cannot publish.
 
 Nothing downstream treats the published head as accepted. A continued fixer that
 fails again parks again: finding the lane still on the head it started from is

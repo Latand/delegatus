@@ -15703,7 +15703,9 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     // Remote reads must finish before entering the pipeline mutation lease.
     for (const pipeline of await selectControllerPipelines("publication")) {
       const delivery = pipeline.delivery;
-      if (publishesRemoteBranch(pipeline) && delivery?.active && delivery.ownerId === pipeline.id
+      // A local-only lane publishes on request too; after a restart only this
+      // read settles that request and lets its parked stage be retried.
+      if ((publishesRemoteBranch(pipeline) || continuationPublicationUnsettled(pipeline)) && delivery?.active && delivery.ownerId === pipeline.id
         && delivery.operation?.state === "running" && delivery.operation.epoch === delivery.epoch
         && ["running", "needs_decision", "paused", "closed"].includes(pipeline.state)) {
         if (scoped) queueControllerJob(pipeline.id, () => withControllerPipelineScope([pipeline.id], () =>
