@@ -1,4 +1,5 @@
 import { readEvidenceWithin } from "./evidence";
+import { readDeliveryProgress } from "./deliveryProgress";
 import { createHash } from "node:crypto";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -90,6 +91,12 @@ function collection(create: boolean): SqliteStateCollection<SendFailureNotice> |
   return store;
 }
 
+function noticeText(row: Pick<SendFailureNotice, "operationId" | "targetConversationId" | "resend">, state: "failed" | "uncertain", detail: string): string {
+  return [`Message delivery ${state === "uncertain" ? "unconfirmed" : "failed"}: ${row.operationId} → ${row.targetConversationId}.`, detail,
+    row.resend === "safe" ? "The original operation is fenced and will not be resent automatically. A new send is safe."
+      : "Arrival is unconfirmed. Verify the recipient before sending again; a second send could duplicate it."].join("\n");
+}
+
 export function recordSendFailureNotice(registry: AgentRegistry, operationId: string,
   state: "failed" | "uncertain", reason: string | null): void {
   const file = registry.deliverySnapshotForOperation(operationId);
@@ -103,9 +110,7 @@ export function recordSendFailureNotice(registry: AgentRegistry, operationId: st
     || owner.clientMessageId?.startsWith(seatMessageKeys.spawn)) return;
   const resend = state === "failed" && owner.terminalDisposition === "lost" ? "safe" : "verify-first";
   const detail = (reason ?? "delivery could not be confirmed").slice(0, 500);
-  const text = [`Message delivery ${state === "uncertain" ? "unconfirmed" : "failed"}: ${operationId} → ${owner.conversationId}.`, detail,
-    resend === "safe" ? "The original operation is fenced and will not be resent automatically. A new send is safe."
-      : "Arrival is unconfirmed. Verify the recipient before sending again; a second send could duplicate it."].join("\n");
+  const text = noticeText({ operationId, targetConversationId: owner.conversationId, resend }, state, detail);
   collection(true)!.boundedPatch(2, tx => {
     if (tx.get(operationId)) return;
     tx.put({ operationId, senderConversationId: origin.conversationId!, targetConversationId: owner.conversationId,
@@ -151,6 +156,17 @@ export function cancelSendFailureNotice(operationId: string): void {
   const row = store?.get(operationId);
   if (!row || (row.state !== "pending" && row.state !== "failed")) return;
   update(row, { state: "cancelled", settledAt: new Date().toISOString() });
+}
+
+/** Whether this warning no longer stands: already decided elsewhere, or
+    contradicted by the engine's own echo of the message. The echo is read from
+    the delivery's progress record, so one that arrived before a restart, or
+    before the warning was written, still counts. */
+function noticeWithdrawn(operationId: string): boolean {
+  if (readSendFailureNotice(operationId)?.state !== "pending") return true;
+  if (!readDeliveryProgress([operationId]).get(operationId)?.engineEchoAt) return false;
+  cancelSendFailureNotice(operationId);
+  return true;
 }
 
 export function pendingSendFailureNotices(): SendFailureNotice[] {
@@ -326,6 +342,7 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
       }
       return;
     }
+    if (noticeWithdrawn(row.operationId)) return;
     update(row, { attemptedAt: new Date().toISOString() });
     // A deliberate alarm whose original owner retention removed has no
     // receipt left to read; the failed receipt that wrote it stands.
@@ -352,6 +369,18 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
       }
       catch (error) { receiptFailure(row, error, "registry projection"); return; }
       if (latest?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
+      // Back in flight under its own key. No projection at all is retention
+      // during the read, which leaves a deliberate alarm standing.
+      if (latest && latest.state !== "failed") return;
+      /* The sender may have repeated the send under its own key since this row
+         was written, and that attempt can have ended without proof. Once handed
+         over the wording is fixed: a replay carries the same key and text. */
+      if (row.resend === "safe" && latest?.duplicateRisk && !row.recipientConversationId) {
+        const detail = (latest.reason ?? "delivery could not be confirmed").slice(0, 500);
+        const corrected = { ...row, reason: detail, resend: "verify-first" as const };
+        row = { ...corrected, text: noticeText(corrected, "uncertain", detail) };
+        update(row, { reason: row.reason, resend: row.resend, text: row.text });
+      }
     }
     let recipient: ReturnType<SendFailureNoticePorts["recipient"]>;
     try { recipient = ports.recipient(row.recipientConversationId ?? row.senderConversationId); }
@@ -381,6 +410,8 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
       return;
     }
     if (original.kind !== "absent") return;
+    // An echo or a late receipt can have settled the row during the reads above.
+    if (noticeWithdrawn(row.operationId)) return;
     update(row, { recipientConversationId: recipient.conversationId });
     let result: { ok: boolean; status?: number; error?: string };
     try {
