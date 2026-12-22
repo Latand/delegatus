@@ -6775,7 +6775,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatTick.sentence.unknownNoRow": "Фактичний стан невідомий: тікер ще нічого не записав про цей проєкт.",
   "seatTick.sentence.unknownUnreadable": "Фактичний стан невідомий: запис тікера не вдалося прочитати.",
   "seatTick.blocker.unresolved": "нерозв'язане пробудження від {age}",
-  "seatTick.blocker.unconfirmed": "доставку пробудження не підтверджено (спроба {age})",
   "seatTick.blocker.unresolvedDispatch": "нерозв'язане пробудження від {age} (відправлення: {dispatch})",
   "seatTick.blocker.retryGuard": "запобіжник повторів: {reason} ({wakes} пробуджень нічого не змінили)",
   "seatTick.blocker.sourceGap": "джерело недоступне: {source}, від {since} ({gap})",

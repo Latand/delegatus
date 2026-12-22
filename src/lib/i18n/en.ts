@@ -6854,7 +6854,6 @@ export const en = {
   "seatTick.sentence.unknownNoRow": "Actual state unknown: the tick has not recorded this project.",
   "seatTick.sentence.unknownUnreadable": "Actual state unknown: the tick's record could not be read.",
   "seatTick.blocker.unresolved": "unresolved wake since {age}",
-  "seatTick.blocker.unconfirmed": "delivery unconfirmed for the wake attempted {age}",
   "seatTick.blocker.unresolvedDispatch": "unresolved wake since {age} (dispatch {dispatch})",
   "seatTick.blocker.retryGuard": "retry guard: {reason} ({wakes} wakes changed nothing)",
   "seatTick.blocker.sourceGap": "source gap: {source} since {since} ({gap})",
