@@ -3347,6 +3347,8 @@ export const en = {
   "feed.showEarlierHidden": "show earlier (hidden {count})",
   "feed.loadEarlier": "load earlier from the file",
   "feed.startOfConvo": "start of the conversation",
+  "feed.archived": "Archived copy: the original file is gone, so this conversation is read from the search index. Only user and assistant messages are kept.",
+  "feed.archivedOlderOmitted": "The oldest messages are left out to keep this copy small.",
   "feed.finishedTurn": "finished the turn — waiting for a reply",
   "feed.returnedResult": "returned with a result",
   "feed.readFailed": "Couldn't read this conversation: {error}",

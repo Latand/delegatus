@@ -117,7 +117,8 @@ unread. Scanner removal performs no task or scan-state migration or deletion.
 | `mcp-receipts.sqlite` (68 MB) | MCP idempotency receipts | MCP |
 | `runtime-events.sqlite` (305 MB) | runtime journal | runtime host |
 | `handoff-queue.sqlite` | handoff queue | runtime |
-| `transcript-search.sqlite` (1.6 GB) | search index; rebuildable, `synchronous=NORMAL` | Viewer |
+| `transcript-search.sqlite` (1.6 GB) | search index, `synchronous=NORMAL`; rebuildable from the originals still on disk, but the rows of archived originals (`transcript_archive`) exist nowhere else | Viewer |
+| `transcript-analytics.sqlite` | tool calls with bounded commands and outputs, per transcript; never opened by message search; rows of archived originals exist nowhere else | Viewer, `scripts/transcript-backfill.ts` |
 
 ## 3. What the seat's census got right and what it missed
 

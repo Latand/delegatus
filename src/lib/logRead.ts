@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import { MAX_CHUNK, pathAllowed } from "@/lib/scanner/roots";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
+import { archivedTranscriptSnapshot, type ArchivedTranscriptSnapshot } from "@/lib/search/archivedTranscript";
 import type { LogChunk } from "@/lib/types";
 
 const NEWLINE = 0x0a;
@@ -31,6 +32,20 @@ function openCodeChunk(data: Buffer, from: number, to: number): LogChunk {
   const start = boundary(from);
   const end = boundary(to);
   return { offset: end, start, size: data.length, data: data.toString("utf8", start, end) };
+}
+
+function archivedMark(snapshot: ArchivedTranscriptSnapshot): NonNullable<LogChunk["archived"]> {
+  return { archivedAt: snapshot.archivedAtMs, ...(snapshot.truncated ? { truncated: true as const } : {}) };
+}
+
+/** A gone original the index still holds, or null. Never throws: a read the
+    index cannot answer is the same refusal as a missing file. */
+function archivedFor(pathname: string): ArchivedTranscriptSnapshot | null {
+  try {
+    return archivedTranscriptSnapshot(pathname);
+  } catch {
+    return null;
+  }
 }
 
 /* The absolute index of the first newline in [from, to), or null. Reads in
@@ -130,6 +145,13 @@ export async function readHistoryChunk(pathname: string, beforeInput: number, by
   } catch {
     stat = null;
   }
+  if (!stat) {
+    const archived = archivedFor(pathname);
+    if (!archived || (revision !== undefined && archived.revision !== revision)) return null;
+    const end = Math.min(archived.data.length, Number.isFinite(beforeInput) ? Math.max(0, Math.floor(beforeInput)) : 0);
+    const chunk = openCodeChunk(archived.data, Math.max(0, end - bytes), end);
+    return { ...chunk, offset: chunk.start, revision: archived.revision, archived: archivedMark(archived) };
+  }
   if (!pathname || !stat?.isFile() || !allowed(pathname)) return null;
   const size = stat.size;
   const before = Math.min(size, Number.isFinite(beforeInput) ? Math.max(0, beforeInput) : 0);
@@ -178,6 +200,20 @@ export async function readTailChunk(pathname: string, offsetInput: number, budge
     stat = await fs.stat(pathname);
   } catch {
     stat = null;
+  }
+  if (!stat) {
+    /* The original left disk: serve the conversation the index kept, as a
+       snapshot with its own revision, the way an OpenCode session is served. */
+    const archived = archivedFor(pathname);
+    if (!archived) return null;
+    const size = archived.data.length;
+    const reset = revision !== archived.revision && (offsetInput > 0 || revision !== undefined);
+    const resumed = !reset && Number.isSafeInteger(offsetInput) && offsetInput > 0 && offsetInput <= size;
+    /* A first read opens on the newest messages, as a live file does; the
+       history route serves the older ones. */
+    const start = resumed ? offsetInput : Math.max(0, size - MAX_CHUNK);
+    const end = Math.min(size, start + Math.min(MAX_CHUNK, Math.max(0, budget)));
+    return { ...openCodeChunk(archived.data, start, end), revision: archived.revision, archived: archivedMark(archived), ...(reset ? { reset: true } : {}) };
   }
   if (!pathname || !stat?.isFile() || !allowed(pathname)) return null;
   const size = stat.size;

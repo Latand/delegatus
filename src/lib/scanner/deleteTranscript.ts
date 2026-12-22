@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { requestTranscriptIndexPurge } from "../search/transcriptSearch";
 import { directoryContainsOpenCodeSource } from "./opencodeNative";
 import { claudeProjectRootFor, scanRootEntries } from "./roots";
 
@@ -35,6 +36,19 @@ async function removeCompanionAndPrune(target: string, dir: string | null): Prom
   await pruneEmptyDirs(target);
 }
 
+/** A deliberate delete also leaves the search index and the tool-call
+    analytics store; an original that merely left disk is kept there as
+    archived. The request is applied by the next indexing pass. Recording it
+    can fail without undoing the delete: the conversation then stays
+    searchable as an archived copy, which loses nothing. */
+async function purgeFromIndexes(targets: readonly string[]): Promise<void> {
+  try {
+    await requestTranscriptIndexPurge(targets);
+  } catch (error) {
+    console.error(`[transcript search] could not record a purge request: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 export async function removeTranscriptFromDisk(target: string): Promise<void> {
   const dir = companionDir(target);
   try {
@@ -42,6 +56,7 @@ export async function removeTranscriptFromDisk(target: string): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  await purgeFromIndexes([target]);
   await removeCompanionAndPrune(target, dir);
 }
 
@@ -81,5 +96,6 @@ export async function removeProjectTranscriptsFromDisk(
       try { await operations.rename(item.staged, item.target); } catch (restoreError) { cleanupErrors.push(restoreError); }
     }
   }
+  await purgeFromIndexes(staged.map((item) => item.target));
   if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "project deletion cleanup failed");
 }
