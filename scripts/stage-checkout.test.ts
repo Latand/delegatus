@@ -1,0 +1,183 @@
+import { afterEach, expect, test } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Database } from "bun:sqlite";
+import { heldCheckoutRepositories, releaseStageCheckouts } from "../src/lib/checkouts/stageCheckouts";
+import { acquireCheckout, LEASE_MS, releaseCheckouts, UNRECORDED_MS } from "./stage-checkout";
+
+const script = path.join(import.meta.dir, "stage-checkout.ts");
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
+function fixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "stage-checkout-"))); roots.push(root);
+  const repo = path.join(root, "repo"); fs.mkdirSync(repo);
+  const git = (cwd: string, ...args: string[]) => {
+    const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=noreply@fixture.invalid", ...args], { cwd, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
+  git(repo, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "/node_modules\n*.cache\n");
+  fs.writeFileSync(path.join(repo, "bun.lock"), "lock one\n");
+  fs.writeFileSync(path.join(repo, "a.txt"), "base\n");
+  git(repo, "add", "-A"); git(repo, "commit", "-qm", "base");
+  const base = git(repo, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(repo, "a.txt"), "head\n"); git(repo, "commit", "-qam", "head");
+  fs.mkdirSync(path.join(repo, "node_modules/dep"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "node_modules/dep/index.js"), "installed");
+  /** A stage: its own linked worktree and scratch root, as the controller makes them. */
+  const stage = (name: string) => {
+    const scratch = path.join(root, `llv-stage-${name}`), cwd = path.join(root, `lane-${name}`);
+    fs.mkdirSync(path.join(scratch, "tmp"), { recursive: true });
+    git(repo, "worktree", "add", "-q", "--detach", cwd, "HEAD");
+    fs.symlinkSync(path.join(repo, "node_modules"), path.join(cwd, "node_modules"));
+    return { scratch, cwd, env: { ...process.env, LLV_ATTEMPT_TIMING_ROOT: undefined, TMPDIR: path.join(scratch, "tmp") } as unknown as NodeJS.ProcessEnv };
+  };
+  const container = path.join(repo, ".git/delegatus-checkouts");
+  return { root, repo, base, git, stage, container,
+    lent: () => fs.readdirSync(container).filter(name => !name.startsWith("leases.sqlite")).sort(),
+    registered: () => git(repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith(`worktree ${container}`)).length };
+}
+
+test("two stages share one clean checkout, and the last release removes it but not the linked dependencies", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const first = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  expect(acquireCheckout({ cwd: two.cwd, commit: f.base.slice(0, 10), env: two.env }).path).toBe(first);
+  expect(acquireCheckout({ cwd: one.cwd, commit: "HEAD~1", env: one.env }).path).toBe(first);
+  expect(fs.readFileSync(path.join(first, "a.txt"), "utf8")).toBe("base\n");
+  expect(fs.readFileSync(path.join(first, "node_modules/dep/index.js"), "utf8")).toBe("installed");
+  // Locked for as long as it is lent, which is what keeps a worktree sweep away.
+  expect(f.git(f.repo, "worktree", "list", "--porcelain")).toContain("locked lent by stage-checkout");
+  expect(f.git(f.repo, "status", "--porcelain")).toBe("");
+  releaseCheckouts({ cwd: one.cwd, env: one.env });
+  expect(f.lent()).toHaveLength(1);
+  releaseCheckouts({ cwd: two.cwd, path: first, env: two.env });
+  expect(f.lent()).toEqual([]);
+  expect(f.registered()).toBe(0);
+  expect(fs.readFileSync(path.join(f.repo, "node_modules/dep/index.js"), "utf8")).toBe("installed");
+});
+
+test("a private checkout is never shared and goes with its edits; an unknown commit lends nothing", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const mine = acquireCheckout({ cwd: one.cwd, commit: f.base, edit: true, env: one.env }).path;
+  const theirs = acquireCheckout({ cwd: two.cwd, commit: f.base, edit: true, env: two.env }).path;
+  expect(mine).not.toBe(theirs);
+  fs.writeFileSync(path.join(mine, "a.txt"), "edited\n");
+  releaseCheckouts({ cwd: one.cwd, env: one.env });
+  expect(fs.existsSync(mine)).toBe(false);
+  expect(fs.existsSync(theirs)).toBe(true);
+  expect(() => acquireCheckout({ cwd: one.cwd, commit: "f".repeat(40), env: one.env })).toThrow();
+  expect(f.lent()).toHaveLength(1);
+});
+
+test("a written-in shared checkout is put back for its only holder and never handed to a second one", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const first = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  const dirty = () => { fs.writeFileSync(path.join(first, "a.txt"), "spoiled\n"); fs.writeFileSync(path.join(first, "left.txt"), ""); };
+  dirty();
+  const other = acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env }).path;
+  expect(other).not.toBe(first);
+  // The holder's files are left alone while it works.
+  expect(fs.readFileSync(path.join(first, "a.txt"), "utf8")).toBe("spoiled\n");
+  releaseCheckouts({ cwd: two.cwd, env: two.env });
+  expect(acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path).toBe(first);
+  expect(f.git(first, "status", "--porcelain")).toBe("");
+  expect(f.lent()).toHaveLength(1);
+});
+
+test("dependencies are linked only when the lockfiles agree", () => {
+  const f = fixture(), one = f.stage("aaaaaa");
+  fs.writeFileSync(path.join(one.cwd, "bun.lock"), "lock two\n");
+  const lent = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env });
+  expect(lent.note).toContain("lockfile differs");
+  expect(fs.existsSync(path.join(lent.path, "node_modules"))).toBe(false);
+});
+
+test("concurrent requests from separate processes get one checkout while other worktrees are being added", async () => {
+  const f = fixture(), stages = ["aaaaaa", "bbbbbb", "cccccc", "dddddd"].map(f.stage);
+  const run = (command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) => new Promise<{ code: number | null; out: string; err: string }>(resolve => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    child.stdout.on("data", chunk => out += chunk); child.stderr.on("data", chunk => err += chunk);
+    child.once("close", code => resolve({ code, out, err }));
+  });
+  const results = await Promise.all([
+    ...stages.map(stage => run(process.execPath, [script, f.base], stage.cwd, stage.env)),
+    ...[1, 2, 3].map(n => run("git", ["worktree", "add", "-q", "--detach", path.join(f.root, `plain-${n}`), "HEAD"], f.repo, process.env)),
+  ]);
+  for (const result of results) expect(result.code, result.err).toBe(0);
+  expect(new Set(results.slice(0, 4).map(result => result.out.trim())).size).toBe(1);
+  expect(f.lent()).toHaveLength(1);
+  await Promise.all(stages.map(stage => run(process.execPath, [script, "--release"], stage.cwd, stage.env)));
+  expect(f.lent()).toEqual([]);
+}, 60_000);
+
+test("a holder killed while its checkout is being made blocks nobody, and its remains are removed", async () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const bin = path.join(f.root, "bin"), reached = path.join(f.root, "reached"), hold = path.join(f.root, "hold"); fs.mkdirSync(bin); fs.writeFileSync(hold, "");
+  // Git's own binary: a wrapper found on PATH could come back to this one.
+  const native = path.join(f.git(f.repo, "--exec-path"), "git");
+  // The registry's write lock is held while this Git call stands still.
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/bash\n${JSON.stringify(native)} "$@" || exit\ncase " $* " in *" worktree add "*) touch ${JSON.stringify(reached)}; while [ -e ${JSON.stringify(hold)} ]; do sleep 0.05; done;; esac\n`, { mode: 0o755 });
+  const child = spawn(process.execPath, [script, f.base], { cwd: one.cwd, env: { ...one.env, PATH: `${bin}:${process.env.PATH}` }, stdio: "ignore" });
+  const until = performance.now() + 20_000;
+  while (!fs.existsSync(reached) && performance.now() < until) await Bun.sleep(10);
+  expect(fs.existsSync(reached)).toBe(true);
+  // The Git child outlives the killed command, as it does in a real kill.
+  const gone = new Promise(resolve => child.once("exit", resolve));
+  child.kill("SIGKILL"); await gone;
+  const left = f.lent();
+  expect(left).toHaveLength(1);
+  // The kill left no record, but the stage's marker still names the repository.
+  expect(heldCheckoutRepositories(one.scratch)).toEqual([path.join(f.repo, ".git")]);
+  const next = acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env }).path;
+  expect(path.basename(next)).not.toBe(left[0]);
+  fs.rmSync(hold);
+  const now = fs.statSync(path.join(f.container, left[0]!)).mtimeMs + UNRECORDED_MS;
+  expect(acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env, now }).path).toBe(next);
+  expect(f.lent()).toEqual([path.basename(next)]);
+  expect(f.registered()).toBe(1);
+}, 60_000);
+
+test("a lease ends with its holder's scratch root or its age, and a clean checkout it leaves is reused", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const start = Date.now();
+  const first = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env, now: start }).path;
+  fs.rmSync(one.scratch, { recursive: true });
+  expect(acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env, now: start }).path).toBe(first);
+  const leases = () => { const db = new Database(path.join(f.container, "leases.sqlite"), { readonly: true }); try { return db.query("SELECT holder FROM leases").all(); } finally { db.close(); } };
+  expect(leases()).toEqual([{ holder: two.scratch }]);
+  // Any later request drops an aged lease and what it held.
+  const third = f.stage("cccccc");
+  const other = acquireCheckout({ cwd: third.cwd, commit: "HEAD", env: third.env, now: start + LEASE_MS }).path;
+  expect(f.lent()).toEqual([path.basename(other)]);
+});
+
+test("a checkout whose directory or registration vanished is replaced", () => {
+  const f = fixture(), one = f.stage("aaaaaa");
+  const first = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  fs.rmSync(first, { recursive: true });
+  const second = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  expect(second).not.toBe(first);
+  releaseCheckouts({ cwd: one.cwd, env: one.env });
+  expect([f.lent(), f.registered()]).toEqual([[], 0]);
+});
+
+test("the controller's release frees everything a stage held, outside the serving loop", async () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const shared = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  acquireCheckout({ cwd: one.cwd, commit: f.base, edit: true, env: one.env });
+  acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env });
+  let ended: Promise<number | null> | undefined;
+  const launch = ((...args: Parameters<typeof spawn>) => { const child = spawn(...args); ended = new Promise(resolve => child.once("exit", resolve)); return child; }) as typeof spawn;
+  expect(releaseStageCheckouts(one.scratch, () => script, launch)).toBe(true);
+  // The scratch root may be removed while the release is still running.
+  fs.rmSync(one.scratch, { recursive: true });
+  expect(await ended).toBe(0);
+  expect(f.lent()).toEqual([path.basename(shared)]);
+  // A stage that borrowed nothing starts no process.
+  expect(releaseStageCheckouts(f.stage("cccccc").scratch, () => { throw new Error("not needed"); })).toBe(false);
+}, 30_000);

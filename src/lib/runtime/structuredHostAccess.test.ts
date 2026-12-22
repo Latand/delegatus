@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,8 @@ import {
   launchProfileCodexSandbox,
   launchProfileEngineReadOnly,
 } from "@/lib/accounts/migration/contracts";
+import { procBackend } from "@/lib/proc";
+import { descendantPids } from "@/lib/proc/memory";
 import { reconcileMigrationInventory } from "@/lib/accounts/migration/coordinator";
 import { AgentRegistry } from "@/lib/agent/registry";
 import type { FileEntry } from "@/lib/types";
@@ -256,3 +259,27 @@ test("inventory preserves both access axes from a pending structured launch rece
   }
 });
 
+
+test("a stage's end gives back the checkouts it borrowed, whether its scratch is kept or removed", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "host-checkouts-")));
+  try {
+    const repo = path.join(root, "repo"); fs.mkdirSync(repo);
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=noreply@fixture.invalid", ...args], { cwd: repo, encoding: "utf8" });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "base");
+    const lent = () => fs.readdirSync(path.join(repo, ".git/delegatus-checkouts")).filter(name => !name.startsWith("leases.sqlite"));
+    const access = materializeStructuredHostAccess({ readOnly: false, sandbox: "full" },
+      { NODE_ENV: "test", HOME: root, PATH: process.env.PATH, TMPDIR: root }, "capability", path.join(root, "scratch"));
+    const borrowed = spawnSync(process.execPath, [path.resolve(import.meta.dir, "../../../scripts/stage-checkout.ts"), "HEAD"],
+      { cwd: repo, env: { ...process.env, LLV_ATTEMPT_TIMING_ROOT: access.env.LLV_ATTEMPT_TIMING_ROOT, TMPDIR: access.env.TMPDIR }, encoding: "utf8" });
+    expect(borrowed.status, borrowed.stderr).toBe(0);
+    expect(lent()).toEqual([path.basename(borrowed.stdout.trim())]);
+    const children = () => descendantPids(process.pid, procBackend.ppidMap()).length, before = children();
+    access.cleanup();
+    const until = performance.now() + 20_000;
+    while ((lent().length || children() > before) && performance.now() < until) await Bun.sleep(20);
+    expect(lent()).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);

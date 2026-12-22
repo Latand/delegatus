@@ -2,7 +2,7 @@ import { withoutUnsupportedApiCredentials } from "../src/lib/environmentIsolatio
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { domainToASCII } from "node:url";
 import { inflateSync } from "node:zlib";
@@ -2522,15 +2522,35 @@ export function inspectPaths(
   return findings;
 }
 
+/** Repository paths of the generators a manifest names for one asset. Anything
+ * unreadable or outside the repository names none; provenance refuses it. */
+function namedGenerators(manifest: string, directory: string, asset: string): string[] {
+  try {
+    if (!lstatSync(manifest).isFile()) return [];
+    const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { assets?: unknown };
+    if (!Array.isArray(parsed.assets)) return [];
+    return parsed.assets.flatMap((entry: ProvenanceAsset | null) => {
+      if (typeof entry !== "object" || entry?.path !== asset || typeof entry.generator !== "string" || isAbsolute(entry.generator)) return [];
+      const name = normalize(join(directory, entry.generator)).split(sep).join("/");
+      return name.startsWith("../") || name === ".." || name === "." ? [] : [name];
+    });
+  } catch { return []; }
+}
+
 function inspectCommitAdditions(repository: string, base: string, requireKnownValues: boolean, notices: string[]): Map<FindingClass, number> {
   const findings = inspectPaths([], false, requireKnownValues, repository, base, notices);
   let scratch: string | undefined, snapshot: string | undefined, snapshotCommit: string | undefined;
+  const written = new Set<string>();
   // Cache detector results, never provenance: a copied blob still needs the
   // manifest and generator at its own path and commit. Kinds can depend on the
   // extension, so an opaque blob renamed to an image cannot inherit a text pass.
   const content = new Map<string, Set<FindingClass>>();
   const snapshotEnv = isolatedCommitGitEnvironment();
-  const snapshotAt = (commit: string): string => {
+  /** The commit's index, with only the files an input's verdict reads written
+   * out: itself, its manifest, the generator that manifest names, and the
+   * whole vendor root for a vendored file. A path the commit lacks stays
+   * missing and is refused exactly as it would be in a full checkout. */
+  const snapshotAt = (commit: string, path: string): string => {
     if (!scratch) {
       scratch = mkdtempSync(join(tmpdir(), "llv-privacy-commits-"));
       snapshot = join(scratch, "tree");
@@ -2544,9 +2564,23 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
       writeFileSync(attributes, "* -filter -ident -working-tree-encoding -text\n");
     }
     if (snapshotCommit !== commit) {
-      commitInputGit(snapshot!, ["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", "checkout", "--quiet", "--force", "--detach", "--no-recurse-submodules", commit], snapshotEnv);
+      for (const file of written) rmSync(join(snapshot!, file), { recursive: true, force: true });
+      written.clear();
+      commitInputGit(snapshot!, ["update-ref", "--no-deref", "HEAD", commit], snapshotEnv);
+      commitInputGit(snapshot!, ["read-tree", "--no-recurse-submodules", commit], snapshotEnv);
       snapshotCommit = commit;
     }
+    const materialize = (...wanted: string[]) => {
+      const names = wanted.filter((name) => name && !written.has(name));
+      if (!names.length) return;
+      const present = commitInputGit(snapshot!, ["ls-files", "-z", "--", ...names], snapshotEnv);
+      if (present.length) commitInputGit(snapshot!, ["checkout-index", "--force", "-z", "--stdin"], snapshotEnv, present);
+      for (const name of names) written.add(name);
+    };
+    const directory = dirname(path) === "." ? "" : `${dirname(path)}/`;
+    const manifest = `${directory}privacy-manifest.json`;
+    materialize(path, manifest, path.startsWith(`${trustedTelegramVendor.relativeRoot}/`) ? trustedTelegramVendor.relativeRoot : "");
+    materialize(...namedGenerators(join(snapshot!, manifest), directory, basename(path)));
     return snapshot!;
   };
   try {
@@ -2560,7 +2594,7 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         for (const hunk of input.hunks) {
           const detected = sensitiveClasses(hunk.text);
           if (detected.size && input.path.startsWith(`${trustedTelegramVendor.relativeRoot}/`)) {
-            const root = snapshotAt(input.commit);
+            const root = snapshotAt(input.commit, input.path);
             for (const finding of trustedVendorExemptions(join(root, input.path), root)) detected.delete(finding);
           }
           for (const finding of detected) {
@@ -2569,7 +2603,7 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         }
         continue;
       }
-      const root = snapshotAt(input.commit);
+      const root = snapshotAt(input.commit, input.path);
       const detected = inspectPaths([join(root, input.path)], false, false, root, base, undefined, (path, kind, readContents) => {
         // inspectText's refusal depends on whether this particular filename
         // is classified as text, even when the blob bytes and media kind match.
