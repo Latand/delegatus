@@ -7738,7 +7738,7 @@ describe("operator delivery evidence", () => {
           const deliveredLook = () => page.evaluate(() => [...document.querySelectorAll("[data-operator-delivery=confirmed]")].map((marker) => {
             const row = marker.closest("[data-message-row-root]")!;
             return { indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
-              copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]")) };
+              copy: Boolean(row.querySelector("[data-copy]")) };
           }));
           expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }]);
           expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
@@ -8023,18 +8023,22 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
                 return { menu: [menuBox.left, menuBox.top, menuBox.right, menuBox.bottom].map(Math.round),
                   indicator: [at.left, at.top, at.right, at.bottom].map(Math.round), distance: Math.round(Math.hypot(dx, dy) * 10) / 10 };
               });
-              /* Every delivered own message: no indicator, the copy control outside the bubble. */
+              /* The words drawn, without the clock and what only a screen reader hears. */
+              const wordsOf = (bubble: Element) => {
+                const words = bubble.cloneNode(true) as HTMLElement;
+                words.querySelectorAll(".sr-only, time").forEach((node) => node.remove());
+                return (words.textContent ?? "").trim();
+              };
+              /* Every delivered own message: no indicator, and its copy at hand. */
               const delivered = [...document.querySelectorAll<HTMLElement>("[data-own-message]")]
                 .filter((row) => !row.hasAttribute("data-unconfirmed-message")
                   && !row.querySelector("[data-operator-delivery]:not([data-operator-delivery=confirmed])"))
                 .map((row) => ({ text: (() => {
-                  /* The words drawn, without what only a screen reader hears. */
-                  const words = row.querySelector("[data-user-bubble]")?.cloneNode(true) as HTMLElement | undefined;
-                  words?.querySelectorAll(".sr-only").forEach((node) => node.remove());
-                  return (words?.textContent ?? "").trim().slice(0, 60);
+                  const bubble = row.querySelector("[data-user-bubble]");
+                  return bubble ? wordsOf(bubble).slice(0, 60) : "";
                 })(),
                   indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
-                  copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]") && visible(button)) }));
+                  copy: [...row.querySelectorAll("[data-copy]")].some(visible) }));
               const probe = document.createElement("span");
               probe.className = "text-danger";
               document.body.append(probe);
@@ -8053,7 +8057,7 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
                 latin, controls, covers, anchors, delivered, items,
                 overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
                 unconfirmed: [...document.querySelectorAll("[data-unconfirmed-message]")].map((row) => row.getAttribute("data-unconfirmed-message")),
-                history: [...document.querySelectorAll("[data-feed-key^='history-'] [data-user-bubble]")].map((bubble) => (bubble.textContent ?? "").trim()),
+                history: [...document.querySelectorAll("[data-feed-key^='history-'] [data-user-bubble]")].map(wordsOf),
                 waiting: document.querySelector("[data-feed-key='msg:waiting'] [data-operator-delivery]")?.getAttribute("data-operator-delivery") ?? null,
                 indicatorsInBubbles: [...document.querySelectorAll("[data-operator-delivery]")].every((row) => row.closest("[data-user-bubble]")),
                 counter: counter ? { text: (counter.textContent ?? "").trim(), label: counter.getAttribute("aria-label"),

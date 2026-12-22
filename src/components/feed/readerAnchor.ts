@@ -88,6 +88,19 @@ export function readerAnchorAt(scroller: HTMLElement, path: string): ReaderAncho
     : null;
 }
 
+/** The anchor of a press on a control that stands under the text it closes
+    (`data-closes-above`): the control itself, because the row's top is off the
+    screen and what is read next starts at the control. Null while the row's top
+    is in sight, where the row keeps the place. */
+export function closingAnchor(scroller: HTMLElement, control: Element, path: string): ReaderAnchor | null {
+  const row = control.closest<HTMLElement>("[data-feed-key]");
+  const top = scroller.getBoundingClientRect().top;
+  if (!row?.dataset.feedKey || row.getBoundingClientRect().top >= top) return null;
+  const scale = layoutScale(scroller);
+  return { path, key: row.dataset.feedKey, offset: (row.getBoundingClientRect().top - top) / scale, row,
+    inner: { el: control, offset: (control.getBoundingClientRect().top - top) / scale } };
+}
+
 /** How far the reader's anchor has moved from where it was taken, in layout
     pixels. A block with no box is as good as gone and the row stands in for
     it; null when neither the block nor its row can say. */

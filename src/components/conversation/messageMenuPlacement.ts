@@ -6,8 +6,8 @@
  * the words, bubbles or controls of any message, its own included. In order:
  *
  * - `below`: under the bubble, its right edge on the indicator's right edge
- *   (the indicator sits in the bubble's bottom-right corner, so this is
- *   GAP px under it);
+ *   (the indicator sits in the bubble's bottom-right corner, so the menu
+ *   opens right under it);
  * - `beside-bottom` / `beside-top`: right of the indicator, level with its
  *   bottom or its top, where the reading column leaves room;
  * - `above`: over the bubble, right-aligned, only when the indicator reaches
@@ -29,7 +29,7 @@ export interface Box {
 export type MessageMenuMode = "below" | "beside-bottom" | "beside-top" | "above" | "room";
 
 /** Between the menu and the indicator or the bubble. */
-export const MENU_GAP = 6;
+export const MENU_GAP = 4;
 /** How far the menu keeps from the edges of the feed and the window. */
 export const MENU_EDGE = 4;
 /** Clearance kept around another message's words and controls. */

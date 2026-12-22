@@ -436,7 +436,7 @@ describe("shared memory settings", () => {
         try {
           const offer = page.locator("[data-memory-offer]"); await offer.waitFor();
           expect(await offer.count()).toBe(1); expect(await offer.textContent()).toContain("Widget parser rule");
-          expect(await offer.locator("..").textContent()).toContain(prompt);
+          expect(await page.locator("[data-message-row-root]", { has: offer }).textContent()).toContain(prompt);
           await page.screenshot({ path: path.join(out, `${lang}-${width}-offer.png`) });
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
           for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
@@ -755,9 +755,10 @@ describe("shared memory settings", () => {
       };
       const box = (el: Element | null) => { const r = el?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height } : null; };
       return {
-        bubble: box(scope.querySelector("[data-user-bubble]"))!, answer: box(scope.querySelector("[data-user-bubble]")!.closest(".my-3")!.nextElementSibling),
+        bubble: box(scope.querySelector("[data-user-bubble]"))!, answer: box(scope.querySelector("[data-answer]")),
         sender: box(scope.querySelector("[data-message-sender]")), actions: box(scope.querySelector("[data-mobile-message-actions] button")),
-        chip: text(scope.querySelector("[data-memory-chip]")), chevronRight: scope.querySelector("[data-memory-chip] svg:last-child")?.getBoundingClientRect().right ?? null,
+        chip: text(scope.querySelector("[data-memory-chip]")), chipIcon: scope.querySelector("[data-memory-chip] svg")?.getBoundingClientRect().left ?? null,
+        words: scope.querySelector(".tl-own-body")?.getBoundingClientRect().left ?? null,
         expanded: scope.querySelector("[data-memory-chip]")?.getAttribute("aria-expanded") ?? null,
         titles: [...scope.querySelectorAll("[data-memory-title]")].filter(el => (el as HTMLElement).offsetParent !== null).map(text),
         none: text(scope.querySelector("[data-memory-none]")),
@@ -783,8 +784,8 @@ describe("shared memory settings", () => {
             expect(closed.chip!.contrast).toBeGreaterThanOrEqual(4.5);
             expect(closed.expanded).toBe("false");
             expect(closed.titles).toEqual([]);
-            /* The chip ends on the bubble's trailing edge and sits under the bubble; on the phone it is a 44 px target clear of the copy control. */
-            expect(Math.abs(closed.chevronRight! - closed.bubble.right)).toBeLessThanOrEqual(1);
+            /* The chip starts on the message's text edge and sits under the block; on the phone it is a 44 px target clear of the copy control. */
+            expect(Math.abs(closed.chipIcon! - closed.words!)).toBeLessThanOrEqual(1);
             expect(closed.chip!.top).toBeGreaterThanOrEqual(closed.bubble.bottom);
             if (phone) {
               expect(closed.chip!.height).toBeGreaterThanOrEqual(44); expect(closed.chip!.width).toBeGreaterThanOrEqual(44);
@@ -835,7 +836,7 @@ describe("shared memory settings", () => {
             const seen = await read(page);
             expect(seen.none).toMatchObject({ text: translate(lang, "memory.message.none"), tag: "P", size: 12, clipped: false });
             expect(seen.none!.contrast).toBeGreaterThanOrEqual(4.5);
-            expect(Math.abs(seen.none!.right - seen.bubble.right)).toBeLessThanOrEqual(1);
+            expect(Math.abs(seen.none!.left - seen.words!)).toBeLessThanOrEqual(1);
             expect(seen.chip).toBeNull();
             expect(await page.locator("[data-memory-case] [data-memory-none] button, [data-memory-case] [data-memory-none] a").count()).toBe(0);
             expect(seen.fits).toBe(true); expect(pageErrors).toEqual([]);
@@ -867,8 +868,8 @@ describe("shared memory settings", () => {
             const after = await read(page);
             expect(after.bubble).toEqual(before.bubble); expect(after.sender).toEqual(before.sender);
             expect(after.answer!.top).toBeGreaterThan(before.answer!.top);
-            /* The sender caption stays above the bubble and the chip below it. */
-            expect(after.sender!.bottom).toBeLessThanOrEqual(after.bubble.top); expect(after.chip!.top).toBeGreaterThanOrEqual(after.bubble.bottom);
+            /* The sender is named at the head of the block and the chip stands below it. */
+            expect(after.sender!.top).toBeGreaterThanOrEqual(after.bubble.top); expect(after.sender!.bottom).toBeLessThan(after.bubble.bottom); expect(after.chip!.top).toBeGreaterThanOrEqual(after.bubble.bottom);
             expect(pageErrors).toEqual([]);
             await shot(page, "live-team-arrived");
             cases.push({ lang, width, scheme, outcome: "live with a sender caption", before: { bubble: before.bubble, sender: before.sender, answer: before.answer },
@@ -1974,15 +1975,16 @@ browserTest("agent-delivered seat message keeps its author at desktop and phone 
           await page.goto(`${base}/?agent-label=1#c=conversation_running`);
           await page.waitForSelector("[data-agent-author]", { timeout: 15_000 });
           await page.waitForSelector("[data-user-bubble]", { timeout: 15_000 });
-          const label = await page.locator("[data-agent-author]").first().innerText();
+          const row = page.locator("[data-agent-message]").first();
+          const label = await row.locator("[data-agent-author]").innerText();
           /* The sender's costume says "an agent"; the label names the role alone (docs/design/role-avatars.md). */
           const roleLabel = locale === "uk" ? "Оркестратор" : "Orchestrator";
-          if (!label.startsWith(roleLabel) || !label.includes("wardrobe-agent")) throw new Error(`agent label missing: ${label}`);
+          if (label !== roleLabel) throw new Error(`agent label missing: ${label}`);
           if (!await page.locator('[data-role-avatar="orchestrator"]').first().isVisible()) throw new Error("the sender's costume is missing");
-          const projectName = page.locator("[data-agent-project]").first();
-          if (await projectName.textContent() !== " · wardrobe-agent") throw new Error("sender project name changed");
+          const projectName = row.locator("[data-agent-project]");
+          if (await projectName.textContent() !== "wardrobe-agent") throw new Error("sender project name changed");
           if (await projectName.evaluate((element) => getComputedStyle(element).whiteSpace) !== "nowrap") throw new Error("sender project name can split across lines");
-          const link = await page.locator("[data-agent-author] a").first().getAttribute("href");
+          const link = await row.locator("a[data-agent-link]").getAttribute("href");
           if (link !== `#c=${evidence.senderConversationId}`) throw new Error(`sender link missing: ${link}`);
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
           if (overflow) throw new Error(`horizontal overflow at ${width}px`);
@@ -2024,6 +2026,8 @@ browserTest("messages delivered mid-turn show once, in place, with their senders
         page.on("pageerror", (error) => pageErrors.push(error.message));
         await page.goto(`${base}/?agent-label=1#c=conversation_running`);
         await page.getByText(MID_TURN_DELIVERIES.at(-1)!.text, { exact: true }).first().waitFor({ timeout: 15_000 });
+        /* A window that is still opening is a few pixels wider than its place. */
+        await page.waitForFunction(() => document.getAnimations().every((animation) => animation.playState !== "running" || animation.effect?.getComputedTiming().endTime === Infinity));
         /* Desktop shows the seat in its dock and again in the reader window:
            each feed pane must hold every message exactly once. */
         const panes = await page.evaluate((texts) => Array.from(document.querySelectorAll("[data-log-feed-scroller]")).flatMap((scroller) => {
@@ -2054,7 +2058,7 @@ browserTest("messages delivered mid-turn show once, in place, with their senders
           expect(builder!.agentLabel).toBe(translate(locale, "roleCopy.builder.name"));
           expect(operator!.bubble).toBe(true);
           expect(tick!.agentRole).toBe("seat-tick");
-          expect(tick!.agentLabel).toBe(`${translate(locale, "render.agentLabel")} · Delegatus`);
+          expect(tick!.agentLabel).toBe("Delegatus");
           /* Transcript order, every row inside the viewport's width. */
           for (let index = 1; index < rows.length; index += 1) expect(rows[index]!.top!).toBeGreaterThan(rows[index - 1]!.top!);
           for (const row of rows) { expect(row.left!).toBeGreaterThanOrEqual(0); expect(row.right!).toBeLessThanOrEqual(width); }
@@ -3011,8 +3015,8 @@ browserTest("#1865: the phone names a stage and its attempt in the queue row and
  *
  *   - the command's and the output's copy controls neither touch nor overlap,
  *     no glyph of the card sits under either, and no call's copy control
- *     hangs past its call into the next one; the desktop keeps its small
- *     22 px controls;
+ *     hangs past its call into the next one; the desktop's controls are
+ *     28 px;
  *   - with the task strip right above the feed, the first visible feed row
  *     starts at or below the strip's bottom edge, and while following the tail no glyph line or control straddles its
  *     top edge, including after the card opens. Released phone rests are
@@ -3089,13 +3093,11 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
   const feed = document.querySelector("[data-log-feed-scroller]")!;
   const feedBox = box(feed);
   const edge = feedBox.t + feed.clientTop;
-  /* The command's control sits in the card's readable body (the sunken
-     well): in the command block for a mouse, and at the end of the meta row
-     over the command for a finger (#2148). The output's control is the
-     body's other one. */
-  const command = document.querySelector('[aria-label="Copy command"]');
-  const body = command?.closest(".bg-sunken") ?? null;
-  const output = body?.querySelector('[aria-label="Copy output"]') ?? null;
+  /* The command's and the output's controls each sit in the head of their own
+     section of the opened call. */
+  const command = document.querySelector("[data-detail-input] [data-copy]");
+  const body = command?.closest("[data-call-detail]") ?? null;
+  const output = body?.querySelector("[data-detail-output] [data-copy]") ?? null;
   const controls = [command, output].filter((element): element is Element => !!element);
   const under = body ? ink(body).filter((line) => line.seen && controls.some((control) => area(line.seen!, box(control)) > 0.25)).map((line) => line.text) : [];
   const strip = document.querySelector("[data-task-relations]");
@@ -3124,8 +3126,8 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
     })(),
     /* Every copy control of a run's calls stays inside its own call: one that
        hangs past the call's box lands on the next call's header. */
-    overhangs: [...feed.querySelectorAll<HTMLElement>("li button[aria-label^='Copy']")]
-      .map((control) => ({ label: control.getAttribute("aria-label") ?? "", by: box(control).b - box(control.closest("li")!).b }))
+    overhangs: [...feed.querySelectorAll<HTMLElement>("[data-call] [data-copy]")]
+      .map((control) => ({ label: control.getAttribute("aria-label") ?? "", by: box(control).b - box(control.closest("[data-call]")!).b }))
       .filter((control) => control.by > 0.5),
     /* A row of any size left showing only its frame (a card's bottom border
        and padding) under the edge reads as a cut row too. */
@@ -3146,6 +3148,19 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
     })(),
   };
 });
+
+/* Open the finished run from its line and its shell call from its row, as the
+   operator does. */
+async function openTheRun(page: Page, cdp: CDPSession, phone: boolean): Promise<void> {
+  for (const line of [page.locator("[data-block-line]").last(), page.locator("[data-call] .tl-line", { hasText: "Run the board tests" })]) {
+    const r = await line.boundingBox();
+    if (!r) throw new Error("the run's line is not on screen");
+    if (phone) await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);
+    else await line.click();
+    await feedAtRest(page);
+  }
+  await page.waitForSelector("[data-detail-input] [data-copy]", { timeout: 5_000 });
+}
 
 /* The feed at rest: its scroll position unchanged across 400 ms, so momentum
    and any settling move have run out before anything is read. */
@@ -3193,16 +3208,7 @@ browserTest("#1978: copy controls stay apart and followed content and released p
         await feedAtRest(page);
         readings.following = await readInk(page);
 
-        /* Open the run from its line, as the operator does: the phone folds
-           it to one line, the desktop shows it as a group. */
-        if (phone) {
-          const r = await page.locator("[data-mobile-run-fold]").last().boundingBox();
-          if (!r) throw new Error("the run's line is not on screen");
-          await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);
-        } else if (!(await page.locator('[aria-label="Copy command"]').count())) {
-          await page.locator("[data-log-feed-scroller] summary").last().click();
-        }
-        await page.waitForSelector('[aria-label="Copy command"]', { timeout: 5_000 });
+        await openTheRun(page, cdp, phone);
         await pause(page, 900);
         await feedAtRest(page);
         readings.opened = await readInk(page);
@@ -3214,13 +3220,15 @@ browserTest("#1978: copy controls stay apart and followed content and released p
              lines and its copy control meet the edge together there, where
              clearing one used to cut the other and the feed stepped between
              two positions forever. Every stop must come to rest clean. */
-          await page.locator("[data-log-feed-scroller] li", { hasText: "bands.ts" }).getByText("show all output").first().tap();
+          const long = page.locator("[data-call]", { hasText: "bands.ts" }).first();
+          await long.locator(".tl-line").tap();
+          await long.locator(".tl-detail-more").tap();
           await feedAtRest(page);
           await page.mouse.move(viewport.width / 2, viewport.height / 2);
           for (const offset of [2, 7, 13, 19, 26, 34, 43, 55]) {
             const delta = await page.evaluate((into) => {
               const feed = document.querySelector("[data-log-feed-scroller]")!;
-              const long = [...feed.querySelectorAll("li pre")].find((pre) => pre.textContent?.includes("band(0)"));
+              const long = [...feed.querySelectorAll("[data-detail-text]")].find((pre) => pre.textContent?.includes("band(0)"));
               if (!long) throw new Error("the long result is not open");
               return long.getBoundingClientRect().top - (feed.getBoundingClientRect().top + feed.clientTop) + into;
             }, offset);
@@ -3275,21 +3283,20 @@ browserTest("#1978: copy controls stay apart and followed content and released p
         if (opened.controlsOverlap > 0) fail(`the copy controls overlap by ${opened.controlsOverlap} px²`);
         if (opened.controlsGap !== null && opened.controlsGap <= 0) fail(`the copy controls touch: the output's starts ${opened.controlsGap} px below the command's`);
         if (opened.inkUnderControls.length) fail(`text under a copy control: ${JSON.stringify(opened.inkUnderControls)}`);
-        /* Phone only: the desktop's 22 px control overhangs a one-line output
-           by ~2.6 px today, and the desktop keeps its present look. */
-        if (phone && opened.overhangs.length) fail(`copy controls hang past their call: ${JSON.stringify(opened.overhangs)}`);
-        const size = phone ? 44 : 22;
+        if (opened.overhangs.length) fail(`copy controls hang past their call: ${JSON.stringify(opened.overhangs)}`);
+        const size = phone ? 44 : 28;
         for (const control of [opened.command, opened.output]) {
           if (control && (Math.abs(control.width - size) > 0.5 || Math.abs(control.height - size) > 0.5)) fail(`a copy control is ${control.width}x${control.height}, expected ${size}`);
         }
         if (phone) {
           for (const [moment, reading] of Object.entries(readings)) {
-            if (reading.stripBottom === null) fail(`${moment}: no task strip above the feed`);
-            else if (reading.feedTop < reading.stripBottom - 0.5) fail(`${moment}: the feed starts above the strip's bottom edge`);
+            /* The strip stands in the bar's menu on a phone; when it is above the feed, it is above all of it. */
+            const edge = reading.stripBottom ?? reading.feedTop;
+            if (reading.feedTop < edge - 0.5) fail(`${moment}: the feed starts above the strip's bottom edge`);
             if (reading.cutLines.length) fail(`${moment}: lines cut by the feed's top edge: ${JSON.stringify(reading.cutLines)}`);
             if (reading.slivers.length) fail(`${moment}: rows showing only a sliver under the edge: ${JSON.stringify(reading.slivers)}`);
             if (!reading.firstRow) fail(`${moment}: no feed row on screen`);
-            else if (reading.stripBottom !== null && reading.firstRow.top < reading.stripBottom) fail(`${moment}: the first visible row starts at ${reading.firstRow.top}, above the strip's bottom ${reading.stripBottom}: ${JSON.stringify(reading.firstRow)}`);
+            else if (reading.firstRow.top < edge - 0.5) fail(`${moment}: the first visible row starts at ${reading.firstRow.top}, above the feed's edge ${edge}: ${JSON.stringify(reading.firstRow)}`);
           }
         }
         if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
@@ -3307,14 +3314,13 @@ browserTest("#1978: copy controls stay apart and followed content and released p
 }, 300_000);
 
 /*
- * The command's copy follows its last word and the output's control keeps the
- * body's right inset, so no two copy icons stand in one column; the command's
- * target rectangle crosses no text outside its own block, at 390 (44 px target,
+ * An opened command names its command and its output, each with one copy in its
+ * own head: no target rectangle crosses a line of text, at 390 (44 px target,
  * finger) and at 1280, en and uk, light and dark. Readings
  * go to `evidence/shared-states-and-hints/copy-edge.json`; frames to
  * `.artifacts/shared-states-and-hints-copy/`.
  */
-browserTest("the command's copy follows its command and covers no other text at 390 and 1280, en and uk", async () => {
+browserTest("the command and the output each have one copy, and it covers no text at 390 and 1280, en and uk", async () => {
   const out = path.resolve(".artifacts/shared-states-and-hints-copy");
   const evidence = path.resolve("evidence/shared-states-and-hints");
   fs.mkdirSync(out, { recursive: true });
@@ -3334,49 +3340,38 @@ browserTest("the command's copy follows its command and covers no other text at 
         const pageErrors: string[] = [];
         page.on("pageerror", (error) => pageErrors.push(error.message));
         const cdp = await context.newCDPSession(page);
-        const command = translate(lang, "tools.copyCommand");
+        const command = translate(lang, "conversation.detail.copyCommand");
         const output = translate(lang, "tools.copyOutput");
         await page.goto(`${fixtureBase}/?toolcard=1#f=${encodeURIComponent(RUNNING_PATH)}`);
         await page.waitForSelector("[data-log-feed-scroller]", { timeout: 20_000 });
         await page.getByText("The projection replays every band", { exact: false }).first().waitFor({ timeout: 20_000 });
         await pause(page, 900);
-        if (phone) {
-          const r = await page.locator("[data-mobile-run-fold]").last().boundingBox();
-          if (!r) throw new Error(`${key}: the run's line is not on screen`);
-          await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);
-        } else if (!(await page.locator(`[aria-label="${command}"]`).count())) {
-          await page.locator("[data-log-feed-scroller] summary").last().click();
-        }
-        await page.waitForSelector(`[aria-label="${command}"]`, { timeout: 5_000 });
+        await openTheRun(page, cdp, phone);
         await pause(page, 900);
         const reading = await page.evaluate(({ command: commandLabel, output: outputLabel }) => {
-          const copy = document.querySelector(`[aria-label="${commandLabel}"]`);
-          const body = copy?.closest(".bg-sunken") ?? null;
-          const result = body?.querySelector(`[aria-label="${outputLabel}"]`) ?? null;
-          const right = (element: Element | null) => element ? Math.round(element.getBoundingClientRect().right * 10) / 10 : null;
-          /* The control's target rectangle crosses no line of text outside the command's own block (its pre). */
-          const own = copy?.closest("pre") ?? null;
-          const target = copy?.getBoundingClientRect();
+          const detail = document.querySelector("[data-call-detail]");
+          const controls = [commandLabel, outputLabel].map((label) => [...document.querySelectorAll(`[data-call-detail] [aria-label="${label}"]`)]);
           const covered: string[] = [];
-          if (body && own && target) {
-            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+          if (detail) {
+            const walker = document.createTreeWalker(detail, NodeFilter.SHOW_TEXT);
             for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+              if (!(node.textContent ?? "").trim()) continue;
               const range = document.createRange();
               range.selectNodeContents(node);
-              for (const line of range.getClientRects()) {
-                if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { covered.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+              for (const line of range.getClientRects()) for (const control of controls.flat()) {
+                const target = control.getBoundingClientRect();
+                if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) covered.push((node.textContent ?? "").trim().slice(0, 24));
               }
             }
           }
-          return { command: right(copy ?? null), output: right(result), commandCopies: document.querySelectorAll(`[aria-label="${commandLabel}"]`).length, covered, target: target ? [Math.round(target.width), Math.round(target.height)] : null };
+          return { copies: controls.map((found) => found.length), covered, targets: controls.flat().map((control) => { const box = control.getBoundingClientRect(); return [Math.round(box.width), Math.round(box.height)]; }) };
         }, { command, output });
         readings[key] = reading;
-        if (reading.commandCopies !== 1) failures.push(`${key}: ${reading.commandCopies} command copy controls, not one`);
-        if (reading.covered.length) failures.push(`${key}: the command's copy target covers text outside its command: ${reading.covered.join(" | ")}`);
-        if (reading.command === null || reading.output === null) failures.push(`${key}: a copy control is missing ${JSON.stringify(reading)}`);
-        else if (Math.abs(reading.command - reading.output) <= 1) failures.push(`${key}: the command's copy and the output's share a right edge (${reading.command}), one column of two copy icons`);
-        await page.locator(`[aria-label="${command}"]`).locator("xpath=ancestor::*[contains(@class,'bg-sunken')][1]").screenshot({ path: path.join(out, `${key}.png`) });
+        if (reading.copies.some((count) => count !== 1)) failures.push(`${key}: ${reading.copies.join(" and ")} copies of the command and the output, not one each`);
+        if (reading.covered.length) failures.push(`${key}: a copy target covers text: ${reading.covered.join(" | ")}`);
+        const side = phone ? 44 : 28;
+        if (reading.targets.some(([width, height]) => width !== side || height !== side)) failures.push(`${key}: copy targets are ${JSON.stringify(reading.targets)}, expected ${side}`);
+        await page.locator("[data-call-detail]").screenshot({ path: path.join(out, `${key}.png`) });
         if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
         await page.close();
       } finally {
@@ -7321,7 +7316,7 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
           if (row.titleWidth < 60 || !row.inside) failures.push(`${label}: the title of "${row.text}" holds ${row.titleWidth}px`);
           if (/[0-9a-f]{8}-[0-9a-f]{4}-/.test(row.text)) failures.push(`${label}: the call "${row.text}" is titled by an id`);
         }
-        if (claudeRows && !read.calls.some((row) => row.text.includes("ls -d"))) failures.push(`${label}: the shell row lost its command`);
+        if (claudeRows && !read.calls.some((row) => row.text.includes("Check the worktree"))) failures.push(`${label}: the shell row lost its words`);
         if (read.overflowX > 1) failures.push(`${label}: overflows by ${read.overflowX}px`);
         if (read.zeroWidthControls.length) failures.push(`${label}: zero-width controls ${read.zeroWidthControls.join(", ")}`);
         if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
@@ -10991,22 +10986,20 @@ describe("long conversation scroll", () => {
   }, 300_000);
 
   /*
-   * Folding a long operator message under the reader. Its «collapse» label is
-   * the deepest block under the top edge while the message is open; folding
-   * leaves the label in the DOM with no box, and a label with no box reads as
-   * a rectangle of zeros, which the feed used to take for the content having
-   * moved by the feed's own offset from the window. The message must stay put
-   * at every depth the label can sit at, and a row appended at the tail
-   * afterwards must not push it either.
+   * Folding a long operator message under the reader. The control that folds
+   * it stands under its text, so the row's top is off the screen when it is
+   * pressed: the control and what follows it must stay where they were, at
+   * every height the control can stand at, in the middle of the feed and at
+   * its followed end, and rows appended afterwards must not push them either.
    */
-  browserTest("folding a long message under the reader leaves it where it was", async () => {
+  browserTest("folding a long message under the reader leaves its control and what follows in place", async () => {
     const { base, stop } = await serveFixture();
     const browser = await launchChromium();
     const out = path.resolve(".artifacts/scroll-history");
     fs.mkdirSync(out, { recursive: true });
     const readings: unknown[] = [];
     try {
-      for (const locale of ["en", "uk"] as const) for (const depth of [-3, 3, 8, 14]) {
+      for (const locale of ["en", "uk"] as const) for (const depth of [120, 300, 520, "tail"] as const) {
         const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
         try {
           await context.addInitScript((lang) => localStorage.setItem("llv_lang", lang), locale);
@@ -11018,50 +11011,61 @@ describe("long conversation scroll", () => {
           await page.waitForTimeout(500);
           const cdp = await context.newCDPSession(page);
           const scroller = page.locator("[data-log-feed-scroller]");
-          // The twelfth long operator message, opened with a tap on its summary.
-          const mark = () => page.evaluate(() => {
-            const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
-            const details = feed.querySelectorAll<HTMLElement>("[data-user-bubble] details")[12]!;
-            details.dataset.probe = "1";
-            details.closest<HTMLElement>("[data-feed-key]")!.dataset.probeRow = "1";
-            feed.scrollTop += details.getBoundingClientRect().top - feed.getBoundingClientRect().top - 300;
+          // The control's height in the feed, and the top of the row after its message.
+          const place = () => page.evaluate(() => {
+            const top = document.querySelector("[data-log-feed-scroller]")!.getBoundingClientRect().top;
+            const control = document.querySelector("[data-probe]")!;
+            return { control: control.getBoundingClientRect().top - top, open: control.getAttribute("aria-expanded") === "true",
+              row: control.closest("[data-feed-key]")!.getBoundingClientRect().top - top,
+              next: control.closest("[data-feed-key]")!.nextElementSibling!.getBoundingClientRect().top - top };
           });
-          await mark();
+          const stand = (at: number) => scroller.evaluate((el, target) => {
+            el.scrollTop += el.querySelector("[data-probe]")!.getBoundingClientRect().top - el.getBoundingClientRect().top - target;
+          }, at);
+          await page.evaluate((last) => {
+            const controls = document.querySelectorAll<HTMLElement>("[data-user-bubble] button[aria-expanded]");
+            controls[last ? controls.length - 1 : 12]!.dataset.probe = "";
+          }, depth === "tail");
+          await stand(300);
           await page.waitForTimeout(400);
-          await tap(page, cdp, "[data-probe] > summary");
+          await tap(page, cdp, "[data-probe]");
           await page.waitForTimeout(400);
-          const rowTop = () => page.evaluate(() => document.querySelector<HTMLElement>("[data-probe-row]")!.getBoundingClientRect().top
-            - document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.getBoundingClientRect().top);
-          await scroller.evaluate((el, target) => {
-            const row = el.querySelector<HTMLElement>("[data-probe-row]")!;
-            el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - target;
-          }, depth);
-          await page.waitForTimeout(300);
-          // One real wheel step releases the tail, so the feed keeps an anchor of its own.
-          await scroller.hover();
-          await page.mouse.wheel(0, 1);
-          await page.waitForTimeout(900);
-          const before = await rowTop();
-          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-before.png`) });
-          await tap(page, cdp, "[data-probe] > summary");
-          await page.waitForTimeout(900);
-          const folded = await rowTop();
-          const closed = await page.evaluate(() => !document.querySelector<HTMLDetailsElement>("[data-probe]")!.open);
-          for (let n = 0; n < 5; n += 1) {
-            await page.evaluate(() => (window as unknown as { historyFixture: { append(): void } }).historyFixture.append());
-            await page.waitForTimeout(150);
+          if (depth === "tail") {
+            // The way back to the end: the feed follows again.
+            await tap(page, cdp, "[data-feed-jump-pill]");
+            await page.waitForFunction(() => !document.querySelector("[data-feed-faded]"));
+          } else {
+            await stand(depth);
+            await page.waitForTimeout(300);
+            // One real wheel step releases the tail, so the feed keeps an anchor of its own.
+            await scroller.hover();
+            await page.mouse.wheel(0, 1);
           }
-          await page.waitForTimeout(500);
-          const appended = await rowTop();
-          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-after.png`) });
-          const reading = { locale, depth, before: Math.round(before * 100) / 100, folded: Math.round(folded * 100) / 100,
-            appended: Math.round(appended * 100) / 100, closed };
+          await page.waitForTimeout(900);
+          const before = await place();
+          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-before.png`) });
+          await tap(page, cdp, "[data-probe]");
+          await page.waitForTimeout(900);
+          const folded = await place();
+          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-folded.png`) });
+          if (depth !== "tail") {
+            for (let n = 0; n < 5; n += 1) {
+              await page.evaluate(() => (window as unknown as { historyFixture: { append(): void } }).historyFixture.append());
+              await page.waitForTimeout(150);
+            }
+            await page.waitForTimeout(500);
+          }
+          const after = await place();
+          const reading = { locale, depth, before, folded, after };
           readings.push(reading);
           console.log(`scroll-history fold ${JSON.stringify(reading)}`);
           expect(errors).toEqual([]);
-          expect(closed).toBe(true);
-          expect(Math.abs(folded - before)).toBeLessThanOrEqual(3);
-          expect(Math.abs(appended - before)).toBeLessThanOrEqual(3);
+          expect([before.open, folded.open]).toEqual([true, false]);
+          expect(before.row).toBeLessThan(0);
+          for (const now of [folded, after]) {
+            expect(Math.abs(now.control - before.control)).toBeLessThanOrEqual(1);
+            expect(Math.abs(now.next - before.next)).toBeLessThanOrEqual(1);
+          }
           await cdp.detach();
         } finally { await context.close(); }
       }

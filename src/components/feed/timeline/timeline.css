@@ -82,6 +82,9 @@
 .tl-detail > section + section { border-top: 1px solid var(--color-border); }
 .tl-detail-head { display: flex; align-items: center; justify-content: space-between; min-height: max(30px, var(--tl-hit)); padding: 0 2px 0 12px; font-size: var(--text-ui); color: var(--color-muted); }
 .tl-detail pre { margin: 0; padding: 0 12px 10px; max-height: 420px; overflow: auto; font: 12px/18px var(--font-mono); color: var(--color-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Asked for in full, a text goes by with the feed: a box of its own inside it
+   would hold the finger. */
+.tl[data-phone] .tl-detail pre[data-detail-text="all"] { max-height: none; }
 .tl-detail dl { margin: 0; padding: 0 12px 10px; display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 4px 12px; font-size: var(--text-ui); line-height: 18px; }
 .tl-detail dt { max-width: 160px; color: var(--color-muted); overflow-wrap: anywhere; }
 .tl-detail dd { margin: 0; min-width: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-primary); }
@@ -131,13 +134,14 @@
 
 .tl-own-root { padding: 10px var(--rail-end) 10px var(--rail-edge); }
 .tl[data-phone] .tl-own-root { padding: 6px 0; }
-.tl-own { position: relative; padding: 4px 4px 8px var(--rail); border-radius: var(--radius-surface); background: var(--color-user); }
+.tl-own { position: relative; padding: 4px 4px 4px var(--rail); border-radius: var(--radius-surface); background: var(--color-user); }
 .tl[data-phone] .tl-own { padding: 2px 0 8px var(--rail-end); border-radius: 0; }
 .tl-own[data-context] { outline: 1px dashed color-mix(in srgb, var(--color-info) 45%, transparent); outline-offset: -1px; }
 .tl-own-main { display: flex; align-items: flex-start; min-width: 0; }
-.tl-own-body { flex: 1 1 0; min-width: 0; padding-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.tl[data-phone] .tl-own-body { padding-top: 11px; }
+.tl-own-body { flex: 1 1 0; min-width: 0; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tl[data-phone] .tl-own-body { padding: 11px 0 0; }
 .tl-own-side { flex: none; display: inline-flex; align-items: center; min-height: var(--tl-hit); }
+.tl:not([data-phone]) .tl-own-side[data-indicated] { align-self: flex-end; }
 .tl-own-time { margin-left: 10px; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tl-own-under { margin: 2px 0 0 -10px; }
 .tl-own-spoken { display: flex; align-items: center; gap: 5px; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); }
@@ -146,8 +150,8 @@
 .tl-own-transcript > pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: var(--color-secondary); }
 .tl-own-below { padding: 4px 0 0 var(--rail); }
 .tl[data-phone] .tl-own-below { padding: 4px var(--rail-end) 0; }
-.tl-own .tl-pictures { padding: 4px 8px 0 0; max-width: 718px; }
-.tl[data-phone] .tl-own .tl-pictures { padding-right: var(--rail-end); max-width: none; }
+.tl-own .tl-pictures { padding: 4px 8px 4px 0; max-width: 718px; }
+.tl[data-phone] .tl-own .tl-pictures { padding: 4px var(--rail-end) 0 0; max-width: none; }
 
 /* ── Pictures: always whole, nothing lies on one ──────────────────────── */
 

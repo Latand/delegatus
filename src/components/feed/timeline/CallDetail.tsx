@@ -27,9 +27,9 @@ function LongText({ text, fromEnd = false, truncated = false }: { text: string; 
   const part = fromEnd ? lines.slice(-SHOWN_LINES).join("\n").slice(-SHOWN_CHARS) : lines.slice(0, SHOWN_LINES).join("\n").slice(0, SHOWN_CHARS);
   return (
     <>
-      <pre tabIndex={0} data-detail-text="">{all || !long ? text : part}</pre>
+      <pre tabIndex={0} data-detail-text={all ? "all" : ""}>{all || !long ? text : part}</pre>
       {truncated && (all || !long) ? <div className="tl-detail-note">{t("render.truncated")}</div> : null}
-      {long ? <button type="button" className="tl-detail-more" aria-expanded={all} onClick={() => setAll(!all)}>{t(all ? "common.collapse" : "common.showAll")}</button> : null}
+      {long ? <button type="button" className="tl-detail-more" data-closes-above="" aria-expanded={all} onClick={() => setAll(!all)}>{t(all ? "common.collapse" : "common.showAll")}</button> : null}
     </>
   );
 }

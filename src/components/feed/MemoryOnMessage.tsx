@@ -31,7 +31,7 @@ export function MemoryOnMessage({ memory, mobile }: { memory: MessageMemory; mob
   const count = memory.added.length;
   if (!count) {
     return memory.none
-      ? <p data-memory-none className={`min-w-0  text-ui text-muted ${mobile ? "mt-1.5" : "mt-1"}`}>{t("memory.message.none")}</p>
+      ? <p data-memory-none className={`min-w-0 text-ui text-muted ${mobile ? "mt-1.5" : "mt-1"}`}>{t("memory.message.none")}</p>
       : null;
   }
   return (

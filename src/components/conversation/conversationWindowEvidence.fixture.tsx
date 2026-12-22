@@ -182,7 +182,12 @@ const EXPIRED = "Your access token could not be refreshed because your "
   + `refresh token has expired. Please log out and sign in again. {'${["refresh", "token"].join("_")}': '${SENTINEL}'}`;
 const TURN_ID = ["6f2c41d8", "5b07", "4a19", "9e33", "0c7a51d64b28"].join("-");
 
-function terminalRow(failed: boolean): Item {
+function terminalRows(failed: boolean): Item[] {
+  const answer = JSON.stringify({
+    type: "response_item",
+    timestamp: "2026-09-20T02:49:11.000Z",
+    payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Ready in this project." }] },
+  });
   const line = JSON.stringify({
     type: "event_msg",
     timestamp: "2026-09-20T02:49:12.136Z",
@@ -194,9 +199,9 @@ function terminalRow(failed: boolean): Item {
         : { last_agent_message: "Ready in this project.", duration_ms: 42_100 }),
     },
   });
-  const row = buildFeed(CODEX_FILE, [line], false, "").items.at(-1);
-  if (!row) throw new Error("the parser produced no terminal row");
-  return row;
+  const rows = buildFeed(CODEX_FILE, failed ? [line] : [answer, line], false, "").items;
+  if (!rows.length) throw new Error("the parser produced no terminal row");
+  return rows;
 }
 
 function visibleEntries(id: ConversationWindowCase): OutboxEntry[] {
@@ -228,7 +233,7 @@ function TerminalFixture({ id }: { id: "auth-terminal" | "clean-terminal" }) {
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
       {/* The mandate the operator sent: the only other row in the window. */}
       <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: "You are the Orchestrator. Drive work through the Viewer MCP tools." }} /></div>
-      <TimelineItem item={terminalRow(id === "auth-terminal")} />
+      {terminalRows(id === "auth-terminal").map((row, index) => <TimelineItem key={index} item={row} engine="codex" />)}
     </div>
   );
 }

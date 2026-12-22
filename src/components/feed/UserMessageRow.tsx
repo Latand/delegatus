@@ -115,6 +115,16 @@ export function UserMessageRow({
   /* The time follows the last word; a block of markdown has no last line to
      follow, so it stands under it. */
   const inline = Boolean(text) && !attachment && !long && !/\n|[#>|`]|^\s*[-*\d]/.test(text);
+  const side = (
+    <span className="tl-own-side" data-indicated={indicated ? "" : undefined} data-mobile-message-actions={isMobile ? "" : undefined}>
+      {delivery?.controls(copyText ?? body)}
+      {action}
+      {indicated && isMobile ? null : <CopyIcon text={copyText ?? body} label={tr("feed.copyMd")} />}
+    </span>
+  );
+  /* A desktop indicator stands in the block's lower corner, so its menu, which
+     opens under the block, opens beside it. */
+  const sideUnder = indicated && !isMobile && Boolean(pictures?.length);
   return (
     <div className="tl-own-root" data-message-row-root="" {...rowAttributes}>
       <div className="tl-own" data-user-bubble="" data-mobile-message={isMobile ? "user" : undefined} data-context={tone === "context" ? "" : undefined}>
@@ -137,7 +147,7 @@ export function UserMessageRow({
             ) : inline ? <span>{mdBlocks(text)}</span> : text ? mdBlocks(long && !whole ? `${text.slice(0, SHOWN).trimEnd()}…` : text) : null}
             {inline ? clock : null}
             {long ? (
-              <button type="button" className="tl-text-button block" aria-expanded={whole} onClick={() => setWhole(!whole)}>
+              <button type="button" className="tl-text-button block" data-closes-above="" aria-expanded={whole} onClick={() => setWhole(!whole)}>
                 {t(whole ? "conversation.message.short" : "conversation.message.whole")}
               </button>
             ) : null}
@@ -169,13 +179,10 @@ export function UserMessageRow({
             ) : pictures?.length ? null : bubbleFooter}
             {inline ? null : clock ? <div className="tl-own-under">{clock}</div> : null}
           </div>
-          <span className="tl-own-side" data-mobile-message-actions={isMobile ? "" : undefined}>
-            {delivery?.controls(copyText ?? body)}
-            {action}
-            {indicated && isMobile ? null : <CopyIcon text={copyText ?? body} label={tr("feed.copyMd")} />}
-          </span>
+          {sideUnder ? null : side}
         </div>
         {pictures?.length ? <PictureRows pictures={pictures} /> : null}
+        {sideUnder ? <div className="flex justify-end">{side}</div> : null}
       </div>
       {/* The room the open menu stands in when nothing beside its dot is clear
           (`MessageDeliveryMenu`); empty otherwise. */}

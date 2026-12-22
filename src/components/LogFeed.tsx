@@ -80,7 +80,7 @@ import { GalleryOwnerProvider, ImageGalleryProvider } from "./feed/Lightbox";
 import { MessageProvenanceProvider, useDeliveredMessageProvenance } from "./feed/messageProvenance";
 import { RawLineProvider, type RawLineLookup } from "./feed/rawLine";
 import { BoundedLru } from "./feed/scrollMemory";
-import { anchorAfterTravel, anchorDrift, contentEnd, feedRows, followedPlace, hasBox, keptPlace, layoutScale, readerAnchorAt, rowForAnchor, viewportAnchor, type FollowedPlace, type ReaderAnchor, type ViewportAnchor } from "./feed/readerAnchor";
+import { anchorAfterTravel, anchorDrift, closingAnchor, contentEnd, feedRows, followedPlace, hasBox, keptPlace, layoutScale, readerAnchorAt, rowForAnchor, viewportAnchor, type FollowedPlace, type ReaderAnchor, type ViewportAnchor } from "./feed/readerAnchor";
 import { ConversationAttention } from "./runtime/ConversationAttention";
 import { conversationSpeech, ownConversationFeed, SpeechScope } from "./feed/conversationSpeech";
 import { answerFragmentOffset, createSpeakableAnswerResolver, visibleSpeakableAnswer } from "./feed/speakableAnswer";
@@ -528,6 +528,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   /* A press that opens something under the reader's eyes: what it opens grows
      downwards, and the feed stops following instead of moving the row. */
   const pressed = useRef(false);
+  /* A press that closes the text above its own control, at the tail: how far
+     the end was. It stays that far, and so the control where it was pressed. */
+  const closing = useRef<number | null>(null);
   const [endedQuestion, setEndedQuestion] = useState<string | null>(null);
   const hadQuestionRef = useRef(false);
   /* Synchronous per-transcript follow authority: an upward input closes this
@@ -700,8 +703,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     if (!el || !magnetRef.current) return;
     markProgrammaticScroll();
     if (!keepPlace(el)) {
-      el.scrollTop = el.scrollHeight;
-      alignFollowedTop(el);
+      el.scrollTop = el.scrollHeight - (closing.current === null ? 0 : el.clientHeight + closing.current);
+      if (closing.current === null) alignFollowedTop(el);
       if (content.current) followed.current = followedPlace(el, content.current, false);
     }
     glueScrollPendingRef.current = true;
@@ -1913,6 +1916,20 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
         onClickCapture={(event) => {
           /* What a press opens grows under the row that was pressed. */
           const opener = (event.target as Element).closest?.("[aria-expanded], summary");
+          /* What stands under a long text closes it: that control stays where it
+             was pressed. */
+          const anchor = opener?.matches("[data-closes-above][aria-expanded=true]")
+            ? closingAnchor(event.currentTarget, opener, `${memoryKey}\0${tailPath}`) : null;
+          if (anchor) {
+            /* The finger that pressed it did not scroll. */
+            scrollCauseRef.current = null;
+            markProgrammaticScroll();
+            if (!magnetRef.current) { readerAnchor.current = anchor; return; }
+            followed.current = null;
+            closing.current = distanceFromBottom(event.currentTarget);
+            setTimeout(() => { closing.current = null; }, PRESS_SETTLE_MS);
+            return;
+          }
           if (!magnetRef.current || !opener || opener.closest("[data-live-point], [data-step-menu], [data-operator-delivery]")) return;
           pressed.current = true;
           /* The place as it is now: the field below may have grown since the last row. */

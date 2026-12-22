@@ -167,7 +167,7 @@ function AgentMessageRow({ item, source }: { item: MessageItem; source: Extract<
             </MdMessageSourceContext.Provider>
           </div>
         )}
-        {long ? <button type="button" className="tl-text-button" aria-expanded={whole} onClick={() => setWhole(!whole)}>{t(whole ? "conversation.message.short" : "conversation.message.whole")}</button> : null}
+        {long ? <button type="button" className="tl-text-button" data-closes-above="" aria-expanded={whole} onClick={() => setWhole(!whole)}>{t(whole ? "conversation.message.short" : "conversation.message.whole")}</button> : null}
         {item.pictures.length ? <PictureRows pictures={item.pictures} /> : null}
       </div>
     </Point>
