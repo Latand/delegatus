@@ -14,12 +14,27 @@ function namesPullRequests(stage: PipelineStage): boolean {
   return tokens.length > 0 && tokens.every(token => /^#?\d+(?:@[0-9a-f]{7,40})?$/i.test(token));
 }
 
+/** Stages reachable from `from` over pass and fail edges, without entering `barrier`. */
+function reachable(stages: readonly PipelineStage[], from: readonly (string | null | undefined)[], barrier: string): Set<string> {
+  const seen = new Set<string>();
+  const pending = [...from];
+  while (pending.length) {
+    const id = pending.pop();
+    if (!id || id === barrier || seen.has(id)) continue;
+    seen.add(id);
+    const stage = stages.find(item => item.id === id);
+    pending.push(stage?.next, stage?.onFail?.to);
+  }
+  return seen;
+}
+
 /** Whether the lane commits work of its own that this merge stage would land.
-    Work only behind the merge stage's pass edge starts after the merge. */
+    Work that only the merge stage's own edges lead to starts after the merge. */
 function landsOwnWork(stages: readonly PipelineStage[], merge: PipelineStage): boolean {
-  const after = new Set<string>();
-  for (let id = merge.next; id && !after.has(id); id = stages.find(stage => stage.id === id)?.next ?? null) after.add(id);
-  return stages.some(stage => stage.effectiveRole.access === "read-write" && stage.effectiveRole.roleId !== "merger" && !after.has(stage.id));
+  const before = reachable(stages, [stages[0]?.id], merge.id);
+  const after = reachable(stages, [merge.next, merge.onFail?.to], merge.id);
+  return stages.some(stage => stage.effectiveRole.access === "read-write" && stage.effectiveRole.roleId !== "merger"
+    && (before.has(stage.id) || !after.has(stage.id)));
 }
 
 /**
@@ -29,7 +44,8 @@ function landsOwnWork(stages: readonly PipelineStage[], merge: PipelineStage): b
  * the project has a remote.
  *
  * A batch merger stays allowed: it lands pull requests other lanes opened, so
- * it runs in an internal lane without work of its own, or names them in `prs`.
+ * it runs in an internal lane with no work of its own ahead of the merge, or
+ * names them in `prs`.
  * Without a remote the work lands locally and there is nothing to refuse.
  *
  * `only` limits an edit to the stage it writes, so a lane stored with such a

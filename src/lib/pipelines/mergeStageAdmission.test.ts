@@ -60,8 +60,11 @@ test("creation refuses a merge stage in a comparison lane on a branch nobody own
 
 test("creation refuses a merge stage that follows the work of an internal lane with a remote", async () => {
   const f = lanes();
-  const refused = await f.create([build(), merge()], { publication: "internal", delivery: { branch: SHARED } });
-  expect(refused).toEqual({ error: internalText(SHARED), status: 409 });
+  // A fail edge back to the builder leaves its work ahead of the merge.
+  for (const stage of [merge(), { ...merge(), onFail: { to: "build", maxRounds: 1 } } as PipelineStageInput]) {
+    const refused = await f.create([build(), stage], { publication: "internal", delivery: { branch: SHARED } });
+    expect(refused).toEqual({ error: internalText(SHARED), status: 409 });
+  }
   expect(loadPipelines()).toEqual([]);
   f.nothingStarted();
 });
@@ -130,6 +133,7 @@ test.each([
   { label: "an internal batch merger without a scope", remote: true, stages: [merge()], extra: { publication: "internal" as const } },
   { label: "an internal batch merger behind a read-only stage", remote: true, stages: [run("verify", "reviewer", "merge"), merge()], extra: { publication: "internal" as const } },
   { label: "an internal batch merger followed by other work", remote: true, stages: [merge(undefined, "build"), build(null)], extra: { publication: "internal" as const } },
+  { label: "an internal batch merger with a fix stage on its fail edge", remote: true, stages: [{ ...merge(), onFail: { to: "fix", maxRounds: 1 } } as PipelineStageInput, run("fix", "builder", "merge")], extra: { publication: "internal" as const } },
   { label: "an internal lane whose merger names pull requests", remote: true, stages: [build(), merge("13@abcdef1, #14")], extra: { publication: "internal" as const } },
   { label: "a project without a remote", remote: false, stages: [build(), merge()], extra: {} },
   { label: "an internal lane without a remote", remote: false, stages: [build(), merge()], extra: { publication: "internal" as const } },
@@ -142,7 +146,7 @@ test.each([
 
   const rest = stages.filter(stage => stage.id !== "merge");
   const stage = stages.find(item => item.id === "merge")!;
-  if (rest.length && stage.next === null) {
+  if (stages.indexOf(stage) > 0) {
     savePipelines([]);
     const other = await f.stored(rest.map(item => ({ ...item, next: null })), extra);
     const added = await patchPipeline(other.id, { action: "add-stage", stage, after: rest.at(-1)!.id }, f.h.ports);
@@ -150,7 +154,7 @@ test.each([
     expect(added.pipeline!.stages.at(-1)!.effectiveRole.roleId).toBe("merger");
   }
   savePipelines([]);
-  const plain = await f.stored(stages.map(item => item.id === "merge" ? run("merge", "reviewer", item.next ?? null) : item), extra);
+  const plain = await f.stored(stages.map(item => item.id === "merge" ? { ...item, role: { roleId: "reviewer" } } as PipelineStageInput : item), extra);
   const changed = await patchPipeline(plain.id, { action: "override-stage", stageId: "merge", role: stage.role! }, f.h.ports);
   expect(changed.error).toBeUndefined();
   expect(changed.pipeline!.stages.find(item => item.id === "merge")!.effectiveRole.roleId).toBe("merger");
