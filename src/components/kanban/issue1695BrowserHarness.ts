@@ -6457,6 +6457,177 @@ function olderBoard(carried: readonly unknown[] = []) {
     swap: () => Object.assign(state, { set: "set-2", ids: ["joined", "kept", "gone"], retainedAt: OLDER_BOUNDS[1] }),
   };
 }
+/**
+ * A conversation's link to a finished task past the board's retention, on the
+ * desktop board. The summary leaves the task out, its id is one an older
+ * writer minted with a space on each side, and no card of it is drawn: its
+ * place is a row of the Hidden tray.
+ *
+ * The link is sent from the task's own project and from another one. The
+ * driver refuses the first read, so the shell's notice offers Retry with the
+ * tray closed and the page where it was, then answers the retry. The link
+ * must land on the task: the board of its project, the Hidden tray open under
+ * the control that leads to it, the task's row inside the tray and on the
+ * screen with its title, and the keyboard on that row's Show, reached at the
+ * button's middle. Done still holds its one card, no task was written and the
+ * browser stores what it stored before. Enter on the focused Show then stands
+ * the task's card in Done by one more read, again with nothing written.
+ *
+ * The link is the page's own event (`llv:mcp-navigate`), as a task chip in a
+ * conversation sends it; nothing is pressed by position or by label.
+ */
+export async function captureTaskLinkLandingFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const now = new Date("2026-06-10T12:00:00.000Z");
+  const titles = { work: "Prepare the quarterly export", done: "Publish the June summary", expired: "Archive the May exports", other: "Close the April ledger", elsewhere: "Review the border config" };
+  const row = (id: string, project: string, text: string, status: string, doneAt?: string) => ({ id, project, text: `${text}\nmore`, status, placement: "unplaced", assignments: [],
+    revision: `task-v1:${id.trim()}`, createdAt: "2026-05-01T00:00:00.000Z", updatedAt: doneAt ?? "2026-06-09T00:00:00.000Z", ...(doneAt ? { doneAt } : {}) });
+  const carried = [row("c1", "atlas", titles.work, "assigned"), row("c3", "atlas", titles.done, "done", "2026-06-10T09:00:00.000Z"), row("b1", "borealis", titles.elsewhere, "assigned")];
+  const omitted = [row(" o2 ", "atlas", titles.expired, "done", "2026-06-02T00:00:00.000Z"), row("o3", "atlas", titles.other, "done", "2026-06-01T00:00:00.000Z")];
+  const target = omitted[0]!;
+  const state = { record: "answer" as "answer" | "refuse", requests: [] as string[], writes: [] as string[] };
+  const server = await serveEvidenceFixture(out, undefined, {
+    "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 2 }, { project: "borealis", displayName: "Borealis", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-06-07T12:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: omitted.length, set: "set-1" } } } }),
+    "/api/tasks": (request: Request) => {
+      if (request.method !== "GET") {
+        state.writes.push(`${request.method} ${new URL(request.url).search}`);
+        return new Response(null, { status: 500 });
+      }
+      const params = new URL(request.url).searchParams;
+      const ids = params.getAll("id");
+      /* A page of the tray's own list, or its check of rows it drew. */
+      if (params.has("status")) return Response.json({ tasks: omitted.filter((task) => !ids.length || ids.includes(task.id)), nextCursor: null });
+      state.requests.push(`byId:${ids.join("|")}`);
+      if (state.record === "refuse") return new Response(null, { status: 503 });
+      return Response.json({ tasks: omitted.filter((task) => ids.includes(task.id)).map((task) => ({ ...task, details: "Moved to cold storage." })) });
+    },
+  });
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    /* The contrast of two drawn colours, as the browser resolves them. */
+    const contrast = (first: string, second: string) => {
+      const probe = document.createElement("canvas").getContext("2d")!;
+      const luminance = (colour: string) => {
+        probe.clearRect(0, 0, 1, 1);
+        probe.fillStyle = colour;
+        probe.fillRect(0, 0, 1, 1);
+        const [red, green, blue] = [...probe.getImageData(0, 0, 1, 1).data].map((value) => {
+          const share = value / 255;
+          return share <= 0.03928 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * red! + 0.7152 * green! + 0.0722 * blue!;
+      };
+      const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a);
+      return (high! + 0.05) / (low! + 0.05);
+    };
+    const tray = document.querySelector(".hidden-tray");
+    const targetRow = tray?.querySelector("[data-tray-target]") ?? null;
+    const action = targetRow?.querySelector<HTMLElement>(".show") ?? null;
+    const actionBox = box(action);
+    const hit = actionBox ? document.elementFromPoint((actionBox.left + actionBox.right) / 2, (actionBox.top + actionBox.bottom) / 2) : null;
+    const notice = document.querySelector("[data-task-link-notice]");
+    /* What the browser keeps, less the two records any visit to a project
+       writes: the project on screen and the copy of its board a new document
+       paints from. A pinned task, a collapsed group or a sort would show here. */
+    const stored = Object.fromEntries(Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)!)
+      .filter((key) => key !== "llvProject" && key !== "llvBoards").sort().map((key) => [key, localStorage.getItem(key)]));
+    return {
+      screen: { width: innerWidth, height: innerHeight }, hash: location.hash,
+      notice: notice?.querySelector("[data-task-read]")?.getAttribute("data-task-read") ?? (notice?.querySelector("[data-phone-task-gone]") ? "gone" : null),
+      retry: Boolean(notice?.querySelector("[data-task-read] button")),
+      tray: box(tray), trayHead: tray?.querySelector(".head")?.textContent ?? null,
+      target: targetRow ? { id: targetRow.getAttribute("data-hidden-task") ?? targetRow.getAttribute("data-hidden-group"), title: targetRow.querySelector(".title")?.textContent ?? null, box: box(targetRow) } : null,
+      action: action ? { text: action.textContent ?? "", box: actionBox, focused: document.activeElement === action, reached: Boolean(hit && action.contains(hit)),
+        ring: `${getComputedStyle(action).outlineStyle} ${getComputedStyle(action).outlineWidth}`, ringContrast: contrast(getComputedStyle(action).outlineColor, getComputedStyle(tray!).backgroundColor) } : null,
+      focus: document.activeElement ? `${document.activeElement.tagName.toLowerCase()}${document.activeElement.className ? `.${String(document.activeElement.className).split(" ")[0]}` : ""}` : null,
+      doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
+      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title')].map((element) => element.textContent ?? ""),
+      hidden: document.querySelector('[data-bar="project"]')?.getAttribute("data-hidden-count") ?? null,
+      patches: (window as unknown as { evidence?: { taskPatches?: unknown[] } }).evidence?.taskPatches?.length ?? 0,
+      stored: JSON.stringify(stored),
+      pinned: Object.keys(stored).filter((key) => key.startsWith("llvTaskExpand:") && stored[key] !== "[]"),
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const look of [{ width: 1000, height: 700, lang: "en", theme: "dark" }, { width: 1440, height: 900, lang: "uk", theme: "light" }] as const) for (const from of ["atlas", "borealis"] as const) {
+      const name = `${from}-${look.width}-${look.lang}-${look.theme}`;
+      state.record = "answer";
+      state.requests.length = 0;
+      state.writes.length = 0;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline#p=${from}`, { width: look.width, height: look.height }, look.theme, look.lang, "reduce", false, 1, now);
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const shot = async (step: string) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, requests: [...state.requests], writes: [...state.writes] });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      try {
+        /* The board of the project the link is sent from, with its own card drawn. */
+        await page.locator(`.card[data-id="task:${from === "atlas" ? "c1" : "b1"}"]`).waitFor({ timeout: 30_000 });
+        const before = await read(page);
+        if (before.tray) fail("before", "the Hidden tray is open before any link");
+
+        state.record = "refuse";
+        await page.evaluate((id) => { window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); }, target.id);
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').waitFor({ timeout: 15_000 });
+        const refused = await shot("01-refused");
+        if (refused.tray || refused.target) fail("01-refused", "the tray opened on a refused read");
+        if (refused.hash !== `#p=${from}`) fail("01-refused", `the page moved to ${refused.hash}`);
+        if (state.requests.join() !== `byId:${target.id}`) fail("01-refused", `the reads were ${JSON.stringify(state.requests)}`);
+
+        state.record = "answer";
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').click();
+        await page.locator(".hidden-tray [data-tray-target]").waitFor({ timeout: 10_000 });
+        await page.locator("[data-task-link-notice]").waitFor({ state: "detached", timeout: 10_000 });
+        const landed = await shot("02-landed");
+        if (landed.hash !== "#p=atlas") fail("02-landed", `the page stands on ${landed.hash}`);
+        if (landed.target?.id !== target.id || landed.target.title !== titles.expired) fail("02-landed", `the tray's target row is ${JSON.stringify(landed.target)}`);
+        if (!landed.action?.focused) fail("02-landed", `the keyboard is on ${landed.focus} while the row's Show should hold it`);
+        if (!landed.action?.reached) fail("02-landed", "the row's Show is covered at its middle");
+        /* The press on Retry was a pointer's: the ring is drawn all the same, and reads against the tray. */
+        if (landed.action?.ring !== "solid 2px") fail("02-landed", `the focused Show draws the ring ${landed.action?.ring}`);
+        else if (landed.action.ringContrast < 3) fail("02-landed", `the ring reads ${landed.action.ringContrast.toFixed(2)}:1 against the tray`);
+        const { tray, screen } = landed;
+        const rowBox = landed.target?.box;
+        if (!tray || !rowBox || rowBox.top < tray.top - 0.5 || rowBox.bottom > tray.bottom + 0.5 || rowBox.left < tray.left - 0.5 || rowBox.right > tray.right + 0.5) fail("02-landed", "the target row is outside the tray");
+        if (!tray || tray.left < 0 || tray.top < 0 || tray.right > screen.width + 0.5 || tray.bottom > screen.height + 0.5) fail("02-landed", "the tray leaves the screen");
+        if (landed.doneCards.join() !== "task:c3") fail("02-landed", `Done holds ${landed.doneCards.join() || "nothing"}`);
+        if (landed.hidden !== String(omitted.length)) fail("02-landed", `the bar counts ${landed.hidden} hidden`);
+        if (state.requests.join() !== `byId:${target.id},byId:${target.id}`) fail("02-landed", `the reads were ${JSON.stringify(state.requests)}`);
+        if (state.writes.length || landed.patches !== before.patches) fail("02-landed", `a task was written: ${JSON.stringify(state.writes)}, ${landed.patches - before.patches} patches`);
+        if (landed.stored !== before.stored) fail("02-landed", `the browser's stored values changed: ${landed.stored} from ${before.stored}`);
+        if (landed.pinned.length) fail("02-landed", `the link pinned ${landed.pinned.join()}`);
+
+        /* The focused action is the row's own Show: Enter stands the card in Done, by a read. */
+        await page.keyboard.press("Enter");
+        await page.locator(`.column[data-status="done"] .card[data-id="task:${target.id}"]`).waitFor({ timeout: 10_000 });
+        const shown = await shot("03-shown");
+        if ([...shown.doneCards].sort().join() !== [`task:${target.id}`, "task:c3"].sort().join()) fail("03-shown", `Done holds ${shown.doneCards.join()}`);
+        if (!shown.doneTitles.includes(titles.expired)) fail("03-shown", `Done reads ${shown.doneTitles.join(" | ")}`);
+        if (shown.tray) fail("03-shown", "the tray stayed open after Show");
+        if (state.writes.length || shown.patches !== before.patches) fail("03-shown", `Show wrote a task: ${JSON.stringify(state.writes)}, ${shown.patches - before.patches} patches`);
+        if (pageErrors.length) fail("page", pageErrors.join("; "));
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await shot("stopped").catch(() => {});
+      } finally {
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
 /** Ask the page for the catalog now instead of at its next poll. */
 const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event("llv:files-changed")); });
 
@@ -6482,6 +6653,11 @@ const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEven
  * The task that joined finished in a group the operator had hidden. One Show
  * on its row stands its own card in Done beside the first, and the success
  * line follows that card.
+ *
+ * This tray holds only older tasks, so it opens with no row drawn. Opened
+ * from ⋯ with the keyboard, at 1440 and 1000 px, focus must land on the first
+ * Show once the list answers, on Retry when it is refused, and return to ⋯
+ * on Escape.
  */
 export async function captureOlderTrayFrames(browser: Browser, out: string) {
   fs.mkdirSync(out, { recursive: true });
@@ -6546,6 +6722,7 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       try {
         /* The catalog that names the project also carries the count the Hidden row is drawn from. */
         await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
         await openTray();
         const listed = await shot("tray");
         if (listed.rows.join() !== "kept,gone,left") fail("tray", `the section lists ${listed.rows.join()}`);
@@ -6649,9 +6826,85 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
         await context.close();
       }
     }
+    /* The same keyboard open where the bar folds its controls into ⋯. */
+    for (const [lang, theme] of [["en", "dark"], ["uk", "light"]] as const) {
+      board.reset();
+      const name = `${lang}-${theme}-1000`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1000, height: 700 }, theme, lang, "reduce");
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      try {
+        await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
   } finally { server.stop(); }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
+}
+
+/** The Hidden tray opened from ⋯ with the keyboard alone, twice: with its
+    list answered and with it refused. Where focus rests is read each time,
+    and after Escape. Leaves the tray closed and the list answering. */
+async function olderTrayByKeyboard(
+  page: Page,
+  board: ReturnType<typeof olderBoard>,
+  shot: (step: string, extra?: Record<string, unknown>) => Promise<unknown>,
+  fail: (step: string, what: string) => void,
+) {
+  const focus = () => page.evaluate(() => {
+    const active = document.activeElement;
+    const tray = document.querySelector(".hidden-tray");
+    const row = active?.closest("[data-older-task]");
+    return {
+      on: !active || active === document.body ? "page"
+        : row && active.matches("button") ? `show:${row.getAttribute("data-older-task")}`
+        : active.closest("[data-older-failed]") && active.matches("button") ? "retry"
+        : active === tray ? "tray"
+        : active.hasAttribute("data-bar-more") ? "more" : active.tagName.toLowerCase(),
+      ring: active ? getComputedStyle(active).outlineStyle !== "none" : false,
+    };
+  });
+  const open = async (settled: string) => {
+    await page.locator("[data-bar-more]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator("[data-bar-more-hidden]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator(settled).first().waitFor({ timeout: 10_000 });
+  };
+  const escape = async (step: string) => {
+    await page.keyboard.press("Escape");
+    await page.locator(".hidden-tray").waitFor({ state: "detached", timeout: 5_000 });
+    const after = await focus();
+    if (after.on !== "more") fail(step, `Escape leaves focus on ${after.on}`);
+  };
+  /* The list answers: the first Show holds focus with no Tab pressed, and Enter is not needed to get there. */
+  await open(".hidden-tray [data-older-task]");
+  const answered = await focus();
+  await shot("keys", { focus: answered });
+  if (answered.on !== "show:kept") fail("keys", `after a keyboard open focus rests on ${answered.on}`);
+  if (!answered.ring) fail("keys", "the focused Show draws no focus ring");
+  await escape("keys");
+  /* The list is refused: Retry holds focus. */
+  board.state.list = "refuse";
+  await open(".hidden-tray [data-older-failed]");
+  const refused = await focus();
+  await shot("keys-refused", { focus: refused });
+  if (refused.on !== "retry") fail("keys-refused", `beside a refused list focus rests on ${refused.on}`);
+  await escape("keys-refused");
+  board.state.list = "answer";
 }
 
 /**

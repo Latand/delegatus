@@ -312,6 +312,82 @@ test("one failed read offers one retry for details and conversations", async () 
   } finally { globalThis.fetch = realFetch; }
 });
 
+/* The task changed after the board summary was built: the card's read answers
+   a newer revision than the row it was opened from. That is a successful
+   read, so the Details row keeps loading until the catalog carries the row. */
+test("a card opened from a row one revision behind its record keeps loading with no alert, then shows the details the catalog's newer row brings", async () => {
+  const { resetFilesClientCacheForTests, useFiles } = await import("@/hooks/useFiles");
+  const { setRuntimeBusForTests } = await import("@/hooks/runtimeBus");
+  const { emptyStore } = await import("@/components/runtime/runtimeModel");
+  const realFetch = globalThis.fetch;
+  const text = "Changed while the board was loading\nThe card reads for a human first.";
+  const asked = { catalog: 0, task: 0 };
+  let catalog = 1;
+  /* The first catalog answer is served at once; each later one waits here. */
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  setRuntimeBusForTests({
+    getState: () => ({ store: emptyStore(), connection: "offline", resyncedAt: null, lastEventAt: null, enabled: false, structuredHostsEnabled: false }),
+    start() {}, stop() {}, refresh: async () => true, subscribe: () => () => {}, subscribeFilesRevision: () => () => {},
+  });
+  globalThis.fetch = (async (input: string) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/files") {
+      asked.catalog += 1;
+      if (asked.catalog > 1) await gate;
+      return Response.json({ files: [], pipelines: [], tasks: [task("a", "assigned", text, { revision: REV(catalog), omitted: { details: true } })] },
+        { headers: { ETag: `"board-${catalog}"` } });
+    }
+    if (url.pathname !== "/api/tasks") return new Response(null, { status: 404 });
+    asked.task += 1;
+    return Response.json({ tasks: [task("a", "assigned", text, { revision: REV(2), details: AGENT_CONTEXT })] });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const server = scripted(() => []);
+  function LiveBoard() {
+    const data = useFiles();
+    return (
+      <KanbanBoard project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]} allTasks={[...data.tasks]}
+        drafts={[]} now={NOW} loaded={data.loaded} catalogFailures={0} selection={new Set()} onOpenConversations={() => {}} seatRefs={null}
+        mutationPorts={server.ports} />
+    );
+  }
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const settle = async (holds: () => boolean) => {
+    const deadline = performance.now() + 2000;
+    while (!holds() && performance.now() < deadline) await tick(5);
+    expect(holds()).toBe(true);
+  };
+  try {
+    // The catalog's answer to the card's question is held back.
+    flushSync(() => root.render(<LiveBoard />));
+    await settle(() => cardEl(host, "a") !== null && asked.task === 1 && asked.catalog === 2);
+    click(toggle(host, "a"));
+    await tick(30);
+    const card = cardEl(host, "a")!;
+    expect(card.querySelector(".details [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    expect(card.querySelector('[role="alert"]')).toBeNull();
+    expect(card.querySelector("[data-task-read=failed]")).toBeNull();
+    expect(detailsText(host, "a")).toBeNull();
+    expect(asked).toEqual({ catalog: 2, task: 1 });
+
+    catalog = 2;
+    release();
+    await settle(() => detailsText(host, "a") !== null);
+    expect(detailsText(host, "a")?.textContent).toBe(AGENT_CONTEXT);
+    expect(cardEl(host, "a")!.querySelector("[data-task-read]")).toBeNull();
+    expect(cardEl(host, "a")!.querySelector('[role="alert"]')).toBeNull();
+    expect(asked).toEqual({ catalog: 2, task: 2 });
+  } finally {
+    flushSync(() => root.unmount());
+    resetFilesClientCacheForTests();
+    setRuntimeBusForTests(null);
+    globalThis.fetch = realFetch;
+  }
+});
+
 test.each(["", "Local draft"])("a partial poll during a details edit preserves %j until conflict resolution", async draft => {
   const fetcher = globalThis.fetch;
   globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect: () => {} });

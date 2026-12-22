@@ -220,9 +220,12 @@ function Probe() {
   return <div data-loaded={String(data.loaded)} data-cached={String(Boolean(data.cached))}>{data.files.map((file) => file.path).join(",") || "empty"}</div>;
 }
 
-for (const phase of ["headers", "body"] as const) {
+/* `held`: the superseded reply stays unanswered until the replacement has
+   painted. The catalog reads share one queue, so a reply nobody may paint
+   must not keep the new reader's board empty for as long as it takes. */
+for (const held of [false, true]) for (const phase of ["headers", "body"] as const) {
   test.each(["solo confirmation", "team confirmation", "replacement", "rescope"] as const)(
-    `a live board reloads after %s while its first catalog awaits ${phase}`, async (transition) => {
+    `a live board reloads after %s while its first catalog ${held ? "stays held in its" : "awaits"} ${phase}`, async (transition) => {
       const { setTeamViewForTests } = await import("@/components/team/teamClient");
       const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
       const { buildPipeline } = await import("@/lib/pipelines/store");
@@ -242,11 +245,13 @@ for (const phase of ["headers", "body"] as const) {
       const firstRequest = new Promise<void>(resolve => { started = resolve; });
       let answer!: () => void;
       const requests: string[] = [];
+      let firstSignal: AbortSignal | null | undefined;
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         if (init?.method === "HEAD") return new Response(null);
         expect(init?.method ?? "GET").toBe("GET");
         requests.push(String(input));
         if (requests.length === 1) {
+          firstSignal = init?.signal;
           if (phase === "headers") return new Promise<Response>(resolve => {
             answer = () => resolve(Response.json(stale));
             started();
@@ -287,12 +292,22 @@ for (const phase of ["headers", "body"] as const) {
         else setTeamViewForTests(team(transition === "replacement" ? "member-b" : "member-a"));
         // A confirmed refresh with the same signature owes no additional read.
         setWorkspacesForTests(workspaces(transition === "rescope" ? "harbor" : "atlas"));
-        answer();
+        if (!held) answer();
         await Promise.race([currentPainted, new Promise<never>((_, reject) => {
           deadline = setTimeout(() => reject(new Error("authority replacement did not repaint the board")), 1500);
         })]);
         expect(host.textContent).toBe("/sessions/current.jsonl,Idempotent refunds");
         expect(requests).toEqual([filesApiUrl(null, "/sessions/pinned.jsonl"), filesApiUrl(null, "/sessions/pinned.jsonl")]);
+        if (held) {
+          /* The earlier reader's request was cancelled, and its reply, let go
+             only now, paints over nothing. */
+          expect(firstSignal?.aborted).toBe(true);
+          answer();
+          for (let turn = 0; turn < 10; turn += 1) await new Promise(resolve => setTimeout(resolve, 0));
+          flushSync(() => undefined);
+          expect(host.textContent).toBe("/sessions/current.jsonl,Idempotent refunds");
+          expect(requests.length).toBe(2);
+        }
         expect(seen.flat()).not.toContain("/sessions/alpha.jsonl");
         expect(seen.flat()).not.toContain("/sessions/beta.jsonl");
         expect(seen.flat()).not.toContain("Stale card");
@@ -342,6 +357,231 @@ test.each(["confirmation", "replacement", "rescope", "revocation"] as const)(
     } finally { unsubscribe(); cache.dispose(); }
   },
 );
+
+for (const phase of ["headers", "body"] as const) {
+  test.each(["confirmation", "replacement", "rescope", "revocation"] as const)(
+    `a superseded catalog held in its ${phase} frees the queue at authority %s and publishes nothing when released`, async (transition) => {
+      let authority: { owner: string; signature: string } | null = transition === "confirmation"
+        ? null : { owner: "member-a", signature: "member-a:atlas" };
+      let started!: () => void;
+      const reading = new Promise<void>(resolve => { started = resolve; });
+      let finish!: () => void;
+      const signals: Array<AbortSignal | null | undefined> = [];
+      let cancelled = 0;
+      const cache = createFilesClientCache(async (_input, init) => {
+        signals.push(init?.signal);
+        if (signals.length > 1) return Response.json(BODY, { headers: { ETag: ETAG } });
+        const response = Response.json({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, { headers: { ETag: '"stale"' } });
+        const cancel = response.body!.cancel.bind(response.body);
+        response.body!.cancel = async (reason?: unknown) => { cancelled += 1; return cancel(reason); };
+        if (phase === "headers") return new Promise<Response>(resolve => { finish = () => resolve(response); started(); });
+        const read = response.text.bind(response);
+        response.text = async () => {
+          await new Promise<void>(resolve => { finish = resolve; started(); });
+          return read();
+        };
+        return response;
+      }, { authority: () => authority });
+      const seen: string[] = [];
+      const unsubscribe = cache.subscribe(data => { seen.push(...data.files.map(file => file.path)); });
+      const within = <T,>(work: Promise<T>, what: string) => {
+        let timer: ReturnType<typeof setTimeout>;
+        return Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(what)), 1000); })])
+          .finally(() => clearTimeout(timer));
+      };
+      try {
+        const superseded = cache.revalidate();
+        const queued = cache.revalidate();
+        await reading;
+        authority = transition === "revocation" ? null : { owner: transition === "replacement" ? "member-b" : "member-a",
+          signature: transition === "rescope" ? "member-a:harbor" : "current" };
+        cache.refreshCreationAuthority();
+        /* The reply is still held: the earlier read ends with nothing, and the
+           read queued behind it goes out for the reader that stands now. */
+        expect((await within(superseded, "the superseded read kept the catalog queue")).files).toEqual([]);
+        expect(signals[0]?.aborted).toBe(true);
+        expect((await within(queued, "the queued read never left")).files.map(file => file.path)).toEqual(BODY.files.map(file => file.path));
+        expect(signals.length).toBe(2);
+        expect(signals[1]?.aborted).toBe(false);
+        expect(cache.certifiedGlobal()?.etag).toBe(ETAG);
+        finish();
+        for (let turn = 0; turn < 10; turn += 1) await new Promise(resolve => setTimeout(resolve, 0));
+        /* Its body is let go unread, and what this document certified stands. */
+        expect(cancelled).toBe(1);
+        expect(cache.read().files.map(file => file.path)).toEqual(BODY.files.map(file => file.path));
+        expect(cache.certifiedGlobal()?.etag).toBe(ETAG);
+        expect(seen).not.toContain("/sessions/stale.jsonl");
+        expect(signals.length).toBe(2);
+      } finally { unsubscribe(); cache.dispose(); }
+    },
+  );
+}
+
+test("a superseded catalog released after the replacement is never stored for the next document", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const store = memoryFilesSnapshotStore();
+  setTeamViewForTests(null);
+  resetFilesClientCacheForTests(store);
+  const stamped = (body: unknown, etag: string) => Response.json(body, { headers: { ETag: etag, [FILES_AUTHORITY_HEADER]: filesAuthorityStamp("solo", "solo") } });
+  const current = { ...BODY, files: [{ ...BODY.files[0], path: "/sessions/current.jsonl" }] };
+  let started!: () => void;
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  let release!: () => void;
+  let requests = 0;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === "HEAD") return new Response(null);
+    if (++requests > 1) return stamped(current, '"current"');
+    const response = stamped({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, '"stale"');
+    const read = response.text.bind(response);
+    response.text = async () => {
+      await new Promise<void>(resolve => { release = resolve; started(); });
+      return read();
+    };
+    return response;
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  const settle = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+  };
+  try {
+    flushSync(() => root.render(<Probe />));
+    await reading;
+    setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+      approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+    } });
+    await settle();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(requests).toBe(2);
+    release();
+    await settle();
+    persistFilesSnapshotForTests();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(store.current()?.etag).toBe('"current"');
+    expect(store.current()?.text).toBe(JSON.stringify(current));
+  } finally {
+    flushSync(() => root.unmount());
+  }
+});
+
+/* The order a slow network gives: the catalog read goes out before the
+   reader is known, the reader's answer ends that read, and the browser idles
+   before the replacement answers. The idle turns are scripted; no seam
+   writes for the document. */
+test("a first read superseded by its reader still stores the replacement catalog, and never the superseded body", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
+  const solo = { mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } } as TeamView;
+  const store = memoryFilesSnapshotStore();
+  setTeamViewForTests(null);
+  resetFilesClientCacheForTests(store);
+  const idle: Array<() => void> = [];
+  const runIdle = () => { for (const turn of idle.splice(0)) turn(); };
+  Object.assign(globalThis, { requestIdleCallback: (turn: () => void) => idle.push(turn) });
+  const stamp = filesAuthorityStamp("solo", "solo");
+  const stamped = (body: unknown, etag: string) => Response.json(body, { headers: { ETag: etag, [FILES_AUTHORITY_HEADER]: stamp } });
+  const current = { ...BODY, files: [{ ...BODY.files[0], path: "/sessions/current.jsonl" }] };
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === "HEAD") return Promise.resolve(new Response(null));
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  const settle = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+  };
+  try {
+    flushSync(() => root.render(<Probe />));
+    await settle();
+    expect(answers.length).toBe(1);
+    // The reader answers while the first read is out: that read ends, a replacement goes out.
+    setTeamViewForTests(solo);
+    await settle();
+    expect(answers.length).toBe(2);
+    // The browser idles before the replacement answers: nothing is certified, nothing is stored.
+    expect(idle.length).toBe(1);
+    runIdle();
+    await settle();
+    expect(store.current()).toBeNull();
+    // The superseded body arrives late and is never stored, on any idle turn.
+    answers[0]!(stamped({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, '"stale"'));
+    await settle();
+    runIdle();
+    await settle();
+    expect(store.current()).toBeNull();
+    expect(host.textContent).toBe("empty");
+    // The replacement answers: its catalog reaches the store on the next idle turn, under the reader's stamp.
+    answers[1]!(stamped(current, '"current"'));
+    await settle();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(idle.length).toBe(1);
+    runIdle();
+    await settle();
+    expect(store.current()?.etag).toBe('"current"');
+    expect(store.current()?.text).toBe(JSON.stringify(current));
+    expect(store.current()?.authority).toEqual({ owner: "solo", signature: "solo" });
+    // The first write is done: a later load asks for no further idle turn.
+    window.dispatchEvent(new Event(FILES_CHANGED_EVENT));
+    await settle();
+    expect(answers.length).toBe(3);
+    answers[2]!(new Response(null, { status: 304, headers: { ETag: '"current"', [FILES_AUTHORITY_HEADER]: stamp } }));
+    await settle();
+    expect(idle.length).toBe(0);
+  } finally {
+    flushSync(() => root.unmount());
+    delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback;
+  }
+});
+
+/* The other side of the same count: a certified catalog that cannot be
+   stored as it is settles the first write, so later loads serialize nothing. */
+test("a certified catalog that is not storable settles the first write, and an unstamped one is asked about again without being stored", async () => {
+  const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
+  const stamp = filesAuthorityStamp("solo", "solo");
+  for (const [name, body, headers, asksAgain] of [
+    ["a catalog carrying secret request notices", { ...BODY, secretRequestNotices: [{ id: "notice" }] }, { [FILES_AUTHORITY_HEADER]: stamp }, false],
+    ["an answer that names no reader", BODY, {}, true],
+  ] as const) {
+    const store = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(store);
+    const idle: Array<() => void> = [];
+    Object.assign(globalThis, { requestIdleCallback: (turn: () => void) => idle.push(turn) });
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => init?.method === "HEAD"
+      ? new Response(null) : Response.json(body, { headers: { ETag: ETAG, ...headers } })) as typeof fetch;
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    const settle = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync(() => undefined);
+    };
+    try {
+      flushSync(() => root.render(<Probe />));
+      await settle();
+      expect({ name, loaded: host.firstElementChild?.getAttribute("data-loaded"), turns: idle.length }).toEqual({ name, loaded: "true", turns: 1 });
+      for (const turn of idle.splice(0)) turn();
+      await settle();
+      expect({ name, stored: store.current() }).toEqual({ name, stored: null });
+      window.dispatchEvent(new Event(FILES_CHANGED_EVENT));
+      await settle();
+      expect({ name, turns: idle.length }).toEqual({ name, turns: asksAgain ? 1 : 0 });
+      for (const turn of idle.splice(0)) turn();
+      await settle();
+      expect({ name, stored: store.current() }).toEqual({ name, stored: null });
+    } finally {
+      flushSync(() => root.unmount());
+      document.body.replaceChildren();
+      delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback;
+    }
+  }
+});
 
 test("the board's rows paint from the stored answer before the request answers, then certify on a 304", async () => {
   const store = memoryFilesSnapshotStore(record());

@@ -7161,16 +7161,28 @@ describe("self-update reload notice", () => {
     } finally { await browser.close(); }
   }, 300_000);
 
-  browserTest("the Hidden tray's older section lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
+  browserTest("the Hidden tray's older section takes keyboard focus on its first row or Retry, lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
     const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
     const browser = await chromium.launch(LAUNCH);
     try {
       const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
       expect(result.failures).toEqual([]);
-      /* en and uk, light and dark, each read at the tray, under the pointer, while the list is read again, at its
-         refusal, with the joined task, at the refused record, the opened card, the task that is gone and the card
-         that stands over its group's hide. */
-      expect(result.frames).toBe(36);
+      /* en and uk, light and dark, each read after a keyboard open with the list answered and refused, at the
+         tray, under the pointer, while the list is read again, at its refusal, with the joined task, at the
+         refused record, the opened card, the task that is gone and the card that stands over its group's hide;
+         then the two keyboard opens again at 1000 px, en dark and uk light. */
+      expect(result.frames).toBe(48);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("a conversation's link to a finished task past its retention lands on that task's row of the Hidden tray with the keyboard on its Show, from its own project and from another, with Done as it was and nothing written", async () => {
+    const { captureTaskLinkLandingFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureTaskLinkLandingFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "task-link-landing/desktop"));
+      expect(result.failures).toEqual([]);
+      /* 1000 px en dark and 1440 px uk light, from the task's project and from another, each read refused, landed and shown. */
+      expect(result.frames).toBe(12);
     } finally { await browser.close(); }
   }, 300_000);
 });
@@ -53206,7 +53218,7 @@ describe("board summary attempt provenance", () => {
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
       status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: "revision-a" })) : [lane],
+      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
@@ -53214,14 +53226,22 @@ describe("board summary attempt provenance", () => {
     let refuseNext = false;
     let held: Promise<void> | null = null;
     let releaseRead = () => {};
+    /* The revision the summary row carries and the one the lane read answers:
+       they differ while a lane has changed after the summary was built. */
+    let carried = "revision-a";
+    let stored = "revision-a";
+    let catalogAsked = 0;
+    let catalogHeld: Promise<void> | null = null;
+    let releaseCatalog = () => {};
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
+      "/api/files": async () => { catalogAsked += 1; if (catalogHeld) await catalogHeld; return Response.json(payload(summary)); },
+      "/api/tasks": () => Response.json({ tasks }),
       "/api/pipelines/summary-lane": async () => {
         if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
         if (held) await held;
-        return Response.json({ pipeline: lane, revision: "revision-a" });
+        return Response.json({ pipeline: lane, revision: stored });
       },
     });
     /* The lane read notice in the stages window: how near its text comes to the
@@ -53256,6 +53276,7 @@ describe("board summary attempt provenance", () => {
         for (const projected of [false, true]) {
           summary = projected;
           refuseNext = projected;
+          carried = stored = "revision-a";
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
@@ -53285,8 +53306,25 @@ describe("board summary attempt provenance", () => {
               await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
               const loading = await laneNotice(page);
               await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
+              /* The lane changed after the summary was built: the held read answers a
+                 newer revision than the row. That read succeeded, so the notice keeps
+                 waiting, with no error and no Retry, while the catalog it asked for is
+                 on its way; the row that catalog brings is read and drawn. */
+              stored = "revision-b";
+              const askedBefore = catalogAsked;
+              catalogHeld = new Promise<void>((resolve) => { releaseCatalog = () => { catalogHeld = null; resolve(); }; });
               releaseRead();
-              readings.push({ name, failed, loading });
+              for (const deadline = Date.now() + 10000; catalogAsked === askedBefore && Date.now() < deadline;) await page.waitForTimeout(20);
+              await page.waitForTimeout(100);
+              const waiting = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-waiting.png") });
+              const alerts = await page.locator('[data-stages-sheet] [role="alert"]').count();
+              carried = "revision-b";
+              releaseCatalog();
+              await page.locator("[data-stages-sheet] [data-lane-read]").waitFor({ state: "detached", timeout: 10000 });
+              readings.push({ name, failed, loading, waiting, catalogAsked: catalogAsked - askedBefore });
+              expect({ name, asked: catalogAsked > askedBefore, state: waiting.state, retry: waiting.retry, alerts, color: waiting.color })
+                .toEqual({ name, asked: true, state: "loading", retry: null, alerts: 0, color: waiting.muted });
               /* Both states keep the window's inset; the failure reads as an error and the wait as a quiet line. */
               expect({ name, edge: failed.edge >= 12, color: failed.color }).toEqual({ name, edge: true, color: failed.danger });
               expect({ name, edge: loading.edge >= 12, color: loading.color, fontSize: loading.fontSize })

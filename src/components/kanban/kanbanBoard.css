@@ -1559,6 +1559,9 @@
 .kb .menu .swatch:hover, .kb .menu .swatch:focus-visible { background: var(--c, transparent); }
 .kb .menu .swatch:hover { filter: brightness(0.95); }
 .kb .popover.hidden-tray .sec-label { font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); padding: 8px 8px 2px; }
+/* The row a link opened the tray for: its Show holds the keyboard, and the ring says so whatever opened the tray
+   (a pointer press on the link draws no keyboard ring by itself). */
+.kb .popover.hidden-tray .row[data-tray-target] .show:focus { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .kb .popover [data-older-failed] .t .meta { color: var(--color-danger); }
 .kb .popover .row .t .meta .working { color: var(--color-success); font-weight: 600; }
 .kb .popover .row .engine { flex-shrink: 0; margin: 0 6px; }

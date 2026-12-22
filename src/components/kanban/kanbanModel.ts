@@ -20,7 +20,7 @@ import { sameFileExceptSizeAndMtime, taskWorkflowMembershipKey, type TaskWorkflo
 import { workingSince } from "@/components/workingSince";
 import { isWorkingAgent, workingAgentCount } from "@/components/workingAgents";
 import { turnIsRunning } from "@/components/turnDuration";
-import { DONE_TASK_BOARD_RETENTION_MS, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
+import { DONE_TASK_BOARD_RETENTION_MS, finishedPastRetention, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { bandHoldsMembers } from "@/components/scheme/taskBands";
 
@@ -763,8 +763,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       // taskShowsOnBoard reads the clock only at completion + retention; its
       // resurfacing checks read the immutable membership/seat/lane inputs.
       // Optimistically completing a task starts its window at this tick.
-      const expired = status === "done" && task.status === "done"
-        && now * 1000 > Date.parse(task.doneAt ?? task.updatedAt) + DONE_TASK_BOARD_RETENTION_MS;
+      const expired = status === "done" && finishedPastRetention(task, now * 1000);
       const opened = input.opened?.has(task.id) ?? false;
       const dependencies = [band, task, status, input.seat, pipelines, holdsSeat, laneWorkedRecently, expired, opened];
       const previous = cache?.visibility.get(band.id);

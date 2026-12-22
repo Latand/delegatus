@@ -16,7 +16,7 @@ import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, ty
 import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
-import { FILES_CHANGED_EVENT } from "@/lib/filesEvents";
+import { FILES_CHANGED_EVENT, requestFilesRefresh } from "@/lib/filesEvents";
 import { CREATION_RECEIPT_LIMIT, usableSnapshot, usableCreationLocators, FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, indexedDbFilesSnapshotStore, type CreationLocator, type CreationLocators, type FilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import type { PipelineCreationReceipt } from "@/lib/pipelines/creationQueue";
 import type { Flow } from "@/lib/flows/types";
@@ -29,7 +29,7 @@ import type { StateWriteHealth } from "@/lib/state/diskFull";
 import type { BoardWindow, FileEntry, FilesResponse, ProjectCatalogEntry } from "@/lib/types";
 import type { Workflow } from "@/lib/workflows/types";
 
-import { boundedRead } from "./boundedRead";
+import { boundedRead, TASK_READ_TIMEOUT_MS } from "./boundedRead";
 import { createBoundedPublisher, type BoundedPublisher } from "./boundedTransition";
 import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeFrame } from "./runtimeBus";
 
@@ -199,7 +199,15 @@ type CompletionRetry = {
   controller?: AbortController;
 };
 
-type RecordResult = boolean | "missing";
+/** How one record read ended. `"missing"`: the server answered that the id is
+    no task this reader can be told about. `"withheld"`: it answered a task,
+    in a project this reader's catalog does not show, so the record cannot be
+    drawn here and the id is still a task. `"overtaken"`: the server answered
+    a full record at another revision than the catalog row's, so the record
+    and the catalog disagree only until the catalog moves; the reader keeps
+    waiting for that row. `false`: the read failed or went unanswered, and
+    says nothing either way. */
+type RecordResult = boolean | "missing" | "withheld" | "overtaken";
 
 export interface FilesClientCache {
   /** The server window minus older tasks carried locally after a direct read. */
@@ -251,11 +259,13 @@ export interface FilesClientCache {
   /** Read one task's full record (`/api/tasks?id=`) into the bounded hydrated
       map. The board summary row is shown as that record while both carry the
       same revision (docs/design/board-cold-load-summary.md, "Card open").
-      Resolves "missing" for an absent task and false for a failed or stale read. */
+      Resolves "missing" for an absent task, "withheld" for a task this
+      reader's catalog cannot place, "overtaken" for a record answered at
+      another revision than the row's, and false for a failed read. */
   catalogEpoch(): number;
   readTaskRecord(id: string, retry?: boolean): Promise<RecordResult>;
   /** The same for one lane (`GET /api/pipelines/:id`), matched on `boardRevision`. */
-  readPipelineRecord(id: string, retry?: boolean): Promise<boolean>;
+  readPipelineRecord(id: string, retry?: boolean): Promise<boolean | "overtaken">;
   /** Layer a freshly admitted launch conversation (the client-built
       `spawn:<launchId>` card, issue #919) over the server snapshot without a
       refetch, so the board renders the live window the moment the spawn receipt
@@ -283,6 +293,29 @@ export interface FilesClientCache {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+/** `work`, or the abort of `signal` the moment it happens, whatever the
+    transport does with the signal it was given. An answer that arrives after
+    the abort goes to `late`, so nothing it holds stays open. */
+function settledOrAborted<T>(work: Promise<T>, signal: AbortSignal, late?: (value: T) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let aborted = false;
+    const abort = () => {
+      aborted = true;
+      reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    work.then((value) => {
+      signal.removeEventListener("abort", abort);
+      if (aborted) late?.(value);
+      else resolve(value);
+    }, (error) => {
+      signal.removeEventListener("abort", abort);
+      if (!aborted) reject(error);
+    });
+  });
 }
 
 /** A completion retry that reached the network while the tab was hidden. Not
@@ -459,6 +492,11 @@ export function createFilesClientCache(
      forward. Unknown means nothing to compare against. */
   let shownBuilt: FilesBuilt | undefined;
   let requestQueue: Promise<void> = Promise.resolve();
+  /* The catalog reads on the wire. One runs at a time and every other waits in
+     `requestQueue` behind it, so a read whose reader was replaced is cancelled
+     where the replacement happens: an answer nobody may paint, held in its
+     headers or its body, must not keep the new reader's board empty. */
+  const catalogReads = new Set<AbortController>();
   let authority = hooks.authority?.() ?? null;
   let authorityGeneration = 0;
   let catalogEpoch = 0;
@@ -505,6 +543,7 @@ export function createFilesClientCache(
     const old = authority;
     authority = next;
     authorityGeneration++;
+    for (const controller of catalogReads) controller.abort();
     for (const controller of reservationControllers) controller.abort();
     reserved = 0;
     for (const controller of creationControllers) controller.abort();
@@ -767,7 +806,7 @@ export function createFilesClientCache(
   const mergedTasks = new WeakMap<BoardTask, { full: BoardTask; merged: BoardTask }>();
   const mergedPipelines = new WeakMap<Pipeline, { full: Pipeline; merged: Pipeline }>();
   const taskReads = new Map<string, Promise<RecordResult>>();
-  const pipelineReads = new Map<string, Promise<boolean>>();
+  const pipelineReads = new Map<string, Promise<boolean | "overtaken">>();
   /* Bumped on every change to either map: a composition with no other
      overlay is reused while its source rows and this version stand, so an
      opened card does not make every publish re-derive the board. */
@@ -1250,6 +1289,8 @@ export function createFilesClientCache(
     }
   };
 
+  /** One catalog read under its own controller: the caller's signal reaches it,
+      and so does a change of reader (`catalogReads`). */
   const runRevalidate = async (
     pinnedPath?: string | null,
     revision?: number,
@@ -1258,6 +1299,28 @@ export function createFilesClientCache(
     completionRetryAttempt = 0,
     completionRetry?: CompletionRetry,
     externalSignal?: AbortSignal,
+  ): Promise<FilesData> => {
+    const read = new AbortController();
+    const forward = () => read.abort(externalSignal?.reason);
+    if (externalSignal?.aborted) forward();
+    else externalSignal?.addEventListener("abort", forward, { once: true });
+    catalogReads.add(read);
+    try {
+      return await readCatalog(read, pinnedPath, revision, requiredGeneration, logicalGeneration, completionRetryAttempt, completionRetry);
+    } finally {
+      catalogReads.delete(read);
+      externalSignal?.removeEventListener("abort", forward);
+    }
+  };
+
+  const readCatalog = async (
+    read: AbortController,
+    pinnedPath: string | null | undefined,
+    revision: number | undefined,
+    requiredGeneration: number | undefined,
+    logicalGeneration: number | undefined,
+    completionRetryAttempt: number,
+    completionRetry: CompletionRetry | undefined,
   ): Promise<FilesData> => {
     if (disposed) return snapshot;
     const accessGeneration = authorityGeneration;
@@ -1279,18 +1342,29 @@ export function createFilesClientCache(
       [BOARD_PROTOCOL_HEADER]: "2",
       ...(typeof representation?.raw?.boardScope === "string" ? { [BOARD_SCOPE_HEADER]: representation.raw.boardScope } : {}),
     } : {}) };
-    const signal = completionRetry?.controller?.signal ?? externalSignal;
-    const init = { headers: requestHeaders, ...(signal ? { signal } : {}) };
+    /* A retry's own controller (its cancellation) ends this read as well; it
+       lives no longer than the read, so its listener needs no removal. */
+    const retrySignal = completionRetry?.controller?.signal;
+    retrySignal?.addEventListener("abort", () => read.abort(retrySignal.reason), { once: true });
+    const init = { headers: requestHeaders, signal: read.signal };
+    const release = (late: Response) => { void late.body?.cancel().catch(() => {}); };
+    /* A read cancelled because its reader was replaced answers what the cache
+       holds now, as an answer that arrived for the earlier reader does. Any
+       other cancellation is the caller's and reaches it as the abort it is. */
+    const superseded = () => disposed || accessGeneration !== authorityGeneration;
     let response: Response;
     try {
-      response = await fetcher(url, init);
+      response = await settledOrAborted(fetcher(url, init), read.signal, release);
+    } catch (error) {
+      if (superseded()) return snapshot;
+      throw error;
     } finally {
       if (completionRetry) completionRetry.controller = undefined;
     }
-    if (disposed || accessGeneration !== authorityGeneration) {
+    if (superseded()) {
       // Release an unread body when authority changes while headers arrive.
       // Cancellation must not hold the catalog queue if the transport stalls.
-      void response.body?.cancel().catch(() => {});
+      release(response);
       return snapshot;
     }
     if (completionRetry && !ownsCompletionRetry(url, completionRetry)) return snapshot;
@@ -1379,8 +1453,17 @@ export function createFilesClientCache(
     }
     if (!response.ok) throw new Error(`files request failed: ${response.status}`);
     const etag = response.headers.get("ETag");
-    const text = await response.text();
-    if (disposed || accessGeneration !== authorityGeneration) return snapshot;
+    let text: string;
+    try {
+      /* The body phase is cancelled like the headers: the queue moves on at
+         once, and the transport is told to stop sending. */
+      text = await settledOrAborted(response.text(), read.signal);
+    } catch (error) {
+      if (read.signal.aborted) release(response);
+      if (superseded()) return snapshot;
+      throw error;
+    }
+    if (superseded()) return snapshot;
     const deltaBase = response.headers.get(FILES_DELTA_BASE_HEADER);
     let parsed: FilesResponse | FileEntry[];
     if (deltaBase !== null) {
@@ -1810,7 +1893,7 @@ export function createFilesClientCache(
           // The catalog carries it now, so the ordinary fenced record applies.
           if (current) return acceptCarried(current, task);
           const project = canonicalClientProject(task.project, snapshot.projectAliases);
-          if (!projectStands(project)) return "missing";
+          if (!projectStands(project)) return "withheld";
           if (omittedMark(project, before) !== omittedMark(project)) continue;
           remember(hydratedTasks, id, omittedRecord(task, project, answer), serverTasks);
           composeTasks();
@@ -1828,8 +1911,12 @@ export function createFilesClientCache(
     return read;
   };
 
-  const acceptCarried = (current: BoardTask, task: BoardTask): boolean => {
-    if (revisionOf(task) !== revisionOf(current)) return false;
+  /* A full answer at another revision than the row's is a read that
+     succeeded: the task changed between the catalog and this answer, or the
+     catalog moved while the answer was out. It is never drawn over the row
+     and never reported as a failure. */
+  const acceptCarried = (current: BoardTask, task: BoardTask): boolean | "overtaken" => {
+    if (revisionOf(task) !== revisionOf(current)) return "overtaken";
     if (current.omitted?.assignments && current.omitted.positions?.length !== current.assignments.length) return false;
     evicted.delete(current);
     const project = canonicalClientProject(task.project, snapshot.projectAliases);
@@ -1846,19 +1933,20 @@ export function createFilesClientCache(
     return fullRead<RecordResult>(taskReads, `task:${id}`, revisionOf(original), taskUrl(id), (body) => {
       const task = (body as TasksAnswer)?.tasks?.find?.(row => row?.id === id);
       const current = serverTasks.find(row => row.id === id);
-      return Boolean(task && !task.omitted && typeof revisionOf(task) === "string" && current && acceptCarried(current, task));
+      return task && !task.omitted && typeof revisionOf(task) === "string" && current ? acceptCarried(current, task) : false;
     });
   };
 
-  const readPipelineRecord = (id: string, retry = false): Promise<boolean> => {
+  const readPipelineRecord = (id: string, retry = false): Promise<boolean | "overtaken"> => {
     const source = serverPipelines.find(row => row.id === id);
     if (!source?.boardRevision || (!retry && evicted.has(source))) return Promise.resolve(false);
     const revision = source.boardRevision;
-    return fullRead<boolean>(pipelineReads, `pipeline:${id}`, revision, `/api/pipelines/${encodeURIComponent(id)}`, (body) => {
+    return fullRead<boolean | "overtaken">(pipelineReads, `pipeline:${id}`, revision, `/api/pipelines/${encodeURIComponent(id)}`, (body) => {
       const answer = body as { pipeline?: Pipeline; revision?: unknown } | null;
       if (!answer?.pipeline || answer.pipeline.id !== id || answer.pipeline.omitted || typeof answer.revision !== "string") return false;
       const current = serverPipelines.find(row => row.id === id);
-      if (!current || current.boardRevision !== answer.revision) return false;
+      if (!current) return false;
+      if (current.boardRevision !== answer.revision) return "overtaken";
       evicted.delete(current);
       remember(hydratedPipelines, id, { pipeline: answer.pipeline, revision: answer.revision }, serverPipelines);
       composePipelines();
@@ -1974,6 +2062,7 @@ export function createFilesClientCache(
     for (const controller of reservationControllers) controller.abort();
     for (const controller of creationControllers) controller.abort();
     for (const controller of healthControllers) controller.abort();
+    for (const controller of catalogReads) controller.abort();
     for (const requestScope of [...completionRetries.keys()]) cancelCompletionRetry(requestScope);
     listeners.clear();
     watchers.clear();
@@ -2096,36 +2185,45 @@ export function useMaterializedCreationIds(): readonly string[] {
   return useSyncExternalStore(subscribeCreationCards, readMaterializedCreationIds, () => EMPTY_CREATION_IDS);
 }
 
-/** Write what this document certified, when it differs from what is stored. */
-function persistFilesSnapshot(): void {
+/** Write what this document certified, when it differs from what is stored.
+    Answers whether the document's first write is settled: the certified
+    catalog reached the store, already stands there, or can never be stored
+    as it is. `false` is a catalog this reader has not certified yet. */
+function persistFilesSnapshot(): boolean {
   const store = snapshotStore;
+  if (!store) return true;
   const current = filesClientCache.certifiedGlobal();
-  if (!store || !current || current.etag === persistedEtag || current.raw.secretRequestNotices) return;
+  if (!current) return false;
+  if (current.etag === persistedEtag || current.raw.secretRequestNotices) return true;
   const authority = browserCreationAuthority();
-  if (!authority || !servedTo(current, authority)) return;
+  if (!authority || !servedTo(current, authority)) return false;
   let text: string;
   try {
     text = catalogText(current.raw);
   } catch {
-    return;
+    return true;
   }
-  if (text.length > FILES_SNAPSHOT_MAX_BYTES) return;
+  if (text.length > FILES_SNAPSHOT_MAX_BYTES) return true;
   const epoch = snapshotEpoch;
   persistedEtag = current.etag;
   void store.write({ authority, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
     () => epoch === snapshotEpoch && authority.signature === browserCreationAuthority()?.signature)
     .catch(() => { if (epoch === snapshotEpoch) persistedEtag = null; });
+  return true;
 }
 
 /** After the first certified load of a document, on idle time: once. Later
-    answers are written when the tab hides (below), not on every revision. */
+    answers are written when the tab hides (below), not on every revision.
+    A load can return before its reader's catalog is certified: a change of
+    reader ends the read in flight with what the cache held, and the idle
+    turn can come before the replacement answers. That turn settles nothing,
+    so the next load asks again; the check it repeats reads no catalog text. */
 function persistAfterFirstLoad(): void {
   if (firstPersistDone || persistScheduled || !snapshotStore) return;
   persistScheduled = true;
   const run = () => {
     persistScheduled = false;
-    firstPersistDone = true;
-    persistFilesSnapshot();
+    if (persistFilesSnapshot()) firstPersistDone = true;
   };
   if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 5_000 });
   else setTimeout(run, 1_000);
@@ -2231,11 +2329,15 @@ export function readOmittedMembership(projects?: readonly string[]): string {
     opens it on request: true once this document carries its full record,
     "missing" when the server no longer answers it, false when the read failed. */
 export function openOlderTaskRecord(id: string): Promise<boolean | "missing"> {
-  return filesClientCache.readTaskRecord(id, true);
+  return filesClientCache.readTaskRecord(id, true).then((read) => (read === "withheld" ? "missing" : read === "overtaken" ? false : read));
 }
 
 /** Whether an opened surface holds the full record it shows. */
 export type FullRecordRead = "ready" | "loading" | "failed" | "missing";
+
+/* Reads whose answer already asked the catalog to move: every surface on one
+   record shares the read, and so its one question. */
+const catalogAsked = new WeakSet<Promise<RecordResult>>();
 
 /**
  * Keep one row's full record read while `wanted` (docs/design/board-cold-load-summary.md,
@@ -2243,6 +2345,12 @@ export type FullRecordRead = "ready" | "loading" | "failed" | "missing";
  * that omitted something is read once per revision it carries, so a newer
  * summary row reads again while the card stays open. The cache keeps the
  * answer whatever happens to this component.
+ *
+ * A read the server answered at another revision than the row's succeeded:
+ * the record changed after the catalog was built. The surface keeps loading,
+ * the catalog is asked once per such answer, and the row it brings reads
+ * again under its own revision. Only a catalog that has not moved within the
+ * read deadline ends as a failed read with Retry.
  */
 function useFullRecord<T extends { id: string }>(
   id: string | null | undefined,
@@ -2251,7 +2359,7 @@ function useFullRecord<T extends { id: string }>(
   partial: (row: T | null) => boolean,
   revision: (row: T | null) => string,
   read: (id: string, retry: boolean) => Promise<RecordResult>,
-): { record: T | null; read: FullRecordRead; retry: () => void } {
+): { record: T | null; read: FullRecordRead; retry: () => void; absent: boolean } {
   /* A closed card subscribes to nothing: a board of many cards must not scan
      the task list once per card on every update. */
   const subscribe = useCallback((notify: () => void) => (wanted ? filesClientCache.watch(notify) : () => {}), [wanted]);
@@ -2270,11 +2378,28 @@ function useFullRecord<T extends { id: string }>(
     let live = true;
     const manual = explicitRetry.current;
     explicitRetry.current = false;
-    void read(id, manual).then((ok) => { if (live) setOutcome({ key, ok }); });
+    const pending = read(id, manual);
+    void pending.then((ok) => {
+      // A reader the catalog already moved past is reading again under the new row.
+      if (!live) return;
+      setOutcome({ key, ok });
+      if (ok !== "overtaken" || catalogAsked.has(pending)) return;
+      catalogAsked.add(pending);
+      requestFilesRefresh();
+    });
     return () => { live = false; };
   }, [id, wanted, incomplete, key, read, attempt]);
-  const state = !incomplete ? "ready" : settled?.ok === "missing" ? "missing" : settled?.ok === false ? "failed" : "loading";
-  return { record, read: state, retry };
+  const waiting = settled?.ok === "overtaken" ? settled : null;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setOutcome((current) => (current === waiting ? { key: waiting.key, ok: false } : current)), TASK_READ_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  /* A record that cannot be drawn here reads as missing on every surface.
+     `absent` is narrower: the server's own answer that the id is no task. */
+  const unavailable = settled?.ok === "missing" || settled?.ok === "withheld";
+  const state = !incomplete ? "ready" : unavailable ? "missing" : settled?.ok === false ? "failed" : "loading";
+  return { record, read: state, retry, absent: incomplete && settled?.ok === "missing" };
 }
 
 const pickTask = (data: FilesData, id: string) => data.tasks.find((task) => task.id === id) ?? null;
@@ -2287,10 +2412,13 @@ const readTask = (id: string, retry: boolean) => filesClientCache.readTaskRecord
 const readPipeline = (id: string, retry: boolean) => filesClientCache.readPipelineRecord(id, retry);
 
 /** One task's full record for an opened card, editor or link. While not
-    `wanted` it reads and subscribes to nothing and answers no record. */
-export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead; retry: () => void } {
-  const { record, read, retry } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
-  return { task: record, read, retry };
+    `wanted` it reads and subscribes to nothing and answers no record.
+    `absent` is true only once the server answered that the id is no task: a
+    refused, unanswered or overtaken read, and a task answered in a project
+    this reader's catalog does not show, leave it false. */
+export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead; retry: () => void; absent: boolean } {
+  const { record, read, retry, absent } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
+  return { task: record, read, retry, absent };
 }
 
 /** One lane's full record while the card holding it, its stage popover or its prompt editor is open. */

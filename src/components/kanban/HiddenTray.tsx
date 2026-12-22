@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -22,8 +22,13 @@ import { useOlderFinishedPages, useWhenVisible, type OlderFinished } from "./old
  * Section heads appear only when more than one kind is hidden, so the common
  * case reads exactly as the prototype's single list.
  */
-export function HiddenTray({ anchor, groups, offBoard, closed, older = null, nowMs, onClose, onShowGroup, onShowTask, onOpenOlder, onRestore }: {
+export function HiddenTray({ anchor, groups, offBoard, closed, older = null, focusTask = null, nowMs, onClose, onShowGroup, onShowTask, onOpenOlder, onRestore }: {
   anchor: HTMLElement;
+  /** The task the tray was opened for (a link to a task the board draws no
+      card of): its row's Show takes the keyboard and is scrolled into view.
+      Read at open; without it, or when no row is that task's, the first
+      button takes focus as always. */
+  focusTask?: string | null;
   groups: readonly KanbanCardModel[];
   offBoard: readonly BoardTask[];
   closed: readonly FileEntry[];
@@ -32,6 +37,9 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
   nowMs: number;
   onClose: (refocus: boolean) => void;
   onShowGroup: (card: KanbanCardModel) => void;
+  /** Bring an ordinary row back. The owner decides how: a finished task past
+      its retention is read as `onOpenOlder` reads it, every other row has its
+      stored `board` preference written. */
   onShowTask: (task: BoardTask) => void;
   /** Stand an older finished task's card on the board with its full record.
       It is a read: the stored `board` preference cannot bring back a task
@@ -45,8 +53,10 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
   const sections = [groups.length, offBoard.length, closed.length, olderCount].filter(Boolean).length;
   const head = (label: string) => (sections > 1 ? <div className="sec-label" role="presentation">{label}</div> : null);
   const titleOf = (text: string) => text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+  const [target] = useState(() => (focusTask !== null && (groups.some((card) => card.task?.id === focusTask) || offBoard.some((task) => task.id === focusTask)) ? focusTask : null));
+  const targeted = (id: string | undefined) => (target !== null && id === target ? { "data-tray-target": "" } : {});
   return (
-    <KanbanPopover anchor={anchor} label={t("kanban.hiddenTitle")} onClose={onClose} className="hidden-tray">
+    <KanbanPopover anchor={anchor} label={t("kanban.hiddenTitle")} onClose={onClose} className="hidden-tray" holdsFocus={olderCount > 0 && sections === 1} initialFocus={target !== null ? "[data-tray-target] .show" : undefined}>
       <div className="head">{t("kanban.hiddenTitle")} <span className="n">· {total}</span></div>
       {groups.length ? (
         <div className="tray-section" data-tray-section="groups">
@@ -56,7 +66,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
             const since = hide ? Date.parse(hide.at) : Number.NaN;
             const age = Number.isFinite(since) ? (nowMs - since < 60_000 ? t("kanban.justNow") : fmtAge(since / 1000)) : "";
             return (
-              <div key={card.id} className="row" data-hidden-group={card.task?.id}>
+              <div key={card.id} className="row" data-hidden-group={card.task?.id} {...targeted(card.task?.id)}>
                 <span className="pill" data-status={card.status} style={{ pointerEvents: "none" }}>{statusLabel(t, card.status)}</span>
                 <span className="t">
                   <span className="title">{card.titlePending ? t("kanban.untitled") : card.title}</span>
@@ -76,7 +86,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, now
         <div className="tray-section" data-tray-section="empty">
           {head(t("kanban.trayEmptyHead"))}
           {offBoard.map((task) => (
-            <div key={task.id} className="row" data-hidden-task={task.id}>
+            <div key={task.id} className="row" data-hidden-task={task.id} {...targeted(task.id)}>
               <span className="pill" data-status={task.status} style={{ pointerEvents: "none" }}>{statusLabel(t, task.status)}</span>
               <span className="t">
                 <span className="title">{titleOf(task.text)}</span>
@@ -126,8 +136,18 @@ function OlderSection({ older, known, head, onClose, onOpenTask }: {
   const pages = useOlderFinishedPages(older, knownIds);
   const end = useWhenVisible<HTMLDivElement>(pages.more, pages.state === "idle");
   const titleOf = (text: string) => text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
+  /* A tray that opened with only this section had no row to focus and holds
+     focus itself. Its first row, or Retry on a refused list, takes focus when
+     it arrives, while focus still rests on the tray; later pages move nothing. */
+  const section = useRef<HTMLDivElement>(null);
+  const actionable = pages.rows.length > 0 || pages.state === "failed";
+  useLayoutEffect(() => {
+    if (!actionable) return;
+    const tray = section.current?.closest<HTMLElement>('[role="dialog"]');
+    if (tray && document.activeElement === tray) tray.querySelector<HTMLElement>("button")?.focus();
+  }, [actionable]);
   return (
-    <div className="tray-section" data-tray-section="older" data-older-count={older.count}>
+    <div ref={section} className="tray-section" data-tray-section="older" data-older-count={older.count}>
       {head(t("kanban.trayOlderHead"))}
       <div className="row line" data-older-summary="" role="presentation">
         <span className="t"><span className="meta">{t("kanban.trayOlderCount", { count: older.count })}</span></span>

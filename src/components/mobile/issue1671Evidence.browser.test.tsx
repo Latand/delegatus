@@ -17286,7 +17286,12 @@ describe("a closed conversation does not come back through Forward or a reload o
    touch, uk, CPU ×4, 200,000 bytes/s each way with 150 ms latency. A cold run
    is a new browser context; a reload is the same context, so the browser's
    saved catalog applies. The body holds private text: it stays where the
-   caller keeps it, and only the aggregate readings leave this test. */
+   caller keeps it, and only the aggregate readings leave this test.
+
+   One more document opens in the order a slow network gives (`team=late`):
+   the reader is named while the first summary read is in flight. That read is
+   superseded and the driver answers it late with another catalog; the
+   replacement's catalog must be the saved one within seconds, and stay it. */
 describe("cold summary", () => {
   browserTest("an older task opens over Overview, survives reload and distinguishes retry from gone", async () => {
     const root = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "summary-link");
@@ -17369,9 +17374,20 @@ describe("cold summary", () => {
        cache out of the reload: a conditional request then comes only from the
        page's saved catalog. */
     const answer = { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY), "cache-control": "no-store", ETag: etag };
+    /* The next summary read is answered late, with another catalog under another ETag. */
+    const superseded = { next: false, served: 0, answered: Promise.resolve() };
     const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
-      "/api/files": (request: Request) => {
+      "/api/files": async (request: Request) => {
         if (request.method === "HEAD") return new Response(null, { status: 204 });
+        if (superseded.next && new URL(request.url).searchParams.get("view") === "summary") {
+          superseded.next = false;
+          superseded.served += 1;
+          let done!: () => void;
+          superseded.answered = new Promise<void>((resolve) => { done = resolve; });
+          await Bun.sleep(1_500);
+          done();
+          return new Response(JSON.stringify({ ...parsed, tasks: [] }), { headers: { ...answer, ETag: '"superseded"', "content-type": "application/json" } });
+        }
         if (request.headers.get("if-none-match") === etag) {
           reused++;
           return new Response(null, { status: 304, headers: answer });
@@ -17388,7 +17404,7 @@ describe("cold summary", () => {
     /* The app shell loads first, unthrottled, as a returning phone has it
        cached; then the network is throttled and the board's held read is
        released. Every reading is in ms from that release. */
-    const measure = async (page: Page, cdp: CDPSession, kind: "cold" | "reload", run: number) => {
+    const measure = async (page: Page, cdp: CDPSession, kind: "cold" | "reload" | "held", run: number) => {
       await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 200_000, uploadThroughput: 200_000 });
       await page.evaluate(() => (window as unknown as { coldRelease: () => void }).coldRelease());
       await page.waitForFunction(() => (window as unknown as { coldFirstCardMs?: number }).coldFirstCardMs !== undefined, undefined, { timeout: 600_000, polling: 100 });
@@ -17433,34 +17449,44 @@ describe("cold summary", () => {
       }) : null;
       return wanted === null ? record : record?.etag === wanted;
     }, expected);
+    let heldOrder: Record<string, unknown> | null = null;
+    const openCold = async (query = "") => {
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "uk-UA" });
+      try {
+        await context.addInitScript(() => {
+          localStorage.setItem("llv_lang", "uk");
+          let release!: () => void;
+          const ready = new Promise<void>((resolve) => { release = resolve; });
+          const parses: number[] = [];
+          Object.assign(window, { coldReady: ready, coldParses: parses, coldRelease: () => { Object.assign(window, { coldReleasedAt: performance.now() }); release(); } });
+          const parse = JSON.parse;
+          JSON.parse = function (value: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+            if (typeof value !== "string" || value.length < 100_000) return parse(value, reviver);
+            const started = performance.now();
+            try { return parse(value, reviver); } finally { parses.push(performance.now() - started); }
+          } as typeof JSON.parse;
+          const seen = () => [...document.querySelectorAll("[data-phone-card] [data-phone-card-title]")].some((node) => node.textContent?.trim());
+          new MutationObserver((_, observer) => {
+            if (!seen()) return;
+            Object.assign(window, { coldFirstCardMs: performance.now() });
+            observer.disconnect();
+          }).observe(document, { childList: true, subtree: true, characterData: true });
+        });
+        const page = await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+        await cdp.send("Network.enable");
+        await page.goto(`${server.base}?scenario=cold-summary${query}#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
+        return { context, page, cdp };
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+    };
     try {
       for (let run = 1; run <= runs; run += 1) {
-        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "uk-UA" });
+        const { context, page, cdp } = await openCold();
         try {
-          await context.addInitScript(() => {
-            localStorage.setItem("llv_lang", "uk");
-            let release!: () => void;
-            const ready = new Promise<void>((resolve) => { release = resolve; });
-            const parses: number[] = [];
-            Object.assign(window, { coldReady: ready, coldParses: parses, coldRelease: () => { Object.assign(window, { coldReleasedAt: performance.now() }); release(); } });
-            const parse = JSON.parse;
-            JSON.parse = function (value: string, reviver?: Parameters<typeof JSON.parse>[1]) {
-              if (typeof value !== "string" || value.length < 100_000) return parse(value, reviver);
-              const started = performance.now();
-              try { return parse(value, reviver); } finally { parses.push(performance.now() - started); }
-            } as typeof JSON.parse;
-            const seen = () => [...document.querySelectorAll("[data-phone-card] [data-phone-card-title]")].some((node) => node.textContent?.trim());
-            new MutationObserver((_, observer) => {
-              if (!seen()) return;
-              Object.assign(window, { coldFirstCardMs: performance.now() });
-              observer.disconnect();
-            }).observe(document, { childList: true, subtree: true, characterData: true });
-          });
-          const page = await context.newPage();
-          const cdp = await context.newCDPSession(page);
-          await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
-          await cdp.send("Network.enable");
-          await page.goto(`${server.base}?scenario=cold-summary#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
           await measure(page, cdp, "cold", run);
           /* The saved catalog is written on idle or when the page hides. Each
              poll is one awaited read that answers a plain boolean, under one
@@ -17495,13 +17521,37 @@ describe("cold summary", () => {
           } else expect(served).toBeGreaterThan(before.served);
         } finally { await context.close(); }
       }
+      if (cacheable) {
+        superseded.next = true;
+        const { context, page, cdp } = await openCold("&team=late");
+        try {
+          const before = served;
+          await measure(page, cdp, "held", 1);
+          const from = Date.now();
+          let saved = false;
+          while (!saved && Date.now() - from < 10_000) {
+            saved = (await savedCatalog(page, etag)) === true;
+            if (!saved) await Bun.sleep(250);
+          }
+          const savedAfterMs = saved ? Date.now() - from : null;
+          /* The superseded answer comes after the reader changed: once it is out, the record still holds the replacement. */
+          await superseded.answered;
+          await Bun.sleep(1_000);
+          const record = await savedCatalog(page, null) as { etag?: string; authority?: { owner: string; signature: string } } | null;
+          heldOrder = { supersededReads: superseded.served, replacementReads: served - before, savedAfterMs, savedEtag: record?.etag === etag ? "replacement" : record?.etag ? "other" : null };
+          expect(superseded.served).toBe(1);
+          expect(served).toBeGreaterThan(before);
+          expect({ savedAfterMs: savedAfterMs !== null, savedEtag: heldOrder.savedEtag }).toEqual({ savedAfterMs: true, savedEtag: "replacement" });
+          expect(record?.authority).toEqual({ owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY });
+        } finally { await context.close(); }
+      }
     } finally { await browser.close(); server.stop(); }
     const summary = {
       driver: "src/components/mobile/issue1671Evidence.browser.test.tsx",
       conditions: { viewport: "390x844", touch: true, locale: "uk", cpuThrottling: 4, network: { bytesPerSecond: 200_000, latencyMs: 150, appliesAfter: "app shell load" }, readingsFrom: "release of the board read", browser: version },
       body: { decodedBytes: Buffer.byteLength(text), gzipBytes: gzip.length, tasks: parsed.tasks?.length ?? 0,
         omittedTasks: Object.values(parsed.boardWindow?.omitted ?? {}).reduce((sum, entry) => sum + entry.tasks, 0), projectTasks: counts.get(project!) ?? 0 },
-      served, reused, readings,
+      served, reused, readings, heldOrder,
     };
     fs.writeFileSync(path.join(root, `readings-${process.env.LLV_COLD_SUMMARY_LABEL ?? "run"}.json`), JSON.stringify(summary, null, 2) + "\n");
     expect(readings.filter((entry) => entry.kind === "cold")).toHaveLength(runs);
