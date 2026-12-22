@@ -18,9 +18,15 @@
  * holder never blocks the next stage.
  *
  * A stage holds a checkout until it releases it or its host ends (the
- * controller calls `--release-holder`). A lease also ends when the holder's
- * directory is gone or after a day. A checkout nobody holds is removed by the
- * operation that finds it so.
+ * controller calls `--release-holder`), and at the latest until its scratch
+ * root is gone. Neither age nor a lost connection ends the lease of a stage
+ * that still runs. Outside a stage a lease ends after a day. A checkout nobody
+ * holds is removed by the operation that finds it so.
+ *
+ * Nothing stops a program from writing into a shared checkout, and a write in
+ * place reaches the job sources linked to it. Such a checkout is never handed
+ * out again, giving it back reports the change, and a job whose source changed
+ * ends without a verdict.
  *
  * dg-run hashes the source before it queues and reads it again when a slot
  * opens, so the source must not change in between. A job's source holds hard
@@ -48,12 +54,17 @@ const NAME = /^(?:shared|edit|job)-[0-9a-f]{12}-[0-9a-f]{8}$/;
 const STAGE_ROOT = /^(.*[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6})(?:[\\/]|$)/;
 const LOCKFILES = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
 
+/** How long the controller's release waits for a stage's last processes. */
+const ENDING_MS = 60_000;
+
 type Row = { path: string; oid: string; mode: "shared" | "edit" | "job" };
 /** A job's lease names its process instead of a directory. */
 const JOB_HOLDER = "job:";
 /** dg-run's own refusal when a file's ctime moved while it hashed it. Linking
  * or unlinking a file elsewhere moves it too, with the content unchanged. */
 const SOURCE_TOUCHED = "source changed during snapshot";
+/** dg-run's own exit code for a job that has no verdict. */
+const NO_VERDICT = 125;
 /** Many jobs starting together touch each other's files for about a minute. */
 const SNAPSHOT_RETRY_MS = 5 * 60_000;
 
@@ -84,6 +95,29 @@ function holderOf(cwd: string, env: NodeJS.ProcessEnv): { id: string; stage: boo
   return { id: fs.realpathSync(must(cwd, "rev-parse", "--show-toplevel")), stage: false };
 }
 
+/** Whether the holder's directory is provably gone. One that cannot be looked
+ * at, or whose parent this process does not see either, proves nothing. */
+function holderGone(holder: string): boolean {
+  try { fs.lstatSync(holder); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" && fs.existsSync(path.dirname(holder)); }
+}
+
+/** Processes started with the stage's scratch root in their environment. */
+function stageProcessRuns(holder: string): boolean {
+  if (process.platform !== "linux") return false;
+  return fs.readdirSync("/proc").some(name => {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) return false;
+    try { return fs.readFileSync(`/proc/${name}/environ`, "utf8").split("\0").some(pair => within(pair.slice(pair.indexOf("=") + 1), holder)); }
+    catch { return false; /* ended, or another user's */ }
+  });
+}
+
+/** Tracked files that no longer hold the commit's content. */
+function changedFiles(checkout: string): string[] {
+  const status = git(checkout, "diff", "--name-only", "--no-ext-diff", "HEAD", "--");
+  return status.ok ? status.out.split("\n").filter(Boolean) : ["(unreadable)"];
+}
+
 /** One checkout registry, held exclusively for one operation. */
 class Registry {
   readonly root: string;
@@ -110,9 +144,11 @@ class Registry {
 
   private dropEndedLeases(): void {
     for (const lease of this.db.query("SELECT path, holder, takenAt FROM leases").all() as { path: string; holder: string; takenAt: number }[]) {
-      const held = lease.holder.startsWith(JOB_HOLDER)
-        ? cpuOwnerStatus(JSON.parse(lease.holder.slice(JOB_HOLDER.length))) !== "dead" : fs.existsSync(lease.holder);
-      if (this.now - lease.takenAt < LEASE_MS && held) continue;
+      const young = this.now - lease.takenAt < LEASE_MS;
+      if (lease.holder.startsWith(JOB_HOLDER)) {
+        const status = cpuOwnerStatus(JSON.parse(lease.holder.slice(JOB_HOLDER.length)));
+        if (status === "alive" || status !== "dead" && young) continue;
+      } else if (!holderGone(lease.holder) && (young || STAGE_ROOT.test(lease.holder))) continue;
       this.db.query("DELETE FROM leases WHERE path=? AND holder=?").run(lease.path, lease.holder);
     }
   }
@@ -219,6 +255,12 @@ class Registry {
     return row.path;
   }
 
+  /** Files changed in a shared checkout this holder is about to give back. */
+  changedWhileLent(holder: string, directory: string): string[] {
+    const row = this.db.query("SELECT c.path FROM checkouts c JOIN leases l ON l.path=c.path WHERE c.path=? AND l.holder=? AND c.mode='shared'").get(directory, holder);
+    return row && fs.existsSync(directory) ? changedFiles(directory) : [];
+  }
+
   release(holder: string, directory?: string): void {
     if (directory) this.db.query("DELETE FROM leases WHERE holder=? AND path=?").run(holder, directory);
     else this.db.query("DELETE FROM leases WHERE holder=?").run(holder);
@@ -237,7 +279,10 @@ function linkDependencies(checkout: string, caller: string, common: string, shar
   if (!locks.every(name => fs.existsSync(path.join(caller, name)) && fs.readFileSync(path.join(checkout, name)).equals(fs.readFileSync(path.join(caller, name)))))
     return "its lockfile differs from this checkout's, so no dependencies are linked; install in an --edit checkout";
   const source = fs.realpathSync(installed);
-  if (shared && within(source, caller) && caller !== path.dirname(common)) return "this checkout's own node_modules is not shared; link it in an --edit checkout";
+  // Also through a link: an install inside a linked worktree or a stage's
+  // scratch goes with its owner while others still read this checkout.
+  const owner = path.dirname(source), marker = fs.lstatSync(path.join(owner, ".git"), { throwIfNoEntry: false });
+  if (shared && (marker?.isFile() || STAGE_ROOT.test(owner) || within(source, caller) && caller !== path.dirname(common))) return "this checkout's own node_modules is not shared; link it in an --edit checkout";
   // A link left dangling by a removed install is replaced.
   fs.rmSync(link, { force: true });
   try { fs.symlinkSync(source, link, "dir"); }
@@ -258,11 +303,16 @@ export function acquireCheckout(options: { cwd: string; commit: string; edit?: b
   });
 }
 
-export function releaseCheckouts(options: { cwd: string; path?: string; env?: NodeJS.ProcessEnv; now?: number }): void {
+export function releaseCheckouts(options: { cwd: string; path?: string; env?: NodeJS.ProcessEnv; now?: number }): string[] {
   const { cwd, env = process.env, now = Date.now() } = options;
   // Released from inside the lent checkout, the caller's directory goes away.
   const common = commonDirectory(cwd), holder = holderOf(cwd, env).id;
-  Registry.run(common, now, registry => registry.release(holder, options.path && path.join(registry.root, path.basename(options.path))));
+  return Registry.run(common, now, registry => {
+    const directory = options.path && path.join(registry.root, path.basename(options.path));
+    const changed = directory ? registry.changedWhileLent(holder, directory) : [];
+    registry.release(holder, directory);
+    return changed;
+  });
 }
 
 /** The content to freeze as a commit nothing refers to. Fixed metadata: the
@@ -300,7 +350,7 @@ function branchPoint(cwd: string): string {
   return must(cwd, "rev-parse", "HEAD");
 }
 
-export function acquireJobSource(options: { cwd: string; commit?: string; env?: NodeJS.ProcessEnv; now?: number }): { path: string; release: () => void } {
+export function acquireJobSource(options: { cwd: string; commit?: string; env?: NodeJS.ProcessEnv; now?: number }): { path: string; changed: () => string[]; release: () => void } {
   const { cwd, commit, env = process.env, now = Date.now() } = options;
   const common = commonDirectory(cwd), holder = holderOf(cwd, env), prefix = must(cwd, "rev-parse", "--show-prefix");
   // One lease per call, also for two jobs of one process.
@@ -308,7 +358,7 @@ export function acquireJobSource(options: { cwd: string; commit?: string; env?: 
   const oid = freeze(cwd, commit), base = branchPoint(cwd);
   if (holder.stage) fs.appendFileSync(path.join(holder.id, HELD_CHECKOUTS_FILE), `${common}\n`, { mode: 0o600 });
   const source = Registry.run(common, now, registry => registry.acquireJob(oid, base, job, holder.stage ? holder.id : job));
-  return { path: path.join(source, prefix), release: () => Registry.run(common, Date.now(), registry => registry.release(job)) };
+  return { path: path.join(source, prefix), changed: () => changedFiles(source), release: () => Registry.run(common, Date.now(), registry => registry.release(job)) };
 }
 
 /** Run dg-run in a frozen source and give the source back when it ends. */
@@ -334,7 +384,12 @@ export async function runJob(command: readonly string[], options: { cwd: string;
         child.once("close", (status, signal) => resolve(status ?? (signal ? 128 + os.constants.signals[signal] : 1)));
       });
       // Refused before anything was sent, so nothing ran twice.
-      if (code !== 125 || !tail.includes(SOURCE_TOUCHED) || Date.now() >= deadline || stopped) return code;
+      if (code !== NO_VERDICT || !tail.includes(SOURCE_TOUCHED) || Date.now() >= deadline || stopped) {
+        const changed = stopped ? [] : source.changed();
+        if (!changed.length) return code;
+        console.error(`stage-checkout: ${changed[0]} changed in the job's source while it ran, because something wrote into the shared checkout. The job may have tested other content, so it has no verdict; run it again.`);
+        return NO_VERDICT;
+      }
       console.error("stage-checkout: another job linked a file while dg-run was reading it; starting dg-run again");
       await Bun.sleep((options.pauseMs ?? 500) * (1 + Math.random()));
     }
@@ -345,8 +400,12 @@ export async function runJob(command: readonly string[], options: { cwd: string;
 }
 
 /** The controller's release: the stage's scratch root and the Git directories
- * its marker named. */
-export function releaseHolder(holder: string, repositories: readonly string[], now = Date.now()): void {
+ * its marker named. A host can give up its connection while the agent goes on
+ * under another one. That agent keeps its checkouts until its scratch root
+ * goes, which waits for its processes too. */
+export async function releaseHolder(holder: string, repositories: readonly string[], options: { now?: number; endingMs?: number } = {}): Promise<void> {
+  const { now = Date.now(), endingMs = ENDING_MS } = options;
+  for (const deadline = Date.now() + endingMs; stageProcessRuns(holder); await Bun.sleep(Math.min(500, endingMs))) if (Date.now() >= deadline) return;
   for (const common of repositories) if (fs.existsSync(path.join(common, CHECKOUTS_DIRECTORY))) Registry.run(common, now, registry => registry.release(holder));
 }
 
@@ -354,13 +413,16 @@ const USAGE = "usage: stage-checkout.ts COMMIT | --edit COMMIT | --release [PATH
 if (import.meta.main) {
   const [first, ...rest] = process.argv.slice(2);
   try {
-    if (first === "--release-holder" && rest.length) releaseHolder(rest[0]!, rest.slice(1));
+    if (first === "--release-holder" && rest.length) await releaseHolder(rest[0]!, rest.slice(1));
     else if (first === "--job") {
       const at = rest.indexOf("--"), commit = at === 1 ? rest[0] : undefined;
       if (at < 0 || at > 1 || commit?.startsWith("-") || rest.length === at + 1) throw new Error(USAGE);
       process.exitCode = await runJob(rest.slice(at + 1), { cwd: process.cwd(), commit });
     }
-    else if (first === "--release" && rest.length <= 1) releaseCheckouts({ cwd: process.cwd(), path: rest[0] });
+    else if (first === "--release" && rest.length <= 1) {
+      const changed = releaseCheckouts({ cwd: process.cwd(), path: rest[0] });
+      if (changed.length) throw new Error(`released, but ${changed[0]} was changed in this shared checkout while it was lent. A result read from it may be wrong; repeat the check on a fresh checkout, and in an --edit one if the check itself writes tracked files`);
+    }
     else {
       const edit = first === "--edit", commit = edit ? rest[0] : first;
       if (!commit || commit.startsWith("-") || rest.length !== (edit ? 1 : 0)) throw new Error(USAGE);

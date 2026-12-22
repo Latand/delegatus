@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { heldCheckoutRepositories, releaseStageCheckouts } from "../src/lib/checkouts/stageCheckouts";
-import { acquireCheckout, LEASE_MS, releaseCheckouts, UNRECORDED_MS } from "./stage-checkout";
+import { acquireCheckout, acquireJobSource, LEASE_MS, releaseCheckouts, releaseHolder, UNRECORDED_MS } from "./stage-checkout";
 
 const script = path.join(import.meta.dir, "stage-checkout.ts");
 const roots: string[] = [];
@@ -247,7 +247,7 @@ test("a holder killed while its checkout is being made blocks nobody, and its re
   expect(f.registered()).toBe(1);
 }, 60_000);
 
-test("a lease ends with its holder's scratch root or its age, and a clean checkout it leaves is reused", () => {
+test("a stage's lease ends with its scratch root and never by age; one taken outside a stage ends after a day", () => {
   const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
   const start = Date.now();
   const first = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env, now: start }).path;
@@ -255,10 +255,21 @@ test("a lease ends with its holder's scratch root or its age, and a clean checko
   expect(acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env, now: start }).path).toBe(first);
   const leases = () => { const db = new Database(path.join(f.container, "leases.sqlite"), { readonly: true }); try { return db.query("SELECT holder FROM leases").all(); } finally { db.close(); } };
   expect(leases()).toEqual([{ holder: two.scratch }]);
-  // Any later request drops an aged lease and what it held.
-  const third = f.stage("cccccc");
-  const other = acquireCheckout({ cwd: third.cwd, commit: "HEAD", env: third.env, now: start + LEASE_MS }).path;
-  expect(f.lent()).toEqual([path.basename(other)]);
+  // A stage that runs for days still reads its checkout.
+  const third = f.stage("cccccc"), plain = { ...process.env, LLV_ATTEMPT_TIMING_ROOT: undefined, TMPDIR: f.root } as unknown as NodeJS.ProcessEnv;
+  const outside = acquireCheckout({ cwd: third.cwd, commit: f.base, edit: true, env: plain, now: start }).path;
+  const other = acquireCheckout({ cwd: third.cwd, commit: "HEAD", env: third.env, now: start + 3 * LEASE_MS }).path;
+  expect(fs.existsSync(outside)).toBe(false);
+  expect(f.lent()).toEqual([first, other].map(directory => path.basename(directory)).sort());
+  // A scratch root this process has no view of proves nothing about its stage.
+  const hidden = path.join(f.root, "elsewhere"); fs.renameSync(two.scratch, `${two.scratch}.moved`);
+  const db = new Database(path.join(f.container, "leases.sqlite"));
+  try { db.query("UPDATE leases SET holder=? WHERE holder=?").run(path.join(hidden, "llv-stage-bbbbbb"), two.scratch); } finally { db.close(); }
+  acquireCheckout({ cwd: third.cwd, commit: "HEAD", env: third.env, now: start + 3 * LEASE_MS });
+  expect(fs.existsSync(first)).toBe(true);
+  fs.mkdirSync(hidden);
+  acquireCheckout({ cwd: third.cwd, commit: "HEAD", env: third.env, now: start + 3 * LEASE_MS });
+  expect(fs.existsSync(first)).toBe(false);
 });
 
 test("a checkout whose directory or registration vanished is replaced", () => {
@@ -286,3 +297,72 @@ test("the controller's release frees everything a stage held, outside the servin
   // A stage that borrowed nothing starts no process.
   expect(releaseStageCheckouts(f.stage("cccccc").scratch, () => { throw new Error("not needed"); })).toBe(false);
 }, 30_000);
+
+test("a running job keeps its source however long it has waited", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb"), start = Date.now();
+  const job = acquireJobSource({ cwd: one.cwd, commit: f.base, env: one.env, now: start });
+  acquireCheckout({ cwd: two.cwd, commit: "HEAD", env: two.env, now: start + 3 * LEASE_MS });
+  expect(fs.readFileSync(path.join(job.path, "a.txt"), "utf8")).toBe("base\n");
+  job.release();
+  expect(fs.existsSync(job.path)).toBe(false);
+});
+
+test("a stage whose host let go while its processes run keeps its checkout until they end", async () => {
+  if (process.platform !== "linux") return;
+  const f = fixture(), one = f.stage("aaaaaa"), common = path.join(f.repo, ".git");
+  const lent = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  const agent = spawn("sleep", ["60"], { env: one.env, stdio: "ignore" });
+  try {
+    await new Promise(resolve => agent.once("spawn", resolve));
+    await releaseHolder(one.scratch, [common], { endingMs: 50 });
+    expect(fs.existsSync(lent)).toBe(true);
+    const releasing = releaseHolder(one.scratch, [common], { endingMs: 20_000 });
+    agent.kill("SIGKILL");
+    await releasing;
+    expect(f.lent()).toEqual([]);
+  } finally { agent.kill("SIGKILL"); }
+}, 30_000);
+
+test("a write into a shared checkout is reported to whoever gives it back, and to no one else", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  const lent = acquireCheckout({ cwd: one.cwd, commit: f.base, env: one.env }).path;
+  acquireCheckout({ cwd: two.cwd, commit: f.base, env: two.env });
+  fs.writeFileSync(path.join(lent, "out.cache"), "ignored");
+  expect(releaseCheckouts({ cwd: one.cwd, path: lent, env: one.env })).toEqual([]);
+  fs.writeFileSync(path.join(lent, "a.txt"), "spoiled\n");
+  const result = spawnSync(process.execPath, [script, "--release", lent], { cwd: two.cwd, env: two.env, encoding: "utf8" });
+  expect([result.status, result.stdout]).toEqual([1, ""]);
+  expect(result.stderr).toContain("a.txt was changed");
+  expect(f.lent()).toEqual([]);
+  // A private checkout is there to be changed.
+  const mine = acquireCheckout({ cwd: one.cwd, commit: f.base, edit: true, env: one.env }).path;
+  fs.writeFileSync(path.join(mine, "a.txt"), "edited\n");
+  expect(releaseCheckouts({ cwd: one.cwd, path: mine, env: one.env })).toEqual([]);
+});
+
+test("a job whose linked source another stage wrote into has no verdict", async () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb"), run = fakeDgRun(f);
+  // Without a remote the branch point is HEAD, whose files the source links.
+  const shared = acquireCheckout({ cwd: two.cwd, commit: "HEAD", env: two.env }).path;
+  const job = run.job(one);
+  await run.until(() => run.started().length === 1);
+  expect(fs.statSync(path.join(run.started()[0]!, "a.txt")).ino).toBe(fs.statSync(path.join(shared, "a.txt")).ino);
+  fs.writeFileSync(path.join(shared, "a.txt"), "spoiled\n");
+  run.finish();
+  const result = await job.ended;
+  expect(result.code, result.err).toBe(125);
+  expect(result.err).toContain("a.txt changed in the job's source");
+});
+
+test("a shared checkout never links an install that goes with a lane, even through another checkout", () => {
+  const f = fixture(), one = f.stage("aaaaaa"), two = f.stage("bbbbbb");
+  fs.unlinkSync(path.join(one.cwd, "node_modules"));
+  fs.cpSync(path.join(f.repo, "node_modules"), path.join(one.cwd, "node_modules"), { recursive: true });
+  fs.unlinkSync(path.join(two.cwd, "node_modules"));
+  fs.symlinkSync(path.join(one.cwd, "node_modules"), path.join(two.cwd, "node_modules"));
+  for (const stage of [one, two]) {
+    const lent = acquireCheckout({ cwd: stage.cwd, commit: f.base, env: stage.env });
+    expect(lent.note).toContain("is not shared");
+    expect(fs.existsSync(path.join(lent.path, "node_modules"))).toBe(false);
+  }
+});
