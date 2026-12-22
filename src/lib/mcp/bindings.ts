@@ -74,6 +74,7 @@ import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/m
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
 import { readDeliveryProgress, type DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
+import { assignmentClosure, type ClosureEvidence } from "@/lib/boardMaintenance/closure";
 import { maintainerCallerOf, maintainerTaskWriteRefusal, maintenanceChange, retiredSeatTask, type MaintainerCaller } from "@/lib/boardMaintenance/guard";
 import { recordMaintenanceChange, recordMaintenanceLogGap } from "@/lib/boardMaintenance/store";
 import { maintenanceLaneIsOpen } from "@/lib/boardMaintenance/evidence";
@@ -166,6 +167,7 @@ import {
   livenessRecordIsLive,
   productionLivenessSources,
   DEFAULT_EVIDENCE_DEADLINE_MS,
+  type AgentLivenessRecord,
   type AgentLivenessSources,
 } from "@/lib/lifecycle/liveness";
 import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
@@ -2224,9 +2226,9 @@ function maintenanceCaller(dependencies: ViewerMcpDomainDependencies): Maintaine
   if (!conversationId || !dependencies.registrySnapshot) return null;
   return maintainerCallerOf(conversationId, dependencies.registrySnapshot());
 }
-function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolArgs, task?: BoardTask, create = false, openPipeline?: string, liveAgent?: string, retiredSeat = false): void {
+function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolArgs, task?: BoardTask, create = false, openPipeline?: string, evidence?: ClosureEvidence, retiredSeat = false): void {
   if (!caller) return;
-  const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, liveAgent, retiredSeat });
+  const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, ...evidence, retiredSeat });
   if (refusal) throw new McpToolRefusal(refusal.error, { code: refusal.code, field: refusal.field, status: 403 });
 }
 function logMaintenanceWrite(caller: MaintainerCaller | null, tool: "create_task" | "update_task", before: BoardTask | undefined, after: BoardTask, fields: string[]): void {
@@ -2784,37 +2786,43 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   let changedFields: string[] = [];
   let prior: BoardTask | undefined;
   let updated: BoardTask | undefined;
-  let liveAgent: string | undefined;
-  const checkedAssignments = new Set<string>();
-  const assignmentKey = (a: BoardTask["assignments"][number]) => JSON.stringify([a.conversationId, a.launchId, a.path, a.state]);
   const closingOrHiding = args.status === "done" || args.hide === true || args.board === "hidden";
+  const allowExit = args.status === "done" && args.hide !== true && args.board !== "hidden";
+  const checked: { row?: AgentLivenessRecord; probe: AgentLivenessSources["probe"] }[] = [];
+  let checkedAssignments: string | undefined;
   if (maintainer && closingOrHiding) {
     const task = loadTasks().find(t => t.id === taskId);
-    for (const assignment of task?.assignments ?? []) {
-      checkedAssignments.add(assignmentKey(assignment));
-      const id = assignment.conversationId;
-      const transcriptPath = assignment.path;
-      if (!id && !transcriptPath) {
-        liveAgent = assignment.launchId ?? "an assignment without a resolvable identity";
-        continue;
-      }
-      const snapshot = await agentLivenessSnapshot({ ...(id ? { conversationId: id } : { transcriptPath: transcriptPath! }), limit: 1 }, dependencies.livenessSources());
-      const record = snapshot.conversations[0];
-      // Use agent_activity's lifecycle verdict. An expired unhosted transcript
-      // can be gone with an unknown host; a live idle host is still an agent.
-      // Only a freshly read settled transcript permits closure. Missing or
-      // budget-degraded evidence remains a refusal.
-      if (!record || record.lifecycle !== "gone" || record.turnState !== "idle" || record.evidenceSource !== "transcript") liveAgent = id ?? transcriptPath ?? "an unconfirmed assignment";
+    checkedAssignments = JSON.stringify(task?.assignments);
+    for (const { conversationId, path } of task?.assignments ?? []) {
+      const sources = dependencies.livenessSources();
+      const snapshot = conversationId || path ? await agentLivenessSnapshot({
+        ...(conversationId ? { conversationId } : { transcriptPath: path! }), limit: 1,
+      }, sources) : undefined;
+      checked.push({ row: snapshot?.conversations[0], probe: sources.probe });
     }
   }
   const mutate = (tasks: BoardTask[]) => {
+    const exitNotes: string[] = [];
     prior = readMutationTask(tasks, taskId);
     assertWorkspaceMcpCall(prior?.project);
     const pipelines = maintainer ? dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [] : [];
     const open = pipelines.find(p => p.taskIds?.includes(taskId) && maintenanceLaneIsOpen(p));
-    if (maintainer && closingOrHiding && prior?.assignments.some(a => !checkedAssignments.has(assignmentKey(a)))) liveAgent = "a new assignment whose liveness has not been checked";
-    const retiredSeat = !!maintainer && closingOrHiding && !!prior && !!dependencies.registrySnapshot && retiredSeatTask(prior, dependencies.registrySnapshot());
-    assertMaintenanceWrite(maintainer ? maintenanceCaller(dependencies) : null, args, prior, false, open?.id, liveAgent, retiredSeat);
+    const evidence: ClosureEvidence = {};
+    let retiredSeat = false;
+    const currentCaller = maintainer ? maintenanceCaller(dependencies) : null;
+    if (maintainer && closingOrHiding && prior) {
+      const registry = dependencies.registrySnapshot();
+      retiredSeat = retiredSeatTask(prior, registry);
+      if (JSON.stringify(prior.assignments) !== checkedAssignments) evidence.unresolved = "assignments changed during liveness checks";
+      else prior.assignments.forEach((assignment, index) => {
+        const { row, probe } = checked[index];
+        const verdict = assignmentClosure(assignment, row, registry, probe, allowExit);
+        evidence.liveAgent ??= verdict.liveAgent;
+        evidence.unresolved ??= verdict.unresolved;
+        if (verdict.note) exitNotes.push(verdict.note);
+      });
+    }
+    assertMaintenanceWrite(currentCaller ?? maintainer, args, prior, false, open?.id, evidence, retiredSeat);
     const before = fieldValues(prior);
     const member = actionMember();
     const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
@@ -2824,6 +2832,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
+      if (exitNotes.length) outcome.notes = [...outcome.notes ?? [], ...exitNotes];
       changedFields = changedFieldNames(before, outcome.task);
       updated = outcome.task;
     }
