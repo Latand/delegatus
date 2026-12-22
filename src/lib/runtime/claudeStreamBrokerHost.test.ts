@@ -551,7 +551,8 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       const store = new MemoryEventStore();
       const options: ClaudeStreamBrokerHostOptions = { cwd: home, claudeConfigDir: home, eventStore: store,
         deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
-        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}) };
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}),
+        viewerMcpRetryMs: 20 };
       let host: ClaudeStreamBrokerHost | null = null;
       const error = await (resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
         : ClaudeStreamBrokerHost.start({ ...options, sessionId: "00000000-0000-0000-0000-000000000000" }))
@@ -569,11 +570,22 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
    behaves as Claude Code 2.1.354 does with the settings file it was handed:
    with the probe on, a probe timeout followed by a refused `initialize` is
    reported as the probe's; with it off, `initialize` waits and the CLI reports
-   what the server did. */
+   what the server did, `failed` included while it is still retrying. The last
+   status repeats. A launch that must end before a bound has that bound at
+   60 s, past the test's own limit. */
+const viewerRefusal = "Error POSTing to endpoint: The Viewer MCP tool service is not available yet; retry the call.";
+const viewerPending = { name: "viewer", status: "pending" };
+const viewerRefused = { name: "viewer", status: "failed", error: viewerRefusal };
+const viewerConnected = { name: "viewer", status: "connected", tools: [{ name: "stage_report" }] };
 test.each([
-  { viewer: "answers late", failure: null },
-  { viewer: "never answers", failure: 'MCP server "viewer" connection timed out after 30000ms' },
-])("a Claude launch against a Viewer that $viewer starts one CLI and reports the Viewer's own outcome", async ({ failure }) => {
+  { viewer: "answers late", statuses: [viewerPending, viewerPending, viewerConnected], retryMs: 60_000, deadlineMs: 60_000, failure: null, asks: 3 },
+  { viewer: "refuses once, then connects", statuses: [viewerRefused, viewerConnected], retryMs: 60_000, deadlineMs: 60_000, failure: null, asks: 2 },
+  { viewer: "keeps refusing", statuses: [viewerRefused], retryMs: 300, deadlineMs: 60_000, failure: viewerRefusal, asks: null },
+  { viewer: "refuses until the launch deadline", statuses: [viewerRefused], retryMs: 60_000, deadlineMs: 1_500, failure: viewerRefusal, asks: null },
+  { viewer: "refuses, then stays pending", statuses: [viewerRefused, viewerPending], retryMs: 300, deadlineMs: 1_500, failure: viewerRefusal, asks: null },
+  { viewer: "never answers", statuses: [viewerPending], retryMs: 60_000, deadlineMs: 1_500, failure: /tool discovery timed out/, asks: null },
+  { viewer: "needs authentication", statuses: [{ name: "viewer", status: "needs-auth" }], retryMs: 60_000, deadlineMs: 60_000, failure: "viewer server is needs-auth", asks: 1 },
+])("a Claude launch against a Viewer that $viewer starts one CLI and reports the Viewer's own outcome", async ({ statuses, retryMs, deadlineMs, failure, asks }) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-mcp-slow-"));
   const child = new FakeClaude(new RecordingDeliveryLedger());
   const captured: { args?: string[] } = {};
@@ -583,9 +595,7 @@ test.each([
     const settings = JSON.parse(fs.readFileSync(captured.args![captured.args!.indexOf("--settings") + 1]!, "utf8"));
     const probes = settings.env.MCP_PROTOCOL_NEGOTIATION !== "legacy";
     child.viewerStatus = probes ? [{ name: "viewer", status: "failed", error: "Version negotiation probe timed out after 5000ms" }]
-      : ++asked < 3 ? [{ name: "viewer", status: "pending" }]
-      : failure ? [{ name: "viewer", status: "failed", error: failure }]
-      : [{ name: "viewer", status: "connected", tools: [{ name: "stage_report" }] }];
+      : [statuses[Math.min(asked++, statuses.length - 1)]];
   });
   const spawn = fakeSpawn(child, captured);
   let host: ClaudeStreamBrokerHost | null = null;
@@ -594,16 +604,18 @@ test.each([
       signalProcess: (_pid, signal) => { child.kill(signal as NodeJS.Signals); }, env: { NODE_ENV: "test" },
       eventStore: new MemoryEventStore(), deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      requestTimeoutMs: deadlineMs, viewerMcpRetryMs: retryMs,
       spawnProcess: (...args) => { spawns++; return spawn(...args); } });
     if (failure) {
-      await expect(launch).rejects.toThrow(`Viewer MCP launch failed: ${failure}`);
+      await expect(launch).rejects.toThrow(failure);
       expect(child.signals).toContain("SIGTERM");
     } else {
       host = await launch;
       expect((await host.health()).status).toBe("idle");
     }
     expect(spawns).toBe(1);
-    expect(asked).toBe(3);
+    if (asks) expect(asked).toBe(asks);
+    else expect(asked).toBeGreaterThan(1);
     expect(child.inputs.some(input => input.type === "user")).toBe(false);
   } finally {
     await (host as ClaudeStreamBrokerHost | null)?.release();

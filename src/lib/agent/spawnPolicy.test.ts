@@ -115,19 +115,23 @@ test.each([[false, false], [false, true], [true, false], [true, true]] as const)
   expect(fs.readFileSync(sourcePath, "utf8")).toBe(original);
 });
 
-/* The settings file is where the launched CLI reads the value from, and it
-   outranks the account's own settings, so a named value must not be replaced. */
+/* The launch settings outrank every other place the CLI reads the value from,
+   and a provider launch reads no other settings, so they must carry the one named. */
 test.each([
-  ["no settings", null, null, "legacy"],
-  ["shared settings without a value", null, { EXTRA: "kept" }, "legacy"],
-  ["a value in the shared settings", null, { MCP_PROTOCOL_NEGOTIATION: "auto" }, "auto"],
-  ["a value in the account's own settings", { MCP_PROTOCOL_NEGOTIATION: "auto" }, null, undefined],
-] as const)("Claude launches ask MCP servers no protocol version unless the owner chose: %s", (_case, accountEnv, sharedEnv, expected) => {
+  ["no settings", null, null, null, false, "legacy"],
+  ["shared settings without a value", null, { EXTRA: "kept" }, null, false, "legacy"],
+  ["a value in the shared settings", null, { MCP_PROTOCOL_NEGOTIATION: "auto" }, "legacy", false, "auto"],
+  ["a value in the account's own settings", { MCP_PROTOCOL_NEGOTIATION: "auto" }, null, "legacy", false, "auto"],
+  ["a value in the launch environment", { EXTRA: "kept" }, null, "auto", false, "auto"],
+  ["an empty value in the launch environment", null, null, "", false, "legacy"],
+  ["a value in a provider account's own settings", { MCP_PROTOCOL_NEGOTIATION: "auto" }, null, null, true, "auto"],
+] as const)("Claude launches ask MCP servers no protocol version unless the owner chose: %s", (_case, accountEnv, sharedEnv, launchValue, providerAccount, expected) => {
   const accountHome = home();
   const sharedPath = path.join(home(), "settings.json");
   if (accountEnv) fs.writeFileSync(path.join(accountHome, "settings.json"), JSON.stringify({ env: accountEnv }));
   if (sharedEnv) fs.writeFileSync(sharedPath, JSON.stringify({ env: sharedEnv }));
-  const installed = applyClaudeSpawnPolicy(accountHome, { baseSettingsPath: sharedEnv ? sharedPath : null, publicationEnv: { NODE_ENV: "test" } });
+  const installed = applyClaudeSpawnPolicy(accountHome, { baseSettingsPath: sharedEnv ? sharedPath : null, providerAccount,
+    publicationEnv: { NODE_ENV: "test", ...(launchValue === null ? {} : { MCP_PROTOCOL_NEGOTIATION: launchValue }) } });
   const settings = JSON.parse(fs.readFileSync(installed.settingsPath, "utf8"));
   expect(settings.env.MCP_PROTOCOL_NEGOTIATION).toBe(expected);
 });

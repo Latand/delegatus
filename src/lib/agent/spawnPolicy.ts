@@ -49,8 +49,9 @@ const MCP_APPROVAL_SETTINGS = [
     the question can only cost a launch time: when it times out and the
     `initialize` after it fails too, the CLI reports the question's timeout,
     drops the real failure, and `assertViewerMcpTools` ends the launch with it.
-    `legacy` asks nothing. `initialize` then has the whole `MCP_TIMEOUT` and
-    the CLI retries a transient refusal and names it itself. */
+    `legacy` asks nothing: `initialize` has the whole `MCP_TIMEOUT` and a
+    refusal keeps the server's own text. The CLI retries a transient refusal,
+    and the stream host waits for those retries (`viewerMcpRetryMs`). */
 const CLAUDE_MCP_NEGOTIATION_ENV = "MCP_PROTOCOL_NEGOTIATION";
 
 /** Every native multi-agent entry point in the installed Claude CLI (#381 audit,
@@ -540,16 +541,17 @@ export function applyClaudeSpawnPolicy(
   ])];
   if (disabledMcpjsonServers.length > 0) approvalSettings.disabledMcpjsonServers = disabledMcpjsonServers;
   const memoryOff = engineMemoryOff(options);
-  /* `--settings` outranks the account's own settings, so the default goes in
-     only when they name no value of their own. */
-  const negotiationChosen = record(sourceSettings.env)?.[CLAUDE_MCP_NEGOTIATION_ENV] !== undefined;
+  /* `--settings` outranks the launch env and the account's own settings, which
+     a provider launch never reads, so it carries the value they name. */
+  const mcpNegotiation = record(sourceSettings.env)?.[CLAUDE_MCP_NEGOTIATION_ENV]
+    ?? ((options.publicationEnv ?? process.env)[CLAUDE_MCP_NEGOTIATION_ENV] || "legacy");
   atomicWrite(result.settingsPath, JSON.stringify({
     ...settingsWithoutMcp,
     ...approvalSettings,
     ...(memoryOff ? { autoMemoryEnabled: false } : {}),
     // Claude reapplies settings.env after startup, over the child's launch env.
     env: { ...(record(settingsWithoutMcp.env) ?? {}), ...publicationIdentity,
-      ...(negotiationChosen ? {} : { [CLAUDE_MCP_NEGOTIATION_ENV]: "legacy" }),
+      [CLAUDE_MCP_NEGOTIATION_ENV]: mcpNegotiation,
       ...(memoryOff ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     hooks: { ...hooks, PreToolUse: preToolUse,
       ...(memoryHook ? { UserPromptSubmit: [...promptHooks, { hooks: [memoryHook] }] } : {}) },
