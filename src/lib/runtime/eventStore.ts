@@ -1176,7 +1176,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if (pin) { pin.appended.update(lines); pin.appendedBytes += written; pin.lastSeq = lastSeq; }
       for (const event of events) {
         if (!(event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") || !event.accountingAt) continue;
-        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${fs.fstatSync(fd).dev}:${fs.fstatSync(fd).ino}`); this.timingGaps.delete(threadId); }
+        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${beforeStat.dev}:${beforeStat.ino}`); this.timingGaps.delete(threadId); }
         catch {
           if (this.timingGaps.size < 128) this.timingGaps.add(threadId); else this.timingOverflow = true;
           console.warn("[accounting] native timing observation unavailable");
