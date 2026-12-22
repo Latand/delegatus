@@ -2627,7 +2627,7 @@ for (const projection of ["recorded", "owed"] as const) {
   });
 }
 
-test("an echo settles nothing it has no evidence for, and leaves a proven loss and a delivered send alone", async () => {
+test("an echo settles nothing it has no evidence for, a send recorded as never executed included", async () => {
   const { settleEchoedSend } = await import("./sendSettlement");
   const active = fixture("echo-without-evidence", { engine: "claude" });
   try {
@@ -2650,7 +2650,7 @@ test("an echo settles nothing it has no evidence for, and leaves a proven loss a
     const lostSleeps: number[] = [];
     expect(await settleEchoedSend(lost.operationId, { registry: active.registry, client: active.client, progress: null,
       delaysMs: [0, 1_000], sleep: async ms => { lostSleeps.push(ms); } })).toMatchObject({ state: "failed", resend: "safe" });
-    expect(lostSleeps).toEqual([]);
+    expect(lostSleeps).toEqual([1_000]);
   } finally { active.close(); }
 });
 
@@ -3010,6 +3010,42 @@ test("fresh native work protects a held send after the in-turn ceiling while its
   } finally { setSystemTime(); progress.close(); active.close(); }
 });
 
+
+test.each([
+  ["unreadable, last seen in a turn", { seen: true, session: "unanswered", alive: true }, "in-flight"],
+  ["unreadable, never seen in a turn", { seen: false, session: "unanswered", alive: true }, "failed"],
+  ["unreadable, its process gone", { seen: true, session: "unanswered", alive: false }, "failed"],
+  ["read as idle", { seen: true, session: "idle", alive: true }, "failed"],
+] as const)("a send past its renewed turn deadline whose recipient is %s", async (_case, given, state) => {
+  const accepted = Date.parse("2026-11-17T08:00:00Z");
+  setSystemTime(accepted);
+  const { active } = completionFixture(`turn-evidence-${given.seen}-${given.session}-${given.alive}`);
+  const { DeliveryProgressStore } = await import("./deliveryProgress");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const now = accepted + 2 * 60 * 60_000;
+  const progress = new DeliveryProgressStore(null, () => now);
+  try {
+    const key = `codex:${active.generationId}`;
+    const entry = active.registry.readOnlySnapshot().entries[key]!;
+    const self = captureProcessIdentity(process.pid);
+    active.registry.upsert({ ...entry, claimOwner: `structured-host:${JSON.stringify(self)}`, structuredHost: { ...entry.structuredHost!,
+      process: given.alive ? self : { pid: 2_000_000_000, startIdentity: "gone-recipient" } } });
+    const { operationId } = acceptSend(active, { clientMessageId: "turn-evidence-message" });
+    progress.note(operationId, active.conversationId, { waitReason: given.seen ? "awaiting-turn" : "queued", admittedAt: new Date(accepted).toISOString() });
+    if (given.seen) progress.deadline(operationId, new Date(now - 60_000).toISOString(), "turn-boundary");
+    setSystemTime(now);
+    let reads = 0;
+    const client = { ...active.client, readSession: async () => {
+      reads += 1;
+      if (given.session === "unanswered") throw new Error("runtime host request timed out");
+      return null;
+    } } as typeof active.client;
+    const swept = await settleDueSends({ registry: active.registry, client, progress, now: () => now });
+    if (given.alive) expect(reads).toBeGreaterThan(0);
+    expect(swept.settled).toHaveLength(state === "failed" ? 1 : 0);
+    expect(sendReceiptFor(active.registry.deliverySnapshotForOperation(operationId), operationId)?.state).toBe(state);
+  } finally { setSystemTime(); progress.close(); active.close(); }
+});
 
 test("the reservation attempt limit is enforced by the writer after a process restart", async () => {
   const { active } = completionFixture("reservation-attempt-bound", { sqlite: true });
