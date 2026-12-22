@@ -47,11 +47,14 @@ const SETTLE_MS = 600;
 export const PHONE_BUBBLE_CHARS = Math.round((bubbleChars(BUBBLE_MAX_WIDTH) * 2) / BUBBLE_MAX_LINES);
 
 const TOPS = "[data-mobile2-bar], [data-mobile2-seat-card], [data-mobile2-seat-invitation], [data-phone-kanban-tabs]";
-const BOTTOMS = "[data-mobile2-composer], [data-mobile2-dock], [data-mobile2-receipt]";
+/* The composer is its whole form: the row that steps through the own messages stands above the field. */
+const BOTTOMS = "[data-composer-box], [data-mobile2-composer], [data-mobile2-dock], [data-mobile2-receipt]";
 const SHEET = "[data-mobile2-sheet]";
+/* The column of forms and decisions, on a page or in a sheet. */
+const FORMS = "[data-decision-column]";
 const PANES = "[data-log-feed-scroller], [data-phone-kanban-column]";
 /* What a change to the page must touch to move the head: the chrome, a sheet, a pane. */
-const SHELL_PARTS = `${TOPS}, ${BOTTOMS}, ${SHEET}, ${PANES}`;
+const SHELL_PARTS = `${TOPS}, ${BOTTOMS}, ${SHEET}, ${PANES}, ${FORMS}`;
 /* A message and a card are hidden whole or left whole by the cleared page. */
 const ATOMIC = "[data-mobile-message], [data-phone-card-shell], [data-phone-kanban-more], [data-phone-kanban-unlinked]";
 
@@ -67,6 +70,8 @@ interface Shell {
   /** With a sheet that leaves no room above it: the line its footer starts at. */
   footer: number | null;
   pane: Pane | null;
+  /** Forms or decisions are on screen. */
+  forms: boolean;
   insetLeft: number;
   insetRight: number;
 }
@@ -128,6 +133,7 @@ function readShell(probe: HTMLElement | null): Shell {
     bottom: bottoms.length ? Math.min(...bottoms) : height,
     footer: full ? (body ? body.y + body.height : sheet!.y + sheet!.height) : null,
     pane: pane ? { x: pane.frame.x + pane.node.clientLeft, width: pane.node.clientWidth, top: pane.frame.y, bottom: pane.frame.y + pane.frame.height, background: backgroundOf(pane.node) } : null,
+    forms: [...document.querySelectorAll(FORMS)].some((node) => box(node) !== null),
     insetLeft: edges ? edges.width : 0,
     insetRight: edges ? edges.height : 0,
   };
@@ -474,7 +480,9 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   /* Hiding unmounts the head through the host, and the store's release ends a call it holds. */
   const hide = useCallback(() => { setMenu(false); hidePhoneVoice(); }, []);
 
-  if (!shell || !rest) return <section ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}><span ref={probe} className="pvc-probe" /></section>;
+  /* With no call on or offered the head covers no form: it comes back as the column of forms leaves the screen. */
+  const overForms = !!shell?.forms && !live && state.resumable === null && notice === null && !reading;
+  if (!shell || !rest || overForms) return <section ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}><span ref={probe} className="pvc-probe" /></section>;
 
   const at = drag ?? rest;
   const nearSide: PhoneVoiceSide = at.x + HEAD / 2 > shell.width / 2 ? "right" : "left";

@@ -35,6 +35,12 @@
  *                         that one seat (default: both)
  *   &alarmCount=N         with `alarm=`: N messages wait or lack a confirmation
  *                         (default 2 waiting, 3 unconfirmed)
+ *   &voice=1              the voice companion turned on in the settings, with no call made
+ *   &wake=unconfirmed     with `legatus=`: the tick's last wake was sent and nobody confirmed it
+ *   &agentAsk=1           an agent's `request_attention` as an earlier release recorded it: accepted
+ *                         for this very view, whose move is still owed, once the page sets
+ *                         `window.__fixtureRaise`. The record answers events
+ *                         through the real state machine (`window.__fixtureAsk`)
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -82,6 +88,8 @@
  *   &asks=one             with `scenario=stops`: one form beside five stopped
  *                         lanes and no request; answering it takes it away
  */
+import { applyAttentionEvent, offerStatusForDevice, returnControlIsLive, type AttentionEvent } from "@/lib/attention/machine";
+import type { AttentionRequestV1 } from "@/lib/attention/types";
 import { createRoot } from "react-dom/client";
 
 import { ruleReports } from "@/lib/monitor/ruleReports";
@@ -709,11 +717,12 @@ function tickAnswer(project: string) {
     defaults: { project, enabled: true, wakeIntervalMinutes: null, reason: null, monitorPrompt: null, until: null, updatedAt: null, setBy: null },
     defaultWakeIntervalMinutes: 60, monitorPromptLength: 0, cardText: null,
     policy: { checkIntervalMinutes: 5, staleAfterMinutes: 15, retryGuardWakes: 2 },
-    state: { lastCheckAt: iso(2 * MIN), lastWakeAt: iso(7 * MIN), lastWakeReasons: ["interval"], outstandingWake: null, retryGuard: [], sourceGap: null, accountingGap: null },
+    state: { lastCheckAt: iso(2 * MIN), lastWakeAt: iso(7 * MIN), lastWakeReasons: ["interval"], outstandingWake: params.get("wake") === "unconfirmed" ? { preparedAt: iso(0), dispatch: "returned" } : null, retryGuard: [], sourceGap: null, accountingGap: null },
     stateError: null, lastRun: { at: iso(2 * MIN), verdict: "quiet", reasons: [], delivery: null, detail: "nothing owed" },
     lastDelivery: { at: iso(7 * MIN), outcome: "landed" }, journalError: null,
   };
 }
+let agentAsk: AttentionRequestV1 | null = null;
 /* What Legatus said in its chat: the operator's ask, then its answers, in the transcript's own lines. */
 function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
@@ -1088,6 +1097,35 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (LEGATUS_STATE && url.pathname === "/api/resources") return json({ system: legatusSystem, sessions: [] });
   if (url.pathname === "/api/conversations") return json({ items: [], total: 0, nextCursor: null });
   if (url.pathname === "/api/runtime/snapshot") return json({ code: RUNTIME_PLANE_ABSENT }, 503);
+  if (params.get("voice") === "1" && url.pathname === "/api/voice-companion/settings") return json({
+    enabled: true, callMemory: false, backend: "codex", monthlyCapUsd: 20, keySource: "missing", keyEnvironment: "OPENAI_API_KEY",
+    month: "2026-10", usageUsd: 0, reservedUsd: 0, incomplete: false, uncertainSession: false,
+  });
+  if (params.get("agentAsk") === "1" && url.pathname.startsWith("/api/attention")) {
+    const device = url.searchParams.get("deviceId");
+    const at = new Date();
+    if (!agentAsk && (window as unknown as { __fixtureRaise?: boolean }).__fixtureRaise) agentAsk = {
+      id: "attention_fixture", createdAt: at.toISOString(), requestedBy: { rootId: "root-fixture" }, origin: "root-agent",
+      target: { kind: "conversation", path: prose }, frameAtCreation: { project: D, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
+      intent: "open", zoom: "inspect", reason: say("Експорт звітів готовий до перегляду", "The report export is ready to look at"), state: "accepted", stateChangedAt: at.toISOString(),
+      expiresAt: new Date(at.getTime() + 600_000).toISOString(), offeredTo: device ? [device] : [], ...(device ? { acknowledgedBy: device, acceptedVia: "auto-follow" } : {}), returnPoints: [], revision: 1,
+    };
+    if (url.pathname === "/api/attention/attention_fixture" && method === "POST" && agentAsk) {
+      const event = JSON.parse(String(init?.body)) as AttentionEvent;
+      const outcome = applyAttentionEvent(agentAsk, event, { now: at });
+      (window as unknown as { __fixtureAsk: unknown[] }).__fixtureAsk = [...((window as unknown as { __fixtureAsk?: unknown[] }).__fixtureAsk ?? []), event.kind];
+      if (!outcome.ok) return json({ error: outcome.reason, state: agentAsk.state }, 409);
+      agentAsk = outcome.request;
+      return json({ ok: true, request: agentAsk });
+    }
+    if (url.pathname === "/api/attention" && device && agentAsk) {
+      const entry = { request: agentAsk, status: offerStatusForDevice(agentAsk, device), returnAvailable: returnControlIsLive(agentAsk, device, at) };
+      return json({ ok: true, rootId: "root-fixture", offer: entry.status === "actionable" || entry.status === "following" ? entry : null, live: [entry], expired: [], records: null, notices: [] });
+    }
+    /* The phone names no device and reads the request as one of its notices. */
+    if (url.pathname === "/api/attention" && agentAsk) return json({ ok: true, rootId: "root-fixture", offer: null, live: [], expired: [], records: null,
+      notices: [{ id: agentAsk.id, reason: agentAsk.reason, target: agentAsk.target, contextLabel: null, raisedBy: null, createdAt: agentAsk.createdAt }] });
+  }
   if (url.pathname === "/api/attention") return json({ ok: true, rootId: "root-fixture", offer: null, live: [], expired: [], records: null, notices: [] });
   if (url.pathname === "/api/logs" && method === "POST") {
     const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string; path?: string; offset?: number }> };

@@ -8668,6 +8668,65 @@ describe("blocked seat recovery alarm on the phone", () => {
   }, 900_000);
 });
 
+describe("an unused voice head and an agent's request on the phone", () => {
+  /*
+   * The phone twin of the two desktop cases in `kanbanBoard.browser.test.tsx`, at 390 × 844 in uk dark and en light: on a
+   * project's board, on Legatus's screen, on its list of forms and in a conversation the offline voice head covers no
+   * bar, control, message field or form, and a wake nobody confirmed holds nothing. An agent's request then leaves the
+   * screen and its scroll alone. Frames go to `$LLV_EVIDENCE_DIR/voice-place/phone/`.
+   */
+  browserTest("the head keeps off the bars, the message field and the forms, and the request moves nothing", async () => {
+    const { readVoiceOverlap } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "voice-place", "phone");
+    const bundle = path.resolve(".artifacts/voice-place-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed&agentAsk=1`,
+          { width: 390, height: 844 }, theme, lang, "reduce", true);
+        const name = (frame: string) => `390-${lang}-${theme}-${frame}`;
+        const read = async (frame: string) => {
+          await page.waitForTimeout(1_200);
+          const reading = await readVoiceOverlap(page);
+          readings[name(frame)] = reading;
+          await page.screenshot({ path: path.join(out, `${name(frame)}.png`) });
+          for (const surface of ["header", "composer", "forms"] as const) if (reading.over[surface] > 0) failures.push(`${name(frame)}: over the ${surface} ${JSON.stringify(reading)}`);
+        };
+        const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null,
+          scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-mobile2-content]")].map((node) => Math.round(node.scrollTop)) }));
+        try {
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await read("board");
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
+          await read("legatus");
+          await page.locator("[data-legatus-column]").first().evaluate((column) => column.scrollIntoView({ block: "start" }));
+          await read("forms");
+          const before = await where();
+          await page.evaluate(() => { (window as unknown as { __fixtureRaise: boolean }).__fixtureRaise = true; });
+          await page.waitForSelector('[data-mobile2-bar] [data-mobile2-open="notices"]', { timeout: 15_000 }).catch(() => failures.push(`${name("agent-ask")}: no notice is shown`));
+          await read("agent-ask");
+          const after = await where();
+          if (JSON.stringify(after) !== JSON.stringify(before)) failures.push(`${name("agent-ask")}: the view went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+          await page.locator("[data-legatus-screen] [data-mobile2-seat-card]").first().evaluate((card) => card.scrollIntoView({ block: "center" }));
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForSelector("[data-composer-field]", { timeout: 15_000 });
+          await read("conversation");
+          if (pageErrors.length) failures.push(`${lang}: ${pageErrors.join("; ")}`);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
 describe("Legatus screen on the phone", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over

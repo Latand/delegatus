@@ -24568,6 +24568,111 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
 
+  /*
+   * An offline, unused voice companion on a project's board and on Legatus's screen, whose head leaves gaps
+   * between its controls: at 1280, 1440 and 1920 px, uk and en, light and dark. It covers no header, control,
+   * composer or form where it stands by itself, nor after it was dragged onto the head and onto the forms.
+   * Frames go to `$LLV_EVIDENCE_DIR/voice-place/desktop/`.
+   */
+  browserTest("an unused voice companion stands clear of the head, the composer and the forms", async () => {
+    const { openFixture, readVoiceOverlap } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "voice-place", "desktop");
+    const work = path.resolve(".artifacts/voice-place-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const [width, height] of [[1280, 800], [1440, 900], [1920, 1080]] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed`, { width, height }, theme, lang, "reduce");
+        try {
+          const read = async (frame: string) => {
+            await page.waitForTimeout(900);
+            const reading = await readVoiceOverlap(page);
+            readings[`${name}-${frame}`] = reading;
+            await page.screenshot({ path: path.join(out, `${name}-${frame}.png`) });
+            if (Object.values(reading.over).some((area) => area > 0)) failures.push(`${name}-${frame}: ${JSON.stringify(reading)}`);
+            return reading;
+          };
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForSelector("[data-voice-companion][data-placed]", { timeout: 20_000 });
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await read("board");
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+          await read("legatus");
+          /* A wake nobody confirmed holds nothing on this screen. */
+          const tick = await page.locator("[data-legatus-tick]").first().getAttribute("data-legatus-tick");
+          if (tick !== "healthy") failures.push(`${name}: the tick reads ${tick}`);
+          for (const [frame, target] of [["dragged-to-head", "[data-legatus-seat] header"], ["dragged-to-forms", "[data-legatus-column]"]] as const) {
+            const grip = page.locator("[data-voice-companion] .vc-figure, [data-voice-companion] .vc-shape").first();
+            const from = await grip.boundingBox();
+            const to = await page.locator(target).first().boundingBox();
+            if (!from || !to) { failures.push(`${name}-${frame}: nothing to drag`); continue; }
+            await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(to.x + to.width * 0.6, to.y + Math.min(to.height / 2, 300), { steps: 12 });
+            await page.mouse.up();
+            const reading = await read(frame);
+            if (!reading.parts.length) failures.push(`${name}-${frame}: a companion the operator placed left the screen`);
+          }
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * An agent's `request_attention` reaches this very view as a move still owed, over the project it names and over
+   * Legatus's screen, while the operator has words in a field. The screen, the scroll, the field and the address
+   * stay as they were, and the request shows as the caption a press follows.
+   * Frames go to `$LLV_EVIDENCE_DIR/agent-ask/desktop/`.
+   */
+  browserTest("an agent's request leaves the screen where it is and shows as a notice", async () => {
+    const { openFixture } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "agent-ask", "desktop");
+    const work = path.resolve(".artifacts/agent-ask-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const screen of ["board", "legatus"] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `1440-${lang}-${theme}-${screen}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&agentAsk=1`, { width: 1440, height: 900 }, theme, lang, "reduce");
+        try {
+          const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null, windows: document.querySelectorAll("[data-task-workspace], [role='dialog']").length,
+            scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-decision-list], .kb .board-frame")].map((node) => [Math.round(node.scrollLeft), Math.round(node.scrollTop)]),
+            words: (document.activeElement as HTMLTextAreaElement | null)?.value ?? null }));
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          if (screen === "legatus") {
+            await page.click("[data-attention-count]");
+            await page.waitForSelector("[data-legatus-screen] [data-composer-field]", { timeout: 20_000 });
+            await page.locator("[data-legatus-screen] [data-composer-field]").first().fill(lang === "uk" ? "Пишу відповідь" : "Writing an answer");
+          }
+          await page.waitForTimeout(1_500);
+          const before = await where();
+          await page.evaluate(() => { (window as unknown as { __fixtureRaise: boolean }).__fixtureRaise = true; });
+          await page.waitForSelector('[data-sound-caption="your-move"]', { timeout: 15_000 }).catch(() => failures.push(`${name}: no notice is shown`));
+          await page.waitForTimeout(700);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          const after = await where();
+          if (JSON.stringify(after) !== JSON.stringify(before)) failures.push(`${name}: the view went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+          if (await page.locator("[data-testid='focus-return-chip']").count()) failures.push(`${name}: a way back is offered from a move nobody asked for`);
+          const posted = await page.evaluate(() => (window as unknown as { __fixtureAsk?: string[] }).__fixtureAsk ?? []);
+          if (posted.some((kind) => kind !== "stand-down")) failures.push(`${name}: the view answered ${JSON.stringify(posted)}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
   browserTest("the Legatus quota warning follows recovery and a second wait", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const { LEGATUS_POLL_MS } = await import("@/components/legatus/useLegatusScreen");
@@ -33241,6 +33346,8 @@ describe("floating voice companion", () => {
     /** Run in the page before its own scripts, from the navigation on. */
     init?: () => void;
     clock?: number;
+    /** Leave an unused companion as the tile it waits as. */
+    tile?: boolean;
   }) => {
     const context = await browser.newContext({
       ...(options.phone ? { isMobile: true, hasTouch: true } : {}),
@@ -33260,6 +33367,13 @@ describe("floating voice companion", () => {
     if (!options.surface && !(options.product && options.viewport.width === 390)) await page.waitForSelector(card("t-search"), { timeout: 20_000 }).catch(() => undefined);
     /* The board arrives after the first placement; the companion re-reads the page 250 ms after it changes. */
     await page.waitForTimeout(1_400);
+    /* An unused companion waits as its tile where only a feed leaves it room. The scenes start with it open, as a
+       press on the tile leaves it. */
+    const waiting = page.locator('[data-voice-companion][data-phase="offline"][data-yielded] [data-companion-expand]');
+    if (!options.product && !options.tile && await waiting.count()) {
+      await waiting.click();
+      if (options.clock !== undefined) await page.clock.runFor(1_000); else await page.waitForTimeout(500);
+    }
     return { context, page, pageErrors };
   };
 

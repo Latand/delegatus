@@ -317,8 +317,9 @@ type Layout =
   /* `overPage`: it stands over the page's own text or controls, which only the operator's request brings about.
      `veil`: the one surface it then stands on, which hides whole every line it meets. */
   | { mode: "expanded"; at: Point; lane: LaneLayout; overPage?: boolean; veil?: Rect }
-  /* `yielded`: the companion was open but no free place held its lane. `line`: where a call's line stands beside it. */
-  | { mode: "collapsed"; at: Point; yielded: boolean; line?: Rect };
+  /* `yielded`: the companion was open but no free place held its lane. `line`: where a call's line stands beside it.
+     `away`: unused, with no place clear of the page's content, so it is not shown. */
+  | { mode: "collapsed"; at: Point; yielded: boolean; line?: Rect; away?: boolean };
 
 /** One thing in the lane: a bubble of speech, a tool call, the delegation, the
     orchestrator's answer to it, or the count of calls at work that are not shown. */
@@ -392,7 +393,7 @@ const tied = (text: string) => (text.trim().split(/\s+/u).length > 2 ? text.repl
 const DELEGATION_SETTLED = new Set(["answered", "refused", "cancelled", "failed"]);
 const speechLocaleOf = (locale: string): Locale => (locale === "uk" ? "uk" : "en");
 
-export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, preflight, onOpenSettings, protect, over, head, rows, reserve, ready, defaultCollapsed = false }: {
+export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, preflight, onOpenSettings, protect, over, keepOff, head, rows, reserve, ready, defaultCollapsed = false }: {
   adapter: VoiceCompanionAdapter;
   /** The project in view; null on a view that shows none, where a conversation cannot start. */
   project: string | null;
@@ -410,6 +411,9 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
   protect?: string;
   /** Selector for the host's surfaces drawn above the companion's layer (a toast). No place lies under one. */
   over?: string;
+  /** Selector for the surfaces no place may touch, their empty parts included: the headers, the composer, the
+      column of forms. A place the operator dragged to is moved clear of them as well. */
+  keepOff?: string;
   /** Selector for what says which page this is (its title, search and tabs): opened over the page on the operator's
       request, the companion stands on the page's work instead wherever that leaves it a place. */
   head?: string;
@@ -488,6 +492,13 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
      call have nowhere else to be, so with no free place left the companion opens over the page's controls, off what is
      drawn above it. Their own collapse, Home, or the end of the call gives the rule back. */
   const openAsked = useRef(false);
+  /* No conversation was asked for since the page loaded and nothing is on offer: the companion then stands over
+     nothing the page shows, not even a feed's empty part while it is open, and with no such place for its tile it
+     is not shown until the page leaves one. */
+  const unused = useRef(true);
+  /* The operator opened an unused companion that waited as its tile. It takes the nearest place off the page's text
+     first, and one over the text only when no other is left. */
+  const openedByHand = useRef(false);
   /* The call's state has to be said: it is reconnecting, offered back, or just back. A shorter lane is taken for that
      line before the tile, and with none the line stands alone beside the tile, so it reads with no click wherever the
      page leaves such a place. */
@@ -506,7 +517,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
   /* What the companion keeps off unless the operator put it there: the page's text, and the pictures of the rows
      in a feed. */
   const pageContent = useCallback(() => [...textRects(root.current), ...rowGraphics(root.current, rows)], [rows]);
-  const pageObstacles = useCallback(() => [...controlRects(root.current, protect, rows), ...(reserve?.() ?? []), ...overRects(root.current, over)], [protect, rows, reserve, over]);
+  const pageObstacles = useCallback(() => [...controlRects(root.current, protect, rows), ...(reserve?.() ?? []), ...overRects(root.current, over), ...overRects(root.current, keepOff)], [protect, rows, reserve, over, keepOff]);
 
   const shape = SHAPE;
   const block = BLOCK;
@@ -532,17 +543,21 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     lastRead.current = { obstacles, text };
     const surfaces = rowSurfaces(root.current, rows);
     const corner = anchor.current ?? { x: viewport.width - 16, y: viewport.height - 16 };
-    const inputs = JSON.stringify([viewport, isCollapsed, corner, chosen.current, openAsked.current, callWords.current, outsideRows.current, obstacles, text, surfaces]);
+    const inputs = JSON.stringify([viewport, isCollapsed, corner, chosen.current, openAsked.current, callWords.current, outsideRows.current, unused.current, openedByHand.current, obstacles, text, surfaces]);
     if (inputs === settledFor.current) return;
     settledFor.current = inputs;
     let next: Layout | null = null;
     const desired = { x: corner.x - shape.width, y: corner.y - shape.height };
     if (!isCollapsed) {
-      const seek = (keepOff: readonly Rect[], content: boolean, heights?: readonly number[]) => placeExpanded({ viewport, block, obstacles: keepOff, text: content ? text : [], rows: content ? surfaces : [], outsideRows: outsideRows.current, desired: { x: corner.x - block.width, y: corner.y - block.height }, ...(known === "no-open-place" ? { widths: NARROW_LANE_WIDTHS } : {}), ...(heights ? { heights } : {}) });
+      const seek = (keepOff: readonly Rect[], content: boolean, heights?: readonly number[]) => placeExpanded({ viewport, block, obstacles: keepOff, text: content ? text : [], rows: content ? surfaces : [], outsideRows: outsideRows.current || (unused.current && !openedByHand.current), desired: { x: corner.x - block.width, y: corner.y - block.height }, ...(known === "no-open-place" ? { widths: NARROW_LANE_WIDTHS } : {}), ...(heights ? { heights } : {}) });
       let open = seek(obstacles, !chosen.current);
       if (!open && (callWords.current || openAsked.current)) open = seek(obstacles, true, CALL_LANE_HEIGHTS);
+      if (!open && unused.current && openedByHand.current) {
+        open = seek(obstacles, false);
+        if (open) chosen.current = true;
+      }
       if (!open && openAsked.current) {
-        const above = overRects(root.current, over);
+        const above = [...overRects(root.current, over), ...overRects(root.current, keepOff)];
         /* Over the page it takes the shorter lanes, which hide less of it. */
         open = seek(obstacles, false) ?? seek([...above, ...overRects(root.current, head)], false, PAGE_LANE_HEIGHTS) ?? seek(above, false, PAGE_LANE_HEIGHTS);
         /* What it stands over now is what the operator asked for: it does not leave for a line of text. */
@@ -561,10 +576,13 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     }
     if (!next) {
       /* The shape keeps off the page's text and out of the feeds as well, wherever such a place exists. */
-      const at = placeCollapsed({ viewport, size: shape, obstacles: [...obstacles, ...text, ...surfaces], desired })
-        ?? placeCollapsed({ viewport, size: shape, obstacles: [...obstacles, ...text], desired })
+      const clear = placeCollapsed({ viewport, size: shape, obstacles: [...obstacles, ...text, ...surfaces], desired })
+        ?? placeCollapsed({ viewport, size: shape, obstacles: [...obstacles, ...text], desired });
+      const at = clear
         ?? placeCollapsed({ viewport, size: shape, obstacles, desired })
+        ?? placeCollapsed({ viewport, size: shape, obstacles: overRects(root.current, keepOff), desired })
         ?? clampToViewport(desired, viewport, shape);
+      const away = !clear && unused.current && !placedByHand.current;
       /* Off the page's text and controls and off the tile, under it where it can be: this line is what the tile cannot
          say. A narrower room is tried only where no row holds the usual one. */
       let line: Rect | null = null;
@@ -572,11 +590,11 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
         const placed = placeCollapsed({ viewport, size, obstacles: [...obstacles, ...text, ...surfaces, { ...at, ...shape }], desired: { x: at.x + (shape.width - size.width) / 2, y: at.y + shape.height + CONTROL_CLEARANCE } });
         if (placed) { line = { ...placed, ...size }; break; }
       }
-      next = { mode: "collapsed", at, yielded: !isCollapsed, ...(line ? { line } : {}) };
+      next = { mode: "collapsed", at, yielded: !isCollapsed, ...(line ? { line } : {}), ...(away ? { away } : {}) };
     }
     mark("vc:settle", performance.now() - began);
     setLayout((current) => (current && JSON.stringify(current) === JSON.stringify(next) ? current : next));
-  }, [block, over, head, rows, shape, pageContent, pageObstacles]);
+  }, [block, over, keepOff, head, rows, shape, pageContent, pageObstacles]);
 
   /* First placement, once the host's late surfaces are on the page, and again whenever the viewport changes. */
   useLayoutEffect(() => {
@@ -1157,7 +1175,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     event.preventDefault();
     moveAtOnce.current = true;
     const size = expanded ? block : shape;
-    if (event.key === "Home") { anchor.current = null; chosen.current = false; placedByHand.current = false; openAsked.current = false; pageCorner.current = null; }
+    if (event.key === "Home") { anchor.current = null; chosen.current = false; placedByHand.current = false; openAsked.current = false; openedByHand.current = false; pageCorner.current = null; }
     else {
       chosen.current = true;
       placedByHand.current = true;
@@ -1176,6 +1194,12 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     pageCorner.current = null;
     settle(collapsed);
   }, [callHeld, collapsed, settle]);
+  const everUsed = callHeld || talks > 0;
+  useLayoutEffect(() => {
+    if (!everUsed || !unused.current) return;
+    unused.current = false;
+    if (layout?.mode === "collapsed" && layout.away) settle(collapsed);
+  }, [everUsed, layout, collapsed, settle]);
   const saysCall = state.phase === "reconnecting" || state.connectionUnsteady || (state.phase === "offline" && !!state.resumable) || floaters.some((floater) => floater.kind === "notice" && floater.code === "CONNECTION_RESTORED");
   /* The notice that says the call's state, for the line a tile with no lane shows. */
   const callLine = floaters.find((floater): floater is Extract<Floater, { kind: "notice" }> => floater.kind === "notice" && (floater.code === "RECONNECTING" || floater.code === "CONNECTION_UNSTEADY"))
@@ -1197,7 +1221,8 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     setCollapsed(next);
     /* Opening a companion that collapsed for want of a place free of text is the operator's request, answered
        as a drop is: the nearest place free of controls, which may lie over text. Home gives the default rule back. */
-    if (!next && layout?.mode === "collapsed" && layout.yielded) { chosen.current = true; settledFor.current = null; }
+    openedByHand.current = !next && unused.current;
+    if (!next && layout?.mode === "collapsed" && layout.yielded) { if (!unused.current) chosen.current = true; settledFor.current = null; }
     openAsked.current = !next && (state.phase === "reconnecting" || state.connectionUnsteady || (!connected && !!state.resumable));
     if (openAsked.current && pageCorner.current) anchor.current = pageCorner.current;
     if (!next && !collapsed) settle(false);
@@ -1387,7 +1412,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
 
   const at = heldView?.at ?? view?.at ?? { x: -9999, y: -9999 };
   const size = expanded ? block : shape;
-  const style = { width: size.width, height: size.height, transform: `translate3d(${at.x}px, ${at.y}px, 0)`, visibility: view ? undefined : ("hidden" as const) };
+  const style = { width: size.width, height: size.height, transform: `translate3d(${at.x}px, ${at.y}px, 0)`, visibility: view && !(view.mode === "collapsed" && view.away) ? undefined : ("hidden" as const) };
   const transcriptLine = (line: SpeechLine) => {
     const who = line.speaker === "operator" ? t("voiceCompanion.you") : "Delegatus";
     const cut = line.playback === "cut" ? ` (${t("voiceCompanion.cutAfter", { s: seconds(line.playedMs ?? 0) })})` : "";
@@ -1404,7 +1429,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
       data-mode={adapter.mode}
       data-starting={starting ? "" : undefined}
       data-layout={view?.mode ?? "expanded"}
-      data-placed={view ? "" : undefined}
+      data-placed={view && !(view.mode === "collapsed" && view.away) ? "" : undefined}
       data-yielded={view?.mode === "collapsed" && view.yielded ? "" : undefined}
       data-phase={state.connectionUnsteady ? "reconnecting" : state.phase}
       data-collapsed={!expanded ? "" : undefined}
