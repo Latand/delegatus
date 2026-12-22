@@ -17154,7 +17154,7 @@ describe("account burndown chart on the phone", () => {
      languages and schemes. `LLV_ACCOUNT_CHART_WEEK=<file>` adds a week read from an installation's own history: a JSON
      `{ now, weekly }` with the series `GET /api/limits/history` answered and the second it was read at.
      Fails when a mark crosses the plot's frame, 100% or 0% is not the frame's edge, the curve is not one opaque 2 px
-     stroke, the projection ends anywhere but at 0% or at the reset, is drawn solid, fades, is under 3:1 on the card or is
+     stroke, an untouched week's projection is painted on other pixel rows than its curve, the projection ends anywhere but at 0% or at the reset, is drawn solid, fades, is under 3:1 on the card or is
      as wide as the curve, its date is not under its ring in a row below the days, what is left at the reset is neither
      there nor within 8 px of its ring, either comes within 4 px of a line or names a moment the sentence does not, a day of the week loses its
      name, a window's tick meets a dot or the frame, a spent week marks now like a limit hit, two texts meet, or a popover
@@ -17163,6 +17163,7 @@ describe("account burndown chart on the phone", () => {
   browserTest("the weekly chart draws the 5-hour windows and the projection on desktop and phone", async () => {
     const { accountRowRoutes } = await import("@/components/accountRowFrames");
     const { limitsGridWeekly } = await import("@/components/burndownGridFixture");
+    const sharp = (await import("sharp")).default;
     const root = path.resolve(process.env.LLV_ACCOUNT_CHART_OUT ?? ".artifacts/account-chart");
     const out = path.join(root, "weekly"); fs.mkdirSync(out, { recursive: true });
     const rows = accountRowRoutes();
@@ -17382,12 +17383,26 @@ describe("account burndown chart on the phone", () => {
           }
           must(expected.kind === "lasts" ? rest.readout.includes(/\d+%/u.exec(rest.label.text)![0]) : rest.readout.includes(rest.label.text), `the label «${rest.label.text}» is not in the sentence «${rest.readout}»`);
         }
+        if (week === "full") {
+          /* Read from the painted frame: which pixel rows under the plot's top edge carry the curve, and which the projection. */
+          const { data, info } = await sharp(await page.screenshot({ clip: { x: rest.plotBox.left, y: rest.plotBox.top, width: rest.size.w, height: 14 } })).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+          const rowsOf = (from: number, to: number) => {
+            const [first, last] = [from, to].map((share) => Math.round(share * info.width)) as [number, number];
+            const pixel = (x: number, y: number) => [0, 1, 2].map((i) => data[(y * info.width + x) * info.channels + i]!);
+            const card = pixel(first, info.height - 1);
+            const ink = Array.from({ length: info.height }, (_, y) => Math.max(...Array.from({ length: last - first }, (_, i) => Math.hypot(...pixel(first + i, y).map((value, c) => value - card[c]!)))));
+            return ink.flatMap((value, y) => (value > 0.35 * Math.max(...ink) ? [y] : []));
+          };
+          // Now is at 3/7 of the week: each stretch keeps clear of its dot, of the ring and of the label.
+          const curve = rowsOf(0.15, 0.38), dashes = rowsOf(0.48, 0.7);
+          must(curve[0] === 0 && JSON.stringify(curve) === JSON.stringify(dashes), `at 100% the curve is painted on rows ${JSON.stringify(curve)} and the projection on rows ${JSON.stringify(dashes)}`);
+        }
         const plain = week === "claude-h";
         if (locale === "uk" && theme === "dark" && !(phone && plain)) await frame(`${phone ? "phone-" : ""}${plain ? "desktop" : week === "codex-i" ? "spent" : week}`);
         if (!phone && plain && locale === "uk" && theme === "light") await frame("light");
         if (!phone && plain && locale === "en" && theme === "light") await frame("light-en");
         if (phone && plain && width === 390 && locale === "uk" && theme === "light") await frame("phone-light");
-        if (week === "recorded" && theme === "light") await frame(`${phone ? "phone-" : ""}recorded-light`);
+        if ((week === "recorded" || week === "full") && theme === "light") await frame(`${phone ? "phone-" : ""}${week}-light`);
 
         /* Each kind of stretch, by mouse or finger. */
         const plot = (await page.locator("[data-burndown-plot]").boundingBox())!;

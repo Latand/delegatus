@@ -62,8 +62,9 @@ function fmtReadingMoment(unix: number, now: number): string {
 
 /* ------------------------------------------------- 5-hour windows on the week */
 
-/** Width of the curve, in CSS px like every size below. */
+/** Width of the curve, in CSS px like every size below, and of the thinner projection. */
 const LINE_W = 2;
+const PROJECTION_W = 1.5;
 /** The dot on the last reading, and the card-coloured ring that parts a dot from the lines under it. */
 const DOT_R = 3.5;
 const HIT_R = 3;
@@ -168,10 +169,9 @@ function WindowTick({ segment, box, on }: { segment: WindowPart; box: PlotBox; o
   );
 }
 
-/** The middle of the ring a projection ends in. One that lasts is held off the edge as far as the
-    dot on now is, so a level that does not change is drawn level at 100% too. */
-function projectionEnd(scale: PlotScale, { kind, at, remaining }: PaceProjection): PlotPoint {
-  return { x: scale.hold(at, remaining, END_R).x, y: scale.hold(at, remaining, kind === "lasts" ? DOT_R + DOT_RING : END_R).y };
+/** The middle of the ring a projection ends in, held whole inside the plot. */
+function projectionEnd(scale: PlotScale, { at, remaining }: PaceProjection): PlotPoint {
+  return scale.hold(at, remaining, END_R);
 }
 
 /** The curve's continuation at the observed pace, to where it runs out or the week resets: a
@@ -180,14 +180,17 @@ function projectionEnd(scale: PlotScale, { kind, at, remaining }: PaceProjection
 function Projection({ forecast, scale, color, now }: { forecast: Forecast; scale: PlotScale; color: string; now: PlotPoint | null }) {
   const { projection } = forecast;
   if (projection.kind === "spent") return null;
-  // It leaves the middle of the dot on now, wherever the plot's side holds that dot, and runs into the ring's.
-  const from = now ?? linePoints(scale, [projection.from], LINE_W)[0]!;
-  const to = projectionEnd(scale, projection);
+  const ring = projectionEnd(scale, projection);
+  /* It runs from the dot on now to its ring at the levels themselves: near 100% the plot's edge holds
+     those two lower than the level, and the line stays on the edge with the curve. */
+  const [start, last] = linePoints(scale, [projection.from, { t: projection.at, remaining: projection.remaining }], PROJECTION_W) as [PlotPoint, PlotPoint];
+  const from = { x: now?.x ?? start.x, y: start.y };
+  const to = projection.kind === "lasts" ? { x: ring.x, y: last.y } : ring;
   const drawn = `color-mix(in srgb, var(--color-primary) 20%, ${color})`;
   return (
     <g data-burndown-projection={projection.kind}>
-      <path data-burndown-projected="" d={pathOf([from, to])} fill="none" stroke={drawn} strokeWidth={1.5} strokeDasharray="4 4" />
-      <circle data-burndown-projection-end="" cx={to.x} cy={to.y} r={END_R - END_W / 2} fill="var(--surface-card)" stroke={drawn} strokeWidth={END_W} />
+      <path data-burndown-projected="" d={pathOf([from, to])} fill="none" stroke={drawn} strokeWidth={PROJECTION_W} strokeDasharray="4 4" />
+      <circle data-burndown-projection-end="" cx={ring.x} cy={ring.y} r={END_R - END_W / 2} fill="var(--surface-card)" stroke={drawn} strokeWidth={END_W} />
     </g>
   );
 }

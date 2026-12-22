@@ -928,22 +928,39 @@ test("a single reading is a dot on its level, with no pace to project", async ()
   expect(readout(host)).toContain("40% left");
 });
 
+const top = (mark: Element, at: "cy" | "y") => (at === "cy" ? Number(mark.getAttribute("cy")) - Number(mark.getAttribute("r")) : Math.min(...points(mark).map((point) => point.y))) - Number(mark.getAttribute("stroke-width") ?? 0) / 2;
+
 for (const level of [100, 55]) {
   test(`a week that stays at ${level}% is a level line whose projection keeps that level to the reset`, async () => {
     payload = payloadFor("claude", "account-a", pacedWeek(100, { samples: pacedWeek(100).samples.map(({ t }) => ({ t, remaining: level })) }));
     const host = await render({ engine: "claude" });
-    const y = level === 100 ? 1 : PLOT.height * (100 - level) / 100;
-    for (const point of points(host.querySelector("[data-burndown-known]")!)) expect(point.y).toBeCloseTo(y, 1);
+    const known = host.querySelector("[data-burndown-known]")!;
+    const projected = host.querySelector("[data-burndown-projected]")!;
+    const end = host.querySelector("[data-burndown-projection-end]")!;
     expect(host.querySelector("[data-burndown-projection]")!.getAttribute("data-burndown-projection")).toBe("lasts");
     expect(forecast(host)!.textContent).toBe(`${level}% left`);
-    const end = host.querySelector("[data-burndown-projection-end]")!;
-    // The ring stands level with the dot on now, so the projection of an unchanged level does not climb.
-    expect(Number(end.getAttribute("cy"))).toBe(Number(host.querySelector("[data-burndown-now]")!.getAttribute("cy")));
-    const projected = points(host.querySelector("[data-burndown-projected]")!);
-    expect(projected[1]!.y).toBe(projected[0]!.y);
-    expect(Number(end.getAttribute("cy")) - Number(end.getAttribute("r")) - Number(end.getAttribute("stroke-width")) / 2).toBeGreaterThanOrEqual(0);
+    // Both strokes lie on the level; at 100% that is the plot's edge, and only the round marks are held under it.
+    const middle = (width: number) => (level === 100 ? width / 2 : PLOT.height * (100 - level) / 100);
+    for (const point of points(known)) expect(point.y).toBeCloseTo(middle(2), 2);
+    for (const point of points(projected)) expect(point.y).toBeCloseTo(middle(1.5), 2);
+    if (level === 100) {
+      expect(top(known, "y")).toBe(0);
+      expect(top(projected, "y")).toBe(0);
+      expect(top(end, "cy")).toBe(0);
+    } else expect(Number(end.getAttribute("cy"))).toBeCloseTo(points(projected)[1]!.y, 2);
   });
 }
+
+test("a week barely begun projects from the level the curve has, above the dot the edge holds", async () => {
+  payload = payloadFor("claude", "account-a", pacedWeek(99));
+  const host = await render({ engine: "claude" });
+  const [from, to] = points(host.querySelector("[data-burndown-projected]")!);
+  expect(from!.y).toBeCloseTo(PLOT.height * 0.01, 2);
+  expect(from!.y).toBeCloseTo(points(host.querySelector("[data-burndown-known]")!).at(-1)!.y, 2);
+  expect(Number(host.querySelector("[data-burndown-now]")!.getAttribute("cy"))).toBeGreaterThan(from!.y);
+  // One percent in three days: 7/3 of one by the reset.
+  expect(to!.y).toBeCloseTo(PLOT.height * 0.07 / 3, 1);
+});
 
 /* A plot 400 × 200 with a curve falling from its top left to (200, 118), as a week at 40% left after three days. */
 const FIELD = {
