@@ -3,6 +3,9 @@ import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type Brie
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
+import { clearRecordedBackgroundWait, closeStageCheckRows, openNewStageCheckRows, openStageCheckRows, readStageCheckRun, readStageCheckRuns,
+  recordedBackgroundWait, recordedCheckState, type StageCheckDeliveryAttempt, type StageCheckRun, type StageCheckWait } from "./stageRecordedChecks";
+import { logTail } from "@/lib/runtime/gateWait";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
@@ -531,6 +534,7 @@ export interface PipelinePorts {
   runtimeHostEpoch?(): Promise<number | null>;
   restartRecoveryBootId?(): string;
   restartRecoveryBootStartedAt?(): number;
+  firstScanCompletedAt?: string | null;
   /** Positive runtime evidence; silence alone never interrupts a live tool. */
   conversationTurnInterrupted?(conversationId: string): Promise<"idle" | "dead" | "stalled" | null>;
   /** Repair custody needs host absence even when its last turn completed.
@@ -540,7 +544,7 @@ export interface PipelinePorts {
   publicationRepairProducerState?(conversationId: string): Promise<"active" | "idle" | "gone" | "blocked" | "unknown">;
   /** Whether a delivery for this conversation is still waiting to land. A
       continuation is never added on top of one (#1747). */
-  conversationDeliveryOutstanding?(conversationId: string): boolean;
+  conversationDeliveryOutstanding?(conversationId: string, excludeDeliveryId?: string): boolean;
   /** Settles the repair's own send by its durable key, never by conversation activity. */
   stageRepairDelivery?(conversationId: string, clientMessageId: string, deadline: number): Promise<import("./types").PipelineRepairDelivery>;
   /** Whether the transcript artifact a launch receipt named exists. A delivery
@@ -560,7 +564,7 @@ export interface PipelinePorts {
     /** A switch continuation owes a new turn, even if recovery finds one active. */
     turnId?: null;
     /** Recheck the cut after delivery preflight; the runtime also fences its idle revision. */
-    continuationAllowed?: () => Promise<boolean>;
+    continuationAllowed?: (reservedDeliveryId?: string) => Promise<boolean>;
     /** The delivery layer's refusal, retained by provider recovery when it parks. */
     onRefused?: (reason: string, admission?: "refused") => void;
     project?: string;
@@ -2977,8 +2981,8 @@ export function defaultPipelinePorts(
         return null;
       }
     },
-    conversationDeliveryOutstanding: (conversationId) =>
-      outstandingDeliverySince(currentSnapshot(), conversationId) !== null,
+    conversationDeliveryOutstanding: (conversationId, excludeDeliveryId) =>
+      outstandingDeliverySince(currentSnapshot(), conversationId, excludeDeliveryId) !== null,
     stageRepairDelivery: async (conversationId, clientMessageId, deadline) => {
       try { return await stageRepairDelivery(registry, conversationId, clientMessageId, deadline, { client: runtimeHostClient() }); }
       finally { invalidateRegistryProjection(); }
@@ -4192,6 +4196,9 @@ async function settleOnRecordedReport(
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
   if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
+  if (attempt.report.verdict.status !== "needs_decision" && active !== false
+    && await holdForRecordedChecks(pipeline, stage, attempt, durable ?? null, ports, persist,
+      await readStageCheckRuns(pipeline.id, attempt))) return true;
   if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
@@ -4201,6 +4208,7 @@ async function settleOnRecordedReport(
   attempt.error = null;
   pipeline.state = "running";
   pipeline.stateDetail = null;
+  delete attempt.backgroundWait;
   markVerdictRecoverySucceeded(attempt, ports.now(), durable?.message?.ts ?? unixMs(attempt.report.at));
   await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
   return true;
@@ -7741,6 +7749,7 @@ async function settleStageVerdict(
   ports: PipelinePorts,
   persist: () => void | Promise<void>,
 ): Promise<void> {
+  closeStageCheckRows(attempt, ports.now(), "reported");
   if (!("failureReason" in parsed) && parsed.verdict.status === "pass" && attempt.launchId
     && recordedReportReceipts(attempt.launchId).some(row => !row.exclusion && (row.pending || !row.complete))) {
     attempt.state = "needs_decision";
@@ -8207,6 +8216,7 @@ async function operatorStopHoldsStageRecovery(pipeline: Pipeline, attempt: Pipel
     attempt.providerWait.retryCancelled = true;
     delete attempt.providerWait.stageRetry;
   }
+  closeStageCheckRows(attempt, ports.now(), "parked");
   await park(pipeline, "provider recovery cancelled by operator stop; waiting for operator decision", attempt);
   await persist();
   return true;
@@ -8394,6 +8404,7 @@ async function startReplacementAttempt(
   ports: PipelinePorts,
   lost: { hostEnded?: string | null; orphanStopped?: boolean } = {},
 ): Promise<void> {
+  closeStageCheckRows(attempt, ports.now(), "superseded");
   attempt.state = "failed";
   attempt.completedAt = ports.now();
   const why = cause === "host-lost" ? ` (${lost.hostEnded ?? hostExitText(null)})` : "";
@@ -8458,6 +8469,25 @@ const RESTORE_DELIVERY_TIMEOUT = "continuation delivery did not complete before 
 const RESTORE_REPORT_HINT = "Ask the live stage conversation to finish its work and call stage_report. If its host has exited, use retry-stage";
 const RESTORE_RETRY_HINT = "inspect background command outputs and retry-stage to continue";
 
+function stageDeliveryAttempt(ports: PipelinePorts): StageCheckDeliveryAttempt {
+  return { at: ports.now(), scanCompletedAt: ports.firstScanCompletedAt ?? null };
+}
+
+function waitOpenAt(attempt: PipelineStageAttempt, cutAt: string): string | undefined {
+  const wait = attempt.backgroundWait;
+  return wait && unixMs(wait.openedAt) <= unixMs(cutAt) && unixMs(cutAt) < unixMs(wait.until) ? wait.until : undefined;
+}
+
+async function parkLostStageWait(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  ports: PipelinePorts, persist: () => void | Promise<void>): Promise<void> {
+  const reason = attempt.conversationId ? ports.conversationHostEnded?.(attempt.conversationId, attempt.launchId) : null;
+  closeStageCheckRows(attempt, ports.now(), "parked");
+  attempt.state = "failed";
+  attempt.completedAt = ports.now();
+  await park(pipeline, `stage host died while waiting for background work; ${reason ?? hostExitText(null)}`, attempt);
+  await persist();
+}
+
 function restoreParkDetail(stageId: string, count: number, reason: string): string {
   return `Claude stage ${stageId} restart continuation ${count} of ${RESTORE_CONTINUATION_LIMIT} stopped: ${reason}`;
 }
@@ -8507,12 +8537,23 @@ async function continueRestoredClaudeStage(
   }
   const cut = await ports.conversationRestartCut?.(attempt.conversationId);
   if (!attempt.restoreContinuation && (!cut || unixMs(cut.recordedAt) < unixMs(evidenceFloor))) return false;
+  const cutAt = attempt.restoreContinuation?.cutAt ?? cut!.recordedAt;
+  const waitUntil = attempt.restoreContinuation?.waitUntil ?? waitOpenAt(attempt, cutAt);
+  const finalAfterWait = (evidence: StageTurnEvidence | null) => evidence?.turn === "terminal" && evidence.message
+    && evidence.message.ts > Math.max(unixMs(attemptEvidenceFloor(attempt)), waitUntil ? unixMs(cutAt) : 0)
+    && parsePipelineStageVerdict(evidence.message.text);
+  if (waitUntil && (await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true }))?.state === "gone"
+    && !restartCutHoldsStageRecovery(attempt, ports) && !deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports)) {
+    await parkLostStageWait(pipeline, attempt, ports, persist);
+    return true;
+  }
   // Preserve the ordinary cheap live path while both scan and runtime agree.
   // A stale running ledger over a restored idle host must still fall through.
   if (liveTurn && !await ports.conversationTurnInterrupted?.(attempt.conversationId)) return true;
   const conversationId = attempt.conversationId;
   const transcriptPath = attempt.agentPath;
   const controlGeneration = pipeline.controlGeneration;
+  const runtimeFence = stageCompletionRuntimeFence(attempt);
   const liveOwner = () => {
     const live = findPipelineRecord(pipeline.id);
     const owner = live && currentAttempt(live, stage.id);
@@ -8522,7 +8563,8 @@ async function continueRestoredClaudeStage(
       && !attempt.report && !attempt.verdict
       && live?.state === "running" && !live.closedAt && !live.hiddenAt && live.controlGeneration === controlGeneration
       && live.cursor?.stageId === stage.id && owner?.n === attempt.n && owner.state === "running"
-      && owner.conversationId === conversationId && owner.agentPath === transcriptPath && !owner.report && !owner.verdict;
+      && owner.conversationId === conversationId && owner.agentPath === transcriptPath && !owner.report && !owner.verdict
+      && (!waitUntil || stageCompletionRuntimeFence(owner) === runtimeFence);
     return matches ? owner : null;
   };
   const read = () => ports.durableTurnEvidence("claude", transcriptPath, undefined, attempt.startedAt, undefined, 0);
@@ -8530,8 +8572,7 @@ async function continueRestoredClaudeStage(
   if (attempt.report || attempt.verdict) return false;
   if (!liveOwner()) return true;
   // Positive final evidence keeps ordinary settlement, including stale live ledgers.
-  const final = durable?.turn === "terminal" && durable.message && durable.message.ts > unixMs(attemptEvidenceFloor(attempt))
-    && parsePipelineStageVerdict(durable.message.text);
+  const final = finalAfterWait(durable);
   if (final && "verdict" in final) return false;
   if (restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports)) return true;
   if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
@@ -8556,10 +8597,15 @@ async function continueRestoredClaudeStage(
     const now = ports.now();
     attempt.restoreContinuation = { cutAt: cut!.recordedAt, conversationId, transcriptPath, promptBoundary: durable?.promptCount ?? null,
       count: 1, clientMessageId: `stage-restore-${pipeline.id}-${stage.id}-${attempt.n}-${unixMs(cut!.recordedAt)}-1`,
-      requestedAt: now, deadline: new Date(unixMs(now) + RESTORE_CONTINUATION_WAIT_MS).toISOString() };
+      requestedAt: now, deadline: new Date(unixMs(now) + RESTORE_CONTINUATION_WAIT_MS).toISOString(),
+      ...(waitUntil ? { waitUntil } : {}) };
     await persist();
   }
   const recovery = attempt.restoreContinuation;
+  if (waitUntil && recovery.waitUntil !== waitUntil) {
+    recovery.waitUntil = waitUntil;
+    await persist();
+  }
   const parkRestore = async (reason: string) => {
     const detail = restoreParkDetail(stage.id, recovery.count, reason);
     const hint = reason === RESTORE_DELIVERY_TIMEOUT ? RESTORE_REPORT_HINT : RESTORE_RETRY_HINT;
@@ -8584,11 +8630,16 @@ async function continueRestoredClaudeStage(
   const outstanding = ports.conversationDeliveryOutstanding?.(conversationId) === true;
   let completed = false;
   let deliveryError: string | null = null;
-  if (recovery.acceptedAt && !outstanding) {
+  if ((recovery.acceptedAt || waitUntil) && !outstanding) {
     try { completed = await ports.conversationDeliveryCompleted?.(conversationId, recovery.clientMessageId) === true; }
     catch (error) { deliveryError = `delivery status unavailable: ${redactBounded(String(error), 300)}`; }
   }
   if (!current()) return true;
+  if (waitUntil && completed && !recovery.acceptedAt) {
+    recovery.acceptedAt = ports.now();
+    recovery.deadline = new Date(unixMs(recovery.acceptedAt) + RESTORE_CONTINUATION_WAIT_MS).toISOString();
+    await persist();
+  }
   const interrupted = await ports.conversationTurnInterrupted?.(conversationId);
   if (!current()) return true;
   const active = await ports.conversationAgentActive(conversationId);
@@ -8599,15 +8650,31 @@ async function continueRestoredClaudeStage(
   if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
   if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)) return true;
   if (unixMs(ports.now()) >= unixMs(recovery.deadline)) {
-    if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
-    if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore("no stage report arrived after the restart");
-    recovery.count += 1;
-    recovery.clientMessageId = `stage-restore-${pipeline.id}-${stage.id}-${attempt.n}-${unixMs(recovery.cutAt)}-${recovery.count}`;
-    recovery.requestedAt = ports.now();
-    recovery.deadline = new Date(unixMs(recovery.requestedAt) + RESTORE_CONTINUATION_WAIT_MS).toISOString();
-    delete recovery.acceptedAt;
-    await persist();
+    if (!recovery.acceptedAt || outstanding || !completed) {
+      if (!waitUntil) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
+      if (unixMs(ports.now()) >= unixMs(waitUntil)) {
+        const lastRefusal = recovery.attempts?.findLast(item => item.refusal)?.refusal;
+        return parkRestore(deliveryError ?? lastRefusal ?? RESTORE_DELIVERY_TIMEOUT);
+      }
+      if (outstanding || !stageReportGenerationCurrent(attempt, ports)) return true;
+      if (recovery.acceptedAt) {
+        if (await ports.conversationDeliveryRetryable?.(conversationId, recovery.clientMessageId) !== true || !current()) return true;
+        delete recovery.acceptedAt;
+      }
+    } else {
+      if (recovery.count >= RESTORE_CONTINUATION_LIMIT) {
+        return waitUntil && unixMs(ports.now()) < unixMs(waitUntil) ? true : parkRestore("no stage report arrived after the restart");
+      }
+      recovery.count += 1;
+      recovery.clientMessageId = `stage-restore-${pipeline.id}-${stage.id}-${attempt.n}-${unixMs(recovery.cutAt)}-${recovery.count}`;
+      recovery.requestedAt = ports.now();
+      recovery.deadline = new Date(unixMs(recovery.requestedAt) + RESTORE_CONTINUATION_WAIT_MS).toISOString();
+      delete recovery.acceptedAt;
+      await persist();
+    }
   }
+  if (waitUntil && !recovery.acceptedAt && unixMs(ports.now()) >= unixMs(waitUntil))
+    return parkRestore(recovery.attempts?.findLast(item => item.refusal)?.refusal ?? RESTORE_DELIVERY_TIMEOUT);
   if (outstanding || recovery.acceptedAt) return true;
   const operatorStopped = async () => {
     if (!ports.conversationOperatorStopped) return false;
@@ -8623,8 +8690,7 @@ async function continueRestoredClaudeStage(
     if (!latest || latest.promptCount === undefined || latest.snapshot && stageTurnEvidenceCurrent(latest) !== true) return false;
     if (latest.hasUndatedExternalPrompt || latest.prompts?.some(prompt => prompt.origin === "external" && prompt.ts <= 0)) return false;
     if (recovery.promptBoundary === null || external(latest)) return false;
-    const latestFinal = latest.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))
-      && parsePipelineStageVerdict(latest.message.text);
+    const latestFinal = finalAfterWait(latest);
     if (latestFinal && "verdict" in latestFinal) return false;
     const latestProvider = latest.turn === "terminal" && latest.terminalProviderMessage;
     if (latestProvider && classifyProviderCondition("claude", latestProvider.errorClass, latestProvider.text).kind !== "turn_cut") return false;
@@ -8639,22 +8705,32 @@ async function continueRestoredClaudeStage(
       && (latestActive !== true || !!latestInterrupted)
       && (latest.turn !== "busy" || (latest.lastAgentOutputAt ?? 0) <= unixMs(recovery.cutAt) || idleTurnSilent(latest, ports))
       && (!latest.snapshot || stageTurnEvidenceCurrent(latest) === true)
+      && (!waitUntil || unixMs(ports.now()) < unixMs(waitUntil) && stageReportGenerationCurrent(attempt, ports))
       && !stageAccountBlocked(pipeline, attempt, ports);
   };
   let refusal = "continuation was refused";
   try {
     if (!await continuationAllowed()) return true;
+    const sent = stageDeliveryAttempt(ports);
+    if (waitUntil) {
+      recovery.attempts = [...(recovery.attempts ?? []), sent].slice(-512);
+      await persist();
+    }
     const accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
       clientMessageId: recovery.clientMessageId, text: RESTORE_CONTINUATION_TEXT, policy: "queue", continuationAllowed,
       onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
       ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
     if (!current()) return true;
     if (accepted) recovery.acceptedAt = ports.now();
+    else sent.refusal = redactBounded(refusal, 300);
     pipeline.stateDetail = accepted ? `continuing Claude stage ${stage.id} after a restart (${recovery.count} of ${RESTORE_CONTINUATION_LIMIT})`
       : `Claude restart continuation is pending: ${redactBounded(refusal, 300)}`;
   } catch (error) {
     if (!current()) return true;
-    pipeline.stateDetail = `Claude restart continuation is pending: ${redactBounded(String(error), 300)}`;
+    const reason = redactBounded(String(error), 300);
+    const sent = recovery.attempts?.at(-1);
+    if (sent && !sent.refusal) sent.refusal = reason;
+    pipeline.stateDetail = `Claude restart continuation is pending: ${reason}`;
   }
   await persist();
   return true;
@@ -8912,6 +8988,253 @@ async function requestStageVerdictOnce(
   pipeline.stateDetail = VERDICT_REQUEST_DETAIL;
   await persist();
   return "asked";
+}
+
+const STAGE_CHECK_DELIVERY_WAIT_MS = 3 * 60_000;
+
+function harnessOwesCheckTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null, now: number, run: StageCheckRun): boolean {
+  return attempt.effectiveRole.engine === "claude" && Boolean(durable
+    && (liveBackgroundTasks(durable.backgroundTasks ?? [], now).length
+      || durable.backgroundReportedAt && durable.backgroundReportedAt >= (durable.lastAgentEventAt ?? 0)
+        && (run.kind !== "finished" || run.completedAt === undefined || durable.backgroundReportedAt >= run.completedAt)));
+}
+
+function stageCheckTurnReady(durable: StageTurnEvidence | null, row: StageCheckWait): boolean {
+  return Boolean(durable && (durable.turn === "terminal" || row.restartAt
+    && (durable.lastAgentOutputAt ?? 0) <= unixMs(row.restartAt)));
+}
+
+function stageCheckExit(run: StageCheckRun | null): string | null {
+  if (run?.kind === "finished") return `finished exit=${run.code}`;
+  if (run?.kind === "interrupted") return "recorder ended with no exit; result unknown";
+  return null;
+}
+
+function stageCheckTurnAt(durable: StageTurnEvidence | null): number {
+  return Math.max(durable?.message?.ts ?? 0, durable?.lastAgentOutputAt ?? 0);
+}
+
+async function deliverStageCheck(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, row: StageCheckWait,
+  run: StageCheckRun, exit: string, durable: StageTurnEvidence | null, ports: PipelinePorts, persist: () => void | Promise<void>,
+): Promise<void> {
+  const { conversationId, agentPath, launchId } = attempt;
+  if (!conversationId || !agentPath || !launchId || !ports.resumeSeveredTurn) return;
+  const now = ports.now();
+  const runtimeFence = stageCompletionRuntimeFence(attempt);
+  const control = pipeline.controlGeneration;
+  const reserved = row.delivery;
+  const exitIdentity = run.kind === "finished" ? run.exitIdentity : null;
+  const delivery = row.delivery ??= {
+    key: `stage-check-${pipeline.id}-${stage.id}-${attempt.n}-${row.runId}`,
+    exit, exitIdentity, text: stageCheckMessage(run, exit, row.restartAt), turnAt: stageCheckTurnAt(durable),
+    promptBoundary: durable?.promptCount, externalPromptAt: durable?.newestExternalPromptAt ?? undefined,
+    requestedAt: now, refusals: 0, nextAt: now,
+  };
+  if (row.restartAt && !delivery.acceptedAt && delivery.attempts?.at(-1)?.admission === "refused") {
+    delivery.text = stageCheckMessage(run, exit, row.restartAt);
+  }
+  const current = () => {
+    const live = findPipelineRecord(pipeline.id);
+    const owner = live && currentAttempt(live, stage.id);
+    return pipeline.state === "running" && !pipeline.closedAt && !pipeline.hiddenAt
+      && (!attempt.report || attempt.report.seq === row.interimReportSeq) && !attempt.verdict
+      && !openRuntimeSwitch(attempt) && !row.settledAt
+      && live?.state === "running" && !live.closedAt && !live.hiddenAt && live.remoteAction?.state !== "pending"
+      && live.controlGeneration === control && live.cursor?.stageId === stage.id && owner?.n === attempt.n
+      && (!owner.report || owner.report.seq === row.interimReportSeq) && !owner.verdict && !openRuntimeSwitch(owner)
+      && stageCompletionRuntimeFence(owner) === runtimeFence
+      && (!ports.conversationGeneration || stageReportGenerationCurrent(owner, ports))
+      && owner.stageCheckWaits?.some(item => item.runId === row.runId && !item.settledAt && item.delivery?.key === delivery.key);
+  };
+  const accept = () => {
+    row.settledAt = delivery.acceptedAt = ports.now();
+    delivery.awaitingTurn = true;
+    row.outcome = run.kind === "interrupted" ? "interrupted" : "resumed";
+    if (row.restartAt) delete attempt.restoreContinuation;
+  };
+  if (!reserved) await persist();
+  if (!current()) return;
+  let completed: boolean | undefined;
+  try { completed = await ports.conversationDeliveryCompleted?.(conversationId, delivery.key); }
+  catch (error) {
+    const reason = `delivery receipt unreadable: ${redactBounded(String(error), 250)}`;
+    if (current() && delivery.lastRefusal !== reason) {
+      delivery.lastRefusal = reason;
+      await persist();
+    }
+    return;
+  }
+  if (completed) {
+    if (current()) { accept(); await persist(); }
+    return;
+  }
+  // A reserved key always carries its original terminal evidence.
+  if (!current() || delivery.exit !== exit || delivery.exitIdentity !== exitIdentity
+    || ports.conversationDeliveryOutstanding?.(conversationId) || unixMs(now) < unixMs(delivery.nextAt)) return;
+  if (!row.restartAt && delivery.refusals >= 3) {
+    closeStageCheckRows(attempt, now, "parked");
+    await park(pipeline, `recorded check ${row.runId} continuation was refused three times: ${delivery.lastRefusal}`, attempt);
+    await persist();
+    return;
+  }
+  const continuationAllowed = async (reservedDeliveryId?: string) => {
+    if (!current() || unixMs(ports.now()) >= unixMs(row.until)) return false;
+    const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, undefined, attemptEvidenceFloor(attempt));
+    const active = await ports.conversationAgentActive(conversationId);
+    const ignored = attempt.runtimeSwitches?.flatMap(record => ["interrupt", "stop", "stop-launch"].map(action => switchOperationKey(record, action)));
+    const stopped = await ports.conversationOperatorStopped?.(conversationId, attemptEvidenceFloor(attempt) ?? row.openedAt, ignored);
+    const deployCut = await deployCutOf(attempt, ports);
+    if (!current() || unixMs(ports.now()) >= unixMs(row.until) || !latest || !stageCheckTurnReady(latest, row)
+      || active === true || stopped || restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(deployCut, ports)
+      || ports.conversationDeliveryOutstanding?.(conversationId, reservedDeliveryId)
+      || !row.restartAt && harnessOwesCheckTurn(attempt, latest, unixMs(ports.now()), run)
+      || latest.hasUndatedExternalPrompt || stageCheckTurnAt(latest) > delivery.turnAt
+      || (latest.lastExternalPromptIndex ?? -1) >= (delivery.promptBoundary ?? Infinity)
+      || (latest.newestExternalPromptAt ?? 0) > (delivery.externalPromptAt ?? 0)
+      || latest.snapshot && stageTurnEvidenceCurrent(latest) !== true) return false;
+    const observed = readStageCheckRun(pipeline.id, launchId, row.runId);
+    return observed?.identity === row.identity && stageCheckExit(observed) === delivery.exit
+      && (observed.kind === "finished" ? observed.exitIdentity : null) === delivery.exitIdentity
+      && !stageAccountBlocked(pipeline, attempt, ports);
+  };
+  let refusal = "continuation was refused";
+  let admission: "refused" | undefined;
+  let uncertain = false;
+  // Avoid reserving a delivery while the transcript or runtime still owns
+  // the turn. The same check is run again by the delivery port at actuation.
+  if (!await continuationAllowed().catch(() => false)) {
+    if (current() && !delivery.attempts?.length) {
+      delete row.delivery;
+      await persist();
+    }
+    return;
+  }
+  const sent = stageDeliveryAttempt(ports);
+  delivery.attempts = [...(delivery.attempts ?? []), sent].slice(-512);
+  await persist();
+  if (!current()) return;
+  try {
+    const accepted = await ports.resumeSeveredTurn({
+      conversationId, transcriptPath: agentPath, clientMessageId: delivery.key, text: delivery.text,
+      policy: "queue", continuationAllowed, onRefused: (reason, result) => { refusal = reason; admission = result; }, onUncertain: () => { uncertain = true; },
+      project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir, cohortAt: attempt.startedAt ?? undefined,
+    });
+    if (!current()) return;
+    if (accepted) { accept(); await persist(); return; }
+  } catch (error) {
+    if (!current()) return;
+    refusal = String(error);
+    uncertain = true;
+  }
+  sent.refusal = delivery.lastRefusal = redactBounded(refusal, 300);
+  if (!uncertain) sent.admission = admission;
+  delivery.refusals += uncertain ? 0 : 1;
+  delivery.nextAt = new Date(unixMs(now) + STAGE_CHECK_DELIVERY_WAIT_MS).toISOString();
+  if (!row.restartAt && delivery.refusals >= 3) {
+    closeStageCheckRows(attempt, ports.now(), "parked");
+    await park(pipeline, `recorded check ${row.runId} continuation was refused three times: ${delivery.lastRefusal}`, attempt);
+  }
+  await persist();
+}
+
+function stageCheckMessage(run: StageCheckRun, exit: string, restartAt?: string): string {
+  let tail = "";
+  try { tail = redactBounded(logTail(run.log), 4_000); } catch { /* The exit is independent of the log. */ }
+  return `Recorded check ${run.runId}: ${exit}. Log relative to TMPDIR: ${run.relativeLog}.\n`
+    + (restartAt ? `Delegatus restarted while this stage was waiting (${restartAt}).\n` : "")
+    + (tail ? `Log tail:\n${tail}\n\n` : "")
+    + "Continue this stage from the recorded result and use stage_report when complete.";
+}
+
+async function holdForRecordedChecks(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, durable: StageTurnEvidence | null,
+  ports: PipelinePorts, persist: () => void | Promise<void>,
+  runs: StageCheckRun[], cutAt?: string,
+): Promise<boolean> {
+  const now = ports.now();
+  const previous = attempt.backgroundWait;
+  const bootId = ports.restartRecoveryBootId?.() ?? PIPELINE_RECOVERY_BOOT_ID;
+  openNewStageCheckRows(attempt, runs, now, bootId);
+  const open = openStageCheckRows(attempt);
+  if (!open.length) {
+    const resumed = attempt.stageCheckWaits?.filter(row => row.delivery?.awaitingTurn) ?? [];
+    const unanswered = resumed.find(row => attempt.report
+      ? attempt.report.seq === row.interimReportSeq
+      : stageCheckTurnAt(durable) <= row.delivery!.turnAt);
+    if (unanswered) {
+      const acceptedAt = unixMs(unanswered.delivery!.acceptedAt!);
+      if (unixMs(now) >= Math.max(unixMs(unanswered.until), acceptedAt + STAGE_CHECK_DELIVERY_WAIT_MS)) {
+        closeStageCheckRows(attempt, now, "parked");
+        await park(pipeline, `recorded check ${unanswered.runId} continuation was accepted; no subsequent stage turn was observed before the bound`, attempt);
+        await persist();
+      }
+      return true;
+    }
+    for (const row of resumed) delete row.delivery!.awaitingTurn;
+    if (previous?.tasks.some(task => task.kind === "recorded")) {
+      clearRecordedBackgroundWait(attempt);
+      if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
+      await persist();
+    } else if (resumed.length) await persist();
+    return false;
+  }
+  const byId = new Map(runs.map(run => [run.runId, run]));
+  let restarted = false;
+  for (const row of open) {
+    const restartAt = cutAt ?? (row.bootId !== bootId ? new Date(ports.restartRecoveryBootStartedAt?.()
+      ?? PIPELINE_RECOVERY_BOOT_STARTED_AT).toISOString() : undefined);
+    if (restartAt && row.restartAt !== restartAt) {
+      row.restartAt = restartAt;
+      restarted = true;
+    }
+    const observed = byId.get(row.runId);
+    const run = observed?.identity === row.identity ? observed : undefined;
+    if (run?.kind === "expired" || unixMs(now) >= unixMs(row.until)) {
+      const refusal = row.delivery?.lastRefusal;
+      closeStageCheckRows(attempt, now, "parked");
+      await park(pipeline, `recorded check ${row.runId} exceeded its wait bound; `
+        + (refusal ? `continuation delivery: ${refusal}` : "inspect its original receipt and log"), attempt);
+      await persist();
+      return true;
+    }
+  }
+  const wait = recordedBackgroundWait(open, previous)!;
+  const first = wait.tasks[0]!;
+  const detail = `waiting: recorded check ${first.id} ${recordedCheckState(byId.get(first.id))}; parks at ${wait.until}`;
+  attempt.backgroundWait = wait;
+  if (restarted || pipeline.stateDetail !== detail || JSON.stringify(previous) !== JSON.stringify(wait)) {
+    pipeline.stateDetail = detail;
+    await persist();
+  }
+  for (const row of open) {
+    const run = byId.get(row.runId);
+    if (!run || run.identity !== row.identity) continue;
+    const exit = stageCheckExit(run);
+    if (!exit || attempt.paneId) continue;
+    const harnessReportedDuringWait = attempt.effectiveRole.engine === "claude"
+      && (durable?.backgroundReportedAt ?? 0) >= unixMs(row.openedAt)
+      && (!row.restartAt || (durable?.lastAgentOutputAt ?? 0) > unixMs(row.restartAt));
+    const reportIsFresh = Boolean(attempt.report && row.interimReportSeq !== attempt.report.seq);
+    const harnessReportedAfterExit = Boolean(harnessReportedDuringWait && run?.kind === "finished"
+      && run.completedAt !== undefined && (durable?.backgroundReportedAt ?? 0) >= run.completedAt);
+    if (reportIsFresh || harnessReportedAfterExit) {
+      row.settledAt = now;
+      row.outcome = run.kind === "interrupted" ? "interrupted" : reportIsFresh ? "reported" : "resumed";
+      const remaining = openStageCheckRows(attempt).length;
+      if (!remaining) {
+        clearRecordedBackgroundWait(attempt);
+        if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
+      }
+      await persist();
+      // The next pass either sees the harness turn or keeps the other rows held.
+      return !attempt.report || remaining > 0;
+    }
+    if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now), run)) continue;
+    if (stageCheckTurnReady(durable, row)) await deliverStageCheck(pipeline, stage, attempt, row, run, exit, durable, ports, persist);
+    break;
+  }
+  return true;
 }
 
 /**
@@ -12027,6 +12350,25 @@ async function tickRunStage(
      field until a succession actually moves it. */
   const memoryDeath = attempt.conversationId ? await ports.conversationOutOfMemory?.(attempt.conversationId) : null;
   const oomDeath = memoryDeath?.fatal && unixMs(memoryDeath.at) >= unixMs(attemptEvidenceFloor(attempt)) ? memoryDeath : null;
+  const checkWait = attempt.stageCheckWaits?.some(row => !row.settledAt || row.delivery?.awaitingTurn);
+  if (!oomDeath && !attempt.report && (checkWait || !scanProjectsOpenTurn || structuredActive !== true)) {
+    const checks = await readStageCheckRuns(pipeline.id, attempt);
+    if (checkWait || checks.some(run => run.kind === "pending")) {
+      const evidence = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, undefined, attemptEvidenceFloor(attempt));
+      const cut = attempt.conversationId ? await ports.conversationRestartCut?.(attempt.conversationId) : null;
+      const cutAt = cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt))
+        && (evidence?.lastAgentOutputAt ?? evidence?.message?.ts ?? 0) <= unixMs(cut.recordedAt) ? cut.recordedAt : undefined;
+      const deployHeld = restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports);
+      if (!deployHeld && (paneActive === false || attempt.conversationId && structuredActive === false
+        && (await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true }))?.state === "gone")) {
+        await parkLostStageWait(pipeline, attempt, ports, persist);
+        return;
+      }
+      if (!deployHeld && await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return;
+      if ((checkWait || cutAt || evidence?.turn !== "busy" || structuredActive !== true)
+        && await holdForRecordedChecks(pipeline, stage, attempt, evidence, ports, persist, checks, cutAt)) return;
+    }
+  }
   if (!oomDeath && await continueRestoredClaudeStage(pipeline, stage, attempt, ports, persist, scanProjectsOpenTurn && structuredActive === true)) return;
   // A confirmed memory kill owns this interrupted attempt. Restart and provider
   // recovery must leave its one replacement to the memory-headroom path.
@@ -19504,6 +19846,8 @@ async function applyPipelinePatch(
         const interrupted = hostExited ? null : await ports.conversationTurnInterrupted?.(attempt.conversationId);
         const durable = hostExited ? await stageRepairEvidence(attempt, ports)
           : await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, undefined, attempt.startedAt);
+        const recordedWait = openStageCheckRows(attempt).length > 0;
+        const idleRecordedWait = recordedWait && interrupted === "idle" && durable?.turn === "terminal";
         /* The same rule the automatic recovery reads: an idle host whose
            transcript is still growing is an agent at work, never a stall. */
         /* Two refusals, said apart (#2790): one waits on a message still on
@@ -19514,7 +19858,7 @@ async function applyPipelinePatch(
         if (ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
           return { error: "the running attempt has a pending delivery; retry once that delivery settles", status: 409 };
         }
-        if (!hostExited && (!interrupted || durable?.turn !== "busy" || durable.launchOnly
+        if (!hostExited && !idleRecordedWait && (!interrupted || durable?.turn !== "busy" || durable.launchOnly
           || (interrupted === "idle" && !idleTurnSilent(durable, ports)))
           || deployCutHoldsAttempt(cut, ports)) {
           return { error: "the running attempt is not confirmed stalled", status: 409 };
@@ -19526,9 +19870,12 @@ async function applyPipelinePatch(
         if (hostExited && !await stageHostExited(attempt, ports)) {
           return { error: "the stage host resumed work before its stalled retry", status: 409 };
         }
-        const stopped = hostExited ? { outcome: "not-running" as const }
+        const stopped = hostExited ? { outcome: "not-running" as const } : idleRecordedWait
+          ? await ports.stopSettledStageWriter?.({ stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
+            conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: null },
+          `pipeline_retry_${pipeline.id}_${stage.id}_${attempt.n}`)
           : await stopAutomaticInterruptedStageAttempt(stage, attempt, ports, true);
-        if (stopped === null) return { error: "the stage host resumed work before its stalled retry", status: 409 };
+        if (!stopped) return { error: "the stage host resumed work before its stalled retry", status: 409 };
         if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
           await persist();
           return { error: "the stalled attempt host has not confirmed termination", status: 409 };
@@ -19542,7 +19889,7 @@ async function applyPipelinePatch(
         }
         const latest = hostExited ? await stageRepairEvidence(attempt, ports)
           : await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, undefined, attempt.startedAt);
-        if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
+        if (!recordedWait && latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
           const fenced = parsePipelineStageVerdict(latest.message.text);
           const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
           if (parsed) {
@@ -19552,9 +19899,12 @@ async function applyPipelinePatch(
           }
         }
         const stillExited = hostExited && await stageHostExited(attempt, ports);
+        const idleEvidenceChanged = idleRecordedWait && (latest?.turn !== "terminal"
+          || stageCheckTurnAt(latest) !== stageCheckTurnAt(durable)
+          || latest.promptCount !== durable?.promptCount);
         if (attempt.report || (hostExited
           ? !stillExited
-          : latest?.turn !== "busy" || latest.launchOnly
+          : idleRecordedWait ? idleEvidenceChanged : latest?.turn !== "busy" || latest.launchOnly
             || (latest.lastRecordAt ?? null) !== (durable?.lastRecordAt ?? null))) {
           await persist();
           return { error: "the stalled attempt made progress while its host was stopping; retry was cancelled", status: 409 };
@@ -19569,6 +19919,7 @@ async function applyPipelinePatch(
         // Keep this park provisional until the final retry decision. A cut
         // can still arrive during receipt reconciliation or the host check.
         await retireStageGitGuard(attempt.launchId);
+        closeStageCheckRows(attempt, ports.now(), "superseded");
         parkPipelineState(pipeline, "confirmed stalled attempt was stopped for retry", attempt);
       }
       if (pipeline.state !== "needs_decision") return { error: "pipeline does not have a stage awaiting retry"
@@ -19922,6 +20273,7 @@ async function applyPipelinePatch(
           attempt.state = "failed";
           attempt.completedAt ??= ports.now();
         }
+        if (attempt) closeStageCheckRows(attempt, ports.now(), "superseded");
         resetStageForRetry(pipeline, stage);
         if (pipeline.cursor) { pipeline.cursor.admittedAt = ports.now(); pipeline.cursor.repeatReason = req.repeatReason ?? "unknown"; }
         recordHandLaunch(pipeline, actor, ports.now());
@@ -20250,6 +20602,7 @@ async function applyPipelinePatch(
           ...(inPlace ? { inPlace: true as const, cut: req.applyNowCut ?? "boundary" } : {}),
           ...(typeof req.turbo === "string" && req.turbo ? { turbo: req.turbo.slice(0, 80) } : {}),
           from: { ...(nativeGeneration ?? currentRuntimeSeat(live)), conversationId: live.conversationId, launchId: live.launchId, sessionId: nativeGeneration?.sessionId ?? live.sessionId, agentPath: nativeGeneration?.agentPath ?? live.agentPath }, to };
+        if (!runtimeSwitch.inPlace) closeStageCheckRows(live, runtimeSwitch.requestedAt, "superseded");
         live.runtimeSwitches = [...(live.runtimeSwitches ?? []).slice(-7), runtimeSwitch];
       }
       // All target validation and switch replay/conflict checks precede the
@@ -20373,6 +20726,7 @@ async function applyPipelinePatch(
       pipeline.cursor = null;
       pipeline.pausedState = null;
       pipeline.closedAt ??= ports.now();
+      for (const run of pipeline.runs) for (const owner of run.attempts) closeStageCheckRows(owner, pipeline.closedAt, "superseded");
       settleClosedPipelineAttempts(pipeline);
       pipeline.hiddenAt = null;
       pipeline.stateDetail = "closed; teardown pending";
@@ -20619,6 +20973,16 @@ const BACKGROUND_REPORT_AFTER_PARK = "; waiting for the agent's stage_report aft
 
 type ReportablePark = "background" | "restore";
 
+function stageReportGenerationCurrent(attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+  if (!attempt.conversationId) return false;
+  const generation = ports.conversationGeneration?.(attempt.conversationId);
+  if (!generation || generation.engine !== attempt.effectiveRole.engine
+    || generation.sessionId !== attempt.sessionId || generation.agentPath !== attempt.agentPath) return false;
+  const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
+  return !receipt || (receipt.currentGeneration !== false && receipt.conversationId === attempt.conversationId
+    && receipt.sessionId === attempt.sessionId);
+}
+
 /** Reconstruct the park from the controller's persisted reason, including
  * older parks that predate the report hint. Only its current owner can resume. */
 function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, ports: PipelinePorts): ReportablePark | null {
@@ -20631,8 +20995,9 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     || currentAttempt(pipeline, stageId) !== attempt || !attempt.conversationId || !attempt.agentPath
     || !attempt.error) return null;
   let kind: ReportablePark | null = null;
-  if (wait && pipeline.stateDetail === attempt.error) {
-    const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
+  if (wait && pipeline.stateDetail === attempt.error && wait.tasks.every(task => task.kind !== "recorded")) {
+    const step = stepBackgroundWait(wait, wait.tasks.flatMap(task => task.kind === "recorded" ? []
+      : [{ id: task.id, kind: task.kind, startedAt: 0, expiresAt: null }]),
       wait.silentSince, wait.until, "");
     if (step.expired && [step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error)) kind = "background";
   }
@@ -20642,14 +21007,7 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     && unixMs(restore.cutAt) >= unixMs(attemptEvidenceFloor(attempt))) {
     if (isRestoreDeliveryTimeoutPark(pipeline, stageId, attempt)) kind = "restore";
   }
-  if (!kind) return null;
-  const generation = ports.conversationGeneration?.(attempt.conversationId);
-  if (!generation || generation.engine !== attempt.effectiveRole.engine
-    || generation.sessionId !== attempt.sessionId || generation.agentPath !== attempt.agentPath) return null;
-  const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
-  if (receipt && (receipt.currentGeneration === false || receipt.conversationId !== attempt.conversationId
-    || receipt.sessionId !== attempt.sessionId)) return null;
-  return kind;
+  return kind && stageReportGenerationCurrent(attempt, ports) ? kind : null;
 }
 
 export type StageCompletionRequest = StageCompletionInput & { stageId?: unknown };
@@ -20890,6 +21248,19 @@ async function backgroundWorkRefusal(target: StageCompletionTarget, ports: Pipel
   };
 }
 
+async function recordedCheckReportRefusal(target: StageCompletionTarget): Promise<StageCompletionResult | null> {
+  const { pipeline, stageId, attempt } = target;
+  const pending = (await readStageCheckRuns(pipeline.id, attempt)).find(run => run.kind === "pending");
+  if (!pending) return null;
+  return {
+    error: `stage ${stageId} cannot report pass or fail while recorded check ${pending.runId} is pending. `
+      + "Wait for its exit or cancel it by sending SIGTERM to its recorder, which writes an exit receipt. Nothing was recorded.",
+    status: 409,
+    code: "STAGE_REPORT_RECORDED_CHECK_RUNNING",
+    slots: [{ pipelineId: pipeline.id, stageId, attempt: attempt.n, state: attempt.state }],
+  };
+}
+
 /** A handoff reservation and its acknowledgement name the same successor.
  * Native continuation changes keep the conversation id, so also fence their
  * immutable switch identity, evidence boundary and runtime generation. */
@@ -20943,6 +21314,8 @@ export async function reportStageCompletion(
   const normalized = normalizeStageCompletion(request);
   if ("error" in normalized) return { error: normalized.error, status: 400, code: normalized.code };
   const preview = previewed.target;
+  const recordedWait = await recordedCheckReportRefusal(preview);
+  if (recordedWait && normalized.verdict.status !== "needs_decision") return recordedWait;
   if (normalized.verdict.status === "pass" && preview.attempt.launchId
     && recordedReportReceipts(preview.attempt.launchId).some(row => !row.exclusion && (row.pending || !row.complete))) return {
     error: "recorded checks await terminal verification; checkpoint needs_decision with the durable custody receipt",
@@ -20956,7 +21329,7 @@ export async function reportStageCompletion(
       launchId: preview.attempt.launchId, runtimeFence: previewRuntimeFence,
       path: previewed.recoveryPath, receipt: recoveryReceipt }
     : null;
-  const heldWork = await backgroundWorkRefusal(previewed.recoveryPath
+  const heldWork = recordedWait ? null : await backgroundWorkRefusal(previewed.recoveryPath
     ? { ...preview, attempt: { ...preview.attempt, agentPath: previewed.recoveryPath } }
     : preview, ports);
   if (heldWork) return heldWork;
@@ -20965,6 +21338,10 @@ export async function reportStageCompletion(
     if ("refusal" in resolved) return resolved.refusal;
     const { pipeline, stageId, attempt } = resolved.target;
     assertWorkspaceExecution(pipeline.project);
+    if (normalized.verdict.status !== "needs_decision") {
+      const currentWait = await recordedCheckReportRefusal(resolved.target);
+      if (currentWait) return currentWait;
+    }
     const reportReceipts = attempt.launchId ? recordedReportReceipts(attempt.launchId) : [];
     if (normalized.verdict.status === "pass"
       && reportReceipts.some(row => !row.exclusion && (row.pending || !row.complete))) return {
@@ -21026,6 +21403,7 @@ export async function reportStageCompletion(
     const replacedPendingSeq = prior?.provenance.state === "pending" ? prior.seq : null;
     const exclusions = reportReceipts.flatMap(row => row.exclusion ? [row.exclusion] : []);
     if (exclusions.length) report.excludedRecordedChecks = exclusions;
+    closeStageCheckRows(attempt, report.at, "reported");
     attempt.report = report;
     const entry: PipelineStageReportEntry = {
       seq,

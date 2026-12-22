@@ -2,16 +2,29 @@ import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bu
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { checkEnvironment } from "../../../scripts/gate-cache";
+import { isolatedEnvironment } from "../../../scripts/local-gate";
+import { projectPipelineEvents } from "../lifecycle/projector";
+import { physical, custodyClock, writeEnvelope } from "../recordedChecks/wire";
+import { publishGateRun } from "../runtime/gateCheckRecord";
+import { cpuOwnerIdentity } from "../runtime/signalSandboxContext";
+import { withoutInheritedGate } from "../testing/inheritedGateEnv";
+import { ownFixtureTree, signalFixtureIdentity, stopFixtureTree } from "../testing/fixtureProcess";
+import { captureProcessIdentity } from "../processIdentity";
 
 
 /* Isolated state only: this suite drives the production pipeline controller
    over a store of its own and must never read or write the operator's. */
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "llv-background-settlement-"));
 process.env.LLV_STATE_DIR = path.join(ROOT, "state");
-const { createPipelineFromRequest, reportStageCompletion, tickPipelines } = await import("./engine");
+delete process.env.LLV_SIGNAL_SANDBOX;
+const { createPipelineFromRequest, patchPipeline, reportStageCompletion, tickPipelines } = await import("./engine");
 const { durableStageTurnEvidence } = await import("./durableEvidence");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
+const { AttemptTempStore } = await import("../runtime/attemptTempRetention");
 type PipelinePorts = import("./engine").PipelinePorts;
 
 /* A tick this suite did not ask for must never reach the real ports. */
@@ -149,7 +162,7 @@ function append(...lines: Array<Record<string, unknown> | Array<Record<string, u
   fs.appendFileSync(transcript, lines.flat().map((line) => `${JSON.stringify(line)}\n`).join(""));
 }
 
-function harness(forge = false) {
+function harness(forge = true) {
   let wall = Date.parse("2026-09-19T12:15:00.000Z");
   const requests: string[] = [];
   const stops: string[] = [];
@@ -758,4 +771,624 @@ test("a report filed before background work started is interim, and the answer a
   await tickPipelines([], h.ports);
   expect(attempt().state).toBe("failed");
   expect(attempt().verdict).toMatchObject({ status: "fail" });
+});
+
+const waitRunId = "a".repeat(64);
+
+function stageScratch() {
+  const lane = loadPipelines()[0]!;
+  const parent = path.join(fs.realpathSync(ROOT), "state", "scratch");
+  fs.mkdirSync(parent, { recursive: true });
+  const scratch = fs.mkdtempSync(path.join(parent, "llv-stage-"));
+  const tmp = path.join(scratch, "tmp");
+  fs.mkdirSync(tmp);
+  const ledger = new AttemptTempStore();
+  try {
+    ledger.register({ directory: scratch, pipelineId: lane.id, launchId: attempt().launchId!,
+      createdAt: Date.now(), retainUntilClose: true });
+  } finally { ledger.close(); }
+  return tmp;
+}
+
+function recordFixture(tmp: string, runId = waitRunId, corruption?: "root" | "completion" | "log") {
+  const log = path.join(corruption === "log" ? path.dirname(tmp) : tmp, `${runId}.log`);
+  const directory = `${log}.gate`;
+  fs.mkdirSync(directory);
+  fs.writeFileSync(log, "check output\n");
+  const recorder = cpuOwnerIdentity(process.pid) as import("../runtime/gateCheckRecord").GateRunRecord["recorder"];
+  const record = { runId, log, recorder, directoryIdentity: physical(directory),
+    rootDirectoryIdentity: corruption === "root" ? physical(path.dirname(tmp)) : physical(tmp),
+    deadlineUptimeMs: custodyClock() + 2 * 60 * 60_000 };
+  writeEnvelope(path.join(directory, "owner.json"), recorder);
+  writeEnvelope(path.join(directory, "completion.json"), corruption === "completion"
+    ? { ...record, deadlineUptimeMs: record.deadlineUptimeMs + 1 } : record);
+  publishGateRun(tmp, record);
+  return { log, directory, finish: (code = 0, completedAt?: number) => {
+    const exit = path.join(directory, "exit");
+    fs.writeFileSync(exit, `${code}\n`);
+    if (completedAt !== undefined) fs.utimesSync(exit, new Date(completedAt), new Date(completedAt));
+  } };
+}
+
+function checkEvents() {
+  return projectPipelineEvents(loadPipelines()).filter(event => event.type === "stage_blocked" || event.type === "stage_completed");
+}
+
+function endForCheck(h: ReturnType<typeof harness>, text = fenced("pass")) {
+  append(records.endTurn(h.now() + 1_000, text));
+  h.advance(2_000);
+}
+
+function fixtureCommand(argv: string[], tmp: string, env: NodeJS.ProcessEnv, pattern: RegExp) {
+  const child = ownFixtureTree(spawn(argv[0]!, argv.slice(1), { cwd: tmp, env, stdio: ["pipe", "pipe", "pipe"] }));
+  const identity = captureProcessIdentity(child.pid!);
+  let stdout = "", stderr = "";
+  let publishReady!: (match: RegExpMatchArray) => void;
+  let refuseReady!: (error: Error) => void;
+  const ready = new Promise<RegExpMatchArray>((resolve, reject) => { publishReady = resolve; refuseReady = reject; });
+  void ready.catch(() => {});
+  const deadline = setTimeout(() => refuseReady(new Error(`fixture command startup timed out: ${stderr}`)), 10_000);
+  child.stdout!.on("data", data => {
+    stdout += data;
+    const match = stdout.match(pattern);
+    if (match) { clearTimeout(deadline); publishReady(match); }
+  });
+  child.stderr!.on("data", data => { stderr += data; });
+  child.stdin!.on("error", () => {});
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+    child.once("error", refuseReady);
+    child.once("close", (code, signal) => {
+      clearTimeout(deadline);
+      refuseReady(new Error(`fixture command closed before readiness: ${stderr}`));
+      resolve({ code, signal });
+    });
+  });
+  return { child, identity, ready, closed, stderr: () => stderr };
+}
+
+function recorderEnvironment(tmp: string): NodeJS.ProcessEnv {
+  const root = path.dirname(tmp);
+  const env = withoutInheritedGate(isolatedEnvironment(root, checkEnvironment(process.env)));
+  for (const key of ["LLV_CHECK_BROKER", "DELEGATUS_CHECK_BROKER", "LLV_DOCKER_NSENTER_SHIMS", "LLV_GATE_CHECK_ROOT",
+    "LLV_GATE_CHECK_LAUNCH_ROOT", "LLV_GATE_CHECK_ROOT_DIRECTORY_IDENTITY", "LLV_GATE_RECORD_WAIT_REQUEST",
+    "LLV_GATE_RECORD_WAIT_PARENT", "LLV_GATE_RECORD_WAIT_ONLY", "LLV_RECORDED_CHECK_DIRECTORY", "LLV_RECORDED_CHECK_ID"]) delete env[key];
+  return { ...env, TMPDIR: tmp, DBUS_SESSION_BUS_ADDRESS: `unix:path=${root}/no-bus`,
+    LLV_GATE_BUN: process.execPath, LLV_GATE_LOCK_DIR: tmp, LLV_GATE_SLOTS: "1",
+    LLV_CHECK_ADMISSION_FILE: path.join(root, "checks.sqlite"),
+    DELEGATUS_CPU_PRESSURE: "off", DELEGATUS_AGENT_CPU: "off", LLV_GATE_RUNNER: "off" };
+}
+
+const recorderScript = fileURLToPath(new URL("../../../scripts/gate-wait.ts", import.meta.url));
+
+for (const engine of ["claude", "codex"] as const) {
+  test.skipIf(process.platform !== "linux")(`a queued ${engine} recorder holds the lane beyond an hour and its receipt resumes it once`, async () => {
+    const h = harness();
+    if (engine === "codex") h.ports.roleLookup = () => ({
+      engine, model: "gpt-6-astra", effort: "high", access: "read-write", promptScaffold: "Builder guidance",
+    });
+    const lane = await runningStage(h, true);
+    if (engine === "codex") {
+      const terminalAt = h.now() + 1_000;
+      h.ports.durableTurnEvidence = async () => ({ turn: "terminal", message: { ts: terminalAt, text: fenced("pass") }, lastRecordAt: terminalAt });
+      h.ports.conversationGeneration = () => ({ engine, model: "gpt-6-astra", effort: "high", serviceTier: null,
+        accountId: "default", sessionId: "session-1", agentPath: transcript });
+    }
+    const tmp = stageScratch();
+    const env = recorderEnvironment(tmp);
+    const lock = fixtureCommand(["/bin/bash", "-c", 'exec 9>"$1"; /usr/bin/flock 9; echo ready; read -r release',
+      "lock", path.join(tmp, "llv-heavy-gate.slot1.lock")], tmp, env, /ready\n/);
+    let recorder: ReturnType<typeof fixtureCommand> | undefined;
+    try {
+      await lock.ready;
+      recorder = fixtureCommand([process.execPath, recorderScript, "--record", path.join(tmp, "queued.log"),
+        "/bin/bash", "-c", 'printf "check tail\n"; exit 17'], tmp, env, /runId=([a-f0-9]{64})\n/);
+      const runId = (await recorder.ready)[1]!;
+      const sent: Parameters<NonNullable<PipelinePorts["resumeSeveredTurn"]>>[0][] = [];
+      h.ports.resumeSeveredTurn = async input => {
+        if (!await input.continuationAllowed?.()) return false;
+        sent.push(input);
+        return true;
+      };
+      endForCheck(h);
+      await tickPipelines([], h.ports);
+      const deadline = attempt().stageCheckWaits?.[0]?.until;
+      expect(attempt().backgroundWait?.tasks).toEqual([{ id: runId, kind: "recorded" }]);
+      h.advance(75 * 60_000);
+      await tickPipelines([], h.ports);
+      expect(attempt().stageCheckWaits).toMatchObject([{ runId, until: deadline }]);
+      expect(loadPipelines()[0]!.cursor?.stageId).toBe("build");
+      expect(attempt().state).toBe("running");
+      expect(attempt().verdict ?? null).toBeNull();
+      expect(checkEvents()).toEqual([]);
+      expect(sent).toEqual([]);
+      expect(h.requests).toEqual([]);
+      lock.child.stdin!.end("release\n");
+      expect((await lock.closed).code).toBe(0);
+      expect((await recorder.closed).code, recorder.stderr()).toBe(17);
+      await tickPipelines([], h.ports);
+      await tickPipelines([], h.ports);
+      expect(sent.map(input => input.clientMessageId)).toEqual([`stage-check-${lane.id}-build-1-${runId}`]);
+      expect(sent[0]?.text).toContain("finished exit=17");
+      expect(sent[0]?.text).toContain("check tail");
+      expect(sent[0]?.text).toContain("queued.log");
+      expect(attempt().stageCheckWaits?.[0]?.outcome).toBe("resumed");
+      expect(checkEvents()).toEqual([]);
+      h.setHead(STAGE_HEAD);
+      expect((await reportStageCompletion({ verdict: "pass", summary: "Check result reviewed" }, agent, h.ports)).report?.verdict.status).toBe("pass");
+      if (engine === "codex") {
+        h.ports.durableTurnEvidence = async () => ({ turn: "terminal", message: null, lastRecordAt: h.now() });
+      } else endForCheck(h, "Check result reviewed");
+      await tickPipelines([], h.ports);
+      await tickPipelines([], h.ports);
+      expect(attempt().state).toBe("passed");
+    } finally {
+      lock.child.stdin?.end();
+      const children = recorder ? [recorder, lock] : [lock];
+      const cleanup = await Promise.allSettled(children.map(async child => { await stopFixtureTree(child.child); await child.closed; }));
+      for (const result of cleanup) if (result.status === "rejected") throw result.reason;
+    }
+  }, 30_000);
+}
+
+test.skipIf(process.platform !== "linux")("a check already finished when the turn ends leaves no wait row", async () => {
+  const h = harness();
+  await runningStage(h);
+  const tmp = stageScratch();
+  const recorder = fixtureCommand([process.execPath, recorderScript, "--record", path.join(tmp, "fast.log"), "/bin/true"],
+    tmp, recorderEnvironment(tmp), /runId=([a-f0-9]{64})\n/);
+  try {
+    await recorder.ready;
+    expect((await recorder.closed).code, recorder.stderr()).toBe(0);
+    h.setHead(STAGE_HEAD);
+    endForCheck(h);
+    await tickPipelines([], h.ports);
+    await tickPipelines([], h.ports);
+    expect(attempt().stageCheckWaits).toBeUndefined();
+    expect(attempt().state).toBe("passed");
+    expect(h.requests).toEqual([]);
+  } finally { await stopFixtureTree(recorder.child); await recorder.closed; }
+}, 30_000);
+
+test("the cleanup bound parks once and names the check", async () => {
+  const h = harness();
+  await runningStage(h);
+  recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  const until = Date.parse(attempt().stageCheckWaits![0]!.until);
+  h.advance(until - h.now() - 1);
+  await tickPipelines([], h.ports);
+  expect(attempt().state).toBe("running");
+  h.advance(1);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(attempt().state).toBe("needs_decision");
+  expect(attempt().stageCheckWaits).toMatchObject([{ runId: waitRunId, settledAt: h.ports.now(), outcome: "parked" }]);
+  expect(checkEvents()).toHaveLength(1);
+  expect(checkEvents()[0]).toMatchObject({ type: "stage_blocked" });
+  expect(checkEvents()[0]?.summary).toContain(waitRunId);
+});
+
+test("stage_report refuses both verdicts and accepts an explicit decision during a recorded wait", async () => {
+  const h = harness();
+  await runningStage(h);
+  recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  for (const verdict of ["pass", "fail"] as const) {
+    const result = await reportStageCompletion({ verdict, summary: "Check still running" }, agent, h.ports);
+    expect(result).toMatchObject({ code: "STAGE_REPORT_RECORDED_CHECK_RUNNING", status: 409 });
+    expect(result.error).toContain("SIGTERM");
+    expect(attempt().report).toBeUndefined();
+    expect(loadPipelines()[0]!.stageReports ?? []).toEqual([]);
+  }
+  const decision = await reportStageCompletion({ verdict: "needs_decision", summary: "Choose an input" }, agent, h.ports);
+  expect(decision.report?.verdict.status).toBe("needs_decision");
+  expect(attempt().stageCheckWaits?.[0]?.outcome).toBe("reported");
+});
+
+test("an interim report stays open through a later recorded run and requires a fresh verdict", async () => {
+  const h = harness();
+  await runningStage(h);
+  const early = await reportStageCompletion({ verdict: "pass", summary: "Before the final check" }, agent, h.ports);
+  expect(early.report).toBeDefined();
+  const run = recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits).toMatchObject([{ interimReportSeq: early.report!.seq }]);
+  run.finish(17, h.now() + 1_000);
+  const delivered: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (await input.continuationAllowed?.()) delivered.push(input.clientMessageId);
+    return true;
+  };
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(delivered).toEqual([`stage-check-${loadPipelines()[0]!.id}-build-1-${waitRunId}`]);
+  expect(attempt().state).toBe("running");
+  expect(attempt().verdict).toBeNull();
+  const fresh = await reportStageCompletion({ verdict: "fail", findings: [{ severity: "P1", text: "check exited 17" }] }, agent, h.ports);
+  expect(fresh.report?.seq).toBe(early.report!.seq + 1);
+  endForCheck(h, "Done.");
+  await tickPipelines([], h.ports);
+  expect(attempt().state).toBe("failed");
+});
+
+test("a notification from another harness task before the run exit cannot consume its continuation", async () => {
+  const h = harness();
+  await runningStage(h);
+  const run = recordFixture(stageScratch());
+  append(records.backgroundStart(h.now() + 100));
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  append(records.notification(h.now() + 300, TASK_ID, "completed"),
+    records.endTurn(h.now() + 400, fenced("pass")));
+  h.setHead(STAGE_HEAD);
+  await tickPipelines([], h.ports);
+  run.finish(17, h.now() + 500);
+  const sent: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (await input.continuationAllowed?.()) sent.push(input.clientMessageId);
+    return true;
+  };
+  await tickPipelines([], h.ports);
+  expect(sent).toEqual([`stage-check-${loadPipelines()[0]!.id}-build-1-${waitRunId}`]);
+  expect(attempt().state).toBe("running");
+});
+
+test("the newest pending run retains a report refusal after 32 older waits settle", async () => {
+  const h = harness();
+  await runningStage(h);
+  const tmp = stageScratch();
+  const old = Array.from({ length: 32 }, (_, index) => recordFixture(tmp, (index + 1).toString(16).padStart(2, "0").repeat(32)));
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits).toHaveLength(32);
+  old.forEach(run => run.finish(0, h.now() + 100));
+  const newestId = "f".repeat(64);
+  recordFixture(tmp, newestId);
+  for (const verdict of ["pass", "fail"] as const) {
+    const report = await reportStageCompletion({ verdict, summary: "Must wait" }, agent, h.ports);
+    expect(report).toMatchObject({ code: "STAGE_REPORT_RECORDED_CHECK_RUNNING", status: 409 });
+    expect(attempt().report).toBeUndefined();
+  }
+});
+
+for (const corruption of ["root", "completion", "log"] as const) {
+  test(`an invalid recorded check ${corruption} holds nothing`, async () => {
+    const h = harness();
+    await runningStage(h);
+    recordFixture(stageScratch(), waitRunId, corruption);
+    h.setHead(STAGE_HEAD);
+    endForCheck(h);
+    await tickPipelines([], h.ports);
+    await tickPipelines([], h.ports);
+    expect(attempt().stageCheckWaits).toBeUndefined();
+    expect(attempt().state).toBe("passed");
+  });
+}
+
+test("two recorded runs retain the second hold and deliver distinct keys", async () => {
+  const h = harness();
+  await runningStage(h);
+  const tmp = stageScratch();
+  const first = recordFixture(tmp);
+  const secondId = "b".repeat(64);
+  const second = recordFixture(tmp, secondId);
+  endForCheck(h);
+  const sends: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (!await input.continuationAllowed?.()) return false;
+    sends.push(input.clientMessageId);
+    return true;
+  };
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits).toHaveLength(2);
+  first.finish();
+  await tickPipelines([], h.ports);
+  endForCheck(h, "One check remains");
+  await tickPipelines([], h.ports);
+  expect(sends.map(key => key.slice(-64))).toEqual([waitRunId]);
+  expect(attempt().backgroundWait?.tasks).toEqual([{ kind: "recorded", id: secondId }]);
+  second.finish();
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(sends.map(key => key.slice(-64))).toEqual([waitRunId, secondId]);
+});
+
+test("a Claude harness notification owns its recorded check continuation", async () => {
+  const h = harness();
+  await runningStage(h);
+  const run = recordFixture(stageScratch());
+  append(records.backgroundStart(h.now() + 300));
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  run.finish(0, h.now() + 200);
+  await tickPipelines([], h.ports);
+  expect(h.requests).toEqual([]);
+  expect(attempt().state).toBe("running");
+  append(records.notification(h.now() + 250, TASK_ID, "completed"));
+  h.setHead(STAGE_HEAD);
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(attempt().state).toBe("passed");
+  expect(h.requests).toEqual([]);
+});
+
+test("the same check key is retried and the third refusal parks once with its reason", async () => {
+  const h = harness();
+  await runningStage(h);
+  const run = recordFixture(stageScratch());
+  const keys: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (!await input.continuationAllowed?.()) return false;
+    keys.push(input.clientMessageId);
+    input.onRefused?.("idle writer unavailable");
+    return false;
+  };
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  run.finish();
+  for (let send = 1; send <= 3; send++) {
+    await tickPipelines([], h.ports);
+    expect(keys).toHaveLength(send);
+    if (send < 3) {
+      expect(checkEvents()).toEqual([]);
+      h.advance(3 * 60_000);
+    }
+  }
+  await tickPipelines([], h.ports);
+  expect(new Set(keys).size).toBe(1);
+  expect(attempt().error).toContain("idle writer unavailable");
+  expect(checkEvents()).toHaveLength(1);
+});
+
+test("a definite pre-admission refusal refreshes the same key with the restart notice", async () => {
+  const h = harness();
+  await runningStage(h);
+  h.ports.restartRecoveryBootId = () => "original-controller";
+  const run = recordFixture(stageScratch());
+  const messages: Array<{ key: string; text: string }> = [];
+  let refuses = true;
+  h.ports.resumeSeveredTurn = async input => {
+    if (!await input.continuationAllowed?.()) return false;
+    messages.push({ key: input.clientMessageId, text: input.text });
+    if (refuses) {
+      refuses = false;
+      input.onRefused?.("delivery rejected before reservation", "refused");
+      return false;
+    }
+    return true;
+  };
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  run.finish(0, h.now() + 100);
+  await tickPipelines([], h.ports);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]!.text).not.toContain("Delegatus restarted");
+  h.advance(3 * 60_000);
+  h.ports.restartRecoveryBootId = () => "restarted-controller";
+  await tickPipelines([], h.ports);
+  expect(messages).toHaveLength(2);
+  expect(messages[1]!.key).toBe(messages[0]!.key);
+  expect(messages[1]!.text).toContain("Delegatus restarted");
+  expect(attempt().state).toBe("running");
+});
+
+test("a receipt changed during delivery preflight fences the send", async () => {
+  const h = harness();
+  await runningStage(h);
+  const run = recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  run.finish();
+  const admitted: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    fs.unlinkSync(path.join(run.directory, "exit"));
+    run.finish(7);
+    if (await input.continuationAllowed?.()) admitted.push(input.clientMessageId);
+    return false;
+  };
+  await tickPipelines([], h.ports);
+  expect(admitted).toEqual([]);
+  expect(attempt().state).toBe("running");
+  expect(checkEvents()).toEqual([]);
+});
+
+async function observeFromRestart(tmp: string, now: string, cutAt: string, scanCompletedAt: string) {
+  const script = path.join(tmp, "controller-restart.ts");
+  const source = (file: string) => JSON.stringify(new URL(file, import.meta.url).href);
+  fs.writeFileSync(script, `
+    import { defaultPipelinePorts, tickPipelines } from ${source("./engine.ts")};
+    import { loadPipelines } from ${source("./store.ts")};
+    import { registerPipelineTick } from ${source("./controllerSignal.ts")};
+    import { shutdownTaskPageWorker } from ${source("../links/taskPageWorker.ts")};
+    registerPipelineTick(async () => {});
+    const lane = loadPipelines()[0];
+    const attempt = lane.runs[0].attempts[0];
+    const sent = [];
+    const ports = { ...defaultPipelinePorts(),
+      now: () => ${JSON.stringify(now)}, monotonicNow: () => 0,
+      restartRecoveryBootId: () => "restarted-controller",
+      restartRecoveryBootStartedAt: () => Date.parse(${JSON.stringify(cutAt)}),
+      firstScanCompletedAt: ${JSON.stringify(scanCompletedAt)},
+      conversationRestartCut: () => ({ recordedAt: ${JSON.stringify(cutAt)} }),
+      conversationRestartCutHeld: () => false, conversationInterruption: () => null,
+      conversationHostProcess: async () => ({ state: "alive", pid: null }),
+      conversationOperatorStopped: async () => false, conversationAgentActive: async () => null,
+      conversationTurnInterrupted: async () => "idle", conversationOutOfMemory: async () => null,
+      conversationGeneration: () => ({ ...attempt.effectiveRole, sessionId: attempt.sessionId, agentPath: attempt.agentPath }),
+      conversationRegistered: () => true, conversationDeliveryOutstanding: () => false, conversationDeliveryCompleted: () => false,
+      spawnReceipt: () => null, accountExhausted: () => false, allowedAccountIds: () => null,
+      worktreePresent: () => true, headCwd: () => lane.worktreeDir,
+      sourcePathAllowed: () => true, pathForConversation: () => attempt.agentPath,
+      resumeSeveredTurn: async input => {
+        if (!await input.continuationAllowed()) return false;
+        sent.push({ key: input.clientMessageId, message: input.text });
+        return true;
+      },
+      scheduleTick: () => {},
+    };
+    await tickPipelines([], ports);
+    await shutdownTaskPageWorker();
+    console.log("check-observation " + JSON.stringify({ sent, state: loadPipelines()[0].state }));
+  `);
+  const child = fixtureCommand([process.execPath, script], tmp,
+    { ...recorderEnvironment(tmp), LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_STRUCTURED_HOSTS: "0" },
+    /^check-observation (.+)$/m);
+  try {
+    const [, json] = await child.ready;
+    expect((await child.closed).code, child.stderr()).toBe(0);
+    return JSON.parse(json!) as { sent: { key: string; message: string }[]; state: string };
+  } finally { await stopFixtureTree(child.child); await child.closed; }
+}
+
+test.skipIf(process.platform !== "linux")("a fresh controller defers restore while the check lives and resumes once after its exit", async () => {
+  const h = harness();
+  const lane = await runningStage(h);
+  h.ports.restartRecoveryBootId = () => "original-controller";
+  const tmp = stageScratch();
+  const run = recordFixture(tmp);
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  h.advance(30_000);
+  const cutAt = h.ports.now();
+  h.advance(30_000);
+  const firstScan = h.ports.now();
+  expect(await observeFromRestart(tmp, firstScan, cutAt, firstScan)).toEqual({ sent: [], state: "running" });
+  expect(attempt().restoreContinuation).toBeUndefined();
+  run.finish(9);
+  h.advance(30_000);
+  const resumed = await observeFromRestart(tmp, h.ports.now(), cutAt, firstScan);
+  expect(resumed.sent.map(input => input.key)).toEqual([`stage-check-${lane.id}-build-1-${waitRunId}`]);
+  expect(resumed.sent[0]?.message).toContain("restarted");
+  expect(resumed.sent[0]?.message).toContain("finished exit=9");
+  expect(attempt().stageCheckWaits?.[0]?.delivery?.attempts).toEqual([{ at: h.ports.now(), scanCompletedAt: firstScan }]);
+  expect(await observeFromRestart(tmp, h.ports.now(), cutAt, firstScan)).toEqual({ sent: [], state: "running" });
+  expect(checkEvents()).toEqual([]);
+}, 30_000);
+
+for (const restart of [false, true]) {
+  test.skipIf(process.platform !== "linux")(`an owned recorder killed without an exit resumes as unknown (restart=${restart})`, async () => {
+    const h = harness();
+    await runningStage(h);
+    h.ports.restartRecoveryBootId = () => "original-controller";
+    const tmp = stageScratch();
+    const script = path.join(tmp, "recorder-before-dispatch.ts");
+    fs.writeFileSync(script, `
+      import fs from "node:fs";
+      import { openGateRecording } from ${JSON.stringify(new URL("../../../scripts/gate-wait.ts", import.meta.url).href)};
+      const ticket = await openGateRecording("killed.log", ["/bin/true"]);
+      fs.writeSync(ticket.fd, "owned recorder output\\n");
+      fs.closeSync(ticket.fd);
+      console.log("recorded " + ticket.runId);
+      process.stdin.resume();
+    `);
+    const recorder = fixtureCommand([process.execPath, script], tmp, recorderEnvironment(tmp), /recorded ([a-f0-9]{64})\n/);
+    try {
+      const [, runId] = await recorder.ready;
+      endForCheck(h);
+      await tickPipelines([], h.ports);
+      expect(attempt().stageCheckWaits).toMatchObject([{ runId }]);
+      h.advance(30_000);
+      const cutAt = h.ports.now();
+      expect(signalFixtureIdentity(recorder.identity, "SIGKILL")).toBe(true);
+      expect(await recorder.closed).toEqual({ code: null, signal: "SIGKILL" });
+      expect(fs.existsSync(path.join(tmp, "killed.log.gate", "exit"))).toBe(false);
+      h.advance(30_000);
+      const sent: string[] = [];
+      if (restart) {
+        const observed = await observeFromRestart(tmp, h.ports.now(), cutAt, h.ports.now());
+        sent.push(...observed.sent.map(input => input.message));
+        expect(sent[0]).toContain("restarted");
+      } else {
+        h.ports.resumeSeveredTurn = async input => {
+          if (!await input.continuationAllowed?.()) return false;
+          sent.push(input.text);
+          return true;
+        };
+        await tickPipelines([], h.ports);
+        await tickPipelines([], h.ports);
+      }
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("result unknown");
+      expect(sent[0]).toContain("owned recorder output");
+      expect(attempt().stageCheckWaits?.[0]?.outcome).toBe("interrupted");
+      expect(checkEvents()).toEqual([]);
+    } finally { await stopFixtureTree(recorder.child); await recorder.closed; }
+  }, 30_000);
+}
+
+test("closing a held lane supersedes the recorded wait row", async () => {
+  const h = harness();
+  const lane = await runningStage(h);
+  recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits?.[0]?.settledAt).toBeUndefined();
+  const result = await patchPipeline(lane.id, { action: "close" }, h.ports);
+  expect(result.error).toBeUndefined();
+  expect(loadPipelines()[0]!.state).toBe("closed");
+  expect(attempt().stageCheckWaits).toMatchObject([{ runId: waitRunId, outcome: "superseded" }]);
+});
+
+test("an explicit retry retires an idle check wait and ignores the interim fenced verdict", async () => {
+  const h = harness();
+  const lane = await runningStage(h);
+  recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  h.ports.conversationTurnInterrupted = async () => "idle";
+  h.ports.spawnReceipt = launchId => ({ launchId, state: "completed", conversationId: STAGE_CONVERSATION,
+    sessionId: "session-1", transcript, paneId: null, accountId: "default" });
+  const terminated: string[] = [];
+  h.ports.stopSettledStageWriter = async target => {
+    terminated.push(target.launchId!);
+    return { outcome: "stopped" };
+  };
+  const result = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, h.ports);
+  expect(result.error).toBeUndefined();
+  expect(terminated).toEqual(["launch-1"]);
+  expect(attempt().stageCheckWaits).toMatchObject([{ runId: waitRunId, outcome: "superseded" }]);
+  expect(attempt().verdict ?? null).toBeNull();
+});
+
+test("a lost acknowledgement is recovered from the original keyed delivery receipt", async () => {
+  const h = harness();
+  await runningStage(h);
+  const run = recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  run.finish();
+  const admitted: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (!await input.continuationAllowed?.()) return false;
+    admitted.push(input.clientMessageId);
+    input.onUncertain?.();
+    return false;
+  };
+  h.ports.conversationDeliveryCompleted = (_id, key) => admitted.includes(key);
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits?.[0]?.outcome).toBeUndefined();
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(admitted).toHaveLength(1);
+  expect(attempt().stageCheckWaits?.[0]?.outcome).toBe("resumed");
+  expect(checkEvents()).toEqual([]);
+});
+
+test("stage_report rechecks a recorder that starts during report preflight", async () => {
+  const h = harness();
+  await runningStage(h);
+  const tmp = stageScratch();
+  h.ports.durableTurnEvidence = async () => {
+    recordFixture(tmp);
+    return null;
+  };
+  const report = await reportStageCompletion({ verdict: "pass", summary: "Check still running" }, agent, h.ports);
+  expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_RECORDED_CHECK_RUNNING" });
+  expect(attempt().report).toBeUndefined();
+  expect(loadPipelines()[0]!.stageReports ?? []).toEqual([]);
 });

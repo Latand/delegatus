@@ -23,7 +23,7 @@ const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipe
 
 /** One bounded phase. Durable row changes and deadlines lead; the persisted
  * fair cursor also observes host/account events without a pipeline write. */
-export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
+export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts, firstScanCompletedAt: string | null = null): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
   if (owner.__llvPipelineControllerPass) return owner.__llvPipelineControllerPass;
   let grants: Awaited<ReturnType<typeof takeControllerCapacityGrants>> = [];
   let preflightGrant: typeof grants[number] | undefined;
@@ -37,7 +37,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const now = suppliedPorts?.provisionClock?.wallMs() ?? (suppliedPorts ? Date.parse(suppliedPorts.now()) : Date.now());
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
-    const ports = suppliedPorts ?? defaultPipelinePorts();
+    const ports = suppliedPorts ?? { ...defaultPipelinePorts(), firstScanCompletedAt };
     startExcludedProvisioningPass(now, ports, pendingLanes);
     const skipped: string[] = [];
     grants = await takeControllerCapacityGrants(excluded, skipped);

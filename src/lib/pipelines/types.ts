@@ -3,6 +3,7 @@ import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import type { TaskSummaryContent } from "@/lib/tasks/types";
 import type { MergeRecovery } from "@/lib/forge/postMerge";
 import type { BackgroundWait } from "./backgroundTasks";
+import type { StageCheckDeliveryAttempt, StageCheckWait } from "./stageRecordedChecks";
 
 export type PipelineAccess = "read-only" | "read-write";
 export type PipelineSandbox = "full" | "restricted";
@@ -659,6 +660,8 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
+    waitUntil?: string;
+    attempts?: StageCheckDeliveryAttempt[];
   };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {
@@ -707,6 +710,7 @@ export type PipelineStageAttempt = {
       still held harness-tracked background work, named in `tasks`. Cleared
       once the work has reported. */
   backgroundWait?: BackgroundWait;
+  stageCheckWaits?: StageCheckWait[];
   /** A controller commit interruption keeps the passed attempt retrying itself. */
   stageCommitWait?: { retryAt: string; detail: string; failures: number };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
