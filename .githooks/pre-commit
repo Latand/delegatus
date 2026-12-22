@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [ "${LLV_SKIP_HOOKS:-0}" = "1" ] && exit 0
+# `git commit -a`, `-p` and `<paths>` prepare the commit in an index of their
+# own and hold the default one's lock. Git names that index relative to here.
+# Only the gate learns it, under a name no Git command reads.
+commit_index=${GIT_INDEX_FILE:-}
+[[ -z "$commit_index" || "$commit_index" == /* ]] || commit_index=$PWD/$commit_index
 # Git exports these while invoking a hook. Child git commands in the gate must
 # resolve their own fixture repositories, including from linked worktrees.
 for name in GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_OBJECT_DIRECTORY GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE GIT_COMMON_DIR; do
@@ -9,7 +14,7 @@ done
 for name in ${!GIT_CONFIG_KEY_@} ${!GIT_CONFIG_VALUE_@}; do unset "$name"; done
 if [[ -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   /usr/local/bin/bun-container scripts/prepare-stage-dependencies.ts
-  exec /usr/local/bin/bun-container scripts/local-gate.ts pre-commit
+  LLV_GATE_COMMIT_INDEX=$commit_index exec /usr/local/bin/bun-container scripts/local-gate.ts pre-commit
 fi
 bun scripts/prepare-stage-dependencies.ts
-exec bun scripts/local-gate.ts pre-commit
+LLV_GATE_COMMIT_INDEX=$commit_index exec bun scripts/local-gate.ts pre-commit
