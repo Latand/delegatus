@@ -889,15 +889,17 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const pageHidden = useMemo(() => pageStart(feed.items, visibleCount), [feed.items, visibleCount]);
   /* Away from the tail the page keeps the row it starts with: what arrives is
      drawn below it and never takes the row being read out of the page. */
-  const [pageTop, setPageTop] = useState<string | null>(null);
+  const [pageTop, setPageTop] = useState<{ path: string | null; key: string } | null>(null);
   const hiddenLocal = useMemo(() => {
-    const held = magnet || pageTop === null ? -1 : feed.items.findIndex((entry) => (entry.anchorKey ?? entry.key) === pageTop);
+    /* Two transcripts number their rows alike. */
+    const held = magnet || pageTop?.path !== tailPath ? -1
+      : feed.items.findIndex((entry) => (entry.anchorKey ?? entry.key) === pageTop.key);
     return held < 0 ? pageHidden : Math.min(held, pageHidden);
-  }, [feed.items, pageHidden, magnet, pageTop]);
+  }, [feed.items, pageHidden, magnet, pageTop, tailPath]);
   const topEntry = magnet ? undefined : feed.items[hiddenLocal];
   const pageStartsAt = topEntry ? topEntry.anchorKey ?? topEntry.key : null;
   // eslint-disable-next-line react-hooks/set-state-in-effect
-  useLayoutEffect(() => { setPageTop(pageStartsAt); }, [pageStartsAt]);
+  useLayoutEffect(() => { setPageTop(pageStartsAt === null ? null : { path: tailPath, key: pageStartsAt }); }, [pageStartsAt, tailPath]);
   const visibleItems = useMemo(() => hiddenLocal ? feed.items.slice(hiddenLocal) : feed.items, [feed.items, hiddenLocal]);
   const visibleStartIndex = feed.items.length - visibleItems.length;
   const answerFor = useMemo(() => createSpeakableAnswerResolver(feed.items), [feed.items, memoryKey, tailPath]);
@@ -1753,7 +1755,6 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   useLayoutEffect(() => {
     rowsRef.current = rows;
     /* A feed that opens away from its tail has seen what it opened with. */
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     if (!magnetRef.current && seenRow === null && rows.length) setSeenRow(rows.at(-1)!.key);
   }, [rows, seenRow]);
   const seenAt = seenRow === null || magnet ? -1 : rows.findLastIndex((row) => row.key === seenRow);

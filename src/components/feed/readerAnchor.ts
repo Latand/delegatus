@@ -144,6 +144,8 @@ export interface FollowedPlace {
   height: number;
   /** Blank under the last row already keeps this place. */
   held: boolean;
+  /** The conversation's first row is in view, and it stays there. */
+  start: boolean;
 }
 
 export function followedPlace(scroller: HTMLElement, content: HTMLElement, held: boolean): FollowedPlace | null {
@@ -153,7 +155,7 @@ export function followedPlace(scroller: HTMLElement, content: HTMLElement, held:
   const el = firstRowPastTop(Array.from(content.children) as HTMLElement[], top + scale);
   if (!el || !hasBox(el)) return null;
   const offset = (el.getBoundingClientRect().top - top) / scale;
-  return { el, offset, below: contentEnd(scroller, content) - scroller.scrollTop - offset, height: scroller.clientHeight, held };
+  return { el, offset, below: contentEnd(scroller, content) - scroller.scrollTop - offset, height: scroller.clientHeight, held, start: scroller.scrollTop <= 0 };
 }
 
 /**
@@ -170,7 +172,8 @@ export function keptPlace(scroller: HTMLElement, content: HTMLElement, place: Fo
   if (place.offset + box.height / scale <= 1) return null;
   const at = (box.top - scroller.getBoundingClientRect().top) / scale;
   const end = contentEnd(scroller, content);
-  const stay = scroller.scrollTop + at - place.offset;
+  /* At the start nothing is above the place: a row that lands there is shown. */
+  const stay = place.start ? 0 : scroller.scrollTop + at - place.offset;
   if (!place.held && end - scroller.scrollTop - at >= place.below - 1) return { stay, blank: Math.min(0, stay + scroller.clientHeight - end) };
   return { stay, blank: stay + scroller.clientHeight - end };
 }
