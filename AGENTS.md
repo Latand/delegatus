@@ -149,8 +149,12 @@ Privacy and isolated checks run concurrently
 and use the same publication budget as the pipeline's publisher: changes to
 the pipeline engine source/test family, `git.ts` or `parkedPublication.test.ts`
 get 25 minutes for the push, including one minute for the pack. Runtime inputs
-get 30 minutes and ordinary changes get 15. The publisher raises the budget to
-45 minutes on retries of a comparator-backed head after a recorded deadline.
+get 30 minutes and ordinary changes get 15. Those values are floors: the
+publisher and a direct push both raise them to what the branch's gate plan
+needs (`scripts/gate-budget.ts`), from the times earlier pushes recorded per
+test file and a count where no usable time exists, up to a cap of 45 minutes.
+A plan that cannot fit the cap is named before its checks start. The publisher
+gives the cap to retries of a comparator-backed head after a recorded deadline.
 An explicit caller deadline remains authoritative. The shared rule is
 `src/lib/pipelines/gateBudget.ts`. Both must pass; a refusal or
 timeout stops the peer and waits for owned process cleanup. Privacy retains its

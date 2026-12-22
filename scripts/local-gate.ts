@@ -18,6 +18,7 @@ import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { planBudget, readTestDurations, recordTestDurations } from "./gate-budget";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 import { machineHome } from "../src/lib/runtime/cpuAdmission";
@@ -776,6 +777,10 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         }
         cleanupSafe = completionConfirmed && !outcome.leaked && outcome.code !== 137 && outcome.code !== 255 && !outcome.signal;
         if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
+        if (mode === "pre-push" && compared(step) && destination && existsSync(destination)) {
+          // A step the deadline stopped still timed the files it finished.
+          recordTestDurations(root, step.command, readFileSync(destination, "utf8"));
+        }
         if (outcome.runnerNoVerdict) return outcome;
         // A runner's deadline cannot erase a refusal it already printed. Use
         // the same full-output veto as publication, before logs are truncated.
@@ -1057,15 +1062,40 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return worker;
 }
 
+/** Match the native hook's Git isolation before discovery, planning or
+ * fingerprinting. The transport's App rewrites never reach a check. */
+function isolateGitSelection(): void {
+  for (const name of ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]) delete process.env[name];
+  for (const name of Object.keys(process.env)) if (/^GIT_CONFIG_(?:KEY|VALUE)_/.test(name)) delete process.env[name];
+}
+
+/** A release squash can change the commit identity while retaining the
+ * reviewed checkout. Only an already published main commit may use that tree. */
+function publishedTreeOf(root: string): string | undefined {
+  const pushed = process.env.LLV_GATE_PUSH_HEAD;
+  if (!pushed || pushed === git(root, ["rev-parse", "HEAD"])) return;
+  const sameTree = git(root, ["--no-replace-objects", "rev-parse", `${pushed}^{tree}`]) === git(root, ["--no-replace-objects", "rev-parse", "HEAD^{tree}"]);
+  const onMain = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", pushed, "refs/remotes/origin/main"], { cwd: root }).status === 0;
+  if (!sameTree || !onMain) throw new Error("pushed head differs from checkout");
+  return pushed;
+}
+
+/** `local-gate.ts push-budget`: the plan's needs as one JSON line, for a
+ * publisher that must choose its deadline before the hook plans the push. */
+function printPushBudget(): void {
+  isolateGitSelection();
+  const root = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
+  const env = publicationWorkerEnvironment(process.env);
+  const graph = gatePlan(root, { profile: "pre-push", publishedTree: publishedTreeOf(root) }, env);
+  console.log(JSON.stringify(planBudget(graph.checks, readTestDurations(root), testRunnerCap(env[TEST_RUNNER_CAP_ENV]))));
+}
+
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
   if (process.env.LLV_SKIP_HOOKS === "1") return;
   if (publicationPrepare || requestedStep) {
-    // Match the native hook's Git isolation before discovery, planning or
-    // fingerprinting. The transport's App rewrites never reach a check.
-    for (const name of ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]) delete process.env[name];
-    for (const name of Object.keys(process.env)) if (/^GIT_CONFIG_(?:KEY|VALUE)_/.test(name)) delete process.env[name];
+    isolateGitSelection();
   }
   const receiptFile = process.env.LLV_GATE_PUBLICATION_RECEIPT;
   const transport = mode === "pre-push" && !admitted && !!receiptFile && !publicationPrepare;
@@ -1089,16 +1119,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       process.env.PATH = effectivePath;
     }
   }
-  let publishedTree: string | undefined;
-  if (mode === "pre-push" && process.env.LLV_GATE_PUSH_HEAD && process.env.LLV_GATE_PUSH_HEAD !== git(root, ["rev-parse", "HEAD"])) {
-    // A release squash can change the commit identity while retaining the
-    // reviewed checkout. Only an already published main commit may use that tree.
-    const pushed = process.env.LLV_GATE_PUSH_HEAD;
-    const sameTree = git(root, ["--no-replace-objects", "rev-parse", `${pushed}^{tree}`]) === git(root, ["--no-replace-objects", "rev-parse", "HEAD^{tree}"]);
-    const onMain = spawnSync("git", ["--no-replace-objects", "merge-base", "--is-ancestor", pushed, "refs/remotes/origin/main"], { cwd: root }).status === 0;
-    if (!sameTree || !onMain) throw new Error("pushed head differs from checkout");
-    publishedTree = pushed;
-  }
+  const publishedTree = mode === "pre-push" ? publishedTreeOf(root) : undefined;
   const until = deadline?.at ?? Infinity;
   if (mode === "pre-push" && !admitted && !transport) {
     const fetch = await fetchMain(root, until, deadline ?? undefined);
@@ -1137,9 +1158,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   /** One Viewer build per invocation: its consumers restore exactly it. */
   const buildToken = randomUUID();
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
+  const needed = () => planBudget(graph.checks, readTestDurations(root), runnerCap);
   if (mode === "pre-push" && !deadline) {
     const startedAt = Date.now();
-    deadline = { startedAt, at: publicationHookDeadline(publicationPushBudgetMs(files), startedAt) };
+    deadline = { startedAt, at: publicationHookDeadline(publicationPushBudgetMs(files, false, needed().requiredMs), startedAt) };
   }
   const selected = requestedStep && steps.find(step => step.name === requestedStep);
   if (requestedStep && !selected) throw new Error(`the publication plan has no independent "${requestedStep}" step for these changes`);
@@ -1191,6 +1213,8 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const sandbox = createGateSandbox();
   if (mode === "pre-push" && !admitted && !transport) {
     console.error(`pre-push: test runner cap: ${runnerCap} (set ${TEST_RUNNER_CAP_ENV} to 1–4)`);
+    const { overCap } = needed();
+    if (overCap) console.error(`pre-push: plan size: ${overCap}`);
   }
   const imagePreparation = publicationPrepare && process.platform === "linux" && process.env.LLV_DOCKER_NSENTER_SHIMS === "1";
   const peakRss = imagePreparation ? samplePublicationRss() : undefined;
@@ -1496,8 +1520,10 @@ if (import.meta.main) {
     const step = process.argv[3];
     if (!step || (process.argv.length !== 4 && !(process.argv.length === 5 && process.argv[4] === "--admitted"))) throw new Error("usage: local-gate.ts check-step <step name>");
     try { await main("pre-push", process.argv[4] === "--admitted", false, step); } catch (error) { endHook("pre-push", error); }
+  } else if (mode === "push-budget") {
+    printPushBudget();
   } else {
-    if (mode !== "pre-commit" && mode !== "pre-push") throw new Error("usage: local-gate.ts pre-commit|pre-push|check-step");
+    if (mode !== "pre-commit" && mode !== "pre-push") throw new Error("usage: local-gate.ts pre-commit|pre-push|push-budget|check-step");
     try { await main(mode, process.argv[3] === "--admitted", process.argv[3] === "--publication-prepare"); } catch (error) { endHook(mode, error); }
   }
 }
