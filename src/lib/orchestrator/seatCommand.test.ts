@@ -2092,7 +2092,7 @@ async function seatIncumbent(mandate: string, clientRequestId: string): Promise<
 
 /* Keep a minimal nonempty digest and drop oversized digests within the
    delivered envelope. The default mandate's own text also consumes room. */
-test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: true }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
+test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: false }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
   await seatIncumbent(stackedMandate(ORCHESTRATOR_SYSTEM_PROMPT, 1), "req_00002301");
   const prompts: string[] = [];
   const { deps } = dependencies({

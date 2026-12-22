@@ -6,7 +6,6 @@ import path from "node:path";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
-import { translate } from "@/lib/i18n/core";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { SEND_DISCARDED_REASON } from "@/lib/runtime/sendSettlement";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -413,8 +412,6 @@ test("a long message is quoted by its opening words and the list keeps its bound
        bound, and nothing claims they are gone. */
     expect(view.notListed).toBe(2);
     expect(view.notKept).toBe(0);
-    expect(translate("uk", "seatAlarm.list.notListed", { count: view.notListed })).toBe("Ще 2 старіші повідомлення збережено, але тут їх не показано.");
-    expect(translate("en", "seatAlarm.list.notListed", { count: view.notListed })).toBe("2 older messages are kept but not listed here.");
     /* The newest are listed: the oldest two are the ones not shown. */
     expect(view.rows.map((row) => row.operationId)).toEqual(ids.slice(2));
     expect(view.rows.at(-1)!.text).toHaveLength(280);

@@ -143,7 +143,7 @@ export const DELIVERY_ECHO_MTIME_GRACE_MS = 2_000;
     pane, lost poll) cannot keep echoes around forever. */
 export const DELIVERY_ECHO_TTL_MS = 10 * 60_000;
 /** Runtime-host receipts carry a bounded display summary of the submitted text. */
-const RECEIPT_TEXT_SUMMARY_LIMIT = 240;
+export const RECEIPT_TEXT_SUMMARY_LIMIT = 240;
 const EMPTY_TRANSCRIPT_ECHO_COUNTS: ReadonlyMap<string, number> = new Map();
 const EMPTY_RESPONDED_KEYS: ReadonlySet<string> = new Set();
 
