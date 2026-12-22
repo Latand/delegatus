@@ -79,6 +79,7 @@ import { collapseSpaces } from "@/lib/tasks/summary";
 import { TASK_STEPS_LIMIT } from "@/lib/tasks/steps";
 import { TASK_NOTE_LIMIT, TASK_DETAILS_LIMIT, TASK_SUMMARY_HEADLINE_LIMIT, TASK_SUMMARY_TEXT_LIMIT, TASK_SUMMARY_LEFT_LIMIT, TASK_COLORS, TASK_HOLD_KINDS, TASK_PRIORITIES } from "@/lib/tasks/types";
 import { TASK_DUE_STEP_ACTIONS } from "@/lib/tasks/dueStep";
+import { isRetryableReportSend } from "@/lib/bridge/reportRetry";
 import { BOT_MESSAGES_LIMIT, BOT_MESSAGES_MAX_CHARS, TELEGRAM_BOT_LIMITS } from "@/lib/telegram/bot/contracts";
 import {
   MAX_SCOPE_PATHS, MAX_SNAPSHOT_CHARS_PER_CONVERSATION, MAX_SNAPSHOT_LAST_MESSAGES, MAX_SNAPSHOT_STRING_LENGTH,
@@ -4098,12 +4099,14 @@ export function createMcpToolService(
           && (claim.result.code === "outcome_unknown" && claim.result.details?.outcome === "unknown"
             || claim.result.code === "send_uncertain");
         // A recorded bridge report owns its row deduplication and bot send key.
-        // Re-enter its binding to reconcile pending Telegram bookkeeping.
+        // Re-enter its binding to reconcile pending Telegram bookkeeping. The
+        // code is read as well as `retryable`, because a receipt settled before
+        // its code became retryable still says false.
         const bridgeTelegram = typedTool === "bridge_report" && claim.kind === "replay" && claim.result.ok
           && isRecord(claim.result.destinations) && isRecord(claim.result.destinations.telegram)
           ? claim.result.destinations.telegram : null;
         const retryBridgeReport = bridgeTelegram && (bridgeTelegram.state === "pending"
-          || bridgeTelegram.state === "failed" && bridgeTelegram.retryable === true
+          || bridgeTelegram.state === "failed" && (bridgeTelegram.retryable === true || isRetryableReportSend(bridgeTelegram.code))
           || isRecord(bridgeTelegram.bookkeeping));
         const legacyFileConfirmation = claim.kind === "replay" && fileSend
           && !claim.result.ok && isRecord(claim.result.details) && Object.hasOwn(claim.result.details, "confirmation");

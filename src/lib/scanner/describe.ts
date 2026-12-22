@@ -32,6 +32,7 @@ import { openclawMessage } from "./openclawNative";
 import { copilotWorkspaceTitle } from "./copilotNative";
 import { readProjectCatalogFolders } from "./projectCatalogStore";
 import { projectResolutionStateKey } from "./projectState";
+import { CHECKOUTS_DIRECTORY } from "../checkouts/stageCheckouts";
 
 
 export interface FileDescription {
@@ -329,6 +330,17 @@ function worktreeFromNested(cwd: string): { repo: string; worktree: string } | n
     return { repo: joinPathSegments(parts.slice(0, i)), worktree };
   }
   return null;
+}
+
+/** Checkouts lent by `scripts/stage-checkout.ts` sit in the repository's own
+    Git directory, `<repo>/.git/delegatus-checkouts/<name>`, and are removed
+    when their last holder ends. The path names the repo with or without them. */
+function worktreeFromSharedCheckout(cwd: string): { repo: string; worktree: string } | null {
+  const marker = path.sep + ".git" + path.sep + CHECKOUTS_DIRECTORY + path.sep;
+  const index = cwd.indexOf(marker);
+  if (index <= 0) return null;
+  const worktree = cwd.slice(index + marker.length).split(path.sep).filter(Boolean)[0];
+  return worktree ? { repo: cwd.slice(0, index), worktree } : null;
 }
 
 function repoPathFromSlug(slug: string): string | null {
@@ -890,6 +902,7 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyL
   let worktree =
     worktreeFromPath(cwd) ??
     worktreeFromNested(cwd) ??
+    worktreeFromSharedCheckout(cwd) ??
     liveWorktree;
   if (!worktree && !hasGitMarker(cwd)) {
     /* An arbitrary-path or deleted Codex worktree whose `.git` is gone:
@@ -1037,6 +1050,7 @@ export function projectRootForCwd(cwd: string): string | undefined {
   const worktree =
     worktreeFromPath(cwd) ??
     worktreeFromNested(cwd) ??
+    worktreeFromSharedCheckout(cwd) ??
     worktreeFromGitFile(cwd) ??
     worktreeFromMemory(cwd, liveRepositoryRoot) ??
     worktreeFromCodexPath(cwd);

@@ -142,7 +142,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
         attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "scratch"),
       ]);
       const checkouts = [...new Set([...(attempt.checkouts ?? []), ...(scratch.checkouts ?? [])])];
-      return { ...attempt, ...(checkouts.length ? { checkouts } : {}),
+      return { ...attempt, missingCheckouts: scratch.missingCheckouts, ...(checkouts.length ? { checkouts } : {}),
         isCurrent: () => attempt.isCurrent() && scratch.isCurrent() };
     };
     const inUse = scratchRootUseCheck();
