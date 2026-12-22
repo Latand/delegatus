@@ -122,7 +122,7 @@ series, and a tooltip that covers a mark or an axis label.
 
 | What | Result |
 |---|---|
-| Words being read, when a diagram above them is drawn (earlier answer, same answer, at the tail) or an answer streams below, at 320, 390, 768 and 1440 px | 0 px in all 16 cases |
+| Words being read, when a diagram above them is drawn (earlier answer, same answer, at the tail) or grows, or an answer streams below, at 320, 390, 768 and 1440 px | 0 px in all 20 cases |
 | Diagram files fetched by sixty answers without a figure, a chart at the tail, a diagram far above the tail | 0 |
 | The same with a diagram on screen | 30 files, 848 KB (230 KB gzip), once |
 | Real turns, both engines and languages, four widths | the same nine figures live and reloaded, none drawn before its fence closed |
@@ -133,10 +133,10 @@ least), before this work and after it:
 
 | | Before | After |
 |---|---|---|
-| Opening, 1440 px | 262 (222) ms | 263 (231) ms |
-| Opening, 390 px | 261 (217) ms | 269 (223) ms |
-| One more line, 1440 / 390 px | 23.8 / 23.7 ms | 23.4 / 23.9 ms |
-| Memory with every row unfolded, 1440 / 390 px | 36.9 / 36.8 MB | 36.9 / 36.9 MB |
+| Opening, 1440 px | 267 (214) ms | 272 (199) ms |
+| Opening, 390 px | 263 (207) ms | 265 (213) ms |
+| One more line, 1440 / 390 px | 24.3 / 23.2 ms | 24.3 / 23.1 ms |
+| Memory with every row unfolded, 1440 / 390 px | 36.9 / 36.9 MB | 36.9 / 36.9 MB |
 
 The differences are smaller than one run's spread. With a small table in each of 500 answers, sorting adds five
 elements a table and 1.1 MB in all; opening takes 299 against 283 ms at the median and 238 against 252 ms at best.
