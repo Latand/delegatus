@@ -2,12 +2,12 @@ import { describe, expect, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
 import { bunArchives, digest, releasePackage, validatePackage, verifiedBun } from "./manifest";
-import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, intelIsTranslated, processCensus, reapEvidenceFilters, runCommand, releasedStartLimit, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
+import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, intelIsTranslated, processCensus, reapEvidenceFilters, relaunchServerSource, runCommand, releasedStartLimit, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
 
 describe("launcher platform archives", () => {
   test("keeps Darwin as the default", () => {
@@ -444,6 +444,75 @@ describe("Mac smoke released stand-in", () => {
   test("stays inside the caller's one deadline when no start ever answers", async () => {
     const fixture = released(Array.from({ length: 4 }, () => ({ exitsAt: 3, output: releasedStartLimit })));
     await expect(fixture.run()).rejects.toThrow("Timed out: released legacy root\nstart 4");
+  });
+});
+
+describe("Mac smoke slow server", () => {
+  type Monitor = { stoppedAfter: (waiting: boolean) => number; listener?: "verified" | "refused" };
+  // The real fixture server, probed by a stand-in for the app's monitor loop.
+  async function monitored({ stoppedAfter, listener = "verified" }: Monitor, action: (context: {
+    hold: () => Promise<void>; endServer: () => Promise<void>; log: () => string; probes: () => string;
+  }) => Promise<void>) {
+    const directory = mkdtempSync(join(tmpdir(), "mac-smoke-slow-"));
+    const file = (name: string) => join(directory, name);
+    writeFileSync(file("server.mjs"), relaunchServerSource({ phase: file("phase"), handshake: file("handshake"), leakedKey: file("leaked"), probes: file("probes") }));
+    writeFileSync(file("probes"), "");
+    const server = spawn(process.execPath, [file("server.mjs"), "0"], { stdio: "ignore" });
+    const until = async (label: string, check: () => boolean) => {
+      const deadline = Date.now() + 30_000;
+      while (!check()) { if (Date.now() > deadline) throw new Error(`Timed out: ${label}`); await Bun.sleep(20); }
+    };
+    let log = "", running = true, loop: Promise<void> | undefined;
+    const probes = () => readFileSync(file("probes"), "utf8");
+    try {
+      await until("fixture handshake", () => existsSync(file("handshake")) && readFileSync(file("handshake"), "utf8").endsWith("}"));
+      const { port } = JSON.parse(readFileSync(file("handshake"), "utf8"));
+      loop = (async () => {
+        for (let failures = 0; running; await Bun.sleep(20)) {
+          let result = "ready";
+          try { await fetch(`http://127.0.0.1:${port}/api/onboarding/diagnostics`, { method: "HEAD", signal: AbortSignal.timeout(1000) }); }
+          catch (error) { result = (error as Error).name === "TimeoutError" ? "waiting" : "free"; }
+          if (result === "ready") { failures = 0; continue; }
+          failures += 1;
+          log += `MONITOR ${result} URLError; LISTENER ${listener} bun (PID 7): fixture\n`;
+          if (failures >= stoppedAfter(result === "waiting")) log += "STATE stopped\n";
+        }
+      })();
+      await action({
+        hold: () => holdSlowServer({ setPhase: phase => writeFileSync(file("phase"), phase), probes, log: () => log, until }),
+        endServer: async () => {
+          server.kill("SIGTERM");
+          await until("stopped view", () => log.includes("STATE stopped"));
+        },
+        log: () => log, probes,
+      });
+    } finally {
+      running = false; await loop;
+      if (!exited(server)) { const closed = once(server, "exit"); server.kill("SIGKILL"); await closed; }
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test("a monitor that waits for its verified server passes the spell, then reports the ended server", async () => {
+    await monitored({ stoppedAfter: waiting => waiting ? 8 : 2 }, async ({ hold, endServer, log, probes }) => {
+      await hold();
+      expect(probes().split("\n").filter(line => line === "slow").length).toBeGreaterThanOrEqual(3);
+      expect(log()).not.toContain("STATE stopped");
+      await endServer();
+      expect(log()).toMatch(/MONITOR free .*\n(?:MONITOR .*\n)*STATE stopped/);
+    });
+  });
+
+  test("a monitor that stops after two unanswered probes fails the spell", async () => {
+    await monitored({ stoppedAfter: () => 2 }, async ({ hold }) => {
+      await expect(hold()).rejects.toThrow("a slow verified server was reported stopped");
+    });
+  });
+
+  test("a spell without a verified listener is no evidence", async () => {
+    await monitored({ stoppedAfter: () => 8, listener: "refused" }, async ({ hold }) => {
+      await expect(hold()).rejects.toThrow("the monitor met no unanswered probe of its verified server");
+    });
   });
 });
 

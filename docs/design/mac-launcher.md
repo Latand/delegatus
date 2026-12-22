@@ -595,6 +595,12 @@ for this surface; later cases are added to it):
   cases capture the button screen, click the actual NSButton and retain the
   finished page in English and Ukrainian; the page records any leaked key or
   cookie. The frame verdict requires the post-navigation page capture.
+  `relaunch-2.0.0-slow` then makes the reused server answer after 4 s, past the
+  probe's 2 s timeout, until the monitor sends a third probe. In both languages
+  the log must show `MONITOR waiting` with a verified listener and no
+  `STATE stopped`. The server then answers promptly again. Finally the case ends
+  it by its recorded PID and requires `STATE stopped` within 90 s, less than
+  the eight probes a slow server gets.
 - **Cases `released-1.11.0`.** The real old release is the running server. Its
   launcher stops the server and exits when the first answer takes over 15 s,
   which happens on slow Intel runners before the app opens. The driver starts

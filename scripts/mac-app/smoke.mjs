@@ -6,7 +6,7 @@ import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
-import { alive, appLogs, appSessionData, comparablePath, commandFailure, end as endOwnedProcess, exited, hasFinishedPageEvidence, hasRenderedEvidence, intelIsTranslated, legacyPageModes, processCensus, reapEvidenceFilters, runCommand, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
+import { alive, appLogs, appSessionData, comparablePath, commandFailure, end as endOwnedProcess, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, intelIsTranslated, legacyPageModes, processCensus, reapEvidenceFilters, relaunchServerSource, runCommand, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
 
 const [image, reportArg] = process.argv.slice(2);
 if (process.platform !== "darwin" || !image || !reportArg || process.env.CI !== "true") throw new Error("Usage on disposable macOS CI: node smoke.mjs DMG REPORT");
@@ -388,25 +388,18 @@ os.chmod(file,0o600)
       }
     }
   });
-  for (const version of ["2.0.0", "99.0.0"]) for (const mode of ["relaunch", "not-found", "key-refused"]) {
+  for (const version of ["2.0.0", "99.0.0"]) for (const mode of ["relaunch", "not-found", "key-refused", ...(version === "2.0.0" ? ["slow"] : [])]) {
     await regression(`relaunch-${version}-${mode}`, async () => {
       const caseHome = freshHome(`relaunch-${version}-${mode}`);
       const installation = seedInstallation({ bun: fixture.bun }, caseHome);
       const packageRoot = join(installation.cli, "../..");
-      const handshake = join(caseHome, "relaunch.json"), phase = join(caseHome, "phase"), leakedKey = join(caseHome, "key-on-page");
+      const handshake = join(caseHome, "relaunch.json"), phase = join(caseHome, "phase"), leakedKey = join(caseHome, "key-on-page"), probes = join(caseHome, "probes");
       writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "delegatus-cli", version }));
       writeFileSync(installation.cli, `import {spawn} from 'node:child_process';
 spawn(process.execPath,[${JSON.stringify(join(packageRoot, "dist/standalone/server.js"))},process.argv.at(-1)],{detached:true,stdio:'inherit'});
 process.stdin.resume();\n`);
-      writeFileSync(join(packageRoot, "dist/standalone/server.js"), `import {existsSync,writeFileSync} from 'node:fs';
-const server=Bun.serve({hostname:'127.0.0.1',port:Number(process.argv.at(-1)),fetch(request){
- const url=new URL(request.url), diagnostics=url.pathname==='/api/onboarding/diagnostics';
- const changed=existsSync(${JSON.stringify(phase)});
- if(!diagnostics && (url.searchParams.has('k') || request.headers.has('cookie') || request.headers.has('authorization'))) writeFileSync(${JSON.stringify(leakedKey)},'received');
- const status=diagnostics?(changed?${mode === "not-found" ? 404 : mode === "key-refused" ? 403 : 204}:204):200;
- return new Response(request.method==='HEAD'?null:'<html><body>Delegatus fixture</body></html>',{status,headers:status===204?{'x-delegatus-diagnostics':'1'}:{}});
-}});
-writeFileSync(${JSON.stringify(handshake)},JSON.stringify({launcher:process.ppid,server:process.pid}));\n`);
+      writeFileSync(join(packageRoot, "dist/standalone/server.js"), relaunchServerSource({ phase, handshake, leakedKey, probes,
+        reopened: mode === "not-found" ? 404 : mode === "key-refused" ? 403 : 204 }));
       mkdirSync(join(caseHome, ".config/delegatus"), { recursive: true });
       writeFileSync(join(caseHome, ".config/delegatus/token"), accessKey, { mode: 0o600 });
       let instance, pids;
@@ -423,14 +416,14 @@ writeFileSync(${JSON.stringify(handshake)},JSON.stringify({launcher:process.ppid
         writeFileSync(phase, "reopened");
         for (const language of ["en", "uk"]) {
           const label = `relaunch-${version}-${mode}-${language}`;
-          instance = launch(caseHome, ["--evidence-minimum-size", ...(mode === "relaunch" ? [] : ["--evidence-open-existing"]),
+          instance = launch(caseHome, ["--evidence-minimum-size", ...(["relaunch", "slow"].includes(mode) ? [] : ["--evidence-open-existing"]),
             "-AppleLanguages", `(${language})`, "-AppleInterfaceStyle", language === "uk" ? "Dark" : "Light"], label);
           const diagnostics = () => `${instance.diagnostics()}\n${processLog(instance)}\n${listenerSnapshot()}`;
           await until("reopened launcher reuses its surviving instance", () => {
             if (processLog(instance).includes("STATE failed")) throw new Error(diagnostics());
             return processLog(instance).includes("STATE reused");
           }, 60_000, diagnostics);
-          if (mode !== "relaunch") {
+          if (!["relaunch", "slow"].includes(mode)) {
             const state = mode === "not-found" ? "port-busy" : "access-unavailable";
             assert(processLog(instance).includes(`STATE ${state}`) && processLog(instance).includes("ACTION open-existing"), "the real action row opens the existing instance");
             assert(readdirSync(instance.frames).some(name => name.endsWith(`-${state}.png`)), "button screen retained before clicking");
@@ -438,6 +431,16 @@ writeFileSync(${JSON.stringify(handshake)},JSON.stringify({launcher:process.ppid
           await finishedPage(instance, label, diagnostics);
           assert.equal(fixtureListenerPID(installation), pids.server, "no server replacement on relaunch or version difference");
           assert(!existsSync(leakedKey), "manual page receives neither a refused key nor cookies");
+          if (mode === "slow") {
+            const running = instance;
+            await holdSlowServer({ setPhase: value => writeFileSync(phase, value), probes: () => readFileSync(probes, "utf8"), log: () => processLog(running), until, diagnostics });
+            if (language === "uk") {
+              // Its CLI is gone, so nothing restarts this recorded server. Eight
+              // probes would take two minutes; a refused port still needs two.
+              process.kill(pids.server, "SIGTERM");
+              await until("monitor reports the ended server", () => processLog(running).includes("STATE stopped"), 90_000, diagnostics);
+            }
+          }
           await end(instance); instance = undefined;
         }
       } finally {
