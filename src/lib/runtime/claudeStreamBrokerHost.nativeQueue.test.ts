@@ -355,7 +355,7 @@ test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C bounda
   const store = new FileRuntimeEventStore(path.join(directory, "events"));
   const conversationId = "combined-boundary";
   const wire: Array<Record<string, unknown>> = [], raw: Array<Record<string, unknown>> = [];
-  let requests = 0, release!: () => void;
+  let requests = 0, readFence = false, engine: ReturnType<typeof spawn> | undefined, release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const event = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
   const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -396,6 +396,7 @@ test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C bounda
         const child = spawn(command, [...args, "--setting-sources", ""], { ...options, stdio: ["pipe", "pipe", "pipe"],
           env: { ...options.env, NODE_ENV: "test", CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
             CLAUDE_CODE_OAUTH_TOKEN: "isolated-fixture-credential", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } });
+        engine = child;
         const emit = child.stdout.emit.bind(child.stdout); let tail = "";
         child.stdout.emit = ((name: string, ...values: unknown[]) => {
           if (name !== "data") return Reflect.apply(emit, child.stdout, [name, ...values]);
@@ -404,6 +405,7 @@ test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C bounda
             const line = tail.slice(0, end); tail = tail.slice(end + 1);
             if (!line) continue;
             const frame = JSON.parse(line);
+            if (frame.type === "control_response" && frame.response?.request_id === "fixture-read-fence") { readFence = true; continue; }
             if (frame.type === "result") {
               raw.push(structuredClone(frame));
               if (omit && raw.length === 2) delete frame.user_message_uuids;
@@ -432,6 +434,10 @@ test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C bounda
     journal.executeOperation(command("A")); await queue.drain(); await until(() => requests === 1);
     for (const id of ["B", "C"]) journal.executeOperation(command(id));
     await queue.drain(); await until(() => wire.filter(frame => frame.type === "user").length === 3);
+    // Written to the pipe is not yet read by the CLI, which would rightly end B in
+    // a batch of its own. It reads stdin in order, so this reply proves it has C.
+    engine!.stdin!.write(JSON.stringify({ type: "control_request", request_id: "fixture-read-fence", request: { subtype: "mcp_status" } }) + "\n");
+    await until(() => readFence);
     release(); await until(() => raw.length === 2);
     await (host as unknown as { nativeWork: Promise<void> }).nativeWork;
     await queue.drain();
