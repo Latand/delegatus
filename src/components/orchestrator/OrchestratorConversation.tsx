@@ -8,7 +8,6 @@ import type { FileEntry } from "@/lib/types";
 
 import { ConversationRoleScope } from "../brand/RoleAvatar";
 import { HintScope } from "../Hint";
-import { ProcessStatusControls } from "../TaskHeader";
 import { AgentControlStrip } from "../AgentControlStrip";
 import { LogFeed } from "../LogFeed";
 import { ConversationComposer } from "../ConversationComposer";
@@ -28,15 +27,12 @@ const noop = () => undefined;
  * conversation also has a card on the board behind the panel, and the one
  * hoisted composer must render HERE while both are on screen.
  */
-export function OrchestratorConversation({ file, projectName, hostControls = true, transcriptSlot }: {
+export function OrchestratorConversation({ file, projectName, transcriptSlot }: {
   file: FileEntry;
   projectName: string;
   /** Drawn in the transcript's place with the composer kept under it: the
       report log, where the panel is too narrow to hold it beside (#2146). */
   transcriptSlot?: ReactNode;
-  /** False where the surface's own header carries the host control (the
-      kanban seat, #1695), so it is not a second row here. */
-  hostControls?: boolean;
 }) {
   const { t } = useLocale();
   const { caps } = useAgentCapabilities(file);
@@ -71,7 +67,6 @@ export function OrchestratorConversation({ file, projectName, hostControls = tru
             </ConversationRoleScope>
           )}
         </div>
-        {hostControls ? <ProcessStatusControls file={file} hideChip /> : null}
         {/* The agent's controls sit in the composer's bottom row (2026-10-11);
             the strip is left for a seat whose composer stands down. */}
         {sendCap.state === "hidden" ? <AgentControlStrip file={file} /> : null}

@@ -171,7 +171,7 @@ export function UserMessageRow({
                     event.preventDefault();
                     openArtifactPreview(attachment.path, attachmentTarget, { grant });
                   }}
-                  className="inline-flex min-h-[var(--tl-hit)] items-center gap-1 text-caption font-semibold text-accent">
+                  className="inline-flex min-h-[var(--tl-hit)] items-center gap-1 text-caption font-semibold text-accent hover:underline">
                   <FileText className="h-3 w-3" aria-hidden />
                   {attachment.name}
                 </a>

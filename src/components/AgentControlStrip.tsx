@@ -610,8 +610,11 @@ function modeWord(t: TFunction, surface: StripSurface): string | null {
  */
 export function AgentInterruptButton({ actions, working }: { actions: AgentControlActions; working: boolean }) {
   const { t } = useLocale();
+  const phone = useIsMobile();
   const cap = actions.caps.controls.stop;
-  if (!visible(cap) || !working) return null;
+  /* The phone's Stop follows its bar: a working turn can be stopped there also
+     before the host that runs it is resolved, through this same route. */
+  if (!working || (!phone && !visible(cap))) return null;
   const disabled = cap.state === "disabled";
   const explain = disabled ? t(cap.reason) : cap.state === "enabled" && cap.note ? t(cap.note) : "";
   return (
@@ -623,9 +626,10 @@ export function AgentInterruptButton({ actions, working }: { actions: AgentContr
         aria-disabled={disabled || undefined}
         disabled={disabled || actions.stopBusy}
         onClick={actions.stop}
-        className="press-scale inline-flex shrink-0 items-center justify-center rounded-control border border-border bg-card p-2 text-secondary hover:border-danger/45 hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
+        className="fld-stop"
       >
-        {actions.stopBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Square className="h-4 w-4" fill="currentColor" aria-hidden />}
+        {actions.stopBusy ? <Loader2 className="animate-spin" aria-hidden /> : <Square fill="currentColor" aria-hidden />}
+        {phone ? null : <span>{t("composer.stop")}</span>}
       </button>
     </Hint>
   );
@@ -634,18 +638,19 @@ export function AgentInterruptButton({ actions, working }: { actions: AgentContr
 /**
  * «⋯ More actions» at the end of the composer's bottom row: Interrupt the
  * turn, Compact, Re-check and the terminal command, each a labelled row
- * (operator, 2026-10-11, answer 4a). The mode the strip's chip named rides in
+ * (operator, 2026-10-11, answer 4a), and then the other ways to send. The mode the strip's chip named rides in
  * the menu's heading, where it still says where a message goes.
  */
-export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
+export function AgentMoreMenu({ actions, delivery = [] }: {
+  /** Absent where the agent's own actions have another place (the phone's ⋯). */
+  actions: AgentControlActions | null;
+  /** The other ways to send the draft, after the agent's own actions. */
+  delivery?: readonly SendMenuAction[];
+}) {
   const { t } = useLocale();
-  const anchor = useRef<HTMLButtonElement>(null);
-  /* Where the menu opens and the document it opens in, read once on the
-     click: a docked or floating composer can live in another window. */
-  const [position, setPosition] = useState<{ bottom: number; right: number; owner: Document } | null>(null);
-  const { controls, surface } = actions.caps;
-  const mode = modeWord(t, surface);
-  const items: SendMenuAction[] = [
+  const mode = actions ? modeWord(t, actions.caps.surface) : null;
+  const controls = actions?.caps.controls;
+  const items: SendMenuAction[] = !actions || !controls || actions.empty ? [] : [
     ...(visible(controls.stop) ? [{
       id: "interrupt",
       icon: Square,
@@ -672,6 +677,22 @@ export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
       onSelect: actions.terminal,
     }] : []),
   ];
+  return (
+    <FieldMenu
+      label={items.length ? (mode ? `${t("strip.moreActions")} · ${mode}` : t("strip.moreActions")) : t("composer.sendMenuTitle")}
+      busy={Boolean(actions?.compactBusy || actions?.recheckBusy)}
+      actions={[...items, ...delivery.map((action) => (items.length ? { ...action, group: t("composer.sendMenuTitle") } : action))]}
+    />
+  );
+}
+
+/** «⋯» in the field's row of tools and the menu it opens. */
+function FieldMenu({ label, actions, busy = false }: { label: string; actions: SendMenuAction[]; busy?: boolean }) {
+  const { t } = useLocale();
+  const anchor = useRef<HTMLButtonElement>(null);
+  /* Where the menu opens and the document it opens in, read once on the
+     click: a docked or floating composer can live in another window. */
+  const [position, setPosition] = useState<{ bottom: number; right: number; owner: Document } | null>(null);
   const toggle = () => {
     const rect = anchor.current?.getBoundingClientRect();
     const view = anchor.current?.ownerDocument.defaultView;
@@ -682,6 +703,7 @@ export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
       owner: view.document,
     });
   };
+  if (!actions.length) return null;
   return (
     <>
       <Hint label={t("strip.moreActions")} align="right">
@@ -694,15 +716,15 @@ export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
           aria-expanded={position !== null}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={toggle}
-          className="composer-ghost inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-muted hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          className="fld-icon"
         >
-          {actions.compactBusy || actions.recheckBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <MoreHorizontal className="h-4 w-4" aria-hidden />}
+          {busy ? <Loader2 className="animate-spin" aria-hidden /> : <MoreHorizontal aria-hidden />}
         </button>
       </Hint>
       {position ? (
         <ComposerMenu
-          label={mode ? `${t("strip.moreActions")} · ${mode}` : t("strip.moreActions")}
-          actions={items}
+          label={label}
+          actions={actions}
           onClose={() => setPosition(null)}
           position={position}
           owner={position.owner}

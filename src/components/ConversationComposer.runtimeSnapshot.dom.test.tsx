@@ -331,7 +331,8 @@ test("dead structured image input stays removable and is offered, not withheld",
   expect(host.textContent).toContain(translate("en", "composer.payloadStorageUnavailable"));
   expect(host.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]')).toHaveLength(2);
 
-  const remove = host.querySelector(`[aria-label="${translate("en", "img.removeAria", { n: 1 })}"]`) as HTMLButtonElement;
+  await settle(() => host.querySelector<HTMLButtonElement>('[data-testid="attachment-tile"]')!.click());
+  const remove = document.querySelector("[data-viewer-remove]") as HTMLButtonElement;
   expect(remove).toBeTruthy();
   await settle(() => remove.click());
   expect(host.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]')).toHaveLength(1);

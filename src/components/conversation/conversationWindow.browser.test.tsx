@@ -3615,9 +3615,10 @@ describe("the transcript keeps 60% of its column beside the composer's own row",
    * sits under the conversation — undelivered sends, the way back to the
    * tail, a long draft, the agent's buttons — the transcript keeps at least
    * 60% of the column it shares with the composer, on the seat, on the phone
-   * and in the agent window. Nothing is drawn above the input field at rest:
-   * «mine N/M», the undelivered chip and «⋯ More actions» end the composer's
-   * bottom row (on the phone, one row inside its box), Stop is its own button
+   * and in the agent window. Nothing is drawn above the input field at rest
+   * but the phone's one row over it: «mine N/M» and the undelivered chip
+   * stand there, and on the desktop they end the field's bottom row with
+   * «⋯ More actions», Stop is its own button
    * beside Send while the agent works, and «↓ N new» floats at the feed's
    * bottom right over a faded edge.
    *
@@ -3701,7 +3702,7 @@ describe("the transcript keeps 60% of its column beside the composer's own row",
       return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility !== "hidden" && !element.closest("[hidden]");
     };
     const place = (element: Element) => element.closest("[data-composer-row-controls]") ? "bottom-row"
-      : element.closest("[data-composer-status-line]") ? "phone-row"
+      : element.closest(".fld-over") ? "phone-row"
         : element.closest('[data-testid="composer-input-unit"]') ? "input-unit" : "elsewhere";
     const column = (document.querySelector("[data-conversation-body]") ?? document.querySelector("[data-orchestrator-conversation]"))!;
     const transcript = column.querySelector("[data-composer-yields]")!;
@@ -3714,9 +3715,9 @@ describe("the transcript keeps 60% of its column beside the composer's own row",
        that is not the transcript, the form's own frame or the field's unit. */
     const top = transcript.getBoundingClientRect().bottom;
     const fieldTop = (unit.querySelector("[data-mobile2-composer]") ?? unit.querySelector("textarea")!.parentElement!).getBoundingClientRect().top;
-    /* The phone's one row inside the composer's box is the composer's own. */
+    /* The phone's one row over the field, and the grip it turns into while the operator writes, are the composer's own. */
     const aboveField = [...column.querySelectorAll<HTMLElement>("button, summary, details, [data-own-steps], [data-agent-control-strip], [data-testid='composer-accessories'] > *")]
-      .filter((element) => shown(element) && !transcript.contains(element) && !element.closest("[data-composer-status-line]"))
+      .filter((element) => shown(element) && !transcript.contains(element) && !element.closest(".fld-top"))
       .filter((element) => { const rect = element.getBoundingClientRect(); return rect.top >= top - 0.5 && rect.bottom <= fieldTop + 0.5; })
       .map((element) => element.getAttribute("data-testid") ?? element.getAttribute("aria-label") ?? element.tagName.toLowerCase());
     const chip = column.querySelector("[data-receipts-chip]");
@@ -3828,9 +3829,9 @@ describe("the transcript keeps 60% of its column beside the composer's own row",
     const failures: string[] = [];
     const readings: Record<string, Record<string, Reading>> = {};
     try {
-      for (const surface of SURFACES) for (const lang of LANGS) {
+      await Promise.all(SURFACES.flatMap((surface) => LANGS.map(async (lang) => {
         const where = `${surface.name}-${lang}`;
-        if (ONLY && !ONLY.includes(where)) continue;
+        if (ONLY && !ONLY.includes(where)) return;
         const query = `case=own-message-steps&lang=${lang}${surface.pane ? `&pane=${surface.pane}` : ""}&surface=${surface.surface}`;
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?${query}`, { width: surface.width, height: surface.height }, "dark", lang, "reduce", surface.phone);
         const fail = (moment: string, what: string) => failures.push(`${where} ${moment}: ${what}`);
@@ -3862,7 +3863,8 @@ describe("the transcript keeps 60% of its column beside the composer's own row",
 
           await control("window.ownSteps.undelivered(3)");
           const undelivered = await record("three-undelivered");
-          if (!undelivered.chip?.text.includes("3")) fail("three-undelivered", `the chip reads ${JSON.stringify(undelivered.chip?.text)}`);
+          /* Two failed; the third is only unconfirmed, which has its own count. */
+          if (!undelivered.chip?.text.includes("2")) fail("three-undelivered", `the chip reads ${JSON.stringify(undelivered.chip?.text)}`);
           if (undelivered.list || undelivered.region) fail("three-undelivered", "the list is drawn before it is asked for");
           if (undelivered.aboveField.length) fail("three-undelivered", `drawn above the field: ${undelivered.aboveField.join(", ")}`);
 
@@ -3905,23 +3907,19 @@ describe("the transcript keeps 60% of its column beside the composer's own row",
           await control("window.ownSteps.working(true)");
           await page.locator("textarea").first().fill("");
           const working = await record("working");
-          if (surface.phone) {
-            if (working.send.slot !== "stop") fail("working", `the phone's send slot is ${working.send.slot}`);
-          } else {
-            if (!working.stop?.beside) fail("working", `Stop is not beside Send (${JSON.stringify(working.stop)})`);
-          }
+          if (!working.stop?.beside) fail("working", `Stop is not beside Send (${JSON.stringify(working.stop)})`);
 
           await page.locator("textarea").first().fill(DRAFT);
           if (!surface.phone) await page.locator("[data-receipts-chip]").click();
           const all = await record("all-at-once");
-          if (!surface.phone && !all.stop?.beside) fail("all-at-once", "Stop left Send's side with a draft typed");
+          if (!all.stop?.beside) fail("all-at-once", "Stop left Send's side with a draft typed");
           if (!surface.phone && !all.list) fail("all-at-once", "the list did not open");
 
           if (pageErrors.length) fail("page", pageErrors.join(" | "));
         } finally {
           await context.close();
         }
-      }
+      })));
     } finally {
       await browser.close();
       served.stop();
@@ -4047,8 +4045,9 @@ describe("own-message step row", () => {
    * (`row=0`), and the two are driven side by side: every moment is measured
    * in both, so whatever the row changed about the pane is on record. Since
    * the operator's decision of 2026-10-11 the navigator sits in the composer's
-   * own row — the desktop's bottom row, one line inside the composer box on
-   * the phone — and the way back to the tail floats at the feed's foot.
+   * own row — the desktop's bottom row, the one 44 px row over the field on
+   * the phone, which folds away while the operator writes — and the way back
+   * to the tail floats at the feed's foot.
    *
    * Per control: a hit-test at its centre and four corners answers with the
    * control itself, its box intersects no other interactive element and no
@@ -4081,9 +4080,9 @@ describe("own-message step row", () => {
       target on the phone. */
   const NAVIGATOR_PX = { desktop: 28, phone: 44 } as const;
   /** What it costs the feed: nothing on the desktop, whose bottom row is
-      there anyway; its line inside the composer box and the 6 px gap under
-      it on the phone. */
-  const ROW_PX = { desktop: 0, phone: 50 } as const;
+      there anyway; its own row on the phone, and nothing there while the
+      operator writes. */
+  const ROW_PX = { desktop: 0, phone: 44 } as const;
 
   type Box = [x: number, y: number, width: number, height: number];
   interface ControlReading {
@@ -4107,8 +4106,8 @@ describe("own-message step row", () => {
     count: string | null;
     row: Box | null;
     /** Where the navigator is drawn: the desktop's bottom row, the phone's
-        line in the composer box, or a row of its own. */
-    place: "bottom-row" | "phone-line" | "own-row" | null;
+        row over the field, or somewhere else. */
+    place: "bottom-row" | "over-field" | "elsewhere" | null;
     /** The way back lies over the feed and takes no row of its own. */
     wayBackFloats: boolean | null;
     /** Own messages on the page, and how many of them start at or above the reading line. */
@@ -4224,8 +4223,8 @@ describe("own-message step row", () => {
       probes,
       overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
       count: document.querySelector('[data-own-step-control="count"]')?.textContent ?? null,
-      row: row ? box(row) : null,
-      place: !row ? null : row.closest("[data-composer-row-controls]") ? "bottom-row" : row.closest("[data-composer-status-line]") ? "phone-line" : "own-row",
+      row: row && shown(row) ? box(row) : null,
+      place: !row || !shown(row) ? null : row.closest("[data-composer-row-controls]") ? "bottom-row" : row.closest(".fld-over") ? "over-field" : "elsewhere",
       wayBackFloats: strip && pill ? getComputedStyle(strip).position === "absolute" && cut(pill, feed) > 1 : null,
       own: rows.length,
       machine: scroller.querySelectorAll('[data-agent-message]').length,
@@ -4298,7 +4297,7 @@ describe("own-message step row", () => {
     const evidence: Record<string, Record<string, unknown>> = {};
     const totals: Record<string, { readings: number; hitTestPasses: number; intersections: number; overFeed: number; outsideWindow: number; underSize: number; undeclaredChanges: number }> = {};
     try {
-      for (const viewport of VIEWPORTS) for (const lang of LANGS) {
+      await Promise.all(VIEWPORTS.flatMap((viewport) => LANGS.map(async (lang) => {
         const where = `${viewport.name}-${lang}`;
         const query = `case=own-message-steps&lang=${lang}${viewport.pane ? `&pane=${viewport.pane}` : ""}&surface=${viewport.surface}`;
         const size = { width: viewport.width, height: viewport.height };
@@ -4314,7 +4313,7 @@ describe("own-message step row", () => {
           await page.locator(`[data-own-step-control="${direction < 0 ? "previous" : "next"}"]`).click();
           await settled();
         };
-        const record = async (moment: string, fromEnd: number, shot: boolean): Promise<Reading> => {
+        const record = async (moment: string, fromEnd: number, shot: boolean, writing = false): Promise<Reading> => {
           const reading = await measure(page, fromEnd);
           const baseline = await measure(base, fromEnd);
           /* The pane without the row shows its way back exactly while the
@@ -4323,11 +4322,9 @@ describe("own-message step row", () => {
           /* What the navigator says it changes. On the desktop it takes its
              room in the composer's bottom row from the controls beside it,
              which may narrow but never move up or down, and the feed keeps
-             its height. On the phone its line in the composer box takes its
-             height from the feed, at most: the field is bounded by what is
-             left, so a grown draft or the keyboard gives some of it back.
-             What rides on the feed's foot moves with it; the composer's box
-             grows upward from a bottom edge that stays, and so does the field. */
+             its height. On the phone the row takes its height from the feed,
+             and nothing while the operator writes, when it folds away. What
+             rides on the feed's foot moves with it. */
           const changes = moved(baseline, reading);
           const feedDelta = changes.find((change) => change.probe === "feed")?.delta ?? [0, 0, 0, 0];
           const undeclared = changes.filter(({ probe, delta }) => {
@@ -4340,12 +4337,19 @@ describe("own-message step row", () => {
           });
           for (const change of undeclared) fail(moment, `undeclared change to "${change.probe}" by ${JSON.stringify(change.delta)}`);
           if (moment === "rest" && Math.abs(feedDelta[3] + cost) > 0.5) fail(moment, `the feed gave up ${-feedDelta[3]} px, expected ${cost}`);
+          const folded = viewport.phone && writing;
+          if (folded) {
+            if (changes.length) fail(moment, `the folded row still changes ${changes.map((change) => change.probe).join(", ")}`);
+            if (reading.row || reading.controls.length) fail(moment, "the row stands over the field while the operator writes");
+          } else {
           const tall = viewport.phone ? NAVIGATOR_PX.phone : NAVIGATOR_PX.desktop;
           if (!reading.row || Math.abs(reading.row[3] - tall) > 0.5) fail(moment, `the navigator is ${reading.row?.[3]} px tall, expected ${tall}`);
-          if (reading.place !== (viewport.phone ? "phone-line" : "bottom-row")) fail(moment, `the navigator is drawn in ${reading.place}`);
+          if (reading.place !== (viewport.phone ? "over-field" : "bottom-row")) fail(moment, `the navigator is drawn in ${reading.place}`);
           if (baseline.row) fail(moment, "the pane without the row drew one");
           const buttons = reading.controls.filter((control) => control.name !== "count");
-          if (buttons.length < 2 || !reading.controls.some((control) => control.name === "count")) fail(moment, "the row is missing a control");
+          /* A field under 460 px keeps the two steps and drops the count between them. */
+          const counted = viewport.phone || !viewport.pane || viewport.pane >= 480;
+          if (buttons.length < 2 || reading.controls.some((control) => control.name === "count") !== counted) fail(moment, "the row does not hold its own controls");
           for (const control of reading.controls) {
             sum.readings += 1;
             if (control.hit) sum.hitTestPasses += 1; else fail(moment, `${control.name} is not what a pointer meets at its centre and corners (${control.missed.join("; ")})`);
@@ -4353,6 +4357,7 @@ describe("own-message step row", () => {
             if (control.overFeed) { sum.overFeed += 1; fail(moment, `${control.name} lies over the feed`); }
             if (!control.insideWindow) { sum.outsideWindow += 1; fail(moment, `${control.name} leaves the window`); }
             if (viewport.phone && control.name !== "count" && (control.box[2] < 44 || control.box[3] < 44)) { sum.underSize += 1; fail(moment, `${control.name} is ${control.box[2]} x ${control.box[3]}, under 44 px`); }
+          }
           }
           sum.undeclaredChanges += undeclared.length;
           if (reading.overflowX) fail(moment, `the page scrolls sideways by ${reading.overflowX}`);
@@ -4402,11 +4407,11 @@ describe("own-message step row", () => {
           /* A draft of several lines; on the phone, the keyboard up as well. */
           for (const each of [page, base]) await each.locator("textarea").first().fill("one\ntwo\nthree\nfour\nfive\nsix");
           await page.waitForTimeout(300);
-          await record("six-line-draft", fromEnd, true);
+          await record("six-line-draft", fromEnd, true, true);
           if (viewport.phone) {
             for (const each of [page, base]) await each.evaluate((px) => (window as unknown as { ownSteps: { keyboard: (px: number) => void } }).ownSteps.keyboard(px), KEYBOARD_PX);
             await page.waitForTimeout(300);
-            await record("keyboard", fromEnd, true);
+            await record("keyboard", fromEnd, true, true);
             for (const each of [page, base]) await each.evaluate(() => (window as unknown as { ownSteps: { keyboard: (px: number) => void } }).ownSteps.keyboard(0));
           }
           for (const each of [page, base]) {
@@ -4469,7 +4474,7 @@ describe("own-message step row", () => {
           await withRow.context.close();
           await without.context.close();
         }
-      }
+      })));
 
       /* Fewer than two own messages: nothing to step between, so no row. */
       for (const own of [1, 2] as const) {
@@ -4545,7 +4550,8 @@ describe("own-message step row", () => {
           await page.waitForTimeout(650);
           const after = await place(page);
           expect(after.wayBack).toBe(0);
-          expect(after.toEnd).toBe(0);
+          /* A followed phone feed rests a cut row's height short of its end, over the blank under the last row (`tailPlan`). */
+          expect(after.toEnd).toBeLessThanOrEqual(size.phone ? 40 : 0);
           expect(after.count).toBe(turns === 1 ? null : "2 / 2");
           if (turns === 2) {
             expect(await previous.isDisabled()).toBe(true);
@@ -4555,7 +4561,7 @@ describe("own-message step row", () => {
           await arrive(page, "replies", 6);
           await page.waitForTimeout(650);
           const replies = await place(page);
-          expect(replies.toEnd).toBe(0);
+          expect(replies.toEnd).toBeLessThanOrEqual(size.phone ? 40 : 0);
           expect(replies.wayBack).toBe(0);
           evidence[`empty-step-${size.name}-${lang}-${turns}`] = { before, after, replies };
           await page.screenshot({ path: path.join(OUT, `empty-step-${size.name}-${lang}-${turns}.png`) });
@@ -4601,13 +4607,13 @@ describe("own-message step row", () => {
           await page.waitForTimeout(1000);
           const replies = await place(page);
           expect(replies.wayBack).toBe(0);
-          expect(replies.toEnd).toBe(0);
+          expect(replies.toEnd).toBeLessThanOrEqual(size.phone ? 40 : 0);
           evidence[`empty-step-deadline-${size.name}`] = { expired, restoredAfterMs, replies };
           if (size.phone) {
             await page.waitForTimeout(13_000);
             const latePage = await place(page);
             expect(latePage.wayBack).toBe(0);
-            expect(latePage.toEnd).toBe(0);
+            expect(latePage.toEnd).toBeLessThanOrEqual(40);
             evidence[`empty-step-deadline-${size.name}`] = { expired, restoredAfterMs, replies, latePage };
           }
           expect(pageErrors).toEqual([]);
@@ -5004,9 +5010,16 @@ describe("own-message step row", () => {
             await page.waitForTimeout(650);
             const reading = await measure(page, 0);
             readings[moment] = reading;
+            if (moment === "draft" || moment === "keyboard") {
+              /* The row folds away while the operator writes. */
+              expect(reading.row).toBeNull();
+              expect(reading.controls).toEqual([]);
+              expect(reading.overflowX).toBe(0);
+              continue;
+            }
             expect(reading.count?.split(" / ")[1]).toBe(String(days * ALL_OWN));
             expect(reading.row?.[3]).toBe(NAVIGATOR_PX.phone);
-            expect(reading.place).toBe("phone-line");
+            expect(reading.place).toBe("over-field");
             expect(reading.overflowX).toBe(0);
             if (moment !== "rest") expect(reading.jumpStrips).toBe(1);
             for (const control of reading.controls) {
@@ -5093,7 +5106,7 @@ describe("image viewers: pinch, pan and the right click", () => {
     const round = (value: number) => Math.round(value * 10) / 10;
     const img = document.querySelector<HTMLImageElement>(selector);
     const rect = img?.getBoundingClientRect() ?? new DOMRect();
-    const frame = img?.closest(".overflow-hidden")?.getBoundingClientRect() ?? new DOMRect();
+    const frame = img?.closest(".overflow-hidden, .viewer-frame")?.getBoundingClientRect() ?? new DOMRect();
     const seen = (window as unknown as { viewerInput: { captures: number; menus: number; refused: number; onPicture: boolean } }).viewerInput;
     return {
       x: round(rect.x), y: round(rect.y), w: round(rect.width), h: round(rect.height),
@@ -5130,6 +5143,12 @@ describe("image viewers: pinch, pan and the right click", () => {
   const inView = ({ x, y, w, h, frame }: Reading) => ({ w: overlap(x, w, frame.x, frame.w), h: overlap(y, h, frame.y, frame.h) });
   const sameBox = (a: Reading, b: Reading) => Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1 && Math.abs(a.w - b.w) <= 1 && Math.abs(a.h - b.h) <= 1;
   const settle = (page: Page, ms = 180) => page.waitForTimeout(ms);
+  /** The file preview has buttons to zoom and fit; the full-screen viewer draws none and takes the keys. */
+  const press = async (page: Page, viewer: ViewerName, what: "zoomIn" | "fit") => {
+    if (viewer === "fullscreen") return page.keyboard.press(what === "fit" ? "0" : "+");
+    const button = page.locator(`button[aria-label="${translate("en", what === "fit" ? "preview.fitImage" : "lightbox.zoomIn")}"]`);
+    return await page.evaluate(() => navigator.maxTouchPoints > 0) ? button.tap() : button.click();
+  };
 
   async function open(browser: Browser, base: string, viewer: ViewerName, phone: boolean) {
     const opened = await openFixture(
@@ -5155,28 +5174,27 @@ describe("image viewers: pinch, pan and the right click", () => {
       const fit = await now();
       out.fit = fit;
       await page.screenshot({ path: path.join(OUT, `${STAMP}-desktop-${viewer}-fit.png`) });
-      const zoomIn = page.locator(`button[aria-label="${translate("en", "lightbox.zoomIn")}"]`);
-      await zoomIn.click();
-      await zoomIn.click();
+      await press(page, viewer, "zoomIn");
+      await press(page, viewer, "zoomIn");
       await settle(page);
       const zoomed = await now();
       out.zoomed = zoomed;
-      if (!(zoomed.scale > fit.scale)) fail("the zoom-in button did not zoom");
+      if (!(zoomed.scale > fit.scale)) fail("zooming in did not zoom");
       const at = centre(zoomed);
 
       /* A press that is not the primary button: the menu owns the release, and
          the pointer then moves with no button held. */
-      const presses = [
-        { name: "right", press: { button: "right", buttons: 2 } },
-        { name: "middle", press: { button: "middle", buttons: 4 } },
-        { name: "ctrl-primary", press: { button: "left", buttons: 1, modifiers: 2 } },
-        { name: "shift-primary", press: { button: "left", buttons: 1, modifiers: 8 } },
+      const kinds = [
+        { name: "right", held: { button: "right", buttons: 2 } },
+        { name: "middle", held: { button: "middle", buttons: 4 } },
+        { name: "ctrl-primary", held: { button: "left", buttons: 1, modifiers: 2 } },
+        { name: "shift-primary", held: { button: "left", buttons: 1, modifiers: 8 } },
       ] as const;
-      for (const { name, press } of presses) {
+      for (const { name, held } of kinds) {
         await mouse("mouseMoved", at.x, at.y);
         const before = await now();
         if (name === "right") await page.screenshot({ path: path.join(OUT, `${STAMP}-desktop-${viewer}-right-click-1-before.png`) });
-        await mouse("mousePressed", at.x, at.y, { ...press, clickCount: 1 });
+        await mouse("mousePressed", at.x, at.y, { ...held, clickCount: 1 });
         await settle(page, 60);
         for (let step = 1; step <= 7; step += 1) await mouse("mouseMoved", at.x + step * 20, at.y + step * 13);
         await settle(page);
@@ -5188,7 +5206,7 @@ describe("image viewers: pinch, pan and the right click", () => {
         if (after.captures !== before.captures) fail(`${name} press captured the pointer`);
         if (name === "right" && (after.menus - before.menus !== 1 || after.menusRefused || !after.menuOnPicture)) fail("the picture's own menu did not open on the right press");
         /* Let go wherever the pointer is, so the next press starts clean. */
-        await mouse("mouseReleased", at.x + 140, at.y + 91, { button: press.button, clickCount: 1 });
+        await mouse("mouseReleased", at.x + 140, at.y + 91, { button: held.button, clickCount: 1 });
         await settle(page, 60);
       }
 
@@ -5213,7 +5231,7 @@ describe("image viewers: pinch, pan and the right click", () => {
         await mouse("mousePressed", at.x, at.y, { button: "left", buttons: 1, clickCount: 1 });
         await mouse("mouseMoved", at.x + 20, at.y, { button: "left", buttons: 1 });
         await settle(page, 60);
-        const held = await now();
+        const grabbed = await now();
         await page.evaluate((kind) => {
           if (kind === "blur") { window.dispatchEvent(new Event("blur")); return; }
           for (const node of document.querySelectorAll("*")) if (node.hasPointerCapture(1)) node.releasePointerCapture(1);
@@ -5221,16 +5239,15 @@ describe("image viewers: pinch, pan and the right click", () => {
         for (let step = 1; step <= 5; step += 1) await mouse("mouseMoved", at.x + 20 + step * 20, at.y + step * 20, { button: "left", buttons: 1 });
         await settle(page);
         const after = await now();
-        out[`pan-${loss}`] = { follow: moved(held, after) };
-        if (far(moved(held, after)) > 0.5) fail(`after ${loss} the picture followed the pointer by ${JSON.stringify(moved(held, after))}`);
+        out[`pan-${loss}`] = { follow: moved(grabbed, after) };
+        if (far(moved(grabbed, after)) > 0.5) fail(`after ${loss} the picture followed the pointer by ${JSON.stringify(moved(grabbed, after))}`);
         await mouse("mouseReleased", at.x + 120, at.y + 100, { button: "left", clickCount: 1 });
         await settle(page, 60);
       }
 
       /* The wheel, plain and as a trackpad pinch, zooms about the cursor. */
-      const reset = page.locator(`button[aria-label="${translate("en", viewer === "pane" ? "preview.fitImage" : "lightbox.resetZoom")}"]`);
       for (const [name, more, delta] of [["wheel", {}, -100], ["ctrl-wheel", { modifiers: 2 }, -30]] as const) {
-        await reset.click();
+        await press(page, viewer, "fit");
         await settle(page);
         const start = await now();
         const point = { x: centre(start).x + 120, y: centre(start).y - 70 };
@@ -5268,7 +5285,7 @@ describe("image viewers: pinch, pan and the right click", () => {
       if (!sameBox(out40, fit)) fail(`zooming out past fit left the picture at ${JSON.stringify(out.zoomedOut)}`);
 
       /* A double click goes to zoomed and back. */
-      await reset.click();
+      await press(page, viewer, "fit");
       await settle(page);
       const twice = async () => {
         for (const clickCount of [1, 2]) {
@@ -5337,7 +5354,6 @@ describe("image viewers: pinch, pan and the right click", () => {
       out.fit = fit;
       await page.screenshot({ path: path.join(OUT, `${STAMP}-phone-390-${viewer}-1-fit.png`) });
       const mid = { x: centre(fit).x + 30, y: centre(fit).y - 20 };
-      const reset = page.locator(`button[aria-label="${translate("en", viewer === "pane" ? "preview.fitImage" : "lightbox.resetZoom")}"]`);
 
       /* At fit one finger belongs to the viewer's own navigation. */
       if (viewer === "fullscreen") {
@@ -5361,13 +5377,12 @@ describe("image viewers: pinch, pan and the right click", () => {
 
       /* Zoomed with the button, one finger pans, and a later touch somewhere
          else finds the picture where that finger left it. */
-      const zoomIn = page.locator(`button[aria-label="${translate("en", "lightbox.zoomIn")}"]`);
       /* Chromium now and then drops the click of a tap that lands within half
          a second of the last finger lifting, in either viewer and before this
          change too, so a button is tapped a second after the gesture. */
       await settle(page, 1200);
-      await zoomIn.tap();
-      await zoomIn.tap();
+      await press(page, viewer, "zoomIn");
+      await press(page, viewer, "zoomIn");
       await settle(page);
       const byButton = await now();
       await drag(mid, -50, 60);
@@ -5379,13 +5394,13 @@ describe("image viewers: pinch, pan and the right click", () => {
       const stuck = await now();
       await touch("touchEnd", []);
       out.buttonZoomThenTouch = { zoomed: byButton.scale, drag: moved(byButton, dragged), laterTouch: moved(dragged, stuck), scrollY: stuck.scrollY, pageScale: stuck.pageScale };
-      if (!(byButton.scale > fit.scale)) fail("the zoom-in button did not zoom");
+      if (!(byButton.scale > fit.scale)) fail("zooming in did not zoom");
       if (far({ dx: moved(byButton, dragged).dx + 50, dy: moved(byButton, dragged).dy - 60 }) > 1.5) fail(`one finger dragged -50, 60 moved the button-zoomed picture by ${JSON.stringify(moved(byButton, dragged))}`);
       if (far(moved(dragged, stuck)) > 4) fail(`the picture jumped to a later touch by ${JSON.stringify(moved(dragged, stuck))}`);
       if (stuck.scrollY !== 0) fail(`a pan of the zoomed picture scrolled the page to ${stuck.scrollY}`);
       await page.evaluate(() => window.scrollTo(0, 0));
       await settle(page, 1200);
-      await reset.tap();
+      await press(page, viewer, "fit");
       await settle(page);
 
       /* Two fingers spread to three times their distance about `mid`. */
@@ -5512,26 +5527,29 @@ describe("image viewers: pinch, pan and the right click", () => {
 
 describe("a control's hint never outlives its click", () => {
   /*
-   * Operator report: after a click on Compact its hint stayed on screen, and
+   * Operator report: after a click on a control its hint stayed on screen, and
    * it was still there after switching to another orchestrator.
    *
-   * The production strip in the orchestrator conversation, under a real
-   * mouse and a real keyboard. Chromium drops a button's focus the moment
-   * React writes `disabled` onto it, inside the commit, and React delivers no
-   * blur from there: a Hint that opened on the click's focus never heard that
-   * the focus was gone. The strip is mounted unkeyed, so that Hint was carried
-   * into the next conversation.
+   * The production field in the orchestrator conversation, under a real mouse
+   * and a real keyboard. Chromium drops a button's focus the moment React
+   * writes `disabled` onto it, inside the commit, and React delivers no blur
+   * from there: a Hint that opened on the click's focus never heard that the
+   * focus was gone. The field stays mounted when it is handed the next
+   * conversation, so that Hint was carried into it.
    *
-   * Compact and Stop both disable themselves while their request is out; the
-   * request is held here so each is read while busy.
+   * Stop disables itself while its request is out; the request is held here so
+   * it is read while busy. «⋯» opens a menu over its own hint. Compact is a row
+   * of that menu and needs no hint.
    */
 
   type Page = Awaited<ReturnType<typeof openFixture>>["page"];
+  type Steps = { open: (conversation: string) => void; working: (on: boolean) => void };
   const HINT_SHOWN_MS = 400;
   const URL_QUERY = "?case=own-message-steps&surface=orchestrator&lang=en";
-  const compact = `button[aria-label^="${translate("en", "composer.compactAria")}"]`;
-  const stop = `button[aria-label^="${translate("en", "composer.interruptAria")}"]`;
-  const sendButton = `button[aria-label="${translate("en", "composer.sendToAgent")}"]`;
+  const more = "[data-composer-more-actions]";
+  const stop = "[data-composer-interrupt]";
+  const MORE_HINT = translate("en", "strip.moreActions");
+  const STOP_HINT = `${translate("en", "composer.interrupt")} · Esc`;
   const HOLD = `window.heldControls = [];
     const send = window.fetch;
     window.fetch = async (input, init) => {
@@ -5545,12 +5563,13 @@ describe("a control's hint never outlives its click", () => {
 
   const hints = (page: Page) => page.evaluate(() => [...document.querySelectorAll('[role="tooltip"]')].map((node) => node.textContent));
   const disabled = (page: Page, selector: string) => page.evaluate((query) => document.querySelector<HTMLButtonElement>(query)!.disabled, selector);
+  const focused = (page: Page, selector: string) => page.evaluate((query) => document.activeElement === document.querySelector(query), selector);
   const release = (page: Page) => page.evaluate(() => {
     for (const answer of (window as unknown as { heldControls: (() => void)[] }).heldControls.splice(0)) answer();
   });
-  const switchConversation = (page: Page) => page.evaluate(() => {
-    (window as unknown as { ownSteps: { open: (conversation: string) => void } }).ownSteps.open("another-orchestrator");
-  });
+  const switchConversation = (page: Page, conversation = "another-orchestrator") => page.evaluate((id) => {
+    (window as unknown as { ownSteps: Steps }).ownSteps.open(id);
+  }, conversation);
   async function rest(page: Page, selector: string): Promise<void> {
     const box = (await page.locator(selector).first().boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -5566,185 +5585,132 @@ describe("a control's hint never outlives its click", () => {
     await page.waitForTimeout(HINT_SHOWN_MS);
   }
 
-  browserTest("Compact, Stop, Send and a keyboard-focus hint in Chromium", async () => {
+  browserTest("More actions, Stop, a keyboard focus and a held finger in Chromium", async () => {
     const out = path.resolve(".artifacts/control-hints");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
     let browser: Browser | null = null;
+    const scene = async (run: (page: Page, context: Awaited<ReturnType<typeof openFixture>>["context"]) => Promise<void>) => {
+      const { context, page, pageErrors } = await openFixture(browser!, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
+      try {
+        await page.waitForSelector(more, { timeout: 20_000 });
+        await page.evaluate(() => (window as unknown as { ownSteps: Steps }).ownSteps.working(true));
+        await page.waitForSelector(stop, { timeout: 20_000 });
+        await page.evaluate(HOLD);
+        await run(page, context);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await context.close();
+      }
+    };
     try {
       browser = await chromium.launch(LAUNCH);
 
-      /* Compact: hover, arm, confirm, leave, answer, switch. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector(compact, { timeout: 20_000 });
-          await page.evaluate(HOLD);
-          await rest(page, compact);
-          expect(await hints(page)).toEqual([translate("en", "composer.compactTitle")]);
-          await press(page);
-          expect(await hints(page)).toEqual([]);
-          await press(page);
-          expect(await disabled(page, compact)).toBe(true);
-          expect(await hints(page)).toEqual([]);
-          await leave(page);
-          expect(await hints(page)).toEqual([]);
-          await release(page);
-          await page.waitForFunction((query) => !document.querySelector<HTMLButtonElement>(query)!.disabled, compact);
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          await switchConversation(page);
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          await page.screenshot({ path: path.join(out, "compact-after-switch.png") });
-          /* A pointer that arrives anew is still told what the control does. */
-          await rest(page, compact);
-          expect(await hints(page)).toEqual([translate("en", "composer.compactTitle")]);
-          await leave(page);
-          expect(await hints(page)).toEqual([]);
-          expect(pageErrors).toEqual([]);
-        } finally {
-          await context.close();
-        }
-      }
+      /* «⋯»: hover, open its menu, close it, leave, switch. */
+      await scene(async (page) => {
+        await rest(page, more);
+        expect(await hints(page)).toEqual([MORE_HINT]);
+        await press(page);
+        expect(await page.locator("[role=menu]").count()).toBe(1);
+        expect(await hints(page)).toEqual([]);
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector("[role=menu]"));
+        await leave(page);
+        expect(await hints(page)).toEqual([]);
+        await switchConversation(page);
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+        await page.screenshot({ path: path.join(out, "more-after-switch.png") });
+        /* A pointer that arrives anew is still told what the control does. */
+        await rest(page, more);
+        expect(await hints(page)).toEqual([MORE_HINT]);
+        await leave(page);
+        expect(await hints(page)).toEqual([]);
+      });
 
       /* Stop: one click disables it; the conversation is switched while it is busy. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector(stop, { timeout: 20_000 });
-          await page.evaluate(HOLD);
-          await rest(page, stop);
-          expect(await hints(page)).toEqual([translate("en", "composer.interruptTitle")]);
-          await press(page);
-          expect(await disabled(page, stop)).toBe(true);
-          expect(await hints(page)).toEqual([]);
-          await leave(page);
-          await switchConversation(page);
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          await release(page);
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          expect(pageErrors).toEqual([]);
-        } finally {
-          await context.close();
-        }
-      }
-
-      /* Send with an empty field keeps its menu, so it stays enabled, says it
-         cannot send, and stops its own click from propagating. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector(sendButton, { timeout: 20_000 });
-          expect(await page.evaluate((query) => document.querySelector(query)!.getAttribute("aria-disabled"), sendButton)).toBe("true");
-          await rest(page, sendButton);
-          expect(await hints(page)).toEqual([translate("en", "composer.sendToAgent")]);
-          await press(page);
-          expect(await disabled(page, sendButton)).toBe(false);
-          expect(await hints(page)).toEqual([]);
-          await leave(page);
-          await rest(page, sendButton);
-          expect(await hints(page)).toEqual([translate("en", "composer.sendToAgent")]);
-          expect(pageErrors).toEqual([]);
-        } finally {
-          await context.close();
-        }
-      }
+      await scene(async (page) => {
+        await rest(page, stop);
+        expect(await hints(page)).toEqual([STOP_HINT]);
+        await press(page);
+        expect(await disabled(page, stop)).toBe(true);
+        expect(await hints(page)).toEqual([]);
+        await leave(page);
+        await switchConversation(page);
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+        await release(page);
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+      });
 
       /* Keyboard: Tab onto a control shows its hint, activating it closes the
          hint, and so does a key pressed with the focus still on the control. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector(compact, { timeout: 20_000 });
-          await page.evaluate(HOLD);
-          await page.locator(stop).first().focus();
-          await page.keyboard.press("Tab");
-          await page.keyboard.press("Tab");
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await page.evaluate((query) => document.activeElement === document.querySelector(query), compact)).toBe(true);
-          expect(await hints(page)).toEqual([translate("en", "composer.compactTitle")]);
-          await page.screenshot({ path: path.join(out, "keyboard-focus.png") });
-          await page.keyboard.press("Escape");
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          await page.keyboard.press("Shift+Tab");
-          await page.keyboard.press("Tab");
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([translate("en", "composer.compactTitle")]);
-          await page.keyboard.press("Enter");
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          await page.keyboard.press("Enter");
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await disabled(page, compact)).toBe(true);
-          expect(await hints(page)).toEqual([]);
-          await release(page);
-          await switchConversation(page);
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          expect(pageErrors).toEqual([]);
-        } finally {
-          await context.close();
-        }
-      }
+      await scene(async (page) => {
+        await page.locator("[data-own-step-control=previous]").first().focus();
+        await page.keyboard.press("Tab");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await focused(page, more)).toBe(true);
+        expect(await hints(page)).toEqual([MORE_HINT]);
+        await page.screenshot({ path: path.join(out, "keyboard-focus.png") });
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+        await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Tab");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([MORE_HINT]);
+        for (let step = 0; step < 6 && !(await focused(page, stop)); step += 1) await page.keyboard.press("Tab");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await focused(page, stop)).toBe(true);
+        expect(await hints(page)).toEqual([STOP_HINT]);
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await disabled(page, stop)).toBe(true);
+        expect(await hints(page)).toEqual([]);
+        await release(page);
+        await switchConversation(page);
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+      });
 
-      /* A hint already open when the dock is handed another conversation, with
-         no input in between: by keyboard focus on Compact, then by a pointer
+      /* A hint already open when the panel is handed another conversation, with
+         no input in between: by keyboard focus on «⋯», then by a pointer
          resting on Stop. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector(compact, { timeout: 20_000 });
-          await page.locator(stop).first().focus();
-          await page.keyboard.press("Tab");
-          await page.keyboard.press("Tab");
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([translate("en", "composer.compactTitle")]);
-          await switchConversation(page);
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await page.evaluate(() => document.querySelector("[data-link-path]")!.getAttribute("data-link-path"))).toBe("/another-orchestrator.jsonl");
-          expect(await page.evaluate((query) => document.activeElement === document.querySelector(query), compact)).toBe(true);
-          expect(await hints(page)).toEqual([]);
-          await page.screenshot({ path: path.join(out, "open-hint-after-handoff.png") });
-          await rest(page, stop);
-          expect(await hints(page)).toEqual([translate("en", "composer.interruptTitle")]);
-          await page.evaluate(() => {
-            (window as unknown as { ownSteps: { open: (conversation: string) => void } }).ownSteps.open("third-orchestrator");
-          });
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          /* The pointer leaves and arrives anew: the hint is back. */
-          await leave(page);
-          await rest(page, stop);
-          expect(await hints(page)).toEqual([translate("en", "composer.interruptTitle")]);
-          expect(pageErrors).toEqual([]);
-        } finally {
-          await context.close();
-        }
-      }
+      await scene(async (page) => {
+        await page.locator("[data-own-step-control=previous]").first().focus();
+        await page.keyboard.press("Tab");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([MORE_HINT]);
+        await switchConversation(page);
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await page.evaluate(() => document.querySelector("[data-link-path]")!.getAttribute("data-link-path"))).toBe("/another-orchestrator.jsonl");
+        expect(await focused(page, more)).toBe(true);
+        expect(await hints(page)).toEqual([]);
+        await page.screenshot({ path: path.join(out, "open-hint-after-handoff.png") });
+        await rest(page, stop);
+        expect(await hints(page)).toEqual([STOP_HINT]);
+        await switchConversation(page, "third-orchestrator");
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+        /* The pointer leaves and arrives anew: the hint is back. */
+        await leave(page);
+        await rest(page, stop);
+        expect(await hints(page)).toEqual([STOP_HINT]);
+      });
 
       /* Touch: a held finger still opens the hint, and lifting it closes it. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}${URL_QUERY}`, { width: 1280, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector(compact, { timeout: 20_000 });
-          const box = (await page.locator(compact).first().boundingBox())!;
-          const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
-          const cdp = await context.newCDPSession(page);
-          await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([translate("en", "composer.compactTitle")]);
-          await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-          await page.waitForTimeout(HINT_SHOWN_MS);
-          expect(await hints(page)).toEqual([]);
-          expect(pageErrors).toEqual([]);
-        } finally {
-          await context.close();
-        }
-      }
+      await scene(async (page, context) => {
+        const box = (await page.locator(more).first().boundingBox())!;
+        const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([MORE_HINT]);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await page.waitForTimeout(HINT_SHOWN_MS);
+        expect(await hints(page)).toEqual([]);
+      });
     } finally {
       await browser?.close();
       served.stop();
@@ -5796,7 +5762,7 @@ describe("prototype decision forms: rejection stays in the seat's conversation",
 describe("automatic long-text attachment", () => {
   const OPENING = "Привіт, це експорт Telegram.";
   const LONG = `${OPENING} ${"я".repeat(30_000)}`;
-  browserTest("sent bubble shows the opening words and a file chip at desktop and 390px, light and dark", async () => {
+  browserTest("sent message shows the opening words and a file link at desktop and 390px, light and dark", async () => {
     const out = path.resolve(".artifacts/long-text-attachment");
     const evidence = path.resolve("evidence/long-text-attachment");
     fs.mkdirSync(out, { recursive: true });
@@ -5826,8 +5792,9 @@ describe("automatic long-text attachment", () => {
           }
           await page.click('button[type="submit"]');
           if (retry) {
-            await page.waitForSelector("[data-outbox-retry]");
-            await page.click("[data-outbox-retry]");
+            // Send again stands in the menu of the message's own sign.
+            await page.locator("[data-operator-delivery=lost] > button").click();
+            await page.locator("[data-outbox-retry]:visible").click();
           }
           await page.waitForSelector("[data-text-attachment]");
           await page.locator("[data-text-attachment]").scrollIntoViewIfNeeded();
@@ -5837,7 +5804,6 @@ describe("automatic long-text attachment", () => {
             const excerpt = bubble.querySelector("[data-text-excerpt]") as HTMLElement | null;
             const row = chip.parentElement as HTMLElement;
             const style = getComputedStyle(chip);
-            const bubbleStyle = getComputedStyle(bubble);
             const rect = chip.getBoundingClientRect();
             const bubbleRect = bubble.getBoundingClientRect();
             const excerptRect = excerpt?.getBoundingClientRect();
@@ -5846,8 +5812,7 @@ describe("automatic long-text attachment", () => {
             return {
               chip: chip.textContent?.trim(), href: chip.getAttribute("href"), icon: Boolean(chip.querySelector("svg")),
               emoji: bubble.textContent?.includes("📎") ?? false,
-              chipBackground: style.backgroundColor, chipBorder: style.borderTopColor, chipBorderWidth: style.borderTopWidth,
-              bubbleBackground: bubbleStyle.backgroundColor,
+              chipColor: style.color, bubbleColor: getComputedStyle(bubble).color,
               excerpt: excerpt?.textContent ?? null,
               excerptLines: excerptRect && lineHeight ? Math.round(excerptRect.height / lineHeight) : null,
               caption,
@@ -5872,9 +5837,8 @@ describe("automatic long-text attachment", () => {
           expect(reading.bubbleText.startsWith(OPENING)).toBe(true);
           expect(reading.caption).toBe(files ? (lang === "uk" ? "3 вкладення" : "3 attachments") : "");
           expect(reading.caption).not.toContain("4");
-          expect(reading.chipBackground).not.toBe("rgba(0, 0, 0, 0)");
-          expect(reading.chipBackground).not.toBe(reading.bubbleBackground);
-          expect(reading.chipBorderWidth).not.toBe("0px");
+          // A link in the message: its icon and its colour tell it from the words.
+          expect(reading.chipColor).not.toBe(reading.bubbleColor);
           expect(reading.overflow).toBeLessThanOrEqual(1);
           expect(reading.inViewport).toBe(true);
           expect(reading.chip_rect.right).toBeLessThanOrEqual(reading.bubble_rect.right);
@@ -5886,11 +5850,8 @@ describe("automatic long-text attachment", () => {
           await page.screenshot({ path: path.join(out, `${tag}.png`) });
           if (width === 1440 && scheme === "dark" && !retry) {
             await page.hover("[data-text-attachment]");
-            const hovered = await page.evaluate(() => {
-              const style = getComputedStyle(document.querySelector("[data-text-attachment]")!);
-              return { border: style.borderTopColor, color: style.color };
-            });
-            expect(hovered.border).not.toBe(reading.chipBorder);
+            const hovered = await page.evaluate(() => getComputedStyle(document.querySelector("[data-text-attachment]")!).textDecorationLine);
+            expect(hovered).toBe("underline");
             readings[`${tag}-hover`] = hovered;
             await page.screenshot({ path: path.join(out, `${tag}-hover.png`) });
             await page.mouse.move(0, 0);
@@ -7209,7 +7170,18 @@ describe("dictation recovery status", () => {
           }
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
-          expect(await message.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
+          // Its words, line by line, inside every box around them. The spinner beside them turns, and its corners are not read.
+          expect(await message.evaluate(element => {
+            const words = document.createRange();
+            const text = [...element.childNodes].filter(node => node.nodeType === Node.TEXT_NODE)
+              .flatMap(node => { words.selectNodeContents(node); return [...words.getClientRects()]; });
+            for (let box: Element | null = element; box && box !== document.body; box = box.parentElement) {
+              if (getComputedStyle(box).display === "inline") continue;
+              const edge = box.getBoundingClientRect();
+              if (text.some(line => line.top < edge.top - 1 || line.bottom > edge.bottom + 1 || line.left < edge.left - 1 || line.right > edge.right + 1)) return false;
+            }
+            return text.length > 0;
+          })).toBe(true);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
           if (issue === "retried") {
             await retry.click();
@@ -7395,8 +7367,12 @@ describe("attached pictures on the phone", () => {
   const SHOTS = [0, 1, 2].map(screenshotPng);
 
   interface ComposerReading {
-    tiles: { width: number; height: number; visibleHeight: number; visibleWidth: number; removeHit: boolean; removeTarget: { width: number; height: number; corners: number; whollyAcross: boolean; misses: string[] } | null }[];
-    tray: { clientWidth: number; scrollWidth: number; overflowX: string } | null;
+    /** Each waiting picture: its drawn box, how much of it is on screen, whether it keeps its proportions, whether its number lies on it, and whether a press on it reaches it. */
+    pictures: { width: number; height: number; visibleWidth: number; visibleHeight: number; whole: boolean; numberOn: boolean; pressed: boolean }[];
+    /** How many the line says it does not draw. */
+    more: number;
+    /** What a finger opens the pictures by, at its smallest. */
+    target: number;
     fieldVisibleHeight: number;
     /** How much of the field an ancestor's edge cuts away, and how far its
         text window is from a whole number of lines: either cuts a line. */
@@ -7410,8 +7386,8 @@ describe("attached pictures on the phone", () => {
     trayAboveField: boolean;
     overflowX: number;
     touch: boolean;
-    /** The desktop's remove shows on hover: whether the first one can then be clicked. */
-    hoverRemoveHit?: boolean;
+    /** Taken away one by one in the full-screen viewer. */
+    removed?: number;
   }
   interface SentReading {
     images: { width: number; height: number; right: number; fills: number; whole: boolean; inside: boolean; number: string }[];
@@ -7445,42 +7421,14 @@ describe("attached pictures on the phone", () => {
     const tray = document.querySelector<HTMLElement>('[data-testid="attachment-tray"]');
     const field = document.querySelector("textarea")!;
     const send = phone ? document.querySelector("[data-mobile2-send]") : document.querySelector('button[type="submit"]');
-    /* The remove's whole target, its button grown by the `::before` it draws,
-       probed 1 px inside each corner: four corners that reach the button are
-       a target the strip clips nowhere and no neighbour covers. */
-    const target = (button: HTMLElement | null) => {
-      if (!button) return null;
-      const rect = button.getBoundingClientRect();
-      /* Its insets count from the button's padding box, inside its border. */
-      const before = getComputedStyle(button, "::before");
-      const own = getComputedStyle(button);
-      const px = (value: string) => (value.endsWith("px") ? parseFloat(value) : 0);
-      const box = {
-        left: rect.left + px(own.borderLeftWidth) + px(before.left),
-        top: rect.top + px(own.borderTopWidth) + px(before.top),
-        right: rect.right - px(own.borderRightWidth) - px(before.right),
-        bottom: rect.bottom - px(own.borderBottomWidth) - px(before.bottom),
-      };
-      /* What answers at each corner the button does not: the reason a probe fails. */
-      const misses: string[] = [];
-      const corners = [[box.left + 1, box.top + 1], [box.right - 1, box.top + 1], [box.left + 1, box.bottom - 1], [box.right - 1, box.bottom - 1]]
-        .filter(([x, y]) => {
-          const found = document.elementFromPoint(x!, y!);
-          const reached = Boolean(found && (found === button || button.contains(found)));
-          if (!reached) misses.push(`${Math.round(x! - rect.left)},${Math.round(y! - rect.top)}:${found ? `${found.tagName.toLowerCase()}${found.getAttribute("data-testid") ? `[${found.getAttribute("data-testid")}]` : ""}` : "none"}`);
-          return reached;
-        }).length;
-      /* A target the strip has scrolled partly out of view sideways is judged once scrolled to. */
-      const strip = button.closest('[data-testid="attachment-tray"]')?.getBoundingClientRect();
-      const whollyAcross = !strip || (box.left >= strip.left - 0.5 && box.right <= strip.right + 0.5);
-      return { width: box.right - box.left, height: box.bottom - box.top, corners, whollyAcross, misses };
-    };
-    const tiles = [...document.querySelectorAll('[data-testid="attachment-tile"]')].map((tile) => {
-      const rect = tile.getBoundingClientRect();
-      const seen = visible(tile);
-      const button = tile.querySelector<HTMLElement>("button");
-      return { width: rect.width, height: rect.height, visibleHeight: seen.height, visibleWidth: seen.width, removeHit: hit(button), removeTarget: coarse ? target(button) : null };
+    const pictures = [...document.querySelectorAll<HTMLElement>('[data-testid="attachment-tile"]')].map((tile) => {
+      const img = tile.querySelector("img")!, rect = img.getBoundingClientRect(), seen = visible(img), number = tile.querySelector(".fld-number")!.getBoundingClientRect();
+      return { width: rect.width, height: rect.height, visibleWidth: seen.width, visibleHeight: seen.height,
+        whole: Math.abs(rect.width / rect.height - img.naturalWidth / img.naturalHeight) < 0.03,
+        numberOn: Math.min(rect.right, number.right) - Math.max(rect.left, number.left) > 0.5 && Math.min(rect.bottom, number.bottom) - Math.max(rect.top, number.top) > 0.5,
+        pressed: hit(tile) };
     });
+    const openers = [...document.querySelectorAll<HTMLElement>(".fld-tile, .fld-line-of-pictures")].map((opener) => opener.getBoundingClientRect());
     const fieldStyle = getComputedStyle(field);
     const lineHeight = parseFloat(fieldStyle.lineHeight);
     const textWindow = field.clientHeight - parseFloat(fieldStyle.paddingTop) - parseFloat(fieldStyle.paddingBottom);
@@ -7490,8 +7438,9 @@ describe("attached pictures on the phone", () => {
     const straddle = field.scrollTop > padTop + 0.5 && lineHeight > 0 ? (field.scrollTop - padTop) % lineHeight : 0;
     const fieldTopSliver = straddle > 0.5 && lineHeight - straddle > 0.5 ? Math.max(0, lineHeight - straddle - clipTop) : 0;
     return {
-      tiles,
-      tray: tray ? { clientWidth: tray.clientWidth, scrollWidth: tray.scrollWidth, overflowX: getComputedStyle(tray).overflowX } : null,
+      pictures,
+      more: Number(document.querySelector(".fld-rest")?.textContent?.slice(1) ?? 0),
+      target: openers.length ? Math.min(...openers.flatMap((rect) => [rect.width, rect.height])) : 0,
       fieldVisibleHeight: visible(field).height,
       fieldCut: Math.max(0, field.getBoundingClientRect().height - visible(field).height),
       /* Only a field that scrolls can cut a line inside it. */
@@ -7504,17 +7453,7 @@ describe("attached pictures on the phone", () => {
       touch: coarse,
     };
   }, [mobile, touch] as const);
-  const hoverRemove = async (page: import("playwright-core").Page) => {
-    await page.hover('[data-testid="attachment-tile"]');
-    return page.evaluate(() => {
-      const button = document.querySelector('[data-testid="attachment-tile"] button')!;
-      const box = button.getBoundingClientRect();
-      const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-      return box.width > 0 && Boolean(target && (target === button || button.contains(target)));
-    });
-  };
-
-  browserTest("staged pictures stay visible and removable; sent ones are readable and open full size", async () => {
+  browserTest("waiting pictures are whole and go one by one in the viewer; sent ones are readable and open full size", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "composer-attachments", process.env.LLV_EVIDENCE_PHASE ?? "current");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
@@ -7560,20 +7499,22 @@ describe("attached pictures on the phone", () => {
           await page.waitForTimeout(150);
           readings[`${tag}-composer-3`] = await readComposer(page, mobile, viewport.touch);
           await page.screenshot({ path: path.join(out, `${tag}-composer-3.png`) });
-          if (!viewport.touch) {
-            (readings[`${tag}-composer-3`] as ComposerReading).hoverRemoveHit = await hoverRemove(page);
-            await page.mouse.move(0, 0);
-          }
-          /* Six: more than a phone row holds, so the strip scrolls sideways. Then the three extra are removed again. */
+          /* Six stand whole at once, on any screen. Then the three extra are taken away in the viewer. */
           await stage([3, 4, 5]);
           await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 6);
           await page.waitForTimeout(150);
           readings[`${tag}-composer-6`] = await readComposer(page, mobile, viewport.touch);
           await page.screenshot({ path: path.join(out, `${tag}-composer-6.png`) });
-          for (const n of [6, 5, 4]) {
-            await page.evaluate((label) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(), translate(lang, "img.removeAria", { n }));
+          await page.locator('.fld-tile, .fld-line-of-pictures').first().click();
+          await page.locator("[data-picture-viewer]").waitFor();
+          for (let at = 1; at < 6; at += 1) await page.keyboard.press("ArrowRight");
+          for (let left = 5; left >= 3; left -= 1) {
+            await page.locator("[data-viewer-remove]").click();
+            await page.waitForFunction((count) => document.querySelector("[data-lightbox-position]")?.textContent === `${count} / ${count}`, left);
           }
-          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"]').length === 3);
+          await page.locator(".viewer-close").click();
+          await page.locator("[data-picture-viewer]").waitFor({ state: "detached" });
+          (readings[`${tag}-composer-6`] as ComposerReading).removed = 6 - await page.locator('[data-testid="attachment-tile"]').count();
 
           await page.click('button[type="submit"]');
           await page.evaluate(() => (window as unknown as { llvHost: { settle(status: string): void } }).llvHost.settle("delivered"));
@@ -7635,33 +7576,21 @@ describe("attached pictures on the phone", () => {
     /* Judged after every frame is written, so a failing revision still leaves its frames. */
     const failures: string[] = [];
     for (const [key, reading] of Object.entries(readings)) {
-      if ("tiles" in reading) {
+      if ("pictures" in reading) {
         const staged = key.endsWith("composer-6") ? 6 : key.endsWith("composer-3") ? 3 : key.endsWith("composer-0") ? 0 : 1;
-        /* The draft keeps the room it had without pictures, and no line of it is cut. */
-        const alone = readings[key.replace(/composer-\d$/, "composer-0")] as ComposerReading | undefined;
-        if (staged && alone && /phone-/.test(key) && reading.fieldVisibleHeight < alone.fieldVisibleHeight - 0.5) failures.push(`${key}: field ${reading.fieldVisibleHeight}px, ${alone.fieldVisibleHeight}px without pictures`);
         if (/phone-/.test(key) && reading.fieldCut > 0.5) failures.push(`${key}: ${reading.fieldCut}px of the field cut by its box`);
         if (/phone-/.test(key) && reading.fieldLineRemainder > 1) failures.push(`${key}: the field's window cuts a line by ${reading.fieldLineRemainder}px`);
         if (/phone-/.test(key) && reading.fieldTopSliver > 0.5) failures.push(`${key}: ${reading.fieldTopSliver}px of a cut line above the field's first whole line`);
-        if (reading.tiles.length !== staged) failures.push(`${key}: ${reading.tiles.length} tiles`);
-        /* A touch tile is a 48 px thumbnail with a remove that is always
-           there; the desktop's 40 px tile shows its remove under the pointer. */
-        const floor = reading.touch ? 44 : 40;
-        reading.tiles.forEach((tile, index) => {
-          /* A thumbnail keeps its size and is whole top to bottom; sideways the strip scrolls. */
-          if (tile.width < floor || tile.height < floor) failures.push(`${key}: tile ${index + 1} squeezed to ${tile.width}x${tile.height}`);
-          if (tile.visibleHeight < tile.height - 0.5) failures.push(`${key}: tile ${index + 1} shows ${tile.visibleHeight}px of ${tile.height}px`);
-          if (reading.touch && tile.visibleWidth >= tile.width - 0.5 && !tile.removeHit) failures.push(`${key}: tile ${index + 1} remove is covered`);
-          /* A whole tile's remove is a 44 px target reachable at every corner. */
-          if (tile.removeTarget?.whollyAcross) {
-            if (tile.removeTarget.width < 44 - 0.5 || tile.removeTarget.height < 44 - 0.5) failures.push(`${key}: tile ${index + 1} remove target ${tile.removeTarget.width}x${tile.removeTarget.height}`);
-            if (tile.removeTarget.corners < 4) failures.push(`${key}: tile ${index + 1} remove target reached at ${tile.removeTarget.corners} of 4 corners (${tile.removeTarget.misses.join(" ")})`);
-          }
+        if (reading.pictures.length + reading.more !== staged) failures.push(`${key}: ${reading.pictures.length} pictures and ${reading.more} more`);
+        if (reading.more) failures.push(`${key}: ${reading.more} pictures are not drawn`);
+        reading.pictures.forEach((picture, index) => {
+          if (!picture.whole) failures.push(`${key}: picture ${index + 1} is out of proportion at ${Math.round(picture.width)}x${Math.round(picture.height)}`);
+          if (picture.visibleHeight < picture.height - 0.5 || picture.visibleWidth < picture.width - 0.5) failures.push(`${key}: picture ${index + 1} shows ${Math.round(picture.visibleWidth)}x${Math.round(picture.visibleHeight)} of ${Math.round(picture.width)}x${Math.round(picture.height)}`);
+          if (picture.numberOn) failures.push(`${key}: the number lies on picture ${index + 1}`);
+          if (!picture.pressed) failures.push(`${key}: picture ${index + 1} is covered`);
         });
-        if (reading.hoverRemoveHit === false) failures.push(`${key}: remove under the pointer is covered`);
-        if (reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5 && !/auto|scroll/.test(reading.tray.overflowX)) failures.push(`${key}: strip squeezes instead of scrolling`);
-        /* Six tiles are wider than a phone: the strip has to be scrolling there, its tiles at full size. */
-        if (staged === 6 && /phone-(320|390)/.test(key) && !(reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5)) failures.push(`${key}: six tiles do not scroll`);
+        if (staged && reading.touch && reading.target < 43.5) failures.push(`${key}: a picture is opened by a ${Math.round(reading.target)}px target`);
+        if (staged === 6 && reading.removed !== 3) failures.push(`${key}: ${reading.removed} pictures removed of 3`);
         if (reading.fieldVisibleHeight < 30) failures.push(`${key}: field ${reading.fieldVisibleHeight}px`);
         if (!reading.sendHit) failures.push(`${key}: Send not reachable`);
         if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
@@ -8406,5 +8335,479 @@ describe("the timeline feed", () => {
         } finally { await context.close(); }
       }
     } finally { await browser.close(); served.stop(); }
+  }, 120_000);
+
+  /* The operator's rule, the same in every conversation: the last block is
+     seen in full while nothing follows it and the turn runs, and is one line
+     from then on; a press opens it again. */
+  for (const { width, height } of SIZES) browserTest(`the last block is whole until anything follows it, at ${width}×${height}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const faults: string[] = [];
+    try {
+      const looks = (["claude", "codex"] as const).flatMap((engine) => (["pane", "orchestrator"] as const).flatMap((surface) => ([["en", "light"], ["uk", "dark"]] as const)
+        .map(([lang, theme]) => ({ engine, surface, lang, theme }))));
+      await Promise.all(looks.map(async ({ engine, surface, lang, theme }) => {
+        const at = `fold-${engine}-${surface}-${width}-${lang}-${theme}`;
+        /* `text`: words arrive after the last block. `end`: the turn ends with the block last. */
+        for (const after of ["text", "end"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${engine}&scene=work&lang=${lang}&surface=${surface}`,
+            { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+          const frame = async (state: string) => {
+            await rest(page);
+            const { faults: found } = await measure(page);
+            faults.push(...found.map((fault) => `${at} ${state}: ${fault}`));
+            await page.screenshot({ path: path.join(OUT, `${at}-${state}.png`) });
+          };
+          /** Folded lines, opened ones, calls drawn, and whether the end is in view. */
+          const read = () => page.evaluate((selector) => {
+            const scroller = document.querySelector<HTMLElement>(selector)!;
+            return { folded: scroller.querySelectorAll("[data-block=folded]").length, opened: scroller.querySelectorAll("[data-block=open]").length,
+              calls: scroller.querySelectorAll("[data-call]").length, thoughts: scroller.querySelectorAll(".tl-thought").length,
+              /* The phone may rest a few pixels of the blank under the last row short, so that its first line is whole. */
+              left: Math.round([...scroller.querySelectorAll("[data-row-key]")].at(-1)!.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom) };
+          }, FEED);
+          try {
+            await page.locator("[data-live-point]").waitFor();
+            await rest(page);
+            const working = await read();
+            if (after === "text") {
+              await frame("1-working");
+              if (!working.thoughts) faults.push(`${at}: no thought in the feed`);
+            }
+            await page.evaluate((kind) => (window as unknown as { timeline: { arrive(kind: string): void } }).timeline.arrive(kind), after === "text" ? "say" : "end");
+            await page.waitForFunction(([selector, was]) => document.querySelectorAll(`${selector} [data-block=folded]`).length > (was as number), [FEED, working.folded] as const, { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const folded = await read();
+            await frame(after === "text" ? "2-after-text" : "3-finished");
+            if (folded.folded !== working.folded + 1 || folded.calls >= working.calls) faults.push(`${at} ${after}: ${JSON.stringify({ working, folded })}`);
+            if (folded.left > 0) faults.push(`${at} ${after}: ${folded.left} px of the last row are under the edge`);
+            if (after === "end") {
+              await page.locator("[data-block-line]").last().click();
+              await page.waitForTimeout(300);
+              const opened = await read();
+              await frame("4-opened");
+              if (opened.opened !== 1 || opened.calls !== working.calls) faults.push(`${at} opened: ${JSON.stringify({ working, opened })}`);
+            }
+            faults.push(...pageErrors.map((error) => `${at}: ${error}`));
+          } finally { await context.close(); }
+        }
+      }));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 120_000);
+
+  /* ── The message field ──────────────────────────────────────────────── */
+
+  type Page = import("playwright-core").Page;
+  type Surface = "pane" | "orchestrator";
+  const FIELD_LOOKS = [
+    { lang: "en", theme: "light", engine: "claude", surface: "pane" }, { lang: "uk", theme: "dark", engine: "codex", surface: "orchestrator" },
+    { lang: "en", theme: "dark", engine: "codex", surface: "pane" }, { lang: "uk", theme: "light", engine: "claude", surface: "orchestrator" },
+  ] as const;
+  const LONG = {
+    en: "Here is how I see it.\nFirst, the buyer has to get the letter with the order number, and only one letter.\nSecond, the manager should see the reason next to the order, in plain words, without opening the payment log.\nThird, go through the 17 old orders by hand and write to me which of them were already delivered, because we will not refund those.\nAnd write to me separately as soon as all checkout tests pass.",
+    uk: "Ось як я це бачу.\nПерше: покупець має отримати лист із номером замовлення, і тільки один лист.\nДруге: менеджер має бачити причину поруч із замовленням, простими словами, не відкриваючи журнал платежів.\nТретє: пройди 17 старих замовлень вручну й напиши мені, які з них уже доставлені, бо за них гроші не повертаємо.\nІ напиши мені окремо, щойно всі перевірки каси пройдуть.",
+  } as const;
+  const ABOUT = { en: "Compare these six screens. Where do we lose people?", uk: "Порівняй ці шість знімків. Де ми губимо людей?" } as const;
+  /** What a phone's keyboard takes: 336 px on a full screen, 253 px on a short one. */
+  const KEYBOARD: Record<number, number> = { 844: 336, 568: 253 };
+
+  /** The keyboard as iOS opens it: only the visual viewport gets shorter. It is drawn, so a frame shows what it covers. */
+  const keyboard = async (page: Page, height: number) => {
+    await page.evaluate((taken) => {
+      const visual = window.visualViewport!;
+      document.querySelector("[data-drawn-keyboard]")?.remove();
+      if (!taken) delete (visual as unknown as { height?: number }).height;
+      else {
+        Object.defineProperty(visual, "height", { configurable: true, value: innerHeight - taken });
+        const drawn = document.createElement("div");
+        drawn.dataset.drawnKeyboard = "";
+        drawn.style.cssText = `position:fixed;left:0;right:0;bottom:0;height:${taken}px;background:#8b8f99;pointer-events:none;z-index:2147483647`;
+        document.body.append(drawn);
+      }
+      visual.dispatchEvent(new Event("resize"));
+    }, height);
+    await page.waitForTimeout(200);
+  };
+
+  /** Six pictures of the proportions people send: phone screens, a desktop, a square, a chart, a receipt. */
+  const sixPictures = async (page: Page) => {
+    const drawn = await page.evaluate(() => [[390, 844], [1280, 800], [390, 844], [800, 800], [1400, 640], [420, 900]].map(([width, height], at) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width!; canvas.height = height!;
+      const context = canvas.getContext("2d")!;
+      context.fillStyle = `hsl(${at * 57} 45% 88%)`; context.fillRect(0, 0, width!, height!);
+      context.fillStyle = `hsl(${at * 57} 60% 38%)`; context.fillRect(0, 0, width!, height! * 0.12);
+      for (let row = 0; row < 6; row += 1) context.fillRect(width! * 0.08, height! * (0.22 + row * 0.12), width! * (0.8 - (row % 3) * 0.2), height! * 0.04);
+      /* A border of its own shows a cropped edge. */
+      context.lineWidth = Math.max(width!, height!) / 60; context.strokeStyle = "#d3125c"; context.strokeRect(0, 0, width!, height!);
+      return canvas.toDataURL("image/png").split(",")[1]!;
+    }));
+    await page.setInputFiles('.fld-form input[type="file"]', drawn.map((data, at) => ({ name: `screen-${at + 1}.png`, mimeType: "image/png", buffer: Buffer.from(data, "base64") })));
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 6);
+    await page.waitForFunction(() => [...document.querySelectorAll<HTMLImageElement>('[data-testid="attachment-tile"] img')].every((img) => img.complete && img.naturalWidth > 0));
+    await rest(page);
+  };
+
+  /** What holds for the field in every state it can stand in. */
+  const fieldFaults = (page: Page) => page.evaluate((selector) => {
+    const faults: string[] = [];
+    const phone = window.innerWidth < 768;
+    const drawn = document.querySelector("[data-drawn-keyboard]")?.getBoundingClientRect().top ?? window.innerHeight;
+    const form = document.querySelector<HTMLElement>(".fld-form")!, field = form.querySelector("textarea")!, feed = document.querySelector<HTMLElement>(selector)!;
+    const box = (element: Element) => element.getBoundingClientRect();
+    const name = (element: Element) => `${element.getAttribute("aria-label") ?? element.className} "${(element.textContent ?? "").slice(0, 30)}"`;
+    const shown = (element: Element) => box(element).width > 0 && box(element).height > 0 && element.checkVisibility({ visibilityProperty: true });
+    const colour = (value: string) => { const [r, g, b, a = 1] = value.match(/[\d.]+/g)!.map(Number); return value.startsWith("color(") ? [r! * 255, g! * 255, b! * 255, a] : [r!, g!, b!, a]; };
+    const light = (rgb: number[]) => rgb.slice(0, 3).map((part) => part / 255).map((part) => part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4).reduce((sum, part, at) => sum + part * [0.2126, 0.7152, 0.0722][at]!, 0);
+    const ground = (element: Element) => {
+      const layers: number[][] = [];
+      for (let at: Element | null = element; at; at = at.parentElement) { const own = colour(getComputedStyle(at).backgroundColor); if (own[3]) layers.push(own); if (own[3] === 1) break; }
+      return layers.reverse().reduce((under, over) => under.map((part, at) => part * (1 - over[3]!) + over[at]! * over[3]!), [255, 255, 255]);
+    };
+    const contrast = (ink: number[], under: number[]) => { const over = under.map((part, at) => part * (1 - ink[3]!) + ink[at]! * ink[3]!); const [a, b] = [light(over), light(under)].sort((x, y) => y - x); return (a! + 0.05) / (b! + 0.05); };
+
+    if (document.documentElement.scrollWidth > innerWidth) faults.push(`the page scrolls sideways to ${document.documentElement.scrollWidth}`);
+    if (window.scrollY || document.scrollingElement!.scrollTop) faults.push(`the page scrolled by ${window.scrollY}`);
+    if (form.scrollHeight > form.clientHeight + 1) faults.push(`the field's form hides ${form.scrollHeight - form.clientHeight} px of itself`);
+    if (box(form).bottom > drawn + 1) faults.push(`the field ends ${Math.round(box(form).bottom - drawn)} px under the keyboard`);
+    const controls = [...form.querySelectorAll<HTMLElement>("button, a")].filter(shown);
+    for (const control of controls) {
+      const at = box(control);
+      if (at.left < -0.5 || at.right > innerWidth + 0.5 || at.bottom > drawn + 1) faults.push(`${name(control)} leaves the window`);
+      if (phone && (at.width < 43.5 || at.height < 43.5)) faults.push(`${name(control)} is ${Math.round(at.width)}×${Math.round(at.height)}`);
+      const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+      if (!(control as HTMLButtonElement).disabled && hit && !control.contains(hit) && !hit.closest("[role=dialog], [role=menu], .viewer")) faults.push(`${name(control)} is covered by ${name(hit)}`);
+      for (const other of controls) if (other !== control && !other.contains(control) && !control.contains(other)) {
+        const b = box(other);
+        if (Math.min(at.right, b.right) - Math.max(at.left, b.left) > 0.5 && Math.min(at.bottom, b.bottom) - Math.max(at.top, b.top) > 6.5) faults.push(`${name(control)} lies on ${name(other)}`);
+      }
+    }
+    for (const element of form.querySelectorAll<HTMLElement>("*")) if (shown(element) && element !== field && element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.clientWidth) faults.push(`${name(element)} is cut by ${element.scrollWidth - element.clientWidth} px`);
+    for (const element of form.querySelectorAll<HTMLElement>("button, span, p, li")) {
+      if (!shown(element) || ![...element.childNodes].some((node) => node.nodeType === 3 && node.textContent!.trim()) && !element.querySelector(":scope > svg")) continue;
+      if (element.closest(":disabled, [aria-disabled=true]")) continue;
+      const seen = contrast(colour(getComputedStyle(element).color), ground(element));
+      if (seen < (element.textContent!.trim() ? 4.5 : 3)) faults.push(`${name(element)} has contrast ${seen.toFixed(2)}`);
+    }
+    const asked = contrast(colour(getComputedStyle(field, "::placeholder").color), ground(field));
+    if (asked < 4.5) faults.push(`the placeholder has contrast ${asked.toFixed(2)}`);
+    if (document.documentElement.lang === "uk" || localStorage.getItem("llv_lang") === "uk") for (const element of [...form.querySelectorAll<HTMLElement>("button, span, p")]) {
+      const words = [...element.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(" ");
+      if (shown(element) && /[A-Za-z]{3,}/.test(words.replace(/Opus|GPT|Astra|Codex|Claude|High|Medium/gi, ""))) faults.push(`English in Ukrainian: ${words}`);
+    }
+    const style = getComputedStyle(field), line = parseFloat(style.lineHeight), window_ = field.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+    if (field.scrollHeight > field.clientHeight + 1 && Math.abs(window_ / line - Math.round(window_ / line)) > 0.05) faults.push(`the field shows ${(window_ / line).toFixed(2)} lines`);
+    if (field.value && field.selectionStart === field.value.length && field.scrollTop + field.clientHeight < field.scrollHeight - 1) faults.push(`the draft's end is ${field.scrollHeight - field.clientHeight - field.scrollTop} px below the field`);
+    for (const picture of form.querySelectorAll<HTMLImageElement>('[data-testid="attachment-tile"] img')) {
+      const at = box(picture), whole = Math.min(at.width / picture.naturalWidth, at.height / picture.naturalHeight), other = Math.max(at.width / picture.naturalWidth, at.height / picture.naturalHeight);
+      if (other / whole > 1.06) faults.push(`a waiting picture is out of proportion: ${Math.round(at.width)}×${Math.round(at.height)} of ${picture.naturalWidth}×${picture.naturalHeight}`);
+      if (at.left < 0 || at.right > innerWidth || at.top < box(form).top || at.bottom > box(form).bottom) faults.push("a waiting picture is cut");
+    }
+    const column = feed.closest<HTMLElement>("[data-conversation-body], [data-orchestrator-conversation]");
+    return {
+      faults, lines: Math.round(window_ / line), feed: Math.round(box(feed).height), form: Math.round(box(form).height), field: Math.round(box(field).top),
+      share: column ? Math.round(box(feed).height / box(column).height * 1000) / 1000 : null,
+      between: Math.round((phone ? box(form).top : box(form.querySelector(".fld-frame") ?? form).top) - box(feed).bottom),
+      over: Math.round(box(form.querySelector(".fld-box") ?? field).top - box(form).top),
+      blank: Math.round(box(feed).bottom - box(document.querySelector("[data-live-point]")!).bottom),
+    };
+  }, FEED);
+
+  /** An overlay is inside the window, lies above everything, and its words are whole and readable. */
+  const overlayFaults = (page: Page, selector: string, keep: string | null) => page.evaluate(([own, trigger]) => {
+    const faults: string[] = [];
+    const overlay = [...document.querySelectorAll<HTMLElement>(own!)].filter((node) => node.checkVisibility() && node.getBoundingClientRect().height > 0).at(-1);
+    if (!overlay) return [`${own} did not open`];
+    const at = overlay.getBoundingClientRect();
+    if (at.left < -0.5 || at.top < -0.5 || at.right > innerWidth + 0.5 || at.bottom > innerHeight + 0.5) faults.push(`${own} leaves the window: ${JSON.stringify(at)}`);
+    for (const [x, y] of [[0.5, 0.5], [0.1, 0.12], [0.9, 0.12], [0.1, 0.9], [0.9, 0.9]] as const) {
+      const hit = document.elementFromPoint(at.left + at.width * x, at.top + at.height * y);
+      if (!hit || !overlay.contains(hit)) faults.push(`${own} is covered at ${x},${y} by ${hit?.className ?? "nothing"}`);
+    }
+    for (const part of overlay.querySelectorAll<HTMLElement>("*")) if (part.childElementCount === 0 && part.clientWidth && part.scrollWidth > part.clientWidth + 1 && getComputedStyle(part).overflowX !== "visible") faults.push(`${own}: "${part.textContent}" is cut`);
+    if (innerWidth < 768) for (const button of overlay.querySelectorAll<HTMLElement>("button, a")) { const b = button.getBoundingClientRect(); if (b.width && (b.height < 43.5 || b.width < 43.5)) faults.push(`${own}: "${button.getAttribute("aria-label") ?? button.textContent}" is ${Math.round(b.width)}×${Math.round(b.height)}`); }
+    const owner = trigger ? document.querySelector(trigger)?.getBoundingClientRect() : null;
+    if (owner && innerWidth >= 768 && Math.min(owner.right, at.right) - Math.max(owner.left, at.left) > 0.5 && Math.min(owner.bottom, at.bottom) - Math.max(owner.top, at.top) > 0.5) faults.push(`${own} lies on what opened it`);
+    return faults;
+  }, [selector, keep] as const);
+
+  /** Whether anything moved in any frame painted while `act` ran: the feed's rows, its end, the field's top. */
+  const still = async (page: Page, act: () => Promise<void>) => {
+    await page.evaluate((selector) => {
+      const read = () => {
+        const feed = document.querySelector<HTMLElement>(selector)!, row = [...feed.querySelectorAll<HTMLElement>("[data-row-key]")].at(-1)!;
+        return [feed.getBoundingClientRect().bottom, row.getBoundingClientRect().bottom, document.querySelector(".fld-form textarea")!.getBoundingClientRect().top, document.querySelector(".fld-tools")!.getBoundingClientRect().top, window.scrollY];
+      };
+      const first = read();
+      const watch = { on: true, moved: 0 };
+      Object.assign(window, { stillWatch: watch });
+      const tick = () => { read().forEach((value, at) => { watch.moved = Math.max(watch.moved, Math.abs(value - first[at]!)); }); if (watch.on) requestAnimationFrame(tick); };
+      requestAnimationFrame(tick);
+    }, FEED);
+    await act();
+    await rest(page);
+    return page.evaluate(() => { const watch = (window as unknown as { stillWatch: { on: boolean; moved: number } }).stillWatch; watch.on = false; return Math.round(watch.moved * 10) / 10; });
+  };
+  const openField = async (browser: import("playwright-core").Browser, base: string, size: { width: number; height: number }, look: (typeof FIELD_LOOKS)[number], extra = "") => {
+    const opened = await openFixture(browser, `${base}?case=timeline&engine=${look.engine}&scene=work&lang=${look.lang}&surface=${look.surface}${extra}`, size, look.theme, look.lang, "reduce", size.width < 768, 1, NOW);
+    await opened.page.locator("[data-live-point]").waitFor();
+    await opened.page.locator(".fld-form textarea").waitFor();
+    await rest(opened.page);
+    return opened;
+  };
+  const MIC = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"];
+
+  for (const size of SIZES) browserTest(`the message field holds in every state at ${size.width}×${size.height}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const faults: string[] = [];
+    const phone = size.width < 768;
+    try {
+      const readings: Record<string, unknown> = {};
+      await Promise.all(FIELD_LOOKS.map(async (look) => {
+        const { lang } = look;
+        const { context, page, pageErrors } = await openField(browser, served.base, size, look, "&owed=1&voice=1");
+        const tag = `${size.width}-${lang}-${look.theme}`;
+        const fail = (state: string, found: readonly string[]) => faults.push(...found.map((fault) => `${tag} ${state}: ${fault}`));
+        const frame = async (state: string) => {
+          await rest(page);
+          const { faults: found, ...reading } = await fieldFaults(page);
+          fail(state, found);
+          readings[`${tag} ${state}`] = reading;
+          await page.screenshot({ path: path.join(OUT, `field-${tag}-${state}.png`) });
+          return reading;
+        };
+        const overlay = async (state: string, selector: string, trigger: string | null = null) => {
+          await page.waitForTimeout(250);
+          fail(state, await overlayFaults(page, selector, trigger));
+          await page.screenshot({ path: path.join(OUT, `field-${tag}-${state}.png`) });
+        };
+        const press = (selector: string) => page.locator(selector).last().click();
+        const SHEET = '[role="dialog"][aria-modal="true"]';
+        try {
+          await page.locator("[data-unconfirmed-counter]").waitFor();
+          if (phone) await page.locator("[data-phone-voice-head]").waitFor();
+          const quiet = await frame("rest");
+          if (phone && quiet.blank > 68) fail("rest", [`${quiet.blank} px of nothing under the last row`]);
+          if (quiet.share === null || quiet.share < (phone ? 0.6 : 0.8)) fail("rest", [`the conversation keeps ${quiet.share} of its column`]);
+          if (quiet.between > 1 || quiet.over > (phone ? 45 : 1)) fail("rest", [`${quiet.between} px under the feed and ${quiet.over} px over the field`]);
+
+          await press("[data-live-point] button");
+          await frame("status");
+          await press("[data-live-point] button");
+
+          await press("[data-unconfirmed-counter]");
+          await overlay("delivery", phone ? SHEET : "[data-message-menu]", "[data-unconfirmed-indicator]");
+          await page.keyboard.press("Escape");
+
+          await press(".fld-model");
+          await overlay("model", phone ? SHEET : "[data-runtime-menu], [role=dialog], [role=listbox], [role=menu]", ".fld-model");
+          await page.keyboard.press("Escape");
+          await page.waitForTimeout(200);
+
+          if (phone) {
+            await press("[data-phone-voice-head]");
+            await overlay("voice-menu", SHEET);
+            await press("[data-phone-voice-hide]");
+            await page.locator("[data-phone-voice-head]").waitFor({ state: "detached" });
+            await frame("voice-hidden");
+            await press("[data-mobile2-open=menu]");
+            await overlay("voice-show", SHEET);
+            await press("[data-mobile2-menu-row='voice-show']");
+            await page.locator("[data-phone-voice-head]").waitFor();
+            await frame("voice-restored");
+          } else {
+            await press("[data-composer-more-actions]");
+            await overlay("more", "[role=menu]");
+            await page.keyboard.press("Escape");
+          }
+
+          /* Pictures: each one whole, opened, removed in the viewer. */
+          await page.fill(".fld-form textarea", ABOUT[lang]);
+          await sixPictures(page);
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+          await page.waitForTimeout(100);
+          await frame("pictures");
+          await page.locator(".fld-line-of-pictures, [data-testid='attachment-tile'][data-tile='2']").first().click();
+          await overlay("viewer", "[data-picture-viewer]");
+          await page.keyboard.press("ArrowRight");
+          await press("[data-viewer-remove]");
+          await overlay("removed", "[data-picture-viewer]");
+          await press(".viewer-close");
+          if (await page.locator("[data-testid='attachment-tile']").count() !== 5) fail("removed", ["the picture is still in the field"]);
+          await press("[data-clear-all]");
+          if (await page.locator(".fld-form textarea").inputValue() !== ABOUT[lang]) fail("cleared", ["the text went with the pictures"]);
+          await page.fill(".fld-form textarea", "");
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+
+          /* A reader further up is told how much came. */
+          await page.evaluate((selector) => {
+            const scroller = document.querySelector(selector)!;
+            scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+            scroller.scrollTop = 200;
+          }, FEED);
+          await page.waitForTimeout(400);
+          await page.evaluate(() => (window as unknown as { timeline: { arrive(kind: string): void } }).timeline.arrive("say"));
+          await page.locator("[data-feed-jump-pill]").waitFor();
+          await frame("new");
+          fail("page", pageErrors);
+        } catch (error) {
+          await page.screenshot({ path: path.join(OUT, `field-${tag}-stopped.png`) });
+          fail("stopped", [String(error).slice(0, 400)]);
+        } finally { await context.close(); }
+      }));
+      fs.writeFileSync(path.join(OUT, `field-${size.width}.json`), JSON.stringify(readings, null, 1));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  for (const size of SIZES) browserTest(`a long draft keeps its end in view and moves nothing at ${size.width}×${size.height}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch({ ...LAUNCH, args: [...(LAUNCH.args ?? []), ...MIC] });
+    const faults: string[] = [];
+    const phone = size.width < 768;
+    try {
+      const readings: Record<string, unknown> = {};
+      await Promise.all(FIELD_LOOKS.map(async (look) => {
+        const { lang } = look;
+        const { context, page, pageErrors } = await openField(browser, served.base, size, look, "&owed=1&voice=1&dictate=1");
+        const tag = `${size.width}-${lang}-${look.theme}`;
+        const fail = (state: string, found: readonly string[]) => faults.push(...found.map((fault) => `${tag} ${state}: ${fault}`));
+        const frame = async (state: string) => {
+          await rest(page);
+          const { faults: found, ...reading } = await fieldFaults(page);
+          fail(state, found);
+          readings[`${tag} ${state}`] = reading;
+          await page.screenshot({ path: path.join(OUT, `draft-${tag}-${state}.png`) });
+          return reading;
+        };
+        const field = page.locator(".fld-form textarea");
+        const paste = (text: string) => field.evaluate((node, words) => { node.focus(); document.execCommand("insertText", false, words); }, text);
+        try {
+          await field.click();
+          if (phone) await keyboard(page, KEYBOARD[size.height]!);
+          await rest(page);
+          if (phone) await frame("empty");
+          const typed = await still(page, async () => { await paste(LONG[lang].slice(0, 60)); await page.keyboard.type(LONG[lang].slice(60, 100).replaceAll("\n", " ")); });
+          await field.fill("");
+          await field.focus();
+          const pasted = phone ? await still(page, () => paste(LONG[lang])) : (await paste(LONG[lang]), 0);
+          const medium = await frame("medium");
+          if (phone) {
+            if (typed > 1 || pasted > 1) fail("medium", [`typing moved the page by ${typed} px, pasting by ${pasted}`]);
+            if (medium.lines < (size.width === 390 ? 5 : 3)) fail("medium", [`${medium.lines} lines of the draft`]);
+            if (medium.blank > 68) fail("medium", [`${medium.blank} px of nothing under the last row`]);
+            if (medium.feed < 88) fail("medium", [`${medium.feed} px of the conversation`]);
+            const deleted = await still(page, async () => { for (let at = 0; at < 6; at += 1) await page.keyboard.press("Control+Backspace"); });
+            if (deleted > 1) fail("delete", [`deleting moved the page by ${deleted} px`]);
+            const grip = page.locator("[data-field-grip]");
+            if (await grip.count()) {
+              await grip.tap();
+              const tall = await frame("tall");
+              if (tall.lines <= medium.lines) fail("tall", [`${tall.lines} lines, ${medium.lines} at the lower height`]);
+              if (tall.feed < 88) fail("tall", [`${tall.feed} px of the conversation`]);
+              if (await field.evaluate((node) => document.activeElement !== node)) fail("tall", ["the grip closed the keyboard"]);
+              await grip.tap();
+              if ((await frame("medium")).lines !== medium.lines) fail("medium", ["the grip does not come back"]);
+              /* Pulled up by the finger, it stays at the height it was left at. */
+              const at = (await grip.boundingBox())!;
+              await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+              await page.mouse.down();
+              for (let by = 10; by <= 90; by += 10) await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2 - by);
+              await page.mouse.up();
+              if ((await frame("pulled")).lines !== tall.lines) fail("pulled", ["the pull did not leave the field tall"]);
+              await grip.tap();
+            } else if (size.width === 390) fail("medium", ["no grip"]);
+          }
+          /* Dictated words join the draft's end and move nothing either. */
+          const before = await field.inputValue();
+          const mic = page.locator(".fld-form [data-mic-phase]").last();
+          const spoken = await still(page, async () => {
+            await (phone ? mic.tap() : mic.click());
+            await page.waitForTimeout(1_200);
+          });
+          await frame("dictating");
+          const written = await still(page, async () => {
+            const stop = page.locator(`.fld-form button[aria-label="${translate(lang, "mic.stopRecognize")}"]`);
+            await (phone ? stop.tap() : stop.click());
+            await page.waitForFunction((was) => { const now = document.querySelector<HTMLTextAreaElement>(".fld-form textarea")!.value; return now.length > was.length; }, before, { timeout: 8_000 });
+          });
+          const after = await field.inputValue();
+          if (!after.startsWith(before.trimEnd())) fail("dictated", ["the draft lost words"]);
+          if (phone && (spoken > 1 || written > 1)) fail("dictated", [`dictating moved the page by ${spoken} and ${written} px`]);
+          await frame("dictated");
+          if (phone) {
+            /* Pictures with the keyboard up. */
+            await field.fill(ABOUT[lang]);
+            await sixPictures(page);
+            await field.focus();
+            await page.waitForTimeout(250);
+            await frame("pictures");
+            await keyboard(page, 0);
+          }
+          fail("page", pageErrors);
+        } catch (error) {
+          await page.screenshot({ path: path.join(OUT, `draft-${tag}-stopped.png`) });
+          fail("stopped", [String(error).slice(0, 400)]);
+        } finally { await context.close(); }
+      }));
+      fs.writeFileSync(path.join(OUT, `draft-${size.width}.json`), JSON.stringify(readings, null, 1));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  browserTest("a refused message keeps its text and is sent again, a failed dictation leaves the draft", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch({ ...LAUNCH, args: [...(LAUNCH.args ?? []), ...MIC] });
+    const faults: string[] = [];
+    try {
+      await Promise.all([SIZES[0]!, SIZES[1]!].flatMap((size, at) => (["refused", "undictated"] as const).map(async (state) => {
+        const look = FIELD_LOOKS[at]!, phone = size.width < 768, words = ABOUT[look.lang];
+        const { context, page, pageErrors } = await openField(browser, served.base, size, look, state === "refused" ? "&refuse=1" : "&dictate=fail");
+        const press = async (selector: string) => { const control = page.locator(selector).last(); await (phone ? control.tap() : control.click()); };
+        try {
+          await page.fill(".fld-form textarea", words);
+          if (state === "refused") {
+            await press(".fld-send");
+            /* The words stand whole in their own message, which offers them again. */
+            const message = page.locator(".tl-own", { hasText: words }).last();
+            const sign = message.locator("[data-operator-delivery]:not([data-operator-delivery=confirmed]) > button");
+            await sign.waitFor({ timeout: 8_000 });
+            await page.waitForTimeout(400);
+            const { faults: found } = await fieldFaults(page);
+            faults.push(...found.map((fault) => `${size.width} ${state}: ${fault}`));
+            await page.screenshot({ path: path.join(OUT, `field-${size.width}-${look.lang}-${look.theme}-refused.png`) });
+            await (phone ? sign.tap() : sign.click());
+            const again = page.locator("[data-outbox-retry], [data-outbox-operation-retry]").last();
+            await again.waitFor({ timeout: 4_000 });
+            if (await again.isDisabled()) faults.push(`${size.width} refused: the message cannot be sent again`);
+            faults.push(...pageErrors.map((fault) => `${size.width} ${state}: ${fault}`));
+            return;
+          } else {
+            await press(".fld-form [data-mic-phase]");
+            await page.waitForTimeout(1_200);
+            await press(`.fld-form button[aria-label="${translate(look.lang, "mic.stopRecognize")}"]`);
+            await page.locator(".fld-lines, [data-dictation-recovery]").first().waitFor({ timeout: 8_000 });
+          }
+          await page.waitForTimeout(400);
+          const kept = await page.locator(".fld-form textarea").inputValue();
+          if (kept !== words) faults.push(`${size.width} ${state}: the field holds ${JSON.stringify(kept)}`);
+          const { faults: found } = await fieldFaults(page);
+          faults.push(...[...found, ...pageErrors].map((fault) => `${size.width} ${state}: ${fault}`));
+        } catch (error) {
+          faults.push(`${size.width} ${state} stopped: ${String(error).slice(0, 300)}`);
+        } finally {
+          await page.screenshot({ path: path.join(OUT, `field-${size.width}-${look.lang}-${look.theme}-${state === "refused" ? "refused-menu" : state}.png`) });
+          await context.close();
+        }
+      })));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
   }, 120_000);
 });

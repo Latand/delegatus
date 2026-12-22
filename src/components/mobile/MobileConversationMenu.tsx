@@ -1,7 +1,7 @@
 "use client";
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { ArrowRightLeft, Bot, Boxes, ChevronRight, CornerDownRight, Crown, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
+import { ArrowRightLeft, AudioLines, Bot, Boxes, ChevronRight, CornerDownRight, Crown, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
 
 import { useState } from "react";
 
@@ -18,6 +18,7 @@ import { AttachTerminalDialog } from "../AttachTerminalDialog";
 import { canHandoff } from "../HandoffHandle";
 import { useAgentControlActions } from "../AgentControlStrip";
 import { useProcessKill } from "../TaskHeader";
+import { showPhoneVoice, usePhoneVoice } from "../voiceCompanion/phoneVoiceStore";
 import { conversationModelLabel, effortTitle, engineBadge } from "../utils";
 import { MobileMeter } from "./MobileMeter";
 import { MobileSheet, MobileSheetFold, MobileSheetRow } from "./MobileSheet";
@@ -136,6 +137,7 @@ export function MobileConversationMenu({
   const { t } = useLocale();
   const actions = useAgentControlActions(file);
   const kill = useProcessKill(file);
+  const voice = usePhoneVoice();
   const bits = chatStateBits(t, file, { seatWaiting, decisionWaiting });
   const badge = engineBadge(file);
   const controls = actions.caps.controls;
@@ -199,6 +201,15 @@ export function MobileConversationMenu({
               never behind a section. Everything else is one of the named
               rows below, which open in place, one at a time
               (docs/design/compact-card-menu.md). */}
+          {/* The voice head hidden from its own sheet comes back from here, only while it is hidden. */}
+          {voice.available && voice.hidden ? (
+            <MobileSheetRow
+              icon={<AudioLines className="h-[18px] w-[18px]" aria-hidden />}
+              label={t("voiceCompanion.show")}
+              onSelect={act(showPhoneVoice)}
+              attrs={{ "data-mobile2-menu-row": "voice-show" }}
+            />
+          ) : null}
           {/* What used to be two strips under the header: the pinned message
               and the background tasks. Each opens its own sheet, and neither
               marks the header button — the menu is where they live. */}

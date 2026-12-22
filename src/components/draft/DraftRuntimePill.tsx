@@ -72,6 +72,8 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
   const short = ENGINE_MODELS[engine].find((model) => model.id === launch.model)?.shortLabel ?? launch.model;
   /* Ultrafast by the tier's own name, as a conversation's face says it. */
   const text = [launchEngineLabel(engine), short, tier, ultrafast ? "Ultrafast" : fast ? t("composer.speedFastTier") : ""].filter(Boolean).join(" · ");
+  /* The face draws the engine and the reasoning; the words name the rest. */
+  const faceText = [short, effort ? "" : tier, ultrafast ? "Ultrafast" : fast ? t("composer.speedFastTier") : ""].filter(Boolean).join(" · ");
   /* Ultrafast is offered as the launch account's catalog lists it, read while the pill is open. */
   const ultraOffer = useCodexTierOffer({ account: launch.launchAccountId, model: launch.model, enabled: open && engine === "codex" });
   const ultra = engine === "codex" ? ultraRowOf(t, ultraOffer, ENGINE_MODELS.codex.find((model) => model.id === launch.model)?.label ?? launch.model) : null;
@@ -176,7 +178,10 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
         open={open}
         disabled={disabled}
         label={`${t("draft.runtimePill")} — ${text}${picked ? ` → ${picked}` : ""}`}
-        text={text}
+        engine={engine}
+        text={faceText}
+        effort={effort}
+        title={text}
         nextAccount={picked || null}
         onToggle={() => (open ? close() : pillRef.current ? show(pillRef.current.ownerDocument) : undefined)}
         onOpen={() => { if (pillRef.current) show(pillRef.current.ownerDocument); }}

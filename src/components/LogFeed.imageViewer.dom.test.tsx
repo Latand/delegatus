@@ -192,10 +192,10 @@ test("arrows walk every picture of the conversation in feed order across the thr
   expect([position(), shown().getAttribute("src")]).toEqual(["6 / 6", FINAL]);
   expect(step("next")).toBeNull();
 
-  /* Each picture keeps the caption its own card gives it. */
+  /* Each picture keeps its own words for a screen reader. */
   press(document.body, "ArrowLeft");
   press(document.body, "ArrowLeft");
-  expect(viewer()!.textContent).toContain("shot-01.png");
+  expect(shown().getAttribute("alt")).toBe(viewer()!.getAttribute("aria-label"));
 
   press(document.body, "Escape");
   expect(isOpen()).toBe(false);
@@ -205,33 +205,31 @@ test("the edge buttons step like the arrows, and every move resets zoom and pan"
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   await open(host!, INBOX);
   expect(position()).toBe("4 / 6");
-  const zoomIn = viewer()!.querySelector<HTMLButtonElement>('[aria-label="Zoom in"]')!;
-  fire(zoomIn, clickAt(0, 0));
+  press(document.body, "+");
   expect(shown().getAttribute("style")).toContain("scale(1.4)");
 
   tap(step("next")!, 1400, 450, step("next")!, "touch");
   expect([position(), shown().getAttribute("src")]).toEqual(["5 / 6", FRAME]);
   expect(shown().getAttribute("style")).toContain("translate(0px, 0px) scale(1)");
-  expect(viewer()!.querySelector('[aria-label="Reset zoom"]')!.textContent).toBe("100%");
 
   tap(step("previous")!, 40, 450);
   expect([position(), shown().getAttribute("src")]).toEqual(["4 / 6", INBOX]);
 
   /* The arrows reset the same way, after a zoom and after a pan. */
-  const zoomed = () => [shown().getAttribute("style"), viewer()!.querySelector('[aria-label="Reset zoom"]')!.textContent];
-  fire(zoomIn, clickAt(0, 0));
-  expect(zoomed()).toEqual(["transform: translate(0px, 0px) scale(1.4);", "140%"]);
+  const zoomed = () => shown().getAttribute("style");
+  press(document.body, "+");
+  expect(zoomed()).toBe("transform: translate(0px, 0px) scale(1.4);");
   press(document.body, "ArrowRight");
-  expect([position(), ...zoomed()]).toEqual(["5 / 6", "transform: translate(0px, 0px) scale(1);", "100%"]);
+  expect([position(), zoomed()]).toEqual(["5 / 6", "transform: translate(0px, 0px) scale(1);"]);
   /* A mouse can pan once the picture is zoomed. */
-  fire(zoomIn, clickAt(0, 0));
+  press(document.body, "+");
   const area = shown().parentElement!;
   fire(shown(), pointer("pointerdown", 720, 450));
   fire(area, pointer("pointermove", 760, 480));
   fire(area, pointer("pointerup", 760, 480));
-  expect(zoomed()).toEqual(["transform: translate(40px, 30px) scale(1.4);", "140%"]);
+  expect(zoomed()).toBe("transform: translate(40px, 30px) scale(1.4);");
   press(document.body, "ArrowLeft");
-  expect([position(), ...zoomed()]).toEqual(["4 / 6", "transform: translate(0px, 0px) scale(1);", "100%"]);
+  expect([position(), zoomed()]).toEqual(["4 / 6", "transform: translate(0px, 0px) scale(1);"]);
 });
 
 test("a picture an answer shows twice opens at the copy that was clicked", async () => {
@@ -394,10 +392,10 @@ test("a click on the dimmed area around the picture closes the viewer, and a cli
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   await open(host!, AFTER);
   const area = shown().parentElement!;
-  fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
+  press(document.body, "+");
   tap(shown(), 720, 450, area);
   expect(isOpen()).toBe(true);
-  tap(viewer()!.querySelector('[aria-label="Zoom out"]')!, 1300, 20);
+  tap(viewer()!.querySelector("[data-viewer-track]")!, 720, 880);
   expect(isOpen()).toBe(true);
 
   tap(area, 60, 450);
@@ -413,7 +411,7 @@ test("a pan that ends off the picture keeps the viewer open, and a still click t
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   unfold(host!);
   await open(host!, FRAME);
-  fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
+  press(document.body, "+");
   const area = shown().parentElement!;
   fire(shown(), pointer("pointerdown", 720, 450));
   fire(area, pointer("pointermove", 900, 700));

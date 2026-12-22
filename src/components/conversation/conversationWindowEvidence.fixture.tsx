@@ -35,12 +35,12 @@ import { setLocale, useLocale, type Locale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { LogTailState } from "@/hooks/useLogTail";
-import { useComposer } from "@/hooks/useComposer";
+import { useComposer, useKeyboardInset } from "@/hooks/useComposer";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 
 import { BranchPane } from "@/components/BranchPane";
 import { RuntimePill } from "@/components/RuntimePill";
-import { ComposerBar, composerSlotKind, type ComposerSlotKind } from "@/components/ComposerBar";
+import { ComposerBar } from "@/components/ComposerBar";
 import { MobileBarTitle, MobileShell } from "@/components/mobile/MobileShell";
 import { ChatBarTitle } from "@/components/mobile/MobileFocusView";
 import { conversationFrameRole } from "@/lib/roleFrames";
@@ -102,6 +102,10 @@ import {
 import { messageTextExcerpt } from "@/lib/messageTextAttachment";
 import { ConversationRoleScope } from "@/components/brand/RoleAvatar";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
+import { MobileConversationMenu } from "@/components/mobile/MobileConversationMenu";
+import { setVoiceCompanionAdapterForTests, VoiceCompanionHost } from "@/components/voiceCompanion/VoiceCompanionHost";
+import { scenarioScript } from "@/lib/voiceCompanion/scenarios";
+import { createSimulatedCompanion, realClock } from "@/lib/voiceCompanion/simulator";
 
 const params = new URLSearchParams(window.location.search);
 let longTextAttempts = 0;
@@ -330,16 +334,8 @@ const ORPHANED_FILE = {
 /**
  * The composer on a conversation whose host is gone: text in the field, an
  * image staged beside it, Send live. Every prop the old gates worked through —
- * `showImage`, `imageDisabled`, `sendDisabledReason`, and the phone's
- * `sendSlot` — is derived here exactly as `ConversationComposer` derives it, from the
- * matrix's verdict and `composerSlotKind`.
- *
- * The slot matters most and was the piece a standalone `ComposerBar` used to
- * skip. On a phone the one control under the field IS the send, and a stopped
- * host used to turn it into «Respawn» — the restore-first button this work
- * removes. A frame that mounted the bar without a slot could never show that,
- * so it is wired from the same inputs the pane uses: offline, working, and
- * whether a draft is in the field.
+ * `showImage`, `imageDisabled` and `sendDisabledReason` — is derived here
+ * exactly as `ConversationComposer` derives it, from the matrix's verdict.
  */
 function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWindowCase }) {
   const { t } = useLocale();
@@ -361,18 +357,6 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     staged.current = true;
     addFiles([pngFile()]);
   }, [addFiles]);
-  /* The pane's own inputs: the bus is up, no turn is running, and the
-     operator has written something. */
-  const slotKind: ComposerSlotKind = composerSlotKind({
-    offline: false,
-    working: false,
-    hasDraft: composer.hasText || composer.attachments.images.length > 0,
-  });
-  const SLOT: Record<ComposerSlotKind, { label: string; text?: string }> = {
-    send: { label: t("composer.sendToAgent") },
-    stop: { label: t("mobile2.composer.stop") },
-    queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
-  };
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
       <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: DEAD_SENT }} /></div>
@@ -382,10 +366,9 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
         textareaAriaLabel={t("composer.sendStructuredAria")}
         imageAriaLabel={t("composer.addAttachments")}
         leftSlot={null}
-        sendSlot={{ kind: slotKind, ...SLOT[slotKind] }}
         sendLabelIdle={t("composer.sendToAgent")}
         sendLabelRecording={t("composer.sendToAgent")}
-        sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+        sendWord={t("common.send")}
         showImage={sendCap.state !== "hidden"}
         imageDisabled={imageCap.state !== "enabled"}
         imageDisabledReason={imageCap.state === "disabled" ? t(imageCap.reason) : undefined}
@@ -1454,10 +1437,9 @@ function DeliveryCheckCardFixture() {
         textareaAriaLabel={t("composer.sendStructuredAria")}
         imageAriaLabel={t("composer.addAttachments")}
         leftSlot={null}
-        sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
         sendLabelIdle={t("composer.sendToAgent")}
         sendLabelRecording={t("composer.sendToAgent")}
-        sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+        sendWord={t("common.send")}
         showImage
         receipts={discarded ? undefined : (
           <RuntimeComposerReceipts
@@ -1549,27 +1531,21 @@ function ConsumedDeliveryFixture() {
             toggle: t("composer.context.toggle"), queue: t("queue.queueMessage"), menu: t("composer.sendMenuTitle"),
           }) });
         }}
-        className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
-        isMobile ? "max-h-[min(38dvh,20rem)] py-1.5" : "max-h-[40%] py-2"}`}>
+        className="fld-form" data-phone={isMobile ? "" : undefined} style={{ maxHeight: isMobile ? "min(38dvh,20rem)" : "40%" }}>
       <ComposerBar
         composer={composer}
         placeholder={t("composer.placeholderSend")}
         textareaAriaLabel={t("composer.sendStructuredAria")}
         imageAriaLabel={t("composer.addAttachments")}
         leftSlot={null}
-        sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
         sendLabelIdle={t("composer.sendToAgent")}
         sendLabelRecording={t("composer.sendToAgent")}
-        sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+        sendWord={t("common.send")}
         showImage
         rowControls={isMobile ? undefined : (
           <span className="flex min-w-0 items-center gap-1"><span ref={setChipSlot} data-receipts-chip-slot="" className="contents" /></span>
         )}
-        statusLine={isMobile ? (
-          <div data-composer-status-line="" hidden={receiptsOpen} className="flex min-h-11 min-w-0 items-center gap-1">
-            <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
-          </div>
-        ) : undefined}
+        over={isMobile ? { hidden: receiptsOpen, voice: <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />, side: null } : undefined}
         queuePanel={<NativeQueuePanel view={view} unresolved={[]} error={null} thread={{ model: null, effort: null }}
           cardId="conversation_consumed" mintKey={() => "consumed-edit"} submit={async () => ({ ok: true })} onRefresh={() => {}} t={t} />}
         receiptsHidden={!receiptsDrawn}
@@ -1626,27 +1602,21 @@ function UnconfirmedAcknowledgedFixture() {
       <div data-evidence-transcript className="my-3 flex min-h-0 flex-1 items-start justify-start overflow-hidden">
         <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface border border-border px-4 py-2.5">Ready for the next task.</div>
       </div>
-      <div className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
-        isMobile ? "max-h-[min(38dvh,20rem)] py-1.5" : "max-h-[40%] py-2"}`}>
+      <div className="fld-form" data-phone={isMobile ? "" : undefined} style={{ maxHeight: isMobile ? "min(38dvh,20rem)" : "40%" }}>
         <ComposerBar
           composer={composer}
           placeholder={t("composer.placeholderSend")}
           textareaAriaLabel={t("composer.sendStructuredAria")}
           imageAriaLabel={t("composer.addAttachments")}
           leftSlot={null}
-          sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
           sendLabelIdle={t("composer.sendToAgent")}
           sendLabelRecording={t("composer.sendToAgent")}
-          sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+          sendWord={t("common.send")}
           showImage
           rowControls={isMobile ? undefined : (
             <span className="flex min-w-0 items-center gap-1"><span ref={setChipSlot} data-receipts-chip-slot="" className="contents" /></span>
           )}
-          statusLine={isMobile ? (
-            <div data-composer-status-line="" hidden={receiptsOpen} className="flex min-h-11 min-w-0 items-center gap-1">
-              <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
-            </div>
-          ) : undefined}
+          over={isMobile ? { hidden: receiptsOpen, voice: <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />, side: null } : undefined}
           receiptsHidden={!receiptsDrawn}
           receiptsMinHeight={receiptsOpen ? receiptsFirstRowSpace : null}
           receipts={<RuntimeComposerReceipts receipts={receipts} acknowledged={acknowledged} discardFailures={discardFailures}
@@ -1787,17 +1757,16 @@ function UnconfirmedDeliveryFixture() {
           <UnconfirmedMessageRows conversation={UNCONFIRMED_CONVERSATION} />
         </div>
       </div>
-      <div className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 ${isMobile ? "py-1.5" : "py-2"}`}>
+      <div className="fld-form" data-phone={isMobile ? "" : undefined}>
         <ComposerBar
           composer={composer}
           placeholder={t("composer.placeholderSend")}
           textareaAriaLabel={t("composer.sendStructuredAria")}
           imageAriaLabel={t("composer.addAttachments")}
           leftSlot={null}
-          sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
           sendLabelIdle={t("composer.sendToAgent")}
           sendLabelRecording={t("composer.sendToAgent")}
-          sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+          sendWord={t("common.send")}
           showImage
           rowControls={isMobile ? undefined : (
             <span className="flex min-w-0 items-center gap-1">
@@ -1806,15 +1775,11 @@ function UnconfirmedDeliveryFixture() {
               <OwnMessageStepControl steps={steps} phone={false} />
             </span>
           )}
-          statusLine={isMobile ? (
-            <div data-composer-status-line="" hidden={receiptsOpen} className="flex min-h-11 min-w-0 items-center gap-1">
-              <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />
-              <span className="ml-auto flex min-w-0 shrink-0 items-center">
-                <UnconfirmedCounter cardId={UNCONFIRMED_CONVERSATION} />
-                <OwnMessageStepControl steps={steps} phone />
-              </span>
-            </div>
-          ) : undefined}
+          over={isMobile ? {
+            hidden: receiptsOpen,
+            voice: <span ref={setChipSlot} data-receipts-chip-slot="" className="contents" />,
+            side: <><UnconfirmedCounter cardId={UNCONFIRMED_CONVERSATION} /><OwnMessageStepControl steps={steps} phone /></>,
+          } : undefined}
           receiptsHidden={!receiptsDrawn}
           receipts={<RuntimeComposerReceipts receipts={receipts} feedConversation={UNCONFIRMED_CONVERSATION}
             onRetry={(receipt, mode) => {
@@ -1948,10 +1913,9 @@ function RuntimeModelFaceFixture() {
         textareaAriaLabel={t("composer.sendStructuredAria")}
         imageAriaLabel={t("composer.addAttachments")}
         leftSlot={<RuntimePill file={file} surface="structured" runtimeSettings={{ perTurnEffort: true, perTurnModel: false }} />}
-        sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
         sendLabelIdle={t("composer.sendToAgent")}
         sendLabelRecording={t("composer.sendToAgent")}
-        sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas"
+        sendWord={t("common.send")}
         showImage
       />
     </div>
@@ -2131,7 +2095,7 @@ function OwnMessageStepsPane({ file, surface, paneWidth }: { file: FileEntry; su
         {surface === "orchestrator" || surface === "seat" ? (
           <div data-link-path={file.path} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-border bg-card">
             {/* The board's seat carries the host's controls in its own header. */}
-            <OrchestratorConversation file={file} projectName="delegatus" hostControls={surface !== "seat"} />
+            <OrchestratorConversation file={file} projectName="delegatus" />
           </div>
         ) : (
           <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
@@ -2444,6 +2408,35 @@ function mountTimeline(root: HTMLElement): void {
   setLogFeedDependenciesForTests({ useLogTail: () => useSyncExternalStore(subscribe, () => tail, () => tail) });
   installFakeComposerHost();
   if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]));
+  /* `owed=1`: a message nobody could confirm. `refuse=1`: the server refuses the next send. */
+  if (params.has("owed")) {
+    fakeHost.receipts = [{
+      operationId: "timeline-owed", idempotencyKey: "timeline-owed-key", conversationId, kind: "send", status: "failed", revision: 3,
+      text: UNCONFIRMED_COPY[lang].owed[0], at: new Date(Date.now() - 40_000).toISOString(),
+      reason: "delivery was started by an earlier executor; whether it reached the recipient is unverified", resend: "verify-first",
+    } as RuntimeReceipt];
+  }
+  if (params.has("refuse")) fakeHost.scenario = "safe-failure";
+  /* `dictate=1` answers a recording with words, `dictate=fail` with nothing. */
+  if (params.has("dictate")) {
+    const answer = window.fetch;
+    window.fetch = (async (input, init) => {
+      const { pathname } = new URL(String(input instanceof Request ? input.url : input), location.href);
+      if (pathname !== "/api/transcribe") return answer(input, init);
+      return params.get("dictate") === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : Response.json({ text: DICTATION_RECOVERED[lang] });
+    }) as typeof fetch;
+  }
+  /* `voice=1`: the voice companion is on; a call it starts talks. */
+  if (params.has("voice")) {
+    const answer = window.fetch;
+    window.fetch = (async (input, init) => String(input).includes("/api/voice-companion/settings")
+      ? Response.json({ enabled: true, backend: "api", monthlyCapUsd: 20, keySource: "file", keyEnvironment: "OPENAI_API_KEY", month: "2026-12", usageUsd: 0.4, reservedUsd: 0, incomplete: false, uncertainSession: false })
+      : answer(input, init)) as typeof fetch;
+    setVoiceCompanionAdapterForTests(() => createSimulatedCompanion({
+      clock: realClock(), script: scenarioScript("long", lang),
+      recipient: { project: "demo", conversationId, seatEpoch: 1, engine },
+    }));
+  }
   const add = (more: readonly string[]) => { if (more.length) lines = [...lines, ...more]; };
   const report = (host: { item: unknown; phase: "started" | "completed" } | null, at: number) => {
     if (host) liveTurn = projectRuntimeLiveTurnItem(liveTurn, "turn-1", host.item, host.phase, new Date(at).toISOString());
@@ -2474,16 +2467,21 @@ function mountTimeline(root: HTMLElement): void {
       return events.length;
     },
     arrive: (kind) => {
-      if (kind === "end") running = false;
+      if (kind === "end") { running = false; fakeHost.turn = "idle"; announceHost(); }
       else add(engineLines(engine, [{ say: timelineStepsLast(lang) }], Date.now(), gap));
       announce();
       render();
     },
   };
   (window as unknown as { timeline: TimelineControls }).timeline = controls;
+  fakeHost.engine = engine;
+  fakeHost.turn = running ? "running" : "idle";
   const surface = params.get("surface") === "orchestrator" ? "orchestrator" : "pane";
   const reactRoot = createRoot(root);
-  const render = () => reactRoot.render(<FinishedAgentView file={file()} surface={surface} wide />);
+  const render = () => reactRoot.render(<>
+    <FinishedAgentView file={file()} surface={surface} wide />
+    {params.has("voice") ? <VoiceCompanionHost project="demo" mobile={window.innerWidth < 768} /> : null}
+  </>);
   render();
 }
 const timelineStepsLast = (lang: "en" | "uk") => { const last = timelineSteps(lang, "done", []).at(-1)!; return "say" in last ? last.say : ""; };
@@ -2496,16 +2494,20 @@ const timelineStepsLast = (lang: "en" | "uk") => { const last = timelineSteps(la
 function FinishedAgentView({ file, surface, wide = false }: { file: FileEntry; surface: "pane" | "orchestrator"; wide?: boolean }) {
   const { t } = useLocale();
   const phone = useIsMobile();
+  const taken = useKeyboardInset();
   const seat = surface === "orchestrator";
   if (phone) {
     return (
-      <div data-evidence-case="finished-agent" data-testid="mobile-chat-shell" className="relative flex h-dvh min-h-0 min-w-0 max-w-[100dvw] flex-col overflow-hidden overflow-x-clip bg-canvas text-primary">
+      <div style={taken > 0 ? { paddingBottom: taken } : undefined} data-evidence-case="finished-agent" data-testid="mobile-chat-shell" className="relative flex h-dvh min-h-0 min-w-0 max-w-[100dvw] flex-col overflow-hidden overflow-x-clip bg-canvas text-primary">
         <MobileShell
           screen="chat"
           screenId={file.conversationId ?? file.path}
           title={<ChatBarTitle file={file} offline={false} stage={null} bump={null} seat={seat} />}
           back
-          renderSheet={() => null}
+          renderSheet={(name, close) => name === "menu" ? (
+            <MobileConversationMenu file={file} stage={null} crowned={false} hostTaskCount={0} projectName="delegatus"
+              onRename={noop} onOpenHost={noop} onClose={close} />
+          ) : null}
         >
           <div data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             <ConversationRoleScope value={conversationFrameRole({ seat, stage: null, file })}>
@@ -2787,7 +2789,7 @@ function InboxFixture() {
   ], 0);
   const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
-  return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
+  return <main data-evidence-case="seat-inbox" className="mx-auto w-full max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
     <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><TimelineItem item={e.item} /></div>)}</MessageProvenanceProvider>
   </main>;
 }
@@ -2843,7 +2845,7 @@ function mountMemberAccounts(root: HTMLElement) {
   const noop = () => {};
   createRoot(root).render(
     <main data-evidence-case="member-accounts" data-who={who} data-pool={pool} className="kb h-dvh bg-canvas p-3 text-primary max-sm:p-0">
-      <div className="agent-drafts mx-auto h-full max-w-[720px]"><div className="agent-draft h-full" data-kanban-draft="member-accounts">
+      <div className="agent-drafts mx-auto h-full w-full max-w-[720px]"><div className="agent-draft h-full" data-kanban-draft="member-accounts">
         <DraftAgentPane draftId="member-accounts" project="atlas" files={[]} onClose={noop} onSpawned={noop} />
       </div></div>
     </main>,
@@ -2896,8 +2898,8 @@ function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: 
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
     <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: recording || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
       textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
-      leftSlot={null} sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
+      leftSlot={null}
       sendLabelIdle={t("composer.sendToAgent")} sendLabelRecording={t("composer.sendToAgent")}
-      sendIdleClassName="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control bg-accent text-canvas" />
+      sendWord={t("common.send")} />
   </main>;
 }

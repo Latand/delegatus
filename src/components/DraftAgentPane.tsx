@@ -959,7 +959,6 @@ export function DraftAgentPane({
           imageAriaLabel={t("draft.addImages")}
           sendLabelIdle={t("composer.launchAgent")}
           sendLabelRecording={t("draft.stopAndLaunch")}
-          sendIdleClassName="border-accent bg-accent hover:opacity-90"
           imageDisabled={spawnImagesDisabled}
           imageDisabledReason={spawnImagesReason}
           sendDisabledReason={blockedReason}

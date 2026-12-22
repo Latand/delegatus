@@ -7243,7 +7243,8 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
       errorChips: chips.map((el) => ({ text: el.textContent, title: el.getAttribute("title") })),
       mandateCards: root.querySelectorAll("[data-mandate-card]").length,
       operatorBubbles: [...root.querySelectorAll("[data-outbox-entry], [data-user-bubble]")].filter((el) => (el.textContent ?? "").includes("Keep the project moving")).length,
-      pill: pill ? (pill.textContent ?? "").trim() : null,
+      /* The reasoning is a scale on the face and a word in the control's title. */
+      pill: pill ? (pill.getAttribute("title") ?? "").trim() : null,
       overflowX: document.documentElement.scrollWidth - innerWidth,
       zeroWidthControls: controls.filter((el) => el.getBoundingClientRect().width < 1).map((el) => el.tagName + (el.getAttribute("aria-label") ? `[${el.getAttribute("aria-label")}]` : "")),
       answer: text.includes("Search: the verifier passed"),
@@ -7831,14 +7832,31 @@ type ContextEvidence = {
 };
 const contextHook = (page: Page, call: "idle" | "running") => page.evaluate((turn) => (window as unknown as { evidence: ContextEvidence }).evidence.setContextTurn(turn), call);
 const composerMode = (page: Page) => page.evaluate(() => document.querySelector("[data-composer-mode]")?.getAttribute("data-composer-mode") ?? "normal");
-const toggleReading = (page: Page) => page.evaluate(() => {
-  const button = document.querySelector<HTMLElement>("[data-composer-context-toggle]");
-  const box = button?.getBoundingClientRect();
-  return button && box ? {
-    pressed: button.getAttribute("aria-pressed"), disabled: button.getAttribute("aria-disabled") === "true",
-    width: Math.round(box.width * 10) / 10, height: Math.round(box.height * 10) / 10,
-  } : null;
+/** What Send looks like and says: its colour, its glyph, its name. */
+const sendFace = (page: Page) => page.evaluate(() => {
+  const send = document.querySelector<HTMLElement>(".fld-send")!;
+  return {
+    color: getComputedStyle(send.querySelector(".fld-send-face")!).backgroundColor,
+    glyph: send.querySelector("svg")?.getAttribute("class") ?? "", label: send.getAttribute("aria-label") ?? "",
+  };
 });
+/** The Context choice: a word in the desktop's row, a switch in the phone's sheet of the next message, which is opened to read it. */
+const contextChoice = (page: Page, phone: boolean) => page.locator(phone ? '[role="dialog"] [data-delivery="context"]' : "[data-composer-context-toggle]");
+const toggleReading = async (page: Page, phone: boolean, keepOpen = false) => {
+  if (phone) await page.locator("[data-mobile2-composer] .fld-model").tap();
+  const button = contextChoice(page, phone);
+  await button.waitFor();
+  if (phone) await page.waitForTimeout(350);
+  const reading = await button.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    return {
+      pressed: element.getAttribute("aria-pressed") ?? element.getAttribute("aria-checked"), disabled: element.getAttribute("aria-disabled") === "true" || (element as HTMLButtonElement).disabled,
+      width: Math.round(box.width * 10) / 10, height: Math.round(box.height * 10) / 10,
+    };
+  });
+  if (phone && !keepOpen) { await page.locator("[data-runtime-sheet-close]").last().tap(); await button.waitFor({ state: "detached" }); }
+  return reading;
+};
 const waitForMode = async (page: Page, want: string, timeoutMs: number) => {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -7872,13 +7890,14 @@ browserTest("composer context mode: the toggle, auto switching and the context r
 
         await page.goto(`${base}/?context-mode=1#c=conversation_running`);
         const input = page.locator("textarea:visible").first();
-        await page.waitForSelector("[data-composer-context-toggle]");
+        await input.waitFor();
         await page.waitForTimeout(600);
 
-        /* 1: idle, off; the phone's target is 44 x 44. */
-        reading.idle = await toggleReading(page);
+        /* 1: idle, off; the phone's switch is at least 44 px tall. */
+        reading.idle = await toggleReading(page, phone);
+        const ordinarySend = await sendFace(page);
         expect((reading.idle as { pressed: string }).pressed).toBe("false");
-        if (phone) expect(reading.idle).toMatchObject({ width: 44, height: 44 });
+        if (phone) expect((reading.idle as { height: number }).height).toBeGreaterThanOrEqual(44);
         await page.screenshot({ path: path.join(out, `${tag}-1-idle.png`) });
 
         /* 2: the turn starts; off at +300 ms, on by +700 ms, dashed box. */
@@ -7889,8 +7908,12 @@ browserTest("composer context mode: the toggle, auto switching and the context r
         await page.waitForTimeout(Math.max(0, 700 - (Date.now() - started)));
         const onAt = Date.now() - started + await waitForMode(page, "context", 1_000);
         reading.enterMs = onAt;
-        reading.running = { toggle: await toggleReading(page), borderStyle: await page.evaluate(() => getComputedStyle(document.querySelector("[data-composer-mode]")!).borderStyle) };
-        expect((reading.running as { borderStyle: string }).borderStyle).toBe("dashed");
+        reading.running = { toggle: await toggleReading(page, phone), send: await sendFace(page) };
+        /* Send says it: its own colour, its glyph and its words. */
+        const contextSend = (reading.running as { send: Awaited<ReturnType<typeof sendFace>> }).send;
+        expect(contextSend.color).not.toBe(ordinarySend.color);
+        expect(contextSend.glyph).not.toBe(ordinarySend.glyph);
+        expect(contextSend.label).toBe(text("composer.context.send"));
         expect((reading.running as { toggle: { pressed: string } }).toggle.pressed).toBe("true");
         await page.screenshot({ path: path.join(out, `${tag}-2-running.png`) });
 
@@ -8026,13 +8049,14 @@ browserTest("composer context mode: the toggle, auto switching and the context r
         /* 10: a host that has not advertised injection: a disabled toggle that says why, as text. */
         const bare = await context.newPage();
         await bare.goto(`${base}/?context-mode=noinject#c=conversation_running`);
-        await bare.waitForSelector("[data-composer-context-toggle]");
+        await bare.locator("textarea:visible").first().waitFor();
         await bare.waitForTimeout(600);
-        const before = await toggleReading(bare);
-        await bare.locator("[data-composer-context-toggle]").click({ force: true });
+        const before = await toggleReading(bare, phone, true);
+        await contextChoice(bare, phone).click({ force: true });
         const reason = text("inject.unsupported");
         await bare.getByText(reason).first().waitFor({ state: "visible", timeout: 2_000 });
-        const after = await toggleReading(bare);
+        if (phone) { const close = bare.locator("[data-mobile2-close]"); if (await close.count()) await close.last().tap(); }
+        const after = await toggleReading(bare, phone);
         readings.push({ width, locale, scheme, noInject: { before, after, reasonVisible: true, reason } });
         expect(before).toMatchObject({ disabled: true, pressed: "false" });
         expect(after).toMatchObject({ disabled: true, pressed: "false" });
@@ -11795,9 +11819,13 @@ describe("prototype review on the phone", () => {
         };
         await pinch(40, 90);
         const viewer = page.locator('[role=dialog]:has([data-lightbox-position])');
-        const zoomed = await viewer.locator('button[aria-label="'+translate(lang, "lightbox.resetZoom")+'"]').innerText();
-        expect(parseInt(zoomed)).toBeGreaterThan(100);
-        await viewer.locator('button[aria-label="'+translate(lang, "lightbox.resetZoom")+'"]').click();
+        /* The viewer draws no zoom of its own: the picture's size says it, and a double tap brings it back to fit. */
+        const scale = () => viewer.locator("img:not([hidden])").evaluate((image) => new DOMMatrix(getComputedStyle(image).transform).a);
+        const zoomed = await scale();
+        expect(zoomed).toBeGreaterThan(1);
+        for (let tap = 0; tap < 2; tap += 1) { await touch(cdp, [[195, 420]]); await pause(page, 90); }
+        await pause(page, 450);
+        expect(await scale()).toBe(1);
         const place = await page.locator('[data-lightbox-position]').innerText();
         await touch(cdp, along([300, 420], [110, 422], 10));
         await page.waitForFunction(before => document.querySelector("[data-lightbox-position]")?.textContent !== before, place);
@@ -12484,6 +12512,16 @@ describe("phone lane checks", () => {
   }, 1_800_000);
 });
 
+/** What the voice head says: in its row in a conversation, in its bubble elsewhere. */
+const VOICE_WORDS = "[data-phone-voice-bubble], [data-phone-voice-said]";
+/** A failure or a change of the connection the head says in a conversation's row. */
+const VOICE_NOTICE = "[data-phone-voice-said][data-code]";
+/** A press of the head opens its sheet; the sheet's own × closes it. */
+const tapVoiceHead = async (page: Page) => {
+  const close = page.locator("[data-phone-voice-sheet] [data-mobile2-close]");
+  await (await close.count() ? close : page.locator("[data-phone-voice-head]")).tap();
+};
+
 describe("phone voice head", () => {
   /*
    * The voice companion's head on the phone (docs/design/phone-voice-head-build.md, the operator's variant 1 of
@@ -12590,9 +12628,11 @@ describe("phone voice head", () => {
     const head = rect(document.querySelector("[data-phone-voice-head]"));
     const bubbleNode = document.querySelector<HTMLElement>("[data-phone-voice-bubble]");
     const bubble = rect(bubbleNode);
+    /* In a conversation the head and its words stand in the row over the field. */
+    const row = document.querySelector<HTMLElement>(".pvc-docked"), saidNode = row?.querySelector<HTMLElement>("[data-phone-voice-said]") ?? null;
     const plateNode = document.querySelector<HTMLElement>("[data-phone-voice-plate]");
     const plate = rect(plateNode);
-    const pop = rect(document.querySelector("[data-phone-voice-pop]"));
+    const pop = rect(document.querySelector("[data-phone-voice-pop], [data-phone-voice-sheet] [role=dialog]"));
     /* What the cleared page hides whole is not on screen: the head and its words stand on the plate, not on those rows. */
     const shown = (item: R) => !plate || area(plate, item) < item.width * item.height - 1;
     const under = (shape: R | null, list: R[]) => Math.round(list.filter(shown).reduce((sum, item) => sum + area(shape, item), 0));
@@ -12619,7 +12659,7 @@ describe("phone voice head", () => {
     const inside = (shape: R | null) => !shape || (shape.x >= 0 && shape.y >= 0 && shape.x + shape.width <= innerWidth + 0.5 && shape.y + shape.height <= innerHeight + 0.5);
     const headNode = document.querySelector<HTMLElement>("[data-phone-voice-head]");
     return {
-      head, bubble, plate, pop, sheet: rect(sheetNode), footer: rect(footerNode),
+      docked: row !== null, head, bubble, plate, pop, sheet: rect(sheetNode), footer: rect(footerNode),
       phase: root?.getAttribute("data-phase") ?? null, side: root?.getAttribute("data-side") ?? null, sheetState: root?.getAttribute("data-sheet") ?? null,
       callStart: Number(root?.getAttribute("data-call-start") ?? NaN),
       chromeLine: chrome.length ? Math.min(...chrome.map(lineAbove)) : null,
@@ -12646,11 +12686,13 @@ describe("phone voice head", () => {
         return { atEnd: body.scrollHeight - body.scrollTop - body.clientHeight < 2, bottom: frame.bottom, lastBottom, padding: parseFloat(getComputedStyle(body).paddingBottom) };
       })(),
       inViewport: inside(head) && inside(bubble) && inside(pop),
-      wordsCut: !!bubbleNode && (() => { const text = bubbleNode.querySelector<HTMLElement>(".vc-text")!; return text.scrollHeight > text.clientHeight + 1; })(),
-      words: bubbleNode?.textContent ?? null,
+      wordsCut: bubbleNode ? (() => { const text = bubbleNode.querySelector<HTMLElement>(".vc-text")!; return text.scrollHeight > text.clientHeight + 1; })()
+        /* Speech in the row is one line that ends in dots; a notice is said whole. */
+        : !!saidNode?.dataset.code && (saidNode.scrollHeight > saidNode.clientHeight + 1 || saidNode.scrollWidth > saidNode.clientWidth + 1),
+      words: (bubbleNode ?? saidNode)?.textContent ?? null,
       dot: rect(document.querySelector("[data-phone-voice-dot]"))?.width ?? null,
       headLook: headNode ? { border: getComputedStyle(headNode).borderTopStyle, character: getComputedStyle(headNode.querySelector(".vc-char")!).opacity } : null,
-      popRows: [...document.querySelectorAll<HTMLElement>("[data-phone-voice-pop] [role=menuitem]")].map((row) => {
+      popRows: [...document.querySelectorAll<HTMLElement>("[data-phone-voice-pop] [role=menuitem], [data-phone-voice-sheet] :is([data-phone-voice-mute], [data-phone-voice-end], [data-phone-voice-resume], [data-phone-voice-talk], [data-phone-voice-settings], [data-phone-voice-transcript], [data-phone-voice-hide])")].map((row) => {
         const r = row.getBoundingClientRect(); const label = document.createRange(); label.selectNodeContents(row);
         return { key: [...row.attributes].find((a) => a.name.startsWith("data-phone-voice-"))?.name.replace("data-phone-voice-", "") ?? null, height: Math.round(r.height), text: row.textContent, cut: label.getBoundingClientRect().right > r.right + 0.5 };
       }),
@@ -12782,7 +12824,7 @@ describe("phone voice head", () => {
             if (!reading.inViewport) fail(scene, "the head, its words or its menu leave the viewport");
             if (reading.sideways > 0) fail(scene, `the page scrolls sideways by ${reading.sideways}px`);
             if (reading.wordsCut) fail(scene, "the bubble's text is cut");
-            if (reading.head && scene !== "drag") {
+            if (reading.head && scene !== "drag" && !reading.docked) {
               if (Math.round(reading.head.width) !== 52 || Math.round(reading.head.height) !== 52) fail(scene, `the head is ${reading.head.width}×${reading.head.height}`);
               /* Over an open sheet the page is dimmed and takes no touch: the sheet's own readings below answer for it. Over a
                  list read away from its end, rows pass under the head as the operator scrolls; at its end the band holds them clear. */
@@ -12804,7 +12846,7 @@ describe("phone voice head", () => {
           };
           const tapAt = async (selector: string) => { await page.waitForSelector(selector, { timeout: 10_000 }); await tap(page, cdp, selector); await pause(page, 300); };
           const headRow = async (row: string) => {
-            if (!await page.locator("[data-phone-voice-pop]").count()) await tapAt(HEAD);
+            if (!await page.locator("[data-phone-voice-pop], [data-phone-voice-sheet]").count()) await tapAt(HEAD);
             await tapAt(`[data-phone-voice-${row}]`);
           };
           const boardOf = async (index: number) => {
@@ -12824,21 +12866,22 @@ describe("phone voice head", () => {
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 500);
               const talk = await shot("talk");
-              if (!talk.bubble || !talk.words) fail("talk", "no words are shown while it speaks");
+              if (!talk.words) fail("talk", "no words are shown while it speaks");
               if (talk.feedAtEnd !== true) fail("talk", "the conversation is not at its end with the band in place");
 
               await tapAt(HEAD);
-              await page.waitForSelector("[data-phone-voice-pop] [data-phone-voice-end]", { timeout: 5_000 });
+              await page.waitForSelector("[data-phone-voice-sheet] [data-phone-voice-end]", { timeout: 5_000 });
               const menu = await shot("menu");
               if (menu.popRows.map((row) => row.key).join() !== "mute,end,hide") fail("menu", `the rows in a call are ${JSON.stringify(menu.popRows.map((row) => row.key))}`);
               if (menu.popRows.some((row) => row.height < 44 || row.cut)) fail("menu", `a row is under 44 px or cut: ${JSON.stringify(menu.popRows)}`);
               if (!/\d+:\d\d/u.test(menu.status ?? "")) fail("menu", `the status line has no clock: ${menu.status}`);
-              await tapAt(HEAD);
+              await tapVoiceHead(page);
+              await page.waitForSelector("[data-phone-voice-sheet]", { state: "detached", timeout: 5_000 });
 
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 10_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 10_000 });
               await page.locator(BAR_MENU).first().click();
               await page.waitForSelector("[data-mobile2-sheet=menu]", { timeout: 10_000 });
               await pause(page, 700);
@@ -12877,14 +12920,14 @@ describe("phone voice head", () => {
               if (hidden.head) fail("hidden", "the head is still on screen after «Сховати»");
               if (hidden.record.closes < 1) fail("hidden", "«Сховати» did not close the call");
               if (!hidden.stored || JSON.parse(hidden.stored).hidden !== true) fail("hidden", `the stored choice reads ${hidden.stored}`);
-              if (before.feedBand === null || hidden.feedBand === null || before.feedBand < 60 || hidden.feedBand !== 0) fail("hidden", `the band did not go with the head: ${before.feedBand} then ${hidden.feedBand}`);
+              if (before.feedBand !== 0 || hidden.feedBand !== 0) fail("hidden", `a conversation keeps a band for the head: ${before.feedBand} then ${hidden.feedBand}`);
               if (hidden.record.starts.length !== 1) fail("hidden", `${hidden.record.starts.length} calls were started`);
             } else if (group === "devices") {
               await page.waitForSelector("[data-mobile-message=agent]", { timeout: 30_000 });
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 400);
               const said = await shot("mic-fallback");
               const normal = (text: string | null) => (text ?? "").replace(/[\s\u200b\u00a0]+/gu, " ").trim();
@@ -12892,10 +12935,10 @@ describe("phone voice head", () => {
               if (said.wordsCut) fail("mic-fallback", "the notice is cut");
 
               await tapAt(HEAD);
-              await page.waitForSelector("[data-phone-voice-pop] [data-phone-voice-mic]", { timeout: 5_000 });
+              await page.waitForSelector("[data-phone-voice-sheet] [data-phone-voice-mic]", { timeout: 5_000 });
               const line = await shot("mic-line");
               const mic = await page.evaluate(() => {
-                const pop = document.querySelector<HTMLElement>("[data-phone-voice-pop]")!.getBoundingClientRect();
+                const pop = document.querySelector<HTMLElement>("[data-phone-voice-sheet] [role=dialog]")!.getBoundingClientRect();
                 const row = document.querySelector<HTMLElement>("[data-phone-voice-mic]")!;
                 const name = row.querySelector<HTMLElement>(".pvc-mic-name")!;
                 const box = row.getBoundingClientRect();
@@ -12910,7 +12953,6 @@ describe("phone voice head", () => {
               if (mic.cut) fail("mic-line", `the line is cut by its box without room (${mic.popWidth}px popover)`);
               if (line.popRows.map((row) => row.key).join() !== "mute,end,settings,hide") fail("mic-line", `the rows are ${JSON.stringify(line.popRows.map((row) => row.key))}`);
               if (line.popRows.some((row) => row.height < 44 || row.cut)) fail("mic-line", `a row is under 44 px or cut: ${JSON.stringify(line.popRows)}`);
-              await tapAt(HEAD);
               await headRow("end");
               await pause(page, 400);
               await tapAt(HEAD);
@@ -12920,7 +12962,7 @@ describe("phone voice head", () => {
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 400);
               const said = await shot("speakers-fallback");
               const normal = (text: string | null) => (text ?? "").replace(/[\s\u200b\u00a0]+/gu, " ").trim();
@@ -12931,7 +12973,7 @@ describe("phone voice head", () => {
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 400);
               step = "open the settings";
               await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-voice-companion-settings")));
@@ -13120,16 +13162,16 @@ describe("phone orchestrator reads", () => {
           await page.goto(`${base}/?voice=reads&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
           const head = page.locator("[data-phone-voice-head]");
           await head.waitFor(); await page.locator("[data-mobile-message=agent]").first().waitFor(); await pause(page, 900);
-          await head.tap(); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-talk]").tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline");
-          await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
           const panel = page.locator("[data-companion-transcript-view]");
           await panel.locator("[data-transcript-report]").waitFor();
           // Capture the settled panel: an entrance frame still shows the page through it.
           await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); const end = animation.effect?.getComputedTiming().endTime; animation.currentTime = typeof end === "number" && Number.isFinite(end) ? end : 0; } });
           expect(await panel.getAttribute("aria-modal")).toBe("true");
           expect(await panel.locator(".vc-answer").textContent()).toBe(text);
-          expect(await page.locator("[data-phone-voice-bubble]").count()).toBe(0);
+          expect(await page.locator(VOICE_NOTICE).count()).toBe(0);
           const geometry = await panel.evaluate(node => {
             const r = node.getBoundingClientRect();
             return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height, sideways: node.scrollWidth - node.clientWidth,
@@ -13163,15 +13205,15 @@ describe("phone orchestrator reads", () => {
           expect(await page.locator("[data-phone-voice]").getAttribute("data-phase")).not.toBe("offline");
           await close.tap(); await panel.waitFor({ state: "detached" });
           await page.waitForFunction(() => document.activeElement?.hasAttribute("data-phone-voice-head"));
-          await head.tap(); await page.locator("[data-phone-voice-end]").tap(); ended = true;
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-end]").tap(); ended = true;
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "offline");
-          await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
           await panel.locator("[data-transcript-report]").waitFor();
           await page.waitForFunction(label => document.querySelector(".pvc-conversation .vc-tr-sub")?.textContent?.includes(label), lang === "uk" ? "завершено" : "ended");
           expect(await panel.locator(".vc-answer").textContent()).toBe(text);
           expect(await panel.locator(".vc-tr-sub").textContent()).toContain(lang === "uk" ? "завершено" : "ended");
           await page.keyboard.press("Escape"); await panel.waitFor({ state: "detached" });
-          await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
           await panel.waitFor();
           await page.locator("[data-phone-voice-conversation]").tap({ position: { x: 2, y: size.height - 2 } });
           await panel.waitFor({ state: "detached" });
@@ -13252,7 +13294,7 @@ describe("phone voice call history", () => {
           const head = page.locator("[data-phone-voice-head]");
           await head.waitFor(); await pause(page, 900);
           expect(await page.evaluate(() => (history.state as { mobile2?: { stack: Array<{ kind: string }> } } | null)?.mobile2?.stack.at(-1)?.kind ?? "board")).toBe("board");
-          await head.tap();
+          await tapVoiceHead(page);
           await page.locator("[data-phone-voice-transcript]").tap();
           const panel = page.locator("[data-companion-transcript-view]");
           const picker = panel.locator("select[data-transcript-calls]");
@@ -13324,7 +13366,7 @@ describe("phone voice drop", () => {
       }
     }
     return { text: node.textContent, inside: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight, clipped,
-      clamped: [...node.querySelectorAll<HTMLElement>(".vc-text")].some(text => text.scrollHeight > text.clientHeight + 1) };
+      clamped: [node as HTMLElement, ...node.querySelectorAll<HTMLElement>(".vc-text")].some(text => text.scrollHeight > text.clientHeight + 1) };
   };
   browserTest("same-part voice recovery notice on phone", async () => {
     const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "phone");
@@ -13344,17 +13386,17 @@ describe("phone voice drop", () => {
           await page.clock.runFor(1_500);
           const head = page.locator("[data-phone-voice-head]");
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
-          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
           await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
           await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.blip());
           await page.clock.runFor(1_500);
-          const notice = page.locator('[data-phone-voice-bubble][data-code="CONNECTION_UNSTEADY"]');
+          const notice = page.locator('[data-phone-voice-said][data-code="CONNECTION_UNSTEADY"]');
           const geometry = await notice.evaluate(voiceBubbleGeometry);
           expect(geometry).toMatchObject({ inside: true, clipped: [], clamped: false });
           expect(geometry.text?.replace(/\u00a0/gu, " ")).toBe(lang === "uk" ? "Перепідключаюся…" : "Reconnecting…");
           await page.screenshot({ path: path.join(out, `${width}-${lang}-${scheme}-same-part.png`) });
-          await head.tap(); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await head.tap();
+          await tapVoiceHead(page); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await tapVoiceHead(page);
           const session = await page.evaluate(() => {
             const control = (window as unknown as { voiceReconnect: Controls }).voiceReconnect;
             control.heal(); return control.read();
@@ -13392,7 +13434,7 @@ describe("phone voice drop", () => {
           await page.clock.runFor(1_500);
           const head = page.locator("[data-phone-voice-head]");
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
-          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
           const root = page.locator("[data-phone-voice]");
           const ring = () => root.evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
@@ -13425,43 +13467,43 @@ describe("phone voice drop", () => {
           await page.clock.runFor(1_500);
           const head = page.locator("[data-phone-voice-head]");
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
-          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
           await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
           const control = (action: "drop" | "release" | "fail") => page.evaluate(action => (window as unknown as { voiceReconnect: Controls }).voiceReconnect[action](), action);
           const capture = async (state: string) => {
             await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 1000; } });
             await page.clock.runFor(400);
-            const bubble = page.locator("[data-phone-voice-bubble]"); await bubble.waitFor();
+            const bubble = page.locator(VOICE_NOTICE); await bubble.waitFor();
             const geometry = await bubble.evaluate(voiceBubbleGeometry);
             expect(geometry.inside).toBe(true); expect(geometry.clipped).toEqual([]); expect(geometry.clamped).toBe(false);
             const frame = `${lang}-${scheme}-${state}.png`; await page.screenshot({ path: path.join(out, frame) }); readings.push({ lang, scheme, state, frame, ...geometry });
           };
           await control("drop"); await page.clock.runFor(300);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "reconnecting");
-          await head.tap(); expect(await page.locator("[data-phone-voice-resume]").count()).toBe(0); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await head.tap();
+          await tapVoiceHead(page); expect(await page.locator("[data-phone-voice-resume]").count()).toBe(0); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await tapVoiceHead(page);
           await capture("reconnecting");
-          await head.tap();
+          await tapVoiceHead(page);
           const mute = page.locator("[data-phone-voice-mute]"); expect(await mute.isEnabled()).toBe(true); await mute.tap();
           expect((await mute.innerText()).trim()).toBe(translate(lang, "voiceCompanion.unmute"));
           expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true);
-          await head.tap();
-          await page.clock.runFor(5_000); await head.tap(); await page.clock.runFor(1_000);
+          await tapVoiceHead(page);
+          await page.clock.runFor(5_000); await tapVoiceHead(page); await page.clock.runFor(1_000);
           const beforeClock = await page.locator("[data-phone-voice-clock]").innerText();
           const seconds = (value: string) => { const parts = value.match(/(\d+):(\d+)/)!; return Number(parts[1]) * 60 + Number(parts[2]); };
-          expect(seconds(beforeClock)).toBeGreaterThanOrEqual(5); await head.tap();
+          expect(seconds(beforeClock)).toBeGreaterThanOrEqual(5); await tapVoiceHead(page);
           await control("release"); await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
-          await head.tap(); expect((await mute.innerText()).trim()).toBe(translate(lang, "voiceCompanion.unmute"));
-          expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true); await head.tap();
-          await head.tap(); expect(seconds(await page.locator("[data-phone-voice-clock]").innerText())).toBeGreaterThanOrEqual(seconds(beforeClock)); await head.tap();
+          await tapVoiceHead(page); expect((await mute.innerText()).trim()).toBe(translate(lang, "voiceCompanion.unmute"));
+          expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true); await tapVoiceHead(page);
+          await tapVoiceHead(page); expect(seconds(await page.locator("[data-phone-voice-clock]").innerText())).toBeGreaterThanOrEqual(seconds(beforeClock)); await tapVoiceHead(page);
           await capture("back");
           await control("fail"); await control("drop"); await page.clock.runFor(60_000);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "offline");
-          await capture("gave-up"); await head.tap(); expect(await page.locator("[data-phone-voice-resume]").isEnabled()).toBe(true);
+          await capture("gave-up"); await tapVoiceHead(page); expect(await page.locator("[data-phone-voice-resume]").isEnabled()).toBe(true);
           const observed = await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read());
           expect(observed.opens).toBe(1); expect(observed.sounds.filter(sound => sound === "give-up")).toHaveLength(1); expect(errors).toEqual([]);
           await page.locator("[data-phone-voice-resume]").tap();
-          await page.waitForFunction(() => document.querySelector("[data-phone-voice-bubble]")?.textContent?.length);
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice-said]")?.textContent?.length);
         } finally { await context.close(); }
       }
       fs.mkdirSync("evidence/voice-companion", { recursive: true });
@@ -13484,7 +13526,7 @@ describe("phone voice drop", () => {
           await page.clock.install({ time: Date.UTC(2026, 10, 4, 12) }); await page.clock.pauseAt(Date.UTC(2026, 10, 4, 12, 1));
           await page.goto(`${base}/?voice=reconnect&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
           await page.clock.runFor(1_500);
-          const head = page.locator("[data-phone-voice-head]"), bubble = page.locator("[data-phone-voice-bubble]");
+          const head = page.locator("[data-phone-voice-head]"), bubble = page.locator(VOICE_NOTICE);
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
           const phase = (value: string) => page.waitForFunction(value => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === value, value);
           const control = (action: "drop" | "release" | "fail") => page.evaluate(action => (window as unknown as { voiceReconnect: Controls }).voiceReconnect[action](), action);
@@ -13494,8 +13536,8 @@ describe("phone voice drop", () => {
             await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 1000; } });
             const name = `${lang}-${scheme}-${state}.png`; await page.screenshot({ path: path.join(out, name) }); return name;
           };
-          const talk = async () => { await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100); await phase("idle"); };
-          const end = async () => { await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-end]").tap(); await phase("offline"); };
+          const talk = async () => { await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100); await phase("idle"); };
+          const end = async () => { await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-end]").tap(); await phase("offline"); };
 
           /* The attempt's start is held by the fixture, so End finds it unanswered. */
           await talk();
@@ -13514,11 +13556,11 @@ describe("phone voice drop", () => {
           await control("release"); await page.clock.runFor(1_000);
           expect(await page.locator("[data-phone-voice]").getAttribute("data-phase")).toBe("offline");
           expect(await bubble.count()).toBe(0); expect(await starts()).toBe(dialled);
-          await head.tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100);
           expect(await page.locator("[data-phone-voice-resume]").count()).toBe(0);
           expect(await page.locator("[data-phone-voice-talk]").isEnabled()).toBe(true);
           const endedMenu = await frame("ended-unanswered-menu");
-          await head.tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100);
           readings.push({ lang, scheme, state: "ended-unanswered", frame: ended, menuFrame: endedMenu, bubbles: 0, label: offline });
 
           /* A later call of the same page says its own reconnect again; its attempt is refused, and End lands in the backoff. */
@@ -13527,13 +13569,13 @@ describe("phone voice drop", () => {
           expect(await bubble.getAttribute("data-code"), "the later reconnect says its line").toBe("RECONNECTING");
           expect(await starts()).toBe(dialled + 2);
           await end();
-          await page.waitForFunction(() => document.querySelector("[data-phone-voice-bubble]")?.getAttribute("data-code") === "CONNECTION_LOST");
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice-said]")?.getAttribute("data-code") === "CONNECTION_LOST");
           await page.clock.runFor(12_400);
           expect(await bubble.getAttribute("data-code"), "the drop line stays past the linger while the call is offered").toBe("CONNECTION_LOST");
           const geometry = await bubble.evaluate(voiceBubbleGeometry);
           expect(geometry.inside).toBe(true); expect(geometry.clipped).toEqual([]); expect(geometry.clamped).toBe(false);
           const backoff = await frame("ended-backoff");
-          await head.tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100);
           const resume = page.locator("[data-phone-voice-resume]");
           expect(await resume.isEnabled()).toBe(true);
           expect((await resume.innerText()).trim()).toBe(translate(lang, "voiceCompanion.reconnect"));
@@ -13618,12 +13660,12 @@ describe("phone voice drop", () => {
           const prefix = `${size.width}x${size.height}-${lang}-${scheme}`;
           const head = page.locator("[data-phone-voice-head]");
           const voice = page.locator("[data-phone-voice]");
-          const bubble = page.locator("[data-phone-voice-bubble]");
+          const bubble = page.locator(VOICE_NOTICE);
           const panel = page.locator("[data-companion-transcript-view]");
           const settled = () => page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); const end = animation.effect?.getComputedTiming().endTime; animation.currentTime = typeof end === "number" && Number.isFinite(end) ? end : 0; } });
           const inside = (box: { x: number; y: number; width: number; height: number } | null) => !!box && box.x >= 0 && box.y >= 0 && box.x + box.width <= size.width + 0.5 && box.y + box.height <= size.height + 0.5;
           const readHistory = async (frame: string, expected: string[]) => {
-            await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+            await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
             await panel.locator("[data-transcript-text]").first().waitFor();
             await page.waitForFunction((last) => document.querySelector("[data-companion-transcript-view]")?.textContent?.includes(last), expected.at(-1)!);
             await settled();
@@ -13641,14 +13683,14 @@ describe("phone voice drop", () => {
 
           await page.goto(`${base}/?voice=drop&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
           await head.waitFor(); await page.locator("[data-mobile-message=agent]").first().waitFor(); await pause(page, 600);
-          await head.tap(); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-talk]").tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline");
           await pause(page, 900);
 
           /* The network goes mid-call. */
           await page.clock.install(); await page.clock.pauseAt(new Date());
           await page.evaluate(() => (window as unknown as { phoneVoice: { lose(): void } }).phoneVoice.lose());
-          await head.tap(); await page.locator("[data-phone-voice-end]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-end]").tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "offline");
           await bubble.waitFor();
           expect(closes.at(-1)).toMatchObject({ action: "close", sessionId: "drop-call-1", reason: "transport" });
@@ -13657,32 +13699,32 @@ describe("phone voice drop", () => {
           expect(inside(await bubble.boundingBox())).toBe(true);
           await settled();
           await page.screenshot({ path: path.join(out, `${prefix}-1-dropped.png`) });
-          await head.tap();
+          await tapVoiceHead(page);
           const resumeRow = page.locator("[data-phone-voice-resume]");
           await resumeRow.waitFor();
           expect(await resumeRow.textContent()).toBe(lang === "uk" ? "Відновити розмову" : "Reconnect");
-          expect(inside(await page.locator("[data-phone-voice-pop]").boundingBox())).toBe(true);
+          expect(inside(await page.locator('[data-phone-voice-sheet] [role="dialog"]').boundingBox())).toBe(true);
           await settled();
           await page.screenshot({ path: path.join(out, `${prefix}-2-menu.png`) });
-          await head.tap();
+          await tapVoiceHead(page);
           const dropped = await readHistory("3-history", said.map(([, text]) => text));
 
           /* A reload: nothing in the page's memory, the call still offered and readable. */
           await page.clock.resume();
           await page.reload();
           await head.waitFor(); await pause(page, 900);
-          await head.tap(); await resumeRow.waitFor();
+          await tapVoiceHead(page); await resumeRow.waitFor();
           await settled();
           await page.screenshot({ path: path.join(out, `${prefix}-4-reloaded-menu.png`) });
-          await head.tap();
+          await tapVoiceHead(page);
           const reloaded = await readHistory("5-reloaded-history", said.map(([, text]) => text));
 
           /* One tap continues the same call. */
-          await head.tap(); await resumeRow.tap();
+          await tapVoiceHead(page); await resumeRow.tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline");
           expect(starts.at(-1)).toMatchObject({ action: "start", resume: "drop-call-1" });
           await bubble.waitFor();
-          await page.waitForFunction((text) => document.querySelector("[data-phone-voice-bubble]")?.textContent?.replace(/\u00a0/gu, " ") === text,
+          await page.waitForFunction((text) => document.querySelector("[data-phone-voice-said]")?.textContent?.replace(/\u00a0/gu, " ") === text,
             lang === "uk" ? "Зʼєднання відновлено." : "Connection restored.");
           expect(inside(await bubble.boundingBox())).toBe(true);
           await settled();
@@ -15589,16 +15631,15 @@ describe("Telegram multiple bots", () => {
 });
 
 /*
- * #1484: the phone composer's tools row lays the settings (model/effort chip,
- * Context toggle) out at the box's left edge and the actions (attach, dictate,
- * mic, send slot) at its right edge, on one line, every control a 44 px box.
+ * #1484: the phone composer's tools row lays the model and its effort out at
+ * the row's left edge and the actions (attach, dictate, mic, send) at its right
+ * edge, on one line, every control a 44 px box.
  * Read at both named phone widths and one between them, plus a landscape phone
  * (either axis under 640 × 600 takes the phone shell), with an empty field,
  * with a draft and while dictating (Chromium's fake microphone), in both
- * languages and both schemes. Recording takes the settings off the row so the
- * meter has width; the actions keep the right edge. Two conversations: a
- * structured Claude one (the chip alone) and the Codex one that offers context
- * mode (the chip and the Context toggle).
+ * languages and both schemes. Two conversations: a structured Claude one and
+ * the Codex one that offers context mode, whose toggle stands in the model's
+ * sheet on a phone and never on this row.
  *
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=… LLV_PHONE_TOOLS_OUT=<scratch> \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "phone composer tools row"
@@ -15642,11 +15683,16 @@ describe("phone composer tools row", () => {
                 return { left: Math.round(r.left * 10) / 10, right: Math.round(r.right * 10) / 10, top: Math.round(r.top * 10) / 10, bottom: Math.round(r.bottom * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 };
               };
               const row = document.querySelector("[data-mobile2-tools]")!;
-              const settings = row.querySelector("[data-mobile2-tools-settings]");
-              const actions = row.querySelector("[data-mobile2-tools-actions]");
+              const settings = row.querySelector(".fld-lead button")?.closest(".fld-lead") ?? null;
+              /* The row's own padding is the edge both groups stand at. */
+              const pad = getComputedStyle(row), whole = row.getBoundingClientRect();
+              const inner = new DOMRect(whole.left + parseFloat(pad.paddingLeft), whole.top, whole.width - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight), whole.height);
+              const acting = [...row.querySelectorAll("button")].filter((element) => element.getClientRects().length > 0 && !settings?.contains(element)).map((element) => element.getBoundingClientRect());
+              const round = (value: number) => Math.round(value * 10) / 10;
+              const actions = acting.length ? { left: round(Math.min(...acting.map((r) => r.left))), right: round(Math.max(...acting.map((r) => r.right))) } : null;
               const name = (element: Element) => element.getAttribute("aria-label") ?? element.textContent?.trim() ?? element.tagName;
               const controls = [...row.querySelectorAll("button")].filter((element) => element.getClientRects().length > 0)
-                .map((element) => ({ name: name(element), toggle: element.hasAttribute("data-composer-context-toggle"), voiceCall: element.getAttribute("data-testid") === "voice-call-button", group: settings?.contains(element) ? "settings" : actions?.contains(element) ? "actions" : "row", box: box(element)! }));
+                .map((element) => ({ name: name(element), toggle: element.hasAttribute("data-composer-context-toggle"), voiceCall: element.getAttribute("data-testid") === "voice-call-button", group: settings?.contains(element) ? "settings" : "actions", box: box(element)! }));
               /* Text measured from its ranges, not its element boxes: each line of
                  visible text on the row and whether its own box clips it. */
               const range = document.createRange();
@@ -15665,7 +15711,7 @@ describe("phone composer tools row", () => {
               }
               const unit = document.querySelector("[data-mobile2-composer]");
               return {
-                row: box(row), settings: box(settings), actions: box(actions), unit: box(unit),
+                row: { ...box(row)!, left: round(inner.left), right: round(inner.right) }, settings: box(settings), actions, unit: box(unit),
                 rowStyle: { paddingLeft: getComputedStyle(unit!).paddingLeft, paddingRight: getComputedStyle(unit!).paddingRight },
                 rowOverflow: row.scrollWidth > row.clientWidth + 0.5,
                 pageOverflow: document.documentElement.scrollWidth > innerWidth,
@@ -15682,8 +15728,8 @@ describe("phone composer tools row", () => {
             if (unitBox) await page.screenshot({ path: path.join(out, `${shot}-unit.png`), clip: { x: 0, y: Math.max(0, unitBox.top - 8), width: viewport.width, height: Math.min(viewport.height - Math.max(0, unitBox.top - 8), unitBox.height + 16) } });
             const { row, settings, actions } = reading;
             if (!row || !actions) { failures.push(`${at}: the tools row is not whole`); continue; }
-            if (scene === "context" && draft !== "recording" && !reading.controls.some((control) => control.group === "settings" && control.toggle)) failures.push(`${at}: the Context toggle is not in the settings group`);
-            if (draft === "recording" ? settings : !settings) failures.push(`${at}: ${settings ? "settings stay on the row while recording" : "no settings group on the row"}`);
+            if (reading.controls.some((control) => control.toggle)) failures.push(`${at}: the Context toggle is on the phone's row`);
+            if (draft !== "recording" && !settings) failures.push(`${at}: no model on the row`);
             if (settings && settings.left - row.left > 1) failures.push(`${at}: settings start ${settings.left - row.left}px in from the row's left edge`);
             if (row.right - actions.right > 1) failures.push(`${at}: actions end ${row.right - actions.right}px short of the row's right edge`);
             if (settings && settings.right > actions.left + 0.5) failures.push(`${at}: settings run into the actions`);
@@ -15700,7 +15746,6 @@ describe("phone composer tools row", () => {
                  belongs to the voice lane; its size stays in the readings. */
               if (!control.voiceCall && (control.box.width < 44 - 0.5 || control.box.height < 44 - 0.5)) failures.push(`${at}: «${control.name}» is ${control.box.width}×${control.box.height}`);
               if (control.box.top < row.top - 0.5 || control.box.bottom > row.bottom + 0.5) failures.push(`${at}: «${control.name}» leaves the row's line`);
-              if (control.group === "row") failures.push(`${at}: «${control.name}» belongs to neither group`);
             }
             const ordered = [...reading.controls].sort((a, b) => a.box.left - b.box.left);
             for (let index = 1; index < ordered.length; index += 1) {
@@ -16097,6 +16142,9 @@ describe("phone composer multiline growth", () => {
             await field.waitFor();
             const tag = `${viewport.width}-${scheme}-${locale}`;
             await field.fill("");
+            /* At rest: a field that is written in stands at its full height at once. */
+            await field.evaluate(element => element.blur());
+            await page.waitForTimeout(100);
             const unit = page.locator("[data-mobile2-composer]");
             const empty = (await field.boundingBox())!.height;
             const emptyUnit = (await unit.boundingBox())!.height;
@@ -16109,7 +16157,7 @@ describe("phone composer multiline growth", () => {
                 expect(box.y).toBeGreaterThanOrEqual(0);
                 expect(box.y + box.height).toBeLessThanOrEqual(visibleHeight + 1);
               }
-              const box = (await page.locator("[data-mobile2-tools-actions]").boundingBox())!;
+              const box = (await page.locator("[data-mobile2-tools]").boundingBox())!;
               expect(box.x).toBeGreaterThanOrEqual(0);
               expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 1);
               expect(box.y + box.height).toBeLessThanOrEqual(visibleHeight + 1);

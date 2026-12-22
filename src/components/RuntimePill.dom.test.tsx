@@ -173,7 +173,7 @@ test("the pill face reads shortLabel · tier and opens a menu with the active ti
     <RuntimePill file={codexFile} surface="structured" runtimeSettings={CODEX_STRUCTURED} />,
   );
   const pill = host.querySelector("[data-runtime-pill]") as HTMLButtonElement;
-  expect(pill.textContent).toContain("5.6-Sol · High");
+  expect(pill.title).toContain("5.6-Sol · High");
   expect(pill.getAttribute("aria-haspopup")).toBe("menu");
   expect(pill.getAttribute("aria-expanded")).toBe("false");
   expect(pill.getAttribute("aria-label")).toContain("Model and reasoning — applies to your next message");
@@ -206,7 +206,7 @@ test("selecting a tier persists the sparse profile, announces, and closes (auto-
   expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ effort: "ultra" });
   // Desktop popover closes on selection; the face re-reads the profile.
   expect(host.querySelector("[data-runtime-popover]")).toBeNull();
-  expect(pill.textContent).toContain("5.6-Sol · Ultra");
+  expect(pill.title).toContain("5.6-Sol · Ultra");
   const status = host.querySelector("[data-runtime-pill-status]")!;
   expect(status.textContent).toBe("Next message: GPT-5.6-Sol · Ultra");
   expect(host.querySelector("[data-runtime-switch-pending]")?.textContent).toBe("switch pending");
@@ -259,7 +259,7 @@ test("a failed structured reconfigure restores the browser profile before future
   const remounted = await renderPill(
     <RuntimePill file={codexFile} surface="structured" runtimeSettings={CODEX_STRUCTURED} />,
   );
-  expect(remounted.host.querySelector("[data-runtime-pill]")?.textContent).toContain("5.6-Sol · High");
+  expect(remounted.host.querySelector("[data-runtime-pill]")?.getAttribute("title")).toContain("5.6-Sol · High");
   await act(async () => remounted.root.unmount());
 });
 
@@ -728,7 +728,7 @@ test("no pill renders for engines without a runtime dial or on surfaces outside 
 });
 
 const claudeSeat: FileEntry = { ...claudeFile, model: "opus", effort: "high" };
-const faceOf = (host: HTMLElement) => host.querySelector("[data-runtime-pill]")?.textContent ?? "";
+const faceOf = (host: HTMLElement) => host.querySelector("[data-runtime-pill]")?.getAttribute("title") ?? "";
 const rerender = async (root: Root, node: React.ReactElement) => {
   await act(async () => {
     root.render(node);

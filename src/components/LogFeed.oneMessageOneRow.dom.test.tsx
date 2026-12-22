@@ -458,8 +458,7 @@ test("every submission path paints the same final-form row", async () => {
   /* The quick reply first, while nothing is in flight: it is the
      override-text submission, taken through the real send menu the operator
      uses, and the path a completed dictation shares. */
-  const send = host.querySelector('button[type="submit"]') as HTMLButtonElement;
-  await settle(() => send.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event));
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
   const quickAck = [...host.ownerDocument.querySelectorAll('[role="menuitem"]')]
     .find((item) => (item.textContent ?? "").includes(translate("en", "composer.quickAckLabel"))) as HTMLButtonElement | undefined;
   expect(quickAck).toBeDefined();

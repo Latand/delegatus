@@ -1,10 +1,9 @@
 "use client";
 
-import { Minus, Plus } from "lucide-react";
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { ChevronLeft, ChevronRight, X } from "@/components/icons";
+import { ChevronLeft, ChevronRight, Trash2, X } from "@/components/icons";
 import { useImageGesture } from "@/hooks/useImageGesture";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { useLocale } from "@/lib/i18n";
@@ -13,8 +12,9 @@ import { Z } from "@/components/layers";
 interface Props {
   src: string;
   alt: string;
+  /** What the picture says, shown only with its source: a file's name is not shown. */
   caption?: string;
-  /** Where the picture came from, on a line of its own under a narrow toolbar. */
+  /** Where the picture came from: with it the caption stands on a line of its own. */
   detail?: string;
   /** The picture's place among the pictures its feed row draws. */
   at?: number;
@@ -76,50 +76,73 @@ function openAt(images: readonly GalleryImage[], opened: GalleryImage, owner: un
 }
 
 /**
- * Fullscreen image viewer: wheel and pinch zoom around the cursor or the
- * fingers, a drag pans a zoomed picture, a double click or tap toggles
- * fit/200% (`useImageGesture`), Esc or a click on the dimmed backdrop closes.
- * ←/→, the edge buttons and a sideways swipe at fit step through the
- * conversation's pictures and stop at either end; a swipe up or down at fit
- * closes. A picture loads when it comes within one step of the shown one,
- * hidden, so it is on screen the moment it is reached. Every picture loaded
- * stays mounted until the viewer closes: a picture no mounted feed row draws
- * has no other holder, and once let go the browser may download it again.
- * A picture with an original carries a two-way switch at the bottom of the
- * screen: the original takes the picture's place at the same zoom and pan.
+ * The conversation's pictures, full screen, opened at the one pressed. The
+ * list is read once, when the viewer opens: it holds still under the operator
+ * while a live feed keeps growing.
  */
 export function Lightbox({ src, alt, caption, detail, at, onShow, action, onClose }: Props) {
-  const { t } = useLocale();
   const gallery = useContext(GalleryContext);
   const owner = useContext(OwnerContext);
-  /* Read once, when the viewer opens: the list holds still under the operator
-     while a live feed keeps growing. */
-  const [{ images, start, before: openedBefore }] = useState(() => openAt(gallery?.() ?? [], { src, alt, caption, detail, at }, owner));
+  const [{ images, start, before }] = useState(() => openAt(gallery?.() ?? [], { src, alt, caption, detail, at }, owner));
   const [index, setIndex] = useState(start);
-  const [before, setBefore] = useState(openedBefore);
-  const told = useRef(onShow);
-  useEffect(() => { told.current = onShow; }, [onShow]);
+  return (
+    <PictureViewer images={images} index={index} startBefore={before} action={index === start ? action : undefined} onClose={onClose}
+      onIndex={(next) => { setIndex(next); onShow?.(images[next]!); }} />
+  );
+}
+
+/** Up to this many pictures each has its own part of the track. */
+const TRACK_PARTS = 10;
+
+/**
+ * The full-screen viewer (docs/design/conversation-rewrite, "Pictures"): the
+ * place among the pictures and the way out at the top, the track at the bottom,
+ * and nothing on the picture. A swipe, the arrow keys and the track step and
+ * stop at either end; two fingers, the wheel, `+` and `-` zoom about the
+ * cursor or the fingers, a drag pans, a double tap goes between fit and 200%
+ * (`useImageGesture`); a pull down or up, Escape, × and a press beside the
+ * picture close.
+ *
+ * A picture loads when it comes within one step of the shown one, hidden, so
+ * it is on screen the moment it is reached, and stays mounted until the viewer
+ * closes: a picture no mounted feed row draws has no other holder, and once
+ * let go the browser may download it again. A picture with an original carries
+ * a two-way switch over the track: the original takes the picture's place at
+ * the same zoom and pan.
+ *
+ * `onRemove` is given for pictures that wait to be sent.
+ */
+export function PictureViewer({ images, index, onIndex, startBefore = false, action, onRemove, onClose }: {
+  images: readonly GalleryImage[];
+  index: number;
+  onIndex: (next: number) => void;
+  /** Opens on the original of a pair. */
+  startBefore?: boolean;
+  /** What the surface that opened the picture can do with that one picture. */
+  action?: ReactNode;
+  onRemove?: (index: number) => void;
+  onClose: () => void;
+}) {
+  const { t } = useLocale();
+  const root = useRef<HTMLDivElement>(null);
+  const [before, setBefore] = useState(startBefore);
   /* The first and the last picture shown so far. A move is one step, so every
      picture between them has been shown too. */
-  const [reach, setReach] = useState({ from: start, to: start });
+  const [reach, setReach] = useState({ from: index, to: index });
+  if (index < reach.from || index > reach.to) setReach({ from: Math.min(reach.from, index), to: Math.max(reach.to, index) });
   const press = useRef<{ x: number; y: number; backdrop: boolean } | null>(null);
 
   useOverlayEscape(onClose);
 
-  const step = (direction: -1 | 1) => {
-    const next = index + direction;
-    if (next >= 0 && next < images.length) show(next);
-  };
+  const step = (direction: -1 | 1) => show(index + direction);
   const { frameRef, imageRef, bind, fit, view, moving, zoomBy, reset } = useImageGesture({ maxScale: MAX_SCALE, zoomedScale: () => 2, swipe: { step, close: onClose } });
-
-  /* Every move, by key, by button or by swipe, starts the next picture unzoomed, on its changed side. */
-  const show = useCallback((next: number) => {
-    setIndex(next);
+  /* Every move, by key, by the track or by a swipe, starts the next picture unzoomed, on its changed side. */
+  const show = (next: number) => {
+    if (next < 0 || next >= images.length || next === index) return;
     setBefore(false);
-    setReach((reach) => ({ from: Math.min(reach.from, next), to: Math.max(reach.to, next) }));
     reset();
-    told.current?.(images[next]!);
-  }, [reset, images]);
+    onIndex(next);
+  };
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
@@ -129,160 +152,147 @@ export function Lightbox({ src, alt, caption, detail, at, onShow, action, onClos
     };
   }, []);
 
+  /* The viewer takes the focus, so a phone's keyboard goes away under it, and
+     gives it back to what had it. */
+  useLayoutEffect(() => {
+    const own = root.current;
+    const opener = document.activeElement as HTMLElement | null;
+    own?.focus({ preventScroll: true });
+    return () => {
+      const now = document.activeElement;
+      if (opener?.isConnected && (!now || now === document.body || own?.contains(now))) opener.focus?.({ preventScroll: true });
+    };
+  }, []);
+
   /* Claimed in the window's capture phase, like Escape, so the board under the
-     viewer never moves on the same press. A text field keeps its arrows. */
+     viewer never moves on the same press. A text field keeps its keys. */
+  const keys = useRef({ show, zoomBy, reset, index });
+  useEffect(() => { keys.current = { show, zoomBy, reset, index }; });
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
       const el = event.target as HTMLElement | null;
       if (el && (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || el.isContentEditable)) return;
+      const now = keys.current;
+      if (event.key === "ArrowLeft") now.show(now.index - 1);
+      else if (event.key === "ArrowRight") now.show(now.index + 1);
+      else if (event.key === "+" || event.key === "=") now.zoomBy(1.4);
+      else if (event.key === "-") now.zoomBy(1 / 1.4);
+      else if (event.key === "0") now.reset();
+      else if (event.key === "Tab") {
+        /* Tab goes round the viewer's own controls. */
+        const stops = [...(root.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? [])].filter((stop) => stop.getClientRects().length > 0);
+        const at = stops.indexOf(document.activeElement as HTMLElement);
+        const next = event.shiftKey ? (at <= 0 ? stops.length - 1 : at - 1) : at === stops.length - 1 ? 0 : at + 1;
+        stops[next]?.focus();
+      } else return;
       event.preventDefault();
       event.stopPropagation();
-      const next = index + (event.key === "ArrowRight" ? 1 : -1);
-      if (next >= 0 && next < images.length) show(next);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [index, images.length, show]);
+  }, []);
 
   const image = images[index]!;
   const showing = before && image.before ? { ...image, ...image.before } : image;
   const first = Math.max(0, reach.from - 1);
   const mounted = Array.from({ length: Math.min(images.length - 1, reach.to + 1) - first + 1 }, (_, at) => first + at);
-  /* A phone's toolbar buttons keep a whole finger's target. */
-  const tool = "inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-white/25 bg-white/10 text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 sm:min-h-0 sm:min-w-0";
-  const edge = "absolute top-1/2 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg border border-white/25 bg-black/40 text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60";
+  const onPicture = (target: EventTarget) => (target as Element).closest("img, button, [data-lightbox-compare], [data-viewer-track]") !== null;
 
   /* Panes on the scheme canvas sit under a CSS transform, which turns the
      transformed ancestor into the containing block for fixed elements — the
      overlay would fill the pane, not the screen. Portal to <body> escapes it. */
   return createPortal(
     <div
-      className={`fixed inset-0 ${Z.overlay} flex flex-col bg-black/85 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] backdrop-blur-sm`}
+      ref={root}
+      className={`viewer ${Z.overlay}`}
+      data-theme="dark"
+      data-picture-viewer=""
       role="dialog"
       aria-modal="true"
       aria-label={showing.alt}
+      tabIndex={-1}
       onPointerDown={(event) => {
-        press.current = { x: event.clientX, y: event.clientY, backdrop: !(event.target as Element).closest("img, button, [data-lightbox-compare]") };
+        press.current = { x: event.clientX, y: event.clientY, backdrop: !onPicture(event.target) };
       }}
       onClick={(event) => {
-        /* The dimmed area closes the viewer: a press that began off the
-           picture and its controls and did not travel. A pan ends with a
-           click wherever the pointer was released, so it never closes. */
+        /* React bubbles a portal's events to the control that opened it. */
+        event.stopPropagation();
+        /* The area beside the picture closes the viewer: a press that began
+           off the picture and its controls and did not travel. A pan ends with
+           a click wherever the pointer was released, so it never closes. */
         const pressed = press.current;
         press.current = null;
-        if (!pressed?.backdrop || (event.target as Element).closest("img, button, [data-lightbox-compare]")) return;
+        if (!pressed?.backdrop || onPicture(event.target)) return;
         if (Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > CLICK_SLOP) return;
         onClose();
       }}
     >
-      <div className={`flex items-center gap-x-2 px-4 py-2.5 ${image.detail ? "flex-wrap gap-y-1" : ""}`}>
-        {images.length > 1 ? (
-          <span data-lightbox-position className="shrink-0 text-[12.5px] font-semibold tabular-nums text-white/85">
-            {image.place ?? `${index + 1} / ${images.length}`}
-          </span>
-        ) : null}
-        {image.detail ? (
-          /* A caption with a source: on a narrow screen the buttons leave it
-             no room, so it takes its own line under them, the name above the
-             source; a wide screen keeps it in the toolbar. */
-          <span data-lightbox-caption className="order-last flex min-w-0 basis-full flex-col text-[12.5px] font-semibold text-white/85 sm:order-none sm:flex-1 sm:basis-0 sm:flex-row sm:gap-1">
-            <span className="min-w-0 truncate">{showing.caption ?? showing.alt}</span>
-            <span data-lightbox-detail className="min-w-0 truncate text-white/65"><span aria-hidden className="hidden sm:inline">· </span>{image.detail}</span>
-          </span>
-        ) : (
-          <span data-lightbox-caption className="min-w-0 truncate text-[12.5px] font-semibold text-white/85">{showing.caption ?? showing.alt}</span>
-        )}
-        <span className="ml-auto flex items-center gap-1.5">
-          {index === start ? action : null}
-          <button
-            className={`${tool} px-2.5 py-1`}
-            aria-label={t("lightbox.zoomOut")}
-            onClick={() => zoomBy(1 / 1.4)}
-          >
-            <Minus className="h-4 w-4" aria-hidden />
-          </button>
-          <button
-            className={`${tool} px-2 py-1 text-[11.5px] font-semibold`}
-            aria-label={t("lightbox.resetZoom")}
-            onClick={reset}
-          >
-            {Math.round(view.scale * 100)}%
-          </button>
-          <button
-            className={`${tool} px-2.5 py-1`}
-            aria-label={t("lightbox.zoomIn")}
-            onClick={() => zoomBy(1.4)}
-          >
-            <Plus className="h-4 w-4" aria-hidden />
-          </button>
-          <button
-            className={`${tool} ml-1 px-2.5 py-1`}
-            aria-label={t("common.close")}
-            onClick={onClose}
-          >
-            <X className="h-4 w-4" aria-hidden />
-          </button>
+      <div className="viewer-bar">
+        <span className="viewer-lead">
+          {onRemove ? (
+            <button type="button" className="viewer-word" data-viewer-remove="" onClick={() => onRemove(index)}><Trash2 aria-hidden />{t("viewer.remove")}</button>
+          ) : action}
         </span>
+        {images.length > 1 ? (
+          <span data-lightbox-position className="viewer-at" aria-live="polite">{image.place ?? `${index + 1} / ${images.length}`}</span>
+        ) : null}
+        <button type="button" className="viewer-close" aria-label={t("common.close")} onClick={onClose}><X aria-hidden /></button>
       </div>
+      {image.detail ? (
+        <p data-lightbox-caption className="viewer-caption">
+          <span>{showing.caption ?? showing.alt}</span>
+          <span data-lightbox-detail>{image.detail}</span>
+        </p>
+      ) : null}
       {/* The hand is read here rather than on the frame, so a finger that
-          lands on an edge button still pinches with one on the picture. */}
-      <div className="relative min-h-0 flex-1 touch-none" {...bind}>
-        <div ref={frameRef} className="h-full overflow-hidden">
-          <div className="flex h-full items-center justify-center">
-            {mounted.flatMap((at) => {
-              const entry = images[at]!;
-              /* An original is loaded with its pair, so the switch shows it at once. */
-              const sides = entry.before ? [{ side: "before" as const, ...entry.before }, { side: "after" as const, ...entry }] : [{ side: "after" as const, ...entry }];
-              return sides.map((picture) => {
-                const current = at === index && (picture.side === "before") === (before && Boolean(entry.before));
-                return (
-                  /* eslint-disable-next-line @next/next/no-img-element */
-                  <img
-                    key={`${at}:${picture.side}`}
-                    ref={current ? imageRef : undefined}
-                    src={picture.src}
-                    alt={picture.alt}
-                    hidden={!current}
-                    data-lightbox-side={entry.before ? picture.side : undefined}
-                    draggable={false}
-                    className={`max-h-full max-w-full select-none ${moving ? "" : "transition-transform duration-75"} ${fit ? "cursor-zoom-in" : "cursor-grab active:cursor-grabbing"}`}
-                    style={current ? { transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})` } : undefined}
-                  />
-                );
-              });
-            })}
-          </div>
+          lands beside the picture still pinches with one on it. */}
+      <div className="viewer-stage" {...bind}>
+        <div ref={frameRef} className="viewer-frame">
+          {mounted.flatMap((at) => {
+            const entry = images[at];
+            if (!entry) return [];
+            /* An original is loaded with its pair, so the switch shows it at once. */
+            const sides = entry.before ? [{ side: "before" as const, ...entry.before }, { side: "after" as const, ...entry }] : [{ side: "after" as const, ...entry }];
+            return sides.map((picture) => {
+              const current = at === index && (picture.side === "before") === (before && Boolean(entry.before));
+              return (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  key={`${picture.src}:${at}:${picture.side}`}
+                  ref={current ? imageRef : undefined}
+                  src={picture.src}
+                  alt={picture.alt}
+                  hidden={!current}
+                  data-lightbox-side={entry.before ? picture.side : undefined}
+                  data-moving={moving ? "" : undefined}
+                  data-fit={fit ? "" : undefined}
+                  draggable={false}
+                  style={current ? { transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})` } : undefined}
+                />
+              );
+            });
+          })}
         </div>
-        {index > 0 ? (
-          <button type="button" data-lightbox-step="previous" className={`${edge} left-2`} aria-label={t("lightbox.previous")} onClick={() => show(index - 1)}>
-            <ChevronLeft className="h-5 w-5" aria-hidden />
-          </button>
-        ) : null}
-        {index < images.length - 1 ? (
-          <button type="button" data-lightbox-step="next" className={`${edge} right-2`} aria-label={t("lightbox.next")} onClick={() => show(index + 1)}>
-            <ChevronRight className="h-5 w-5" aria-hidden />
-          </button>
-        ) : null}
-        {image.before ? (
-          /* Under the thumb on a phone, clear of the edge buttons. */
-          <div role="group" aria-label={t("lightbox.compare")} data-lightbox-compare="" className="absolute bottom-3 left-1/2 flex -translate-x-1/2 gap-1 rounded-xl border border-white/25 bg-black/55 p-1">
-            {([["before", "lightbox.original"], ["after", "lightbox.changed"]] as const).map(([side, key]) => (
-              <button
-                key={side}
-                type="button"
-                data-lightbox-compare-side={side}
-                aria-pressed={before === (side === "before")}
-                className="inline-flex min-h-11 items-center rounded-lg px-3.5 text-[12.5px] font-semibold text-white/80 hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 aria-pressed:bg-white/90 aria-pressed:text-black sm:min-h-8"
-                onClick={() => setBefore(side === "before")}
-              >
-                {t(key)}
-              </button>
-            ))}
-          </div>
-        ) : null}
       </div>
+      {image.before ? (
+        <div role="group" aria-label={t("lightbox.compare")} data-lightbox-compare="" className="viewer-compare">
+          {([["before", "lightbox.original"], ["after", "lightbox.changed"]] as const).map(([side, key]) => (
+            <button key={side} type="button" data-lightbox-compare-side={side} aria-pressed={before === (side === "before")} onClick={() => setBefore(side === "before")}>{t(key)}</button>
+          ))}
+        </div>
+      ) : null}
+      {images.length > 1 ? (
+        <div className="viewer-track" data-viewer-track={images.length > TRACK_PARTS ? "many" : ""}>
+          {index > 0 ? <button type="button" className="viewer-step" data-lightbox-step="previous" aria-label={t("lightbox.previous")} onClick={() => show(index - 1)}><ChevronLeft aria-hidden /></button> : <span className="viewer-step" />}
+          {images.length > TRACK_PARTS ? (
+            <span className="viewer-share" aria-hidden><i style={{ width: `${((index + 1) / images.length) * 100}%` }} /></span>
+          ) : images.map((entry, at) => (
+            <button key={at} type="button" className="viewer-part" aria-label={t("viewer.picture", { n: at + 1 })} aria-current={at === index || undefined} onClick={() => show(at)}><i /></button>
+          ))}
+          {index < images.length - 1 ? <button type="button" className="viewer-step" data-lightbox-step="next" aria-label={t("lightbox.next")} onClick={() => show(index + 1)}><ChevronRight aria-hidden /></button> : <span className="viewer-step" />}
+        </div>
+      ) : null}
     </div>,
     document.body,
   );

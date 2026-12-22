@@ -3,7 +3,7 @@ import { Window } from "happy-dom";
 
 const dom = new Window({ width: 390, height: 844 });
 Object.assign(globalThis, { window: dom, document: dom.document, Node: dom.Node, HTMLElement: dom.HTMLElement, getComputedStyle: dom.getComputedStyle.bind(dom) });
-const { inkEdgeCut, restingDelta, rowEdgeCut } = await import("./feedTopEdge");
+const { inkEdgeCut, restingDelta, rowEdgeCut, tailPlan } = await import("./feedTopEdge");
 
 const ROW_PX = 100;
 const VIEWPORT_PX = 400;
@@ -50,6 +50,16 @@ test("the ink reading also skips the rows above the edge", () => {
   Object.assign(document, { elementFromPoint: () => null });
   expect(inkEdgeCut(feed.scroller)).toBeNull();
   expect(feed.reads()).toBeLessThan(40);
+});
+
+test("a followed feed never pays for a cut row with a blank taller than a line", () => {
+  Object.assign(document, { elementFromPoint: () => null });
+  /* Twenty pixels of the row are left: it leaves whole. */
+  expect(tailPlan(feedAt(500, 250 * ROW_PX + 80).scroller, 0)).toEqual({ spacer: 20 });
+  /* Seventy are left and no line of it is sliced: it stays. */
+  expect(tailPlan(feedAt(500, 250 * ROW_PX + 30).scroller, 0)).toBeNull();
+  /* The blank already under the last row covers what is hidden. */
+  expect(tailPlan(feedAt(500, 250 * ROW_PX + 30).scroller, 32)).toEqual({ back: 30 });
 });
 
 test("a feed with no feed rows still reads every row", () => {

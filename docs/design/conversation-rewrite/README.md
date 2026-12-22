@@ -5,10 +5,11 @@ the full-screen viewer, on the desktop and the phone. The operator chose
 variant 3 of three prototypes in December 2026. The prototypes stay on their own
 branch; only this record is here.
 
-Status: the common ground (`src/components/feed/items/`) and the feed
-(`src/components/feed/timeline/`) are built. Every conversation is drawn by
-them: the agent window, the orchestrator panel, Legatus and the phone. The
-message field and the full-screen viewer are still to come.
+Status: built. The common ground is `src/components/feed/items/`, the feed
+`src/components/feed/timeline/`, the field and its waiting pictures
+`src/components/composer/`, the viewer `src/components/feed/Lightbox.tsx`.
+Every conversation is drawn by them: the agent window, the orchestrator panel,
+Legatus and the phone.
 
 ## What was chosen
 
@@ -71,7 +72,12 @@ scroll, the outbox, the sender of each message and the reader's place.
   code and pictures take the whole column. Rows are 28 px on the desktop and
   44 px on the phone, where text starts 32 px from the edge.
 - **The head of an answer** stays in view while its answer is read. It names
-  the engine, or "Orchestrator · parallel self" in a parallel self's block.
+  the engine, or "Orchestrator · parallel self" in a parallel self's block. The
+  phone lays out every row, so there only the heads around the top edge are
+  sticky (`timeline/stuckHeads.ts`); while the feed flies they are left alone.
+- **A followed phone feed** never starts with a sliced line. It steps back into
+  the blank under the last row, or a blank of at most one row pushes the slice
+  out (`tailPlan` in `feedTopEdge.ts`).
 - **A block keeps its element** while calls join it, when it folds, when an
   older page or a late call lands in front of it, and when Codex replaces a
   script by the calls it made. A live row keeps its element when its record
@@ -106,6 +112,90 @@ compared row by row, what a press opens, and a turn each engine really ran
 | `LiveTurnRows`, `toolBlocks` | the same rows, from `items/live.ts` and `items/blocks.ts` |
 | `TurnStatusBar`, the live-tail pill | `timeline/LivePoint.tsx` |
 | `toolDisclosure` | `timeline/opened.ts` |
+
+## The field
+
+`ComposerBar.tsx` draws one field for a conversation, a draft of an agent and
+a task's form. `field.css` holds its look; `composerScroll.ts` its heights.
+
+**Desktop.** One frame with the text and a row of tools under it. At the left:
+attach, the model with its reasoning as bars, the context mode. At the right:
+the unconfirmed count, own-message steps, ⋯, dictation, Stop and Send. Nothing
+stands between the feed and the field.
+
+- Send is the only filled button. Stop stands beside it only while a turn runs.
+- A pane under 640 px with undelivered messages, and any pane under 560 px,
+  drops the words of Stop and Send. Under 460 px it drops the reasoning bars
+  and the count beside the steps.
+
+**Phone.** The field meets the feed on a hairline. The keyboard decides its
+size:
+
+- With the keyboard away the composer takes at most 40% of the conversation.
+  The field grows with the text up to four lines.
+- While the operator writes, the field has one of two fixed heights, so no
+  typed, dictated or deleted line moves the page. The lower one shows five or
+  six lines, the taller up to twelve; three lines of the feed stay in view.
+- The grip changes the height by a drag, a tap or a key. It is not drawn where
+  the screen has room for one height only, as at 320×568, nor in a draft or a
+  task's form, which have no feed to share the screen with.
+- **The row over the field** is 44 px high and holds the voice with its last
+  words, the unconfirmed count and the own-message steps. It folds away while
+  the operator writes, and on a short screen while pictures wait. During a call
+  it stays.
+
+**The voice head** stands in that row. A press opens its sheet: mute, end,
+conversation, Hide. Outside a conversation, and where a sheet or a viewer lies
+over a live call, it is the round head of
+[phone-voice-head-build.md](../phone-voice-head-build.md).
+
+**An unconfirmed message** keeps its dot on the message. A press opens Send
+again, Discard and Copy: a menu on the desktop, a sheet on the phone. The count
+in the field goes to the next such message. A failed one says its whole cause
+in the menu.
+
+A message the feed has no row for (a record from another device, a send that was
+refused before it had a row) is counted in the field, and a press opens the
+list with Retry and Discard. Nothing is listed before that press.
+
+**A failed dictation** leaves the text and the pictures in the field. **A
+refused message** stays in the feed whole, with Send again, Discard and Copy
+under its dot; what is refused before it became a message stays in the field.
+
+## Pictures
+
+- **Waiting pictures** stand in the field, each whole at its own proportions
+  with its number beside it, in up to two rows. A conversation under 600 px
+  shows one line with the numbers under the pictures. The head says how many
+  there are and has "Clear all". Its words give way on a short screen.
+- **Sent pictures** stand in their message, whole, with their numbers under
+  them.
+- **The viewer** is one component for every picture in the product. The top has
+  the place among the pictures and ×; the bottom a track with a part per
+  picture, up to ten, and one bar beyond that. A waiting picture has Remove at
+  the top left, the only place it can be removed one by one. A picture's file
+  name and size are not shown. A picture with a source (a task's album, a
+  prototype's frame) says its source in a line of its own.
+- **Moves:** arrows, a swipe or the track change the picture. `+`, `-`, the
+  wheel or two fingers zoom about the cursor or the fingers; `0` returns to the
+  whole picture; a double tap goes between whole and 200%. Escape, ×, a pull up
+  or down and a press beside the picture close it.
+- It opens above everything, takes the focus and gives it back.
+
+## Where functions went
+
+| Before | Now |
+| --- | --- |
+| Eye chip over the field | removed |
+| Restore button after a finished turn | removed |
+| File name and bytes in the viewer, zoom buttons | removed; the keys and fingers above |
+| Cards about delivery over the field | the dot on the message and the count in the field |
+| × on a waiting picture | Remove in the viewer |
+| Arrow beside Send with the other ways to send | desktop: ⋯, "Send options"; phone: the model's sheet |
+| Context mode on the phone | a switch at the top of the model's sheet |
+| Opening in a terminal, compacting | desktop: ⋯ in the field; phone: ⋯ in the header |
+| Floating voice head in a conversation | the row over the field; "Show voice" under ⋯ in the header |
+| Agent's status over the field | the live point at the end of the line |
 
 ## Records and items
 
@@ -193,3 +283,21 @@ Claude costs 2–4 ms more. The items keep
 0.6–1.6 MB more, because a row per call replaces a folded group. The Codex
 append is slow in both: this generated window makes the reader start over when
 it slides. `items.performance.test.ts` holds the opening time.
+
+The whole conversation in Chromium, 5,000 lines in 1,500 rows, median of ten
+paired runs against the feed and the field it replaced:
+
+| | Before | Timeline |
+| --- | --- | --- |
+| Opening, 1440 px, main-thread time | 581 ms | 595 ms |
+| Opening, 390 px | 1,000 ms | 830 ms |
+| 90 frames of a fast scroll, 1440 px | 638 ms | 659 ms |
+| 90 frames of a fast scroll, 390 px | 733 ms | 681 ms |
+| Longest of 95% of those frames, 1440 / 390 px | 17.6 / 17.0 ms | 16.8 / 16.9 ms |
+| Memory kept, 1440 / 390 px | 33.5 / 33.4 MB | 33.5 / 33.6 MB |
+
+Single runs spread wider than these differences. A second probe of the phone
+alone, eight paired runs, had the timeline busier: 934 ms against 723 ms over
+the fast scroll, 421 ms against 376 ms over 120 frames at reading speed, with
+the same 17 ms frames. So the phone's scroll drops no frames, and its
+main-thread cost is level at best.

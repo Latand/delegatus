@@ -327,19 +327,9 @@ function press(textarea: HTMLTextAreaElement, key: string, modifiers: { altKey?:
 const menuAction = (host: HTMLElement, label: string) =>
   [...host.ownerDocument.querySelectorAll("button")].find((button) => button.textContent?.includes(label));
 
-/** The send menu opens on the send control's context menu, which is how the
-    composer has always exposed its secondary submissions. */
+/** The other ways to send stand in «⋯» of the field's row of tools. */
 async function openSendMenu(host: HTMLElement): Promise<void> {
-  for (const node of host.querySelectorAll("span")) {
-    const propsKey = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
-    const props = propsKey
-      ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[propsKey]
-      : null;
-    if (typeof props?.onContextMenu !== "function") continue;
-    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
-    return;
-  }
-  throw new Error("the send control exposed no context menu");
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
 }
 
 
@@ -355,7 +345,7 @@ async function type(host: HTMLElement, value: string): Promise<void> {
 
 const toggle = (host: HTMLElement) => host.querySelector<HTMLButtonElement>("[data-composer-context-toggle]");
 const modeOf = (host: HTMLElement) =>
-  host.querySelector("[data-testid=composer-input-unit] > div:not([data-composer-status-line])")!.getAttribute("data-composer-mode");
+  host.querySelector("[data-testid=composer-input-unit]")!.getAttribute("data-mode");
 const sendButton = (host: HTMLElement) =>
   [...host.querySelectorAll("button")].find((button) => button.getAttribute("aria-label")?.includes("Add to the agent's context") || button.getAttribute("aria-label") === "Send to the agent");
 

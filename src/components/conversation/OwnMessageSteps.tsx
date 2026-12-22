@@ -344,7 +344,6 @@ export function useOwnMessageSteps(feed: OwnStepsFeed): OwnSteps {
 }
 
 const STEP_BUTTON = "inline-flex h-full min-w-11 items-center justify-center gap-1 rounded-[8px] text-label font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 disabled:opacity-40";
-const COMPACT_STEP = "composer-ghost inline-flex h-full items-center justify-center text-secondary hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 disabled:opacity-40 disabled:hover:bg-transparent";
 
 /** One arrow: the row's labelled button, or the composer row's bare arrow
     (`compact`), which keeps the same name, keys and focus. */
@@ -373,7 +372,7 @@ function StepButton({ direction, state, onStep, phone, compact = false }: { dire
       disabled={disabled}
       onFocus={() => { focused.current = true; }}
       onBlur={(event) => { if (!event.currentTarget.disabled || event.relatedTarget) focused.current = false; }}
-      className={compact ? `${COMPACT_STEP} ${phone ? "w-11" : "w-7"}` : `${STEP_BUTTON} ${phone ? "flex-1 px-1" : "shrink-0 whitespace-nowrap px-2"}`}
+      className={compact ? "fld-icon" : `${STEP_BUTTON} ${phone ? "flex-1 px-1" : "shrink-0 whitespace-nowrap px-2"}`}
       onClick={() => onStep(direction)}
     >
       <Icon className="h-3.5 w-3.5" aria-hidden />
@@ -417,30 +416,23 @@ export function OwnMessageStepRow({ steps, phone }: { steps: OwnSteps; phone: bo
 }
 
 /**
- * The navigator in the composer's own row (operator, 2026-10-11): «mine 4/4»
- * between the two arrows, one segmented control the height of the row's other
- * controls — 28 px on the desktop's bottom row, a 44 px target on the phone.
- * The arrows keep the row's accessible names and keep the focus in the pane
- * when a step disables them; the count keeps its own name. The outline is an
- * inset ring, so the arrows have the control's whole height.
+ * The navigator in the composer's own row: the count between its two arrows,
+ * with «mine» before it where the row has room for the word. The arrows keep
+ * the row's accessible names and keep the focus in the pane when a step
+ * disables them; the count keeps its own name.
  */
 export function OwnMessageStepControl({ steps, phone }: { steps: OwnSteps; phone: boolean }) {
   const { t } = useLocale();
   const state = useSyncExternalStore(steps.subscribe, steps.read, steps.read);
   return (
-    <div
-      data-own-steps="composer"
-      tabIndex={-1}
-      className={`inline-flex shrink-0 items-stretch overflow-hidden rounded-control bg-card ring-1 ring-inset ring-border ${phone ? "h-11" : "h-7"}`}
-    >
+    <div data-own-steps="composer" tabIndex={-1} className="fld-steps">
       <StepButton direction={-1} state={state} onStep={steps.step} phone={phone} compact />
-      <span className="inline-flex items-center gap-1 border-x border-border px-2 text-label font-semibold text-secondary">
-        <span aria-hidden className="@max-[36rem]:hidden">{t("feed.ownMine")}</span>
+      <span className="fld-steps-count">
+        <span aria-hidden className="fld-mine">{t("feed.ownMine")} </span>
         <span
           data-own-step-control="count"
           aria-label={t(state.olderUnloaded ? "feed.ownCountOlder" : "feed.ownCount", { position: state.position, total: state.total })}
           title="Alt+↑ / Alt+↓"
-          className="whitespace-nowrap tabular-nums"
         >
           {stepCountLabel(state)}
         </span>

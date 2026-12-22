@@ -8,7 +8,8 @@ import { messageTextAttachmentFromText, type MessageTextAttachment } from "@/lib
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Layers, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
+import { BookOpen } from "lucide-react";
+import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
 import { ContextToggle } from "./ContextToggle";
 import { isLaunchPlaceholderPath, isSettledLaunchPlaceholder } from "./launchHistoryModel";
 import { turnReading, useContextMode } from "./composerContextMode";
@@ -58,7 +59,8 @@ import { useNativeQueue, type NativeQueueMutation } from "@/hooks/useNativeQueue
 import { documentHidden } from "@/lib/client/hiddenTraffic";
 
 import { DormantView } from "./conversation/DormantView";
-import { ComposerBar, composerSlotKind, RECEIPTS_FIRST_ROW_CLOSING, type ComposerSlotKind } from "./ComposerBar";
+import { ComposerBar, RECEIPTS_FIRST_ROW_CLOSING, type SendMenuAction } from "./ComposerBar";
+import { publishPhoneVoiceSlot } from "./voiceCompanion/phoneVoiceStore";
 import { AgentControlStatus, AgentInterruptButton, AgentMoreMenu, useAgentControlActionsWith } from "./AgentControlStrip";
 import { AttachTerminalDialog } from "./AttachTerminalDialog";
 import { publishComposerStepsSlot } from "./conversation/composerStepsSlot";
@@ -1199,12 +1201,12 @@ export function RuntimeComposerReceipts({
           setDetailsOpen((open) => !open);
         }}
         title={t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}
-        className="inline-flex shrink-0 items-center gap-1 rounded-control px-2 text-label font-semibold text-secondary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11 sm:h-7"
+        className="fld-word"
       >
-        <CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        <CircleAlert aria-hidden />
         <span className="sr-only">{t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}</span>
         <span aria-hidden className="tabular-nums">{decisionCount}</span>
-        <ChevronRight className={`h-3 w-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-90" : "-rotate-90"}`} aria-hidden />
+        <ChevronRight className={`transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-90" : "-rotate-90"}`} aria-hidden />
       </button>
       {behindChip ? statusRegion : null}
     </>,
@@ -2107,20 +2109,6 @@ export interface ConversationComposerProps {
   taskChipsFor?: string;
 }
 
-/** An element's rendered height, live; 0 while it renders nothing. The
-    observer reports the element once as soon as it observes it, and a height
-    read for another element is never this one's. */
-function useMeasuredHeight(node: HTMLElement | null): number {
-  const [measured, setMeasured] = useState<{ node: HTMLElement | null; height: number }>({ node: null, height: 0 });
-  useEffect(() => {
-    if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => setMeasured({ node, height: Math.round(node.getBoundingClientRect().height) }));
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [node]);
-  return measured.node === node ? measured.height : 0;
-}
-
 /** What a request carries about the board (2026-10-11): a reference only when
     it names something — the tasks attached by a card's button (#2420), or the
     card a generation admitted before then replays under its original key. The
@@ -2340,19 +2328,20 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* And the box itself: the conversation this composer is laid out in. The
      form's budget is a share of it and the field's ceiling is what is left
      inside that share, so both read the same element (#1629). */
-  const { ref: composerBoxRef, height: composerBoxHeight, budget: composerBoxBudget } = useComposerBox(viewActive);
+  const { ref: composerBoxRef, height: composerBoxHeight, budget: composerBoxBudget, column: composerBoxColumn, rows: composerBoxRows } = useComposerBox(viewActive);
   /* HOW MANY SURFACES THE ACCESSORY REGION HOLDS. Two of them are known here;
      the delivery lists are derived far below, out of state this render has not
      reached yet, so the count is published from the render that draws them and
      read here on the next one. A count that arrives one commit later costs the
      field one re-layout — a count guessed here would cost a control. */
   const [accessorySurfaces, setAccessorySurfaces] = useState(0);
-  /* WHAT THIS COMPOSER'S OWN ROW HOLDS (operator, 2026-10-11): nothing is
-     drawn above the input field. The undelivered chip and the own-message
-     navigator sit in the desktop's bottom row and, on the phone, in one row
-     inside the box above the field. The chip is this composer's; the navigator
-     is the feed's, drawn into the place published here. The list behind the
-     chip opens above the field, and the phone's row makes way for it. */
+  /* WHAT THIS COMPOSER'S OWN ROW HOLDS (docs/design/conversation-rewrite, "The
+     field"): on the desktop the undelivered chip, the unconfirmed count and
+     the own-message steps stand in the row of tools; on the phone in one row
+     over the field, which folds away while the operator writes. The chip is
+     this composer's; the steps are the feed's, drawn into the place published
+     here. The list behind the chip opens above the field, and the phone's row
+     makes way for it. */
   const [receiptChipSlot, setReceiptChipSlot] = useState<HTMLElement | null>(null);
   const [receiptsOpen, setReceiptsOpen] = useState(false);
   const [receiptsFirstRowSpace, setReceiptsFirstRowSpace] = useState<number | null>(null);
@@ -2360,10 +2349,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      surface until they say otherwise. */
   const [receiptsDrawn, setReceiptsDrawn] = useState(true);
   const publishStepsSlot = useCallback((node: HTMLElement | null) => (node ? publishComposerStepsSlot(cardId, node) : undefined), [cardId]);
-  const [statusLine, setStatusLine] = useState<HTMLElement | null>(null);
-  /* The phone's row is inside the box with the field, so the field gives up
-     its height and the 6 px gap above it, whenever it shows anything. */
-  const statusLineHeight = useMeasuredHeight(statusLine);
   /* Column reshuffles can remount the composer mid-typing; the draft lives in
      sessionStorage so the text survives the remount. */
   const composer = useComposer({
@@ -2398,10 +2383,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     accessorySurfaces,
     boxHeight: composerBoxHeight,
     boxBudget: composerBoxBudget,
-    innerRows: statusLineHeight ? statusLineHeight + 6 : 0,
-    /* The phone's box grows by the staged pictures' row (the form's maxHeight
-       below), so the draft keeps its height and the transcript gives it up. */
-    stripGrowsBox: true,
+    boxColumn: composerBoxColumn,
+    boxRows: composerBoxRows,
     viewActive,
   });
   /* Pulls the bridge inbox once, at the start of a turn, and only for the voice
@@ -3232,15 +3215,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The undelivered list is a surface of the region only while it is open:
      at rest it is the chip in the composer's own row. */
   const receiptsInRegion = displayedRuntimeReceipts.length > 0 && receiptsDrawn;
-  /* The desktop's staged tray is a surface of the same box, under the
-     controls. The phone's strip is not counted here: its box grows by the
-     strip's row instead (`MOBILE_STAGED_STRIP_PX`), so neither the strip nor
-     the draft is squeezed (2026-12-01: a 1 px sliver of three staged
-     screenshots, and then a five-line draft cut to two lines). */
-  const attachmentsStaged = attachments.attachments.length > 0 && !isMobile;
   const renderedAccessorySurfaces = (callPanelDocked ? 1 : 0) + (queuePanelRendered ? 1 : 0)
-    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0)
-    + (attachmentsStaged ? 1 : 0);
+    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0);
   useEffect(() => {
     setAccessorySurfaces(renderedAccessorySurfaces);
   }, [renderedAccessorySurfaces]);
@@ -5898,56 +5874,28 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       ? t("composer.resolvingAria")
       : t("composer.spawnAria");
 
-  /* ── The phone's send slot (mobile v2 §2 rule 8, §4.2) ──────────────────────
-     The one inline control under the field. It replaced two rows the operator
-     photographed above the keyboard: the live-tail pill and the «working …»
-     status bar. Its kind is decided from the SAME state authority every other
-     phone surface reads (`chatState`), so the slot and the bar's meta line can
-     never disagree about what the conversation is doing. Desktop passes no slot
-     and keeps its plain send. */
+  /* What the conversation is doing, from the same authority every other phone
+     surface reads (`chatState`), so the field and the bar's meta line can
+     never disagree about it. */
   const phoneState = chatState(file);
-  const composerHasDraft = composer.hasText || attachments.images.length > 0 || attachments.files.length > 0;
-  const slotKind = composerSlotKind({
-    offline: runtimeOffline && !contextOffline,
-    working: phoneState === "working",
-    hasDraft: composerHasDraft,
-  });
 
-  /* Stop, from the composer instead of a strip the phone no longer shows. It
-     routes exactly where this composer's own send does — the structured host
-     it already resolved, or the legacy conversation-host action. */
-  const stopTurn = async (turn?: string) => {
-    if (slotBusy || (turn !== undefined && !structuredSession)) return;
+  /* The interrupt a waiting message asks for: it routes exactly where this
+     composer's own send does, and only while the turn it was aimed at runs. */
+  const stopTurn = async (turn: string) => {
+    if (slotBusy || !structuredSession) return;
     setSlotBusy(true);
     setStatus(null);
     try {
-      const result = structuredSession
-        ? await interruptRuntime(structuredSession.session.conversationId, mintIdempotencyKey(), turn)
-        : await fetch("/api/conversation-host", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ action: "interrupt", path: file.path }),
-          }).then(async (response) => {
-            const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-            return { ok: response.ok && body.ok === true, error: body.error };
-          });
+      const result = await interruptRuntime(structuredSession.session.conversationId, mintIdempotencyKey(), turn);
       /* The turn ended on its own first: the waiting message goes next, and
          there is nothing to report. */
-      if (turn !== undefined && interruptFoundTurnMoved(result)) return;
-      if (!result.ok) setStatus({ kind: "err", text: turn !== undefined ? t("composer.failedInterrupt") : result.error ?? t("composer.failedInterrupt") });
+      if (interruptFoundTurnMoved(result)) return;
+      if (!result.ok) setStatus({ kind: "err", text: t("composer.failedInterrupt") });
     } catch {
       setStatus({ kind: "err", text: t("common.serverUnavailable") });
     } finally {
       setSlotBusy(false);
     }
-  };
-
-  const SLOT: Record<ComposerSlotKind, { label: string; text?: string; onAct?: () => void }> = {
-    /* `send` keeps the bar's own idle label — the surface decides whether this
-       composer sends to an agent or launches one. */
-    send: { label: spawnMode ? t("composer.launchAgent") : t("composer.sendToAgent") },
-    stop: { label: t("mobile2.composer.stop"), onAct: () => void stopTurn() },
-    queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
   };
 
   /* The placeholder says what happens to what is typed, in the same words the
@@ -6172,51 +6120,145 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       {pendingDeliveries.current.filter(incompleteNoticeShown).map(incompleteNotice)}
     </section>
   ) : null;
-  /* THE COMPOSER'S OWN ROW (operator, 2026-10-11, the second round's variant
-     2). On the desktop it is the bottom row's right end: the undelivered chip,
-     the own-message navigator and «⋯ More actions»; Stop is its own button
-     beside Send while the agent works. The strip that held the agent's
-     controls above the composer is gone wherever a composer is on screen; its
-     attribute stays on the group that holds the same controls, so the
-     capability a surface resolved is still readable off the page. The phone
-     keeps its controls where they are (the send slot, the conversation's ⋯)
-     and gets one row above the field. */
+  /* THE OTHER WAYS TO SEND: under the desktop's «⋯», after the agent's own
+     actions, and in the phone's «Next message» sheet. */
+  const deliveryActions: SendMenuAction[] = [
+    ...(contextOffered
+      ? [{
+        id: "context-auto",
+        label: t("composer.context.auto"),
+        description: t("composer.context.autoHint"),
+        checked: contextMachine.snapshot.autoEnabled,
+        onSelect: () => contextMachine.controller.setAuto(!contextMachine.snapshot.autoEnabled),
+      } as const]
+      : []),
+    ...(seatProject
+      ? [{
+        id: "ask-in-parallel",
+        label: t("composer.askInParallel"),
+        description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
+        disabled: busy || voiceSending || sendBlocked,
+        onSelect: askInParallel,
+      } as const]
+      : []),
+    ...(nativeQueueEnabled
+      ? [{
+        id: "native-queue",
+        label: t("queue.queueMessage"),
+        description: t("queue.queueMessageHint"),
+        disabled: busy || voiceSending || sendBlocked,
+        onSelect: queueForCodex,
+      } as const]
+      : []),
+    /* #1560. Offered only on an OBSERVED capability, and labelled for what
+       the thread is doing right now: the same control means "join the
+       running turn" and "store for the next request" depending on the turn
+       axis, and one label for both would be untrue half the time. Unlike
+       steer, it is NOT disabled while idle — idle injection is a supported
+       outcome, just a different one. */
+    ...(structuredSession?.session.capabilities?.inject
+      ? [{
+        id: "inject",
+        label: t("inject.action"),
+        description: structuredSession.session.turn === "running"
+          ? t("inject.hintActive")
+          : t("inject.hintIdle"),
+        disabled: busy || voiceSending || sendBlocked || attachments.images.length > 0,
+        onSelect: injectContext,
+      } as const]
+      : []),
+    ...(structuredSession?.session.capabilities?.steer || steerByInterrupt
+      ? [{
+        id: "steer",
+        label: steerByInterrupt ? t("queue.interruptResendMessage") : t("queue.steerMessage"),
+        description: steerByInterrupt ? t("queue.interruptResendHint") : t("queue.steerHint"),
+        /* Refused BEFORE anything is admitted: a steer with nothing running
+           is not a steer, and a durable operation that fails later reads to
+           the operator as a message lost rather than never accepted. */
+        disabled: busy || voiceSending || sendBlocked || structuredSession?.session.turn !== "running",
+        onSelect: steerRunningTurn,
+      } as const]
+      : []),
+    ...(canQuickAck
+      ? [{
+        id: "quick-ack",
+        label: t("composer.quickAckLabel"),
+        description: t("composer.quickAck"),
+        disabled: quickAckDisabled,
+        tone: "ok" as const,
+        /* Queue-first like every other submission (finding 5): the ack
+           enqueues behind any active delivery, renders immediately, is
+           cancellable, joins history, and dispatches once — while the
+           operator's typed draft and staged tiles stay put. */
+        onSelect: () => queueSubmit(t("composer.quickAck"), { preserveDraft: true }),
+      }]
+      : []),
+  ];
+  /* On the phone the context mode is chosen where the next message is set up. */
+  const contextToggle = contextOffered ? {
+    on: contextShown,
+    auto: contextMachine.snapshot.followsAgent,
+    /* A mode already on screen can always be left. */
+    disabledReason: contextShown || contextSupported
+      ? undefined
+      : structuredSession ? t("inject.unsupported") : t("composer.context.noHost"),
+    onPress: () => {
+      if (contextShown || contextSupported) contextMachine.controller.press();
+      else setStatus({ kind: "info", text: structuredSession ? t("inject.unsupported") : t("composer.context.noHost") });
+    },
+  } : null;
+  const delivery: SendMenuAction[] = isMobile ? [
+    ...(contextToggle ? [{
+      id: "context",
+      label: t("composer.context.only"),
+      description: contextToggle.disabledReason ?? t("composer.context.onlyHint"),
+      checked: contextToggle.on,
+      disabled: contextToggle.disabledReason !== undefined,
+      onSelect: contextToggle.onPress,
+    }] : []),
+    ...deliveryActions,
+  ] : deliveryActions;
+  /* THE COMPOSER'S OWN ROW. The strip that held the agent's controls above the
+     composer is gone wherever a composer is on screen; its attribute stays on
+     the group that holds the same controls, so the capability a surface
+     resolved is still readable off the page. */
   const agentControlsShown = !agentActions.empty;
-  /* The desktop Stop also follows the structured host itself: a turn it runs
+  /* The desktop's Stop also follows the structured host itself: a turn it runs
      can still be interrupted while the board's scanner has yet to see it. The
-     phone slot stays on `chatState` so it never disagrees with its bar. */
-  const desktopWorking = phoneState === "working" || structuredSession?.session.turn === "running";
-  const stopControl = isMobile ? undefined : <AgentInterruptButton actions={agentActions} working={desktopWorking} />;
+     phone's stays on `chatState`, so it never disagrees with its bar. */
+  const working = phoneState === "working" || (!isMobile && structuredSession?.session.turn === "running");
+  const stopControl = <AgentInterruptButton actions={agentActions} working={working && !(isMobile && runtimeOffline)} />;
+  /* The phone has the agent's actions in the conversation's own ⋯ and the ways
+     to send in the model's sheet; with no model to choose they get a menu. */
+  const moreMenu = <AgentMoreMenu actions={isMobile ? null : agentActions} delivery={delivery} />;
   const rowControls = isMobile ? undefined : (
     <span
-      className="flex min-w-0 items-center gap-1"
+      className="fld-side"
       {...(agentControlsShown ? { "data-agent-control-strip": "", "data-strip-surface": caps.surface, "data-strip-layout": "composer" } : {})}
     >
       <span ref={setReceiptChipSlot} data-receipts-chip-slot="" className="contents" />
       <UnconfirmedCounter cardId={cardId} />
       <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
-      {agentControlsShown ? <AgentMoreMenu actions={agentActions} /> : null}
+      {moreMenu}
     </span>
   );
-  const phoneStatusLine = isMobile ? (
-    <div
-      ref={setStatusLine}
-      data-composer-status-line=""
-      hidden={receiptsOpen}
-      className="flex min-h-11 min-w-0 items-center gap-1"
-    >
+  const over = isMobile ? {
+    hidden: receiptsOpen,
+    voice: <>
+      <span ref={publishPhoneVoiceSlot} data-phone-voice-place="" data-speech-scope={file.path} className="contents" />
       <span ref={setReceiptChipSlot} data-receipts-chip-slot="" className="contents" />
-      <span className="ml-auto flex min-w-0 shrink-0 items-center">
-        <UnconfirmedCounter cardId={cardId} />
-        <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
-      </span>
-    </div>
-  ) : undefined;
+    </>,
+    side: <>
+      <UnconfirmedCounter cardId={cardId} />
+      <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
+    </>,
+  } : undefined;
   const composerBar = (
     <ComposerBar
       rowControls={rowControls}
       stopControl={stopControl}
-      statusLine={phoneStatusLine}
+      over={over}
+      footnote={<AgentControlStatus status={agentActions.status} />}
       /* The recovery row states a retained message's actual diagnostic, so the
          generic timeout line is not repeated beside it; a message whose own
          bubble reads unconfirmed or failed also carries the lookup's answer.
@@ -6238,16 +6280,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             : isLaunchPlaceholderPath(file.path) && !isSettledLaunchPlaceholder(file)
               ? t("composer.placeholderSpawn")
               : t("composer.placeholderSend"))}
-      sendSlot={isMobile ? { kind: slotKind, busy: slotBusy, ...SLOT[slotKind] } : null}
+      queue={isMobile && runtimeOffline && !contextOffline ? { text: t("mobile2.composer.queue"), label: t("mobile2.composer.queueAria") } : null}
       textareaAriaLabel={t("composer.textAria")}
       imageAriaLabel={t("composer.addAttachments")}
       sendLabelIdle={contextShown ? t("composer.context.send") : spawnMode ? t("composer.launchAgent") : t("composer.sendToAgent")}
-      sendIcon={contextShown ? Layers : undefined}
+      sendWord={spawnMode && !contextShown ? undefined : t("common.send")}
+      sendIcon={contextShown ? BookOpen : undefined}
       mode={contextShown ? "context" : undefined}
       sendLabelRecording={t("composer.stopAndSend")}
       sendTitleRecording={t("composer.stopAndSendTitle")}
-      sendIdleClassName={contextShown ? "border-info bg-info hover:opacity-90" : "border-accent bg-accent hover:opacity-90"}
-      sendMenuLabel={t("composer.sendMenuTitle")}
       /* ArrowUp/ArrowDown in an empty composer walk what is queued and what
          was already sent, newest first (issue #561). */
       history={composerHistory}
@@ -6339,78 +6380,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
          Enter keeps its meaning; this is the second submission beside it. */
       onAlternateSubmit={nativeQueueEnabled ? queueForCodex : undefined}
       onParallelSubmit={seatProject ? askInParallel : undefined}
-      sendMenuActions={[
-        ...(contextOffered
-          ? [{
-            id: "context-auto",
-            label: t("composer.context.auto"),
-            description: t("composer.context.autoHint"),
-            checked: contextMachine.snapshot.autoEnabled,
-            onSelect: () => contextMachine.controller.setAuto(!contextMachine.snapshot.autoEnabled),
-          } as const]
-          : []),
-        ...(seatProject
-          ? [{
-            id: "ask-in-parallel",
-            label: t("composer.askInParallel"),
-            description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
-            disabled: busy || voiceSending || sendBlocked,
-            onSelect: askInParallel,
-          } as const]
-          : []),
-        ...(nativeQueueEnabled
-          ? [{
-            id: "native-queue",
-            label: t("queue.queueMessage"),
-            description: t("queue.queueMessageHint"),
-            disabled: busy || voiceSending || sendBlocked,
-            onSelect: queueForCodex,
-          } as const]
-          : []),
-        /* #1560. Offered only on an OBSERVED capability, and labelled for what
-           the thread is doing right now: the same control means "join the
-           running turn" and "store for the next request" depending on the turn
-           axis, and one label for both would be untrue half the time. Unlike
-           steer, it is NOT disabled while idle — idle injection is a supported
-           outcome, just a different one. */
-        ...(structuredSession?.session.capabilities?.inject
-          ? [{
-            id: "inject",
-            label: t("inject.action"),
-            description: structuredSession.session.turn === "running"
-              ? t("inject.hintActive")
-              : t("inject.hintIdle"),
-            disabled: busy || voiceSending || sendBlocked || attachments.images.length > 0,
-            onSelect: injectContext,
-          } as const]
-          : []),
-        ...(structuredSession?.session.capabilities?.steer || steerByInterrupt
-          ? [{
-            id: "steer",
-            label: steerByInterrupt ? t("queue.interruptResendMessage") : t("queue.steerMessage"),
-            description: steerByInterrupt ? t("queue.interruptResendHint") : t("queue.steerHint"),
-            /* Refused BEFORE anything is admitted: a steer with nothing running
-               is not a steer, and a durable operation that fails later reads to
-               the operator as a message lost rather than never accepted. */
-            disabled: busy || voiceSending || sendBlocked || structuredSession?.session.turn !== "running",
-            onSelect: steerRunningTurn,
-          } as const]
-          : []),
-        ...(canQuickAck
-          ? [{
-            id: "quick-ack",
-            label: t("composer.quickAckLabel"),
-            description: t("composer.quickAck"),
-            disabled: quickAckDisabled,
-            tone: "ok" as const,
-            /* Queue-first like every other submission (finding 5): the ack
-               enqueues behind any active delivery, renders immediately, is
-               cancellable, joins history, and dispatches once — while the
-               operator's typed draft and staged tiles stay put. */
-            onSelect: () => queueSubmit(t("composer.quickAck"), { preserveDraft: true }),
-          }]
-          : []),
-      ]}
       showImage={!deadHostBlocksSend}
       /* A dead structured surface can still recover TEXT while its image
          pipeline waits for the host to recover (finding 4): the picker stays
@@ -6471,36 +6440,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             />
           : undefined
       }</> : undefined}
-      leftSlot={
-        /* The compact model/reasoning pill (issue #390): lives in the quiet
-           bottom row, left of the image picker, on exactly the surfaces the
-           capability matrix keeps the runtime control visible. The Context
-           toggle sits beside it where the conversation offers one. */
-        caps.controls.runtime.state === "hidden" && !contextOffered ? null : <>
-          {caps.controls.runtime.state !== "hidden" ? (
-            <RuntimePill
-              file={file}
-              surface={caps.surface}
-              runtimeSettings={structuredSession?.session.capabilities?.runtimeSettings ?? null}
-              runtimeSession={structuredSession?.session ?? null}
-            />
-          ) : null}
-          {contextOffered ? (
-            <ContextToggle
-              on={contextShown}
-              auto={contextMachine.snapshot.followsAgent}
-              /* A mode already on screen can always be left. */
-              disabledReason={contextShown || contextSupported
-                ? undefined
-                : structuredSession ? t("inject.unsupported") : t("composer.context.noHost")}
-              onPress={() => {
-                if (contextShown || contextSupported) contextMachine.controller.press();
-                else setStatus({ kind: "info", text: structuredSession ? t("inject.unsupported") : t("composer.context.noHost") });
-              }}
-            />
-          ) : null}
-        </>
-      }
+      leftSlot={caps.controls.runtime.state !== "hidden" ? <>
+        <RuntimePill
+          file={file}
+          surface={caps.surface}
+          runtimeSettings={structuredSession?.session.capabilities?.runtimeSettings ?? null}
+          runtimeSession={structuredSession?.session ?? null}
+          delivery={delivery}
+        />
+        {contextToggle && !isMobile ? <ContextToggle {...contextToggle} /> : null}
+      </> : isMobile ? moreMenu
+        : contextToggle ? <ContextToggle {...contextToggle} /> : null}
     />
   );
 
@@ -6517,15 +6467,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       data-testid={isMobile ? "bounded-mobile-composer" : undefined}
       /* ONE BOX, ONE CONTRACT (#1629).
 
-         THE BOX. Both surfaces budget against the conversation they are in. On
-         the phone the conversation IS the viewport, so the share is written in
-         `dvh`. On the desktop the conversation is a card of whatever height the
-         board gave it — a child pane is 680 px against a 1080 px screen — and a
-         budget taken from the screen there left a 680 px conversation 44 px of
-         transcript. So the card's budget is a share of the CARD: at most 40% of
-         it, so the transcript keeps 60% (operator, 2026-10-11). Once the box is
-         measured, `useComposerBox` takes the rows beside the composer off that
-         share as well, and the field's ceiling is what is left inside it.
+         THE BOX. Both surfaces budget against the conversation they are in,
+         measured by `useComposerBox`: the transcript keeps 60% of what it
+         shares with the composer (operator, 2026-10-11), and the rows between
+         them come off the composer's share. While the operator writes on the
+         phone the keyboard has taken half the screen, so there the feed keeps
+         a few whole lines instead (`phoneField`).
 
          WHAT YIELDS INSIDE THE BOX, and in this order. The accessory region
          above the input holds every surface that is not the input itself — the
@@ -6549,17 +6496,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
          operator types can never be what removes a control they have to reach.
          Where the box's own height is not definite the percentage cannot
          resolve, and each surface's own ceiling is the bound, as before. */
-      className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
-        isMobile
-          ? "max-h-[min(38dvh,20rem)] py-1.5"
-          : "max-h-[40%] py-2"
-      }`}
-      /* The measured bound (2026-10-11): what the transcript's floor leaves
-         this form beside the rows that never yield. The class is the bound
-         until the box is measured. */
-      style={composerBoxBudget === null
-        ? (composer.stripRoom ? { maxHeight: `calc(min(38dvh, 20rem) + ${composer.stripRoom}px)` } : undefined)
-        : { maxHeight: isMobile ? `calc(min(${composerBoxBudget}px, 38dvh, 20rem) + ${composer.stripRoom}px)` : composerBoxBudget }}
+      className="fld-form"
+      data-phone={isMobile || undefined}
+      style={{ maxHeight: isMobile ? composer.phoneField.budget : composerBoxBudget ?? undefined }}
       aria-label={composerAriaLabel}
     >
       {/* Unmounts exactly when the textarea does (a key-churn remount, an
@@ -6606,7 +6545,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             pipComposerSlot,
           )
         : composerBar}
-      {isMobile ? null : <AgentControlStatus status={agentActions.status} />}
       {agentActions.attachOpen ? <AttachTerminalDialog file={file} onClose={agentActions.closeAttach} /> : null}
     </form>
   );

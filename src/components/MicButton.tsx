@@ -22,10 +22,8 @@ export interface MicButtonViewProps extends Omit<UseDictationResult, "offline" |
   /** Extra external busy flag (e.g. a caller mid stop-and-send) that blocks
       starting a new recording on top of the hook's own "busy" phase. */
   busy?: boolean;
-  /** Composer-anchored presentation (design doc §3.5): the idle button sheds
-      its border/panel fill for a 32px visual control that keeps a 44px touch
-      hit area (pseudo-element), so it reads as an icon inside the sunken input
-      rather than a second bordered box beside the accent send. */
+  /** One of the message field's own tools (`composer/field.css`), with no box
+      of its own. */
   anchored?: boolean;
 }
 
@@ -383,7 +381,8 @@ export function MicButtonView({
           data-mic-recognizing={recognizing || undefined}
           data-mic-reconnecting={reconnecting || undefined}
           data-mic-offline={offline || undefined}
-          className={`flex items-center gap-1.5 rounded-control border px-2 text-label font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 ${
+          data-tone={away ? "away" : warn ? "warning" : undefined}
+          className={anchored ? "fld-rec" : `flex items-center gap-1.5 rounded-control border px-2 text-label font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 ${
             isMobile ? "min-h-11" : "py-2"
           } ${tone}`}
         >
@@ -403,11 +402,11 @@ export function MicButtonView({
           type="button"
           aria-label={t("mic.cancel")}
           onClick={discard}
-          className={`inline-flex items-center justify-center rounded-control border border-border bg-card text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+          className={anchored ? "fld-icon" : `inline-flex items-center justify-center rounded-control border border-border bg-card text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
             isMobile ? "h-11 w-11" : "p-2"
           }`}
         >
-          <X className="h-3.5 w-3.5" aria-hidden />
+          <X className={anchored ? undefined : "h-3.5 w-3.5"} aria-hidden />
         </button>
       </span>
     );
@@ -452,10 +451,7 @@ export function MicButtonView({
         }}
         className={
           anchored
-            ? `composer-ghost relative inline-flex shrink-0 items-center justify-center rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 ${
-                /* 32px visual, 44px hit via the pseudo-element (rule 8). */
-                isMobile ? "h-8 w-8 before:absolute before:-inset-1.5 before:content-['']" : "p-2"
-              } ${phase === "starting" ? "bg-accent/10 text-accent" : "text-muted hover:bg-sunken hover:text-accent"}`
+            ? "fld-icon"
             : `inline-flex shrink-0 items-center justify-center rounded-[8px] border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 ${
                 isMobile ? "h-11 w-11" : "p-2"
               } ${phase === "starting" ? "border-accent/40 bg-accent/10 text-accent" : "border-border bg-card text-muted hover:text-accent"}`

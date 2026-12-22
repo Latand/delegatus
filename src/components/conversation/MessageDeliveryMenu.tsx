@@ -157,9 +157,9 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
       {phone ? (open ? createPortal(
         /* Fixed to the screen and drawn at the document's root, so no feed
            ancestor's containment or transform can hold it. */
-        <MobileSheet name="row" title={label} onClose={close}
+        <MobileSheet name="row" title={label} titleWraps onClose={close}
           pinned={<div className="px-4 pb-1.5">
-            <p data-message-excerpt className="truncate text-label text-muted">{firstLine(text)}</p>
+            <p data-message-excerpt className="line-clamp-2 text-label text-secondary">{firstLine(text)}</p>
             {detail ? <p data-menu-detail className="text-caption text-muted">{detail}</p> : null}
           </div>}>
           <div role="menu" aria-label={t("composer.unconfirmed.actions")} data-message-menu="" data-message-menu-for={messageKey}>

@@ -72,6 +72,7 @@ import { useOpenedSteps } from "./feed/timeline/opened";
 import { Point } from "./feed/timeline/parts";
 import { TimelineContext } from "./feed/timeline/surface";
 import { openedIn } from "./feed/timeline/Timeline";
+import { stickHeadsNearTop } from "./feed/timeline/stuckHeads";
 import { TimelineRow } from "./feed/timeline/TimelineRow";
 import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
@@ -588,13 +589,22 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      back into the blank space under the last row, which reveals the cut row
      whole and keeps the tail inside the follow band, or grow a spacer under
      the last row by the part of the cut row still showing, so it leaves
-     whole. Measured from a zero spacer each time, so the result depends on
+     whole; of a row taller than a line, only the line the edge slices. Measured from a zero spacer each time, so the result depends on
      the content alone. The spacer sits outside `content`, whose resize
      observer would otherwise re-glue. */
   const tailSpacer = useRef<HTMLDivElement | null>(null);
+  /* How far back the last alignment stepped. While older rows are still being
+     mounted above the screen the tail does not change, so that alignment is
+     kept and measured again once they all stand. */
+  const alignedBack = useRef<{ el: HTMLElement; back: number } | null>(null);
   const alignFollowedTop = (el: HTMLElement) => {
     const spacer = tailSpacer.current;
     if (!spacer) return;
+    if (rampHandleRef.current !== null && alignedBack.current?.el === el) {
+      if (alignedBack.current.back) el.scrollTop -= alignedBack.current.back;
+      return;
+    }
+    alignedBack.current = { el, back: 0 };
     const hadSpacer = spacer.style.height !== "" && spacer.style.height !== "0px";
     spacer.style.height = "0px";
     if (hadSpacer) el.scrollTop = el.scrollHeight;
@@ -606,6 +616,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     if (!plan) return;
     if ("back" in plan) {
       el.scrollTop -= plan.back;
+      alignedBack.current.back = plan.back;
       return;
     }
     spacer.style.height = `${plan.spacer}px`;
@@ -982,6 +993,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     pendingRestoreRef.current = null;
     readerAnchor.current = null;
     followed.current = null;
+    alignedBack.current = null;
     gestureRestPending.current = false;
     autoAlignRef.current = null;
   }, [tailPath]);
@@ -1874,6 +1886,16 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   });
   const releaseStep = ownSteps.release;
   useEffect(() => { releaseOwnStep.current = releaseStep; }, [releaseStep]);
+  /* The phone lays out every row, so only the heads near the top edge stick. */
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!phone || !el) return;
+    const mark = () => stickHeadsNearTop(el);
+    /* Rows mounted far above a followed tail change nothing near the edge. */
+    if (rampHandleRef.current === null || !magnetRef.current) mark();
+    el.addEventListener("scroll", mark, { passive: true });
+    return () => el.removeEventListener("scroll", mark);
+  }, [phone, rows]);
   const awayFromTail = Boolean(file && feed.items.length && !magnet);
   /* The way back to the tail floats at the feed's bottom right (operator,
      2026-10-11): it takes no row from the transcript. While it shows, the

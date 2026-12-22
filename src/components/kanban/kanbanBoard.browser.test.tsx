@@ -26113,7 +26113,8 @@ describe("seat panel carries no internal noise", () => {
       errorChips: chips.map((el) => ({ text: el.textContent, title: el.getAttribute("title") })),
       mandateCards: root.querySelectorAll("[data-mandate-card]").length,
       operatorBubbles: [...root.querySelectorAll("[data-outbox-entry], [data-user-bubble]")].filter((el) => (el.textContent ?? "").includes("Keep the project moving")).length,
-      pill: pill ? (pill.textContent ?? "").trim() : null,
+      /* The reasoning is a scale on the face and a word in the control's title. */
+      pill: pill ? (pill.getAttribute("title") ?? "").trim() : null,
       overflowX: Math.max(document.documentElement.scrollWidth - innerWidth, root.scrollWidth - (root as HTMLElement).clientWidth),
       zeroWidthControls: controls.filter((el) => el.getBoundingClientRect().width < 1).map((el) => el.tagName + (el.getAttribute("aria-label") ? `[${el.getAttribute("aria-label")}]` : "")),
       answer: text.includes("Search: the verifier passed"),
@@ -30518,7 +30519,8 @@ describe("launch layout shift rendered evidence", () => {
             w.__pills = [];
             const read = () => {
               for (const pill of document.querySelectorAll("[data-runtime-pill]")) {
-                const text = (pill.textContent ?? "").replace(/\s+/g, " ").trim();
+                /* The effort is a scale on the face; the title says it in a word. */
+                const text = (pill.getAttribute("title") ?? "").replace(/\s+/g, " ").trim();
                 if (text && !w.__pills.some((entry) => entry.text === text)) w.__pills.push({ at: performance.now(), text });
               }
             };
@@ -30546,7 +30548,7 @@ describe("launch layout shift rendered evidence", () => {
           /* The seat header and the composer's pill name one model and one tier the same way. */
           const names = await page.evaluate(() => ({
             header: (document.querySelector("[data-orchestrator-model]")?.textContent ?? "").replace(/\s+/g, " ").trim(),
-            pill: (document.querySelector("[data-runtime-pill]")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+            pill: (document.querySelector("[data-runtime-pill]")?.getAttribute("title") ?? "").replace(/\s+/g, " ").trim(),
           }));
           await page.screenshot({ path: path.join(out, `${label}-seat-${viewport.name}.png`) });
           readings.push({ viewport: viewport.name, cls, shifts: shifts.length, largest: [...shifts].sort((a, b) => b.value - a.value).slice(0, 8), clsWithoutMandate, chosen, pills, names, pageErrors });
@@ -37285,7 +37287,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               await draft.locator("[data-runtime-pill]").click();
               await page.locator('[data-runtime-popover] [data-runtime-value="model"]').click();
               await page.locator('[data-runtime-popover] [data-runtime-value="codex/gpt-6-astra"]').click();
-              expect((await draft.locator("[data-runtime-pill]").innerText()).replace(/\s+/g, " ").trim(), `${label(pass)} the pill names the engine`).toContain("Codex · 6-Astra");
+              expect((await draft.locator("[data-runtime-pill]").getAttribute("title")) ?? "", `${label(pass)} the pill names the engine`).toContain("Codex · 6-Astra");
               await prompt.fill(TYPED[lang]);
               await prompt.press("Enter");
               const refusal = draft.locator('[data-testid="composer-status"]').filter({ hasText: "export-csv" });
@@ -37400,8 +37402,9 @@ describe("creating a new agent: the composer alone, and the conversation after S
               /* The model and the account are chosen in the runtime pill, as in a conversation's composer: a
                  popover on the desktop, the sheet on the phone, which says it is a new agent's. */
               const pill = draft.locator("[data-runtime-pill]");
-              const defaultFace = (await pill.innerText()).replace(/\s+/g, " ").trim();
-              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.5 · ${tr("draft.tierDefault")}`);
+              /* The engine is a mark on the face and the reasoning a scale: the title says all three. */
+              const defaultFace = (await pill.getAttribute("title")) ?? "";
+              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.6 · ${tr("draft.tierDefault")}`);
               let sheetTitle: string | null = null;
               if (view.touch) {
                 await pill.click();
@@ -37435,7 +37438,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               }
               await settle();
               await shoot("chosen");
-              const face = (await pill.innerText()).replace(/\s+/g, " ").trim();
+              const face = (await pill.getAttribute("title")) ?? "";
               expect(face, `${label("chosen")} the pill names the model`).toContain("Fable");
               expect(face, `${label("chosen")} the pill names the tier`).toContain(view.touch ? "high" : tr("reasoningTier.high"));
               /* The desktop face names the picked account; the phone's chip names none, as a conversation's
@@ -43420,7 +43423,9 @@ describe("the seat column and the agent window keep 60% of the conversation", ()
           if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.click("[data-kanban-seat] [data-seat-collapse]");
           await page.waitForSelector(`${SEAT} [data-receipts-chip]`, { timeout: 20_000 });
           const rest = await record("seat", "rest");
-          if (rest && !rest.chip?.text?.includes("3")) failures.push(`seat-rest-${where}: the chip reads ${JSON.stringify(rest.chip?.text)}`);
+          /* Two refused sends are in the list behind the chip; the third is on its own message, with the dot's count. */
+          const unconfirmed = await page.locator(`${SEAT} [data-unconfirmed-counter]`).getAttribute("data-unconfirmed-counter", { timeout: 5_000 }).catch(() => null);
+          if (rest && (!rest.chip?.text?.includes("2") || unconfirmed !== "1")) failures.push(`seat-rest-${where}: the chip reads ${JSON.stringify(rest.chip?.text)} beside ${unconfirmed} unconfirmed`);
           if (rest?.list) failures.push(`seat-rest-${where}: the undelivered list is drawn before it is asked for`);
           if (rest && rest.stop?.beside !== true) failures.push(`seat-rest-${where}: Stop is not beside Send while the seat's turn runs`);
 

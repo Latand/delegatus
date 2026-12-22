@@ -284,18 +284,22 @@ export function restingDelta(scroller: HTMLElement): number {
    back, into the blank space under the last row, while that blank covers it
    and the tail stays inside the follow band; otherwise forward, by a spacer
    under the last row, so the cut row leaves whole and the next one starts at
-   the edge. A row that fits is shorter than ROW_FIT of the screen, so is the
-   spacer; the newest line always stays in view. */
+   the edge. A taller row gives up only the line the edge slices: the rest of
+   it is worth more than a blank of its height, above all with the keyboard up. */
 const TAIL_BACK_MAX_PX = 40;
+/* One line of the phone's feed. */
+const TAIL_BLANK_MAX_PX = 44;
 
 export type TailPlan = { back: number } | { spacer: number } | null;
 
 /** How a feed pinned to its tail aligns its top edge. `slack` is the blank
     height between the last row and the viewport's bottom. */
 export function tailPlan(scroller: HTMLElement, slack: number): TailPlan {
-  const cut = rowEdgeCut(scroller) ?? inkEdgeCut(scroller);
+  const row = rowEdgeCut(scroller);
+  if (row === ON_BOUNDARY) return null;
+  const whole = row && (row.hidden <= Math.min(slack, TAIL_BACK_MAX_PX) || row.shown <= TAIL_BLANK_MAX_PX);
+  const cut = whole ? row : inkEdgeCut(scroller);
   if (!cut) return null;
-  if (cut === ON_BOUNDARY) return null;
   if (cut.hidden <= Math.min(slack, TAIL_BACK_MAX_PX)) return { back: cut.hidden };
   return cut.shown > 0 && cut.shown !== Infinity ? { spacer: cut.shown } : null;
 }

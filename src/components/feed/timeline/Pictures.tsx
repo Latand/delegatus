@@ -51,8 +51,6 @@ function rowsOf(count: number, phone: boolean): number {
   return phone ? Math.min(3, Math.ceil(count / 2)) : Math.min(5, count);
 }
 
-const ACTION = "inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-white/25 px-2.5 text-[12.5px] font-semibold text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-60 sm:min-h-8";
-
 /** An attached picture is a file Delegatus keeps, and nothing else removes it.
     Two presses do, in the viewer that shows it whole. */
 function DeleteFile({ name, onDeleted }: { name: string; onDeleted: () => void }) {
@@ -75,15 +73,15 @@ function DeleteFile({ name, onDeleted }: { name: string; onDeleted: () => void }
     setAsked(false);
   };
   return (
-    <span className="inline-flex items-center gap-1.5" data-delete-file="">
-      {error ? <span role="alert" className="text-[12.5px] font-semibold text-white">{error}</span> : null}
+    <span className="viewer-ask" data-delete-file="" data-asked={asked || error ? "" : undefined}>
+      {error ? <span role="alert">{error}</span> : null}
       {asked ? (
         <>
-          <button type="button" className={`${ACTION} bg-danger`} disabled={deleting} onClick={() => void remove()}>{deleting ? t("trash.deleting") : t("inbox.confirmDelete")}</button>
-          <button type="button" className={ACTION} disabled={deleting} onClick={() => setAsked(false)}>{t("common.cancel")}</button>
+          <button type="button" className="viewer-word" data-danger="" disabled={deleting} onClick={() => void remove()}>{deleting ? t("trash.deleting") : t("inbox.confirmDelete")}</button>
+          <button type="button" className="viewer-word" disabled={deleting} onClick={() => setAsked(false)}>{t("common.cancel")}</button>
         </>
       ) : (
-        <button type="button" className={ACTION} aria-label={t("inbox.deleteAria", { name })} title={t("inbox.deleteFromDisk")} onClick={() => setAsked(true)}><Trash2 className="h-4 w-4" aria-hidden /></button>
+        <button type="button" className="viewer-word" aria-label={t("inbox.deleteAria", { name })} title={t("inbox.deleteFromDisk")} onClick={() => setAsked(true)}><Trash2 aria-hidden /></button>
       )}
     </span>
   );

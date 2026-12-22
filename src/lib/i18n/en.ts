@@ -1549,6 +1549,16 @@ export const en = {
   // ConversationComposer
   "composer.imagesCount": { one: "{count} image", other: "{count} images" },
   "composer.attachmentsCount": { one: "{count} attachment", other: "{count} attachments" },
+  "composer.waiting.pictures": { one: "{count} picture", other: "{count} pictures" },
+  "composer.waiting.files": { one: "{count} file", other: "{count} files" },
+  "composer.waiting.open": "{pictures}: open",
+  "composer.grip.taller": "Make the field taller",
+  "composer.grip.smaller": "Make the field smaller",
+  "composer.stop": "Stop",
+  "composer.context.only": "Context only",
+  "composer.context.onlyHint": "The agent reads it and does not answer",
+  "viewer.remove": "Remove",
+  "viewer.picture": "Picture {n}",
   /* A send that had to bring the host back reports `spawned`/`resumed` for
      both transports, and the structured one answers with a conversation id
      or no target at all — so this line names the target it got and no
@@ -2430,7 +2440,6 @@ export const en = {
   "img.clearAllAria": "Remove all images",
   "img.blockedReading": "Waiting for the image to finish loading…",
   "img.blockedFailed": "Remove or retry the failed image to send",
-  "img.deliveryHint": "attached to the message",
 
   // QuestionCard
   "question.answered": "Answered: {text}",
@@ -2450,7 +2459,6 @@ export const en = {
 
   // Lightbox
   "lightbox.zoomOut": "Zoom out",
-  "lightbox.resetZoom": "Reset zoom",
   "lightbox.zoomIn": "Zoom in",
   "lightbox.previous": "Previous image",
   "lightbox.next": "Next image",
@@ -3434,6 +3442,7 @@ export const en = {
   "voiceCompanion.mute": "Mute",
   "voiceCompanion.unmute": "Unmute",
   "voiceCompanion.collapse": "Collapse",
+  "voiceCompanion.word": "Voice",
   "voiceCompanion.hide": "Hide",
   "voiceCompanion.show": "Show voice",
   "voiceCompanion.expand": "Open Delegatus",
@@ -5589,7 +5598,6 @@ export const en = {
   "mobile2.composer.accountLimitBadgeAt": "limit · resets {time}",
   "mobile2.composer.accountAtLimit": "{account} is at its limit until {time}",
   "mobile2.composer.deviceCode": "Sign-in code {code} — open the link the account row shows.",
-  "mobile2.composer.stop": "Stop the agent",
   "mobile2.composer.queue": "Queue",
   "mobile2.composer.queueAria": "Queue — delivers when the runtime reconnects",
   "mobile2.composer.placeholderHeld": "held · text you send queues",
