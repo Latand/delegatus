@@ -6168,14 +6168,13 @@ export function readOneLine(selector: string) {
   };
 }
 
-/** What of the voice companion is drawn, and how much of it stands over each surface it must keep off. Read by
-    what the surfaces are (a header, the form that holds the message field), not by the companion's own list. */
+/** What of the voice companion is drawn, and how much of it stands over each surface it must keep off and over what
+    the page shows there: its lines of text and its pictures. Read by what the surfaces are (a header, the form that
+    holds the message field), not by the companion's own list. */
 export async function readVoiceOverlap(page: Page) {
   return page.evaluate(() => {
-    const boxes = (nodes: Iterable<Element>) => [...nodes].flatMap((node) => {
-      if (!(node instanceof HTMLElement) || node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) === false) return [];
-      const box = node.getBoundingClientRect();
-      /* What a scrolling ancestor cuts away is not on screen. */
+    /* What a scrolling ancestor cuts away is not on screen. */
+    const cut = (node: Element, box: DOMRect) => {
       let left = box.left, top = box.top, right = box.right, bottom = box.bottom;
       for (let parent = node.parentElement; parent; parent = parent.parentElement) {
         const style = getComputedStyle(parent);
@@ -6184,17 +6183,34 @@ export async function readVoiceOverlap(page: Page) {
         left = Math.max(left, clip.left); top = Math.max(top, clip.top); right = Math.min(right, clip.right); bottom = Math.min(bottom, clip.bottom);
       }
       return right - left < 1 || bottom - top < 1 ? [] : [{ x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top) }];
-    });
+    };
+    const drawn = (node: Element) => node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) !== false;
+    const boxes = (nodes: Iterable<Element>) => [...nodes].flatMap((node) => (drawn(node) ? cut(node, node.getBoundingClientRect()) : []));
     const parts = boxes(document.querySelectorAll("[data-voice-companion] .vc-block, [data-voice-companion] .vc-shape, [data-phone-voice-head]"));
     const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice]") !== null;
-    const over = (selector: string) => Math.round(boxes([...document.querySelectorAll(selector)].filter((node) => !own(node))).reduce((sum, box) => sum + parts.reduce((area, part) => {
+    const covered = (rects: ReturnType<typeof boxes>) => Math.round(rects.reduce((sum, box) => sum + parts.reduce((area, part) => {
       const width = Math.min(box.x + box.width, part.x + part.width) - Math.max(box.x, part.x);
       const height = Math.min(box.y + box.height, part.y + part.height) - Math.max(box.y, part.y);
       return area + (width > 0 && height > 0 ? width * height : 0);
     }, 0), 0));
+    const over = (selector: string) => covered(boxes([...document.querySelectorAll(selector)].filter((node) => !own(node))));
+    const lines: ReturnType<typeof boxes> = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!parent || !node.nodeValue?.trim() || parent.closest("style, script, .sr-only") || own(parent)) continue;
+      /* A wrapper with `display: contents` has no box of its own and reads as hidden. */
+      let shown: Element = parent;
+      while (shown.parentElement && getComputedStyle(shown).display === "contents") shown = shown.parentElement;
+      if (!drawn(shown)) continue;
+      range.selectNodeContents(node);
+      for (const line of range.getClientRects()) lines.push(...cut(parent, line).filter((rect) => rect.width > 1 && rect.height > 1));
+    }
     return {
       parts,
-      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field])"), forms: over("[data-decision-column]") },
+      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field])"), forms: over("[data-decision-column]"),
+        text: covered(lines), pictures: over("svg, img") },
     };
   });
 }

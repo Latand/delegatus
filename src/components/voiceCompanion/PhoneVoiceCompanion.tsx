@@ -213,6 +213,32 @@ function useShell(probe: React.RefObject<HTMLElement | null>, own: React.RefObje
   return shell;
 }
 
+/* How often the page under an unused head is read while it changes. */
+const COVER_CHECK_MS = 150;
+/** Whether a head standing at `at` would lie on a message or a card, read at nine points of it. */
+function liesOnRow(at: { x: number; y: number }, own: Element | null): boolean {
+  if (typeof document.elementsFromPoint !== "function") return false;
+  const steps = [1, HEAD / 2, HEAD - 1];
+  return steps.some((dx) => steps.some((dy) => document.elementsFromPoint(at.x + dx, at.y + dy).some((node) => !own?.contains(node) && node.closest(ATOMIC) !== null)));
+}
+/** The same, kept as the page scrolls and changes. `at` null: nothing asks, and nothing is read. */
+function useLiesOnRow(at: { x: number; y: number } | null, own: React.RefObject<HTMLElement | null>): boolean {
+  const [covers, setCovers] = useState(false);
+  const x = at?.x, y = at?.y;
+  useLayoutEffect(() => {
+    if (x === undefined || y === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const read = () => { timer = null; setCovers(liesOnRow({ x, y }, own.current)); };
+    const schedule = () => { timer ??= setTimeout(read, COVER_CHECK_MS); };
+    read();
+    const mutations = new MutationObserver((records) => { if (records.some((record) => !own.current?.contains(record.target))) schedule(); });
+    mutations.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("scroll", schedule, { capture: true, passive: true });
+    return () => { if (timer) clearTimeout(timer); mutations.disconnect(); document.removeEventListener("scroll", schedule, true); };
+  }, [x, y, own]);
+  return at !== null && covers;
+}
+
 interface Row { top: number; bottom: number }
 /**
  * Every line of text, icon and control the panes show, and every message and card whole, as spans of height a plate's
@@ -481,8 +507,16 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const hide = useCallback(() => { setMenu(false); hidePhoneVoice(); }, []);
 
   /* With no call on or offered the head covers no form: it comes back as the column of forms leaves the screen. */
-  const overForms = !!shell?.forms && !live && state.resumable === null && notice === null && !reading;
-  if (!shell || !rest || overForms) return <section ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}><span ref={probe} className="pvc-probe" /></section>;
+  const idle = !live && state.resumable === null && notice === null && !reading;
+  const overForms = !!shell?.forms && idle;
+  /* Before the first conversation it covers no message and no card either: it comes back at the end of the list, whose
+     band is kept for it. Its own popover and a drag hold it where it is. */
+  const onRow = useLiesOnRow(idle && !sessionSeen && !menu && !drag && !sheetOpen && !overForms ? rest : null, root);
+  /* The conversation's feed ends above the band: its tail is aligned on the blank space under its last row, which a
+     padding would add to. The board's column keeps the band as room at its end. */
+  const bandStyle = band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } html [data-phone-kanban-column] { padding-bottom: ${band}px; }`}</style> : null;
+  /* In the same place of the tree as the drawn head below, so going away and coming back is one element. */
+  if (!shell || !rest || overForms || onRow) return <>{null}<section ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}>{onRow ? bandStyle : null}<span ref={probe} className="pvc-probe" /></section></>;
 
   const at = drag ?? rest;
   const nearSide: PhoneVoiceSide = at.x + HEAD / 2 > shell.width / 2 ? "right" : "left";
@@ -564,9 +598,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
           .pvc-conversation .vc-tr-pick { height: 44px; }
           .pvc-conversation .vc-tr-link { min-height: 44px; }
         `}</style>
-        {/* The conversation's feed ends above the band: its tail is aligned on the blank space under its last row, which
-            a padding would add to. The board's column keeps the band as room at its end. */}
-        {band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } html [data-phone-kanban-column] { padding-bottom: ${band}px; }`}</style> : null}
+        {bandStyle}
         {/* A sheet as tall as the screen has the head standing over the end of its body: the body keeps the head's room (and
             the 8 px under it) at its end, so the last line scrolls clear of the head. */}
         {shell.footer !== null ? <style>{`html [data-mobile2-sheet] [data-mobile2-sheet-body] { padding-bottom: ${HEAD + EDGE}px; }`}</style> : null}

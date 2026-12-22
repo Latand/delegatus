@@ -138,6 +138,8 @@ The head reads the phone shell's own boxes, as the prototype's `readShell` does:
   375 × 667.
 - **Forms on screen** (`[data-decision-column]`): with no call, nothing to continue, no notice and no transcript open the
   head is not drawn, because every corner there lies on a form. A call keeps it.
+- **Before the first conversation** the head covers no message and no card. Where its place lies on one (a full column
+  of the board) it is not drawn; at the end of the list, in the band kept there, it is.
 - **Keyboard:** the composer's box moves with the keyboard and the head moves with it; `visualViewport` gives the
   height.
 - **Sheet open** (`[data-mobile2-sheet]`, at most 88 % high): the head rides the dimmed strip above the sheet's top

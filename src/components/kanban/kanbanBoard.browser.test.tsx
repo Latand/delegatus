@@ -24571,7 +24571,8 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
   /*
    * An offline, unused voice companion on a project's board and on Legatus's screen, whose head leaves gaps
    * between its controls: at 1280, 1440 and 1920 px, uk and en, light and dark. It covers no header, control,
-   * composer or form where it stands by itself, nor after it was dragged onto the head and onto the forms.
+   * composer, form, line of text or picture where it stands by itself, nor after it was dragged onto the head,
+   * onto the forms and onto the messages.
    * Frames go to `$LLV_EVIDENCE_DIR/voice-place/desktop/`.
    */
   browserTest("an unused voice companion stands clear of the head, the composer and the forms", async () => {
@@ -24585,7 +24586,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     const readings: Record<string, unknown> = {};
     const failures: string[] = [];
     try {
-      for (const [width, height] of [[1280, 800], [1440, 900], [1920, 1080]] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
         const name = `${width}-${lang}-${theme}`;
         const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed`, { width, height }, theme, lang, "reduce");
         try {
@@ -24608,7 +24609,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           /* A wake nobody confirmed holds nothing on this screen. */
           const tick = await page.locator("[data-legatus-tick]").first().getAttribute("data-legatus-tick");
           if (tick !== "healthy") failures.push(`${name}: the tick reads ${tick}`);
-          for (const [frame, target] of [["dragged-to-head", "[data-legatus-seat] header"], ["dragged-to-forms", "[data-legatus-column]"]] as const) {
+          for (const [frame, target] of [["dragged-to-head", "[data-legatus-seat] header"], ["dragged-to-forms", "[data-legatus-column]"], ["dragged-to-messages", "[data-legatus-seat] [data-log-feed-scroller]"]] as const) {
             const grip = page.locator("[data-voice-companion] .vc-figure, [data-voice-companion] .vc-shape").first();
             const from = await grip.boundingBox();
             const to = await page.locator(target).first().boundingBox();
@@ -24621,7 +24622,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             if (!reading.parts.length) failures.push(`${name}-${frame}: a companion the operator placed left the screen`);
           }
         } finally { await context.close(); }
-      }
+      } }));
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
@@ -34365,19 +34366,28 @@ describe("floating voice companion", () => {
   }, 900_000);
 
   browserTest("moved by hand over the page's text, the companion stands on no surface of its own", async () => {
+    const { readVoiceOverlap } = await import("./issue1695BrowserHarness");
     const server = await serveEvidenceFixture(OUT);
     const { browser, close } = await launchOwned();
     try {
       const { context, page, pageErrors } = await openVoice(browser, server.base, "", { viewport: VIEWPORT, scheme: "light", lang: "en", motion: "reduce", surface: "underlay" });
       try {
         await page.evaluate(() => { const line = document.createElement("p"); line.textContent = "A line of the page's own text, for the operator to move the companion over."; line.style.cssText = "position: fixed; left: 300px; top: 400px; width: 800px; margin: 0"; document.body.append(line); });
-        const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
-        await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(800, 410, { steps: 24 });
-        await page.mouse.up();
-        await page.waitForTimeout(800);
-        expect(await page.locator(".vc-lane[data-over-page]").count(), "the place the hand chose lies over the text").toBe(1);
+        const dropOnText = async () => {
+          const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
+          await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(800, 410, { steps: 24 });
+          await page.mouse.up();
+          await page.waitForTimeout(800);
+        };
+        await dropOnText();
+        const { over } = await readVoiceOverlap(page);
+        expect([over.text, over.pictures], "before any conversation a drop leaves the page's text clear").toEqual([0, 0]);
+        await page.locator("[data-companion-talk]").click();
+        await page.waitForSelector('[data-voice-companion]:not([data-phase="offline"])', { timeout: 20_000 });
+        await dropOnText();
+        expect(await page.locator(".vc-lane[data-over-page]").count(), "in a conversation the place the hand chose lies over the text").toBe(1);
         expect(await page.locator("[data-companion-veil]").count(), "what stays in view around it is the operator's").toBe(0);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }

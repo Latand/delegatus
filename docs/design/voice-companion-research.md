@@ -584,7 +584,8 @@ alone. A tile the operator collapsed has no line: that choice is theirs.
 the column of forms and decisions (`COMPANION_KEEP_OFF`) are closed to it as whole
 rectangles, their empty parts included, by default and after a drag: a drop on one moves
 to the nearest place clear of them. Before the first conversation, with nothing to
-continue, the companion stands over nothing the page shows. Where only a feed's empty
+continue, the companion stands over nothing the page shows, and a drop or an arrow key
+does not change that: it takes the nearest place clear of the page's text and pictures. Where only a feed's empty
 part would hold the open form it waits as its tile, and where no place is clear of text
 and controls the tile is not drawn until the page leaves one. A press on the tile opens
 it at the nearest place off the page's text, over the text only with no other left.

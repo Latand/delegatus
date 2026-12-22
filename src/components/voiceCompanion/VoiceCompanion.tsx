@@ -493,11 +493,11 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
      drawn above it. Their own collapse, Home, or the end of the call gives the rule back. */
   const openAsked = useRef(false);
   /* No conversation was asked for since the page loaded and nothing is on offer: the companion then stands over
-     nothing the page shows, not even a feed's empty part while it is open, and with no such place for its tile it
-     is not shown until the page leaves one. */
+     nothing the page shows, dropped there or not, not even a feed's empty part while it is open, and with no such
+     place for its tile it is not shown until the page leaves one. */
   const unused = useRef(true);
   /* The operator opened an unused companion that waited as its tile. It takes the nearest place off the page's text
-     first, and one over the text only when no other is left. */
+     first, and one over the text only when no other is left. A drop ends this. */
   const openedByHand = useRef(false);
   /* The call's state has to be said: it is reconnecting, offered back, or just back. A shorter lane is taken for that
      line before the tile, and with none the line stands alone beside the tile, so it reads with no click wherever the
@@ -550,7 +550,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     const desired = { x: corner.x - shape.width, y: corner.y - shape.height };
     if (!isCollapsed) {
       const seek = (keepOff: readonly Rect[], content: boolean, heights?: readonly number[]) => placeExpanded({ viewport, block, obstacles: keepOff, text: content ? text : [], rows: content ? surfaces : [], outsideRows: outsideRows.current || (unused.current && !openedByHand.current), desired: { x: corner.x - block.width, y: corner.y - block.height }, ...(known === "no-open-place" ? { widths: NARROW_LANE_WIDTHS } : {}), ...(heights ? { heights } : {}) });
-      let open = seek(obstacles, !chosen.current);
+      let open = seek(obstacles, !chosen.current || unused.current);
       if (!open && (callWords.current || openAsked.current)) open = seek(obstacles, true, CALL_LANE_HEIGHTS);
       if (!open && unused.current && openedByHand.current) {
         open = seek(obstacles, false);
@@ -582,7 +582,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
         ?? placeCollapsed({ viewport, size: shape, obstacles, desired })
         ?? placeCollapsed({ viewport, size: shape, obstacles: overRects(root.current, keepOff), desired })
         ?? clampToViewport(desired, viewport, shape);
-      const away = !clear && unused.current && !placedByHand.current;
+      const away = !clear && unused.current;
       /* Off the page's text and controls and off the tile, under it where it can be: this line is what the tile cannot
          say. A narrower room is tried only where no row holds the usual one. */
       let line: Rect | null = null;
@@ -1161,6 +1161,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     anchor.current = { x: held.at.x + size.width, y: held.at.y + size.height };
     chosen.current = true;
     placedByHand.current = true;
+    openedByHand.current = false;
     settledFor.current = null;
     moveAtOnce.current = true;
     setLayout(layout?.mode === "expanded" ? { mode: "expanded", at: held.at, lane: laneLayout(viewportSize(), { ...held.at, ...block }, layout.lane.rect.height, layout.lane.rect.width) } : { mode: "collapsed", at: held.at, yielded: false });

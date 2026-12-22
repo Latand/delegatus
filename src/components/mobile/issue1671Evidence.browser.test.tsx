@@ -8695,13 +8695,21 @@ describe("an unused voice head and an agent's request on the phone", () => {
           const reading = await readVoiceOverlap(page);
           readings[name(frame)] = reading;
           await page.screenshot({ path: path.join(out, `${name(frame)}.png`) });
-          for (const surface of ["header", "composer", "forms"] as const) if (reading.over[surface] > 0) failures.push(`${name(frame)}: over the ${surface} ${JSON.stringify(reading)}`);
+          for (const surface of ["header", "controls", "composer", "forms", "text", "pictures"] as const) if (reading.over[surface] > 0) failures.push(`${name(frame)}: over the ${surface} ${JSON.stringify(reading)}`);
         };
         const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null,
           scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-mobile2-content]")].map((node) => Math.round(node.scrollTop)) }));
         try {
           await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
           await read("board");
+          /* A full column has no room for the unused head; the end of its list has. */
+          const scrollColumn = (end: boolean) => page.evaluate((toEnd) => {
+            for (const node of document.querySelectorAll("[data-phone-kanban-column]")) node.scrollTop = toEnd ? node.scrollHeight : 0;
+          }, end);
+          await scrollColumn(true);
+          await read("board-end");
+          if (!(readings[name("board-end")] as { parts: unknown[] }).parts.length) failures.push(`${name("board-end")}: the head does not come back at the end of the list`);
+          await scrollColumn(false);
           await page.click('[data-mobile2-open="projects"]');
           await page.click("[data-mobile2-legatus]");
           await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
@@ -13210,6 +13218,9 @@ describe("phone voice head", () => {
               const first = await boardOf(0);
               const call = group === "navigation";
               if (call) {
+                /* Before the first conversation a full column has no room for the head; the end of its list has. */
+                await page.evaluate(() => { for (const column of document.querySelectorAll("[data-phone-kanban-column]")) column.scrollTop = column.scrollHeight; });
+                await page.waitForSelector(HEAD, { timeout: 10_000 });
                 await headRow("talk");
                 await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline", undefined, { timeout: 10_000 });
               }
