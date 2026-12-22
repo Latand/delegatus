@@ -400,23 +400,26 @@ export function bytecodeInput(file: string): boolean {
 
 /** A picture or document a package ships: below a Python environment's
     `site-packages`, or inside a `node_modules` package that has its own
-    `package.json`. One written beside the packages stays evidence. */
-function shippedByPackage(file: string): boolean {
-  const parts = file.split(path.sep);
+    `package.json`. One written beside the packages stays evidence. Only the
+    path below `base`, the tree being judged, counts: a checkout that itself
+    lies under a `node_modules` holds its own evidence. */
+function shippedByPackage(base: string, file: string): boolean {
+  const parts = path.relative(base, file).split(path.sep);
   const site = Math.max(parts.lastIndexOf("site-packages"), parts.lastIndexOf("dist-packages"));
   const modules = parts.lastIndexOf("node_modules");
   if (site > modules) return parts.length > site + 2;
   if (modules < 0) return false;
   const end = modules + (parts[modules + 1]?.startsWith("@") ? 3 : 2);
   if (parts.length <= end) return false;
-  try { return fs.lstatSync(path.join(parts.slice(0, end).join(path.sep), "package.json")).isFile(); }
+  try { return fs.lstatSync(path.join(base, ...parts.slice(0, end), "package.json")).isFile(); }
   catch { return false; }
 }
 
 const STAGE_INPUT_FILE = /^(?:[a-z]+(?:-[a-z]+)*-[0-9a-f]{64}\.md|\.[0-9a-f-]{36}\.tmp)$/;
 /** Whether every file below a stage-input directory is one Delegatus wrote
     there from the lane's own record: its ignore rule, and the texts it hands
-    to an agent, named by label and digest. Anything else keeps the directory. */
+    to an agent, named by label and the digest of their contents. A text
+    somebody edited since, like anything else, keeps the directory. */
 function controllerStageInputs(directory: string): boolean {
   const ignoreRule = (file: string) => {
     const stat = fs.lstatSync(file);
@@ -424,7 +427,8 @@ function controllerStageInputs(directory: string): boolean {
       && fs.readFileSync(file, "utf8").split(/\r?\n/).every(line => ["", "*"].includes(line.trim()) || line.startsWith("#"));
   };
   const written = (entry: fs.Dirent, parent: string) => entry.name === ".gitignore" ? ignoreRule(path.join(parent, entry.name))
-    : entry.isFile() && STAGE_INPUT_FILE.test(entry.name);
+    : entry.isFile() && STAGE_INPUT_FILE.test(entry.name) && (entry.name.endsWith(".tmp")
+      || entry.name.endsWith(`-${createHash("sha256").update(fs.readFileSync(path.join(parent, entry.name))).digest("hex")}.md`));
   try {
     if (!fs.lstatSync(directory).isDirectory()) return false;
     return fs.readdirSync(directory, { withFileTypes: true }).every(entry => {
@@ -453,7 +457,7 @@ function ignoredStageInput(worktree: string, ignored: string): boolean {
 /** Inspect collapsed ignored containers without following links. Established
     outputs still keep nested evidence and Git metadata, including bare repos.
     Unknown containers require source-backed bytecode for every file. */
-function onlyRebuildableContents(directory: string, generated = false, media = false): boolean {
+function onlyRebuildableContents(directory: string, generated = false, media = false, base = path.dirname(directory)): boolean {
   const pending = [directory];
   let visited = 0;
   try {
@@ -467,7 +471,7 @@ function onlyRebuildableContents(directory: string, generated = false, media = f
         if (++visited > MEASURE_ENTRY_LIMIT) return false;
         const child = path.join(current, entry.name);
         if (entry.name === ".git" || entry.name === ".artifacts"
-          || !media && isPreservedMedia(entry.name) && !(generated && shippedByPackage(child))) return false;
+          || !media && isPreservedMedia(entry.name) && !(generated && shippedByPackage(base, child))) return false;
         if (entry.isSymbolicLink()) { if (generated) continue; return false; }
         if (entry.isDirectory()) pending.push(child);
         else if (!entry.isFile() || !generated && (!entry.name.endsWith(".pyc") || !bytecodeInput(child))) return false;
@@ -482,11 +486,11 @@ function onlyRebuildableContents(directory: string, generated = false, media = f
 function disposableIgnored(worktree: string, ignored: string): boolean {
   if (ignored.split("/").includes(".artifacts")) return ignoredStageInput(worktree, ignored);
   const target = path.join(worktree, ignored);
-  if (isPreservedMedia(ignored) && !shippedByPackage(target)) return false;
+  if (isPreservedMedia(ignored) && !shippedByPackage(worktree, target)) return false;
   try {
     const stat = fs.lstatSync(target);
     if (stat.isSymbolicLink()) return true;
-    if (stat.isDirectory()) return onlyRebuildableContents(target, ignored.split("/").some(rebuildableDirectory));
+    if (stat.isDirectory()) return onlyRebuildableContents(target, ignored.split("/").some(rebuildableDirectory), false, worktree);
     return stat.isFile() && rebuildable(ignored)
       && (ignored.split("/").some(rebuildableDirectory) || !ignored.endsWith(".pyc") || bytecodeInput(target));
   } catch { return false; }
@@ -1888,12 +1892,11 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
             const row = JSON.parse(fs.readFileSync(journal, "utf8"));
             if (!inside(row.directory, accessible(worktree))) continue;
             if ((ports.mountPoints ? ports.mountPoints(worktree) : mountPointsUnder(accessible(worktree))).length) continue;
-            if (heldBy(readGuards(), worktree)) continue;
-            await finishTreeTrash(journal, trash => !!heldBy(readGuards(worktree), worktree)
+            await finishTreeTrash(journal, trash => !!heldBy(readGuards(), worktree)
               || !!inspectTree(trash, { git: true, mounts: (ports.mountPoints ?? mountPointsUnder)(trash) }).hold, ports.removeTree,
               trash => {
                 return !inspect(trash, true) && !fs.existsSync(path.join(trash, ".delegatus-keep"))
-                  && !heldBy(readGuards(worktree), worktree);
+                  && !heldBy(readGuards(), worktree);
               });
           }
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") report.errors.push(String(error)); }
@@ -1979,7 +1982,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         // A unique log or source added during any async check changes a
         // fixture bundle's classification. Keep the whole directory then.
         if (artifact ? !fixtureBundle(accessible(next)) : !disposableIgnored(accessible(worktree), relative)) continue;
-        if (registrationHold(root, worktree, next, accessible) || heldBy(readGuards(worktree), worktree)) continue;
+        if (registrationHold(root, worktree, next, accessible) || heldBy(readGuards(), worktree)) continue;
         // The last Git read also yields. Refuse a replaced checkout, cache or
         // artifact parent before recursive removal can follow its new target.
         if (!safeDirectory(currentWorktrees)) continue;
@@ -1991,10 +1994,10 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
             const journal = statePath("worktree-sweep-trash", randomUUID() + ".json");
             fs.mkdirSync(path.dirname(journal), { recursive: true });
             if (!await removeTreeViaTrash(accessible(next), { journal, remove: ports.removeTree,
-              held: trash => !!heldBy(readGuards(worktree), worktree) || ports.scan().processes.some(proc => proc.paths.some(entry => inside(entry, trash))),
+              held: trash => !!heldBy(readGuards(), worktree) || ports.scan().processes.some(proc => proc.paths.some(entry => inside(entry, trash))),
               validate: trash => {
                 return !inspect(trash, true, true) && !fs.existsSync(path.join(accessible(trash), ".delegatus-keep"))
-                  && !heldBy(readGuards(worktree), worktree);
+                  && !heldBy(readGuards(), worktree);
               },
             })) continue;
           }

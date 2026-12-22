@@ -1505,7 +1505,7 @@ test.each(["on", "dry-run"] as const)("a retained settled lane trims its nonempt
   expect(fs.existsSync(path.join(dir, ".git"))).toBe(true);
 });
 
-test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "late-repository", "late-worktree", "late-process", "late-symlink"])("build trim preserves %s contents", async guard => {
+test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "late-repository", "late-worktree", "late-process", "late-aliased-conversation", "late-symlink"])("build trim preserves %s contents", async guard => {
   const root = repository();
   if (guard !== "tracked" && guard !== "unignored") fs.appendFileSync(path.join(root, ".git/info/exclude"), "dist/\n");
   const { dir } = lane(root, path.join(caseDir, "widgets-pipeline-build"), "pipeline/build");
@@ -1522,8 +1522,13 @@ test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "lat
   }
   const outside = path.join(caseDir, "external-output");
   fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, "keep"), "keep target");
-  let checks = 0, busy = false;
+  // A conversation that names the checkout through a link is outside the read
+  // of this checkout's own directory; only a read of all of them shows it.
+  const alias = path.join(caseDir, "checkout-alias");
+  fs.symlinkSync(dir, alias);
+  let checks = 0, busy = false, talking = false;
   const report = await sweepMergedWorktrees(ports({ pipelines: [owner],
+    conversationCwds: within => talking && !within ? [alias] : [],
     scan: () => busy ? { ...NO_PROCESSES, processes: [{ pid: 123, paths: [dir] }] } as ProcessScan : NO_PROCESSES,
     git: async (args, cwd) => {
       const result = await realGit(args, cwd);
@@ -1531,6 +1536,7 @@ test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "lat
         if (guard === "late-repository") git(["init", "-q", path.join(output, "source")], root);
         if (guard === "late-worktree") lane(root, path.join(output, "checkout"), "topic/private-build");
         if (guard === "late-process") busy = true;
+        if (guard === "late-aliased-conversation") talking = true;
         if (guard === "late-symlink") {
           fs.renameSync(output, path.join(dir, "previous-dist"));
           fs.symlinkSync(outside, output);
@@ -4513,11 +4519,13 @@ test("a pass of many slices resolves each project directory's repository once", 
   expect(once).toBe(resolutions - once);
 });
 
-test.each(["delegatus", "beside", "foreign-input", "capture"] as const)("stage inputs Delegatus wrote leave with a finished checkout; %s", async kind => {
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+test.each(["delegatus", "beside", "foreign-input", "edited", "capture"] as const)("stage inputs Delegatus wrote leave with a finished checkout; %s", async kind => {
   const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "inputs"), "stage/inputs");
   const inputs = await prepareControllerArtifactDirectory(dir);
-  fs.writeFileSync(path.join(inputs, `stage-input-${"a1".repeat(32)}.md`), "handoff");
-  const extra = { delegatus: null, beside: path.join(dir, ".artifacts/report.md"), "foreign-input": path.join(inputs, "notes.md"), capture: path.join(inputs, "..", "capture.png") }[kind];
+  fs.writeFileSync(path.join(inputs, `stage-input-${sha256("handoff")}.md`), "handoff");
+  const extra = { delegatus: null, beside: path.join(dir, ".artifacts/report.md"), "foreign-input": path.join(inputs, "notes.md"),
+    edited: path.join(inputs, `stage-input-${sha256("handoff")}.md`), capture: path.join(inputs, "..", "capture.png") }[kind];
   if (extra) fs.writeFileSync(extra, "unique");
   if (kind === "beside") fs.appendFileSync(path.join(root, ".git/info/exclude"), ".artifacts/\n");
   const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "stage/inputs" })], prs: [merged(1, "stage/inputs", tip)] }));
@@ -4537,6 +4545,21 @@ test.each([["node_modules/dep/icon.png", true], ["node_modules/@scope/dep/docs/g
   const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "media" })], prs: [merged(1, "media", tip)] }));
   expect(report.removed.map(row => row.path)).toEqual(shipped ? [dir] : []);
   if (!shipped) expect(report.kept).toEqual([expect.objectContaining({ path: dir, reason: "ignored-files" })]);
+});
+
+test("a capture in a checkout that itself lies under node_modules is evidence", async () => {
+  const root = repository(), parent = path.join(caseDir, "node_modules/host");
+  fs.mkdirSync(parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "package.json"), "{}");
+  const { dir, tip } = lane(root, path.join(parent, "checkout"), "under/modules");
+  fs.appendFileSync(path.join(root, ".git/info/exclude"), "dist/\n");
+  const capture = path.join(dir, "dist/capture.png");
+  fs.mkdirSync(path.dirname(capture), { recursive: true });
+  fs.writeFileSync(capture, "unique");
+  const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "under/modules" })], prs: [merged(1, "under/modules", tip)] }));
+  expect(report.removed).toEqual([]);
+  expect(report.kept).toEqual([expect.objectContaining({ path: dir, reason: "ignored-files" })]);
+  expect(fs.readFileSync(capture, "utf8")).toBe("unique");
 });
 
 /** A finished lane under its own id, which its checkout and branch carry. */
