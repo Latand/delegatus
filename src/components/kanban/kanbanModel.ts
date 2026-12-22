@@ -22,6 +22,7 @@ import { isWorkingAgent, workingAgentCount } from "@/components/workingAgents";
 import { turnIsRunning } from "@/components/turnDuration";
 import { DONE_TASK_BOARD_RETENTION_MS, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
+import { currentHeavyQueue, heavyQueuedConversations } from "@/lib/pipelines/stageChip";
 import { bandHoldsMembers } from "@/components/scheme/taskBands";
 
 import { glyphTier, type GlyphTier } from "./modelGlyph";
@@ -62,6 +63,9 @@ export interface KanbanMember {
   /** Why it needs the operator, flagged or cleared; null when it asks nothing. */
   need: NeedReason | null;
   working: boolean;
+  /** A stage conversation whose run waits in the machine's heavy check
+      queue: it does nothing until admitted, so it never counts as working. */
+  queued?: true;
   /** The agent's own words about the work in flight, when it published any. */
   latest: string | null;
   /** Pipeline stage this conversation runs, when it is one. */
@@ -325,6 +329,8 @@ function descriptionOf(text: string): string {
   return newline < 0 ? "" : text.slice(newline).trim();
 }
 
+const NO_QUEUED: ReadonlySet<string> = new Set();
+
 /** A paused lane has stopped its agents. A stage conversation of one counts
     as working only while its host is proven running: a transcript a killed or
     vanished host left on an open turn is no work, and reading it as work kept
@@ -367,11 +373,18 @@ export function workingStageConversations(pipelines: readonly Pipeline[], files:
       }
     }
   }
-  return workingStageConversationsOf(stagePaths, files, now);
+  const queued = heavyQueuedConversations(pipelines);
+  return workingStageConversationsOf(stagePaths, queued.size ? files.filter(file => !queuedFile(queued, file)) : files, now);
 }
 
-function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string, { pipeline: Pipeline; stage: PipelineStage }>, now: number): KanbanMember {
+function queuedFile(queued: ReadonlySet<string>, file: FileEntry): boolean {
+  return queued.size > 0 && (queued.has(file.path) || !!file.conversationId && queued.has(file.conversationId));
+}
+
+function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string, { pipeline: Pipeline; stage: PipelineStage }>, now: number,
+  queued: ReadonlySet<string> = NO_QUEUED): KanbanMember {
   const row = mobileRowState(file, now);
+  if (queuedFile(queued, file)) return { ...memberOf(key, file, stageByPath, now), working: false, queued: true };
   const stage = stageByPath.get(file.path);
   return {
     key,
@@ -720,7 +733,10 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
   const { bands, tasks, pipelines, statusOverrides, cardFilter, reasonFilter, now } = input;
   const { knownConversations, workByIdentity, reviewerWorkAt, tasksById, pipelineById, flowsById, flowsByDeck,
     pipelineWorkAt, stageByPath, bandTitle, workingCandidates, finished } = cache?.indexes ?? modelIndexes(input);
-  const workingFiles = workingCandidates.map(index => input.files![index]);
+  /* A stage waiting in the machine's heavy check queue is no working agent:
+     not on its card, not in its lane's chips, not in the project's count. */
+  const queued = heavyQueuedConversations(pipelines);
+  const workingFiles = workingCandidates.map(index => input.files![index]).filter(file => !queuedFile(queued, file));
   const workingStageConversations = workingStageConversationsOf(stageByPath, workingFiles, now);
   const pipelineSummary = (pipeline: Pipeline) => {
     const previous = cache?.summaries.get(pipeline);
@@ -771,7 +787,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     }
     const holdTarget = task?.hold?.kind === "task" ? tasksById.get(task.hold.ref ?? "") : undefined;
     let clockKey: unknown = memberClock ? staticMembers ? null : nodes.map(member => {
-      const row = memberOf(member.key, withFinishedAttention(member.file!, now, finished), stageByPath, now);
+      const row = memberOf(member.key, withFinishedAttention(member.file!, now, finished), stageByPath, now, queued);
       return [row.state, row.activity, row.needsYou, row.need, row.working, row.latest, conversationNeed(member.file!, now)];
     }) : now;
     const previousClock = cache?.previous.get(band.id)?.dependencies[2];
@@ -816,7 +832,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     }
     /* A launch placeholder whose launch failed is no conversation: it is
        listed as a failed launch, which opens its launch view with Retry. */
-    const members = memberNodes.map((member) => memberOf(member.key, withFinishedAttention(member.file!, now, finished), stageByPath, now));
+    const members = memberNodes.map((member) => memberOf(member.key, withFinishedAttention(member.file!, now, finished), stageByPath, now, queued));
     const failedLaunches = nodes.filter((member) => failedLaunchPlaceholder(member.file!)).map((member) => member.file!);
     const mirrors = band.mirrors.filter((mirror) => !seatFile(mirror.file)).map((mirror) => ({
       key: mirror.key,
@@ -1037,7 +1053,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       ...(holdTarget ? { holdTarget: { title: holdTarget.text.split("\n")[0]!, done: holdTarget.status === "done" } } : {}),
       /* A card holding only unsent drafts has started nothing, so nothing stopped: it reads as not started in any column. */
       motion: taskMotion({ status: !task && !members.length && !mirrors.length && drafts.length > 0 ? "inbox" : status, hold: overridden && overridden !== "blocked" ? undefined : task?.hold, needsYou, working,
-        inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
+        inFlight: inFlight.length > 0, queued: summaries.some(summary => !!currentHeavyQueue(summary.pipeline)), pipelines: summaries.map(summary => summary.pipeline),
         steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
       working,
       needsYou,
