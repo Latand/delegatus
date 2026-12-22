@@ -103,7 +103,9 @@ import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH } from "./telegramConnectorEnv";
 import {
+  interruptionBackgroundDescriptions,
   interruptionContinuationText,
+  ORPHAN_STOP_BOUNDARY,
   interruptionObligationDirectory,
   interruptionObligationStore,
   InterruptionJournalBusyError,
@@ -1286,6 +1288,9 @@ function interruptionObligationDischarge(
   /* A stage's cut is its controller's to answer with one fresh attempt,
      whoever recorded it: a continuation would resume the attempt it replaces. */
   if (interruptionStageOf(snapshot.memberships, conversationId)) return STAGE_CUT_RESOLUTION;
+  /* This one reports work that was cut; a letter delivered since says nothing
+     about it. */
+  if (obligation.boundary === ORPHAN_STOP_BOUNDARY) return null;
   /* The conversation's deliveries by index, under every id that resolves to
      it; walking every retained delivery per obligation held the event loop
      for most of a second each (#2761). */
@@ -1416,7 +1421,7 @@ function dischargeInterruptionObligations(
  * replay after an unknown outcome, and a successor boot all converge on one
  * reservation; the queue answers a repeat with the delivery it already made.
  */
-async function deliverInterruptionContinuations(
+export async function deliverInterruptionContinuations(
   registry: AgentRegistry,
   client: RuntimeHostClient,
   admit: StartupInterruptionAdmission,
@@ -1491,7 +1496,8 @@ async function deliverInterruptionContinuations(
       path: generation.path,
       conversationId: conversation.id,
       clientMessageId: obligation.id,
-      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined),
+      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined,
+        await interruptionBackgroundDescriptions(obligation)),
       ...(checkout && merger ? { operationId: checkoutMergerOperationId(checkout), policy: "queue" as const,
         ...(checkout.admissionProof === "fresh-cut-v1" ? { freshCheckoutCutAdmission: true as const } : {}) } : {}),
       images: [],
