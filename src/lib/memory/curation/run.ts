@@ -103,7 +103,8 @@ function hold(pass: CuratorPass, wait: LaunchWait, message: string, detail: stri
 /** Ends a pass that never recorded its conversation, once evidence allows it.
  * A launch that left a trace is recorded instead of being called failed. */
 async function endLaunch(pass: CuratorPass, ports: CurationPorts, failure: string, sweepIsCurrent: () => boolean, detail: string | null = null): Promise<string | null> {
-  if (pass.conversationId) return settle(pass, ports, failure);
+  // An already settled pass only reports its own result here.
+  if (pass.conversationId || !passIsLive(readPassAuthority(pass.id))) return settle(pass, ports, failure);
   const outcome = await closeLaunch(pass, ports.sources);
   if (!sweepIsCurrent()) return null;
   const current = readPassAuthority(pass.id);
