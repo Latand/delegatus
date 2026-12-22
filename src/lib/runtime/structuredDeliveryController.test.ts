@@ -17,8 +17,9 @@ import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliver
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
-import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
+import { failHeldSwitch, migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import type { RuntimeHostClient } from "./client";
+import { SEND_UNSETTLEABLE_REASON, sendReceiptFor } from "./sendSettlement";
 import {
   structuredDeliveryMcpObservation,
   bindStructuredDeliveryQueue,
@@ -761,4 +762,59 @@ test("startup checks an archived recipient when its first message arrives", asyn
     recover.mockRestore();
     await f.cleanup();
   }
+});
+
+test.each(["reserved", "compacted", "taken meanwhile"] as const)(
+  "a send an outage ended before its host saw it is named as not sent (%s)", async (state) => {
+    const f = migrationDeliveryFixture();
+    const operationId = "ended-by-outage";
+    try {
+      const client = state !== "taken meanwhile" ? f.client : { ...f.client,
+        transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => {
+          /* Another executor takes and requeues it between the read and the write. */
+          if (args[1] === "failed") {
+            f.journal.transitionOperation(operationId, "delivering");
+            f.journal.transitionOperation(operationId, "queued");
+          }
+          return f.journal.transitionOperation(...args);
+        } } as RuntimeHostClient;
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }],
+        { registry: f.registry, client, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+      const held = f.registry.holdDelivery(f.conversation.id, "check the build", operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(held.id, held.generationId!);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: "check the build", policy: "queue" });
+      /* The journal could not be asked, so the record ended the send unverified. */
+      f.registry.recordDeliveryOutcome(held.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(1);
+      if (state === "compacted") {
+        setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+        f.registry.compactDeliveryReservations();
+        setSystemTime();
+        expect(f.registry.heldDeliveryById(held.id)).toBeUndefined();
+      }
+      await kickStructuredDeliveryQueue();
+      await kickStructuredDeliveryQueue();
+
+      const unsent = state !== "taken meanwhile";
+      expect(f.host.ledger.writes).toEqual([]);
+      expect(f.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe(unsent ? "failed" : "uncertain");
+      expect(sendReceiptFor(f.registry.readOnlySnapshot(), operationId)).toMatchObject(unsent
+        ? { state: "failed", duplicateRisk: false, resend: "safe", reason: expect.stringContaining("never handed to the recipient") }
+        : { state: "failed", duplicateRisk: true, resend: "verify-first" });
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(unsent ? 0 : 1);
+    } finally { await f.cleanup(); }
+  });
+
+test("a message a failed account switch withdrew is not counted as unconfirmed", async () => {
+  const f = migrationDeliveryFixture();
+  try {
+    const { failed } = await failHeldSwitch(f);
+    expect(failed.status).toBe("failed");
+    expect(sendReceiptFor(f.registry.readOnlySnapshot(), "held-send")).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe" });
+    expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(0);
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { await f.cleanup(); }
 });

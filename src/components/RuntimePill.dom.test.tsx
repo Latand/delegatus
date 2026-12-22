@@ -810,7 +810,7 @@ test("a model or account pick is built on what the conversation runs, never a st
   await click([...host.ownerDocument.querySelectorAll('[data-runtime-row="submenu"]')]
     .find((row) => row.getAttribute("data-runtime-value") === "model")!);
   await click([...host.ownerDocument.querySelectorAll('[data-runtime-row="model"]')]
-    .find((row) => row.getAttribute("data-runtime-value") === "sonnet")!);
+    .find((row) => row.getAttribute("data-runtime-value") === "claude-sonnet-5-6")!);
   expect(requests.at(-1)).toMatchObject({ action: "reconfigure", effort: "high" });
   await act(async () => root.unmount());
 });

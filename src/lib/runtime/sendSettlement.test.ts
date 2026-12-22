@@ -1365,7 +1365,7 @@ test("a journal that answers reads and refuses the fence still ends the send, an
       () => host,
     ).drain();
     expect(received).toEqual([]);
-    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
+    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("failed");
     expect(receiptOf(active, operationId)?.resend).toBe("verify-first");
   } finally {
     active.close();
@@ -1677,7 +1677,7 @@ test("permanent runtime loss then recovery ends in one terminal receipt and no l
       () => afterRecovery.host,
     ).drain();
     expect(afterRecovery.received).toEqual([]);
-    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
+    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("failed");
     expect(await active.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
 
     /* And the answer the caller already holds is still the answer, with the
