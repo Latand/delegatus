@@ -26,7 +26,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { ResourcesFooter } from "../ResourcesFooter";
 import type { RailSystemRows } from "../legatus/railSystem";
 import { SeatTickDot } from "../orchestrator/SeatTickBody";
-import { NeedsMark } from "../ProjectRail";
+import { NeedsMark } from "../NeedsMark";
 import { BoardRowsSkeleton } from "../skeletons";
 import { fmtAge } from "../utils";
 import { MobileSheet, MobileSheetDivider, MobileSheetRow, MobileSheetSection } from "./MobileSheet";

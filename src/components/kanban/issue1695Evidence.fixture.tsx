@@ -16,6 +16,7 @@ import { AttentionCard } from "@/components/runtime/AttentionCard";
 import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runtime/codexAttentionActions";
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
+import { SystemBlock } from "@/components/navigation/SystemBlock";
 import { useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -1032,7 +1033,7 @@ const ledgerBuild = OVERVIEW_SCOPE ? add(conversation("ledger-build", "Reconcili
 const ledgerQuiet = OVERVIEW_SCOPE ? add(conversation("ledger-quiet", "Archived last quarter", { project: LEDGER, mtime: now - 4 * 60 * MIN, lastTurn: { startedAt: (now - 5 * 60 * MIN) * 1_000, endedAt: (now - 4 * 60 * MIN) * 1_000 } })) : null;
 const meshAsk = OVERVIEW_SCOPE ? add(conversation("mesh-ask", "Which of the two meshes keeps the old ids?", { project: MESH, engine: "codex", model: "gpt-5.6", mtime: now - 11 * MIN, waitingInput: { since: now - 11 * MIN } })) : null;
 const meshQuiet = OVERVIEW_SCOPE ? add(conversation("mesh-quiet", "Wrote the migration notes", { project: MESH, mtime: now - 6 * 60 * MIN })) : null;
-/* The left sidebar (docs/design/sidebar-redesign.md): `?rail=few|many` fills the project list with invented
+/* The left sidebar (docs/design/navigation-rewrite/README.md): `?rail=few|many` fills the project list with invented
    projects in every state a row has (waiting on the operator, working, quiet, known to the catalog only, crowned,
    archived, a name longer than the row). */
 const RAIL = new URLSearchParams(location.search).get("rail");
@@ -1068,7 +1069,7 @@ if (RAIL) {
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
   } else if (new URLSearchParams(location.search).has("railarchive")) {
-    /* `&railarchive`: the short list with two archived projects under it, so the archive fold is inside the frame. */
+    /* `&railarchive`: the short list with two archived projects under it, so the filter offers the archive. */
     named("quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN);
     named("birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN);
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -2211,7 +2212,7 @@ const accountsBody = {
     mutationLocked: false, migration: null, autoBalance: null,
   },
 };
-/* `?railaccounts=N` (the compact footer, one line per account): each engine knows N accounts, the active one
+/* `?railaccounts=N` (the system block, one line per account): each engine knows N accounts, the active one
    first. From the third on the readings are the states a line has to draw: an aged reading, and no reading at all. */
 const RAIL_ACCOUNTS = Number(new URLSearchParams(location.search).get("railaccounts")) || 0;
 if (RAIL_ACCOUNTS) {
@@ -4505,7 +4506,7 @@ if (LAUNCH_CLS) for (const file of files) Object.assign(file, { waitingInput: nu
 Object.assign(window, { launchRun });
 
 /* The account picker's driver block (kanbanBoard.browser.test.tsx, "account chips with the weekly limit left"):
-   `&accountpicker=1` gives any scenario the accounts the build's brief names. The sidebar footer's line and the
+   `&accountpicker=1` gives any scenario the accounts the build's brief names. The sidebar's account line and the
    chip both name the weekly window. */
 const ACCOUNT_PICKER = new URLSearchParams(location.search).has("accountpicker");
 const pickerReading = (weeklyUsed: number | null, sessionUsed: number | null) => ({
@@ -5273,6 +5274,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.stringify({ ...scoped, ...retiredBoard,
       ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
       ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
+      /* `&railforms`: a form waits for the operator in River Mesh and in Lantern API. */
+      ...(RAIL && params.has("railforms") ? { secretRequestNotices: [MESH, "lantern-api"].map((project, index) => ({ id: `sr_${String(index + 5).repeat(32)}`, project, createdAt: Date.parse(iso((index + 2) * MIN)), expiresAt: Date.parse(iso(-55 * MIN)), target: secretTarget("/workspace/report-token.txt", undefined) })) } : {}),
       ...(SECRETS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
@@ -6437,9 +6440,10 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
     <div className="min-w-0 flex-1"><Viewer /></div>
   </div>
 ) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
-  <div className="bg-panel" style={{ width: diskDensity === "full" ? "100%" : 248, marginTop: "auto" }}>
-    <ResourcesFooter density={diskDensity === "full" ? "full" : diskDensity === "detail" ? "detail" : "line"} />
-  </div>
+  /* `full`: the phone's block; anything else: the sidebar's, alone at the foot of the window. */
+  diskDensity === "full"
+    ? <div className="bg-panel" style={{ marginTop: "auto" }}><ResourcesFooter /></div>
+    : <div className="flex flex-col bg-card" style={{ width: 240, marginTop: "auto" }}><SystemBlock /></div>
 ) : SPEND === "pair" && params.has("narrowPair") ? (
   /* A narrow pointer preview exercises both interactive badges together.
      Touch devices use the Viewer's passive faces and task screen below. */

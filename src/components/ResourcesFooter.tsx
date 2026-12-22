@@ -1,17 +1,16 @@
 "use client";
 
-import { startTransition, useEffect, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { modelDisplayName } from "@/lib/agent/models";
 import { createFreshAwareCoalescer } from "@/lib/asyncCoalescer";
-import { useLocale, type MessageKey } from "@/lib/i18n";
+import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
 import { seatKey } from "@/lib/seatWords";
 
 import { X } from "./icons";
-import { LINE_EDGE, MeterLine, type RailFooterDensity } from "./railFooterDensity";
 import { fmtBytes } from "./resources/fmtBytes";
 import { BackgroundWorkSection } from "./resources/BackgroundWork";
 import { WorktreeDrilldown } from "./resources/WorktreeDrilldown";
@@ -77,7 +76,7 @@ export function ServicePriorityLines({ priority }: { priority: NonNullable<Resou
 }
 
 /** A poll that failed or lost its system probe keeps the previous numbers on
-    screen (same sticky pattern as LimitsFooter), marked stale from the first
+    screen (the same sticky pattern as `limitsSnapshot.ts`), marked stale from the first
     poll that had to lean on them. */
 export interface ResourcesSnap {
   data: ResourcesPayload;
@@ -135,21 +134,10 @@ export function stickySnap(prev: ResourcesSnap | null, next: ResourcesPayload, a
   };
 }
 
-/** Rail block above LimitsFooter: RAM, CPU load and swap pressure bars; clicking it opens
-    the per-session cleanup list. */
-export function ResourcesFooter({ density = "full" }: { density?: RailFooterDensity } = {}) {
-  const { t } = useLocale();
+/** The memory, load and session readings: one poll while something draws them.
+    `reload(true)` asks the server for a fresh capture, as a kill does. */
+export function useResources(): { snap: ResourcesSnap | null; reload: (fresh?: boolean) => Promise<void> } {
   const [snap, setSnap] = useState<ResourcesSnap | null>(null);
-  const [open, setOpen] = useState(false);
-  const [worktreesOpen, setWorktreesOpen] = useState(false);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const closeWorktrees = () => {
-    setWorktreesOpen(false);
-    requestAnimationFrame(() => panelRef.current?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus());
-  };
-
-  /* The poll lives inside the effect (same shape as LimitsFooter); the ref
-     hands the panel a way to force a fresh snapshot right after a kill. */
   const loadRef = useRef<(fresh?: boolean) => Promise<void>>(async () => {});
   useEffect(() => {
     let disposed = false;
@@ -187,6 +175,29 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
       loadRef.current = async () => {};
     };
   }, []);
+  const reload = useCallback((fresh?: boolean) => loadRef.current(fresh), []);
+  return { snap, reload };
+}
+
+/** Why the readings are old, in words; null while they are current. */
+export function resourcesStaleReason(t: TFunction, snap: ResourcesSnap): string | null {
+  if (snap.staleSince) return t("resources.stale", { stale: fmtAge(snap.staleSince) });
+  if (snap.data.sessionsStale !== true) return null;
+  const captured = snap.data.sessionsCapturedAt;
+  return captured ? t("resources.sessionsStaleDot", { age: fmtAge(Date.parse(captured) / 1000) }) : t("resources.sessionsUnavailable");
+}
+
+/** The phone's block of memory, load and swap bars; a press opens the per-session cleanup list. */
+export function ResourcesFooter() {
+  const { t } = useLocale();
+  const { snap, reload } = useResources();
+  const [open, setOpen] = useState(false);
+  const [worktreesOpen, setWorktreesOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const closeWorktrees = () => {
+    setWorktreesOpen(false);
+    requestAnimationFrame(() => panelRef.current?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus());
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -220,73 +231,8 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
   const loadPct = hasLoad ? (100 * system.loadAverage!) / system.cpuCores! : 0;
   const loadValues = hasLoad ? { load: system.loadAverage!.toFixed(1), cores: system.cpuCores! } : null;
   /* RAM and swap are each stated once, here: used of the total, with a bar of that share. */
-  const usedOf = (used: number, total: number) => t("resources.usedOfTotal", { used: fmtBytes(used), total: fmtBytes(total) });
   const usedOfInWords = (used: number, total: number) => t("resources.usedOfTotalInWords", { used: fmtBytes(used), total: fmtBytes(total) });
-
-  /* Why the amber dot is lit: the readings are old, or the session list is. */
-  const staleReason = snap.staleSince
-    ? t("resources.stale", { stale: fmtAge(snap.staleSince) })
-    : sessionsStale
-      ? sessionsCapturedAt
-        ? t("resources.sessionsStaleDot", { age: fmtAge(Date.parse(sessionsCapturedAt) / 1000) })
-        : t("resources.sessionsUnavailable")
-      : null;
-  const reading = [
-    system ? `${t("resources.ram")} ${usedOfInWords(ramUsed, system.ramTotal)}` : t("resources.title"),
-    loadValues ? `${t("resources.cpu")} ${t("resources.cpuLoad", loadValues)}` : null,
-    system && system.swapTotal > 0 ? `${t("resources.swap")} ${usedOfInWords(system.swapUsed, system.swapTotal)}` : null,
-    system && viewer ? `${t("resources.viewer")} ${viewerAmount(viewer, t)}` : null,
-    system ? t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) }) : null,
-    staleReason,
-  ].filter(Boolean).join(" · ");
-  const cleanup = open ? (
-    <CleanupPanel
-      sessions={sessions}
-      now={snap.at}
-      sessionsStale={sessionsStale}
-      sessionsCapturedAt={sessionsCapturedAt}
-      viewer={viewer}
-      background={snap.data.background}
-      onRefresh={() => loadRef.current(true)}
-      onClose={() => setOpen(false)}
-      onWorktrees={() => { setOpen(false); setWorktreesOpen(true); }}
-      worktreeSweep={snap.data.worktreeSweep}
-    />
-  ) : null;
-  if (density !== "full") {
-    /* The dot follows the name it qualifies. */
-    const staleDot = staleReason ? <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-warning align-middle" data-testid="resources-stale-dot" title={staleReason} /> : null;
-    return (
-      <div ref={panelRef} className="relative shrink-0 border-t border-border" data-resources-footer>
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-label={t("resources.openAria")}
-          title={reading}
-          onClick={() => setOpen((value) => !value)}
-          className={`block w-full ${LINE_EDGE} py-1 text-left hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
-        >
-          {system ? (
-            <>
-              <MeterLine label={<>{t("resources.ram")}{staleDot}</>} value={usedOf(ramUsed, system.ramTotal)} percent={ramUsedPct} color={ramColor(ramAvailPct)} />
-              {loadValues ? <MeterLine label={t("resources.cpu")} value={t("resources.cpuLoad", loadValues)} percent={loadPct} color={cpuColor(loadPct)} /> : null}
-              {system.swapTotal > 0 ? <MeterLine label={t("resources.swap")} value={usedOf(system.swapUsed, system.swapTotal)} percent={swapUsedPct} color={swapColor(swapUsedPct)} /> : null}
-              {/* Behind "Windows + priority": what Delegatus itself holds, and how old the reading is. */}
-              {density === "detail" && viewer ? <span className="block" data-testid="resources-viewer-line" title={t("resources.viewerHint")}><MeterLine label={t("resources.viewer")} value={viewerAmount(viewer, t)} percent={null} color="var(--color-muted)" bar={false} /></span> : null}
-              {density === "detail" ? <span data-meter-note="" className="block break-words pb-0.5 text-[10px] leading-[13px] text-muted">{t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}</span> : null}
-            </>
-          ) : (
-            <MeterLine label={<>{t("resources.title")}{staleDot}</>} value={sessions.length} percent={null} color="var(--color-muted)" />
-          )}
-        </button>
-        {(density === "detail" || density === "line") && snap.data.servicePriority ? <div className={`${LINE_EDGE} pb-1`}><ServicePriorityLines priority={snap.data.servicePriority} /></div> : null}
-        {snap.data.memoryPressure ? <MemoryPressureLines pressure={snap.data.memoryPressure} density={density} /> : null}
-        {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} density={density} /> : null}
-        {cleanup}
-        {worktreesOpen ? <WorktreeDrilldown onClose={closeWorktrees} /> : null}
-      </div>
-    );
-  }
+  const staleReason = resourcesStaleReason(t, snap);
 
   return (
     <div ref={panelRef} className="relative shrink-0 border-t border-border" data-resources-footer>
@@ -297,16 +243,8 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
         onClick={() => setOpen((value) => !value)}
         className="block w-full px-3.5 pb-2.5 pt-2 text-left hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
-        {snap.staleSince || sessionsStale ? (
-          <span
-            className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning"
-            data-testid="resources-stale-dot"
-            title={snap.staleSince
-              ? t("resources.stale", { stale: fmtAge(snap.staleSince) })
-              : sessionsCapturedAt
-                ? t("resources.sessionsStaleDot", { age: fmtAge(Date.parse(sessionsCapturedAt) / 1000) })
-                : t("resources.sessionsUnavailable")}
-          />
+        {staleReason ? (
+          <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning" data-testid="resources-stale-dot" title={staleReason} />
         ) : null}
         {system ? (
           <>
@@ -361,7 +299,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
           sessionsCapturedAt={sessionsCapturedAt}
           viewer={viewer}
           background={snap.data.background}
-          onRefresh={() => loadRef.current(true)}
+          onRefresh={() => reload(true)}
           onClose={() => setOpen(false)}
           onWorktrees={() => { setOpen(false); setWorktreesOpen(true); }}
           worktreeSweep={snap.data.worktreeSweep}
@@ -418,7 +356,7 @@ async function killSession(
 /** What the memory meters above do not say: how much `/tmp` holds, and,
     during a memory pressure episode, the crossed thresholds and the temp
     cleanup that started. */
-export function MemoryPressureLines({ pressure, density = "full" }: { pressure: MemoryPressure; density?: RailFooterDensity }) {
+export function MemoryPressureLines({ pressure }: { pressure: MemoryPressure }) {
   const { t } = useLocale();
   const tmp = pressure.tmp;
   /* A tmpfs `/tmp` is memory: it is read against its size, with a bar. */
@@ -434,19 +372,6 @@ export function MemoryPressureLines({ pressure, density = "full" }: { pressure: 
   ] : [];
   const color = pressure.episode && pressure.reasons.includes("tmp") ? "var(--color-warning)" : "var(--color-muted)";
   const state = pressure.episode ? "warning" : "ok";
-  if (density !== "full") {
-    const NOTE = "block break-words text-[10px] leading-[13px] text-warning";
-    return (
-      <div role={warnings.length ? "status" : undefined} data-memory-pressure={state} className={`${LINE_EDGE} -mt-1 pb-1`}>
-        <span className="block" title={hint}>
-          <MeterLine label="/tmp" value={value} percent={inMemory ? share : null} color={color} bar={inMemory} />
-        </span>
-        {warnings.length ? (
-          <span data-meter-note="" className={NOTE} title={t("resources.memorySweep")}>{t("resources.memoryHigh")}: {warnings.join(" · ")}</span>
-        ) : null}
-      </div>
-    );
-  }
   return (
     <div role={warnings.length ? "status" : undefined} data-memory-pressure={state} className="px-3.5 pb-2 text-xs leading-relaxed">
       <div title={hint}>
@@ -506,12 +431,17 @@ function compactDiskVolumes(volumes: DiskVolume[]): DiskVolume[] {
   return [...filesystems.values()];
 }
 
+/** The volumes an episode of low free space is about, one per filesystem. */
+export function lowDiskVolumes(pressure: DiskPressure | null | undefined): DiskVolume[] {
+  if (!pressure?.episode) return [];
+  return compactDiskVolumes(pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical"));
+}
+
 /** Low free space on a volume Delegatus writes to, while its episode lasts.
-    Compact mode shows one line per filesystem, then what takes the space.
-    Behind "Windows + priority", the tooltip carries the extra status. */
-export function DiskPressureNotice({ pressure, density = "full" }: { pressure: DiskPressure; density?: RailFooterDensity }) {
+    `merged` names a filesystem once, whatever paths of it were read. */
+export function DiskPressureNotice({ pressure, merged = false }: { pressure: DiskPressure; merged?: boolean }) {
   const { t } = useLocale();
-  const low = pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical");
+  const low = merged ? lowDiskVolumes(pressure) : pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical");
   if (!pressure.episode || low.length === 0) return null;
   const role = (name: string) => t(`resources.diskRole.${name}` as MessageKey);
   const rows = [...pressure.consumers].sort((a, b) => b.bytes - a.bytes).map(consumer => {
@@ -521,46 +451,6 @@ export function DiskPressureNotice({ pressure, density = "full" }: { pressure: D
   const consumers = rows.join(", ");
   const waiting = low.some((volume) => volume.level === "critical" && (volume.provisioning || volume.roles.includes("state")));
   const volumeText = (volume: DiskVolume) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
-  if (density !== "full") {
-    const NOTE = "block break-words text-[10px] leading-[13px] text-muted";
-    const rest = [consumers ? `${t("resources.diskConsumers")} ${consumers}` : t("resources.diskMeasuring"), waiting ? t("resources.diskWaiting") : null].filter(Boolean).join(" · ");
-    const notes = density === "line";
-    const volumes = notes ? compactDiskVolumes(low) : low;
-    return (
-      <div
-        role="status"
-        data-disk-pressure
-        aria-label={[t("resources.diskLow"), ...volumes.map(volumeText), rest].join(" · ")}
-        className={`${LINE_EDGE} -mt-1 pb-1`}
-      >
-        {volumes.map((volume, index) => {
-          const critical = volume.level === "critical";
-          /* The bar fills by the share used, as RAM and swap do, so a fuller disk draws a longer bar; the reading beside it still names what is free. */
-          const usedShare = volume.totalBytes ? 100 - (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
-          return (
-            <span key={`${index}:${volume.roles.join("/")}`} className="block" data-disk-level={volume.level} title={[t("resources.diskLow"), volumeText(volume), ...(notes ? [] : [rest])].join(" · ")}>
-              <MeterLine
-                label={t("resources.disk")}
-                value={<span className={critical ? "text-danger" : "text-warning"}>{t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}</span>}
-                percent={usedShare}
-                color={critical ? "var(--color-danger)" : "var(--color-warning)"}
-                bar={usedShare !== null}
-              />
-            </span>
-          );
-        })}
-        {density === "detail" && rows.length ? (
-          <div className={NOTE} title={t("resources.diskConsumersHint")}>
-            {rows.map(row => <div key={row}>{row}</div>)}
-          </div>
-        ) : null}
-        {!notes ? null : consumers
-          ? <span data-meter-note="" className={`-mt-0.5 ${NOTE}`} title={`${t("resources.diskConsumersHint")} ${consumers}`}>{t("resources.diskConsumers")} {consumers}</span>
-          : <span data-meter-note="" className={`-mt-0.5 ${NOTE}`}>{t("resources.diskMeasuring")}</span>}
-        {notes && waiting ? <span data-meter-note="" className={NOTE} title={t("resources.diskWaiting")}>{t("resources.diskWaitingShort")}</span> : null}
-      </div>
-    );
-  }
   return (
     <div role="status" data-disk-pressure className="px-3.5 pb-2 text-xs leading-relaxed text-warning">
       <strong className="block">{t("resources.diskLow")}</strong>
@@ -590,6 +480,7 @@ export function CleanupPanel({
   onClose,
   onWorktrees,
   worktreeSweep,
+  summary = null,
 }: {
   sessions: ResourceSession[];
   /** Unix seconds of the snapshot poll — the render-stable "now" for idle-age math. */
@@ -605,6 +496,8 @@ export function CleanupPanel({
   onClose: () => void;
   onWorktrees?: () => void;
   worktreeSweep?: ResourcesPayload["worktreeSweep"];
+  /** What the caller's own line leaves out, above the sessions: the sidebar's line names memory and load alone. */
+  summary?: ReactNode;
 }) {
   const { t } = useLocale();
   const [busy, setBusy] = useState<Set<string>>(new Set());
@@ -744,6 +637,7 @@ export function CleanupPanel({
         ) : null}
       </header>
       <div className="max-h-[min(420px,60vh)] overflow-y-auto py-1">
+        {summary}
         {onWorktrees ? <button type="button" data-open-worktrees="" onClick={onWorktrees}
           className="block min-h-[44px] w-full border-b border-border px-3 py-3 text-left text-xs hover:bg-sunken sm:min-h-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
           <span className="font-semibold">{t("worktrees.title")} →</span>
@@ -843,7 +737,7 @@ export function CleanupPanel({
   );
 }
 
-function viewerAmount(viewer: ResourcesViewer, t: ReturnType<typeof useLocale>["t"]): string {
+export function viewerAmount(viewer: ResourcesViewer, t: ReturnType<typeof useLocale>["t"]): string {
   return fmtBytes(viewer.rssBytes) + (viewer.swapBytes > 0 ? " " + t("resources.swapShare", { amount: fmtBytes(viewer.swapBytes) }) : "");
 }
 

@@ -1,5 +1,11 @@
 # Team workspaces: what a workspace is, and how far isolation can go
 
+**Where the sidebar differs now.** The header chip with its menu and the
+sections of the All view (D1 to D3 of the desktop table) gave way to the filter
+at the head of the project list: `docs/design/navigation-rewrite/README.md`.
+The rule for what a workspace shows, the Team page and the phone are as
+described here.
+
 Status: research, 2026-10-20, read-only design stage. Nothing here is built;
 the operator chooses first. Every code claim was checked against `main` at
 `144c87e12` (the worktree's starting commit). The companion deliverables are a

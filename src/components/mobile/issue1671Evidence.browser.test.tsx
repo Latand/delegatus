@@ -4649,16 +4649,19 @@ async function openTelegramPanel(page: Page, phone: boolean, lang: "en" | "uk" =
     await page.waitForSelector("[data-mobile2-telegram] button", { timeout: 10_000 });
     await page.locator("[data-mobile2-telegram] button").first().click();
   } else {
-    const footer = page.locator("[data-rail-footer]").first();
-    await footer.waitFor({ timeout: 10_000 });
-    if (await footer.getAttribute("data-rail-footer") === "folded") await page.click("[data-rail-footer-toggle]");
-    await page.locator(`button[aria-label="${lang === "uk" ? "Підключення Telegram" : "Telegram connection"}"]`).click();
+    /* The desktop has no panel of its own: Telegram is a section of the Settings window. */
+    await page.locator("[data-rail-menu]").click({ timeout: 10_000 });
+    await page.locator("[data-rail-menu-settings]").click();
+    await page.locator('[data-settings-section-row="telegram"]').click();
+    await page.waitForSelector("[data-settings-window] [data-telegram-settings]", { timeout: 10_000 });
+    await pause(page, 500);
+    return;
   }
   await page.waitForSelector(`[role="dialog"][aria-label="Telegram"] section[aria-label="${lang === "uk" ? "Бот" : "Bot"}"]`, { timeout: 10_000 });
   await pause(page, 500);
 }
 
-browserTest("telegram bot: the setup panel on the phone and the desktop holds its width, controls and ink", async () => {
+browserTest("telegram bot: the phone's setup panel holds its width, controls and ink", async () => {
   fs.mkdirSync(BOT_OUT, { recursive: true });
   fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
   const { base, stop } = await serveFixture();
@@ -4667,16 +4670,13 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
   const failures: string[] = [];
   const cases = [
     ...VIEWPORTS.flatMap((viewport) => SCHEMES.map((scheme) => ({ viewport, scheme, phone: true }))),
-    { viewport: { width: 1_440, height: 900 }, scheme: "light" as const, phone: false },
-    { viewport: { width: 1_440, height: 900 }, scheme: "dark" as const, phone: false },
   ].map((entry): { viewport: { width: number; height: number }; scheme: "light" | "dark"; phone: boolean; lang: "en" | "uk"; scenes: readonly string[] } => ({ ...entry, lang: "en", scenes: BOT_SCENES }));
   cases.push(
     { viewport: { width: 390, height: 844 }, scheme: "light", phone: true, lang: "uk", scenes: ["chats", "refused"] },
-    { viewport: { width: 1_280, height: 800 }, scheme: "light", phone: false, lang: "uk", scenes: ["chats", "refused"] },
   );
-  for (const viewport of [{ width: 390, height: 844 }, { width: 410, height: 880 }, { width: 430, height: 932 }, { width: 1280, height: 800 }])
+  for (const viewport of [{ width: 390, height: 844 }, { width: 410, height: 880 }, { width: 430, height: 932 }])
     for (const scheme of SCHEMES) for (const lang of ["en", "uk"] as const)
-      cases.push({ viewport, scheme, phone: viewport.width < 600, lang, scenes: ["clone", "pairing"] });
+      cases.push({ viewport, scheme, phone: true, lang, scenes: ["clone", "pairing"] });
   try {
     for (const { viewport, scheme, phone, lang, scenes } of cases) {
       for (const scene of scenes) {
@@ -4750,8 +4750,7 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
  * server names it, whatever its title; and a rename of an allowed chat followed
  * by switching it off is one save. The field's blur between them used to
  * save first, disable the switch, and swallow the tap. Each case must end on
- * the switch's new state after exactly one POST, by touch on the phone and by
- * mouse on the desktop:
+ * the switch's new state after exactly one POST:
  *
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram bot switch"
@@ -4765,7 +4764,6 @@ browserTest("telegram bot switch: one tap allows a chat without an alias", async
   const failures: string[] = [];
   const surfaces = [
     { name: "phone-390", viewport: { width: 390, height: 844 }, phone: true },
-    { name: "desktop-1440", viewport: { width: 1_440, height: 900 }, phone: false },
   ];
   const steps = [
     { scene: "typed", title: "Реліз", fill: null, expect: { chatId: "-1000000000505", alias: "", postAllowed: true } },
@@ -6958,7 +6956,7 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
         await openTelegramPanel(page, phone, lang);
         await page.evaluate(() => document.querySelector("[data-telegram-project-reports]")?.scrollIntoView({ block: "center" }));
         await pause(page, 500);
-        const panelSelector = '[role="dialog"][aria-label="Telegram"]';
+        const panelSelector = phone ? '[role="dialog"][aria-label="Telegram"]' : "[data-settings-window]";
         const overview = await readSurface(page, "[data-telegram-project-reports]");
         const warning = await page.evaluate(() => {
           const node = document.querySelector<HTMLElement>("[data-telegram-project-reports-warning]");

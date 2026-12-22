@@ -6,7 +6,7 @@ import type { AccountRemovalRefusal } from "@/hooks/useEngineAccounts";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { installOnboardingDom } from "@/test-helpers/onboardingDom";
 
-import type { CopilotAccountRow, CopilotAccounts } from "./CopilotFooterRow";
+import type { CopilotAccountRow, CopilotAccounts } from "./CopilotAccounts";
 
 /* Task d7759de2: Copilot accounts are removed through the same remove control
    as Claude and Codex ones: arm, confirm, and a refusal that names live work. */
@@ -14,7 +14,7 @@ import type { CopilotAccountRow, CopilotAccounts } from "./CopilotFooterRow";
 installOnboardingDom();
 installActEnv();
 const { createRoot } = await import("react-dom/client");
-const { CopilotAccountList, useCopilotAccounts } = await import("./CopilotFooterRow");
+const { CopilotAccountList, useCopilotAccounts } = await import("./CopilotAccounts");
 
 const row = (over: Partial<CopilotAccountRow> & { id: string; label: string }): CopilotAccountRow => ({
   kind: "managed", active: false, auth: "signed_in", user: "fixture-user", loginCommand: null, login: null, ...over,

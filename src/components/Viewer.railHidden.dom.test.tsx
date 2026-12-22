@@ -67,7 +67,7 @@ mock.module("@/hooks/runtimeBus", () => ({
 }));
 
 const { Viewer } = await import("./Viewer");
-const { RAIL_HIDDEN_STORAGE_KEY } = await import("./ProjectRail");
+const { SIDEBAR_HIDDEN_STORAGE_KEY } = await import("./navigation/storedChoice");
 const { translate } = await import("@/lib/i18n");
 const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
 
@@ -133,27 +133,32 @@ test("the hide control leaves no rail content on screen, and the restore control
   await act(async () => { hideIn(host)!.click(); });
 
   /* Unmounted, not hidden: no rail subtree is left in the document to poll, and
-     nothing of the rail's copy — its title, its filter, its project list — is
+     nothing of the rail's copy — its title, its rows, its project list — is
      readable. (The board's own header still names the project the operator has
      open; that is the board, not the rail.) */
   expect(railIn(host)).toBeNull();
   const hidden = host.textContent ?? "";
   expect(hidden).not.toContain(PRODUCT_NAME);
-  expect(hidden).not.toContain(translate("en", "rail.overview"));
-  expect(hidden).not.toContain(translate("en", "rail.filter"));
-  expect(dom.localStorage.getItem(RAIL_HIDDEN_STORAGE_KEY)).toBe("hidden");
+  expect(hidden).not.toContain(translate("en", "nav.overview"));
+  expect(hidden).not.toContain(translate("en", "nav.newAgent"));
+  expect(dom.localStorage.getItem(SIDEBAR_HIDDEN_STORAGE_KEY)).toBe("hidden");
 
-  /* The restore control is the only thing left, and it names its shortcut. */
+  /* The restore control is the only thing left; it stands in the page's own bar and names its shortcut. */
   const restore = restoreIn(host)!;
   expect(restore).not.toBeNull();
-  expect(restore.getAttribute("title")).toBe(translate("en", "rail.show"));
+  expect(restore.getAttribute("title")).toBe(translate("en", "nav.restore"));
   expect(restore.getAttribute("title")).toContain("B");
 
-  await act(async () => { restore.click(); });
+  /* The focus is on the control that undoes the last press, both ways. */
+  await act(async () => { await Bun.sleep(20); });
+  expect(dom.document.activeElement === (restore as unknown)).toBe(true);
+
+  await act(async () => { restore.click(); await Bun.sleep(20); });
+  expect(dom.document.activeElement === (hideIn(host) as unknown)).toBe(true);
   expect(railIn(host)).not.toBeNull();
   expect(host.textContent ?? "").toContain(PRODUCT_NAME);
   expect(restoreIn(host)).toBeNull();
-  expect(dom.localStorage.getItem(RAIL_HIDDEN_STORAGE_KEY)).toBe("shown");
+  expect(dom.localStorage.getItem(SIDEBAR_HIDDEN_STORAGE_KEY)).toBe("shown");
 });
 
 test("the choice is remembered for this browser across a remount", async () => {
@@ -174,7 +179,7 @@ test("the choice is remembered for this browser across a remount", async () => {
 
 test("a corrupt stored value means shown", async () => {
   dom.localStorage.setItem("llvProject", PROJECT);
-  dom.localStorage.setItem(RAIL_HIDDEN_STORAGE_KEY, "{not-json");
+  dom.localStorage.setItem(SIDEBAR_HIDDEN_STORAGE_KEY, "{not-json");
   const host = await mountViewer();
   expect(railIn(host)).not.toBeNull();
 });
@@ -189,9 +194,10 @@ test("the B key toggles the whole rail, and stays quiet inside a field", async (
     });
   };
 
-  /* A field owns its own keystrokes: the filter input must still accept a «b». */
-  const filter = host.querySelector("input") as HTMLInputElement;
-  await press(filter);
+  /* A field owns its own keystrokes: it must still accept a «b». */
+  const field = dom.document.createElement("input");
+  dom.document.body.append(field);
+  await press(field as unknown as EventTarget);
   expect(railIn(host)).not.toBeNull();
 
   await press(dom.document.body as unknown as EventTarget);

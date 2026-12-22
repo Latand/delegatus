@@ -28,6 +28,7 @@ import { buildProjectSummaries } from "./projectModel";
 import type { WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { workspaceScope } from "./team/workspaceFilter";
 import { overviewWorkingTotal, workingAgentCounts } from "./workingAgents";
+import { SidebarRestore } from "./navigation/SidebarRestore";
 
 const noop = () => {};
 
@@ -329,6 +330,7 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
           surface #701 was meant to make usable. `overflow-x-clip` leaves the y
           axis visible, so the pills overhang as they did before. */}
       <div className="flex h-10 shrink-0 items-center gap-2.5 overflow-x-clip border-b border-border bg-card px-4">
+        <SidebarRestore />
         <h1 className="min-w-0 shrink truncate text-[13.5px] font-bold">{t("rail.overview")}</h1>
         {/* Issue #701: the subtitle is dropped below 360px instead of wrapping
             into this fixed 40px bar, where it overprinted the title and the

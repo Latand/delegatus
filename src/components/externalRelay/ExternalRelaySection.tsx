@@ -11,7 +11,7 @@ import { EffortScale } from "@/components/EffortPills";
 import { EngineMark } from "@/components/EngineMark";
 import { BAR_MENU_ROW, BarMenuGroup, BarMoreMenu } from "@/components/ProjectBar";
 import { SettingSwitch } from "@/components/ProjectSettingRow";
-import { MeterLine } from "@/components/railFooterDensity";
+import { MeterLine } from "@/components/meters";
 import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";

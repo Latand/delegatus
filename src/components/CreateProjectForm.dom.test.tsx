@@ -4,27 +4,19 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
-import { getLocale, setLocale, translate } from "@/lib/i18n";
-import type { FileEntry } from "@/lib/types";
+import { setLocale } from "@/lib/i18n";
 
 import { useProjectCuration } from "@/hooks/useProjectCuration";
-import { ProjectRail } from "./ProjectRail";
+import { CreateProjectForm } from "./CreateProjectForm";
 import { setTeamViewForTests } from "./team/teamClient";
 import { setWorkspacesForTests } from "./team/workspacesClient";
 import { MOBILE_LAYOUT_QUERY, mobileLayoutViewport } from "@/lib/attention/eligibility";
-import { PRODUCT_NAME } from "@/lib/brand";
 
-/* Presentation names on the rail (issue #345): the leading-dash canonical key
-   `-agents-tools-live-log-viewer-next` must render as `live-log-viewer-next`
-   while selection and filtering keep operating on the canonical key. Covered
-   on the desktop rail and the 390px drawer, in English and Ukrainian. */
+/* The create form, as the sidebar's New project window and the setup guide draw it. */
 
 const dom = new Window({ url: "http://localhost/" });
 
-/* The rail's breakpoint is the shared `MOBILE_LAYOUT_QUERY` through useIsMobile; useFlip
-   reads the bare `matchMedia` global for reduced-motion. One switchable stub
-   serves both. */
-let viewportWidth = 1280;
+const viewportWidth = 1280;
 const matchMediaStub = (query: string) => ({
   matches: query === MOBILE_LAYOUT_QUERY && mobileLayoutViewport({ width: viewportWidth, height: 844 }),
   media: String(query),
@@ -54,10 +46,7 @@ Object.assign(globalThis, {
   matchMedia: matchMediaStub,
 });
 
-/* The rail's footers (resources, limits) and header controls poll APIs on
-   mount; both tolerate a failed response and stay in their empty states. The
-   create form's directory suggestions are the one answered request — they are
-   what the root picker lists (issue #1223). */
+/* The directory suggestions are the one answered request: they are what the root picker lists (issue #1223). */
 const realFetch = globalThis.fetch;
 let suggestedDirs: string[] = [];
 /* What a Viewer inside WSL 2 adds to the directories answer; undefined elsewhere. */
@@ -72,258 +61,21 @@ globalThis.fetch = (async (input: unknown) => {
   return { ok: false, status: 503, json: async () => ({}) };
 }) as unknown as typeof fetch;
 
-function fileEntry(overrides: Partial<FileEntry>): FileEntry {
-  return {
-    path: "/sessions/a.jsonl",
-    root: "claude-projects",
-    name: "a.jsonl",
-    project: "-agents-tools-live-log-viewer-next",
-    title: "Session",
-    engine: "claude",
-    kind: "session",
-    fmt: "claude",
-    parent: null,
-    mtime: 1_000,
-    size: 1,
-    activity: "idle",
-    proc: null,
-    pid: null,
-    model: null,
-    pendingQuestion: null,
-    waitingInput: null,
-    ...overrides,
-  } as FileEntry;
-}
-
-/* One project key reached from a live worktree checkout and from a deleted
-   one: the scanner resolves both cwds to the parent repo, so the rail sees a
-   single canonical key. A second, plain-named project rides along. */
-const files: FileEntry[] = [
-  fileEntry({ path: "/sessions/live-worktree.jsonl", cwd: "/home/user/.agents/tools/live-log-viewer-next/.worktrees/wt-a" }),
-  fileEntry({ path: "/sessions/deleted-worktree.jsonl", cwd: "/home/user/.agents/tools/live-log-viewer-next/.worktrees/wt-gone" }),
-  fileEntry({ path: "/sessions/plain.jsonl", project: "CelestiaCompose" }),
-];
-
 let root: Root | null = null;
 afterEach(() => {
   if (root) flushSync(() => root?.unmount());
   root = null;
   dom.document.body.replaceChildren();
   setLocale("en");
-  viewportWidth = 1280;
   suggestedDirs = [];
   suggestedWsl = undefined;
   suggestionQueries = [];
 });
 
-function renderRail(
-  onSelect: (project: string) => void = () => {},
-  extra: Partial<React.ComponentProps<typeof ProjectRail>> = {},
-): HTMLElement {
-  const container = dom.document.createElement("div");
-  dom.document.body.appendChild(container);
-  root = createRoot(container as unknown as Element);
-  flushSync(() =>
-    root!.render(
-      <ProjectRail
-        files={files}
-        projectCatalog={[]}
-        pipelines={[]}
-        workflows={[]}
-        archivedProjects={new Set()}
-        selected="-agents-tools-live-log-viewer-next"
-        loaded
-        now={2_000}
-        onSelect={onSelect}
-        {...extra}
-      />,
-    ),
-  );
-  return container as unknown as HTMLElement;
-}
-
-function railRows(container: HTMLElement): HTMLElement[] {
-  /* Project rows only: the crown toggles are icon-only buttons in the same
-     nav, so anything without visible text is a control, not a row. */
-  return ([...container.querySelectorAll("nav button")] as HTMLElement[])
-    .filter((button) => Boolean(button.textContent?.trim()));
-}
-
-/** Each labelled section: its word, its count, and whether it carries the crown. */
-function sections(container: HTMLElement): [string, string, boolean][] {
-  return ([...container.querySelectorAll("[data-rail-section]")] as HTMLElement[]).map((section) => [
-    section.querySelector("[data-rail-label]")?.textContent ?? "",
-    section.querySelector("[data-rail-count]")?.textContent ?? "",
-    section.querySelector('[data-testid="crown-marker"]') !== null,
-  ]);
-}
-
 const click = () => new dom.MouseEvent("click", { bubbles: true }) as unknown as Event;
 
-test("desktop rail shows the display name, never the leading-dash key, and selects by canonical key", () => {
-  const selections: string[] = [];
-  const container = renderRail((project) => selections.push(project));
-  const rows = railRows(container);
-  const viewerRow = rows.find((row) => row.textContent?.includes("live-log-viewer-next"));
-  expect(viewerRow).toBeDefined();
-  expect(viewerRow!.textContent).not.toContain("-agents-tools-live-log-viewer-next");
-  /* The two worktree-derived sessions (one live, one deleted checkout) group
-     into this single row — no lookalike neighbor exists. */
-  expect(rows.filter((row) => row.textContent?.includes("live-log-viewer-next"))).toHaveLength(1);
-  expect(rows.find((row) => row.textContent?.includes("CelestiaCompose"))).toBeDefined();
-
-  viewerRow!.dispatchEvent(new dom.MouseEvent("click", { bubbles: true }) as unknown as Event);
-  expect(selections).toEqual(["-agents-tools-live-log-viewer-next"]);
-});
-
-test("the filter input is present; its matching predicate is covered in displayNames.test.ts", () => {
-  const container = renderRail();
-  expect(container.querySelector("input")?.getAttribute("placeholder")).toBe("Filter projects…");
-});
-
-test("390px drawer in Ukrainian keeps the display name and the localized landmarks", () => {
-  viewportWidth = 390;
-  setLocale("uk");
-  const container = renderRail();
-  const nav = container.querySelector("nav");
-  expect(nav?.getAttribute("aria-label")).toBe("Проєкти");
-  /* The product name is a brand: Ukrainian keeps the Latin «Delegatus». */
-  expect(container.querySelector("[data-rail-brand]")?.textContent).toBe(PRODUCT_NAME);
-  const rows = railRows(container);
-  const viewerRow = rows.find((row) => row.textContent?.includes("live-log-viewer-next"));
-  expect(viewerRow).toBeDefined();
-  expect(viewerRow!.textContent).not.toContain("-agents-tools-live-log-viewer-next");
-  /* Touch target: mobile rows carry the 44px min-height class. */
-  expect(viewerRow!.className).toContain("min-h-11");
-});
-
-test("390px drawer in English mirrors the Ukrainian structure", () => {
-  viewportWidth = 390;
-  const container = renderRail();
-  expect(container.querySelector("nav")?.getAttribute("aria-label")).toBe("Projects");
-  const viewerRow = railRows(container).find((row) => row.textContent?.includes("live-log-viewer-next"));
-  expect(viewerRow).toBeDefined();
-  expect(viewerRow!.className).toContain("min-h-11");
-});
-
-/* Crown + pin (operator request): a crowned project floats into the pinned top
-   section with a lit crown marker; the per-row toggle crowns and uncrowns. */
-test("crowned projects pin to the top section with a crown marker and a working toggle", () => {
-  const toggles: Array<[string, boolean]> = [];
-  const container = renderRail(() => {}, {
-    crownedProjects: new Set(["CelestiaCompose"]),
-    onToggleCrown: (project, crowned) => toggles.push([project, crowned]),
-  });
-  const rows = railRows(container);
-  const labels = rows.map((row) => row.textContent ?? "");
-  const pinnedIndex = labels.findIndex((label) => label.includes("CelestiaCompose"));
-  const regularIndex = labels.findIndex((label) => label.includes("live-log-viewer-next"));
-  /* Uncrowned, CelestiaCompose sorts after the viewer project (same recency
-     bucket, lexicographic tie-break); the crown must float it above. */
-  expect(pinnedIndex).toBeGreaterThan(-1);
-  expect(pinnedIndex).toBeLessThan(regularIndex);
-  /* The crown stands on the section's label, with the section's count, so no name starts after an icon. */
-  expect(container.querySelectorAll('[data-testid="crown-marker"]')).toHaveLength(1);
-  expect(rows[pinnedIndex]!.querySelector('[data-testid="crown-marker"]')).toBeNull();
-  expect(sections(container)).toEqual([["Pinned", "1", true], ["Projects", "1", false]]);
-
-  /* The crown is a row of each project's menu: a crowned project's says Remove crown. */
-  const crownItem = (project: string) => {
-    flushSync(() => container.querySelector(`[data-rail-row-menu="${project}"]`)!.dispatchEvent(click()));
-    const item = document.querySelector(`[data-row-menu="${project}"] [data-row-menu-item="crown"]`);
-    expect(item).not.toBeNull();
-    return item!;
-  };
-  const uncrown = crownItem("CelestiaCompose");
-  expect(uncrown.textContent).toContain("Remove crown");
-  flushSync(() => uncrown.dispatchEvent(click()));
-  expect(document.querySelector("[data-row-menu]")).toBeNull();
-  const crown = crownItem("-agents-tools-live-log-viewer-next");
-  expect(crown.textContent).toContain("Crown — pin to top");
-  flushSync(() => crown.dispatchEvent(click()));
-  expect(toggles).toEqual([
-    ["CelestiaCompose", false],
-    ["-agents-tools-live-log-viewer-next", true],
-  ]);
-});
-
-test("a row is one line: the name, a column for each mark, a short age; the conversation count is in its tooltip", () => {
-  const container = renderRail(() => {}, {
-    files: [
-      fileEntry({ path: "/sessions/quiet.jsonl", project: "harbor", mtime: 100_000 - 3 * 3_600 }),
-      fileEntry({ path: "/sessions/busy-1.jsonl", project: "ledger", mtime: 99_970, activity: "live" }),
-      fileEntry({ path: "/sessions/busy-2.jsonl", project: "ledger", mtime: 99_900 }),
-    ],
-    now: 100_000,
-    needsYouCounts: new Map([["ledger", 2]]),
-    selected: "ledger",
-  });
-  const row = (project: string) => container.querySelector(`[data-rail-project="${project}"]`) as HTMLElement;
-  const slots = (project: string) => ([...row(project).querySelectorAll("[data-rail-slot]")] as HTMLElement[]).map((slot) => `${slot.getAttribute("data-rail-slot")}:${slot.textContent}`);
-
-  /* A project with both marks carries both columns; a quiet one gives its name their room. */
-  expect(slots("ledger")).toEqual(["needs:2", "live:1", "age:30s"]);
-  expect(slots("harbor")).toEqual(["age:3h"]);
-  /* Overview carries the totals in the same columns. */
-  const overview = container.querySelector("[data-rail-overview]") as HTMLElement;
-  expect(([...overview.querySelectorAll("[data-rail-slot]")] as HTMLElement[]).map((slot) => `${slot.getAttribute("data-rail-slot")}:${slot.textContent}`)).toEqual(["needs:2", "live:1"]);
-
-  expect(row("ledger").getAttribute("title")).toBe("ledger · 2 need you · 1 working · 2 conversations · updated 30s");
-  expect(row("harbor").getAttribute("title")).toBe("harbor · 1 conversation · updated 3h");
-  expect(row("ledger").getAttribute("aria-current")).toBe("page");
-  expect(sections(container)).toEqual([["Projects", "2", false]]);
-
-  flushSync(() => setLocale("uk"));
-  expect(slots("harbor")).toEqual(["age:3 год"]);
-  expect(row("ledger").getAttribute("title")).toBe("ledger · 2 чекають на вас · 1 працює · 2 розмови · оновлено 30 с");
-  expect(sections(container)).toEqual([["Проєкти", "2", false]]);
-});
-
-test("projects that share a name say where each one lives, in the row, its tooltip and its menu's name; other rows stay one line (#37)", () => {
-  const container = renderRail(() => {}, {
-    files: [
-      fileEntry({ path: "/sessions/first.jsonl", project: "dir-first", projectName: "new-chat" }),
-      fileEntry({ path: "/sessions/second.jsonl", project: "dir-second", projectName: "new-chat" }),
-      fileEntry({ path: "/sessions/notes.jsonl", project: "dir-notes", projectName: "Мої нотатки" }),
-    ],
-    projectCwds: { "dir-first": "/srv/Codex/2026-07-09/new-chat", "dir-second": "/srv/Codex/2026-07-10/new-chat", "dir-notes": "/srv/Мої нотатки" },
-    selected: "dir-first",
-  });
-  const place = (project: string) => container.querySelector(`[data-rail-project="${project}"] [data-rail-place]`)?.textContent ?? null;
-  expect(["dir-first", "dir-second", "dir-notes"].map(place)).toEqual(["2026-07-09", "2026-07-10", null]);
-  expect(container.querySelector('[data-rail-project="dir-second"]')!.getAttribute("title")).toStartWith("new-chat · 2026-07-10 · ");
-  expect(container.querySelector('[data-rail-row-menu="dir-second"]')!.getAttribute("aria-label")).toBe(translate("en", "rail.row.actions", { name: "new-chat, 2026-07-10" }));
-});
-
-test("the archive is a labelled fold with its count; unfolded, its rows select and their menu restores instead of crowning", () => {
-  const selected: string[] = [];
-  const container = renderRail((project) => selected.push(project), {
-    archivedProjects: new Set(["CelestiaCompose"]),
-    onToggleCrown: () => {},
-  });
-  const fold = container.querySelector("[data-rail-archive]") as HTMLElement;
-  expect(fold.querySelector("[data-rail-label]")?.textContent).toBe("Archive");
-  expect(fold.querySelector("[data-rail-count]")?.textContent).toBe("1");
-  expect(fold.getAttribute("aria-expanded")).toBe("false");
-  /* Folded, the archived project is not in the list at all, and "Projects" counts the rest. */
-  expect(container.querySelector('[data-rail-project="CelestiaCompose"]')).toBeNull();
-  expect(sections(container)).toEqual([["Projects", "1", false]]);
-
-  flushSync(() => fold.dispatchEvent(click()));
-  expect(fold.getAttribute("aria-expanded")).toBe("true");
-  const archived = container.querySelector('[data-rail-archived] [data-rail-project="CelestiaCompose"]') as HTMLElement;
-  expect(archived).not.toBeNull();
-  /* No row carries a crown control any more: crowning is a row of the project's menu, which an archived row lacks. */
-  expect(container.querySelectorAll("[data-rail-crown]")).toHaveLength(0);
-  flushSync(() => container.querySelector('[data-rail-archived] [data-rail-row-menu="CelestiaCompose"]')!.dispatchEvent(click()));
-  const items = [...document.querySelectorAll("[data-row-menu='CelestiaCompose'] [data-row-menu-item]")].map((item) => item.getAttribute("data-row-menu-item"));
-  expect(items).not.toContain("crown");
-  flushSync(() => archived.dispatchEvent(click()));
-  expect(selected).toEqual(["CelestiaCompose"]);
-});
-
-/* Create-project shares one shape across the tests below: a rail with the
-   suggestion source answering, the form open, and the picker driven the way an
+/* Create-project shares one shape across the tests below: the form with
+   the suggestion source answering, and the picker driven the way an
    operator drives it — open the list, click a row, or type a path into the
    filter field. */
 const settle = async () => {
@@ -388,9 +140,10 @@ async function openCreateForm(
   onSelect: (project: string) => void = () => {},
   { existing = true }: { existing?: boolean } = {},
 ): Promise<ReturnType<typeof createForm>> {
-  const container = renderRail(onSelect, { onCreateProject });
-  const open = container.querySelector(`button[aria-label="${translate(getLocale(), "rail.createProject")}"]`)!;
-  flushSync(() => open.dispatchEvent(click()));
+  const container = dom.document.createElement("div") as unknown as HTMLElement;
+  dom.document.body.appendChild(container as never);
+  root = createRoot(container);
+  flushSync(() => root!.render(<CreateProjectForm onCreate={onCreateProject} onCreated={(project) => onSelect(project)} onCancel={() => {}} />));
   await settle();
   const ui = createForm(container);
   if (existing) {
@@ -625,7 +378,7 @@ test("create-project: a missing directory names the path and offers mkdir-and-cr
   expect(ui.offerButton()).toBeUndefined();
   expect(selections).toEqual([]);
 
-  /* Success through the offer selects the project and closes the form. */
+  /* Success through the offer selects the project. */
   outcome = { ok: false, code: "MISSING_DIRECTORY" };
   ui.submit();
   await settle();
@@ -633,11 +386,10 @@ test("create-project: a missing directory names the path and offers mkdir-and-cr
   flushSync(() => ui.offerButton()!.dispatchEvent(click()));
   await settle();
   expect(selections).toEqual(["dir-0123456789abcdef0123456789abcdef"]);
-  expect(ui.formPresent()).toBe(false);
 });
 
 /* Third outcome: an absolute directory that already carries a project keeps
-   the duplicate message, and a success closes the form onto the new project. */
+   the duplicate message, and a success selects the new project. */
 test("create-project: a duplicate keeps its own message, then a success selects the project", async () => {
   suggestedDirs = ["/data/projects/fresh-idea"];
   const selections: string[] = [];
@@ -744,19 +496,14 @@ test("create-project: the existing-folder section opens on demand, asks for sugg
 
 test("create-project: a project that already carries the name is reported, and «Open it» selects it", async () => {
   const selections: string[] = [];
-  const container = renderRail((project) => selections.push(project), {
-    onCreateProject: async () => ({
-      ok: false, code: "DUPLICATE_NAME", project: "repo-existing", displayName: "PR GRAM", root: "/work/projects/pr-gram",
-    }),
-  });
-  flushSync(() => container.querySelector(`button[aria-label="Create project"]`)!.dispatchEvent(click()));
-  await settle();
-  const ui = createForm(container);
+  const ui = await openCreateForm(async () => ({
+    ok: false, code: "DUPLICATE_NAME", project: "repo-existing", displayName: "PR GRAM", root: "/work/projects/pr-gram",
+  }), (project) => selections.push(project), { existing: false });
   flushSync(() => type(ui.nameInput(), "pr gram"));
   ui.submit();
   await settle();
   expect(ui.form().textContent).toContain("A project named «PR GRAM» already exists");
-  const open = container.querySelector("[data-create-open-existing]") as unknown as HTMLElement;
+  const open = ui.form().querySelector("[data-create-open-existing]") as unknown as HTMLElement;
   expect(open.textContent).toBe("Open it");
   flushSync(() => open.dispatchEvent(click()));
   expect(selections).toEqual(["repo-existing"]);

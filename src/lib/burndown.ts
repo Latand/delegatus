@@ -7,7 +7,7 @@ export const WINDOW_SECONDS = { session: 5 * 3600, weekly: 7 * 24 * 3600 } as co
 
 export type WindowKey = keyof typeof WINDOW_SECONDS;
 
-/** Ownership gate for the burndown chart, mirroring LimitsFooter's
+/** Ownership gate for the burndown chart, mirroring
     `limitsForActiveAccount`: a history request started for one account can
     resolve after the chart moved to another, so its series is used only when
     the payload's account stamp still matches the account being charted. A

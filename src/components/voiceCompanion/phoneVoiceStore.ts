@@ -9,7 +9,7 @@ import { useSyncExternalStore } from "react";
  * held in memory and set by the host. The ⋯ menu offers «Показати голос» only while it can be shown and
  * is hidden. The desktop never reads any of it.
  *
- * As the rail's stored choices (`ProjectRail.tsx`): the server and the first paint read the default, so
+ * As the sidebar's stored choices (`navigation/storedChoice.ts`): the server and the first paint read the default, so
  * hydration is identical, and a browser that refuses the write keeps the choice for the page.
  */
 

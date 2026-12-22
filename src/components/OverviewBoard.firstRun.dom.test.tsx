@@ -20,7 +20,7 @@ import { OverviewBoard } from "./OverviewBoard";
  * come from, offers the create button the rail's form already backs, and says
  * that running an agent in any repo works too — in both locales, and without
  * inventing a second creation path. The pairing with the rail itself is proven
- * end to end in ProjectRail.firstRun.dom.test.tsx.
+ * end to end in CreateProjectForm.dom.test.tsx.
  */
 
 const dom = new Window({ url: "http://localhost/" });

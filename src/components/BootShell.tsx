@@ -9,7 +9,7 @@ import { DelegatusMark } from "./brand/BrandMark";
 import { kanbanColumnTracks, type KanbanLayoutMode } from "./kanban/kanbanLayout";
 import { SEAT_HEIGHT_VERSION, SEAT_SHORT_WINDOW, SEAT_STORAGE_KEY } from "./kanban/kanbanSeatStore";
 import { OVERVIEW } from "./projectModel";
-import { RAIL_HIDDEN_STORAGE_KEY } from "./ProjectRail";
+import { SIDEBAR_HIDDEN_STORAGE_KEY } from "./navigation/storedChoice";
 import { SKELETON_BAR, SkeletonRow, TITLE_SKELETON_BAR } from "./skeletons";
 
 /*
@@ -89,8 +89,8 @@ if(!ov){var n={};try{n=JSON.parse(g(${JSON.stringify(PROJECT_NAMES_STORAGE_KEY)}
 t=typeof n[p]==="string"&&n[p].trim()?n[p].trim():null;
 if(!t&&!/^(?:repo|dir)-[0-9a-f]{16,}$/.test(p)){t=p==="project_unresolved"?"Unresolved project":p.indexOf("-agents-tools-")===0&&p.length>14?p.slice(14):(p.replace(/^-+/,"")||p)}}
 if(t){r.style.setProperty("--boot-name",JSON.stringify(t.replace(/[\\n\\r]+/g," ")));r.setAttribute("data-boot-named","")}
-var hidden=g(${JSON.stringify(RAIL_HIDDEN_STORAGE_KEY)})==="hidden";if(hidden)r.setAttribute("data-boot-rail","hidden");
-var w=window.innerWidth-(hidden?34:248),md=w>=1400?"wide":w>=1200?"narrow":w>=768?"scroll":"tabs";
+var hidden=g(${JSON.stringify(SIDEBAR_HIDDEN_STORAGE_KEY)})==="hidden";if(hidden)r.setAttribute("data-boot-rail","hidden");
+var w=window.innerWidth-(hidden?0:240),md=w>=1400?"wide":w>=1200?"narrow":w>=768?"scroll":"tabs";
 r.setAttribute("data-boot-mode",md);
 var tr=(ov?${JSON.stringify(OVERVIEW_TRACKS)}:${JSON.stringify(TRACKS)})[md];if(tr)for(var k in tr)r.style.setProperty(k,tr[k]);
 if(!ov){var rc={};try{rc=JSON.parse(g(${JSON.stringify(SEAT_STORAGE_KEY)})||"{}")||{}}catch(e){}
@@ -162,19 +162,25 @@ function PhoneShell() {
 function DeskShell() {
   return (
     <div data-boot-desk="" className="flex h-full min-h-0 min-w-0 flex-1">
-      <aside data-boot-rail-aside="" className="flex w-[248px] shrink-0 flex-col border-r border-border bg-card">
-        <header className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-4 text-[13.5px] font-bold">
+      <aside data-boot-rail-aside="" className="flex w-[240px] shrink-0 flex-col border-r border-border bg-card">
+        <header className="flex h-11 shrink-0 items-center gap-2 pl-4 pr-2">
           <DelegatusMark size={20} />
-          <span className="min-w-0 truncate">{PRODUCT_NAME}</span>
+          <span className="min-w-0 text-body font-bold">{PRODUCT_NAME}</span>
         </header>
-        <div className="flex gap-1.5 px-2.5 pb-1 pt-2.5">
-          <span className="h-[30px] w-full rounded-[9px] border border-border bg-canvas" />
+        {/* New agent, then Overview and Legatus: the sidebar's own rows, inert until it mounts over them. */}
+        <div className="px-2 pb-2"><span aria-hidden className="block h-8 w-full rounded-control bg-sunken" /></div>
+        <div className="flex flex-col px-2 pb-1">
+          {(["nav.overview", "legatus.rail.row"] as const).map((k) => (
+            <span key={k} className="flex h-7 items-center gap-2 px-2 text-body font-medium">
+              <span aria-hidden className={`h-4 w-4 shrink-0 ${SKELETON_BAR}`} />
+              <Label k={k} />
+            </span>
+          ))}
         </div>
-        <div className="flex flex-col gap-1 px-1.5 py-1">
+        <div className="flex flex-col gap-1 px-2 py-1">
           {Array.from({ length: 6 }, (_, index) => <SkeletonRow key={index} index={index} dot={false} compact />)}
         </div>
       </aside>
-      {/* A hidden rail leaves its 34 px restore control. */}
       <main className="flex min-w-0 flex-1 flex-col">
         <div data-boot-project-only="" className="flex h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-4">
           <h1 data-boot-title="" className="min-w-12 truncate text-[13.5px] font-bold" />

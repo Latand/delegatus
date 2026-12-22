@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { EngineLimits, LimitsPayload, LimitsProvenance } from "@/lib/types";
 
-import { codexLimitsForActiveAccount, createLatestLimitsLoader, fmtLimitsFailureReason, fmtStaleSince, limitsForActiveAccount, stickyPayload } from "./LimitsFooter";
+import { codexLimitsForActiveAccount, createLatestLimitsLoader, fmtLimitsFailureReason, fmtStaleSince, limitsForActiveAccount, stickyPayload } from "./limitsSnapshot";
 
 const live: LimitsProvenance = { source: "live", reason: null, staleSince: null };
 const unavailable: LimitsProvenance = {

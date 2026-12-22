@@ -10,6 +10,7 @@ import { usePipelineCreationCards } from "@/hooks/useFiles";
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { SidebarRestore } from "./navigation/SidebarRestore";
 import { queueColumnOpen, useBoardState } from "@/hooks/useBoardState";
 import { FavoritesProvider, type FavoritesApi } from "./favorites/FavoritesContext";
 import { resolveFavoriteRows } from "./favorites/favoriteRows";
@@ -39,7 +40,7 @@ import { onOrchestratorDraftRequest, takePendingBoardView } from "./orchestrator
 import { deriveOrchestratorPanelState, resolveSeatFile, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
 import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
-import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
+import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
@@ -1346,9 +1347,6 @@ function ProjectDashboardView({
     });
   }, [isMobile, project]);
 
-  /* randomUUID needs a secure context; LAN http access gets the fallback. */
-  const newDraftId = () =>
-    typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   /* The «+ Agent» flow: a draft conversation lands on the scheme as a full
      pane and the camera glides to it — engine, directory and the first prompt
      are picked right inside that pane. */
@@ -1360,10 +1358,10 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The sidebar's «New agent» lands here as the board's own new draft. */
+  /* The phone sheet's «New agent» lands here as the board's own new draft. */
   const newAgentNonce = useNewAgentRequest();
   useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sheet's press opens one draft here */
     if (loaded && takeNewAgentRequest()) addDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
   }, [newAgentNonce, loaded]);
@@ -2145,6 +2143,7 @@ function ProjectDashboardView({
      Undo and redo left the header (#1801; a kanban undo is #1856). */
   const barLead = () => (
     <>
+      <SidebarRestore />
       <h1 className="min-w-12 truncate text-[13.5px] font-bold" title={knownProjectName ?? undefined}>{projectTitleNode}</h1>
       <ProjectAccounts project={project} appearance="bar" />
     </>

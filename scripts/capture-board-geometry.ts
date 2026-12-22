@@ -1228,20 +1228,13 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
         const acknowledge = page.getByRole("button", { name: translate(locale, "telemetry.dismiss"), exact: true });
         if (await acknowledge.waitFor({ timeout: 4_000 }).then(() => true, () => false)) await acknowledge.click();
         const expected = state === "signed-in" ? translate(locale, "onboarding.engines.connected", { plan: "Google AI Pro" }) : null;
-        /* A signed-in engine opens no flyout on the desktop: its row already says Connected and the tier. */
-        const rowOnly = !viewport.phone && state === "signed-in";
-        const root = viewport.phone ? '[data-mobile2-accounts-engine="antigravity"]' : rowOnly ? '[data-engine-limits="antigravity"]' : "[data-antigravity-panel]";
+        const root = viewport.phone ? '[data-mobile2-accounts-engine="antigravity"]' : '[data-engine-panel="antigravity"]';
         if (viewport.phone) {
           /* The accounts screen is a route of its own on the phone. */
           await page.goto(`${baseUrl}/#accounts`, { waitUntil: "domcontentloaded", timeout: 60_000 });
           await page.waitForSelector("[data-mobile2-accounts]", { timeout: 60_000 });
         } else {
-          await page.waitForSelector('[data-engine-limits="antigravity"] [data-meter-line]', { timeout: 60_000 });
-          await page.click('[data-engine-limits="antigravity"] [data-meter-line]');
-          if (rowOnly) {
-            await page.waitForTimeout(350);
-            must((await page.locator("[data-antigravity-panel]").count()) === 0, `${tag} ${state}: a connected row opened a flyout that only repeats it`);
-          }
+          await page.click('[data-account-open="antigravity"]', { timeout: 60_000 });
         }
         await page.waitForSelector(root, { timeout: 30_000 });
         await page.waitForFunction(({ want, selector }) => !want || (document.querySelector(selector)?.textContent ?? "").includes(want.split(" ")[0]!), { want: expected, selector: root }, { timeout: 30_000 });
@@ -1263,11 +1256,10 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
             cut,
             small,
             text: (node.textContent ?? "").replace(/\s+/g, " ").trim(),
-            /* The sidebar row keeps the engine's name whole; its state line may end in an ellipsis (the flyout carries the full text). */
-            footerNameCut: (() => { const name = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-meter-name]'); return name ? name.scrollWidth > name.clientWidth + 1 : false; })(),
-            /* The row's state text is whole, in the colour its flyout title takes, beside the engine's own mark. */
-            rowState: (() => { const el = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-antigravity-state]'); return el ? { cut: el.scrollWidth > el.clientWidth + 1, text: el.textContent ?? "", color: getComputedStyle(el).color } : null; })(),
-            panelStateColor: (() => { const el = document.querySelector<HTMLElement>("[data-antigravity-panel] [data-onboarding-engine-header]"); return el ? getComputedStyle(el).color : null; })(),
+            /* The sidebar row keeps the engine's name whole. */
+            footerNameCut: (() => { const name = document.querySelector<HTMLElement>('[data-account-open="antigravity"] > span'); return name ? name.scrollWidth > name.clientWidth + 1 : false; })(),
+            /* The row's state text is whole, beside the engine's own mark. */
+            rowState: (() => { const el = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-account-note]'); return el ? { cut: el.scrollWidth > el.clientWidth + 1, text: el.textContent ?? "", color: getComputedStyle(el).color } : null; })(),
             rowMark: document.querySelector('[data-engine-limits="antigravity"] [data-engine-mark="antigravity"]') !== null,
             check: node.querySelector("[data-antigravity-check]")?.textContent ?? null,
             installCommand: node.querySelector("code")?.textContent ?? null,
@@ -1283,7 +1275,6 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
         if (!viewport.phone) {
           must(reading.rowMark, `${tag} ${state}: the sidebar row carries no engine mark`);
           must(!!reading.rowState && !reading.rowState.cut, `${tag} ${state}: the sidebar row's state text is cut or missing: ${JSON.stringify(reading.rowState)}`);
-          if (reading.panelStateColor && state !== "signed-in") must(reading.rowState?.color === reading.panelStateColor, `${tag} ${state}: the row's state is ${reading.rowState?.color} and its flyout's ${reading.panelStateColor}`);
         }
         must(reading.cut.length === 0, `${tag} ${state}: cut state text ${JSON.stringify(reading.cut)}`);
         must(reading.small.length === 0, `${tag} ${state}: targets under 44px: ${reading.small.join("; ")}`);
@@ -1291,9 +1282,9 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
         if (state === "missing") must(reading.installCommand === ANTIGRAVITY_INSTALL_COMMAND.command, `${tag}: the missing surface shows ${reading.installCommand} as its install command`);
         if (state === "signed-out") must(reading.check === translate(locale, "onboarding.engines.checkSignin"), `${tag}: the signed-out surface offers ${reading.check}`);
         if (state === "signed-in") must(reading.text.includes("Google AI Pro"), `${tag}: the signed-in surface does not show the tier: ${reading.text}`);
-        if (!viewport.phone && !rowOnly) {
+        if (!viewport.phone) {
           await page.keyboard.press("Escape");
-          must((await page.locator("[data-antigravity-panel]").count()) === 0, `${tag} ${state}: Escape left the flyout open`);
+          must((await page.locator('[data-engine-panel="antigravity"]').count()) === 0, `${tag} ${state}: Escape left the flyout open`);
           must(await page.evaluate(() => document.activeElement?.closest('[data-engine-limits="antigravity"]') !== null), `${tag} ${state}: focus did not return to the Antigravity row`);
         }
       }
@@ -3101,8 +3092,8 @@ function readOnTop(which: string) {
   return { found: true, points, covered, overlapsIsland, inWindow: r.x >= -0.5 && r.y >= -0.5 && r.x + r.width <= innerWidth + 0.5 && r.y + r.height <= innerHeight + 0.5, rect: { x: r.x, y: r.y, w: r.width, h: r.height } };
 }
 
-/* The widths the operator works at. The rail is open (248 px), so the bar is 2 006, 1 712, 1 192 and
-   752 px wide. «Needs you» opens the Legatus screen (docs/design/legatus/build-plan.md, slice 4), so
+/* The widths the operator works at. The rail is open (240 px), so the bar is 2 014, 1 720, 1 200 and
+   760 px wide. «Needs you» opens the Legatus screen (docs/design/legatus/build-plan.md, slice 4), so
    no panel docks beside the board any more. */
 const HEADER_WIDTHS = [2254, 1960, 1440, 1000] as const;
 
@@ -3906,17 +3897,15 @@ async function accountRemovalMain(): Promise<void> {
       check(tag, "Main shown again", readings.mainRestored, { text: ["Main"] });
       await shoot(page, `${tag}-main-restored`);
 
-      /* The Copilot list in the rail footer, through the same control (task d7759de2). */
+      /* The Copilot list a line of the system block opens, through the same control (task d7759de2). */
       await page.click('[role="dialog"]:has([data-account-row]) header button');
       await page.waitForSelector('[role="dialog"] [data-account-row]', { state: "detached" });
-      if (await page.$('[data-rail-footer="folded"]')) await page.click("[data-rail-footer-toggle]");
-      await page.waitForSelector('[data-engine-limits="copilot"] > button');
-      await page.click('[data-engine-limits="copilot"] > button');
-      await page.waitForSelector('[data-engine-limits="copilot"] [data-copilot-account="work"]');
+      await page.click('[data-engine-limits="copilot"] [data-account-open="work"]');
+      await page.waitForSelector('[data-engine-panel="copilot"] [data-copilot-account="work"]');
       await page.waitForTimeout(300);
       const copilotLabel = "Copilot";
       const copilotPanel = () => page.evaluate(() => {
-        const dialog = document.querySelector('[data-engine-limits="copilot"] [role="dialog"]');
+        const dialog = document.querySelector('[data-engine-panel="copilot"]');
         const r = dialog?.getBoundingClientRect();
         return r ? { x: r.x, y: r.y, w: r.width, h: r.height, viewport: window.innerHeight } : null;
       });
@@ -3954,17 +3943,17 @@ async function accountRemovalMain(): Promise<void> {
       await shoot(page, `${tag}-copilot-default-armed`, copilotLabel);
       stub.answerCopilot({ status: 200, body: null });
       await page.click('[data-account-remove-confirm="default"]');
-      await page.waitForSelector('[data-engine-limits="copilot"] [data-account-hidden-offer="default"]');
+      await page.waitForSelector('[data-engine-panel="copilot"] [data-account-hidden-offer="default"]');
       await page.waitForTimeout(300);
       must(await page.evaluate(() => document.querySelector('[data-copilot-account="default"]') === null), `${tag} Copilot Default hidden: Default is still listed`);
-      readings.copilotDefaultHidden = await page.evaluate(readRemoval, '[data-engine-limits="copilot"] [data-account-hidden-offer="default"]');
+      readings.copilotDefaultHidden = await page.evaluate(readRemoval, '[data-engine-panel="copilot"] [data-account-hidden-offer="default"]');
       check(tag, "Copilot Default offered back", readings.copilotDefaultHidden, { text: [lang === "uk" ? "Default прибрано з Delegatus" : "Default is removed from Delegatus", lang === "uk" ? "Повернути Default" : "Show Default again"] });
       await panelFits("Default hidden");
       await shoot(page, `${tag}-copilot-default-hidden`, copilotLabel);
-      await page.click('[data-engine-limits="copilot"] [data-account-restore="default"]');
+      await page.click('[data-engine-panel="copilot"] [data-account-restore="default"]');
       await page.waitForSelector('[data-copilot-account="default"]');
       await page.waitForTimeout(300);
-      must(await page.evaluate(() => document.querySelector('[data-engine-limits="copilot"] [data-account-hidden-offer]') === null), `${tag} Copilot Default shown again: the offer stays up`);
+      must(await page.evaluate(() => document.querySelector('[data-engine-panel="copilot"] [data-account-hidden-offer]') === null), `${tag} Copilot Default shown again: the offer stays up`);
       readings.copilotDefaultRestored = await page.evaluate(readRemoval, '[data-copilot-account="default"]');
       /* The sign-in line may truncate (its title holds it whole); the account's name may not. */
       readings.copilotDefaultRestored.clipped = readings.copilotDefaultRestored.clipped.filter((entry) => !entry.includes("demo-user"));
@@ -4258,7 +4247,7 @@ async function claudeLoginMain(): Promise<void> {
       const measureCard = () => page.evaluate(({ selector, retryText }) => {
         const card = document.querySelector(selector);
         const panel = card?.closest('[role="dialog"]') ?? card?.closest("[data-mobile2-accounts]");
-        const footer = document.querySelector(`[data-engine-limits="claude"] [data-footer-account="${card?.getAttribute("data-account-row") ?? card?.getAttribute("data-mobile2-account")}"]`);
+        const footer = document.querySelector(`[data-engine-limits="claude"] [data-account-line-of="${card?.getAttribute("data-account-row") ?? card?.getAttribute("data-mobile2-account")}"]`);
         const box = (element: Element | null | undefined) => { const r = element?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null; };
         return { text: card?.textContent?.replace(/\s+/g, " ").trim() ?? "", statusLabel: card?.querySelector("[data-account-status]")?.getAttribute("aria-label") ?? "", badgeText: [...(card?.querySelectorAll("span.rounded-full") ?? [])].map((badge) => badge.textContent?.trim() ?? ""),
           limitRows: card?.querySelectorAll("[data-limit-row]").length ?? 0,
@@ -4288,7 +4277,7 @@ async function claudeLoginMain(): Promise<void> {
       const limitsBeforeSuccess = limitsReads;
       phase = "authenticated";
       await page.waitForFunction((selector) => document.querySelector(selector)?.querySelectorAll("[data-limit-row]").length === 2, cardSelector, { timeout: 5_000 });
-      if (!phone) await page.waitForFunction((id) => document.querySelector(`[data-engine-limits="claude"] [data-footer-account="${id}"] [data-meter-value]`)?.textContent?.includes("69%"), accountId, { timeout: 5_000 });
+      if (!phone) await page.waitForFunction((id) => document.querySelector(`[data-engine-limits="claude"] [data-account-line-of="${id}"] [data-account-left]`)?.textContent?.includes("69%"), accountId, { timeout: 5_000 });
       await page.locator(cardSelector).scrollIntoViewIfNeeded();
       const after = await measureCard();
       must(after.limitRows === 2 && !after.retry, `${tag}: success did not replace Retry with both windows`);
@@ -5867,7 +5856,7 @@ function readResources() {
     const r = element.getBoundingClientRect();
     return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
   };
-  const footer = document.querySelector("[data-resources-footer]");
+  const footer = document.querySelector("[data-resources-footer], [data-memory-line]");
   const panel = document.querySelector("[data-resources-panel]");
   const section = panel?.querySelector('[data-testid="resources-viewer-section"]') ?? null;
   const scroller = panel?.querySelector(".overflow-y-auto") ?? null;
@@ -5904,6 +5893,7 @@ function readResources() {
     cpuClipped,
     cpuAfterRam: rowOrder.indexOf("RAM") >= 0 && rowOrder.indexOf("RAM") < rowOrder.indexOf("CPU"),
     footerButton: box(footer?.querySelector("button[aria-expanded]") ?? null),
+    detailsText: panel?.querySelector("[data-system-details]")?.textContent ?? null,
     viewerLine: footer?.querySelector('[data-testid="resources-viewer-line"]')?.textContent ?? null,
     staleDot: Boolean(footer?.querySelector('[data-testid="resources-stale-dot"]')),
     panel: box(panel),
@@ -5989,19 +5979,20 @@ async function resourcesMain(): Promise<void> {
         await page.click('[data-mobile2-open="projects"]');
         await page.waitForSelector('[data-mobile2-sheet="projects"]', { timeout: 10_000 });
       }
-      await page.waitForSelector("[data-resources-footer]", { timeout: 15_000 }).catch(() => {});
+      await page.waitForSelector("[data-resources-footer], [data-memory-line]", { timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
-      must(closed.footer !== null, `${tag}: the resources footer did not render`);
-      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "Windows + priority";
-         the phone's sheet draws the full block with it. The open panel's Delegatus section is checked below. */
-      if (shot.phone) must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
-      must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
+      must(closed.footer !== null, `${tag}: the machine's memory did not render`);
       const cpuValue = shot.lang === "uk" ? "навантаження 26.4 / 24" : "load 26.4 / 24";
-      must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
-      must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
-      must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
-      if (shot.phone) must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
+      /* The phone's sheet draws the full block. The sidebar's one line names memory and load, and its window says the rest. */
+      if (shot.phone) {
+        must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
+        must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
+        must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
+        must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
+        must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
+        must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
+      }
       if (closed.footer) {
         const pad = 8;
         const clip = shot.phone
@@ -6009,11 +6000,12 @@ async function resourcesMain(): Promise<void> {
           : { x: Math.max(0, closed.footer.x - pad), y: Math.max(0, closed.footer.y - 120), width: closed.footer.w + 2 * pad, height: Math.min(800 - Math.max(0, closed.footer.y - 120), closed.footer.h + 120 + pad) };
         await page.screenshot({ path: path.join(OUT_DIR, `resources-${tag}-footer.png`), clip });
       }
-      await page.click("[data-resources-footer] button[aria-expanded]");
+      await page.click(shot.phone ? "[data-resources-footer] button[aria-expanded]" : "[data-memory-line]");
       await page.waitForSelector("[data-resources-panel]", { timeout: 10_000 }).catch(() => {});
       await page.waitForTimeout(300);
       const open: ResourcesReading = await page.evaluate(readResources);
       must(open.panel !== null, `${tag}: the panel did not open`);
+      if (!shot.phone) must(Boolean(open.detailsText?.includes(cpuValue)), `${tag}: the panel's head reads «${open.detailsText}»`);
       if (open.panel) {
         must(open.panel.x >= 0 && open.panel.y >= 0 && open.panel.x + open.panel.w <= open.viewport.w && open.panel.y + open.panel.h <= open.viewport.h,
           `${tag}: panel ${JSON.stringify(open.panel)} leaves the ${open.viewport.w}×${open.viewport.h} viewport`);
@@ -6181,7 +6173,7 @@ function readLimitsChart() {
     const f = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
     return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
   };
-  const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label*="burndown" i], [role="dialog"][aria-label*="графік" i]');
+  const dialog = document.querySelector<HTMLElement>('[data-burndown-dialog][aria-label*="burndown" i], [data-burndown-dialog][aria-label*="графік" i]');
   const readout = dialog?.querySelector<HTMLElement>("[data-burndown-readout]") ?? null;
   const chart = dialog?.querySelector('svg[role="img"]') ?? null;
   let contrast: number | null = null;
@@ -6202,7 +6194,6 @@ function readLimitsChart() {
     for (const r of range.getClientRects()) rects.push({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) });
   }
   const box = dialog?.getBoundingClientRect();
-  const trigger = (id: string | null) => id ? document.querySelector<HTMLElement>(`[data-footer-chart="${id}"]`)?.getBoundingClientRect().height ?? null : null;
   return {
     viewport: { w: window.innerWidth, h: window.innerHeight },
     pageOverflowX: document.documentElement.scrollWidth - window.innerWidth,
@@ -6221,7 +6212,6 @@ function readLimitsChart() {
     readoutCovered: rects.some((r) => { const hit = document.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2); return !hit || !dialog?.contains(hit); }),
     text: dialog?.textContent ?? "",
     contrast,
-    triggerHeight: trigger(document.activeElement?.getAttribute("data-footer-chart") ?? null),
   };
 }
 
@@ -6267,16 +6257,18 @@ async function limitsChartMain(): Promise<void> {
       });
       const page = await context.newPage();
       await page.goto(`${baseUrl}/`);
-      await page.waitForSelector('[data-footer-chart="claude-a"]', { timeout: 30_000 }).catch(() => {});
+      await page.waitForSelector('[data-account-open="claude-a"]', { timeout: 30_000 }).catch(() => {});
       const targets = LIMITS_CHART_ACCOUNTS.map((account) => account.id);
       for (const id of targets) {
         const account = LIMITS_CHART_ACCOUNTS.find((item) => item.id === id)!;
         const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}`;
-        const trigger = page.locator(`[data-footer-chart="${id}"]`);
-        if (!(await trigger.count())) { must(false, `${tag}: no chart button for ${account.label}`); continue; }
-        await trigger.scrollIntoViewIfNeeded();
-        await trigger.click();
-        await page.waitForSelector('[role="dialog"] svg[role="img"]', { timeout: 10_000 }).catch(() => {});
+        /* The account's line opens the engine's accounts on it; its chart opens from there. */
+        const line = page.locator(`[data-account-open="${id}"]`);
+        if (!(await line.count())) { must(false, `${tag}: no line for ${account.label}`); continue; }
+        await line.scrollIntoViewIfNeeded();
+        await line.click();
+        await page.locator(`[data-account-open-chart="${id}"]`).click();
+        await page.waitForSelector('[data-burndown-dialog] svg[role="img"]', { timeout: 10_000 }).catch(() => {});
         await page.waitForTimeout(250);
         const open = await page.evaluate(readLimitsChart);
         must(open.hasChart, `${tag}: no chart drawn`);
@@ -6289,15 +6281,15 @@ async function limitsChartMain(): Promise<void> {
         must(account.state === "none" ? open.keys.ideal === null : open.keys.ideal?.dash === "4 3", `${tag}: the even-pace key reads ${JSON.stringify(open.keys.ideal)}, not the chart's 4 3 dash`);
         /* A dashed level is a line inside the plot: clear of the frame's top and bottom edge, never drawn on it. */
         const levelGap = await page.evaluate(() => {
-          const frame = document.querySelector('[role="dialog"] svg[role="img"] rect')?.getBoundingClientRect();
-          const lines = [...document.querySelectorAll('[role="dialog"] svg[role="img"] [data-burndown-estimated]')].map((node) => node.getBoundingClientRect());
+          const frame = document.querySelector('[data-burndown-dialog] svg[role="img"] rect')?.getBoundingClientRect();
+          const lines = [...document.querySelectorAll('[data-burndown-dialog] svg[role="img"] [data-burndown-estimated]')].map((node) => node.getBoundingClientRect());
           return frame && lines.length ? { top: Math.min(...lines.map((r) => r.top - frame.top)), bottom: Math.min(...lines.map((r) => frame.bottom - r.bottom)) } : null;
         });
         if (account.estimated > 0) must(levelGap !== null && levelGap.top >= 4 && levelGap.bottom >= 4, `${tag}: a dashed span sits on the plot frame ${JSON.stringify(levelGap)}`);
         /* The no-reading note keeps «100%» on the line of the word before it. */
         if (account.state === "none") {
           const glued = await page.evaluate(() => {
-            const readout = document.querySelector('[role="dialog"] [data-burndown-readout]');
+            const readout = document.querySelector('[data-burndown-dialog] [data-burndown-readout]');
             const walker = document.createTreeWalker(readout!, NodeFilter.SHOW_TEXT);
             for (let node = walker.nextNode(); node; node = walker.nextNode()) {
               const text = node.textContent ?? "";
@@ -6327,7 +6319,7 @@ async function limitsChartMain(): Promise<void> {
         await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}.png`) });
         /* The tab a state names: the fresh 5h window draws, a plan with no 5h window says so. */
         if (account.state === "fresh-5h" || account.state === "no-5h") {
-          await page.locator('[role="dialog"] [role="tab"]').nth(1).click();
+          await page.locator('[data-burndown-dialog] [role="tab"]').nth(1).click();
           await page.waitForTimeout(150);
           const session = await page.evaluate(readLimitsChart);
           if (account.state === "fresh-5h") must(session.known === 1 && session.estimated === 0, `${tag}: the 5h tab draws ${session.known} solid and ${session.estimated} dashed spans`);
@@ -6336,7 +6328,9 @@ async function limitsChartMain(): Promise<void> {
         }
         report[tag] = open;
         await page.keyboard.press("Escape");
-        await page.waitForSelector('[role="dialog"] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
+        await page.waitForSelector('[data-burndown-dialog] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
+        await page.keyboard.press("Escape");
+        await page.waitForSelector("[data-engine-panel]", { state: "detached", timeout: 5_000 }).catch(() => {});
       }
       await context.close();
     }

@@ -148,8 +148,8 @@ function LegendKey({ kind, color, dash, dot = false }: { kind: string; color: st
     like the cleanup panel: ideal-pace vs remaining quota for the 5h and weekly
     windows. Any listed account opens it, active or not. The chart always draws;
     where history is missing, partial or stale the missing span is dashed. Opened
-    from {@link LimitsFooter}; closed via ✕/Esc/outside click (owned by the
-    caller). */
+    from the panel an account's line opens; closed via ✕/Esc/outside click (owned
+    by the caller). */
 export function BurndownPanel({
   engine,
   label,
@@ -186,7 +186,7 @@ export function BurndownPanel({
     closeRef.current?.focus();
   }, []);
 
-  // One fetch per mount. LimitsFooter keys this panel by the charted account, so
+  // One fetch per mount. EngineAccountLines keys this panel by the charted account, so
   // another account remounts it and re-fetches with fresh state; the cleanup's
   // `alive` flag drops a response that arrives after that. The render-time
   // ownership gate below is the second guard for an in-flight account race.

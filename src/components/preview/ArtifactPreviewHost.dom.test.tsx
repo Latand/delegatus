@@ -615,14 +615,14 @@ test("the desktop sheet yields to the orchestrator dock so the board keeps its 3
   expect(surface()!.getAttribute("data-artifact-preview-inset")).toBe("0");
   expect(roomForSheet(1_440, 0)).toBe(1_120);
 
-  /* The dock opens beside the rail (248 + 440 at its default). The sheet is
+  /* The dock opens beside the rail (240 + 440 at its default). The sheet is
      fixed to the right edge and cannot see it in layout, so it reads the
      published inset — the one number its own clamp was missing. */
-  await act(async () => setLeftShellInset(248 + 440));
-  expect(surface()!.getAttribute("data-artifact-preview-inset")).toBe("688");
-  /* At 1440 its remembered 560 yields to 432, and the board lands exactly on
+  await act(async () => setLeftShellInset(240 + 440));
+  expect(surface()!.getAttribute("data-artifact-preview-inset")).toBe("680");
+  /* At 1440 its remembered 560 yields to 440, and the board lands exactly on
      its 320px floor instead of the 192 it used to get. */
-  expect(roomForSheet(1_440, 688)).toBe(432);
+  expect(roomForSheet(1_440, 680)).toBe(440);
   expect(1_440 - 688 - Math.min(560, roomForSheet(1_440, 688))).toBe(320);
   /* Wider screens need no yielding: the remembered width survives. */
   expect(roomForSheet(1_920, 688)).toBeGreaterThan(560);
@@ -707,7 +707,7 @@ test("the sheet sizes itself to the agent window's column while the window is op
 test("the mobile sheet ignores the dock — it is fullscreen and nothing is docked beside it", async () => {
   textRoutes();
   await render(true);
-  await act(async () => setLeftShellInset(248 + 440));
+  await act(async () => setLeftShellInset(240 + 440));
   await act(async () => openArtifactPreview(TEXT_PATH));
   await flush();
   await flush();

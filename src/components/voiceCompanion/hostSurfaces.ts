@@ -34,10 +34,10 @@ export function companionReserved(): Rect[] {
   });
 }
 
-/** Whether the shell's late surface is on the page: the resources footer at the foot of the sidebar shows
-    nothing until its first poll, 1.5 s after it mounts, and then grows by its figures. */
+/** Whether the shell's late surface is on the page: the memory line at the foot of the sidebar shows
+    nothing until its first poll, 1.5 s after it mounts, and then takes its place. A folded block draws none. */
 export function companionShellReady(): boolean {
-  return document.querySelector("[data-resources-footer]") !== null;
+  return document.querySelector("[data-memory-line], [data-system='folded'], [data-resources-footer]") !== null;
 }
 
 /** Sent on the window when the settings surface saved a change, so the mounted companion reads it at once. */
