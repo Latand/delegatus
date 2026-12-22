@@ -160,7 +160,7 @@ export const MEASURE_DEPUTY_BLOCKS = `(() => {
     const toggle = block.querySelector("[data-deputy-toggle]");
     const edge = block.querySelector("[data-deputy-edge]");
     const body = block.querySelector("[data-deputy-body]");
-    const rows = body ? [...body.querySelectorAll("[data-deputy-row], [data-live-turn], [data-deputy-missing]")] : [];
+    const rows = body ? [...body.querySelectorAll("[data-row-key], [data-deputy-missing]")] : [];
     const last = rows.length ? Math.max(...rows.map((row) => row.getBoundingClientRect().bottom)) : null;
     const chips = [...block.querySelectorAll("[data-deputy-chip]")];
     const glyph = result ? lastGlyphRight(result) : null;
@@ -193,11 +193,20 @@ export const MEASURE_DEPUTY_BLOCKS = `(() => {
     };
   });
   const seatAnswer = children.find((child) => child.hasAttribute("data-live-turn") && child.querySelector("[data-tts-body]"));
+  /* An answer that continues the one above has that answer's head. */
+  const liveSpeaker = () => {
+    for (let at = children.indexOf(seatAnswer); at >= 0 && !children[at].hasAttribute("data-deputy-block"); at -= 1) {
+      const names = speakersOf(children[at]);
+      if (names.length) return names[0];
+      if (!children[at].querySelector("[data-continues]")) return null;
+    }
+    return null;
+  };
   return {
     blocks,
     order,
     seatLiveLast: order.at(-1) === "seat-live",
-    seatLive: seatAnswer ? { speaker: speakersOf(seatAnswer)[0] ?? null } : null,
+    seatLive: seatAnswer ? { speaker: liveSpeaker() } : null,
     seatRowSpeakers: seatRows.map(speakersOf),
     seatProseSizes: content ? proseSizes(content, (element) => !element.closest("[data-deputy-block]")) : { live: [], settled: [] },
     scrollWidth: document.documentElement.scrollWidth,

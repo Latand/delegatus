@@ -26185,7 +26185,7 @@ describe("seat panel carries no internal noise", () => {
             if (row.titleWidth < 60 || !row.inside) failures.push(`${label}: the title of "${row.text}" holds ${row.titleWidth}px`);
             if (/[0-9a-f]{8}-[0-9a-f]{4}-/.test(row.text)) failures.push(`${label}: the call "${row.text}" is titled by an id`);
           }
-          if (claudeRows && !read.calls.some((row) => row.text.includes("ls -d"))) failures.push(`${label}: the shell row lost its command`);
+          if (claudeRows && !read.calls.some((row) => row.text.includes("Check the worktree"))) failures.push(`${label}: the shell row lost its words`);
           if (read.overflowX > 1) failures.push(`${label}: overflows by ${read.overflowX}px`);
           if (read.zeroWidthControls.length) failures.push(`${label}: zero-width controls ${read.zeroWidthControls.join(", ")}`);
           if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
@@ -31221,7 +31221,7 @@ describe("conversation feed continuity and errors", () => {
           const feed = last.locator("xpath=ancestor::*[@data-feed-state][1]");
           const rows = await feed.locator("[data-feed-kind], [data-live-turn]").evaluateAll(nodes =>
             nodes.map(node => (node as HTMLElement).dataset.feedKind ?? "live"));
-          expect(rows).toEqual(["message", "answer", "message", "answer"]);
+          expect(rows).toEqual(["user", "answer", "user", "answer"]);
           expect(await reload.page.locator("[data-live-turn]").count()).toBe(0);
           expect(await reload.page.getByText(locale === "en" ? "Earlier reply" : "Раніша відповідь").count()).toBe(0);
           const overflow = await reload.page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
@@ -42121,7 +42121,8 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   const read = (page: Page, scope: string) => page.evaluate((scope) => {
     const root = document.querySelector(scope);
     const size = (element: Element) => { const box = element.getBoundingClientRect(); return `${Math.round(box.width)}x${Math.round(box.height)}`; };
-    const answers = [...(root?.querySelectorAll("[data-tts-message]") ?? [])].map((answer) => {
+    /* An answer written in several records has one head, over its first. */
+    const answers = [...(root?.querySelectorAll("[data-tts-message]") ?? [])].filter((answer) => !answer.closest("[data-continues]")).map((answer) => {
       const row = answer.closest("[data-answer]") ?? answer;
       const avatar = row.querySelector("[data-role-avatar]");
       const header = row.querySelector("[data-answer-head]");

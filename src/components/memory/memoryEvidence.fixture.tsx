@@ -15,7 +15,7 @@ const titles = Array.from({ length: 15 }, (_, i) => `Widget parser constraint ${
 const seat = new URLSearchParams(location.search).has("seat-memory")
   ? await (await fetch("/api/fixture/memory-turn")).json() : null;
 const feed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-const items: Item[] = seat ? feed.feed(seat.lines, 0, false).items.map(entry => entry.item) : [item, short];
+const items: Item[] = seat ? feed.feed(seat.lines, 0).items.map(entry => entry.item) : [item, short];
 const lookup = provenanceLookupFor(seat ?? { memoryOffers: { "fixture-memory-turn": titles, "fixture-short-memory-turn": ["Widget parser"] } }, items);
 createRoot(document.getElementById("root")!).render(<main className="mx-auto w-full max-w-3xl p-4 text-primary">
   {/* Shared memory's page of the header menu, at the menu's width. */}

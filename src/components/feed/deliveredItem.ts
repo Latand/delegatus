@@ -62,7 +62,6 @@ function internalCard(ts: unknown, text: string, sender: { senderRole?: string; 
   return {
     kind: "tmsg",
     ts,
-    dir: "in",
     peer: sender.senderRole ?? tr("render.agentPeer"),
     summary: "",
     text,
@@ -76,5 +75,5 @@ function internalCard(ts: unknown, text: string, sender: { senderRole?: string; 
    it sits with the internal cards; the operator asked for it, so it names no
    agent and takes its own tint. */
 function voiceRelayCard(ts: unknown, text: string): Item {
-  return { kind: "tmsg", ts, dir: "in", peer: "voice-delegatus", summary: "", text, internal: true, voiceRelay: true };
+  return { kind: "tmsg", ts, peer: "voice-delegatus", summary: "", text, internal: true, voiceRelay: true };
 }

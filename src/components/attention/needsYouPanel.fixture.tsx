@@ -1174,7 +1174,7 @@ try {
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
 /* A message another conversation received, as its feed draws it. */
-const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), dir: "in" as const, peer, summary: "", text, internal: true });
+const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), peer, summary: "", text, internal: true });
 function LegatusSurface({ surface }: { surface: string }) {
   if (surface === "feed") return (
     <main className="mx-auto flex max-w-3xl flex-col p-3" data-legatus-surface="feed">

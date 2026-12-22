@@ -67,7 +67,6 @@ function toolItems(items: Item[]) {
   const byId = new Map<string, Extract<Item, { kind: "tool" }>>();
   for (const item of items) {
     if (item.kind === "tool") byId.set(item.id, item);
-    if (item.kind === "cmd-group") for (const call of item.calls) byId.set(call.id, call);
   }
   return byId;
 }
@@ -79,7 +78,7 @@ test("a Bash call after a viewer MCP call keeps its own shell identity", () => {
   expect(bash).toBeDefined();
   expect(bash!.tool).toBe("Bash");
   expect(bash!.family).toBe("shell");
-  expect(bash!.summary).toBe("bun test src/components/feed/parse.test.ts");
+  expect(bash!.command).toBe("bun test src/components/feed/parse.test.ts");
   expect(bash!.mcp).toBeUndefined();
 
   const read = calls.get("call-read");
@@ -106,7 +105,7 @@ test("the incremental session classifies the same way as a one-shot parse", () =
   let snapshot: Item[] = [];
   while (fed < conversation.length) {
     fed += 2;
-    snapshot = session.feed(conversation.slice(0, fed), 0, true).items.map((entry) => entry.item);
+    snapshot = session.feed(conversation.slice(0, fed), 0).items.map((entry) => entry.item);
   }
   const calls = toolItems(snapshot);
   expect(calls.get("call-bash")!.mcp).toBeUndefined();
@@ -115,8 +114,8 @@ test("the incremental session classifies the same way as a one-shot parse", () =
 });
 
 test("the feed titles the Bash call by what it runs and the viewer call by what it does", () => {
-  const session = createFeedSession({ engine: "claude", fmt: "claude", cwd: null, showSvc: false, lineFilter: "", items: true });
-  const calls = toolItems(session.feed(conversation, 0, false).items.map((entry) => entry.item));
+  const session = createFeedSession({ engine: "claude", fmt: "claude", cwd: null, showSvc: false, lineFilter: "" });
+  const calls = toolItems(session.feed(conversation, 0).items.map((entry) => entry.item));
   const title = (id: string) => renderToStaticMarkup(<TimelineItem item={calls.get(id)!} />).match(/data-call-title="">([^<]*)</)![1]!;
 
   expect(title("call-bash")).toContain("Run the feed parser tests");
@@ -162,7 +161,7 @@ function codexBatch(callId: string, calls: NestedCall[], output = "Script comple
   ];
 }
 
-const flat = (items: Item[]) => items.flatMap((item) => item.kind === "cmd-group" ? item.calls : item.kind === "tool" ? [item] : []);
+const flat = (items: Item[]) => items.flatMap((item) => item.kind === "tool" ? [item] : []);
 
 test("a code-mode Viewer call carries the Claude identity and its parsed result", () => {
   const items = buildFeed(codexFile, [
@@ -209,7 +208,6 @@ test("a direct namespace call is one named row with its result", () => {
     event({ type: "item_completed", item: { type: "McpToolCall", id: "call_direct", server: "viewer", tool: "send_message", arguments: { conversationId: "conversation_child_ready", text: "status?" }, status: "completed", result: { content: [{ type: "text", text: JSON.stringify(result) }] } } }),
     response({ type: "function_call_output", call_id: "call_direct", output: JSON.stringify(result) }),
   ], false, "").items;
-  expect(items.filter((item) => item.kind === "cmd-group")).toHaveLength(0);
   const calls = flat(items);
   expect(calls).toHaveLength(1);
   expect(calls[0].tool).toBe("mcp__viewer__send_message");
@@ -249,7 +247,7 @@ test("the July order keeps one spawn row with its identity and result", () => {
   expect(again[0].status).not.toBe("run");
 });
 
-test("a batch folds its Viewer reads and stands its agent calls alone", () => {
+test("a batch reads as its own calls, in order", () => {
   const items = buildFeed(codexFile, codexBatch("batch-mix", [
     { id: "exec-a", tool: "list_tasks" },
     { id: "exec-b", tool: "get_pipeline" },
@@ -259,11 +257,7 @@ test("a batch folds its Viewer reads and stands its agent calls alone", () => {
     { id: "exec-seat", tool: "send_message_to_orchestrator", result: { conversationId: "conversation_seat" } },
     { id: "exec-review", tool: "publish_prototype_review" },
   ]), false, "").items;
-  const groups = items.filter((item) => item.kind === "cmd-group");
-  expect(groups).toHaveLength(1);
-  expect(groups[0].kind === "cmd-group" && groups[0].calls.map((call) => call.id)).toEqual(["exec-a", "exec-b", "exec-c"]);
-  const standalone = items.filter((item) => item.kind === "tool").map((item) => item.kind === "tool" && item.id);
-  expect(standalone).toEqual(["exec-spawn", "exec-send", "exec-seat", "exec-review"]);
+  expect(items.map((item) => item.kind === "tool" && item.id)).toEqual(["exec-a", "exec-b", "exec-c", "exec-spawn", "exec-send", "exec-seat", "exec-review"]);
 });
 
 test("consecutive Claude Viewer calls and Codex direct calls stand alone", () => {
@@ -274,7 +268,6 @@ test("consecutive Claude Viewer calls and Codex direct calls stand alone", () =>
     toolResult("c2", "{\"ok\":true}", at()),
   ];
   const claudeItems = buildFeed(claudeFile, claude, false, "").items;
-  expect(claudeItems.some((item) => item.kind === "cmd-group")).toBe(false);
   expect(claudeItems.filter((item) => item.kind === "tool")).toHaveLength(2);
 
   const direct = ["call_1", "call_2"].flatMap((id) => [
@@ -282,11 +275,10 @@ test("consecutive Claude Viewer calls and Codex direct calls stand alone", () =>
     response({ type: "function_call_output", call_id: id, output: "{\"count\":0}" }),
   ]);
   const directItems = buildFeed(codexFile, direct, false, "").items;
-  expect(directItems.some((item) => item.kind === "cmd-group")).toBe(false);
   expect(directItems.filter((item) => item.kind === "tool")).toHaveLength(2);
 });
 
-test("the screenshot's three batches keep three groups of named calls", () => {
+test("three batches between answers keep every call named, and the failed one failed", () => {
   const read = (id: string, tool = "list_tasks"): NestedCall => ({ id, tool, result: { count: 1 } });
   const lines = [
     ...codexBatch("b7", [read("exec-71"), read("exec-72", "get_pipeline"), read("exec-73"), read("exec-74", "get_task"),
@@ -296,9 +288,13 @@ test("the screenshot's three batches keep three groups of named calls", () => {
     JSON.stringify({ timestamp: at(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Updated two tasks." }] } }),
     ...codexBatch("b2", [read("exec-21"), read("exec-22")]),
   ];
-  const groups = buildFeed(codexFile, lines, false, "").items.flatMap((item) => item.kind === "cmd-group" ? [item] : []);
-  expect(groups.map((group) => [group.calls.length, group.errCount])).toEqual([[7, 1], [4, 0], [2, 0]]);
-  expect(groups.every((group) => group.calls.every((call) => call.mcp?.serverName === "viewer"))).toBe(true);
+  const items = buildFeed(codexFile, lines, false, "").items;
+  expect(items.map((item) => item.kind === "tool" ? item.id : item.kind)).toEqual([
+    ...[71, 72, 73, 74, 75, 76, 77].map((n) => `exec-${n}`), "prose", "exec-41", "exec-42", "exec-43", "exec-44", "prose", "exec-21", "exec-22",
+  ]);
+  const calls = flat(items);
+  expect(calls.filter((call) => call.status === "err").map((call) => call.id)).toEqual(["exec-75"]);
+  expect(calls.every((call) => call.mcp?.serverName === "viewer")).toBe(true);
 });
 
 test("a Codex Viewer call's identity keeps the feed's argument and result redaction", () => {
@@ -332,9 +328,7 @@ const stopped = () => partialBatch("batch-p", [
 
 test("a script that stopped part way names its unfinished calls and drops its wrapper row", () => {
   const items = buildFeed(codexFile, stopped(), false, "").items;
-  const groups = items.filter((item): item is Extract<Item, { kind: "cmd-group" }> => item.kind === "cmd-group");
-  expect(groups).toHaveLength(1);
-  const calls = groups[0].calls;
+  const calls = flat(items);
   expect(calls.map((call) => call.mcp?.toolName)).toEqual(["list_pipelines", "get_flow", "get_flow"]);
   expect(calls.some((call) => call.id === "batch-p")).toBe(false);
   expect(calls.map((call) => call.status)).toEqual(["ok", "err", "err"]);
@@ -347,16 +341,14 @@ test("a script that stopped part way names its unfinished calls and drops its wr
   // The script's error sits on the call it stopped on, once.
   expect(calls[1].outputPreview).toBe("Error: flow_review: request timed out");
   expect(calls[2].outputPreview).toBe("The script stopped before this call");
-  expect(groups[0].errCount).toBe(2);
-  const html = renderToStaticMarkup(<TimelineItem item={groups[0]} />);
-  expect(html).not.toContain("viewer · list_pipelines");
+  for (const call of calls) expect(renderToStaticMarkup(<TimelineItem item={call} />)).not.toContain("viewer · ");
 });
 
 test("the incremental Codex session reads a stopped script the same way as a one-shot parse", () => {
   const lines = stopped();
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   let snapshot: Item[] = [];
-  for (let fed = 1; fed <= lines.length; fed += 1) snapshot = session.feed(lines.slice(0, fed), 0, true).items.map((entry) => entry.item);
+  for (let fed = 1; fed <= lines.length; fed += 1) snapshot = session.feed(lines.slice(0, fed), 0).items.map((entry) => entry.item);
   const shape = (items: Item[]) => flat(items).map((call) => [call.id, call.status, call.mcp?.toolName, call.outputPreview]);
   expect(shape(snapshot)).toEqual(shape(buildFeed(codexFile, lines, false, "").items));
   expect(flat(snapshot).some((call) => call.id === "batch-p")).toBe(false);
@@ -392,7 +384,7 @@ test("the incremental Codex session pairs a partial parallel batch the same way"
   const lines = outOfOrder();
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   let snapshot: Item[] = [];
-  for (let fed = 1; fed <= lines.length; fed += 1) snapshot = session.feed(lines.slice(0, fed), 0, true).items.map((entry) => entry.item);
+  for (let fed = 1; fed <= lines.length; fed += 1) snapshot = session.feed(lines.slice(0, fed), 0).items.map((entry) => entry.item);
   const shape = (items: Item[]) => flat(items).map((call) => [call.id, call.status, call.mcp?.args, call.outputPreview]);
   expect(shape(snapshot)).toEqual(shape(buildFeed(codexFile, lines, false, "").items));
   expect(flat(snapshot).filter((call) => call.status === "err").map((call) => call.mcp?.args)).toEqual([{ taskId: "task_slow" }]);

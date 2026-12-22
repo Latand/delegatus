@@ -188,7 +188,7 @@ for (const mode of ["delayed input", "delayed body", "delayed confirmation", "co
       const offers = offeredMemoryForTranscript(transcript);
       expect(offers[reloaded[0].requestId]).toEqual(["Widget parser"]);
       const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-      const entries = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0, false).items;
+      const entries = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0).items;
       const lookup = provenanceLookupFor({ memoryOffers: offers }, entries.map(entry => entry.item));
       expect(lookup.memoryFor!(entries.find(entry => entry.item.kind === "user")!.item)).toEqual(["Widget parser"]);
     }
@@ -533,7 +533,7 @@ for (const oldKey of ["directory", "local repository", "path", "alias", "unlinke
     const names = offeredMemoryForTranscript(transcript);
     expect(names["fixture-current"]).toHaveLength(expectedCandidates); expect(names["fixture-relay"]).toBeUndefined();
     const feed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const items = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0, false).items.map(e => e.item);
+    const items = feed.feed(fs.readFileSync(transcript, "utf8").trim().split("\n"), 0).items.map(e => e.item);
     expect(provenanceLookupFor({ memoryOffers: names }, items).memoryFor!(items.find(i => i.kind === "sysmsg" && i.deliveredMessage?.engineMessageId === "fixture-current")!)).toHaveLength(expectedCandidates);
     expect(memoryIndex().lastTurn(project)).toBe("delivered");
     // Codex's default operator envelope also occurs on delegated starts. The

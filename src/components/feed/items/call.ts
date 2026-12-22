@@ -28,8 +28,9 @@ export type CallFacts =
   | { kind: "skill"; name: string }
   /** A Codex script whose own operations were not recorded; `does` is the
       first one its source names. With `shell` it is one command and nothing
-      else, so it reads as that command. */
-  | { kind: "script"; does: string; more: number; shell?: true }
+      else, so it reads as that command. With `edits` it is one patch and
+      nothing else, so it reads as that edit. */
+  | { kind: "script"; does: string; more: number; shell?: true; edits?: CallFacts }
   | { kind: "other"; tool: string };
 
 export type Args = Record<string, unknown>;

@@ -57,7 +57,7 @@ const example2Next = () => claudeAssistant("m2", opus2, [text("done")]);
 function events(items: readonly (Item | FeedEntry)[]): ToolEvent[] {
   return items.flatMap((entry) => {
     const item = "item" in entry ? entry.item : entry;
-    return item.kind === "cmd-group" ? item.calls : item.kind === "tool" ? [item] : [];
+    return item.kind === "tool" ? [item] : [];
   });
 }
 const parse = (file: FileEntry, lines: string[]) => events(buildFeed(file, lines, false, "").items);
@@ -162,7 +162,7 @@ describe("Claude", () => {
   test("a window that starts inside a response never measures that round", () => {
     const lines = [...example2(), example2Next()];
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const list = events(session.feed(lines.slice(1), 1, false).items);
+    const list = events(session.feed(lines.slice(1), 1).items);
     expect(list.map((event) => event.id)).toEqual(["b", "c"]);
     expect(list.map((event) => event.contextTokens?.basis)).toEqual(["estimate", "estimate"]);
   });
@@ -177,15 +177,15 @@ describe("Claude", () => {
       claudeResult("b", 2_400),
     ];
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const before = session.feed(lines, 0, false);
-    expect(session.feed(lines, 0, false)).toBe(before);
+    const before = session.feed(lines, 0);
+    expect(session.feed(lines, 0)).toBe(before);
     const a = before.items.find((entry) => entry.item.kind === "tool" && entry.item.id === "a")!;
     const b = before.items.find((entry) => entry.item.kind === "tool" && entry.item.id === "b")!;
     const first = before.items[0].item;
     expect((a.item as ToolEvent).contextTokens?.basis).toBe("measured");
     expect((b.item as ToolEvent).contextTokens?.basis).toBe("estimate");
     const next = claudeAssistant("m3", { input: 1, read: promptOf(sonnet2) + 2_000, created: 0, output: 3 }, [text("end")]);
-    const after = session.feed([...lines, next], 0, false);
+    const after = session.feed([...lines, next], 0);
     expect(after.items[0].item).toBe(first);
     expect(after.items.find((entry) => entry.item.kind === "tool" && entry.item.id === "a")?.item).toBe(a.item);
     const b2 = after.items.find((entry) => entry.item.kind === "tool" && entry.item.id === "b")!;
@@ -193,11 +193,6 @@ describe("Claude", () => {
     expect((b2.item as ToolEvent).contextTokens?.basis).toBe("measured");
   });
 
-  test("a folded group sums its calls and is approximate when any is", () => {
-    const items = buildFeed(claudeFile, [...example2(), example2Next()], false, "").items;
-    const group = items.find((item) => item.kind === "cmd-group");
-    expect(group?.kind === "cmd-group" && group.contextTokens).toEqual({ n: 21_902, basis: "estimate" });
-  });
 });
 
 /* ------------------------------------------------------------------ Codex */

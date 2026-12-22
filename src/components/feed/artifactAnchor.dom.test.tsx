@@ -238,7 +238,7 @@ test("source CWD belongs only to native prose; deputy, relay and user rows stay 
   await act(async () => root!.render(<>
     <section data-source="native"><TimelineItem item={prose} cwd="/workspace/source" /></section>
     <section data-source="deputy"><DeputyInkContext.Provider value><TimelineItem item={prose} /><Timeline entries={[]} live={live} running /></DeputyInkContext.Provider></section>
-    <section data-source="relay"><TimelineItem cwd="/workspace/receiver" item={{ kind: "tmsg", ts: prose.ts, dir: "in", peer: "agent", summary: "", text, internal: true }} /></section>
+    <section data-source="relay"><TimelineItem cwd="/workspace/receiver" item={{ kind: "tmsg", ts: prose.ts, peer: "agent", summary: "", text, internal: true }} /></section>
     <section data-source="user"><TimelineItem cwd="/workspace/receiver" item={{ kind: "user", text, ts: prose.ts }} /></section>
   </>));
   const own = dom.document.querySelector('[data-source="native"] a')!;

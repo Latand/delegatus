@@ -30,7 +30,7 @@ function userItems(recordText: string): Item[] {
     type: "response_item",
     payload: { type: "message", role: "user", content: [{ type: "input_text", text: recordText }] },
   });
-  return session.feed([line], 0, false).items.map((entry) => entry.item);
+  return session.feed([line], 0).items.map((entry) => entry.item);
 }
 
 test("a persisted record's reference reaches the rendered user row", () => {
@@ -139,7 +139,7 @@ for (const engine of ["codex", "claude"] as const) {
     const session = createFeedSession({ engine, fmt: engine, showSvc: false, lineFilter: "" });
     const record = engine === "codex" ? { timestamp: "2026-10-02T09:00:00.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }
       : { type: "user", uuid: "legacy-task", timestamp: "2026-10-02T09:00:00.000Z", message: { role: "user", content: text } };
-    const item = session.feed([JSON.stringify(record)], 0, false).items.find((row) => row.item.kind === "user")!.item;
+    const item = session.feed([JSON.stringify(record)], 0).items.find((row) => row.item.kind === "user")!.item;
     const html = renderToStaticMarkup(<TimelineItem item={item} />);
     expect(html).toContain(`data-task-badge="${TASK_A}"`);
     expect(html).toContain("Fix __init__.py (#42)");

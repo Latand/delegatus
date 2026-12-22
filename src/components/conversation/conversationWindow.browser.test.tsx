@@ -1,4 +1,4 @@
-import { afterAll, describe, expect } from "bun:test";
+import { describe, expect } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5985,7 +5985,7 @@ describe("Codex history paging", () => {
                 return start;
               };
               let start = older(lines.length);
-              sessions.forEach(s => s.feed(lines.slice(start), start, false));
+              sessions.forEach(s => s.feed(lines.slice(start), start));
               const tasks: { start: number; duration: number }[] = [];
               const observer = new PerformanceObserver(list => tasks.push(...list.getEntries().map(e => ({ start: e.startTime, duration: e.duration }))));
               observer.observe({ type: "longtask" });
@@ -5999,7 +5999,7 @@ describe("Codex history paging", () => {
                   const stats = probes[index].codexHistoryStats?.(sessions[index]);
                   await wait();
                   const t = performance.now();
-                  snapshots[index] = sessions[index].feed(window, start, false);
+                  snapshots[index] = sessions[index].feed(window, start);
                   const end = performance.now();
                   await wait();
                   const after = probes[index].codexHistoryStats?.(sessions[index]);
@@ -6044,8 +6044,8 @@ describe("Codex history paging", () => {
             const session = parser.createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
             const lines = g.historyLines;
             let start = Math.max(0, lines.length - 300);
-            session.feed(lines.slice(start), start, false);
-            while (start > 0) { start = Math.max(0, start - 300); session.feed(lines.slice(start), start, false); }
+            session.feed(lines.slice(start), start);
+            while (start > 0) { start = Math.max(0, start - 300); session.feed(lines.slice(start), start); }
             g.retainedHistory = session;
             return parser.codexHistoryStats?.(session) ?? null;
           }, { index });

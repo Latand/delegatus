@@ -30,7 +30,7 @@ const at = (offsetMs: number) => new Date(T0 + offsetMs).toISOString();
 
 function codexItems(lines: string[]): Item[] {
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  return session.feed(lines, 0, false).items.map((entry) => entry.item);
+  return session.feed(lines, 0).items.map((entry) => entry.item);
 }
 
 function codexUserLine(recordText: string, timestamp = at(1_000)): string {
@@ -51,7 +51,7 @@ function codexEventLine(recordText: string, timestamp = at(1_000)): string {
 
 function claudeItems(lines: string[]): Item[] {
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-  return session.feed(lines, 0, false).items.map((entry) => entry.item);
+  return session.feed(lines, 0).items.map((entry) => entry.item);
 }
 
 /** A legacy tmux paste on Claude: a plain user row with no SDK provenance. */
@@ -68,7 +68,6 @@ test("a codex agent-origin record renders as the internal relay card, not a user
   expect(relay).toEqual({
     kind: "tmsg",
     ts: at(1_000),
-    dir: "in",
     peer: "orchestrator",
     summary: "",
     text: "Implement issue #12 in this worktree.",

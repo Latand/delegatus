@@ -7,7 +7,7 @@ import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 
 import {
   blockTitle, callDetail, callTitle, createItemsSession, markBlocks, noticeTitle, unknownTitle,
-  type Block, type CallItem, type ConversationItem, type ReadOptions, type Row,
+  type Block, type CallItem, type ConversationItem, type MessageItem, type ReadOptions, type Row,
 } from "./index";
 
 const words = (locale: Locale): TFunction => (key, params) => translate(locale, key, params);
@@ -49,7 +49,7 @@ const codex = {
     ({ type: "response_item", timestamp: clock(at), payload: { type: "function_call", call_id: callId, name, arguments: JSON.stringify(args), ...(namespace ? { namespace } : {}) } }),
   output: (at: number, callId: string, output: string) =>
     ({ type: "response_item", timestamp: clock(at), payload: { type: "function_call_output", call_id: callId, output } }),
-  script: (at: number, callId: string) => ({ type: "response_item", timestamp: clock(at), payload: { type: "custom_tool_call", call_id: callId, name: "exec", input: "await eval(load('step'))(tools)" } }),
+  script: (at: number, callId: string, input = "await eval(load('step'))(tools)") => ({ type: "response_item", timestamp: clock(at), payload: { type: "custom_tool_call", call_id: callId, name: "exec", input } }),
   scriptOutput: (at: number, callId: string, output: string) => ({ type: "response_item", timestamp: clock(at), payload: { type: "custom_tool_call_output", call_id: callId, output } }),
 };
 
@@ -341,6 +341,12 @@ describe("a Codex script", () => {
     expect(calls(items).map((item) => item.id)).toEqual(["exec-a", "exec-b"]);
   });
 
+  test("reads as the edit when it is one patch and nothing else", () => {
+    const patch = "*** Begin Patch\\n*** Update File: src/limit.ts\\n@@\\n-const limit = 10;\\n+const limit = 20;\\n*** End Patch";
+    const [item] = calls(read("codex", [codex.script(1, "s", `const patch = "${patch}";\ntext(await tools.apply_patch(patch));`), codex.scriptOutput(2, "s", "done")]));
+    expect(callTitle(item!, en)).toBe("Edit limit.ts (+1 −1)");
+  });
+
   test("stays when nothing was recorded, and when it failed by itself", () => {
     expect(calls(read("codex", [codex.script(1, "s"), codex.scriptOutput(2, "s", "done")]))).toMatchObject([{ facts: { kind: "script" }, state: "done" }]);
     const failed = calls(read("codex", [codex.script(1, "s"), child(2, "a"), codex.scriptOutput(6, "s", "Script failed\nTypeError: load is not a function")]));
@@ -435,7 +441,7 @@ describe("records", () => {
     const items = read("claude", [{ type: "user", timestamp: clock(1), uuid: "p", message: { role: "user", content: [picture, picture, { type: "text", text: "Compare these" }] } }]);
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ kind: "message", from: "person", text: "Compare these", at: ms(1) });
-    expect((items[0] as { pictures: unknown[] }).pictures).toHaveLength(2);
+    expect((items[0] as MessageItem).pictures).toHaveLength(2);
   });
 
   test("an appended record leaves every earlier item as it was", () => {

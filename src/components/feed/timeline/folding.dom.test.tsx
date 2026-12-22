@@ -65,7 +65,7 @@ const WRITE = {
 /** One feed that is given more of its transcript, the way a tail reads it. */
 let conversations = 0;
 function feed(engine: Engine, memoryKey: string | null = `conversation_fold_${conversations += 1}`) {
-  const session = createFeedSession({ engine, fmt: engine, cwd: "/workspace/demo", showSvc: false, lineFilter: "", items: true });
+  const session = createFeedSession({ engine, fmt: engine, cwd: "/workspace/demo", showSvc: false, lineFilter: "" });
   const host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -74,7 +74,7 @@ function feed(engine: Engine, memoryKey: string | null = `conversation_fold_${co
     host,
     draw(more: readonly string[], running: boolean) {
       lines = [...lines, ...more];
-      const { items } = session.feed(lines, 0, running);
+      const { items } = session.feed(lines, 0);
       flushSync(() => root!.render(<Timeline entries={items} running={running} engine={engine} memoryKey={memoryKey} />));
       return host;
     },

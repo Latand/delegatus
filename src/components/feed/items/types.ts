@@ -35,8 +35,6 @@ export type MessageItem = Base & {
   from: "person" | "agent";
   /** The other agent, by role or name; empty for the person. */
   name: string;
-  /** Set when this agent wrote the message to another one. */
-  outgoing?: true;
   conversationId: string | null;
   text: string;
   pictures: readonly ImageSource[];

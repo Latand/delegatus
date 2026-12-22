@@ -68,7 +68,7 @@ export function AnswerRow({ item, speakText, speechId, continues = false, whole,
   const time = clockTime(item.at);
   /* An answer that was written here keeps its paragraphs when it ends and when
      its record arrives; one read from the transcript is drawn once. */
-  const [arrived] = useState(item.anchorKey === null);
+  const [arrived] = useState(item.streaming);
   const ask = resumesAsk ? quoteHead(resumesAsk) : null;
   return (
     <Point node={continues ? <span /> : <AnswerNode role={deputy ? null : conversationRole} deputy={deputy} />} data-answer="" data-continues={continues ? "" : undefined}>
@@ -149,14 +149,13 @@ function AgentMessageRow({ item, source }: { item: MessageItem; source: Extract<
   const project = source?.senderProject;
   const time = clockTime(item.at);
   return (
-    <Point node={role ? <RoleAvatar role={role} size={phone ? 20 : 24} /> : <DelegatusMark size={20} />} data-answer="" data-agent-message={item.outgoing ? "out" : "in"}>
+    <Point node={role ? <RoleAvatar role={role} size={phone ? 20 : 24} /> : <DelegatusMark size={20} />} data-answer="" data-agent-message="">
       <div className="tl-message">
         <div className="tl-head">
-          <b className="tl-cut" data-agent-author="" data-agent-role={item.name}>{item.outgoing ? t("conversation.agent.to", { name }) : name}</b>
+          <b className="tl-cut" data-agent-author="" data-agent-role={item.name}>{name}</b>
           {project ? <span className="tl-cut" data-agent-project="" title={project}>{project}</span> : null}
           {time ? <time title={hhmm(item.at)}>{time}</time> : null}
           {item.conversationId ? <a className="tl-link" href={`#c=${encodeURIComponent(item.conversationId)}`} data-agent-link={item.conversationId}>{t("mcp.link.conversation")}</a> : null}
-          {source?.delivery ? <span className={source.delivery === "ok" ? undefined : "text-danger"}>· {t(source.delivery === "ok" ? "render.delivered" : "render.notDelivered")}</span> : null}
           <span className="tl-head-actions"><CopyIcon text={item.text} label={t("feed.copyMd")} /></span>
         </div>
         {protocol ? <ProtocolMessageBody payload={protocol} /> : (

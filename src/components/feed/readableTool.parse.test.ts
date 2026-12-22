@@ -3,10 +3,14 @@ import { expect, test } from "bun:test";
 import type { FileEntry } from "@/lib/types";
 
 import { codexExecStderrLines, claudeExecFailLines } from "./__fixtures__/readableTools";
-import { buildFeed, type CmdGroupItem, type ToolEvent } from "./parse";
+import { rowTitle } from "./__fixtures__/rowTitle";
+import { buildFeed, type ToolEvent } from "./parse";
 
 const codexFile = { path: "/tmp/x.jsonl", engine: "codex", fmt: "codex", activity: "recent" } as FileEntry;
 const claudeFile = { path: "/tmp/x.jsonl", engine: "claude", fmt: "claude", activity: "recent" } as FileEntry;
+
+const toolsOf = (file: FileEntry, lines: string[]): ToolEvent[] =>
+  buildFeed(file, lines, false, "").items.flatMap((item) => item.kind === "tool" ? [item] : []);
 
 function onlyTool(file: FileEntry, lines: string[]): ToolEvent {
   const tool = buildFeed(file, lines, false, "").items.find((item) => item.kind === "tool");
@@ -69,7 +73,7 @@ test("an unknown tool keeps its generic typed fallback and never a command block
   const event = onlyTool(claudeFile, lines);
   expect(event.family).toBe("other");
   expect(event.command).toBeUndefined();
-  expect(event.summary).toContain("SomeFutureTool");
+  expect(rowTitle(event)).toContain("SomeFutureTool");
 });
 
 test("a wait/write_stdin run keeps the session of the exec that owns it, each call with its own state", () => {
@@ -82,11 +86,10 @@ test("a wait/write_stdin run keeps the session of the exec that owns it, each ca
     line({ type: "function_call", call_id: "s1", name: "write_stdin", arguments: JSON.stringify({ session_id: 8479, chars: "" }) }, "2026-07-10T10:00:13Z"),
     line({ type: "function_call_output", call_id: "s1", output: "Script running with cell ID 8479\nWall time 5.0 seconds\nOutput:\n" }, "2026-07-10T10:00:18Z"),
   ];
-  const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
-  if (!group) throw new Error("expected a cmd-group");
-  expect(group.calls.map((call) => call.tool)).toEqual(["exec_command", "wait", "write_stdin"]);
-  expect(group.calls.map((call) => call.session)).toEqual(["8479", "8479", "8479"]);
-  expect(group.calls.every((call) => call.status === "ok")).toBe(true);
+  const calls = toolsOf(codexFile, lines);
+  expect(calls.map((call) => call.tool)).toEqual(["exec_command", "wait", "write_stdin"]);
+  expect(calls.map((call) => call.session)).toEqual(["8479", "8479", "8479"]);
+  expect(calls.every((call) => call.status === "ok")).toBe(true);
 });
 
 test("session labels are redacted on every call that carries one", () => {
@@ -108,13 +111,12 @@ test("session labels are redacted on every call that carries one", () => {
     line({ type: "function_call", call_id: "pB2", name: "write_stdin", arguments: JSON.stringify({ session_id: secondSession, chars: "" }) }, "2026-07-10T10:00:22Z"),
     line({ type: "function_call_output", call_id: "pB2", output: `Script running with cell ID ${secondSession}\nWall time 5.0 seconds\nOutput:\n` }, "2026-07-10T10:00:27Z"),
   ];
-  const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
-  if (!group) throw new Error("expected a cmd-group");
+  const calls = toolsOf(codexFile, lines);
 
-  const serialized = JSON.stringify(group);
+  const serialized = JSON.stringify(calls);
   expect(serialized).not.toContain(firstSession);
   expect(serialized).not.toContain(secondSession);
-  expect(group.calls.every((call) => call.session === `${sensitiveKey}=[redacted]`)).toBe(true);
+  expect(calls.every((call) => call.session === `${sensitiveKey}=[redacted]`)).toBe(true);
 });
 
 test("metadata-wrapped in-flight stdin never shows its private session", () => {
@@ -134,11 +136,10 @@ test("metadata-wrapped in-flight stdin never shows its private session", () => {
     stdin("pA", firstSession, "2026-07-10T10:00:04Z"),
     stdin("pB", secondSession, "2026-07-10T10:00:05Z"),
   ];
-  const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
-  if (!group) throw new Error("expected a cmd-group");
+  const calls = toolsOf(codexFile, lines);
 
-  expect(JSON.stringify(group)).not.toContain(firstSession);
-  expect(JSON.stringify(group)).not.toContain(secondSession);
+  expect(JSON.stringify(calls)).not.toContain(firstSession);
+  expect(JSON.stringify(calls)).not.toContain(secondSession);
 });
 
 test("the parser distinguishes bare polls from keystroke write_stdin", () => {
@@ -155,9 +156,8 @@ test("the parser distinguishes bare polls from keystroke write_stdin", () => {
     line({ type: "function_call", call_id: "k1", name: "write_stdin", arguments: JSON.stringify({ session_id: 8479, chars: "y\n" }) }, "2026-07-10T10:00:19Z"),
     line({ type: "function_call_output", call_id: "k1", output: "Script running with cell ID 8479\nWall time 0.2 seconds\nOutput:\naccepted" }, "2026-07-10T10:00:20Z"),
   ];
-  const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
-  if (!group) throw new Error("expected a cmd-group");
-  const byId = new Map(group.calls.map((c) => [c.id, c]));
+  const calls = toolsOf(codexFile, lines);
+  const byId = new Map(calls.map((c) => [c.id, c]));
   expect(byId.get("e1")?.poll).toBeUndefined(); // the exec parent owns the session
   expect(byId.get("w1")?.poll).toBe(true);
   expect(byId.get("s1")?.poll).toBe(true);

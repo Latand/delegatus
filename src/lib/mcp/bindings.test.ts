@@ -1173,7 +1173,7 @@ test("Codex MCP authors keep admitted identity and historical inline provenance"
     payload: { type: "user_message", message: "Actual builder delivery" } });
   fs.writeFileSync(transcriptPath, transcriptRows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
+  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   for (const locale of ["uk", "en"] as const) {
     setLocale(locale);
@@ -1218,7 +1218,7 @@ test("a legacy Codex delivery treats a compact marker in its content as literal 
   const page = await bindings.conversation_messages({ clientRequestId: "literal-codex-marker-author", transcriptPath });
   expect(messageRecords(page)[0]?.author).toEqual(sender);
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
+  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   const html = renderToStaticMarkup(createElement(
     MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item: items[0]! }),

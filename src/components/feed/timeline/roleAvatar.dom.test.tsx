@@ -80,7 +80,7 @@ function mount(node: ReactElement): Element {
 
 const TS = "2026-09-02T13:43:07Z";
 const prose = (): Item => ({ kind: "prose", ts: TS, engine: "claude", text: "The projection lives in one module." }) as Item;
-const card = (peer: string): Item => ({ kind: "tmsg", ts: TS, dir: "in", peer, summary: "", text: "APPROVE", internal: true }) as Item;
+const card = (peer: string): Item => ({ kind: "tmsg", ts: TS, peer, summary: "", text: "APPROVE", internal: true }) as Item;
 const clock = (options: Intl.DateTimeFormatOptions) => new Date(TS).toLocaleTimeString("en-US", { hour12: false, ...options });
 const text = (el: Element | null) => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
 

@@ -15,22 +15,20 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import type { MandateDelivery, MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
-import { isViewerMcpServer, mcpCallStandsAlone } from "@/lib/mcp/presentation";
+import { isViewerMcpServer } from "@/lib/mcp/presentation";
 import type { FileEntry } from "@/lib/types";
 import { classifyTurnRecord } from "@/lib/turnRecords";
-import { parseScheduleWakeup, refineWakeupFromResult, type WakeupInfo } from "@/lib/wakeup";
 
-import type { GlyphName } from "../icons";
 import { hhmm } from "../utils";
 import { decodeTerminalText } from "./ansi";
 import { elapsedDurationMs, timestampMilliseconds } from "./duration";
 import { diffFromApplyPatch, diffFromCodexFileChange, normalizeEdit, type DiffModel, type FileDiff } from "./diff";
 import { feedCopy, taskText } from "./toolMeaning";
-import { createContextLedger, sumContextTokens, type ContextTokens } from "./contextTokens";
+import { createContextLedger, type ContextTokens } from "./contextTokens";
 import type { CallFacts } from "./items/call";
 import { claudeCall, isClaudeBookkeeping } from "./items/claude";
 import { codexCall, isCodexBookkeeping } from "./items/codex";
-import { familyOf, isToolSchemaLoader, summarizeTool, type ArgChip, type FeedEngine, type ToolFamily } from "./tools";
+import { familyOf, isToolSchemaLoader, summarizeTool, type FeedEngine, type ToolFamily } from "./tools";
 
 /* Feed labels resolve against the active locale at build/render time; a locale
    flip rebuilds the feed (see LogFeed's memo), so cached items re-localize. */
@@ -71,20 +69,12 @@ export type NestedCall = {
   id: string;
   tool: string;
   family: ToolFamily;
-  icon: GlyphName;
   summary: string;
   children?: NestedCall[];
 };
 
 /** Parsed orchestration detail, including statically known nested exec inputs. */
 export type Orchestration = { source: string; sourceTruncated: boolean; calls: NestedCall[] };
-
-/** A `ScheduleWakeup` call, resolved for the dedicated countdown card.
-    `superseded` is set once a later successful wakeup replaces this one — only
-    the newest still-valid wakeup is "active" (issue #161 §2). `failed` is set
-    when the scheduling call errored: a rejected schedule never counts down and
-    never supersedes the previous valid one (issue #161 review). */
-export type WakeupEventInfo = WakeupInfo & { superseded: boolean; failed: boolean };
 
 export type ViewerMcpCall = {
   serverName: string;
@@ -109,16 +99,12 @@ export type ToolEvent = {
   srcResult?: number;
   family: ToolFamily;
   tool: string;
-  icon: GlyphName;
-  summary: string;
-  chips: ArgChip[];
   body?: ToolBody;
   /** Highlight hint for an output rendered as code (Read/Write bodies). */
   lang?: string | null;
   /** Full redacted command text for the shell `$` line in the expanded view. */
   command?: string;
   status: ToolStatus;
-  statusLabel: string;
   outputPreview: string;
   outputTruncated: boolean;
   /** The result's ordered text and image blocks (#1498). Present only when the
@@ -157,14 +143,9 @@ export type ToolEvent = {
       and keep a long-running command's tail concise (#497). A `write_stdin`
       carrying real characters remains a readable keystroke. */
   poll?: boolean;
-  open: boolean;
   orchestration?: Orchestration;
-  /** Present on a `ScheduleWakeup` call: drives the dedicated wakeup card. */
-  wakeup?: WakeupEventInfo;
   /** Structured Viewer MCP attribution recovered from engine-owned metadata. */
   mcp?: ViewerMcpCall;
-  /* The fields below exist only in a session read for conversation items
-     (`FeedSessionConfig.items`, docs/design/conversation-rewrite/README.md). */
   /** What the call does, in the words both engines share. */
   facts?: CallFacts;
   /** The call was refused or stopped before it did its work. */
@@ -242,13 +223,9 @@ export type TranscriptRecordItem = {
 export type Tmsg = {
   kind: "tmsg";
   ts: unknown;
-  dir: "in" | "out";
   peer: string;
   summary: string;
   text: string;
-  /** Outgoing only: delivery state recovered from the tool result. */
-  delivery?: "ok" | "err";
-  msgId?: string;
   /** #1117: an MCP/structured inter-agent relay rather than a teammate
       envelope — the card adds an explicit "internal" tag and `peer` names the
       sender ROLE the delivery evidence attributed, not a teammate id. */
@@ -259,24 +236,6 @@ export type Tmsg = {
       after an explicit confirmation. Its own tint, and no agent author. */
   voiceRelay?: boolean;
 };
-export type CmdGroupItem = {
-  kind: "cmd-group";
-  ids: string[];
-  calls: ToolEvent[];
-  t0: unknown;
-  t1: unknown;
-  byTool: Record<string, number>;
-  okCount: number;
-  errCount: number;
-  hasErr: boolean;
-  /** Sum of the settled calls' context tokens (docs/design/tool-call-tokens.md). */
-  contextTokens?: ContextTokens;
-  /** True while this is the live trailing run: one expanded aggregate that
-      shows every command and its output immediately. Flips to false when the
-      run settles (a new turn appends after it, or the session stops being
-      live), which the card reads to auto-collapse exactly once (issue #475). */
-  active: boolean;
-};
 /** Render-time only (#1166): the parser never emits this. `resolveDeliveredItem`
     mints it for a row the delivery evidence names as an orchestrator seat's own
     mandate, so 8 KB of seat scaffold stops posing as something the operator
@@ -284,13 +243,6 @@ export type CmdGroupItem = {
     prove nothing beyond the row being one. Nothing about the transcript
     changes: this kind exists only between the resolver and the card. */
 export type MandateItem = { kind: "mandate"; ts: unknown; text: string; mandate: MandateDelivery };
-export interface ReasoningMember {
-  sourceId: string;
-  anchorKey: string;
-  text: string;
-  availability: "available" | "unavailable";
-}
-
 /** What ended the turn, as far as the record says: an expired or rejected
     sign-in the operator can act on, or any other provider failure. */
 export type TurnErrorReason = "auth" | "other";
@@ -304,8 +256,7 @@ export type Item = (
   | MandateItem
   | VoiceTurnItem
   | { kind: "svc"; text: string }
-  /* `event` and `ts` are set only for conversation items: what happened, so the
-     feed can say it in the reader's language. */
+  /* `event` says what happened, so the feed can say it in the reader's language. */
   | { kind: "note"; text: string; event?: NoteEvent; ts?: unknown }
   /* The turn ended on a provider failure instead of an answer (#1846
      recurrence). Codex closes both with the same `task_complete` record, and
@@ -317,13 +268,12 @@ export type Item = (
      records that the failure carried a message the row did not print. */
   | { kind: "turn-error"; ts: unknown; reason: TurnErrorReason; code: string | null; withheld: boolean; text?: string }
   | ToolEvent
-  | CmdGroupItem
   | ReviewCardItem
   | MemCitationItem
   | TranscriptRecordItem
   | Tmsg
   | { kind: "tnote"; text: string }
-  | { kind: "think"; text: string; ts?: unknown; sourceId?: string; availability?: "available" | "unavailable"; members?: ReasoningMember[] }
+  | { kind: "think"; text: string; ts?: unknown; sourceId?: string; availability?: "available" | "unavailable" }
   /* `own`: a picture in the operator's own message rather than one an agent
      produced or looked at, drawn on the operator's side of the conversation. */
   | ({ kind: "image"; own?: true } & ImageSource)
@@ -398,9 +348,6 @@ export interface FeedSessionConfig {
   showSvc: boolean;
   /** Lowercased needle; empty string disables filtering. */
   lineFilter: string;
-  /** Read for conversation items (`feed/items`): one row per call, no folded
-      groups, no unknown record hidden, thoughts with their own line breaks. */
-  items?: boolean;
 }
 
 export interface FeedSession {
@@ -412,7 +359,7 @@ export interface FeedSession {
    * item's identity so memoized rows skip re-rendering. A window that moved
    * backwards takes a page hand-over where supported; invalidated windows reset.
    */
-  feed(lines: string[], start: number, isLive: boolean): FeedSnapshot;
+  feed(lines: string[], start: number): FeedSnapshot;
 }
 
 /** Lines past the seam no join point may sit within. A record just after the
@@ -1061,7 +1008,6 @@ function parseMemCitation(matchText: string, entriesText: string, idsText: strin
   return { kind: "mem-citation", entries, rolloutIds, raw: raw.raw, truncated: raw.truncated };
 }
 
-const CMD_GROUP_MIN = 2;
 /* Output preview caps (unchanged from the original cmd model): ok output keeps
    the last 12 KB, an error the last 60 KB. The full command line keeps a bound
    too, so a giant heredoc cannot balloon the DOM in the expanded view. */
@@ -1073,11 +1019,6 @@ const COMMAND_MAX = 8_000;
    explicit marker splits — an undelimited body stays entirely stdout, so the
    parser never guesses which lines were errors. */
 const STDERR_MARKER = /^[ \t]*(?:\[stderr\]|-{2,}\s*stderr\s*-{2,}|stderr:)[ \t]*$/im;
-/* Wakeup reason/prompt are redacted and bounded before they reach the card, the
-   same safety funnel every other tool field passes through (issue #161 review).
-   The reason is a one-line summary; the prompt is the longer wake plan. */
-const WAKEUP_REASON_MAX = 300;
-const WAKEUP_PROMPT_MAX = 4_000;
 /* A Codex result-preamble line (custom-tool + interactive-shell wrappers, all
    known variants). Used to strip the contiguous leading metadata block. */
 const PREAMBLE_LINE = /^(?:Chunk ID:|Wall time\b|Original token count:|Output:[ \t]*$|Script completed\b|Script running with (?:cell|session) ID\b|Process running with (?:cell|session) ID\b|Process exited with code\b)/;
@@ -1143,38 +1084,13 @@ function sessionLabel(raw: string): string | undefined {
   return safe || undefined;
 }
 
-/* Grouping bucket key: the verbatim tool name, falling back to the family for
-   engine calls that carry none (Codex shell, plain job-log commands). */
-function toolBucket(event: ToolEvent): string {
-  return event.tool || event.family;
-}
-
-const NO_CHIPS: ArgChip[] = [];
 /** Claude Code's own record that the person stopped the turn. */
 const CLAUDE_INTERRUPTED_RE = /^\s*\[Request interrupted by user(?: for tool use)?\]\s*$/;
 /** A result that says the call was refused or stopped, in either engine. */
 const CALL_CANCELLED_RE = /^\s*(?:<tool_use_error>\s*)?(?:Cancelled:|The user doesn't want to |\[Request interrupted by user|aborted by user|execution interrupted\b)/i;
 
-/* Any tool event folds into a cmd-group (design doc §3.4: a run of ≥2
-   consecutive tool events — Read/Bash/Edit/… alike — reads as one quiet
-   ToolLine header). Diff-bodied edits and orchestration records fold too: the
-   shared ToolLine reveals their diff / nested-call body when the group row is
-   expanded, so nothing is lost by collapsing them into the quiet run. A wakeup
-   is the exception: its countdown/reason card carries live state a folded
-   header would hide, so it always stays a standalone card (issue #161).
-   A Viewer MCP call folds only as a member of a Codex code-mode batch (its id
-   carries the `exec-` marker the wrapper pairs on), and never when it spawns
-   or messages an agent: that row is the link to the conversation. Claude
-   writes no batches, so its Viewer calls stay one row each (seat-panel b2). */
-function foldableTool(item: Item): item is ToolEvent {
-  if (item.kind !== "tool" || item.wakeup || hasImageBlock(item)) return false;
-  return !item.mcp || (item.id.startsWith("exec-") && !mcpCallStandsAlone(item.mcp.toolName));
-}
-
-/** A tool row that shows a picture (#2075). It never folds into a command
-    group: a folded run shows one line, and the picture is the thing the
-    operator came to see. Its neighbours still fold around it. */
-export function hasImageBlock(event: ToolEvent): boolean {
+/** A tool row that shows a picture (#2075). */
+function hasImageBlock(event: ToolEvent): boolean {
   return Boolean(event.outputBlocks?.some((block) => block.type === "image"));
 }
 
@@ -1503,7 +1419,8 @@ function viewedImagePathsOf(input: string): string[] {
  * null for a plain custom tool, which keeps rendering as one generic row.
  */
 function parseOrchestration(input: string, depth = 0): {
-  overlay: Partial<ToolEvent>;
+  /** What the script does, when it does one kind of thing. */
+  family?: ToolFamily;
   body?: Orchestration;
   diff?: DiffModel;
   directInteractive?: { tool: "wait" | "write_stdin"; args: Record<string, unknown> };
@@ -1524,7 +1441,7 @@ function parseOrchestration(input: string, depth = 0): {
     // stay at their known summary; source text is never evaluated.
     const nestedSource = method === "exec" ? decodeJsString(resolveField(argsSrc, input, ["input"]) || positionalLiteral(argsSrc)) : "";
     const children = nestedSource && depth < 8 ? parseOrchestration(nestedSource, depth + 1)?.body?.calls : undefined;
-    calls.push({ id: `${method}#${calls.length}`, tool: method, family: s.family, icon: s.icon, summary: s.summary, ...(children?.length ? { children } : {}) });
+    calls.push({ id: `${method}#${calls.length}`, tool: method, family: s.family, summary: s.summary, ...(children?.length ? { children } : {}) });
     if (method === "exec") callPattern.lastIndex = open + argsSrc.length + 2;
     if (tool === "wait" || tool === "write_stdin") {
       const concreteSession = objFieldIsConcreteScalar(argsSrc, ["session_id", "cell_id"]);
@@ -1536,9 +1453,9 @@ function parseOrchestration(input: string, depth = 0): {
   while ((match = ORCH_HELPER_RE.exec(input)) && calls.length < ORCH_MAX_CALLS) {
     const helper = match[1];
     if (!ORCH_HELPERS.has(helper)) continue;
-    calls.push({ id: `${helper}#${calls.length}`, tool: helper, family: "other", icon: "note", summary: helper });
+    calls.push({ id: `${helper}#${calls.length}`, tool: helper, family: "other", summary: helper });
   }
-  const toolCalls = calls.filter((call) => call.icon !== "note");
+  const toolCalls = calls.filter((call) => !ORCH_HELPERS.has(call.tool));
   if (!toolCalls.length) return null;
   const source = redactSecrets(input).slice(0, COMMAND_MAX);
   const sourceTruncated = input.length > COMMAND_MAX;
@@ -1547,7 +1464,7 @@ function parseOrchestration(input: string, depth = 0): {
      directly. The normalized event inherits session ownership, polling intent,
      result output, and compact follow-up grouping. */
   if (toolCalls.length === 1 && concreteInteractive) {
-    return { overlay: {}, directInteractive: concreteInteractive };
+    return { directInteractive: concreteInteractive };
   }
 
   /* An apply_patch payload embedded in the JS source parses into the same diff
@@ -1558,22 +1475,16 @@ function parseOrchestration(input: string, depth = 0): {
   const patchText = applyPatchBody(input);
   const patchDiff = patchText ? diffFromApplyPatch(patchText) : undefined;
   if (patchDiff && patchDiff.files.length) {
-    const editView = summarizeTool("apply_patch", { input: patchText }, "codex", patchDiff);
     const others = toolCalls.filter((call) => call.family !== "edit");
     if (others.length === 0) {
       /* Pure apply_patch: a clean diff card. The JS source stays reachable
          through the level-2 raw record, never dumped into the body. */
-      return { overlay: { summary: editView.summary, icon: editView.icon, family: "edit", chips: editView.chips }, diff: patchDiff };
+      return { family: "edit", diff: patchDiff };
     }
     /* Mixed record: the diff plus the remaining (non-edit) nested operations. */
     const nested = calls.filter((call) => call.family !== "edit");
     return {
-      overlay: {
-        summary: `${editView.summary} · ${tr("tools.orchestration", { count: others.length })}`.slice(0, 160),
-        icon: "cmd-group",
-        family: "edit",
-        chips: editView.chips,
-      },
+      family: "edit",
       body: { source, sourceTruncated, calls: nested },
       diff: patchDiff,
     };
@@ -1589,21 +1500,12 @@ function parseOrchestration(input: string, depth = 0): {
     if (batch.length >= 2) {
       nested = batch.map((cmd, i) => {
         const s = summarizeTool("Bash", { command: cmd }, "codex");
-        return { id: `exec_command#${i}`, tool: "exec_command", family: s.family, icon: s.icon, summary: s.summary };
+        return { id: `exec_command#${i}`, tool: "exec_command", family: s.family, summary: s.summary };
       });
       ops = nested;
     }
   }
-  const lead = ops[0];
-  /* A lone operation reads as its own card — same summary, icon, and family a
-     first-class shell/read/edit call would get. A multi-op record leads with
-     the first command's head and tags the remaining count. The raw JS source is
-     carried by the orchestration body, so the card never needs an argument chip. */
-  const overlay: Partial<ToolEvent> =
-    ops.length === 1
-      ? { summary: lead.summary, icon: lead.icon, family: lead.family, chips: [] }
-      : { summary: `${lead.summary} · ${tr("tools.orchestration", { count: ops.length })}`.slice(0, 160), icon: "cmd-group", chips: [] };
-  return { overlay, body: { source, sourceTruncated, calls: nested } };
+  return { ...(ops.length === 1 ? { family: ops[0]!.family } : {}), body: { source, sourceTruncated, calls: nested } };
 }
 
 interface StoredEntry {
@@ -1613,7 +1515,6 @@ interface StoredEntry {
   /** Initial source line. A later echo can move `src`; crossing that seam
       requires a fresh window parse to preserve one-shot ordering. */
   bornSrc: number;
-  reasoningBoundary: number;
   /** Absolute index of the source line, for window-slide eviction. */
   src: number;
   item: Item;
@@ -1638,7 +1539,6 @@ interface QuietPoint {
   /** Every scalar the later lines read, so two sessions that report the same
       signature at one line parse every following line identically. */
   sig: string;
-  boundary: number;
 }
 
 /** What a session that parsed an older page hands over at a join point. */
@@ -1647,10 +1547,7 @@ interface HeadState {
   entries: StoredEntry[];
   quiet: QuietPoint[];
   calls: Map<string, CallRec>;
-  wakeupCalls: CallRec[];
   reasoningSeqs: Map<string, number>;
-  tmsgSeqs: Map<string, number>;
-  tmsgKeyBySeq: Map<number, string>;
   agentCalls: Map<string, string>;
   sessionOwners: Map<string, SessionOwner>;
   viewedImagePaths: Map<string, string>;
@@ -1719,7 +1616,7 @@ export function createFeedSession(cfg: FeedSessionConfig): FeedSession {
   const joins = { joined: 0, rebuilt: 0, joinedLines: 0, points: 0 };
   const resets: Record<string, number> = {};
   let reservedIds = false;
-  const session: FeedSession = { feed(lines, start, live) {
+  const session: FeedSession = { feed(lines, start) {
     const end = start + lines.length;
     let reason: string | undefined;
     const began = performance.now();
@@ -1757,12 +1654,12 @@ export function createFeedSession(cfg: FeedSessionConfig): FeedSession {
       history.stats.rawLines += lines.length;
       const began = performance.now();
       for (const line of lines) history.stats.rawBytes += new TextEncoder().encode(line).length;
-      const result = createReducerSession(cfg).feed(lines, start, live);
+      const result = createReducerSession(cfg).feed(lines, start);
       history.stats.decodeMs += performance.now() - began;
       return result;
     };
     if (reservedIds && start < previousStart) joins.rebuilt += 1;
-    try { result = reservedIds ? wholeReserved() : reducer.feed(lines, start, live); }
+    try { result = reservedIds ? wholeReserved() : reducer.feed(lines, start); }
     catch (error) {
       if (countedJoin) { joins.joined -= 1; joins.joinedLines -= previousStart - start; }
       if (!reason && start < previousStart) joins.rebuilt += 1;
@@ -1773,7 +1670,7 @@ export function createFeedSession(cfg: FeedSessionConfig): FeedSession {
       } else {
         resets.invariant = (resets.invariant ?? 0) + 1;
         reducer = createReducerSession(cfg, history, start > 0);
-        result = reducer.feed(lines, start, live);
+        result = reducer.feed(lines, start);
       }
     }
     const copyBegan = performance.now();
@@ -1890,7 +1787,6 @@ function sameCodexTextAtTime(leftTs: unknown, leftText: unknown, rightTs: unknow
  */
 function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | null = null, partial = false): FeedSession {
   const { showSvc, lineFilter } = cfg;
-  const forItems = cfg.items === true;
   const normalize = <T,>(kind: string, input: unknown, compute: () => T): T => history ? history.normalize(kind, input, compute) : compute();
   const readCodexOutput = (input: unknown) => normalize("output", input, () => toolOutput(input));
   const readCodexUser = (input: unknown) => normalize("user", input, () => normalizeCodexUserContent(input));
@@ -1899,8 +1795,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const entries: StoredEntry[] = [];
   const initialFrontier: {
     conversationCwd: string;
-    reasoningBoundary: number;
-    reasoningTurnId: string;
     execWindow: { id: string; remaining: string[]; seen: Set<string> } | null;
     pendingExecIds: string[];
     execPairingOverflow: boolean;
@@ -1916,7 +1810,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     latestTurnTimestamp: number | null;
     unstructuredUsers: CodexUserRefs | null;
   } = {
-    conversationCwd: cfg.cwd ?? "", reasoningBoundary: 0, reasoningTurnId: "",
+    conversationCwd: cfg.cwd ?? "",
     execWindow: null, pendingExecIds: [], execPairingOverflow: false,
     codexAssistantRecord: null, codexCompacted: null,
     turnStartedAt: null, turnHasStart: false, turnStartedSrc: null, turnOpen: false,
@@ -2004,10 +1898,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     return { label: sessionLabel(raw), owner };
   };
   const sessionFromArgs = (args: Record<string, unknown>) => sessionIdentity(args.session_id ?? args.cell_id);
-  /* Outgoing teammate messages awaiting their delivery echo, by tool_use id;
-     the reverse map exists only so window-slide eviction can prune. */
-  const tmsgSeqs = new Map<string, number>();
-  const tmsgKeyBySeq = new Map<number, string>();
   /* Hidden service rows are counted, not stored; per-line counts let the
      total shrink when their source lines slide out of the window. */
   const hiddenSvcBySrc = new Map<number, number>();
@@ -2050,15 +1940,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   let openclawModelBoundaries: number[] = [];
   let plainBlock: { lines: string[]; src: number } | null = null;
   let lastPlainCall: CallRec | null = null;
-  /* Every ScheduleWakeup call, in transcript order. The active wakeup is the
-     newest non-failed one; all earlier valid wakeups are superseded and failed
-     calls stay inactive — recomputed whenever a wakeup is added or a call's
-     result marks it failed (issue #161 §2 + review). */
-  const wakeupCalls: CallRec[] = [];
-  /* Snapshot cache + fold-group identity reuse across re-feeds. */
-  let prevGroups = new Map<number, CmdGroupItem>();
+  /* Snapshot cache across re-feeds. */
   let snapshot: FeedSnapshot | null = null;
-  let snapshotLive: boolean | null = null;
   let projectedRevision = -1;
 
   const entryIndex = (seq: number): number => history ? seq : (entries.length ? seq - entries[0].seq : -1);
@@ -2107,7 +1990,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const push = (item: Item, submissionDedup?: string): number => {
     if (nativeRecordKey && (item.kind === "user" || item.kind === "tmsg")) nativeUserRefs.set(item, nativeRecordKey);
     const seq = nextPushSeq();
-    const entry = { seq, bornSrc: curSrc, src: curSrc, reasoningBoundary: frontier.reasoningBoundary, item,
+    const entry = { seq, bornSrc: curSrc, src: curSrc, item,
       ...(submissionDedup ? { submissionDedup } : {}), ...(recordDeliveryId ? { deliveryId: recordDeliveryId } : {}) };
     if (storedRows) { storedRows.set(String(seq), entry); history!.emitted(); }
     else { entries.push(entry); pushSeq += 1; }
@@ -2343,8 +2226,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       ? { shape, text: normalizedText, ts, src: curSrc, ...(sourceId ? { sourceId } : {}), firstSeq: emitted.firstSeq, lastSeq: emitted.lastSeq, entrySeqs: emitted.entrySeqs }
       : null;
   };
-  /* One redaction/cap funnel for every tool event: the summary and chips are
-     already redacted by summarizeTool, the diff by diff.ts; the full command is
+  /* One redaction/cap funnel for every tool event: the diff is redacted by
+     diff.ts, the words its row reads by the item titles; the full command is
      redacted and bounded here. No call site may build a ToolEvent by hand. */
   const newToolEvent = (opts: {
     ts: unknown;
@@ -2355,56 +2238,42 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     command?: string;
     diff?: DiffModel;
     lang?: string | null;
-    summary?: string;
-    wakeup?: WakeupEventInfo;
     mcp?: ViewerMcpCall;
   }): ToolEvent => {
     const args = opts.args ?? {};
-    const family = familyOf(opts.tool);
-    const diff = opts.diff ?? (family === "edit" || family === "write" ? normalize("edit", [opts.tool, args], () => normalizeEdit(opts.tool, args)) : undefined);
-    /* Conversation items are titled from `facts`, so no line is composed here. */
-    const s = forItems ? { family: opts.tool === "write_stdin" || opts.tool === "wait" ? "shell" as const : family, icon: "tool" as const, summary: "", chips: NO_CHIPS }
-      : normalize("tool-summary", [opts.tool, args, opts.engine, diff], () => summarizeTool(opts.tool, args, opts.engine, diff));
+    const kind = familyOf(opts.tool);
+    const diff = opts.diff ?? (kind === "edit" || kind === "write" ? normalize("edit", [opts.tool, args], () => normalizeEdit(opts.tool, args)) : undefined);
+    const family = opts.tool === "write_stdin" || opts.tool === "wait" ? "shell" : kind;
     const body: ToolBody | undefined = diff && diff.files.length ? { type: "diff", files: diff.files, filesTruncated: diff.filesTruncated } : undefined;
     const command = opts.command !== undefined ? normalize("command", opts.command, () => redactSecrets(opts.command!).slice(0, COMMAND_MAX)) : undefined;
-    const summary = opts.summary !== undefined && !forItems ? redactSecrets(opts.summary).replace(/\s+/g, " ").trim().slice(0, 160) : s.summary;
     /* A bare poll carries no keystrokes: every `wait`, and a `write_stdin` whose
        `chars` payload is the deliberately empty string (issue #497 / #141). */
     const poll = opts.tool === "wait" || (opts.tool === "write_stdin" && !(typeof args.chars === "string" && args.chars.length > 0));
-    const session = s.family === "shell" ? sessionFromArgs(args) : undefined;
+    const session = family === "shell" ? sessionFromArgs(args) : undefined;
     const event: ToolEvent = {
       kind: "tool",
       id: opts.id,
       ts: opts.ts,
       srcCall: curSrc,
-      family: s.family,
+      family,
       tool: opts.tool,
-      icon: s.icon,
-      summary,
-      chips: s.chips,
       body,
       lang: opts.lang,
       command,
       status: "run",
-      statusLabel: tr("render.executing"),
       outputPreview: "",
       outputTruncated: false,
-      ...(s.family === "shell" ? (() => {
+      ...(family === "shell" ? (() => {
         const cwd = cwdOf(args, command);
         return { ...(cwd && cwd !== frontier.conversationCwd ? { cwd } : {}), ...(session?.label !== undefined ? { session: session.label } : {}) };
       })() : {}),
       ...(poll ? { poll: true } : {}),
-      /* An edit/write card opens its structured diff inline by default — a
-         compact preview of the first lines, with a toggle for the rest — so the
-         change is visible without a click (issue #90). */
-      open: Boolean(body),
-      ...(opts.wakeup ? { wakeup: opts.wakeup } : {}),
       ...(opts.mcp ? { mcp: {
         ...opts.mcp,
         args: boundedMcpRecord(opts.mcp.args),
         result: opts.mcp.result ? boundedMcpRecord(opts.mcp.result) : null,
       } } : {}),
-      ...(forItems ? { facts: (cfg.fmt === "codex" ? codexCall : claudeCall)(opts.tool, args, diff) } : {}),
+      facts: (cfg.fmt === "codex" ? codexCall : claudeCall)(opts.tool, args, diff),
     };
     return retainSessionOwner(event, session?.owner);
   };
@@ -2412,56 +2281,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const seq = push(event);
     const rec: CallRec = { event, seq };
     calls.set(event.id, rec);
-    return rec;
-  };
-  /* Rewrites a wakeup event copy-on-write (same one-row-changes-identity pattern
-     as attach): used to update supersede/fail flags and to fill a fire time once
-     the tool_result arrives. */
-  const patchWakeupEvent = (callRec: CallRec, wakeup: WakeupEventInfo) => {
-    const event: ToolEvent = { ...callRec.event, wakeup };
-    callRec.event = event;
-    const idx = entryIndex(callRec.seq);
-    if (hasEntry(idx) && entryAt(idx).item.kind === "tool") {
-      /* Supersession is derived from the whole wakeup set, and a joined older
-         page recomputes it, so this write does not retire any join point. */
-      entries[idx] = { ...entryAt(idx), item: event };
-      snapshot = null;
-    }
-  };
-  /* The active wakeup is the newest one whose call did not fail; every earlier
-     valid wakeup is superseded, and a failed call is neither active nor a
-     supersessor. Recomputed whenever the set changes (a new call, or a result
-     that marks a call failed). */
-  const recomputeWakeupStates = () => {
-    let activeSeq: number | null = null;
-    for (let i = wakeupCalls.length - 1; i >= 0; i -= 1) {
-      const w = wakeupCalls[i].event.wakeup;
-      if (w && !w.failed) { activeSeq = wakeupCalls[i].seq; break; }
-    }
-    for (const callRec of wakeupCalls) {
-      const w = callRec.event.wakeup;
-      if (!w) continue;
-      const superseded = !w.failed && callRec.seq !== activeSeq;
-      if (w.superseded !== superseded) patchWakeupEvent(callRec, { ...w, superseded });
-    }
-  };
-  /* Redacts and bounds a wakeup's reason/prompt at the card boundary, the same
-     funnel every other tool field passes through (issue #161 review). */
-  const safeWakeup = (info: WakeupInfo): WakeupInfo => ({
-    ...info,
-    reason: redactSecrets(info.reason).slice(0, WAKEUP_REASON_MAX),
-    "prompt": redactSecrets(info.prompt).slice(0, WAKEUP_PROMPT_MAX),
-  });
-  /* A ScheduleWakeup call → a wakeup event, provisionally active until its
-     result attaches. Supersession is recomputed across all wakeups so a later
-     failed call cannot bump a still-valid earlier one. */
-  const addWakeup = (ts: unknown, id: string, input: Record<string, unknown>): CallRec => {
-    const tsMs = typeof ts === "string" || typeof ts === "number" ? Date.parse(String(ts)) : NaN;
-    const info = safeWakeup(parseScheduleWakeup(input, Number.isFinite(tsMs) ? tsMs : null));
-    const event = newToolEvent({ ts, id, tool: "ScheduleWakeup", args: input, engine: "claude", wakeup: { ...info, superseded: false, failed: false } });
-    const rec = registerCall(event);
-    wakeupCalls.push(rec);
-    recomputeWakeupStates();
     return rec;
   };
   /* A shell command from any engine. `callId` is absent for plain job logs, so
@@ -2505,7 +2324,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const base = newToolEvent({ ts, id, tool: direct?.tool ?? name, args: direct?.args ?? { input }, engine: "codex", diff: orch?.diff });
     const viewedPaths = normalize("viewed-paths", input, () => viewedImagePathsOf(input.slice(0, EXEC_PAIR_SOURCE_MAX)));
     const event = orch
-      ? retainSessionOwner({ ...base, ...orch.overlay, ...(orch.body ? { orchestration: orch.body } : {}), ...(viewedPaths.length ? { viewedPaths } : {}) }, sessionOwnership.get(base))
+      ? retainSessionOwner({ ...base, ...(orch.family ? { family: orch.family } : {}), ...(orch.body ? { orchestration: orch.body } : {}), ...(viewedPaths.length ? { viewedPaths } : {}) }, sessionOwnership.get(base))
       : base;
     registerCall(event);
     return event;
@@ -2536,10 +2355,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const body = normalize("clean-output", output, () => cleanOutputText(output, true));
     const isErr = errFlag === true || (code !== undefined && code !== "0");
     const prev = callRec.event;
-    const cancelled = forItems && isErr && CALL_CANCELLED_RE.test(body);
-    /* An empty codex wait/stdin chunk collapses to "waiting Ns" rather than an
-       "ok" with a signal-free block (issue #141 §4). */
-    const idleWait = !body && (prev.tool === "wait" || prev.tool === "write_stdin") && wallSeconds !== undefined;
+    const cancelled = isErr && CALL_CANCELLED_RE.test(body);
     /* Split an explicitly delimited stderr tail off the stdout head so the two
        streams get their own disclosures (issue #475). No marker → all stdout. */
     let stdoutBody = body;
@@ -2601,35 +2417,13 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       : durationMs !== undefined && startMs !== null
         ? new Date(startMs + durationMs).toISOString()
         : prev.endTs;
-    /* A wakeup's result carries the RESOLVED schedule (issue #161): on success
-       refine the fire time from it (it overrides the requested delay); on error
-       the call is rejected — mark it failed so it never counts down and never
-       keeps the previous valid wakeup superseded (issue #161 review). */
-    let wakeup = prev.wakeup;
     const mcpResult = normalize("mcp-result", body, () => jsonRecord(body));
     const mcp = prev.mcp
       ? { ...prev.mcp, result: mcpResult ? boundedMcpRecord(mcpResult) : prev.mcp.result }
       : undefined;
-    if (wakeup) {
-      if (isErr) {
-        wakeup = { ...wakeup, failed: true };
-      } else if (body) {
-        const tsMs = typeof prev.ts === "string" || typeof prev.ts === "number" ? Date.parse(String(prev.ts)) : NaN;
-        const refined = safeWakeup(refineWakeupFromResult(wakeup, Number.isFinite(tsMs) ? tsMs : null, body));
-        wakeup = { ...refined, superseded: wakeup.superseded, failed: false };
-      }
-    }
     const event = retainSessionOwner({
       ...prev,
       status: isErr ? "err" : "ok",
-      statusLabel: isErr
-        ? (code && code !== "0" ? "exit " + code : tr("render.error"))
-        : idleWait
-          ? tr("tools.waitingSeconds", { n: Math.round(Number(wallSeconds)) })
-          : "ok",
-      /* A picture is drawn on the line itself, outside the body (#2075), so a
-         result that carried one no longer opens the body to show it. */
-      open: prev.open || isErr,
       srcResult: curSrc,
       outputPreview,
       outputTruncated,
@@ -2640,7 +2434,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       ...(stderr !== undefined ? { stderr } : {}),
       ...(stderrTruncated !== undefined ? { stderrTruncated } : {}),
       ...(session !== undefined ? { session } : {}),
-      ...(wakeup ? { wakeup } : {}),
       ...(mcp ? { mcp } : {}),
       ...(cancelled ? { cancelled: true as const } : {}),
     }, sessionOwner);
@@ -2653,9 +2446,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         snapshot = null;
       }
     }
-    /* A wakeup that just failed no longer supersedes the prior valid one — its
-       result changed the active/superseded assignment across the set. */
-    if (wakeup && wakeup.failed) recomputeWakeupStates();
     /* An operation the open exec window claimed is sized but shows no estimate
        of its own: the outer exec either stays visible and carries the number,
        or is represented by these rows and splits its value over them (§3.4). */
@@ -2714,7 +2504,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       const event = newToolEvent({ ts, id: `exec-${callId}-unfinished-${index}`, tool: call.method, args: call.args, engine: "codex",
         mcp: { ...identity, args: call.args, result: null } });
       /* No end time: the call never finished, so it shows no duration. */
-      registerCall({ ...event, status: "err", statusLabel: tr("render.error"),
+      registerCall({ ...event, status: "err",
         outputPreview: index === 0 && reason ? reason : tr("mcp.call.notReached") });
       return event.id;
     });
@@ -2738,21 +2528,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         }
       }
       setExecWindow(null);
-    }
-    const tseq = tmsgSeqs.get(callId);
-    if (tseq !== undefined) {
-      /* The routing echo repeats the whole message body; keep only the delivery state. */
-      const idx = entryIndex(tseq);
-      if (hasEntry(idx)) {
-        const old = entryAt(idx).item;
-        if (old.kind === "tmsg") {
-          const delivery: "ok" | "err" = err || /"success"\s*:\s*false/.test(output) ? "err" : "ok";
-          const msgId = output.match(/"msg_id"\s*:\s*"([^"]+)"/)?.[1];
-          setEntry(idx, { ...entryAt(idx), item: { ...old, delivery, msgId } });
-          snapshot = null;
-        }
-      }
-      return;
     }
     const viewed = viewedImagePaths.get(callId);
     const pictured = !viewed || err || blocks?.some((block) => block.type === "image")
@@ -2792,14 +2567,13 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
   };
   const addNote = (text: string, event?: NoteEvent, ts?: unknown) => {
-    push({ kind: "note", text, ...(forItems ? { ...(event ? { event } : {}), ts } : {}) });
+    push({ kind: "note", text, ...(event ? { event } : {}), ts });
   };
   const addTurnError = (ts: unknown, failure: Omit<Extract<Item, { kind: "turn-error" }>, "kind" | "ts">) => {
     push({ kind: "turn-error", ts, ...failure });
   };
   const addThink = (text: string, sourceId?: string, ts?: unknown) => {
     const normalized = text.trim();
-    const at = forItems ? { ts } : {};
     if (sourceId) {
       const seq = reasoningSeqs.get(sourceId);
       const idx = seq === undefined ? -1 : entryIndex(seq);
@@ -2816,12 +2590,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         }
         return true;
       }
-      reasoningSeqs.set(sourceId, push({ kind: "think", text: normalized, sourceId, ...at,
+      reasoningSeqs.set(sourceId, push({ kind: "think", text: normalized, sourceId, ts,
         availability: normalized ? "available" : "unavailable" }));
       return true;
     }
     if (!normalized) return false;
-    push({ kind: "think", text: normalized, ...at });
+    push({ kind: "think", text: normalized, ts });
     return true;
   };
   const addRecord = (ts: unknown, recordType: string, value: unknown) => {
@@ -2845,7 +2619,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const codexThreadItemKind = (value: unknown): string => textPart(value).replace(/[_-]/g, "").toLowerCase();
   const codexThreadToolStatus = (item: Record<string, unknown>, lifecycle: string): ToolStatus => {
     const status = codexThreadItemKind(item.status);
-    if (["failed", "declined", "interrupted", "error", "errored"].includes(status) || (forItems && ["cancelled", "canceled"].includes(status))
+    if (["failed", "declined", "interrupted", "error", "errored", "cancelled", "canceled"].includes(status)
       || item.error !== undefined && item.error !== null
       || item.failure !== undefined && item.failure !== null
       || item.success === false
@@ -2858,12 +2632,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   };
   /** A declined or stopped operation, which the status alone calls a failure. */
   const codexCancelled = (item: Record<string, unknown>): { cancelled?: true } =>
-    forItems && ["declined", "interrupted", "cancelled", "canceled"].includes(codexThreadItemKind(item.status)) ? { cancelled: true } : {};
-  const codexThreadStatusLabel = (status: ToolStatus): string => {
-    if (status === "ok") return "ok";
-    if (status === "err") return tr("render.error");
-    return tr("render.executing");
-  };
+    ["declined", "interrupted", "cancelled", "canceled"].includes(codexThreadItemKind(item.status)) ? { cancelled: true } : {};
   const upsertCodexThreadTool = (event: ToolEvent): void => {
     const existing = calls.get(event.id);
     if (!existing) return void registerCall(event);
@@ -2887,10 +2656,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       try { const parsed = JSON.parse(value); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed; } catch { /* freeform input */ }
     }
     return { input: typeof value === "string" ? value : JSON.stringify(value) };
-  };
-  const codexThreadPreview = (value: unknown): string => {
-    if (value === undefined || value === null) return "";
-    return transcriptRecordBody(value).body.replace(/\s+/g, " ").trim().slice(0, 120);
   };
   type CodexThreadTiming = { ts: unknown; endTs?: unknown; durationMs?: number };
   const codexThreadTimestamp = (value: unknown): string | undefined => {
@@ -2945,7 +2710,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     lifecycle: string;
     tool: string;
     args?: Record<string, unknown>;
-    summary?: string;
     output?: unknown;
     blocks?: ToolOutputBlock[];
     mcp?: ViewerMcpCall | null;
@@ -2958,10 +2722,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       tool: opts.tool,
       args: opts.args,
       engine: "codex",
-      ...(opts.summary ? { summary: opts.summary } : {}),
       ...(opts.mcp ? { mcp: opts.mcp } : {}),
     });
-    upsertCodexThreadTool({ ...base, status, statusLabel: codexThreadStatusLabel(status) });
+    upsertCodexThreadTool({ ...base, status });
     if (status !== "run") {
       const threadOutput = readCodexOutput(opts.output);
       attach(calls.get(id), threadOutput.text, status === "err", undefined, opts.timing.endTs ?? opts.timing.ts, opts.blocks,
@@ -2973,7 +2736,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     upsertCodexThreadTool({
       ...current,
       status,
-      statusLabel: codexThreadStatusLabel(status),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(opts.timing.endTs !== undefined ? { endTs: opts.timing.endTs } : {}),
       ...codexCancelled(opts.item),
@@ -2998,7 +2760,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const toolKind = ["functioncalloutput", "commandexecution", "filechange", "mcptoolcall", "dynamictoolcall", "collabagenttoolcall", "websearch", "imageview", "imagegeneration", "extension"].includes(kind);
     // Use the renderer's tool families for every lifecycle/envelope form.
     // A completion can update an earlier slot without appending a tool row.
-    if (toolKind) frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
     if (lifecycle === "itemdelta" || (lifecycle === "itemstarted" && !toolKind)) {
       addSvc(`${textPart(item.type) || "item"} ${lifecycle}`);
       return true;
@@ -3018,8 +2779,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       return true;
     }
     if (kind === "functioncalloutput") {
-      const name = [textPart(item.namespace), textPart(item.name)].filter(Boolean).join(" · ") || "function output";
-      emitCodexThreadTool({ item, timing, lifecycle, tool: textPart(item.name) || "functionCallOutput", summary: name, output: item.output });
+      emitCodexThreadTool({ item, timing, lifecycle, tool: textPart(item.name) || "functionCallOutput", output: item.output });
       return true;
     }
     if (kind === "plan") {
@@ -3061,57 +2821,45 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       const results = arr(item.results).slice(0, 40).map(result => [textPart(result.title), textPart(result.url), textPart(result.snippet)].filter(Boolean).join("\n")).filter(Boolean).join("\n\n");
       emitCodexThreadTool({ item, timing, lifecycle, tool,
         args: web ? { query, url: query } : { action, query },
-        summary: web ? undefined : [tool, action, query].filter(Boolean).join(" · "),
         output: results || toolOutputText(item.results),
       });
       return true;
     }
     if (kind === "dynamictoolcall") {
       const tool = textPart(item.tool) || "dynamicToolCall";
-      const namespace = textPart(item.namespace);
       const args = codexThreadArgs(item.arguments);
-      const preview = codexThreadPreview(item.arguments);
       emitCodexThreadTool({
         item,
         timing,
         lifecycle,
         tool,
         args,
-        summary: [namespace, tool, preview].filter(Boolean).join(" · "),
-        output: item.contentItems ?? (forItems ? item.content_items : undefined),
+        output: item.contentItems ?? item.content_items,
       });
       return true;
     }
     if (kind === "collabagenttoolcall") {
       const tool = textPart(item.tool) || "spawn_agent";
-      const args = { prompt: taskText(item.prompt), target: item.receiverThreadIds ?? item.receiver_thread_ids, model: item.model, ...(forItems ? { action: tool } : {}) };
+      const args = { prompt: taskText(item.prompt), target: item.receiverThreadIds ?? item.receiver_thread_ids, model: item.model, action: tool };
       emitCodexThreadTool({ item, timing, lifecycle, tool: "spawn_agent", args,
-        summary: [tool, taskText(item.prompt), textPart(item.status)].filter(Boolean).join(" · "),
         output: { status: item.status, agents: item.agentsStates ?? item.agents_states } });
       return true;
     }
     if (kind === "subagentactivity") {
-      const thread = textPart(item.agent_thread_id) || (forItems ? textPart(item.agentThreadId) : "");
-      const agent = textPart(item.agent_path) || (forItems ? textPart(item.agentPath) : "") || thread;
+      const thread = textPart(item.agent_thread_id) || textPart(item.agentThreadId);
+      const agent = textPart(item.agent_path) || textPart(item.agentPath) || thread;
       const activity = textPart(item.kind);
-      const label = activity === "completed" ? feedCopy("completed", "завершено")
-        : activity === "started" ? feedCopy("started", "запущено")
-        : activity === "interacted" ? feedCopy("task sent", "завдання надіслано")
-        : activity === "failed" ? feedCopy("failed", "помилка") : activity;
       const paired = calls.get(id) ?? calls.get(agentCalls.get(agent) ?? "");
       if (paired && paired.event.family === "spawn") {
         agentCalls.set(agent, paired.event.id);
-        const baseSummary = paired.event.summary.replace(/ · (completed|завершено|started|запущено|task sent|завдання надіслано|failed|помилка)$/, "");
         upsertCodexThreadTool({ ...paired.event,
-          summary: redactSecrets(`${baseSummary} · ${label}`).slice(0, 240),
-          chips: [{ value: redactSecrets(agent).slice(0, 120) }],
-          ...(forItems && thread ? { agentId: thread } : {}),
-          ...(["completed", "failed"].includes(activity) ? { status: activity === "failed" ? "err" as const : "ok" as const, statusLabel: label, endTs: timing.endTs ?? timing.ts } : {}),
+          ...(thread ? { agentId: thread } : {}),
+          ...(["completed", "failed"].includes(activity) ? { status: activity === "failed" ? "err" as const : "ok" as const, endTs: timing.endTs ?? timing.ts } : {}),
         });
       } else if (agent) {
-        emitCodexThreadTool({ item, timing, lifecycle, tool: "subagent_activity", args: { agent_path: agent, ...(forItems ? { activity } : {}) },
-          summary: `${feedCopy("Agent", "Агент")} · ${agent} · ${label}`, output: "" });
-        const heard = forItems && thread ? calls.get(id)?.event : undefined;
+        emitCodexThreadTool({ item, timing, lifecycle, tool: "subagent_activity", args: { agent_path: agent, activity },
+          output: "" });
+        const heard = thread ? calls.get(id)?.event : undefined;
         if (heard) upsertCodexThreadTool({ ...heard, agentId: thread });
         agentCalls.set(agent, id);
       }
@@ -3126,14 +2874,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
          the file through the artifact route instead of printing its path. */
       const path = textPart(item.path);
       const picture = rasterImagePath(path);
-      emitCodexThreadTool({ item, timing, lifecycle, tool: "imageView", args: { path }, summary: ["imageView", path].filter(Boolean).join(" · "),
+      emitCodexThreadTool({ item, timing, lifecycle, tool: "imageView", args: { path },
         output: picture ? `[${tr("render.imageOutput")}]` : path, ...(picture ? { blocks: [{ type: "image", path: picture }] } : {}) });
       return true;
     }
     if (kind === "sleep") {
-      const durationMs = num(item.durationMs);
-      if (forItems) emitCodexThreadTool({ item, timing, lifecycle, tool: "sleep" });
-      else addNote(durationMs === undefined ? "Sleep" : `Sleep · ${durationMs} ms`);
+      emitCodexThreadTool({ item, timing, lifecycle, tool: "sleep" });
       return true;
     }
     if (kind === "imagegeneration") {
@@ -3154,16 +2900,13 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         lifecycle,
         tool: "imageGeneration",
         args: preview ? { prompt: preview } : {},
-        summary: preview ? `imageGeneration · ${preview}` : "imageGeneration",
         output,
         ...(picture ? { blocks: [...(text ? [{ type: "text" as const, text }] : []), { type: "image" as const, path: picture }] } : {}),
       });
       return true;
     }
     if (kind === "enteredreviewmode" || kind === "exitedreviewmode") {
-      const label = kind === "enteredreviewmode" ? "Entered review mode" : "Exited review mode";
-      if (forItems) addNote(textPart(item.review), kind === "enteredreviewmode" ? "review-started" : "review-ended", timing.ts);
-      else addNote([label, textPart(item.review)].filter(Boolean).join(" · "));
+      addNote(textPart(item.review), kind === "enteredreviewmode" ? "review-started" : "review-ended", timing.ts);
       return true;
     }
     if (kind === "contextcompaction") {
@@ -3183,7 +2926,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         command,
       });
       const status = codexThreadToolStatus(item, lifecycle);
-      upsertCodexThreadTool({ ...base, status, statusLabel: codexThreadStatusLabel(status) });
+      upsertCodexThreadTool({ ...base, status });
       if (status !== "run") {
         const commandOutput = codexCommandOutput(item);
         attach(calls.get(id), commandOutput, status === "err", undefined, timing.endTs ?? timing.ts, undefined, { chars: commandOutput.length, rasters: 0 });
@@ -3195,7 +2938,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         upsertCodexThreadTool({
           ...current,
           status,
-          statusLabel: codexThreadStatusLabel(status),
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(timing.endTs !== undefined ? { endTs: timing.endTs } : {}),
@@ -3214,21 +2956,20 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       diff: diffFromCodexFileChange(item.changes),
     });
     const status = codexThreadToolStatus(item, lifecycle);
-    const durationMs = forItems ? codexThreadDurationMs(item, timing) : undefined;
+    const durationMs = codexThreadDurationMs(item, timing);
     upsertCodexThreadTool({
       ...base,
       status,
-      statusLabel: codexThreadStatusLabel(status),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...codexCancelled(item),
-      ...(forItems && status === "err" ? { outputPreview: redactSecrets(codexCommandOutput(item)).slice(-OUTPUT_ERR_MAX) } : {}),
+      ...(status === "err" ? { outputPreview: redactSecrets(codexCommandOutput(item)).slice(-OUTPUT_ERR_MAX) } : {}),
     });
     return true;
   };
   /* Inbound teammate traffic arrives as user text wrapped in <teammate-message>;
      idle_notification JSON bodies collapse to a thin service-style row. */
   const addUserText = (ts: unknown, text: string, isHarness = false, deliveredMessage?: { engineMessageId: string | null; ts: unknown; partIndex?: number }) => {
-    if (forItems && CLAUDE_INTERRUPTED_RE.test(text)) return addNote("", "interrupted", ts);
+    if (CLAUDE_INTERRUPTED_RE.test(text)) return addNote("", "interrupted", ts);
     if (isHarness) return void addSysMsg(text, tr("render.system"), deliveredMessage);
     const rest = text.replace(TMSG_RE, (_whole, _tag: string, attrs: string, body: string) => {
       const peer = tmsgAttr(attrs, "teammate_id") || tmsgAttr(attrs, "from") || tr("render.teammate");
@@ -3251,7 +2992,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
          render the content as a review card. The strict start anchor keeps task
          briefs that merely mention APPROVE/REQUEST_CHANGES as plain text. */
       const review = VERDICT_LINE_RE.test(cleaned) ? parseReview(cleaned, ts) : null;
-      push({ kind: "tmsg", ts, dir: "in", peer, summary, text: review ? "" : cleaned });
+      push({ kind: "tmsg", ts, peer, summary, text: review ? "" : cleaned });
       if (review) push(review);
       for (const cite of cites) push(cite);
       return "";
@@ -3276,7 +3017,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const internalRelayItem = (ts: unknown, text: string, origin: MessageOrigin): Tmsg => ({
     kind: "tmsg",
     ts,
-    dir: "in",
     peer: origin.role ?? tr("render.agentPeer"),
     summary: "",
     text,
@@ -3479,24 +3219,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       frontier.execPairingOverflow = false;
     }
     if (["function_call", "custom_tool_call"].includes(textPart(p.type))) setExecWindow(null);
-    // Hidden lifecycle records must still separate adjacent reasoning runs.
-    const turnId = textPart(p.turn_id) || textPart(p.turnId);
-    if (turnId && frontier.reasoningTurnId && turnId !== frontier.reasoningTurnId) frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
-    if (turnId) frontier.reasoningTurnId = turnId;
-    const boundaryType = codexThreadItemKind(p.type);
-    if (obj.type === "turn_context" || obj.type === "compacted") frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
-    const semanticKind = codexThreadItemKind(rec(p.item).type) || boundaryType;
-    // Messages and legacy Responses tools can reconcile into earlier rows.
-    // Thread-item tool boundaries are handled by renderCodexThreadItem itself.
-    if (["message", "usermessage", "agentmessage", "functioncall", "functioncalloutput", "customtoolcall",
-      "customtoolcalloutput"].includes(semanticKind)) frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
-    // These event records describe tool activity even when their display is
-    // service-only. Bookkeeping such as token_count does not split a run.
-    if (obj.type === "event_msg" && ["mcptoolcallbegin", "mcptoolcallend", "websearchend", "patchapplyend",
-      "commandexecutionoutputdelta", "filechangeoutputdelta", "filechangepatchupdated"].includes(boundaryType)) frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
-    if (["taskstarted", "taskcomplete", "turnstarted", "turncompleted", "turnaborted", "contextcompacted"].includes(boundaryType)) {
-      frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
-    }
     if (obj.type === "event_msg") {
       if (p.type === "user_message" && p.message) {
         ledger.contaminate();
@@ -3529,8 +3251,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
            record that closed it is the only evidence in the transcript. */
         const failure = codexTurnFailure(p);
         if (failure) return addTurnError(ts, failure);
-        if (forItems) return addSvc("task_complete");
-        return addNote(tr("render.taskComplete") + (ts ? " · " + hhmm(ts) : ""));
+        return addSvc("task_complete");
       }
       if (p.type === "context_compacted") {
         ledger.contaminate();
@@ -3567,11 +3288,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         const prompt = num(last.input_tokens);
         if (prompt !== undefined) ledger.codexUsage(prompt, num(last.output_tokens) ?? 0, num(rec(rec(p.info).total_token_usage).total_tokens));
       }
-      if (forItems) {
-        if (p.type === "turn_aborted") return addNote("", "interrupted", ts);
-        if (p.type === "agent_reasoning" || p.type === "agent_reasoning_raw_content") return void addThink(textPart(p.text), undefined, ts);
-        if (isCodexBookkeeping(textPart(p.type))) return addSvc(textPart(p.type));
-      }
+      if (p.type === "turn_aborted") return addNote("", "interrupted", ts);
+      if (p.type === "agent_reasoning" || p.type === "agent_reasoning_raw_content") return void addThink(textPart(p.text), undefined, ts);
+      if (isCodexBookkeeping(textPart(p.type))) return addSvc(textPart(p.type));
       if (p.type === "view_image_tool_call") {
         addViewedImagePath(textPart(p.call_id), textPart(p.path));
         return addSvc("view_image_tool_call");
@@ -3683,7 +3402,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         ledger.member(textPart(p.call_id) || textPart(p.id) || "hidden-" + curSrc, p.type === "web_search_call");
       }
       /* Calls the engine ran itself: the record is the call and its outcome. */
-      if (forItems && (p.type === "local_shell_call" || p.type === "web_search_call" || p.type === "image_generation_call")) {
+      if (p.type === "local_shell_call" || p.type === "web_search_call" || p.type === "image_generation_call") {
         const action = rec(p.action);
         const id = textPart(p.call_id) || textPart(p.id) || "plain-" + nextPushSeq() + "-" + String(ts ?? "");
         const tool = p.type === "local_shell_call" ? "local_shell" : p.type === "image_generation_call" ? "imageGeneration"
@@ -3693,24 +3412,21 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           : tool === "imageGeneration" ? { prompt: p.revised_prompt } : { query: action.query ?? action.pattern, url: action.url };
         const event = newToolEvent({ ts, id, tool, args, engine: "codex", ...(tool === "local_shell" ? { command: textPart(args.cmd) } : {}) });
         const settled = p.type !== "local_shell_call" || p.status === "completed";
-        return void registerCall(settled ? { ...event, status: p.status === "failed" ? "err" : "ok", statusLabel: "ok" } : event);
+        return void registerCall(settled ? { ...event, status: p.status === "failed" ? "err" : "ok" } : event);
       }
-      if (forItems && isCodexBookkeeping(textPart(p.type))) return addSvc(textPart(p.type));
+      if (isCodexBookkeeping(textPart(p.type))) return addSvc(textPart(p.type));
       return addRecord(ts, textPart(p.type) || "item", p);
     }
     finalizePendingCodexUsers();
     if (obj.type === "session_meta") {
-      if (forItems) return addSvc("session_meta");
-      return addNote([tr("render.codexSessionCreated"), textPart(p.model), textPart(p.cwd)].filter(Boolean).join(" · "));
+      return addSvc("session_meta");
     }
     if (obj.type === "compacted") {
       ledger.contaminate();
       frontier.codexCompacted = { src: curSrc };
       return addCompact(ts);
     }
-    // Retain the diagnostic payload when shown; count hidden usage as service bookkeeping.
-    if (obj.type === "token_usage_record" && !showSvc) return addSvc(textPart(obj.type));
-    if (forItems && isCodexBookkeeping(textPart(obj.type))) return addSvc(textPart(obj.type));
+    if (isCodexBookkeeping(textPart(obj.type))) return addSvc(textPart(obj.type));
     if (obj.type === "turn_context" || obj.type === "world_state" || obj.type === "inter_agent_communication_metadata") {
       return addSvc(textPart(obj.type));
     }
@@ -3787,7 +3503,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       };
       if (typeof content === "string") asDelivery(() => addUserText(ts, content, isHarness, deliveredMessage));
       else {
-        const startedAgent = forItems ? textPart(rec(obj.toolUseResult).agentId) : "";
+        const startedAgent = textPart(rec(obj.toolUseResult).agentId);
         for (const part of arr(content)) {
           if (part.type === "text") asDelivery(() => addUserText(ts, textPart(part.text), isHarness, deliveredMessage));
           else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap, ownPictures));
@@ -3810,7 +3526,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
               output.rasters ?? pictures);
             if (startedAgent) nameStartedAgent(textPart(part.tool_use_id), startedAgent);
             if (pictures) imageResultId = textPart(part.tool_use_id) || null;
-          } else if (forItems) addRecord(ts, textPart(part.type), part);
+          } else addRecord(ts, textPart(part.type), part);
         }
       }
       return;
@@ -3827,7 +3543,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         ledger.claudeResponse(textPart(message.id) || textPart(obj.requestId) || null,
           measured ? (input ?? 0) + (read ?? 0) + (created ?? 0) : null, num(usage.output_tokens) ?? 0);
       }
-      if (forItems && obj.isApiErrorMessage === true) {
+      if (obj.isApiErrorMessage === true) {
         const text = arr(message.content).map((part) => textPart(part.text)).filter(Boolean).join("\n").trim();
         const code = turnErrorCodeKey(textPart(obj.error));
         return addTurnError(ts, { reason: AUTH_TURN_ERROR_CODES.has(code) ? "auth" : "other", code: code || null, withheld: false,
@@ -3838,42 +3554,13 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         if (part.type === "text" && textPart(part.text).trim()) {
           addProse(ts, textPart(part.text), textPart(obj.id) || textPart(obj.uuid) || textPart(message.id) || undefined);
         }
-        else if (forItems && part.type === "thinking") {
+        else if (part.type === "thinking") {
           if (!addThink(textPart(part.thinking), undefined, ts)) addSvc("thinking");
-        } else if (part.type === "thinking" && textPart(part.thinking).trim()) {
-          push({ kind: "think", text: textPart(part.thinking).replace(/\s+/g, " ").trim() });
-        } else if (part.type === "tool_use" && textPart(part.name) === "SendMessage" && !forItems) {
-          const input = rec(part.input);
-          const message = input.message;
-          if (typeof message === "string") {
-            const { cleaned, cites } = splitCitations(message);
-            const review = VERDICT_LINE_RE.test(cleaned) ? parseReview(cleaned, ts) : null;
-            const item: Tmsg = {
-              kind: "tmsg",
-              ts,
-              dir: "out",
-              peer: String(input.to ?? ""),
-              summary: String(input.summary ?? ""),
-              text: review ? "" : cleaned,
-            };
-            const seq = push(item);
-            if (review) push(review);
-            for (const cite of cites) push(cite);
-            const key = textPart(part.id);
-            if (key) {
-              tmsgSeqs.set(key, seq);
-              tmsgKeyBySeq.set(seq, key);
-            }
-          } else {
-            addSvc(`SendMessage → ${String(input.to ?? "")} · ${textPart(rec(message).type) || tr("render.protocol")}`);
-          }
-        } else if (part.type === "tool_use" || (forItems && part.type === "server_tool_use")) {
+        } else if (part.type === "tool_use" || part.type === "server_tool_use") {
           const name = textPart(part.name) || "tool";
           const input = rec(part.input);
           const id = textPart(part.id) || "plain-" + nextPushSeq() + "-" + String(ts ?? "");
-          if (name === "ScheduleWakeup") {
-            addWakeup(ts, id, input);
-          } else if (isToolSchemaLoader(name)) {
+          if (isToolSchemaLoader(name)) {
             schemaLoaderCalls.add(id);
           } else {
             const command = familyOf(name) === "shell" ? textPart(input.command) : undefined;
@@ -3891,12 +3578,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
               : undefined;
             registerCall(newToolEvent({ ts, id, tool: name, args: input, engine: "claude", command, lang, mcp }));
           }
-        } else if (forItems && calls.has(textPart(part.tool_use_id))) {
+        } else if (calls.has(textPart(part.tool_use_id))) {
           /* The result of a call the provider ran itself. */
           const output = toolOutput(part.content);
           addOutput(textPart(part.tool_use_id), output.text, Boolean(rec(part.content).error_code), undefined, ts, output.blocks, output.rasters);
-        } else if (forItems && part.type === "redacted_thinking") addSvc("redacted_thinking");
-        else if (forItems && part.type !== "text") addRecord(ts, textPart(part.type), part);
+        } else if (part.type === "redacted_thinking") addSvc("redacted_thinking");
+        else if (part.type !== "text") addRecord(ts, textPart(part.type), part);
       }
       return;
     }
@@ -3905,7 +3592,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       const meta = rec(obj.compactMetadata);
       return addCompact(ts, { trigger: textPart(meta.trigger) || undefined, preTokens: num(meta.preTokens) });
     }
-    if (forItems && !isClaudeBookkeeping(obj)) {
+    if (!isClaudeBookkeeping(obj)) {
       if (obj.subtype === "api_error") return addNote([num(obj.retryAttempt), num(obj.maxRetries)].filter((n) => n !== undefined).join("/"), "retry", ts);
       if (obj.type === "system" && textPart(obj.content).trim()) return addNote(redactTranscriptText(textPart(obj.content)).slice(0, RECORD_FIELD_MAX), undefined, ts);
       const body = Object.fromEntries(Object.entries(obj).filter(([key]) => !["uuid", "parentUuid", "sessionId"].includes(key)));
@@ -4197,8 +3884,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       /* A job log only announces the patch — no output record ever carries this
          id. Emit it already-complete (like a statically-parsed nested call) and
          skip registerCall, so it never sits spinning "executing…" forever. */
-      const event = newToolEvent({ ts, id: "plain-" + nextPushSeq() + "-" + String(ts ?? ""), tool: "apply_patch", engine: "codex", summary: rest });
-      return void push({ ...event, status: "ok", statusLabel: "ok" });
+      const event = newToolEvent({ ts, id: "plain-" + nextPushSeq() + "-" + String(ts ?? ""), tool: "apply_patch", engine: "codex" });
+      return void push({ ...event, status: "ok", outputPreview: redactSecrets(rest) });
     }
     if (m && !/^(Running|Command|Applying)/.test(rest)) return addProse(ts, rest);
     if (pushBlobIfHuge(line)) return;
@@ -4207,10 +3894,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const consume = (line: string, decoded?: { obj: unknown; native: string; malformed?: boolean }) => {
     emittedThisRecord.length = 0;
     nativeRecordKey = decoded?.native ?? (cfg.fmt === "claude" || cfg.fmt === "codex" ? `native:${messageTextDigest(line)}` : undefined);
-    if (lineFilter && !line.toLowerCase().includes(lineFilter)) {
-      frontier.reasoningBoundary = history ? curSrc + 0.5 : frontier.reasoningBoundary + 1;
-      return;
-    }
+    if (lineFilter && !line.toLowerCase().includes(lineFilter)) return;
     if (jsonl) {
       let obj: unknown;
       try {
@@ -4262,8 +3946,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     entries.length = 0;
     quiet.length = 0;
     frontier.conversationCwd = cfg.cwd ?? "";
-    frontier.reasoningBoundary = 0;
-    frontier.reasoningTurnId = "";
     reasoningSeqs.clear();
     calls.clear();
     setExecWindow(null);
@@ -4275,8 +3957,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     copilotViewPaths.clear();
     agentCalls.clear();
     sessionOwners.clear();
-    tmsgSeqs.clear();
-    tmsgKeyBySeq.clear();
     hiddenSvcBySrc.clear();
     hiddenServiceCount = 0;
     frontier.codexAssistantRecord = null;
@@ -4288,8 +3968,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     openclawModelBoundaries = [];
     plainBlock = null;
     lastPlainCall = null;
-    wakeupCalls.length = 0;
-    prevGroups = new Map();
     frontier.turnStartedAt = null;
     frontier.turnHasStart = false;
     frontier.turnStartedSrc = null;
@@ -4310,11 +3988,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       || openclawModel || copilotAssets.size) return null;
     const held = ledger.signature();
     if (held === null) return null;
-    return [frontier.conversationCwd, frontier.reasoningTurnId, frontier.turnFailed ? 1 : 0, frontier.latestTurnTimestamp ?? "", imageResultId ?? "", held].join("\u0001");
+    return [frontier.conversationCwd, frontier.turnFailed ? 1 : 0, frontier.latestTurnTimestamp ?? "", imageResultId ?? "", held].join("\u0001");
   };
   const recordQuiet = () => {
     const sig = quietSignature();
-    if (sig !== null) quiet.push({ line: curSrc, sig, boundary: frontier.reasoningBoundary });
+    if (sig !== null) quiet.push({ line: curSrc, sig });
   };
 
   /** True when no call or outgoing message born before `from` still waits for
@@ -4325,10 +4003,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       if (rec.event.status !== "run") continue;
       const entry = entries[entryIndex(rec.seq)];
       if (!entry || entry.bornSrc < from) return false;
-    }
-    for (const seq of tmsgSeqs.values()) {
-      const entry = entries[entryIndex(seq)];
-      if (entry && entry.bornSrc < from && entry.item.kind === "tmsg" && entry.item.delivery === undefined) return false;
     }
     return true;
   };
@@ -4354,8 +4028,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       const stop = stops[next]!;
       const mine = quiet[quiet.length - 1];
       if (stop.line === curSrc && mine?.line === curSrc && mine.sig === stop.sig && settledSince(from)) {
-        return { line: curSrc, entries: entries.slice(), quiet: quiet.slice(), calls, wakeupCalls: wakeupCalls.slice(), reasoningSeqs, tmsgSeqs,
-          tmsgKeyBySeq, agentCalls, sessionOwners, viewedImagePaths, copilotViewPaths, representedExecs: new Set(representedExecs), schemaLoaderCalls, hiddenSvcBySrc };
+        return { line: curSrc, entries: entries.slice(), quiet: quiet.slice(), calls, reasoningSeqs,
+          agentCalls, sessionOwners, viewedImagePaths, copilotViewPaths, representedExecs: new Set(representedExecs), schemaLoaderCalls, hiddenSvcBySrc };
       }
     }
     return null;
@@ -4374,16 +4048,15 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     const keptSeq = entries.length ? entries[0]!.seq + dropped : pushSeq;
     const shift = keptSeq - head.entries.length - head.entries[0]!.seq;
-    const boundaryShift = join.boundary - head.quiet[head.quiet.length - 1]!.boundary;
-    const lifted = head.entries.map((entry) => ({ ...entry, seq: entry.seq + shift, reasoningBoundary: entry.reasoningBoundary + boundaryShift }));
-    const shiftedRecs = new Set<CallRec>([...head.calls.values(), ...head.wakeupCalls]);
+    const lifted = head.entries.map((entry) => ({ ...entry, seq: entry.seq + shift }));
+    const shiftedRecs = new Set<CallRec>(head.calls.values());
     for (const rec of shiftedRecs) rec.seq += shift;
 
     const merged = lifted.concat(entries.slice(dropped));
     entries.length = 0;
     for (const entry of merged) entries.push(entry);
 
-    const mergedQuiet = head.quiet.map((point) => ({ ...point, boundary: point.boundary + boundaryShift }));
+    const mergedQuiet = head.quiet.slice();
     for (const point of quiet) if (point.line > head.line) mergedQuiet.push(point);
     quiet.length = 0;
     for (const point of mergedQuiet) quiet.push(point);
@@ -4392,8 +4065,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     for (const [id, rec] of head.calls) calls.set(id, rec);
     for (const [id, seq] of reasoningSeqs) if (seq < keptSeq && !head.reasoningSeqs.has(id)) reasoningSeqs.delete(id);
     for (const [id, seq] of head.reasoningSeqs) reasoningSeqs.set(id, seq + shift);
-    for (const [key, seq] of tmsgSeqs) if (seq < keptSeq) { tmsgSeqs.delete(key); tmsgKeyBySeq.delete(seq); }
-    for (const [key, seq] of head.tmsgSeqs) { tmsgSeqs.set(key, seq + shift); tmsgKeyBySeq.set(seq + shift, key); }
     for (const [agent, id] of agentCalls) if (!calls.has(id)) agentCalls.delete(agent);
     for (const [agent, id] of head.agentCalls) if (!agentCalls.has(agent) && calls.has(id)) agentCalls.set(agent, id);
     for (const [raw, owner] of head.sessionOwners) {
@@ -4416,10 +4087,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     hiddenServiceCount = 0;
     for (const [src, count] of hidden) { hiddenSvcBySrc.set(src, count); hiddenServiceCount += count; }
 
-    const wakeups = head.wakeupCalls.concat(wakeupCalls.filter((rec) => rec.seq >= keptSeq));
-    wakeupCalls.length = 0;
-    for (const rec of wakeups) wakeupCalls.push(rec);
-    recomputeWakeupStates();
     snapshot = null;
     return true;
   };
@@ -4465,11 +4132,6 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           orphaned.push(...ledger.forget(gone.item.id));
         }
       }
-      const tkey = tmsgKeyBySeq.get(gone.seq);
-      if (tkey !== undefined) {
-        tmsgKeyBySeq.delete(gone.seq);
-        if (tmsgSeqs.get(tkey) === gone.seq) tmsgSeqs.delete(tkey);
-      }
     }
     /* Rows a now-evicted code-mode exec stood for fall back to the estimate of
        their own result, as a re-parse of the shortened window would show: it has
@@ -4507,30 +4169,10 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     for (const [assetId, asset] of copilotAssets) if (asset.src < start) copilotAssets.delete(assetId);
     for (const [agent, id] of agentCalls) if (!calls.has(id)) agentCalls.delete(agent);
     if (frontier.execWindow && !calls.has(frontier.execWindow.id)) setExecWindow(null);
-    /* Drop wakeup calls whose entry slid out of the window; recompute so the
-       active/superseded assignment matches a fresh parse of the shortened
-       window. */
-    let wakeupsEvicted = false;
-    for (let i = wakeupCalls.length - 1; i >= 0; i -= 1) {
-      if (entryIndex(wakeupCalls[i].seq) < 0) { wakeupCalls.splice(i, 1); wakeupsEvicted = true; }
-    }
-    if (wakeupsEvicted) recomputeWakeupStates();
     return crossedEchoSeam || crossedOpenTurn || openclawBoundaryEvicted || (plainBlock !== null && plainBlock.src < start);
   };
 
-  /* Collapses a run of >=2 consecutive foldable tool entries into one cmd-group
-     item so a long unbroken tool series reads as a single summary line. Every
-     tool event folds (Read/Bash/Edit/diff-bodied/orchestration alike). A durable,
-     source-identified reasoning row breaks the run so its chronological position
-     remains visible when a live turn settles; legacy anonymous thinking keeps
-     its established absorbed behavior. Every other non-tool row breaks the run.
-     The live trailing run folds whole — the in-flight (`run`) calls included —
-     into one aggregate marked `active`, which the card renders expanded so every
-     command and output shows immediately (issue #475). An interior or settled
-     run folds the same way but with `active: false`. A group whose members'
-     events are all identity-equal to the previous snapshot's — and whose active
-     lifecycle matches — is reused as-is, keeping its card memoized. */
-  const buildSnapshot = (isLive: boolean): FeedSnapshot => {
+  const buildSnapshot = (): FeedSnapshot => {
     /* One delivery, one row: an input Claude journaled both as a mid-turn
        `queued_command` attachment and as a user record names the same engine
        id on each, so only the first record in the window that names it keeps
@@ -4549,10 +4191,10 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const visibleEntries = entries.filter(entry => !(entry.item.kind === "tool" && representedExecs.has(entry.item.id))
       && !repeatedDeliveries.has(entry.bornSrc));
     const out: FeedEntry[] = [];
-    const nextGroups = new Map<number, CmdGroupItem>();
     const anchorOrdinals = new Map<string, number>();
-    const anchorKey = (entry: StoredEntry, prefix: "row" | "group") => {
-      const source = `${prefix}:${entry.src}`;
+    /* A thought keeps the place it was born at: its later echoes move `src`. */
+    const anchorKey = (entry: StoredEntry) => {
+      const source = `row:${entry.item.kind === "think" && entry.item.sourceId ? entry.bornSrc : entry.src}`;
       const ordinal = anchorOrdinals.get(source) ?? 0;
       anchorOrdinals.set(source, ordinal + 1);
       return `${source}:${ordinal}`;
@@ -4563,114 +4205,26 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
        number keeps counting across resets and cannot serve: it would remount
        the whole feed on every prepend. */
     const keyOrdinals = new Map<string, number>();
-    const rowKey = (entry: StoredEntry, prefix: "r" | "g") => {
-      const source = `${prefix}:${entry.bornSrc}`;
+    const rowKey = (entry: StoredEntry) => {
+      const source = `r:${entry.bornSrc}`;
       const ordinal = keyOrdinals.get(source) ?? 0;
       keyOrdinals.set(source, ordinal + 1);
       return `${source}:${ordinal}`;
     };
-    let i = 0;
-    while (i < visibleEntries.length) {
-      const head = visibleEntries[i];
-      if (!forItems && head.item.kind === "think" && head.item.sourceId) {
-        const members: ReasoningMember[] = [];
-        let j = i;
-        while (j < visibleEntries.length) {
-          const cur = visibleEntries[j];
-          if (cur.item.kind !== "think" || !cur.item.sourceId || cur.reasoningBoundary !== head.reasoningBoundary) break;
-          members.push({ sourceId: cur.item.sourceId, anchorKey: anchorKey({ ...cur, src: cur.bornSrc }, "row"), text: cur.item.text,
-            availability: cur.item.text ? "available" : "unavailable" });
-          j += 1;
-        }
-        const text = members.map((member) => member.text).filter(Boolean).join("\n\n");
-        out.push({ anchorKey: members[0].anchorKey, key: rowKey(head, "r"),
-          item: { ...head.item, text, members, availability: text ? "available" : "unavailable" } });
-        i = j;
-        continue;
-      }
-      if (forItems || !foldableTool(head.item)) {
-        out.push({
-          anchorKey: anchorKey(head, "row"),
-          key: rowKey(head, "r"),
-          item: head.item,
-          ...(head.responseDurationMs !== undefined ? { responseDurationMs: head.responseDurationMs } : {}),
-          ...(head.submissionDedup ? { submissionDedup: head.submissionDedup } : {}),
-          ...(head.deliveryId && head.item.kind === "image" ? { deliveryId: head.deliveryId } : {}),
-          ...(forItems ? { src: head.bornSrc } : {}),
-        });
-        i += 1;
-        continue;
-      }
-      let j = i;
-      const toolEntries: { idx: number; seq: number; item: ToolEvent }[] = [];
-      while (j < visibleEntries.length) {
-        const cur = visibleEntries[j];
-        if (foldableTool(cur.item)) toolEntries.push({ idx: j, seq: cur.seq, item: cur.item });
-        else if (cur.item.kind !== "think" || cur.item.sourceId) break;
-        j += 1;
-      }
-      /* The whole run folds into one aggregate. When it is the live trailing
-         run it is marked active — the card renders it expanded with every
-         command and output shown at once (issue #475); an interior or settled
-         run folds the same way but inactive, so the card auto-collapses it to
-         the compact summary. */
-      const isLiveTail = isLive && j === visibleEntries.length;
-      const foldCount = toolEntries.length;
-      if (foldCount >= CMD_GROUP_MIN) {
-        const grouped = toolEntries.slice(0, foldCount);
-        const groupEnd = grouped[grouped.length - 1].idx + 1;
-        const gkey = grouped[0].seq;
-        const prev = prevGroups.get(gkey);
-        let group: CmdGroupItem;
-        if (prev && prev.active === isLiveTail && prev.calls.length === grouped.length && grouped.every((entry, k) => prev.calls[k] === entry.item)) {
-          group = prev;
-        } else {
-          const byTool: Record<string, number> = {};
-          let okCount = 0;
-          let errCount = 0;
-          const contextTokens = sumContextTokens(grouped.map((entry) => entry.item));
-          let groupEndedAt = grouped.at(-1)?.item.endTs ?? grouped.at(-1)?.item.ts;
-          let groupEndedAtMs = timestampMilliseconds(groupEndedAt);
-          for (const entry of grouped) {
-            const tool = toolBucket(entry.item);
-            byTool[tool] = (byTool[tool] ?? 0) + 1;
-            if (entry.item.status === "ok") okCount += 1;
-            else if (entry.item.status === "err") errCount += 1;
-            const candidate = entry.item.endTs ?? entry.item.ts;
-            const candidateMs = timestampMilliseconds(candidate);
-            if (candidateMs !== null && (groupEndedAtMs === null || candidateMs > groupEndedAtMs)) {
-              groupEndedAt = candidate;
-              groupEndedAtMs = candidateMs;
-            }
-          }
-          group = {
-            kind: "cmd-group",
-            ids: grouped.map((entry) => entry.item.id),
-            calls: grouped.map((entry) => entry.item),
-            t0: grouped[0]?.item.ts,
-            t1: groupEndedAt,
-            byTool,
-            okCount,
-            errCount,
-            hasErr: errCount > 0,
-            ...(contextTokens ? { contextTokens } : {}),
-            active: isLiveTail,
-          };
-        }
-        nextGroups.set(gkey, group);
-        out.push({ anchorKey: anchorKey(head, "group"), key: rowKey(head, "g"), item: group });
-        i = groupEnd;
-      } else {
-        out.push({ anchorKey: anchorKey(head, "row"), key: rowKey(head, "r"), item: head.item });
-        i += 1;
-      }
-    }
-    prevGroups = nextGroups;
+    for (const entry of visibleEntries) out.push({
+      anchorKey: anchorKey(entry),
+      key: rowKey(entry),
+      item: entry.item,
+      ...(entry.responseDurationMs !== undefined ? { responseDurationMs: entry.responseDurationMs } : {}),
+      ...(entry.submissionDedup ? { submissionDedup: entry.submissionDedup } : {}),
+      ...(entry.deliveryId && entry.item.kind === "image" ? { deliveryId: entry.deliveryId } : {}),
+      src: entry.bornSrc,
+    });
     pendingPlainItems().forEach((item, idx) => out.push({ anchorKey: null, key: "pb" + idx, item }));
     return { items: out, hiddenServiceCount };
   };
 
-  const feed = (lines: string[], start: number, isLive: boolean): FeedSnapshot => {
+  const feed = (lines: string[], start: number): FeedSnapshot => {
     const end = start + lines.length;
     if (history) {
       const ingest = (from: number, to: number) => {
@@ -4702,13 +4256,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       consumedEnd = end;
       lastStart = start;
       const began = performance.now();
-      if (!snapshot || snapshotLive !== isLive || projectedRevision !== history.revision) {
+      if (!snapshot || projectedRevision !== history.revision) {
         entries.length = 0;
         for (const entry of history.rows<StoredEntry>()) entries.push(entry);
         hiddenServiceCount = 0;
         for (const count of hiddenCodexServices!.values()) hiddenServiceCount += count;
-        snapshot = buildSnapshot(isLive);
-        snapshotLive = isLive;
+        snapshot = buildSnapshot();
         projectedRevision = history.revision;
       }
       history.stats.projectionMs += performance.now() - began;
@@ -4747,10 +4300,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     if (lines.length) lastConsumedLine = lines[lines.length - 1]!;
     consumedEnd = end;
-    if (!snapshot || snapshotLive !== isLive) {
-      snapshot = buildSnapshot(isLive);
-      snapshotLive = isLive;
-    }
+    snapshot ??= buildSnapshot();
     return snapshot;
   };
 
@@ -4762,7 +4312,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
 /** One-shot parse of a whole window — a fresh session fed once. */
 export function buildFeed(file: FileEntry, lines: string[], showSvc: boolean, lineFilter: string) {
   const session = createFeedSession({ engine: file.engine, fmt: file.fmt, cwd: file.cwd, showSvc, lineFilter });
-  const snap = session.feed(lines, 0, file.activity === "live");
+  const snap = session.feed(lines, 0);
   return { items: snap.items.map((entry) => entry.item), hiddenServiceCount: snap.hiddenServiceCount };
 }
 

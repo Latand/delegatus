@@ -30,7 +30,7 @@ test.each([["codex", generateCodexRollout], ["claude", generateClaudeTranscript]
     const lines = fs.readFileSync(file, "utf8").trimEnd().split("\n").slice(-WINDOW);
     fs.rmSync(file);
     const cfg = { engine, fmt: engine, showSvc: false, lineFilter: "" };
-    const feed = () => { createFeedSession(cfg).feed(lines, 0, true); };
+    const feed = () => { createFeedSession(cfg).feed(lines, 0); };
     const items = () => { markBlocks(createItemsSession(cfg).read(lines, 0, { running: true }).items, true); };
     feed();
     items();

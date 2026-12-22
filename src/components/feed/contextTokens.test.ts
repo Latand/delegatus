@@ -7,7 +7,6 @@ import {
   estimateContextTokens,
   formatContextTokens,
   splitRound,
-  sumContextTokens,
   type ContextTokens,
 } from "./contextTokens";
 
@@ -102,28 +101,6 @@ describe("estimateContextTokens", () => {
 
   test("never returns zero", () => {
     expect(estimateContextTokens("codex", 1, 0)?.n).toBe(1);
-  });
-});
-
-describe("sumContextTokens", () => {
-  test("adds the settled calls and skips the running one", () => {
-    const sum = sumContextTokens([
-      { status: "ok", contextTokens: measured(1_000) },
-      { status: "err", contextTokens: measured(500) },
-      { status: "run" },
-    ]);
-    expect(sum).toEqual({ n: 1_500, basis: "measured" });
-  });
-
-  test("any estimate, share or call without a number makes the sum approximate", () => {
-    expect(sumContextTokens([{ status: "ok", contextTokens: measured(1_000) }, { status: "ok", contextTokens: { n: 5, basis: "estimate" } }])?.basis).toBe("estimate");
-    expect(sumContextTokens([{ status: "ok", contextTokens: measured(1_000) }, { status: "ok", contextTokens: { n: 5, basis: "shared" } }])?.basis).toBe("estimate");
-    expect(sumContextTokens([{ status: "ok", contextTokens: measured(1_000) }, { status: "ok" }])?.basis).toBe("estimate");
-  });
-
-  test("is undefined when no call has a number", () => {
-    expect(sumContextTokens([{ status: "ok" }, { status: "run" }])).toBeUndefined();
-    expect(sumContextTokens([])).toBeUndefined();
   });
 });
 

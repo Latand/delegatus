@@ -46,10 +46,10 @@ afterAll(async () => {
 const record = (id: string, text = "") => JSON.stringify({ type: "event_msg", payload: {
   type: "item_completed", item: { type: "Reasoning", id, summary_text: text || [], raw_content: [] },
 } });
-const parser = () => createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "", items: true });
+const parser = () => createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
 const thoughts = () => [...host.querySelectorAll("[data-thought] .tl-thought")].map((thought) => thought.textContent);
 function render(lines: string[], start = 0) {
-  const feed = parser().feed(lines, start, false);
+  const feed = parser().feed(lines, start);
   flushSync(() => root.render(<Timeline entries={feed.items} engine="codex" />));
   return feed;
 }
@@ -146,8 +146,8 @@ test.skipIf(!process.env.LLV_REASONING_RECORDS)("captured native run through nor
   expect(normalized.filter(({ record }) => record.kind === "reasoning" && record.text.trim())).toHaveLength(0);
   const session = parser();
   const lines = records.map((record) => JSON.stringify(record));
-  const live = session.feed(lines, 0, true);
-  const done = session.feed(lines, 0, false);
+  const live = session.feed(lines, 0);
+  const done = session.feed(lines, 0);
   expect(live.items).toEqual(done.items);
   flushSync(() => root.render(<Timeline entries={done.items} engine="codex" />));
   expect(host.textContent).toBe("");
@@ -160,7 +160,7 @@ function ProjectedReasoning({ feed, live, identity }: { feed: FeedSnapshot; live
 }
 
 test("pane-scoped reasoning projection retains text after live retirement and clears on conversation change", () => {
-  const feed = parser().feed([record("member")], 0, false);
+  const feed = parser().feed([record("member")], 0);
   const live: RuntimeLiveTurn = { turnId: "turn", text: "", items: [{ itemId: "member", text: "Supplied text", phase: "awaiting-echo", startedAt: null, completedAt: null }] };
   flushSync(() => root.render(<ProjectedReasoning feed={feed} live={live} identity="first" />));
   expect(thoughts()).toEqual(["Supplied text"]);

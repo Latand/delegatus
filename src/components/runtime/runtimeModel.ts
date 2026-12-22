@@ -898,6 +898,11 @@ function baseSession(id: string, p: Partial<RuntimeSession>): RuntimeSession {
   };
 }
 
+/** The turn's own end was seen and no other turn has begun since, whatever a
+ * late status still says. */
+export const turnSettled = (session: Pick<RuntimeSession, "activeTurnId" | "settledTurnId">): boolean =>
+  Boolean(session.settledTurnId && (!session.activeTurnId || session.activeTurnId === session.settledTurnId));
+
 /** Recovery preserves terminal evidence only within the same native session,
  * artifact and turn. A successor gets its own lifecycle evidence. */
 function retainedSettledTurnId(session: RuntimeSession, prior?: RuntimeSession): string | null {

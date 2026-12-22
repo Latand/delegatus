@@ -68,7 +68,7 @@ function MemoryMessageCase({ outcome, codex, team, live }: { outcome: Outcome; c
     const line = JSON.stringify({ timestamp: "2026-10-01T12:00:00Z", type: "response_item",
       payload: { type: "message", role: "user", content: [{ type: "input_text", text: copy.ask }] } });
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    return { turn: session.feed([line], 0, false).items.map(entry => entry.item).find(item => item.kind === "user")!, key: `native:${messageTextDigest(line)}` };
+    return { turn: session.feed([line], 0).items.map(entry => entry.item).find(item => item.kind === "user")!, key: `native:${messageTextDigest(line)}` };
   }, [codex, copy]);
   const answer: Item = { kind: "prose", ts: "2026-10-01T12:00:05Z", text: copy.answer, engine: codex ? "codex" : "claude" };
   const count = outcome === "three" ? 3 : outcome === "one" ? 1 : 0;

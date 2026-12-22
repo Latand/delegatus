@@ -145,7 +145,6 @@ for (const [surface, viewportName] of [["phone", "narrowPhone"], ["desktop", "de
     expect(row).toBeTruthy();
     expect(row.querySelector('[role="status"]')).toBeTruthy();
     expect(row.textContent).toContain(en["conversation.notice.signIn"]);
-    expect(row.textContent).not.toContain(en["render.taskComplete"]);
     /* The Viewer's own explanation and the action the operator can take —
        the provider's sentence is withheld, never echoed. */
     expect(row.textContent).toContain(en["render.turnFailedAuthBody"]);
@@ -153,14 +152,6 @@ for (const [surface, viewportName] of [["phone", "narrowPhone"], ["desktop", "de
     expect(row.textContent).not.toContain(EXPIRED);
   });
 }
-
-test("a turn that really completed keeps its quiet completion note", () => {
-  const line = JSON.stringify({ type: "event_msg", timestamp: "2026-09-20T02:50:00.000Z", payload: { type: "task_complete" } });
-  const note = buildFeed(codexFile, [line], false, "").items.find((item) => item.kind === "note")!;
-  const host = mount(<TimelineItem item={note} />);
-  expect(host.querySelector("[data-turn-error]")).toBeNull();
-  expect(host.textContent).toContain(en["render.taskComplete"]);
-});
 
 /*
  * Rendered sentinels, review round 2. Round 1 answered a leak with more
@@ -291,7 +282,7 @@ test("a message that brought pictures shows them in one numbered group, and a pr
   const line = JSON.stringify({ type: "user", uuid: "u-1", timestamp: "2026-09-02T13:41:00Z", message: { role: "user", content: [
     { type: "text", text: "Three shots" }, ...[1, 2, 3].map(() => ({ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } })),
   ] } });
-  const entries = createFeedSession({ engine: "claude", fmt: "claude", cwd: null, showSvc: false, lineFilter: "", items: true }).feed([line], 0, false).items;
+  const entries = createFeedSession({ engine: "claude", fmt: "claude", cwd: null, showSvc: false, lineFilter: "" }).feed([line], 0).items;
   const host = mount(<Timeline entries={entries} />);
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
   const pictures = host.querySelector("[data-user-bubble] [data-pictures]")!;
@@ -309,7 +300,7 @@ test("an attached picture is deleted from the viewer, on the second press, and i
   try {
     const host = mount(<TimelineItem item={{ kind: "inbox-image", name: "screenshot.png", path: "/inbox/screenshot.png" } as Item} />);
     flushSync(() => host.querySelector<HTMLButtonElement>("[data-tile]")!.click());
-    const press = () => flushSync(() => dom.document.querySelector<HTMLButtonElement>('[data-delete-file] button' as never)!.click());
+    const press = () => flushSync(() => (dom.document.querySelector('[data-delete-file] button') as unknown as HTMLButtonElement).click());
     press();
     expect(asked).toEqual([]);
     press();
@@ -322,7 +313,7 @@ test("an attached picture is deleted from the viewer, on the second press, and i
 
 test("another agent's message names it, links to its conversation and folds its length, never its Copy", () => {
   const text = `${"One line of the report.\n".repeat(20)}The verdict: approve.`;
-  const host = mount(<TimelineItem item={{ kind: "tmsg", ts: "2026-09-02T13:44:00Z", dir: "in", peer: "reviewer", summary: "", text, senderConversationId: "conversation_reviewer" } as Item} />);
+  const host = mount(<TimelineItem item={{ kind: "tmsg", ts: "2026-09-02T13:44:00Z", peer: "reviewer", summary: "", text, senderConversationId: "conversation_reviewer" } as Item} />);
   const row = host.querySelector("[data-agent-message]")!;
   expect(row.querySelector("[data-agent-author]")!.textContent).toBe("Reviewer");
   expect(row.querySelector("[data-agent-link]")!.getAttribute("href")).toBe("#c=conversation_reviewer");

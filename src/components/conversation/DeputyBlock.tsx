@@ -188,14 +188,14 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
 
   const records = useDeputyRecords(deputy.askId, open, live);
   const session = useMemo(
-    () => createFeedSession({ engine: engine as "claude", fmt: "claude", showSvc: false, lineFilter: "", items: true }),
+    () => createFeedSession({ engine: engine as "claude", fmt: "claude", showSvc: false, lineFilter: "" }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- another ask is another transcript
     [deputy.askId, engine],
   );
   const ownLines = useMemo(() => withoutDeliveredAsk(records.lines), [records.lines]);
   const feed = useMemo(
-    () => (ownLines.length ? session.feed(ownLines, 0, live) : EMPTY_FEED),
-    [session, ownLines, live],
+    () => (ownLines.length ? session.feed(ownLines, 0) : EMPTY_FEED),
+    [session, ownLines],
   );
   const claimsKey = `deputy:${deputy.askId}`;
   const claims = useCanonicalAssistantClaims(claimsKey);
@@ -258,7 +258,6 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
           <TimelineItem item={{
             kind: "tmsg",
             ts: deputy.startedAt,
-            dir: "in",
             peer: deputy.ask.origin.role ?? t("render.agentPeer"),
             summary: "",
             text: deputy.ask.text,

@@ -142,11 +142,11 @@ export function projectAssistantHandoff(previous: AssistantHandoff | null, liveT
   // One assistant record can project into prose, review and citation cards.
   // Reassemble only its own projections; identical later records stay separate.
   const groups = new Map<string, FeedEntry[]>();
-  // The loaded rows by the response id each carries, reasoning members included.
+  // The loaded rows by the response id each carries.
   const rowsById = new Map<string, FeedEntry[]>();
   for (const row of feed) {
-    const ids = row.item.kind === "think" && row.item.members ? row.item.members.map(member => member.sourceId) : [];
-    for (const id of new Set([...(source(row.item) ? [source(row.item)!] : []), ...ids])) rowsById.set(id, [...(rowsById.get(id) ?? []), row]);
+    const id = source(row.item);
+    if (id) rowsById.set(id, [...(rowsById.get(id) ?? []), row]);
   }
   for (const row of feed) if (assistantEchoText(row.item) !== null) {
     const identity = source(row.item) ? `source:${source(row.item)}`
@@ -291,8 +291,7 @@ export function mergeAssistantRows<T extends { key: string; kind: string; item?:
   waiting.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
   const placed = new Map<string, { at: number | null; order: number; canonicalIndex?: number }>();
   const orderOf = (row: T) => row.liveOrder ?? (row.item?.kind === "tool" ? handoff.liveOrder.get(row.item.id)
-    : row.item?.kind === "cmd-group" ? Math.min(...row.item.ids.map(id => handoff.liveOrder.get(id) ?? Infinity))
-      : row.item && source(row.item) ? handoff.liveOrder.get(source(row.item)!) : undefined);
+    : row.item && source(row.item) ? handoff.liveOrder.get(source(row.item)!) : undefined);
   for (const entry of waiting) {
     const index = entry.at === null ? entry.canonicalIndex === undefined ? -1 : result.findIndex(row =>
       (placed.get(row.key)?.canonicalIndex ?? canonicalOrder.get(row.key) ?? -Infinity) > entry.canonicalIndex!) : result.findIndex(row => {

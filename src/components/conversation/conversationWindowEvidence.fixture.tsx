@@ -127,6 +127,7 @@ const MANDATE = [
 const ECHO = `You are the Orchestrator. Drive work through the production Viewer MCP tools.\n\n${MANDATE}\n\n## Handoff\nSupersedes the predecessor seat.`;
 
 export type ConversationWindowCase =
+  | "timeline"
   | "operator-delivery"
   | "dictation-status"
   | "document-links"
@@ -2789,7 +2790,7 @@ function InboxFixture() {
   const data = JSON.parse(params.get("batch")!) as { text: string; messages: Record<string, import("@/lib/runtime/messageOrigin").DeliveredMessageProvenance> };
   const parsed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([
     JSON.stringify({ type: "user", uuid: "inbox-render-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: data.text } }),
-  ], 0, false);
+  ], 0);
   const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
   return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">

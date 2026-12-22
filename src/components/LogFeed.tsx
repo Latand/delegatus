@@ -60,6 +60,7 @@ import {
   type OutboxOwner,
 } from "./conversation/outbox";
 import { localSubmissionJoin, submissionNamesItsDelivery } from "./conversation/submissionJoin";
+import type { FeedEngine } from "./feed/tools";
 import { createFeedSession, rawUserTextFor, type FeedSession, type FeedSnapshot } from "./feed/parse";
 import { claimFeedSession, releaseFeedSession, takeFeedSession } from "./feed/sessionPool";
 import { resolveDeliveredItem } from "./feed/deliveredItem";
@@ -86,6 +87,7 @@ import { answerFragmentOffset, createSpeakableAnswerResolver, visibleSpeakableAn
 import { measureVisibleAnswerRows, trackVisibleAnswerRows } from "./feed/visibleAnswerRows";
 import { isSubagent } from "./projectModel";
 import { restingDelta, tailPlan } from "./feedTopEdge";
+import { turnSettled } from "./runtime/runtimeModel";
 import { TaskHeader } from "./TaskHeader";
 import { turnIsRunning } from "./turnDuration";
 import { logFeedDependencies } from "./logFeedDependencies";
@@ -832,7 +834,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const sessionKey = file && tailPath ? [tailPath, file.engine, file.fmt, showSvc ? "1" : "0", lf, locale].join("\u0000") : null;
   const session: FeedSession | null = useMemo(
     () => (file && sessionKey
-      ? takeFeedSession(sessionKey) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf, items: true })
+      ? takeFeedSession(sessionKey) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf })
       : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [sessionKey],
@@ -843,9 +845,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     return () => releaseFeedSession(sessionKey, session);
   }, [sessionKey, session]);
   const canonicalFeed = useMemo(
-    () => (file && session ? session.feed(tail.lines, tail.linesStart, file.activity === "live") : EMPTY_FEED),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [session, file?.activity, tail.lines, tail.linesStart],
+    () => session?.feed(tail.lines, tail.linesStart) ?? EMPTY_FEED,
+    [session, tail.lines, tail.linesStart],
   );
   const unsplitFeed = useReasoningFeed(canonicalFeed, runtimeLiveTurn, `${memoryKey}\0${tailPath}`);
   /* Tool activity earns its cue from the parse itself: every newly appended
@@ -1145,7 +1146,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const transcriptEchoes = useMemo(() => {
     if (!transcriptGeneration) return [];
     return feed.items.flatMap(({ anchorKey, key, item, submissionDedup }) => {
-      const text = "text" in item ? item.text : "";
+      const text = "text" in item ? item.text ?? "" : "";
       /* WHICH submission wrote this row, from the delivery path's own record
          of it (#1950 round 2) — the marker the Codex host stamps onto the
          canonical record, resolved through the registry, or the Claude
@@ -1304,7 +1305,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       && tail.linesStart <= 0 && !tail.hasMore && !lf
       && (!firstMandateRecord || (
         "text" in firstMandateRecord
-        && heldMandateMatches(heldMandate, rawUserTextFor(firstMandateRecord) ?? firstMandateRecord.text)
+        && heldMandateMatches(heldMandate, rawUserTextFor(firstMandateRecord) ?? firstMandateRecord.text ?? "")
         && !provenanceLookup.forItem(firstMandateRecord)
         && resolveDeliveredItem(firstMandateRecord, provenanceLookup).kind !== "mandate"
       )),
@@ -1475,7 +1476,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     return withheld;
   }, [visibleItems, provenanceLookup, pendingOutbox, holdsMandate]);
   /* The turn as the feed draws it: the engine's own word when it has one. */
-  const turnRuns = Boolean(file) && (runtimeTurn && runtimeTurn !== "unknown" ? runtimeTurn !== "idle" : turnIsRunning(file!));
+  const turnRuns = Boolean(file) && !(runtimeSession && turnSettled(runtimeSession)) && (runtimeTurn && runtimeTurn !== "unknown" ? runtimeTurn !== "idle" : turnIsRunning(file!));
   const turnStartedAt = file?.lastTurn && file.lastTurn.endedAt === null ? file.lastTurn.startedAt : null;
   const heldCard = useMemo(() => heldMandate
     ? { kind: "mandate" as const, text: heldMandate.text, ts: heldMandate.ts, mandate: heldMandate.mandate } : null, [heldMandate]);
@@ -1732,7 +1733,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const parts = useMemo(() => answerParts(rows), [rows]);
   const [openedSteps, toggleSteps] = useOpenedSteps(memoryKey);
   const surface = useMemo(() => ({
-    phone, engine: file?.engine ?? "claude", cwd: file?.cwd ?? null,
+    phone, engine: (file?.engine ?? "claude") as FeedEngine, cwd: file?.cwd ?? null,
     toggle: (keys: readonly string[], open: boolean) => { setReaderIn(null); toggleSteps(keys, open); },
   }), [phone, file?.engine, file?.cwd, toggleSteps]);
   useLayoutEffect(() => {
@@ -2091,7 +2092,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
               const item = row.kind === "item" ? row.item : null;
               const from = item ? sources.get(item.key)?.row : undefined;
               if (item?.kind === "place") {
-                if (from?.kind === "deputy") return <DeputyBlock key={row.key} deputy={from.deputy} engine={file.engine} readOnly={readOnly} />;
+                if (from?.kind === "deputy") return <DeputyBlock key={row.key} deputy={from.deputy} engine={file.engine as FeedEngine} readOnly={readOnly} />;
                 const chips = launchSettled ? null : <LaunchChips launch={launch!} onRetry={readOnly ? undefined : onLaunchRetry} />;
                 return (
                   <div key="launch">

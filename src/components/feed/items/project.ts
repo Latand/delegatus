@@ -3,7 +3,7 @@ import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 import { splitRound } from "../contextTokens";
 import { timestampMilliseconds } from "../duration";
 import type { FeedEntry, ImageSource, Item, ToolEvent } from "../parse";
-import { humanCommand, label, type CallFacts } from "./call";
+import { editFacts, humanCommand, label, type CallFacts } from "./call";
 import { claudeCall } from "./claude";
 import { agentLinks, NONE } from "./facts";
 import { liveItem } from "./live";
@@ -43,7 +43,8 @@ const withEvent = (item: CallItem, event: ToolEvent | undefined): CallItem => {
 function scriptFacts(event: ToolEvent, facts: CallFacts): CallFacts {
   const steps = (event.orchestration?.calls ?? []).filter((call) => !["text", "image", "store", "notify"].includes(call.tool));
   const [first] = steps;
-  if (facts.kind !== "script" || !first) return facts;
+  if (facts.kind !== "script") return facts;
+  if (!first) return event.body?.type === "diff" ? { ...facts, edits: editFacts(event.body) } : facts;
   return { kind: "script", does: humanCommand(first.summary), more: steps.length - 1, ...(steps.length === 1 && first.family === "shell" ? { shell: true as const } : {}) };
 }
 
@@ -82,7 +83,6 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
     case "user": return message({ text: item.text });
     case "tmsg": return message({
       from: "agent", name: item.peer, text: item.text, conversationId: item.senderConversationId ?? null,
-      ...(item.dir === "out" ? { outgoing: true as const } : {}),
       ...(item.voiceRelay ? { from: "person" as const, name: "" } : {}),
     });
     case "image": {
@@ -108,8 +108,6 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
     case "record": return { ...base, kind: "unknown", recordType: item.recordType, summary: item.summary, body: item.body, count: 1 };
     case "raw": return { ...base, kind: "unknown", recordType: item.processingError?.recordType ?? "", summary: item.processingError?.message ?? label(item.text), body: item.text, count: 1 };
     case "svc": return { ...base, kind: "unknown", recordType: item.text, summary: "", body: "", count: 1 };
-    /* The items session never folds calls into a group. */
-    case "cmd-group": return { ...base, kind: "unknown", recordType: item.kind, summary: "", body: "", count: item.calls.length };
   }
 }
 
@@ -172,7 +170,7 @@ function mergeMessage(parts: MessagePart[]): MessageItem {
   return item;
 }
 
-const isScript = (item: ConversationItem): item is CallItem => item.kind === "call" && item.facts.kind === "script";
+const isScript = (item: ConversationItem): boolean => item.kind === "call" && item.facts.kind === "script";
 
 /**
  * A Codex script records each operation it ran as a call of its own. Once one
@@ -201,7 +199,7 @@ function unwrapScripts(items: ConversationItem[]): ConversationItem[] {
   for (const item of items) {
     if (isScript(item)) {
       close();
-      script = item;
+      script = item as CallItem;
     } else if (script && item.kind === "call" && item.id.startsWith("exec-")) children.push(item);
   }
   close();

@@ -28,11 +28,11 @@ export type ItemsSession = {
 };
 
 /** One conversation read into items, from its transcript and its live turn. */
-export function createItemsSession(cfg: Omit<FeedSessionConfig, "items">): ItemsSession {
-  const session = createFeedSession({ ...cfg, items: true });
+export function createItemsSession(cfg: FeedSessionConfig): ItemsSession {
+  const session = createFeedSession(cfg);
   return {
     read(lines, start, { running, live = [], resolve, messageFor }) {
-      const parsed = session.feed(lines, start, running);
+      const parsed = session.feed(lines, start);
       const snapshot = messageFor ? splitInboxBatchFeed(parsed, messageFor) : parsed;
       return {
         items: projectRows([...snapshot.items.map((entry) => ({ entry })), ...live.map((live) => ({ live }))], { running, resolve }).items,

@@ -107,7 +107,7 @@ test("a user bubble links every reference", async () => {
    this case uses a short body — the card's own markdown render. */
 test("a teammate message card links every reference", async () => {
   const short = "Shipped: **[#2722](https://example.com/acme/widgets/pull/2722)** — merged";
-  await render(<TimelineItem item={item({ kind: "tmsg", ts: 0, dir: "in", peer: "worker", summary: `**[#2723](${HREFS[1]})** landed`, text: short })} />);
+  await render(<TimelineItem item={item({ kind: "tmsg", ts: 0, peer: "worker", summary: `**[#2723](${HREFS[1]})** landed`, text: short })} />);
   expect(renderedLinks()).toEqual([HREFS[1], HREFS[0]]);
 });
 

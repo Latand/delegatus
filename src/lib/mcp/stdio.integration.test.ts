@@ -896,7 +896,7 @@ test("send: acceptance, lost response, original-key recovery — one recipient d
       payload: { type: "message", role: "user", content: [{ type: "input_text", text: recipientEffect.text }] } });
     fs.appendFileSync(fixture.recipient.transcriptPath, `${operatorLine}\n${deliveredLine}\n`);
     const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" })
-      .feed(fs.readFileSync(fixture.recipient.transcriptPath, "utf8").split("\n").filter(Boolean), 0, false).items;
+      .feed(fs.readFileSync(fixture.recipient.transcriptPath, "utf8").split("\n").filter(Boolean), 0).items;
     const lookup = provenanceLookupFor({ occurrences: occurrence }, feed.map((entry) => entry.item));
     const html = renderToStaticMarkup(React.createElement(MessageProvenanceProvider, { value: lookup },
       React.createElement(TimelineItem, { item: feed.at(-1)!.item })));

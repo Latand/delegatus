@@ -32,7 +32,7 @@ function parse(wire: string, echo?: string): FeedEntry[] {
   const lines = [JSON.stringify({ timestamp, type: "response_item",
     payload: { type: "message", role: "user", content: [{ type: "input_text", text: wire }] } })];
   if (echo !== undefined) lines.push(JSON.stringify({ timestamp, type: "event_msg", payload: { type: "user_message", message: echo } }));
-  return createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed(lines, 0, false).items;
+  return createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed(lines, 0).items;
 }
 
 function render(entries: FeedEntry[]): string {

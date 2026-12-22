@@ -95,9 +95,10 @@
 
 /* ── Answers and thoughts ─────────────────────────────────────────────── */
 
-.tl-point[data-answer] > .tl-node { position: sticky; top: 0; z-index: 6; height: var(--tl-head); }
+/* The picture leaves with its head: both stop 10px above the row's end. */
+.tl-point[data-answer] > .tl-node { position: sticky; top: 0; z-index: 6; height: var(--tl-head); margin-bottom: 10px; }
 .tl-point[data-answer] > .tl-node > * { background-color: var(--color-canvas); }
-.tl-point[data-answer] > .tl-node > img { flex: none; margin: 0 -4px; padding: 3px 0; box-sizing: content-box; }
+.tl-point[data-answer] > .tl-node > img { flex: none; max-width: none; margin: 0 -4px; box-shadow: 0 -3px 0 var(--color-canvas), 0 3px 0 var(--color-canvas); }
 .tl-point[data-answer] > .tl-body { padding-bottom: 10px; }
 .tl-point[data-answer][data-continues] > .tl-node { position: relative; height: 21px; }
 .tl-head { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 6px; height: var(--tl-head); min-width: 0; background: var(--color-canvas); font-size: var(--text-ui); line-height: 18px; color: var(--color-muted); white-space: nowrap; }
