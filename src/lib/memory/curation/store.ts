@@ -16,6 +16,7 @@ import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATI
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
+import type { LaunchWait } from "./launchState";
 import { legacyDecisionPairs } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
@@ -29,6 +30,9 @@ export interface CuratorPass extends CuratorPassView {
   launchId: string | null;
   transcriptPath: string | null;
   launchedAt: string | null;
+  /** Why the launch is still open; the detail also explains a failed launch. */
+  launchWait?: LaunchWait | null;
+  launchDetail?: string | null;
   /** The previous refusal's episode, reused if this pass also has no account. */
   noAccountEpisode?: string;
   /** Captured under fresh launch admission; a matching receipt proves custody. */

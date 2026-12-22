@@ -1072,6 +1072,14 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
   const { curation: draft, setCuration: setDraft } = state;
   const run = value.lastRun;
   const running = value.live;
+  const launch = running?.launch;
+  const liveState = running?.state === "running" ? "running" : launch?.state ?? "starting";
+  const failures: Record<string, string> = {
+    "no-account": t("roleMemory.failure.noAccount"), "no-repository": t("roleMemory.failure.noRepository"),
+    "launch-refused": t("roleMemory.failure.launchRefused"), "launch-failed": t("roleMemory.failure.launchFailed"),
+    "launch-preparation": t("roleMemory.failure.launchPreparation"), "host-died": t("roleMemory.failure.hostDied"),
+    "turn-error": t("roleMemory.failure.turnError"),
+  };
   const endedAt = run ? seatTickLocalTime(run.endedAt ?? run.claimedAt, now, locale) ?? t("seatTick.unknown") : null;
   const startedAt = running ? seatTickLocalTime(running.claimedAt, now, locale) : null;
   const nextAt = seatTickLocalTime(value.nextRunAt, now, locale);
@@ -1109,9 +1117,11 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
     <div data-seat-tick-curation-rows className="flex min-w-0 flex-col gap-1">
       {running ? <div data-seat-tick-curation-row="running" className="flex min-w-0 flex-col gap-0.5">
         <div className={`flex min-w-0 items-baseline gap-2 ${phone ? "min-h-6" : ""}`}>
-          <span className="shrink-0 text-caption text-muted">{t(running.state === "running" ? "seatTick.curation.runningLabel" : "seatTick.curation.startingLabel")}</span>
-          <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{t(running.state === "running" ? "seatTick.curation.runningSince" : "seatTick.curation.startingSince", { time: startedAt ?? t("seatTick.unknown") })}</span>
+          <span className="shrink-0 text-caption text-muted">{t(`seatTick.curation.${liveState}Label`)}</span>
+          <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{t(`seatTick.curation.${liveState}Since`, { time: startedAt ?? t("seatTick.unknown") })}</span>
         </div>
+        {launch && (launch.wait || launch.state === "unknown") ? <span role="status" data-seat-tick-curation-launch={launch.state} className={`break-words text-right text-caption ${launch.state === "unknown" ? "text-warning" : "text-secondary"}`}>{
+          t(`seatTick.curation.wait.${launch.wait ?? "none"}`)}{running.detail ? ` ${running.detail}` : ""}</span> : null}
         {running.conversationId ? <div className="flex min-w-0 flex-wrap justify-end gap-x-3">
           <a data-seat-tick-curation-live-conversation href={"#c=" + encodeURIComponent(running.conversationId)} onClick={onOpened}
             className={`${LINK} text-ui ${phone ? "min-h-11" : "h-7"}`}>{t("seatTick.curation.conversation")}<ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden /></a>
@@ -1125,7 +1135,7 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
             : t(value.runsError ? "seatTick.unknown" : "seatTick.curation.never")}</span>
         </div>
         {counts ? <span data-seat-tick-curation-counts className="break-words text-right text-caption text-secondary">{counts}</span> : null}
-        {run?.failure ? <span role="status" className="break-words text-right text-caption text-warning">{run.failure}</span> : null}
+        {run?.failure ? <span role="status" className="break-words text-right text-caption text-warning">{failures[run.failure] ?? run.failure}{run.detail ? `: ${run.detail}` : ""}</span> : null}
         {run?.conversationId ? <div className="flex min-w-0 flex-wrap justify-end gap-x-3">
           <a data-seat-tick-curation-conversation href={"#c=" + encodeURIComponent(run.conversationId)} onClick={onOpened}
             className={`${LINK} text-ui ${phone ? "min-h-11" : "h-7"}`}>{t("seatTick.curation.conversation")}<ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden /></a>

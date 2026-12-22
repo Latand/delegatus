@@ -3,12 +3,21 @@ import { redactMonitorText } from "@/lib/monitor/redact";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { roleMemoryEnabled } from "../settings";
 import { curationPanelRuns, curationPanelRunMetadata, curationPanelDataCooperatively, curationStatus, type CuratorPass } from "./store";
+import { launchState, passReason } from "./launchState";
 
-type Run = Pick<CuratorPass, "id" | "state" | "claimedAt" | "endedAt" | "conversationId" | "failure"> & { counts?: CuratorPass["counts"] };
-const summary = ({ id, state, claimedAt, endedAt, conversationId, counts, failure }: CuratorPass, includeCounts: boolean): Run =>
-  ({ id, state, claimedAt, endedAt, conversationId, ...(includeCounts ? { counts } : {}), failure: failure ? redactMonitorText(failure).slice(0, 300) : null });
+type Run = Pick<CuratorPass, "id" | "state" | "claimedAt" | "endedAt" | "conversationId" | "failure"> & { counts?: CuratorPass["counts"];
+  /** Present until the curator runs: still starting, or its result is unknown. */
+  launch?: NonNullable<ReturnType<typeof launchState>>;
+  /** The same in one sentence, or why the pass failed; detail is the recorded cause. */
+  reason?: string; detail?: string };
+const summary = (pass: CuratorPass, includeCounts: boolean, now: number): Run => {
+  const { id, state, claimedAt, endedAt, conversationId, counts, failure } = pass;
+  const launch = launchState(pass, now), reason = passReason(pass, now);
+  return { id, state, claimedAt, endedAt, conversationId, ...(includeCounts ? { counts } : {}), failure: failure ? redactMonitorText(failure).slice(0, 300) : null,
+    ...(launch ? { launch } : {}), ...(reason ? { reason: redactMonitorText(reason).slice(0, 300) } : {}), ...(pass.launchDetail ? { detail: pass.launchDetail } : {}) };
+};
 function answer(project: string, settings: EffectiveSeatTickSettings, readStatus: () => ReturnType<typeof curationStatus> | undefined,
-  readRuns: () => ReturnType<typeof curationPanelRunMetadata> = () => curationPanelRuns(project), deferred = false) {
+  readRuns: () => ReturnType<typeof curationPanelRunMetadata> = () => curationPanelRuns(project), deferred = false, now = Date.now()) {
   return withViewerOperation("memory.curation-panel", () => {
     const config = settings.curation ?? effectiveCurationSetting({ curation: settings.curationSetting });
     let live: Run | null = null, lastRun: Run | null = null, nextRunAt: string | null = null, runsError: string | null = null;
@@ -17,8 +26,8 @@ function answer(project: string, settings: EffectiveSeatTickSettings, readStatus
     try {
       const runs = readRuns();
       runsDeferred = !!runs.lastDeferred;
-      live = runs.live ? summary(runs.live, !deferred) : null;
-      lastRun = runs.last ? summary(runs.last, !deferred) : null;
+      live = runs.live ? summary(runs.live, !deferred, now) : null;
+      lastRun = runs.last ? summary(runs.last, !deferred, now) : null;
       waitingOn ??= live ? "live-run" : null;
       const status = readStatus();
       if (status) {
@@ -36,13 +45,13 @@ function answer(project: string, settings: EffectiveSeatTickSettings, readStatus
   });
 }
 export function curationAnswer(project: string, settings: EffectiveSeatTickSettings, now = Date.now()) {
-  return answer(project, settings, () => curationStatus(project, now, settings.curation ?? effectiveCurationSetting({ curation: settings.curationSetting })));
+  return answer(project, settings, () => curationStatus(project, now, settings.curation ?? effectiveCurationSetting({ curation: settings.curationSetting })), undefined, false, now);
 }
 export async function curationAnswerCooperatively(project: string, settings: EffectiveSeatTickSettings, now = Date.now(), signal?: AbortSignal) {
   const config = settings.curation ?? effectiveCurationSetting({ curation: settings.curationSetting });
   const data = await curationPanelDataCooperatively(project, now, config, signal);
   if ("error" in data) throw data.error;
-  return answer(project, settings, () => data.status, () => data.runs);
+  return answer(project, settings, () => data.status, () => data.runs, false, now);
 }
 
 /** Capture the useful part before cooperative work can consume the deadline.
@@ -85,7 +94,7 @@ export async function readCurationPanel(project: string, initial: SeatTickSettin
       if (error) throw error;
       return undefined;
     },
-      () => { if ("error" in base) throw base.error; return base.runs; }, true) };
+      () => { if ("error" in base) throw base.error; return base.runs; }, true, controls.now) };
   } finally {
     clearTimeout(cancel);
     timer.abort();

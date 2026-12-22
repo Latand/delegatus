@@ -1512,6 +1512,22 @@ test("curation shows an interrupted run and its committed work", async () => {
   expect(last.querySelector('[role="status"]')).toBeNull();
 });
 
+test.each(["starting", "unknown"] as const)("curation: an open launch shows its state and reason (%s)", async state => {
+  getAnswer = curatorRecord({ waitingOn: "live-run", live: { id: "curate_open", state: "launching", claimedAt: ago(5), endedAt: null, conversationId: null, failure: null,
+    launch: { state, wait: state === "starting" ? "deployment" : null, deadlineAt: ago(1) } } });
+  const { root } = await mount(); await open(root);
+  const row = cGroup().querySelector('[data-seat-tick-curation-row="running"]')!;
+  expect(row.textContent).toContain(state === "starting" ? "Starting since" : "result unknown");
+  expect(row.querySelector(`[data-seat-tick-curation-launch="${state}"]`)!.textContent)
+    .toBe(state === "starting" ? "Waits for the running deployment to finish." : "Checking whether the launch happened. No second curator is started.");
+});
+
+test("curation: a failed launch names the failure and its cause in plain words", async () => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_refused", state: "failed", claimedAt: ago(20), endedAt: ago(15), conversationId: null, failure: "launch-refused", detail: "fixture cause" } });
+  const { root } = await mount(); await open(root);
+  expect(cGroup().querySelector('[data-seat-tick-curation-row="last"]')!.textContent).toContain("launch refused: fixture cause");
+});
+
 test("curation: a failed run with zero counts shows its result without a counts row", async () => {
   const failed = { id: "curate_failed", state: "failed" as const, claimedAt: ago(20), endedAt: ago(15), conversationId: "conversation_failed", failure: "fixture failure",
     counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };

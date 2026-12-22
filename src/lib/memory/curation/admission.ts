@@ -176,7 +176,7 @@ function archive(pass: CuratorPass, sources: SeatTickAdmissionSources) {
   const paths = [...new Set([...(conversation?.generations.map(g => g.path) ?? []), ...(pass.transcriptPath ? [pass.transcriptPath] : []), ...(pass.launchId ? [`spawn:${pass.launchId}`] : [])])];
   if (paths.length) archiveConversationPaths(pass.project, "archive", paths, snapshot, { boardFor, applyBoardCommand: (input, record) => applyBoardCommand(input, { registrySnapshot: () => record }) });
 }
-export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null) {
+export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null, detail: string | null = null) {
   const current = readPassAuthority(pass.id);
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
@@ -186,13 +186,13 @@ export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure
   const next = patchPass(pass.id, {
     state: partial ? "partial" : settledFailure ? "failed" : "succeeded",
     failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}),
-    endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}),
+    endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}), launchWait: null, launchDetail: detail,
   })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
   const status = next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled";
-  const detail = next.state === "failed" ? `curation: failed, ${next.failure}`
+  const message = next.state === "failed" ? `curation: failed, ${next.failure}`
     : `curation: ${status} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }
-  catch { return `${detail}; archive placement pending`; }
-  return detail;
+  catch { return `${message}; archive placement pending`; }
+  return message;
 }

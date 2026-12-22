@@ -13,11 +13,14 @@ import { curatableImportId } from "../importSync";
 import { selectImportBatch } from "../importCuration";
 import { withSystemRunTask } from "@/lib/tasks/systemRun";
 import { curatorBrief } from "./brief";
-import { admissionHeld, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
+import { admissionHeld, admissionHold, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
 import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { bindLaunch, closeLaunch, findLaunch } from "./launchEvidence";
+import { LAUNCH_GRACE_MS, type LaunchWait } from "./launchState";
+import { redactMonitorText } from "@/lib/monitor/redact";
+import { stateDatabaseBusy, stateLockDeferral } from "@/lib/state/lockWait";
 import { outsideSeatTickWork } from "@/lib/monitor/seatTickWork";
 
-const LAUNCH_GRACE_MS = 15 * 60_000;
 export interface CurationController {
   reconcile(project: string, sweepIsCurrent?: () => boolean): Promise<string | null>;
   launchIfDue(input: SeatTickCheckInput): Promise<string | null>;
@@ -87,12 +90,38 @@ export function curationForSweep(controller: CurationController, projects: reado
     },
   };
 }
+const detailOf = (value: unknown) => {
+  const text = redactMonitorText(value instanceof Error ? value.message : typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
+  return text.slice(0, 200) || null;
+};
+/** Keeps the pass and its claim, with the reason a reader can see. */
+function hold(pass: CuratorPass, wait: LaunchWait, message: string, detail: string | null = null): string {
+  const current = readPassAuthority(pass.id);
+  if (current && passIsLive(current) && (current.launchWait !== wait || (current.launchDetail ?? null) !== detail)) patchPass(pass.id, { launchWait: wait, launchDetail: detail });
+  return message;
+}
+/** Ends a pass that never recorded its conversation, once evidence allows it.
+ * A launch that left a trace is recorded instead of being called failed. */
+async function endLaunch(pass: CuratorPass, ports: CurationPorts, failure: string, sweepIsCurrent: () => boolean, detail: string | null = null): Promise<string | null> {
+  if (pass.conversationId) return settle(pass, ports, failure);
+  const outcome = await closeLaunch(pass, ports.sources);
+  if (!sweepIsCurrent()) return null;
+  const current = readPassAuthority(pass.id);
+  if (!current || !passIsLive(current)) return null;
+  if (outcome.kind === "unknown") return hold(current, "unreadable", "curation: launch result unknown, launch records unreadable");
+  if (outcome.kind === "started") {
+    const bound = bindLaunch(current, outcome.found);
+    const ended = failure.startsWith("abandoned:") || failure === "timed-out" || outcome.found.host === "dead";
+    return ended ? settle(bound, ports, failure, null, detail) : hold(bound, "unproven", "curation: launch result unknown, its conversation exists", detail);
+  }
+  return settle(current, ports, failure === "timed-out" ? "launch-failed" : failure, null, detail ?? current.launchDetail ?? null);
+}
 async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: () => boolean = () => true): Promise<string | null> {
   if (!sweepIsCurrent()) return null;
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
-  if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
-  const held = admissionHeld(pass.project, ports, pass); if (held) return held;
+  if (host.held !== null) return endLaunch(pass, ports, `abandoned: ${host.held}`, sweepIsCurrent);
+  const held = admissionHold(pass.project, ports, pass); if (held) return hold(pass, held.kind, held.text);
   if (!pass.repoDir) return settle(pass, ports, "no-repository");
   if (!pass.launchBody) {
     const readiness = ports.engineReadiness ?? engineReadiness;
@@ -109,10 +138,18 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   }
   const fresh = readPassAuthority(pass.id);
   if (!fresh || !passIsLive(fresh)) return null;
-  const launchBody = await withSystemRunTask(pass.launchBody!, new Date(ports.sources.now()).toISOString());
+  let launchBody: Record<string, unknown>;
+  try { launchBody = await withSystemRunTask(pass.launchBody!, new Date(ports.sources.now()).toISOString()); }
+  catch (error) {
+    if (!sweepIsCurrent()) return null;
+    if (stateLockDeferral(error) || stateDatabaseBusy(error)) return hold(pass, "busy", "curation: launch waits, the state store is busy");
+    return endLaunch(pass, ports, "launch-preparation", sweepIsCurrent, detailOf(error));
+  }
   if (!sweepIsCurrent()) return null;
-  const heldAgain = admissionHeld(pass.project, ports, pass); if (heldAgain) return heldAgain;
-  if (!pass.launchedAt) pass = patchPass(pass.id, { launchedAt: new Date(ports.sources.now()).toISOString() })!;
+  const heldAgain = admissionHold(pass.project, ports, pass); if (heldAgain) return hold(pass, heldAgain.kind, heldAgain.text);
+  // Written before the request leaves: from here on a launch may exist.
+  pass = patchPass(pass.id, { launchedAt: pass.launchedAt ?? new Date(ports.sources.now()).toISOString(), launchWait: null, launchDetail: null })!;
+  if (!passIsLive(pass)) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const authorize = () => {
     if (!sweepIsCurrent()) throw Error("curation sweep ended");
@@ -124,16 +161,22 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   const response = await Promise.race([
     (ports.launch ?? launchAutonomousConversation)(launchBody, authorize),
     new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ports.launchTimeoutMs ?? LAUNCH_GRACE_MS); }),
-  ]).finally(() => { if (timer) clearTimeout(timer); });
+  ]).catch(error => {
+    if (sweepIsCurrent()) hold(pass, "error", "", detailOf(error));
+    throw error;
+  }).finally(() => { if (timer) clearTimeout(timer); });
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterLaunch = host.guard();
-  if (ineligibleAfterLaunch) return settle(pass, ports, `abandoned: ${ineligibleAfterLaunch}`);
+  if (ineligibleAfterLaunch) return endLaunch(readPassAuthority(pass.id) ?? pass, ports, `abandoned: ${ineligibleAfterLaunch}`, sweepIsCurrent);
   if (!passIsLive(readPassAuthority(pass.id))) return null;
-  if (!response) return "curation: launch pending";
+  if (!response) return hold(pass, "no-answer", "curation: launch pending");
   if (response.body.code === "AUTO_UPDATE_DRAIN") {
-    patchPass(pass.id, { launchedAt: null }); return "curation: held for the automatic update";
+    patchPass(pass.id, { launchedAt: null, launchWait: "update" }); return "curation: held for the automatic update";
   }
-  if (response.status < 200 || response.status >= 300) return settle(pass, ports, ["project_account_refused", "ENGINE_NOT_CONNECTED", "service_tier_unavailable"].includes(String(response.body.code)) ? "no-account" : "launch-refused");
+  if (response.status < 200 || response.status >= 300) {
+    const failure = ["project_account_refused", "ENGINE_NOT_CONNECTED", "service_tier_unavailable"].includes(String(response.body.code)) ? "no-account" : "launch-refused";
+    return endLaunch(pass, ports, failure, sweepIsCurrent, detailOf(response.body.error));
+  }
   patchPass(pass.id, { state: response.body.state === "starting" ? "launching" : "running", launchId: typeof response.body.launchId === "string" ? response.body.launchId : null, conversationId: typeof response.body.conversationId === "string" ? response.body.conversationId : null, transcriptPath: typeof response.body.path === "string" ? response.body.path : null });
   return `curation: launched ${pass.id}`;
 }
@@ -144,18 +187,40 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   if (!pass || !passIsLive(pass)) return null;
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
-  if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
-  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
+  if (host.held !== null) return endLaunch(pass, ports, `abandoned: ${host.held}`, sweepIsCurrent);
+  // A prepared launch may have started even when its answer, launch time or
+  // receipt is missing. Look for it before the request can be sent again.
+  if (!pass.conversationId && pass.launchBody) {
+    let found;
+    try { found = await findLaunch(pass, ports.sources); }
+    catch { return sweepIsCurrent() ? hold(pass, "unreadable", "curation: launch result unknown, launch records unreadable") : null; }
+    if (!sweepIsCurrent()) return null;
+    if (!passIsLive(readPassAuthority(pass.id))) return null;
+    if (found) pass = bindLaunch(pass, found);
+    if (found?.host === "dead" && !found.receipt) return settle(pass, ports, "host-died");
+  }
+  if (curationTimedOut(pass, ports.sources.now())) return endLaunch(pass, ports, "timed-out", sweepIsCurrent);
   if (pass.state === "claimed" || !pass.launchedAt) return launch(pass, ports, sweepIsCurrent);
   const observed = await (ports.observe ?? (p => observeSpawnedTurn(p, ports.sources, undefined, LAUNCH_GRACE_MS)))(pass);
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterObserve = host.guard();
-  if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
+  if (ineligibleAfterObserve) return endLaunch(pass, ports, `abandoned: ${ineligibleAfterObserve}`, sweepIsCurrent);
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
-  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
-  if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
+  if (curationTimedOut(pass, ports.sources.now())) return endLaunch(pass, ports, "timed-out", sweepIsCurrent);
+  const hostState = pass.state === "launching" ? ports.sources.registry().spawnHostStateForClientAttempt(pass.clientAttemptId) : null;
+  if (observed.state === "failed") {
+    const kind = observed.failure?.kind ?? "launch-failed";
+    if (!pass.conversationId) return endLaunch(pass, ports, kind, sweepIsCurrent);
+    // An unproven process may still be running; the turn limit bounds this wait.
+    if (kind === "launch-failed" && hostState && hostState !== "dead") return hold(pass, "unproven", "curation: launch result unknown, its process is not confirmed");
+    return settle(pass, ports, kind, null, detailOf(observed.failure?.detail));
+  }
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
-  if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);
+  if (hostState === "live") patchPass(pass.id, { state: "running", launchWait: null, launchDetail: null });
+  if (pass.state === "launching" && !pass.conversationId) {
+    if (ports.sources.now() - Date.parse(pass.launchedAt!) >= LAUNCH_GRACE_MS) return endLaunch(pass, ports, "launch-failed", sweepIsCurrent);
+    return launch(pass, ports, sweepIsCurrent);
+  }
   return null;
 }
 export async function launchCurationIfDue(input: SeatTickCheckInput, ports: CurationPorts): Promise<string | null> {
