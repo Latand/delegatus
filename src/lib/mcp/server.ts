@@ -4966,7 +4966,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     conversationId: entityIdSchema.optional().describe("Where the operator wrote it, when that is not your own conversation."),
     messageRef: entityIdSchema.optional().describe("One of the candidates a quote_ambiguous refusal listed."),
     project: z.string().trim().min(1).max(200).optional().describe("Legatus only: the project the decision is about. Omitted, the project of the conversation."),
-    replaces: z.string().trim().min(1).max(300).optional().describe("decisionId of the earlier decision the operator changed in this new message."),
+    replaces: z.string().trim().min(1).max(300).optional().describe("decisionId of the earlier decision the operator changed in this new message; form:<reviewId>/<questionId> for a form answer."),
   }).strict(),
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),

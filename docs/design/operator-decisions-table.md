@@ -389,6 +389,32 @@ the existing answer path.
 Legatus answer, `answered_by` operator or member, same choice. It still keeps
 the cited rule for the operator (`legatusDecisionMarks.ts:80`).
 
+**As built in S3.** Where this differs from the text above, this list holds.
+
+- Identity is the message and the question: `chat:<operationId>#<16 hex of the
+  normalised question>`, with revision keys `<decision_key>@<message
+  time>#<number>`. The same message and question with a changed decision or
+  comment appends a revision, so `item` and `decision_already_recorded` do not
+  exist. A decision the operator changes in a later message is a new decision
+  that names the earlier one.
+- `choice` is `decision` and `supersedes` is `replaces`. `replaces` takes a
+  decision id; a form answer's is `form:<reviewId>/<questionId>`.
+- `conversationId` names another conversation the caller may read, and
+  `messageRef` picks one of the candidates a `quote_ambiguous` refusal lists.
+- An agent's text answers `quote_agent_authored` and a form answer
+  `form_answer_recorded`; both write nothing.
+- `operator_decisions` gains `form_title` and `question_index`, and
+  `operator_decision_revisions` gains `answered_by_conversation_id` and
+  `cited_rule_hash`, so the Legatus log answers as before from the table. The
+  startup import fills them once from the retired log, and turns its marks into
+  adoption revisions.
+- `legatus_decision_log` and its marks receive no writes from S3 on, and the
+  prune clock is gone. The empty trigger and both tables stay until S5, because
+  an MCP process of an earlier release needs the names. The 90-day window and
+  the 2,000-row cap are now bounds of the read.
+- An adoption stores the kind of person and no member id. An answer somebody
+  already replaced cannot be adopted (409).
+
 ### 3.7 Curator: nightly analysis and the morning form
 
 **Night.** Decision evidence moves from every curation pass to one pass per
