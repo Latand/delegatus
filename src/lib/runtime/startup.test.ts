@@ -1081,7 +1081,7 @@ for (const { fence, phase } of [
   { fence: "none", phase: "refresh" },
 ] as const) test(`an explicit send recovers its recipient while unrelated startup ${phase} is still pending (${fence})`, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-recipient-recovery-"));
-  const { artifactPath, conversation, registry, sessionId } = structuredRestartFixture(directory, "codex", "unhosted");
+  const { artifactPath, conversation, registry, sessionId } = structuredRestartFixture(directory, "codex", fence === "cut" ? "live" : "unhosted");
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeJournalClient(journal);
   projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
@@ -1090,7 +1090,7 @@ for (const { fence, phase } of [
   const host = Object.assign(new ObservedDeliveryHost(ledger), { onStateChange: () => () => {} });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const { holdRestartCutRow, releaseRestartCutRow } = await import("./restartCutHold");
+  const { releaseRestartCutRow, restartCutEvidenceHolds } = await import("./restartCutHold");
   const hostKey = `codex:${sessionId}`;
   const oldStateDir = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = directory;
@@ -1117,6 +1117,9 @@ for (const { fence, phase } of [
     if (file === unrelated?.artifactPath) { entered.resolve(); await release.promise; }
     return readTail(file,...args);
   });
+  /* The held row's evidence is torn until the case repairs it. */
+  const whole = fs.readFileSync(artifactPath, "utf8");
+  if (fence === "cut") fs.appendFileSync(artifactPath, '{"type":"event_msg');
   let recoveries = 0;
   let startupFinished = false;
   let startup: Promise<unknown> | undefined;
@@ -1144,7 +1147,6 @@ for (const { fence, phase } of [
       },
       schedule: () => ({ unref() {} }),
       adopt: async () => {
-        if (fence === "cut") holdRestartCutRow(hostKey);
         if (phase === "adoption") { entered.resolve(); await release.promise; }
         return [];
       },
@@ -1165,7 +1167,11 @@ for (const { fence, phase } of [
     if (fence === "cut") {
       expect(recoveries).toBe(0);
       expect(ledger.writes).toHaveLength(0);
-      releaseRestartCutRow(hostKey);
+      expect(restartCutEvidenceHolds(hostKey)).toBeTrue();
+      expect(journal.operationResult("startup-recipient-send")?.receipt.status).toBe("queued");
+      /* The pass still runs and asks nothing twice: the message has its row
+         judged itself once the evidence reads whole. */
+      fs.writeFileSync(artifactPath, whole);
       await kickStructuredDeliveryQueue();
     }
     await Promise.race([host.sent.promise, Bun.sleep(1_000)]);

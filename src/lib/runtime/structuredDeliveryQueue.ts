@@ -2604,8 +2604,8 @@ export class StructuredDeliveryQueue {
         if (!await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
         this.noteWait(effect, "recovering-host", { lane });
         blockRest("awaiting-host");
-        await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
-        this.noteWait(effect, "awaiting-host", { lane });
+        const waiting = await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
+        if (!waiting) this.noteWait(effect, "awaiting-host", { lane });
         return true;
       }
       /* The live host's state, and the fence that decides whether this message
@@ -2634,8 +2634,8 @@ export class StructuredDeliveryQueue {
         if (!await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
         this.noteWait(effect, "recovering-host", { lane });
         blockRest("awaiting-host");
-        await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
-        this.noteWait(effect, "awaiting-host", { lane });
+        const waiting = await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
+        if (!waiting) this.noteWait(effect, "awaiting-host", { lane });
         return true;
       }
       /* #1560: injection leaves the group here, before a single line of the
@@ -4174,9 +4174,12 @@ export class StructuredDeliveryQueue {
    * marks that case at the reservation call; the same busy error raised later
    * in recovery arrives unmarked and settles failed with every other failure,
    * since trying again there could reserve a second successor.
+   *
+   * Answers whether it recorded what the operation waits for now. The caller
+   * records a missing host only when nothing more exact is known.
    */
-  private async recoverUnavailableHost(effect: DeliveryEffect & { origin?: MessageOrigin }, status?: StructuredOperationStatus | null): Promise<void> {
-    if (!this.recoverHost) return;
+  private async recoverUnavailableHost(effect: DeliveryEffect & { origin?: MessageOrigin }, status?: StructuredOperationStatus | null): Promise<boolean> {
+    if (!this.recoverHost) return false;
     // The progress ledger survives executor replacement. The local map below
     // controls spacing; it cannot grant a fresh budget after a Viewer restart.
     const recordedAttempts = this.port.progress?.get(effect.operationId)?.attempt ?? 0;
@@ -4187,11 +4190,11 @@ export class StructuredDeliveryQueue {
       this.noteWait(effect, "awaiting-host", { wake: "retry",
         detail: `host recovery reached its ${CONTENDED_RECOVERY_ATTEMPTS} attempt limit; awaiting host publication or settlement` });
       this.retrySoon();
-      return;
+      return true;
     }
     this.noteWait(effect, "recovering-host", { attempted: true, wake: "retry" });
     if (this.port.progress?.flush && ((this.port.progress.get(effect.operationId)?.attempt ?? 0) <= recordedAttempts
-      || !this.port.progress.flush())) { this.retrySoon(); return; }
+      || !this.port.progress.flush())) { this.retrySoon(); return false; }
     const reserved = this.port.progress?.get(effect.operationId);
     const releaseAdmissionWait = () => {
       if (reserved) this.port.progress?.releaseRecoveryAttempt?.(effect.operationId, reserved.attempt, reserved.executorId);
@@ -4205,7 +4208,7 @@ export class StructuredDeliveryQueue {
       this.contendedRecoveries.delete(effect.operationId);
       if (recovered) {
         this.rerun = true;
-        return;
+        return false;
       }
       if (await this.port.deferTarget?.(effect.conversationId)) {
         releaseAdmissionWait();
@@ -4213,11 +4216,12 @@ export class StructuredDeliveryQueue {
         // refused competing recovery must not fail its original message.
         this.noteWait(effect, "startup", { wake: "retry" });
         this.retrySoon();
-        return;
+        return true;
       }
       await this.transitionUnlessSettled(effect.operationId, "failed", {
         reason: "structured host recovery did not start; retry the operation",
       });
+      return false;
     } catch (error) {
       if (error instanceof StructuredStageHostGoneError || error instanceof StageAttemptSettledError) {
         try {
@@ -4231,18 +4235,19 @@ export class StructuredDeliveryQueue {
           // ambiguous outcome so the sender cannot safely resend it.
           await this.terminalizeUnverified(effect.operationId, DELIVERY_UNVERIFIED_AFTER_ACTUATION);
         }
-        return;
+        return false;
       }
       if (error instanceof StructuredRecoverySynchronizingError && await this.port.deferTarget?.(effect.conversationId)) {
         releaseAdmissionWait();
         this.noteWait(effect, "startup", { wake: "retry" });
         this.retrySoon();
-        return;
+        return true;
       }
       if (error instanceof StructuredRecoveryHeldForUpdateError) {
         releaseAdmissionWait();
+        this.noteWait(effect, error.waitReason, { wake: "retry", detail: error.message });
         this.retrySoon();
-        return;
+        return true;
       }
       /* An orphan with work in flight is stopped once its grace ends; the
          operation stays queued and names the wait. */
@@ -4250,7 +4255,7 @@ export class StructuredDeliveryQueue {
         releaseAdmissionWait();
         this.noteWait(effect, "recovering-host", { wake: "retry", detail: error.message });
         this.retrySoon();
-        return;
+        return true;
       }
       /* An orphan whose stop was refused holds the send for a bounded time,
          in case the refusal clears (a pending action ends, survivors exit);
@@ -4259,7 +4264,7 @@ export class StructuredDeliveryQueue {
         releaseAdmissionWait();
         this.noteWait(effect, "recovering-host", { wake: "retry", detail: error.message });
         this.retrySoon();
-        return;
+        return true;
       }
       let reason = `structured host recovery failed: ${failureReason(error)}`;
       if (error instanceof StructuredRecoveryContendedError) {
@@ -4267,12 +4272,13 @@ export class StructuredDeliveryQueue {
           ?? (this.contendedRecoveries.get(effect.operationId)?.attempts ?? 0) + 1;
         if (attempts < CONTENDED_RECOVERY_ATTEMPTS) {
           this.deferContendedRecovery(effect, attempts);
-          return;
+          return false;
         }
         reason = `structured host recovery failed after ${attempts} contended attempts: ${failureReason(error)}`;
       }
       this.contendedRecoveries.delete(effect.operationId);
       await this.transitionUnlessSettled(effect.operationId, "failed", { reason: reason.slice(0, 240) });
+      return false;
     }
   }
 

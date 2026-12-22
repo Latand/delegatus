@@ -1,7 +1,7 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
-import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
+import { verifiedBackgroundWorkWhole } from "@/lib/pipelines/backgroundTasks";
 import { backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
@@ -984,7 +984,7 @@ async function terminateVerifiedStructuredOrphan(
     if (!pathname) return false;
     let version: string;
     try { version = fileSignature(fs.statSync(pathname, { bigint: true })); } catch { return false; }
-    const background = await verifiedBackgroundWork(pathname, Date.now());
+    const background = await verifiedBackgroundWorkWhole(pathname, Date.now(), { budgetMs: ORPHAN_BACKGROUND_FOLD_BUDGET_MS });
     if (background.state !== "read" || background.names.length) return false;
     backgroundStands = current => {
       if (current?.artifactPath !== pathname) return false;
@@ -1235,6 +1235,11 @@ export type OrphanedStructuredHostStop =
       refusal of this orphan, which raises the alarm. */
   | { state: "refused"; detail: string; until: number; firstObserved: boolean };
 
+/** What one stop may spend reading an orphan's background work to its end, in
+    slices that each give the loop a turn. A transcript longer than one slice
+    otherwise reads as unreadable work, and an idle orphan is kept for it. */
+const ORPHAN_BACKGROUND_FOLD_BUDGET_MS = 10_000;
+
 /** Work an orphan may still finish on its own: an open turn, pending
     attention, or Claude background shells. Unreadable background evidence
     counts as work. Null when none is in flight. */
@@ -1244,7 +1249,7 @@ async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number):
   if (host?.pendingAttention.length) return "pending attention";
   if (entry.key.engine !== "claude") return null;
   if (!entry.artifactPath) return "background work that cannot be read";
-  const background = await verifiedBackgroundWork(entry.artifactPath, now);
+  const background = await verifiedBackgroundWorkWhole(entry.artifactPath, now, { budgetMs: ORPHAN_BACKGROUND_FOLD_BUDGET_MS });
   if (background.state !== "read") return `background work that cannot be read (${background.reason})`;
   return background.names.length ? `background work (${background.names.join(", ")})` : null;
 }

@@ -5191,6 +5191,7 @@ export const en = {
   "delivery.wait.recovering-host": "starting the agent’s window",
   "delivery.wait.recovery-contended": "starting the agent’s window waits behind another change",
   "delivery.wait.evidence-unreadable": "the delivery state could not be read; trying again",
+  "delivery.wait.restart-check": "checking whether the restart cut this agent’s turn off; the message goes out right after",
   "delivery.wait.update-handoff": "held while Delegatus hands over to an update",
   "delivery.wait.update-drain": "held while an update finishes the current work",
   "delivery.wait.compacting": "held while this conversation is compacted",

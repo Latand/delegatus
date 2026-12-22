@@ -30,6 +30,7 @@ import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability
 import { recordedAgentScope, recordedScopeProcess } from "./agentScope";
 import { republishStructuredDeliveryHost, structuredDeliveryRegistration } from "./structuredDeliveryController";
 import { processLaunchedAt } from "./liveness";
+import { structuredHostOrphaned } from "./orphanedHost";
 import { turnSilenceProgress } from "./turnSilence";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { recoverDeadStructuredConversation, structuredHostProcessAlive } from "./structuredRecovery";
@@ -437,14 +438,19 @@ export async function dispatchStructuredControl(
           if (!republished) {
             // A native Codex process can survive its Viewer connection. Reclaim
             // that verified socket before reporting the conversation resumed.
-            const recovered = conversation.engine === "codex"
+            // An engine whose recorded owner process is gone reaches nobody:
+            // recovery stops it once it is idle, or after its grace, and
+            // starts the successor. Its own reason answers while it waits.
+            const orphaned = structuredHostOrphaned(entry);
+            const recovered = conversation.engine === "codex" || orphaned
               ? await (dependencies.recover ?? recoverDeadStructuredConversation)({
                 path: request.path || generation.path,
                 conversationId: conversation.id,
-                reconnectLiveHost: true,
+                ...(conversation.engine === "codex" ? { reconnectLiveHost: true } : {}),
               }, { registry })
               : null;
-            if (!recovered || recovered.conversationId !== conversation.id || recovered.reconnected !== true) {
+            if (!recovered || recovered.conversationId !== conversation.id
+              || (recovered.reconnected !== true && !(orphaned && recovered.spawned))) {
               return { status: 503, body: { error: "structured recovery ownership is unavailable" } };
             }
             return resumed(recovered.spawned, Boolean(recovered.hold));

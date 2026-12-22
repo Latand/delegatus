@@ -3671,6 +3671,140 @@ test.each((["codex", "claude"] as const).flatMap(engine =>
   });
 });
 
+/** More transcript than one background read takes, older than the turn it
+    precedes. */
+function longHistory(): Record<string, unknown>[] {
+  const timestamp = new Date(Date.now() - 10 * 60_000).toISOString();
+  return Array.from({ length: 150 }, (_, index) => ({ type: "assistant", uuid: `history-${index}`, timestamp,
+    message: { model: "claude", content: [{ type: "text", text: "x".repeat(64 * 1024) }] } }));
+}
+
+/** An agent whose turn ended before the restart and whose engine is gone. */
+function endedConversation(journal: RuntimeJournal, index: number): CutConversation {
+  const records = closedClaudeTurn(`ended-${index}`);
+  const ended = incumbentConversation("claude", cutSessionId(index), deadEngine(2_000_001_000 + index), [...longHistory(), ...records]);
+  appendHostLedger(ended, closedTurnLedger("T1", records));
+  markHosted(ended, "idle");
+  runtimeSession(journal, ended);
+  return ended;
+}
+
+/** Fires each deferral timer in turn until `done`, and answers the waits they
+    were armed with added up: the time that has passed on the server. */
+async function waitThroughProbes(done: () => boolean, limitMs: number, beforeEach: () => void = () => {}): Promise<number> {
+  let waited = 0;
+  while (!done() && waited < limitMs && scheduledProbes.length > 0) {
+    beforeEach();
+    const probe = scheduledProbes.pop()!;
+    scheduledProbes.length = 0;
+    waited += probe.delayMs;
+    await probe.callback();
+    await settle(() => done() || scheduledProbes.length > 0, 150);
+  }
+  return waited;
+}
+
+test("after a restart one live agent that keeps writing delays no ended agent, and a message to one of them arrives once", async () => {
+  await withJournal(async (journal) => {
+    const engine = Bun.spawn(["sleep", "120"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      const live = incumbentConversation("claude", cutSessionId(401), captureProcessIdentity(engine.pid));
+      const write = () => appendTranscript(live, [{ type: "assistant", uuid: crypto.randomUUID(), timestamp: new Date().toISOString(),
+        message: { model: "claude", content: [{ type: "tool_use", id: crypto.randomUUID(), name: "Bash" }] } }]);
+      const ended = [402, 403, 404].map(index => endedConversation(journal, index));
+      const cut = incumbentConversation("claude", cutSessionId(405), deadEngine(2_000_001_405), [...longHistory(), ...midToolTranscript("claude")]);
+      expect(operatorSend(journal, ended[0]!, "send-after-restart", "status after the restart?").status).not.toBe("rejected");
+
+      const ledger = createFakeDeliveryLedger();
+      const registry = new AgentRegistry(live.registryFile);
+      const before = registry.readOnlySnapshot().entries[live.hostKey]!;
+      const answered = performance.now();
+      expect((await successorBoot(live.registryFile, journal, ledger, { registry })).error).toBeNull();
+      const messages = () => continuationsIn(ledger).filter(text => text === "status after the restart?");
+      const waited = await waitThroughProbes(() => messages().length > 0 && restartContinuations(ledger).length > 0, 60_000, write);
+      expect(waited + performance.now() - answered).toBeLessThan(30_000);
+      expect(messages()).toHaveLength(1);
+      expect(restartContinuations(ledger)).toHaveLength(1);
+      expect(structuredStartupDeferral()?.hostKeys ?? []).not.toEqual(expect.arrayContaining(ended.map(item => item.hostKey)));
+
+      /* Nothing is sent twice while the live agent goes on, and nothing takes
+         its row or its engine. */
+      for (let probe = 0; probe < 5 && scheduledProbes.length > 0; probe += 1) await waitThroughProbes(() => false, 1, write);
+      expect(ledger.writes).toHaveLength(2);
+      expect(journal.operationResult("send-after-restart-operation")?.receipt.status).not.toBe("failed");
+      expect(restartCuts(live.registryFile).filter(item => item.hostKey !== live.hostKey)).toMatchObject([{ hostKey: cut.hostKey }]);
+      expect(engine.exitCode).toBeNull();
+      expect(registry.readOnlySnapshot().entries[live.hostKey]).toMatchObject({
+        claimEpoch: before.claimEpoch, claimOwner: before.claimOwner, structuredHost: { process: before.structuredHost!.process, activeTurnRef: CUT_TURN } });
+    } finally {
+      engine.kill();
+      await engine.exited;
+    }
+  });
+}, 60_000);
+
+test("a held row that can be decided is decided on its own cadence while another held row keeps moving", async () => {
+  await withJournal(async (journal) => {
+    const moving = incumbentConversation("claude", cutSessionId(406), deadEngine(2_000_001_406));
+    fs.appendFileSync(moving.artifactPath, '{"type":"assist');
+    const cut = incumbentConversation("claude", cutSessionId(407), deadEngine(2_000_001_407));
+    const whole = fs.readFileSync(cut.artifactPath, "utf8");
+    fs.appendFileSync(cut.artifactPath, '{"type":"assist');
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(cut.registryFile);
+    expect((await successorBoot(cut.registryFile, journal, ledger, { registry })).error).toBeNull();
+    expect([...structuredStartupDeferral()!.hostKeys].sort()).toEqual([moving.hostKey, cut.hostKey].sort());
+
+    const write = () => fs.appendFileSync(moving.artifactPath, "x");
+    await waitThroughProbes(() => false, 3_000, write);
+    expect(ledger.writes).toEqual([]);
+    fs.writeFileSync(cut.artifactPath, whole);
+    const waited = await waitThroughProbes(() => ledger.writes.length > 0, 60_000, write);
+    expect(waited).toBeLessThanOrEqual(8_000);
+    expect(restartContinuations(ledger)).toHaveLength(1);
+    expect(restartCuts(cut.registryFile)).toMatchObject([{ hostKey: cut.hostKey }]);
+    await settle(() => structuredStartupDeferral()?.hostKeys.length === 1);
+    expect(structuredStartupDeferral()?.hostKeys).toEqual([moving.hostKey]);
+  });
+}, 30_000);
+
+test("a held row reaches its own cap while another held row keeps moving", async () => {
+  await withJournal(async (journal) => {
+    const moving = incumbentConversation("claude", cutSessionId(408), deadEngine(2_000_001_408));
+    fs.appendFileSync(moving.artifactPath, '{"type":"assist');
+    const torn = incumbentConversation("claude", cutSessionId(409), deadEngine(2_000_001_409));
+    fs.appendFileSync(torn.artifactPath, '{"type":"assist');
+    runtimeSession(journal, torn);
+    expect(operatorSend(journal, torn, "send-to-a-still-row", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(torn.registryFile);
+    expect((await successorBoot(torn.registryFile, journal, ledger, { registry })).error).toBeNull();
+    const waited = await waitThroughProbes(() => ledger.writes.length > 0, 180_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    /* 1 + 2 + 4 + 8 + 16 + 30 seconds, as for a row held alone. */
+    expect(waited).toBeGreaterThanOrEqual(60_000);
+    expect(waited).toBeLessThanOrEqual(75_000);
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
+    expect(obligationsFor(torn.registryFile)).toEqual([]);
+  });
+}, 60_000);
+
+test("a message to a row whose evidence never comes to rest is taken up within a bound, once", async () => {
+  await withJournal(async (journal) => {
+    const moving = incumbentConversation("claude", cutSessionId(410), deadEngine(2_000_001_410));
+    fs.appendFileSync(moving.artifactPath, '{"type":"assist');
+    runtimeSession(journal, moving);
+    expect(operatorSend(journal, moving, "send-to-a-moving-row", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(moving.registryFile);
+    expect((await successorBoot(moving.registryFile, journal, ledger, { registry })).error).toBeNull();
+    const waited = await waitThroughProbes(() => ledger.writes.length > 0, 420_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    expect(waited).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(waited).toBeLessThanOrEqual(6 * 60_000);
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
+    expect(obligationsFor(moving.registryFile)).toEqual([]);
+  });
+}, 90_000);
+
 /** Drive every admitted send to a durable outcome, including sends whose fake
     host is held across later turns. The runner's parent bounds a hung test. */
 async function completeDirectDeliveries(journal: RuntimeJournal): Promise<void> {

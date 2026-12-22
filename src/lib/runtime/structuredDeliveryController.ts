@@ -1791,9 +1791,13 @@ export async function bindStructuredDeliveryQueue(
       }
       let startupAdmission: Pick<import("./structuredRecovery").StructuredRecoveryRequest,
         "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim"> = {};
-      if (startupPending && !startupRecoveryReady) {
+      const hostKey = sessionKeyId({ engine: conversation.engine, sessionId: generation.id });
+      /* The pass can run for minutes after it held a row, and the held rows
+         are asked again only once it ends. A message waiting for one has that
+         row judged now, on its own. */
+      if (startupPending && (!startupRecoveryReady || restartCutEvidenceHolds(hostKey))) {
         if (!startupRecipientGuards.has(conversation.id) && startupRecipientGuards.size >= 256) {
-          throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity");
+          throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity", { waitReason: "startup" });
         }
         const { prepareStructuredStartupRecipient } = await import("./startup");
         const prepared = await prepareStructuredStartupRecipient(registry, conversation.id, undefined, admission.operationId);
@@ -1805,9 +1809,9 @@ export async function bindStructuredDeliveryQueue(
          the message stays queued and recovery is asked again. Recovery
          refuses the row itself for every other caller; this answers the
          queue before a transport or a candidate is even looked up. */
-      if (restartCutEvidenceHolds(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }))) {
+      if (restartCutEvidenceHolds(hostKey)) {
         throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError(
-          "recovery is held until the conversation's restart cut evidence is decided",
+          "recovery is held until the conversation's restart cut evidence is decided", { waitReason: "restart-check" },
         );
       }
       const recover = dependencies.recover

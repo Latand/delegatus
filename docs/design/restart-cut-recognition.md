@@ -566,21 +566,50 @@ A row that is undecided, or whose stamp moved, is:
   hostKeys)`, which bypasses the cached ready result) when a row's files now
   read stable. That pass decides the row before its adoption step, so a cut is
   recorded and continued once in the same Viewer, with no second restart
-  needed (C4). The next probe comes one second after any held stamp moved, and
-  the delay doubles to thirty seconds only while nothing moves;
+  needed (C4). Every held row has its own cadence: its next probe comes one
+  second after its own stamp moved, and its delay doubles to thirty seconds
+  only while nothing about that row changes. Rows that can be decided go to one
+  pass over those rows alone, so a row that keeps moving delays no other;
 - **reported**: the deferral message (`structuredStartupDeferral`) names it,
   as it names rows held for pipeline evidence;
 - **never recorded**.
 
-Once the delay has reached its thirty-second cap with nothing moving (about a
-minute in all) and the row still cannot be decided, pending work adopts it as
+Once a row's delay has reached its thirty-second cap with nothing moving (about
+a minute in all) and the row still cannot be decided, pending work adopts it as
 #1281 allows today, and nothing is recorded: the retry has happened, and the
-pending message is what takes the conversation up. A row without pending work
-stays held and re-probed for as long as this process lives, and the next
-Viewer asks it again, since it is still the predecessor's.
+pending message is what takes the conversation up. The cap is the row's own. A
+row whose evidence never comes to rest, or that no probe can read, admits
+pending work after five minutes in all. A row without pending work stays held
+and re-probed for as long as this process lives, and the next Viewer asks it
+again, since it is still the predecessor's.
 
-A row that keeps moving belongs to an engine that is still writing. Its turn
-is in flight, and the row is decided when the writing stops.
+A row that keeps moving usually belongs to an engine that is still writing. Its
+turn is in flight, and the row is decided when the writing stops. Admitting
+pending work to it is no licence to replace that engine: recovery still refuses
+a live owner, and an engine whose owner process is gone is stopped only when it
+is idle or its grace has ended (`stopOrphanedStructuredHost`).
+
+**Reading background work to the end.** An ended turn needs the transcript's
+background work, and one read of it stops at 4 MiB. Recognition therefore folds
+slice by slice, gives the event loop a turn after each, and stops after ten
+seconds for all of its rows together; the next probe goes on from there. A row
+whose transcript is still being folded has progressed, so its delay stays at
+one second. The fold keeps rows of its own in memory, because readers that take
+one slice at a time can occupy every row of the shared cache. One record longer
+than a slice is scanned to its end and passed over when it names no background
+work. One that does name some still refuses.
+
+**A message to a held row.** The message stays queued and says that the restart
+check is what it waits for (`restart-check`). No settlement deadline ends it
+while the hold stands, and a fresh window begins when the row is released.
+Releasing a row wakes both drains. While the pass still runs, a message has its
+own recipient's row judged on demand. A send that finds the host `registering`
+or `recovering` waits as well: the journal rejects a command for such a host as
+`no-claim`, which used to end the message although the host was seconds away.
+
+**An idle engine without an owner.** A message or an explicit resume retires it
+through the orphan ladder and starts the successor. Its background work is read
+to the end first, so a long transcript no longer passes for running work.
 
 ### The same rule at an orderly release
 

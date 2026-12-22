@@ -4,7 +4,9 @@
  * decided, or that moved after it was. Until the deferral re-probe decides
  * such a row or reaches its cap, nothing replaces the predecessor's ownership
  * of it, and that includes the on-demand recovery a queued message asks for.
- * The message stays queued and is tried again. Stage recovery holds until
+ * The message stays accepted for as long as the hold stands: no settlement
+ * deadline ends it (sendSettlement.ts), and it is tried again as soon as its
+ * row is released. Rows are released one by one. Stage recovery holds until
  * the evidence is resolved, including after the pending-work cap.
  *
  * Kept on the process object: instrumentation and routes can load separate
@@ -25,7 +27,8 @@ function unresolvedHostKeys(): Set<string> {
 
 export function holdRestartCutRow(hostKey: string, options: { admitPendingWork?: boolean } = {}): void {
   unresolvedHostKeys().add(hostKey);
-  if (!options.admitPendingWork) heldHostKeys().add(hostKey);
+  if (options.admitPendingWork) heldHostKeys().delete(hostKey);
+  else heldHostKeys().add(hostKey);
 }
 
 /** A pass decided the row: nothing holds it any more. */
@@ -34,11 +37,15 @@ export function releaseRestartCutRow(hostKey: string): void {
   unresolvedHostKeys().delete(hostKey);
 }
 
-/** Replaces the held set with what a completed pass still holds. */
-export function setRestartCutHeldRows(hostKeys: Iterable<string>, options: { admitPendingWork?: boolean } = {}): void {
+/** Replaces the held set with what a completed pass still holds. Each row has
+    its own cap, past which pending work may take it. */
+export function setRestartCutHeldRows(
+  hostKeys: Iterable<string>,
+  options: { admitPendingWork?: (hostKey: string) => boolean } = {},
+): void {
   const unresolved = new Set(hostKeys);
   shared.__llvRestartCutUnresolvedHostKeys = unresolved;
-  shared.__llvRestartCutHeldHostKeys = options.admitPendingWork ? new Set() : new Set(unresolved);
+  shared.__llvRestartCutHeldHostKeys = new Set([...unresolved].filter(key => !options.admitPendingWork?.(key)));
 }
 
 export function restartCutEvidenceHolds(hostKey: string): boolean {
