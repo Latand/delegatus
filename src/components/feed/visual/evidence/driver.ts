@@ -268,7 +268,9 @@ async function reading(page: Page, phone: boolean) {
       for (let node = walker.nextNode(); node; node = walker.nextNode()) if (!node.parentElement!.closest(".tl-fig, table") && (node.textContent ?? "").trim()) lines.push(...textRects(node));
       return lines;
     });
-    const placed = [...document.querySelectorAll<HTMLElement>(".tl-fig")].map((figure, index, all) => {
+    /* A row far from the screen is not laid out: its box has a stand-in height, and what is in it has no place yet. */
+    const laidOut = [...document.querySelectorAll<HTMLElement>(".tl-fig")].filter((figure) => figure.checkVisibility({ contentVisibilityAuto: true }));
+    const placed = laidOut.map((figure, index, all) => {
       const box = figure.getBoundingClientRect();
       const over = Math.max(...words.filter((line) => line.bottom <= box.top + 1).map((line) => line.bottom));
       const under = Math.min(...words.filter((line) => line.top >= box.bottom - 1).map((line) => line.top));

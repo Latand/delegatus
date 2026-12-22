@@ -3058,6 +3058,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "visual.diagram.scrolls": "Гортається вбік",
   "visual.table.scrolls": "Гортається вбік",
   "visual.metrics.against": "проти {what}",
+  "visual.metrics.againstNamed": "порівняно: {what}",
   "visual.metrics.same": "без змін",
   "visual.table.moreColumns": { one: "Гортається вбік · ще {count} стовпець", few: "Гортається вбік · ще {count} стовпці", many: "Гортається вбік · ще {count} стовпців", other: "Гортається вбік · ще {count} стовпця" },
   "visual.notDrawn.chart": "Графік не намальовано",

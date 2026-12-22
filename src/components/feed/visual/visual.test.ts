@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { DIAGRAM_LIMITS } from "@/diagram-frame/protocol";
+import { translate } from "@/lib/i18n";
 import { appendRuntimeLiveTurnDelta, completeRuntimeLiveTurnItem, runtimeLiveTurnItems, type RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
 
 import { advanceMdStream, createMdStream, mdBlocks, sortedRowOrder } from "../markdown";
@@ -10,6 +11,7 @@ import { estimateDiagramSize } from "./diagramEstimate";
 import { cachedDiagram, clearDiagramCacheForTests, DIAGRAM_CACHE, diagramCacheSize, diagramInputRefusal, outgrown, rememberDiagram } from "./diagramHost";
 import { drawingRoom, openingLeft, readBoxes, shownScale } from "./diagramView";
 import { checkDiagramSvg, withDiagramGround } from "./diagramSvg";
+import { comparison } from "./cards";
 import { axisTitle, splitTitle } from "./Chart";
 import { drawnBlocks, replayTranscript, sourceCauses, type Drawn } from "./replayHarness";
 import { parseCompare, parseMetrics, parseTimeline } from "@/lib/visual/schemas";
@@ -526,4 +528,11 @@ describe("text parts in the live turn", () => {
     expect(runtimeLiveTurnItems(live).map((item) => item.text)).toEqual(["```chart", "```"]);
     expect(runtimeLiveTurnItems(live).every((item) => Boolean(item.partKey))).toBe(true);
   });
+});
+
+test("a metric's change reads as a comparison, whichever form its name was given in", () => {
+  const says = (locale: "en" | "uk", against: string) => comparison(against, (key, values) => translate(locale, key, values));
+  expect(["Last deploy", "yesterday", "vs last week", "SLA"].map((against) => says("en", against))).toEqual(["vs last deploy", "vs yesterday", "vs last week", "vs SLA"]);
+  expect(["минуле розгортання", "попереднього розгортання", "минулої неділі", "Вчора", "проти плану"].map((against) => says("uk", against)))
+    .toEqual(["порівняно: минуле розгортання", "проти попереднього розгортання", "проти минулої неділі", "проти вчора", "проти плану"]);
 });

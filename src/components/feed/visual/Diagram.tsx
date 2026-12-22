@@ -124,17 +124,18 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
   useLayoutEffect(() => {
     const element = box.current;
     if (!element) return;
-    const pane = scrollRoot(element);
+    const pane = scrollRoot(element), holder = element.parentElement!;
     const read = () => {
-      const column = element.parentElement!.clientWidth;
-      if (column <= 0) return;
-      const right = element.parentElement!.getBoundingClientRect().left + column;
+      const column = holder.clientWidth;
+      /* A refused diagram gives its place to one line; the card that left measures nothing more. */
+      if (column <= 0 || !element.isConnected) return;
+      const right = holder.getBoundingClientRect().left + column;
       const next = { room: Math.floor(Math.min(column, element.clientWidth) - 24), free: pane ? Math.max(0, Math.floor(pane.getBoundingClientRect().left + pane.clientWidth - right - BESIDE)) : 0 };
       setPlace((now) => (now.room === next.room && now.free === next.free ? now : next));
     };
     read();
     const observer = new ResizeObserver(read);
-    observer.observe(element.parentElement!);
+    observer.observe(holder);
     if (pane) observer.observe(pane);
     return () => observer.disconnect();
   }, []);

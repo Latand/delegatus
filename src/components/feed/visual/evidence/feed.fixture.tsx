@@ -93,6 +93,9 @@ function transcript(turns: Turn[]): string[] {
         ? { type: "response_item", timestamp: at, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: part.text }] } }
         : { type: "assistant", uuid: `a-${i}-${n}`, timestamp: at, requestId: `req_${i}`, message: { id: `msg_${i}-${n}`, role: "assistant", stop_reason: last ? "end_turn" : "tool_use", usage: USAGE, content: [{ type: "text", text: part.text }] } }));
     });
+    /* Claude answers a tool's result before its turn ends, with no words when there is nothing to add. */
+    if (ENGINE === "claude" && parts.length && "call" in parts.at(-1)!) lines.push(JSON.stringify({ type: "assistant", uuid: `a-${i}-end`, timestamp: at,
+      message: { id: `msg_${i}-end`, role: "assistant", stop_reason: "end_turn", usage: USAGE, content: [] } }));
     if (ENGINE === "codex" && turn.answer !== null) lines.push(JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_complete", turn_id: `turn-${i}` } }));
   });
   return lines;
