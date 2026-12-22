@@ -39,6 +39,15 @@ function backgroundStart(taskId: string) {
   };
 }
 
+/* The turn that started the command has ended; only the command runs on.
+   The registry's turn marker is left set, as an orphan's stays once nobody
+   reads its events: the transcript proves it stale. An orphan whose turn is
+   still open is never stopped (structuredRecovery.test.ts). */
+function turnEnded(at: number) {
+  return { type: "assistant", timestamp: new Date(at).toISOString(),
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "started in the background" }] } };
+}
+
 function completed(taskId: string) {
   return { type: "user", timestamp: new Date(T0 + 1_000).toISOString(), message: { role: "user",
     content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>` } };
@@ -53,7 +62,7 @@ async function orphan(options: { taskReported?: boolean } = {}) {
   const output = path.join(tasks, `${taskId}.output`);
   const tree = await orphanWriterTree({ backgroundTaskOutput: output });
   const artifactPath = path.join(directory, `${sessionId}.jsonl`);
-  fs.writeFileSync(artifactPath, [backgroundStart(taskId), ...options.taskReported ? [completed(taskId)] : []]
+  fs.writeFileSync(artifactPath, [backgroundStart(taskId), turnEnded(T0), ...options.taskReported ? [completed(taskId), turnEnded(T0 + 2_000)] : []]
     .map(record => `${JSON.stringify(record)}\n`).join(""));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const key = { engine: "claude" as const, sessionId };
