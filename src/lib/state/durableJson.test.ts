@@ -85,3 +85,17 @@ for (const failure of ["none", "write", "file flush", "rename", "directory flush
     expect(fs.statSync(target).mode & 0o777).toBe(failure === "none" || failure === "directory flush" ? 0o600 : previousMode);
   });
 }
+
+test("a write without a disk sync still replaces the file whole", () => {
+  const target = path.join(SANDBOX, "unsynced.json");
+  fs.writeFileSync(target, "old\n");
+  const flush = spyOn(fs, "fsyncSync");
+  try {
+    writeJsonDurably(target, { next: true }, { space: 0, sync: false });
+    expect(flush).not.toHaveBeenCalled();
+    expect(fs.readFileSync(target, "utf8")).toBe('{"next":true}\n');
+    writeJsonDurably(target, { next: 2 }, { space: 0 });
+    expect(flush).toHaveBeenCalled();
+  } finally { flush.mockRestore(); }
+  expect(fs.readdirSync(SANDBOX).filter(name => name.startsWith(".unsynced.json"))).toEqual([]);
+});
