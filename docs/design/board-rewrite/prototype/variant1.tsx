@@ -6,12 +6,12 @@
    capsule beside it, and one line that adds what the name does not say. */
 
 import { MessageCircleQuestion, MoreHorizontal } from "lucide-react";
-import { useRef, type ReactNode, type RefObject } from "react";
+import { useRef, type ComponentType, type ReactNode, type RefObject } from "react";
 
 import { COLUMN_NAMES, TASKS, links, type ColumnId, type Doing, type Link, type Task } from "./data";
 import { Attached, ColumnMore, Fold, Links, Strip, Summary, menuBeside, usePhoneColumns, type Layout } from "./frame";
 import { chainMenu } from "./menus";
-import { Answer, Capsule, Dot, FloatMenu, ModelMark, More, Node, Sheet, Title, Tokens, noPrice, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board } from "./parts";
+import { Answer, Capsule, Dot, FloatMenu, ModelMark, More, Node, Sheet, Title, Tokens, noPrice, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board, type Groups } from "./parts";
 import { Scene } from "./scenes";
 import { say, shotsOf, stagesOf, text } from "./say";
 
@@ -25,7 +25,7 @@ function Place({ link }: { link: Link }) {
 }
 
 /** A wide card: one line, with the room given to the place the lane stands at. The state starts under that place and may run on under the stages ahead. */
-function LongChain({ task }: { task: Task }) {
+export function LongChain({ task }: { task: Task }) {
   const row = links(task);
   const here = row.findIndex((link) => link.at === "here");
   return (
@@ -42,7 +42,7 @@ function LongChain({ task }: { task: Task }) {
 }
 
 /** A narrow card and the phone: the same chain standing up, what is behind it folded into a count. */
-function TallChain({ task, tokens, wide = false }: { task: Task; tokens: ReactNode; wide?: boolean }) {
+export function TallChain({ task, tokens, wide = false }: { task: Task; tokens: ReactNode; wide?: boolean }) {
   const row = links(task);
   const past = row.filter((link) => link.at === "past");
   const ahead = row.filter((link) => link.at === "ahead");
@@ -120,19 +120,23 @@ function Opened({ task }: { task: Task }) {
   );
 }
 
-function Card({ task, board, layout }: { task: Task; board: Board; layout: Layout }) {
+export interface CardProps { task: Task; board: Board; layout: Layout }
+/** What another drawing of the card puts in place of the chain and of the opened card's content (../open-card). */
+export interface CardInside { closed?: (tokens: ReactNode) => ReactNode; opened?: ReactNode }
+
+export function Card({ task, board, layout, closed, opened: inside }: CardProps & CardInside) {
   const { opened, props } = useCard(task, board);
   const spending = board.spend === task.id;
   const long = layout === "wide";
   const tokens = <Tokens task={task} open={spending} onToggle={board.setSpend} />;
-  const chain = opened ? null : task.stages ? (long ? <LongChain task={task} /> : <TallChain task={task} tokens={tokens} wide={layout === "phone"} />)
+  const chain = opened ? null : closed ? closed(tokens) : task.stages ? (long ? <LongChain task={task} /> : <TallChain task={task} tokens={tokens} wide={layout === "phone"} />)
     : <p className="v1-plain"><Dot task={task} /><Capsule task={task} /><span>{say(task.state)}</span></p>;
   return (
     <article className="v1-card" {...props} data-layout={layout} data-spending={spending ? "" : undefined}>
       {layout === "phone" && !opened ? null : <More task={task} board={board}><MoreHorizontal aria-hidden /></More>}
       <div className="v1-top"><Title task={task} opened={opened} />{long ? tokens : null}</div>
       {chain}
-      {opened ? <Opened task={task} /> : null}
+      {opened ? inside ?? <Opened task={task} /> : null}
       {long || !(opened || !task.stages) ? null : tokens}
       {layout === "phone" && !opened ? <Attached task={task} /> : null}
       {spending ? <Flap task={task} /> : null}
@@ -162,36 +166,39 @@ function ShareBar({ id }: { id: ColumnId }) {
   );
 }
 
-function Column({ id, board, layout }: { id: ColumnId; board: Board; layout: Layout }) {
+/** The board takes the card and its menu from the caller, so ../open-card draws both on the same columns. */
+export interface BoardParts { card?: ComponentType<CardProps>; menu?: (task: Task) => Groups }
+
+function Column({ id, board, layout, card: One = Card }: { id: ColumnId; board: Board; layout: Layout } & BoardParts) {
   const body = useRef<HTMLDivElement>(null);
   useWholeLines(body, `${board.opened}:${board.spend}`);
   return (
     <section className="v1-column" data-column={id} aria-label={say(COLUMN_NAMES[id])}>
       <header className="v1-header"><h2>{say(COLUMN_NAMES[id])}</h2><span>{TASKS[id].length}</span><ColumnMore id={id} /><ShareBar id={id} /></header>
-      <div className="br-body" ref={body}>{TASKS[id].map((task) => <Card key={task.id} task={task} board={board} layout={layout} />)}</div>
+      <div className="br-body" ref={body}>{TASKS[id].map((task) => <One key={task.id} task={task} board={board} layout={layout} />)}</div>
     </section>
   );
 }
 
-export function Desktop1({ root }: { root: RefObject<HTMLDivElement | null> }) {
+export function Desktop1({ root, card, menu = chainMenu }: { root: RefObject<HTMLDivElement | null> } & BoardParts) {
   const board = useBoard();
   return (
     <div className="v1-board" data-spending={board.spend ? "" : undefined}>
-      <Column id="inbox" board={board} layout="narrow" />
-      <Column id="work" board={board} layout="wide" />
+      <Column id="inbox" board={board} layout="narrow" card={card} />
+      <Column id="work" board={board} layout="wide" card={card} />
       <Strip id="waiting" />
-      <Column id="done" board={board} layout="narrow" />
-      {board.menu ? <FloatMenu key={board.menu.task.id} label={say(board.menu.task.title)} groups={chainMenu(board.menu.task)} place={menuBeside(root, board.menu.anchor)} onClose={() => board.setMenu(null)} /> : null}
+      <Column id="done" board={board} layout="narrow" card={card} />
+      {board.menu ? <FloatMenu key={board.menu.task.id} label={say(board.menu.task.title)} groups={menu(board.menu.task)} place={menuBeside(root, board.menu.anchor)} onClose={() => board.setMenu(null)} /> : null}
     </div>
   );
 }
 
-export function Phone1() {
+export function Phone1({ card: One = Card, menu = chainMenu }: BoardParts) {
   const board = useBoard();
   const columns = usePhoneColumns({
     meta: (id) => <ShareBar id={id} />,
-    card: (task) => <Card key={task.id} task={task} board={board} layout="phone" />,
+    card: (task) => <One key={task.id} task={task} board={board} layout="phone" />,
     board,
   });
-  return <>{columns}{board.menu ? <Sheet title={say(board.menu.task.title)} groups={chainMenu(board.menu.task)} onClose={() => board.setMenu(null)} /> : null}</>;
+  return <>{columns}{board.menu ? <Sheet title={say(board.menu.task.title)} groups={menu(board.menu.task)} onClose={() => board.setMenu(null)} /> : null}</>;
 }

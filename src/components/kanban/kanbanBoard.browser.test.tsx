@@ -57101,7 +57101,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
   /* Runs in the page: what a person could not read or press, as short lines. */
   const read = (): Reading => {
     const out: Reading = { text: [], contrast: [], cards: [], headers: [], wide: [] };
-    const roots = [...document.querySelectorAll<HTMLElement>("[data-br-board], [data-br-menu], .br-tag")];
+    const roots = [...document.querySelectorAll<HTMLElement>("[data-br-board], [data-br-menu], [data-oc-window], .br-tag")];
     const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
     const rgba = (colour: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = colour; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data] as number[]; };
     const over = (top: number[], under: number[]) => { const a = top[3]! / 255; return [0, 1, 2].map((i) => top[i]! * a + under[i]! * (1 - a)).concat(255); };
@@ -57122,7 +57122,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         range.selectNodeContents(walker.currentNode);
         for (const box of range.getClientRects()) {
           const top = box.width < 2 ? null : document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-          if (!top || !(top === holder || holder.contains(top) || (top.contains(holder) && top.closest("[data-br-board], [data-br-menu], .br-tag")))) continue;
+          if (!top || !(top === holder || holder.contains(top) || (top.contains(holder) && top.closest("[data-br-board], [data-br-menu], [data-oc-window], .br-tag")))) continue;
           const hidden = (at: HTMLElement | null): boolean => {
             if (!at || at === root.parentElement) return false;
             const style = getComputedStyle(at);
@@ -57150,9 +57150,9 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
     lines.forEach((one, i) => lines.slice(i + 1).forEach((two) => {
       if (Math.min(one.box.right, two.box.right) - Math.max(one.box.left, two.box.left) > 2 && Math.min(one.box.bottom, two.box.bottom) - Math.max(one.box.top, two.box.top) > 4) out.text.push(`overlap: ${one.words} / ${two.words}`);
     }));
-    for (const mark of document.querySelectorAll("[data-br-board] :is(.br-dot, .br-node, .br-capsule, .v2-spine > i, .v3-beads i)")) {
+    for (const mark of document.querySelectorAll(":is([data-br-board], [data-oc-window]) :is(.br-dot, .br-node, .br-capsule, .v2-spine > i, .v3-beads i, .oc-dot, .oc-mark, .oc2-rails > i, .oc3-track > :is(i, b, button))")) {
       const box = mark.getBoundingClientRect();
-      const under = lines.find((line) => line.holder.closest("[data-br-card]") === mark.closest("[data-br-card]") && !line.holder.closest("[data-br-spend-pop]") && Math.min(line.box.right, box.right) - Math.max(line.box.left, box.left) > 1 && Math.min(line.box.bottom, box.bottom) - Math.max(line.box.top, box.top) > 1);
+      const under = lines.find((line) => line.holder.closest("[data-br-card], [data-oc-window]") === mark.closest("[data-br-card], [data-oc-window]") && (!mark.closest("[data-oc-window]") || line.holder.closest("[data-oc-sheet]") === mark.closest("[data-oc-sheet]")) && !line.holder.closest("[data-br-spend-pop]") && Math.min(line.box.right, box.right) - Math.max(line.box.left, box.left) > 1 && Math.min(line.box.bottom, box.bottom) - Math.max(line.box.top, box.top) > 1);
       if (under && !mark.contains(under.holder)) out.text.push(`a mark over: ${under.words}`);
     }
     /* A stage's mark or the capsule never runs into the next one. */
@@ -57168,10 +57168,13 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
     const seen = (element: HTMLElement) => element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
     for (const card of document.querySelectorAll<HTMLElement>("[data-br-card]")) {
       const id = card.dataset.brCard!;
-      const dot = card.querySelector<HTMLElement>(".br-dot")!;
-      const size = dot.getBoundingClientRect().width;
-      if (size < 6 || size > 8) out.cards.push(`${id}: dot ${size}`);
-      if (dot.firstElementChild!.childElementCount > 3) out.cards.push(`${id}: dot popover ${dot.firstElementChild!.childElementCount} lines`);
+      const dots = [...card.querySelectorAll<HTMLElement>(".br-dot, .oc-dot")];
+      if (!dots.length) out.cards.push(`${id}: no dot`);
+      for (const dot of dots) {
+        const size = dot.getBoundingClientRect().width;
+        if (size < 6 || size > 8) out.cards.push(`${id}: dot ${size}`);
+        if ((dot.firstElementChild?.childElementCount ?? 0) > 3) out.cards.push(`${id}: dot popover ${dot.firstElementChild!.childElementCount} lines`);
+      }
       if (card.scrollWidth > card.clientWidth + 1) out.wide.push(id);
       if (card.querySelector("input, textarea, [contenteditable]")) out.cards.push(`${id}: an editor in the card`);
       if (card.hasAttribute("data-opened") || card.matches(":focus-within, [data-menu]") || card.querySelector("[data-br-spend-pop]")) continue;
@@ -57191,20 +57194,24 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
     return out;
   };
   const clean: Reading = { text: [], contrast: [], cards: [], headers: [], wide: [] };
+  /** One fixture of the directory in a browser of its own, with its stylesheet; `stop` closes both. */
+  const stage = async (entry: string, sheet: string) => {
+    const { serveEvidenceFixture: serve, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const { default: postcss } = await import("postcss");
+    const { default: tailwind } = await import("@tailwindcss/postcss");
+    const css = (await postcss([tailwind()]).process(fs.readFileSync(sheet, "utf8"), { from: path.resolve(sheet) })).css;
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "board-rewrite-"));
+    const served = await serve(bundle, entry, { "/style.css": () => new Response(css, { headers: { "content-type": "text/css" } }) });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser: Browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    return { base: served.base, bundle, browser, stop: async () => { await browser.close(); served.stop(); sockets.close(); fs.rmSync(bundle, { recursive: true, force: true }); } };
+  };
+  const now = new Date("2026-12-21T16:05:00Z");
 
   browserTest("three variants: one board of tasks, six frames each, whole and legible in uk and en, dark and light", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-rewrite");
     fs.mkdirSync(out, { recursive: true });
-    const { serveEvidenceFixture: serve, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
-    const { default: postcss } = await import("postcss");
-    const { default: tailwind } = await import("@tailwindcss/postcss");
-    const sheet = path.resolve("docs/design/board-rewrite/prototype/prototype.css");
-    const css = (await postcss([tailwind()]).process(fs.readFileSync(sheet, "utf8"), { from: sheet })).css;
-    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "board-rewrite-"));
-    const served = await serve(bundle, "docs/design/board-rewrite/prototype/board.fixture.tsx", { "/style.css": () => new Response(css, { headers: { "content-type": "text/css" } }) });
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser: Browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-    const now = new Date("2026-12-21T16:05:00Z");
+    const { base, bundle, browser, stop } = await stage("docs/design/board-rewrite/prototype/board.fixture.tsx", "docs/design/board-rewrite/prototype/prototype.css");
     const failures: string[] = [];
     const tasks: string[] = [];
     const DESKTOP = { width: 1440, height: 900 };
@@ -57214,7 +57221,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
     const MENU = { 1: "webhook", 2: "clients", 3: "clients" } as const;
     const frame = async (variant: 1 | 2 | 3, name: string, view: { width: number; height: number }, scheme: "light" | "dark", lang: "uk" | "en", act?: (page: Page) => Promise<void>) => {
       const phone = view.width < 600;
-      const { context, page, pageErrors } = await openFixture(browser, `${served.base}?variant=${variant}#p=atlas`, view, scheme, lang, "reduce", phone, phone ? 2 : 1, now);
+      const { context, page, pageErrors } = await openFixture(browser, `${base}?variant=${variant}#p=atlas`, view, scheme, lang, "reduce", phone, phone ? 2 : 1, now);
       const label = `v${variant}-${name}`;
       try {
         page.setDefaultTimeout(20_000);
@@ -57438,7 +57445,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       expect(new Set(tasks).size).toBe(1);
       expect(failures).toEqual([]);
       /* The reading sees a cut title, a pale word and a stray button. */
-      const { context, page } = await openFixture(browser, `${served.base}?variant=1#p=atlas`, DESKTOP, "dark", "en", "reduce", false, 1, now);
+      const { context, page } = await openFixture(browser, `${base}?variant=1#p=atlas`, DESKTOP, "dark", "en", "reduce", false, 1, now);
       await page.locator("[data-br-card]").first().waitFor();
       await page.mouse.move(700, 58);
       expect(await page.evaluate(read)).toEqual(clean);
@@ -57446,11 +57453,181 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       const broken = await page.evaluate(read);
       expect([broken.text.length > 0, broken.contrast.length > 0, broken.cards.length]).toEqual([true, true, 1]);
       await context.close();
-    } finally {
-      await browser.close();
-      served.stop();
-      sockets.close();
-      fs.rmSync(bundle, { recursive: true, force: true });
-    }
+    } finally { await stop(); }
+  }, 360_000);
+
+  /*
+   * The opened card of the chosen direction (docs/design/board-rewrite/open-card/README.md):
+   * three answers to how several pipelines, loose conversations and time stand
+   * together, each opened, scrolled and followed into the large window.
+   */
+  browserTest("open card: several pipelines, conversations alone and time, three variants, nine frames each", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-rewrite-open-card");
+    fs.mkdirSync(out, { recursive: true });
+    const { base, bundle, browser, stop } = await stage("docs/design/board-rewrite/open-card/board.fixture.tsx", "docs/design/board-rewrite/open-card/open-card.css");
+    const failures: string[] = [];
+    type Variant = 1 | 2 | 3;
+    type Scene = "parts" | "receipt";
+    interface Shot { variant: Variant; name: string; scene: Scene; w: number; h: number; scheme?: "light" | "dark"; lang?: "uk" | "en"; act?: (page: Page, note: (holds: boolean, message: string) => void) => Promise<void> }
+    const settle = (page: Page) => page.waitForTimeout(260);
+    const frame = async ({ variant, name, scene, w, h, scheme = "dark", lang = "uk", act }: Shot) => {
+      const phone = w < 600;
+      const label = `v${variant}-${name}`;
+      const note = (holds: boolean, message: string) => { if (!holds) failures.push(`${label}: ${message}`); };
+      const { context, page, pageErrors } = await openFixture(browser, `${base}?variant=${variant}&first=${scene}#p=atlas`, { width: w, height: h }, scheme, lang, "reduce", phone, phone ? 2 : 1, now);
+      try {
+        page.setDefaultTimeout(20_000);
+        await page.locator("[data-br-card]").first().waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        await act?.(page, note);
+        if (!phone) await page.mouse.move(700, 58);
+        await settle(page);
+        for (const [what, list] of Object.entries(await page.evaluate(read)) as [string, string[]][]) for (const line of new Set(list)) failures.push(`${label} ${what} · ${line}`);
+        const tag = await page.locator(".br-tag").evaluate((at) => {
+          const words = document.createRange();
+          words.selectNodeContents(at);
+          const own = words.getBoundingClientRect();
+          /* The number takes no pointer, so the page answers with what lies under it. */
+          const over = [0.05, 0.25, 0.5, 0.75, 0.95].flatMap((along) => [0.2, 0.8].map((down) => document.elementFromPoint(own.left + own.width * along, own.top + own.height * down))).flatMap((under) => [...under?.childNodes ?? []].filter((node) => {
+            words.selectNodeContents(node);
+            return node.nodeType === Node.TEXT_NODE && [...words.getClientRects()].some((rect) => Math.min(rect.right, own.right) - Math.max(rect.left, own.left) > 1 && Math.min(rect.bottom, own.bottom) - Math.max(rect.top, own.top) > 1);
+          })).map((node) => node.textContent);
+          return { words: at.textContent, over: over[0] ?? "", whole: own.left >= 0 && own.right <= innerWidth && own.top >= 0 && own.bottom <= innerHeight };
+        });
+        note(tag.words!.includes(String(variant)) && tag.whole && !tag.over, `variant number ${JSON.stringify(tag)}`);
+        await page.screenshot({ path: path.join(name.startsWith("read") ? bundle : out, `${label}.png`) });
+        failures.push(...pageErrors.map((error) => `${label} page error · ${error}`));
+      } catch (error) {
+        await page.screenshot({ path: path.join(out, `${label}-stopped.png`) }).catch(() => {});
+        failures.push(`${label} stopped · ${String(error).split("\n")[0]}`);
+      } finally { await context.close(); }
+    };
+    const TALKS = { parts: 16, receipt: 9 } as const;
+    /* The card opens where it stands: summary first, then the work, no editor, every row a whole target that says who, on what, when and how long. */
+    const open = (scene: Scene) => async (page: Page, note: (holds: boolean, message: string) => void) => {
+      const title = page.locator(`[data-br-card=${scene}] .br-title button`);
+      const before = (await title.boundingBox())!;
+      await title.click();
+      await page.locator(`[data-br-card=${scene}][data-opened] .oc-work`).waitFor();
+      await settle(page);
+      const after = (await title.boundingBox())!;
+      note(Math.abs(before.x - after.x) < 1 && Math.abs(before.y - after.y) < 1, "the title moved");
+      const seen = await page.locator(`[data-br-card=${scene}]`).evaluate((card) => {
+        const rows = [...card.querySelectorAll<HTMLElement>("[data-oc-talk]")];
+        const top = (selector: string) => card.querySelector(selector)!.getBoundingClientRect().top;
+        return {
+          order: top(".br-title") < top(".br-summary") && top(".br-summary") < top(".oc-work"),
+          rows: rows.length, low: rows.filter((row) => row.getBoundingClientRect().height < (innerWidth < 600 ? 44 : 32)).map((row) => row.dataset.ocTalk),
+          bare: rows.filter((row) => ![".oc-who b", ".oc-about", "time", ".oc-long", ".oc-result", ".oc-go"].every((part) => row.querySelector(part)) || !row.querySelector(".oc-who svg")).map((row) => row.dataset.ocTalk),
+          /* The lengths' column, the names' column: one edge each. */
+          edges: [".oc-row time", ".oc3-row time"].map((time) => new Set([...card.querySelectorAll(time)].map((at) => Math.round(at.getBoundingClientRect().right))).size).filter((n) => n > 1).length,
+        };
+      });
+      note(seen.order && seen.rows >= 3 && !seen.low.length && !seen.bare.length && !seen.edges, `opened: ${JSON.stringify(seen)}`);
+    };
+    /* Every conversation of the task can be reached from the card, whatever stands folded at rest. */
+    const all = (variant: Variant, scene: Scene) => async (page: Page, note: (holds: boolean, message: string) => void) => {
+      await open(scene)(page, note);
+      const card = page.locator(`[data-br-card=${scene}]`);
+      const shut = card.locator("[data-oc-fold] > [aria-expanded=false], [data-oc-rest]");
+      for (let left = await shut.count(); left; left = await shut.count()) await shut.first().click();
+      const ids = await card.locator("[data-oc-talk]").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.ocTalk!));
+      note(ids.length === TALKS[scene] && new Set(ids).size === ids.length, `reached ${ids.length} of ${TALKS[scene]}`);
+      if (variant === 2 && scene === "parts") {
+        /* Newest first; a pipeline's row leaves only its own conversations, and a second press brings the rest back. */
+        const starts = await card.locator("[data-oc-talk] time").allInnerTexts();
+        const minutes = starts.map((clock) => { const [h, m] = clock.split(":").map(Number); return h! * 60 + m!; });
+        note(minutes.every((minute, index) => !index || minute <= minutes[index - 1]!), `order ${starts.join(" ")}`);
+        await card.locator("[data-oc-only=refund]").click();
+        note(await card.locator("[data-oc-talk]").evaluateAll((rows) => rows.length === 4 && rows.every((row) => (row as HTMLElement).dataset.ocTalk!.startsWith("refund"))), "the filter shows other pipelines");
+        await card.locator("[data-oc-only=refund]").click();
+        note(await card.locator("[data-oc-talk]").count() === TALKS.parts, "the filter does not let go");
+      }
+      if (variant === 3) {
+        /* One axis: a later start never stands to the left of an earlier one, and work side by side overlaps. */
+        const bars = await card.locator("[data-oc-talk]").evaluateAll((rows) => rows.map((row) => { const box = row.querySelector(".oc3-track > b")!.getBoundingClientRect(); return { id: (row as HTMLElement).dataset.ocTalk!, left: box.left, right: box.right }; }));
+        const bar = (id: string) => bars.find((entry) => entry.id === id)!;
+        const [one, two, later] = scene === "parts" ? ["refund-build-2", "plan-design", "plan-build"] : ["repeat", "journal", "journal"];
+        note(bar(one).left < bar(two).right && bar(two).left < bar(one).right && bar(later).left >= bar(one).left, `axis ${JSON.stringify(bars)}`);
+      }
+    };
+    /* A press on a row opens that conversation in the large window; the next one is a press away, and Escape leaves the card as it was. */
+    const follow = (scene: Scene, id: string, back = false) => async (page: Page, note: (holds: boolean, message: string) => void) => {
+      await open(scene)(page, note);
+      const scrolled = () => page.locator(`[data-br-card=${scene}]`).evaluate((card) => card.closest(".br-body")!.scrollTop);
+      const row = page.locator(`[data-br-card=${scene}] [data-oc-talk=${id}]`);
+      await row.scrollIntoViewIfNeeded();
+      await row.click();
+      const window = page.locator("[data-oc-window]");
+      await window.waitFor();
+      const at = await scrolled();
+      const shape = await window.evaluate((layer) => ({
+        shown: (layer as HTMLElement).dataset.ocWindow, inert: document.getElementById("root")!.inert, focus: layer.contains(document.activeElement),
+        others: layer.querySelectorAll("[data-oc-talk]").length, current: layer.querySelectorAll("[data-oc-talk][aria-current]").length, steps: layer.querySelectorAll("[data-oc-step]").length, all: layer.querySelectorAll("[data-oc-all]").length,
+      }));
+      note(shape.shown === id && shape.inert && shape.focus && shape.steps === 2 && (shape.all === 1 || (shape.others > 2 && shape.current === 1)), `window ${JSON.stringify(shape)}`);
+      const step = window.locator("[data-oc-step]:not(:disabled)").first();
+      await step.click();
+      const moved = await window.getAttribute("data-oc-window");
+      note(moved !== id, "the step stays on the same conversation");
+      await page.keyboard.press("Escape");
+      await window.waitFor({ state: "detached" });
+      note(await page.locator(`[data-br-card=${scene}][data-opened]`).count() === 1 && Math.abs(await scrolled() - at) < 2, "closing the window moved the card");
+      if (back) return;
+      await row.click();
+      await window.waitFor();
+    };
+    const list = (page: Page) => page.locator("[data-oc-all]").click().then(() => page.locator("[data-oc-sheet]").waitFor());
+    /** The phone's second frame: the same card, scrolled until its agents fill the page. */
+    const agents = async (page: Page) => {
+      await page.locator("[data-br-card=parts] .oc-work").evaluate((work) => { const body = work.closest(".br-body")!; body.scrollTop += work.getBoundingClientRect().top - body.getBoundingClientRect().top - 12; });
+      await page.waitForTimeout(420);
+    };
+    /* The closed card is one answer for all three: each pipeline that is not over by its name and chain, the agents at work, the rest counted. */
+    const closed = async (page: Page, note: (holds: boolean, message: string) => void) => {
+      const seen = await page.evaluate(() => Object.fromEntries(["parts", "receipt", "night"].map((id) => {
+        const card = document.querySelector(`[data-br-card=${id}]`)!;
+        return [id, [card.querySelectorAll(".oc-closed-lane .v1-long").length, card.querySelectorAll(".oc-now").length, card.querySelector(".oc-over")?.textContent ?? "", card.getBoundingClientRect().bottom <= innerHeight]];
+      })));
+      note(JSON.stringify(seen) === JSON.stringify({ parts: [2, 1, "Завершено: 1 конвеєр і 1 розмова", true], receipt: [0, 2, "Завершено: 7 розмов", true], night: [2, 0, "", true] }), `closed ${JSON.stringify(seen)}`);
+    };
+    const [D, P] = [{ w: 1440, h: 900 }, { w: 390, h: 844 }];
+    const then = (...acts: NonNullable<Shot["act"]>[]): Shot["act"] => async (page, note) => { for (const act of acts) await act(page, note); };
+    const shots = ([1, 2, 3] as const).flatMap((variant): Shot[] => [
+      { variant, name: "open-dark-uk", scene: "parts", ...D, act: open("parts") },
+      { variant, name: "open-light-en", scene: "parts", ...D, scheme: "light", lang: "en", act: open("parts") },
+      { variant, name: "talks-dark-uk", scene: "receipt", ...D, act: open("receipt") },
+      { variant, name: "closed-dark-uk", scene: "parts", ...D, act: closed },
+      { variant, name: "phone-open-dark-uk", scene: "parts", ...P, act: open("parts") },
+      { variant, name: "phone-agents-dark-uk", scene: "parts", ...P, act: then(open("parts"), agents) },
+      { variant, name: "phone-talks-dark-uk", scene: "receipt", ...P, act: open("receipt") },
+      { variant, name: "window-dark-uk", scene: "parts", ...D, act: follow("parts", "plan-build") },
+      { variant, name: "phone-window-dark-uk", scene: "parts", ...P, act: follow("parts", "plan-build") },
+      /* Beyond the nine: the phone's list of the same task, and the closed cards there. */
+      { variant, name: "extra-phone-list-dark-uk", scene: "parts", ...P, act: then(follow("parts", "plan-build"), list) },
+      ...(variant === 1 ? [{ variant, name: "extra-phone-closed-dark-uk", scene: "parts", ...P } satisfies Shot] : []),
+      /* Read and not kept: everything unfolded, the other theme and language, and the widths between. */
+      { variant, name: "read-all-light-en", scene: "parts", ...D, scheme: "light", lang: "en", act: all(variant, "parts") },
+      { variant, name: "read-all-talks-uk", scene: "receipt", w: 1280, h: 800, act: all(variant, "receipt") },
+      { variant, name: "read-1024-light-uk", scene: "parts", w: 1024, h: 768, scheme: "light", act: open("parts") },
+      { variant, name: "read-window-light-en", scene: "receipt", w: 1200, h: 800, scheme: "light", lang: "en", act: follow("receipt", "driver") },
+      { variant, name: "read-phone-360-light-en", scene: "parts", w: 360, h: 740, scheme: "light", lang: "en", act: all(variant, "parts") },
+      { variant, name: "read-phone-430-uk", scene: "receipt", w: 430, h: 932, act: all(variant, "receipt") },
+      { variant, name: "read-phone-list-light-en", scene: "receipt", ...P, scheme: "light", lang: "en", act: then(follow("receipt", "driver"), list) },
+    ]);
+    try {
+      const queue = [...shots];
+      await Promise.all(Array.from({ length: 5 }, async () => { for (let shot = queue.shift(); shot; shot = queue.shift()) await frame(shot); }));
+      expect(failures).toEqual([]);
+      /* The reading sees a bar over a word and a cut row. */
+      const { context, page } = await openFixture(browser, `${base}?variant=3&first=parts#p=atlas`, { width: D.w, height: D.h }, "dark", "uk", "reduce", false, 1, now);
+      await open("parts")(page, () => {});
+      await page.mouse.move(700, 58);
+      expect(await page.evaluate(read)).toEqual(clean);
+      await page.addStyleTag({ content: "[data-oc-talk=plan-build] .oc3-track{translate:0 18px}[data-oc-talk=plan-critic] .oc-line{height:26px;overflow:hidden}" });
+      const broken = await page.evaluate(read);
+      expect([broken.text.some((line) => line.startsWith("a mark over")), broken.text.some((line) => line.startsWith("cut across"))]).toEqual([true, true]);
+      await context.close();
+    } finally { await stop(); }
   }, 360_000);
 });

@@ -84,3 +84,6 @@ driver also writes three extras: the dot's popover, 1024 px and an opened phone 
 variant. `boot.ts` empties the evidence fixture's own board, `data.ts` holds the
 tasks, `parts.tsx`, `frame.tsx` and `menus.ts` what the variants share, and
 `variant1.tsx` to `variant3.tsx` one direction each.
+
+The opened card of variant 1, for a task with several pipelines or none, is drawn
+in three ways in [`open-card/`](open-card/README.md).

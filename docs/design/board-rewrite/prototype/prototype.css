@@ -192,7 +192,7 @@
 .v1-plain > .br-dot { margin-top: 4px; }
 
 .v1-long { --gap: 14px; display: grid; }
-@media (max-width: 1200px) { .v1-long { --gap: 9px; } }
+@media (max-width: 1320px) { .v1-long { --gap: 9px; } }
 .v1-long > li { display: flex; min-width: 0; flex-direction: column; align-items: flex-start; padding-right: var(--gap); }
 .v1-long > li:is([data-last], .v1-under) { padding-right: 0; }
 .v1-line { position: relative; display: flex; align-items: center; gap: 3px; align-self: stretch; height: 14px; margin-right: calc(-1 * var(--gap)); }
