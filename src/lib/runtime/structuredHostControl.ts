@@ -182,10 +182,12 @@ export function structuredHostKillRefFromRegistry(
   if (typeof process.bootEpoch !== "string" || process.bootEpoch.length === 0) {
     return { ok: false, error: `host boot epoch is unknown (pid ${process.pid} was recorded without one)`, owner };
   }
-  const conversation = Object.values(file.conversations)
-    .find((candidate) => candidate.engine === key.engine && (dependencies.conversationId
-      ? candidate.id === dependencies.conversationId && candidate.generations.some(generation => generation.id === key.sessionId)
-      : candidate.generations.at(-1)?.id === key.sessionId)) ?? null;
+  /* Asked again after every await and before every signal of a termination, so
+     it reads the rows of this session alone, never the whole history. */
+  const conversation = registryConversationsForEntryKey(file, sessionKeyId(key))
+    .find((candidate) => dependencies.conversationId
+      ? candidate.id === dependencies.conversationId
+      : candidate.generations.at(-1)?.id === key.sessionId) ?? null;
   if (!conversation) {
     return { ok: false, error: "the registry row is not the current generation of any conversation", owner };
   }

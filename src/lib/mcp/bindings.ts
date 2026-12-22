@@ -67,7 +67,7 @@ import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
-import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
+import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
 import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
@@ -349,6 +349,7 @@ import {
 import { parseSelectedContextRef } from "@/lib/selection/selectedContext";
 import { noWriterAdmitted } from "@/lib/state/admissionWitness";
 import { stateLockDeferral } from "@/lib/state/lockWait";
+import { isRetryableReportSend } from "@/lib/bridge/reportRetry";
 import { RETRYABLE_TELEGRAM_BOT_CODES, readTelegramBotRefusals, type TelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
 import { voiceTools } from "./voiceTools";
@@ -4903,13 +4904,6 @@ function reportDestinations(seq: number, telegram: ReportTelegramDelivery | null
   };
 }
 
-/** Codes a replay of the same key may re-send on. `send_uncertain` is never
-    one: a second public post is worse than a missing one. */
-function isRetryableReportSend(code: string | null | undefined): boolean {
-  return !!code && code !== "send_uncertain" && code !== "send_partial"
-    && RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode);
-}
-
 /**
  * Post a report's stored Telegram copy through the bot service, silently and
  * as HTML, using the stored origin's bot receipt and idempotent under the given
@@ -4994,8 +4988,12 @@ async function productionSendReportTelegram(input: ReportTelegramSend, control: 
       ...(result.refusals ? { refusals: readTelegramBotRefusals(result.refusals).map(r => ({ bot: r.bot.username ?? r.bot.name, code: r.code })) } : {}) };
   } catch (error) {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
+      /* `admission: "refused"` proves the route never ran, so no bot attempt is
+         counted. Without it the handler may have posted: the attempt counts, and
+         the replay's unchanged bot key reads that receipt before any send. */
+      const deferred = error.details.reportSendDeferred === true || error.details.admission === "refused";
       return { ok: false, code: error.details.reportSendDeferred === true ? "telegram_failed" : error.details.code, message: error.message,
-        ...(error.details.reportSendDeferred === true ? { deferred: true } : {}),
+        ...(deferred ? { deferred: true } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals).map(r => ({ bot: r.bot.username ?? r.bot.name, code: r.code })) } : {}) };
     }
     return { ok: false, code: "telegram_failed", message: error instanceof Error ? error.message : String(error) };
@@ -9298,7 +9296,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const attribution = attributionOf(dependencies);
   const legatus = attribution.via ? null : currentLegatusSeat(attribution.conversationId);
   if (legatus) {
-    if (text(args.machine)) throw new McpToolRefusal("Legatus agenda messages address a local project seat", { code: "orchestrator_relay_refused" });
+    if (text(args.machine)) refuseLegatusRemoteSeat();
     const named = required(args, "project");
     const project = forRecovery ? null : resolveOrchestratorToolProject(named, dependencies);
     const recipient = project ? orchestratorSeatFor(project).active?.conversationId ?? null : null;
@@ -9352,6 +9350,10 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
 
 function refuseLinkedLegatus(): never {
   throw new McpToolRefusal(LINKED_LEGATUS_REFUSAL.message, { code: LINKED_LEGATUS_REFUSAL.code, outcome: "not-executed" });
+}
+
+function refuseLegatusRemoteSeat(): never {
+  throw new McpToolRefusal(LEGATUS_REMOTE_SEAT_REFUSAL.message, { code: LEGATUS_REMOTE_SEAT_REFUSAL.code, outcome: "not-executed" });
 }
 
 function assertLinkedSeatRecipient(args: McpToolArgs): void {

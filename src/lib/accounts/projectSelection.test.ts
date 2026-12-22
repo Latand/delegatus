@@ -545,3 +545,21 @@ test("an automatic move onto a hidden account parks the work; placed work on it 
   expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [SPARE] })).toBe(false);
   expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [] })).toBe(true);
 });
+
+test("placed work holds its account by the same rule with a binding and without one, except a bound Claude account without room", () => {
+  const reset = Math.floor(NOW / 1_000) + 3600;
+  for (const engine of ["claude", "codex"] as const) {
+    for (const bindings of [[], [binding(RESERVED), binding(SPARE)].map((row) => ({ ...row, engine }))]) {
+      const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
+        project: ATLAS, engine, accountId: SPARE, observations: row ? [{ ...row, engine }] : [], bindings, now: NOW, inactiveIds });
+      const keepsWithoutRoom = engine === "claude" && bindings.length > 0;
+      expect(holds(observation(SPARE, 40, reset))).toBe(true);
+      expect(holds(null)).toBe(true);
+      expect(holds(observation(SPARE, 100, reset))).toBe(keepsWithoutRoom);
+      expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(keepsWithoutRoom);
+      expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
+    }
+    /* A pool that dropped the account no longer holds the work there. */
+    expect(placedAccountHolds({ project: ATLAS, engine, accountId: SPARE, observations: [], bindings: [{ ...binding(RESERVED), engine }], now: NOW, inactiveIds: [] })).toBe(false);
+  }
+});
