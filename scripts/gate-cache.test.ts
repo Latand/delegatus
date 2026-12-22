@@ -51,6 +51,10 @@ test("package cache locations reach checks without changing their reusable input
   const local = checkEnvironment({ ...caches, GOTOOLCHAIN: "local" });
   expect(checkInputEnvironment(local)).toEqual({ GOTOOLCHAIN: "local" });
   expect(environmentFingerprint(local)).not.toBe(environmentFingerprint(checkEnvironment(caches)));
+  // Unset means "auto" to Go, so a pin of the default keeps an unpinned pass.
+  const pinned = checkEnvironment({ ...caches, GOTOOLCHAIN: "auto" });
+  expect(checkInputEnvironment(pinned)).toEqual({});
+  expect(environmentFingerprint(pinned)).toBe(environmentFingerprint(checkEnvironment(caches)));
 });
 
 test("pre-push isolation preserves the public CPU headroom setting", () => {
@@ -113,8 +117,6 @@ test("a raw environment keys every variable that would reach a check", () => {
 test("checks never receive a producer's session, authority or endpoint, and producer and publication share one key", () => {
   const forge = path.join(fixture(), "agent-forge", "lane");
   const { producer, viewer } = agentEnvironments({ PATH: "/usr/local/bin:/usr/bin", LANG: "C.UTF-8", USER: "builder", SHELL: "/bin/bash" }, forge);
-  // A stage pins the toolchain selector before starting the hook.
-  producer.GOTOOLCHAIN = "auto";
   const publication = { ...viewer, ...pipelinePublicationHookEnv(viewer), LLV_PRIVACY_KNOWN_VALUES_FILE: "lessons.json",
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: "forge-helper", LLV_GATE_PUSH_DEADLINE: "1000" };
   const checks = checkEnvironment(producer);

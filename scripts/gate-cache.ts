@@ -130,6 +130,9 @@ const IDENTITY = /^GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)$/;
 /** Admission, placement and the signal boundary decide where and when a check
  * runs, never what it checks. The boundary's host epoch is keyed instead. */
 const TRANSPORT = /^(?:LLV_SIGNAL_SANDBOX|LLV_CHECK_(?:BROKER|ADMISSION_FILE)|LLV_(?:GATE|CPU|OWNED)_[A-Z0-9_]+|DELEGATUS_(?:GATE_CPU_HEADROOM|CHECK_(?:ADMISSION_OWNER|BROKER))|(?:LLV|DELEGATUS)_(?:AGENT_CPU|CPU_PRESSURE[A-Z0-9_]*|WORK_(?:SCOPE_)?CPU_QUOTA)|LLV_DOCKER_NSENTER_SHIMS|DBUS_SESSION_BUS_ADDRESS|(?:HTTPS?|NO|ALL)_PROXY|(?:https?|no|all)_proxy|SSL_CERT_(?:FILE|DIR)|NODE_EXTRA_CA_CERTS)$/;
+/** Go reads an unset selector as "auto". Publication pins that value and an
+ * earlier stage launch may not, so both name one input. */
+const defaultInput = (name: string, value: string | undefined) => name === "GOTOOLCHAIN" && value === "auto";
 const declaredInputs = (env: Partial<NodeJS.ProcessEnv>) => new Set((env.LLV_GATE_CHECK_ENV ?? "").split(",").map(name => name.trim()).filter(Boolean));
 
 /** One environment for every reusable check, whoever starts the hook: a stage
@@ -158,7 +161,7 @@ export function checkInputEnvironment(source: Partial<NodeJS.ProcessEnv>): Recor
   // The installed admission launcher stands for the interpreter it recorded.
   const env = withoutGateAdmissionLauncher(source);
   const declared = declaredInputs(env);
-  const names = new Set([...Object.keys(env).filter(name => KEYED.test(name) && name !== "PATH"), ...declared]);
+  const names = new Set([...Object.keys(env).filter(name => KEYED.test(name) && name !== "PATH" && !defaultInput(name, env[name])), ...declared]);
   return Object.fromEntries([...names].filter(name => !ROOTS.has(name)).sort()
     .map(name => [name, Object.hasOwn(env, name) ? env[name] ?? null : null]));
 }
@@ -189,7 +192,7 @@ export function environmentFingerprint(source: Partial<NodeJS.ProcessEnv>): stri
   const inputs = Object.entries(env).filter(([name, value]) => {
     if (value === undefined || ROOTS.has(name) || name === "LLV_SIGNAL_SANDBOX" || name.startsWith("LLV_GATE_PUBLICATION_")
       || /^(?:GIT_CONFIG(?:_COUNT|_PARAMETERS)?|GIT_CONFIG_(?:KEY|VALUE)_\d+)$/.test(name)) return false;
-    return declared.has(name) || (!BOOKKEEPING.has(name) && !IDENTITY.test(name) && !/^LLV_PRIVACY_[A-Z0-9_]+$/.test(name)
+    return declared.has(name) || (!BOOKKEEPING.has(name) && !defaultInput(name, value) && !IDENTITY.test(name) && !/^LLV_PRIVACY_[A-Z0-9_]+$/.test(name)
       && (KEYED.test(name) || !TRANSPORT.test(name)));
   })
     .map(([name, value]) => [name, name === "PATH" ? checkEnvironment({ PATH: value, LLV_AGENT_FORGE_DIR: env.LLV_AGENT_FORGE_DIR }).PATH : value])
