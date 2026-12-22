@@ -3402,6 +3402,32 @@ async function prepareStructuredStartupRecipientOnce(
   } };
 }
 
+/** What a pass checkpoint holds: each read it kept, by identity. A read
+    replaced by a newer one is a new identity. A resumed membership census
+    keeps its object and advances its cursor in place, so its progress is a
+    read of its own. */
+function startupCheckpointReads(checkpoint: StartupPassCheckpoint): Set<unknown> {
+  const reads = new Set<unknown>();
+  for (const value of checkpoint.restartCuts.values()) reads.add(value);
+  for (const value of checkpoint.transcripts.values()) reads.add(value);
+  for (const runtime of [checkpoint.runtime, checkpoint.continuationSessions]) {
+    if (!runtime) continue;
+    for (const value of runtime.sessions.values()) reads.add(value);
+    if (runtime.effects) reads.add(`effects:${runtime.effects.version ?? ""}:${runtime.effects.afterEventSeq}:${runtime.effects.complete}`);
+  }
+  const census = checkpoint.census;
+  if (census) {
+    reads.add(census);
+    reads.add(`census:${census.completed}:${census.total ?? ""}:${census.value ? "done" : "open"}`);
+  }
+  return reads;
+}
+
+function startupCheckpointAdvanced(before: ReadonlySet<unknown>, checkpoint: StartupPassCheckpoint): boolean {
+  for (const read of startupCheckpointReads(checkpoint)) if (!before.has(read)) return true;
+  return false;
+}
+
 /** Next instrumentation starts adoption in the background for the active Viewer release. */
 export async function adoptStructuredHostsAtStartup(
   dependencies: StructuredStartupDependencies = {},
@@ -3460,12 +3486,22 @@ function startStructuredHostPass(
         bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true }));
       assertStartupBudget(budget, "structured startup pass deadline exceeded");
     }
+    const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
     const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
         adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
-    }));
+    })).catch((error: unknown) => {
+      /* A pass that ran out of budget keeps what it read in the checkpoint.
+         When this attempt added to it, the next attempt continues from there
+         at the first retry delay, since the pass is making headway. */
+      if (error instanceof StructuredStartupDeadlineError && checkpoint && readBefore
+        && current.checkpoint === checkpoint && startupCheckpointAdvanced(readBefore, checkpoint)) {
+        Object.assign(error, { resumable: true });
+      }
+      throw error;
+    });
     if (!isolatedRowRetry && !deferredStartup) dependencies.deploymentHandoff?.close(true);
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;

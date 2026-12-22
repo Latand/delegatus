@@ -7509,7 +7509,11 @@ export class AgentRegistry {
       JSON view is a copy nobody else holds, frozen all the way down before a
       reader sees it, as the SQLite store's view is. */
   readOnlySnapshot(): RegistryFile {
-    if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") return this.sqliteStore!.readOnlySnapshot().file;
+    if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") {
+      // The file scan worker reads rows on demand; see `scanViewSnapshot`.
+      return process.env.LLV_FILE_SCANNER_WORKER === "1"
+        ? this.sqliteStore!.scanViewSnapshot().file : this.sqliteStore!.readOnlySnapshot().file;
+    }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const before = registryFileSignature(this.filename);
       if (this.readOnlyCache?.signature === before) return this.readOnlyCache.snapshot;
