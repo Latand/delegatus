@@ -61,7 +61,7 @@ test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
       env: { ...process.env, LLV_TICK_PROJECTION_CASE: mode }, stdio: ["ignore", "pipe", "pipe"],
     }));
     let output = "", entered = false, timedOut = false;
-    const started = performance.now();
+    let enteredAt = Infinity;
     // The test preload re-enters through an owned runner. Capture the tree
     // while the wrapper is still alive, including the blocked interpreter.
     let stopping: Promise<void> | undefined;
@@ -70,12 +70,15 @@ test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
       stopping = stopFixtureTree(child);
       void stopping.catch(() => {}); // joined below, including cleanup failures
     };
-    let timer = setTimeout(expire, 15_000);
+    // Startup loads the whole module graph; on a busy hosted runner it alone
+    // took more than 15 s. The seat deadline is measured from entry below.
+    let timer = setTimeout(expire, 60_000);
     child.stderr.on("data", chunk => { output = (output + chunk).slice(-16_000); });
     child.stdout.on("data", chunk => {
       output = (output + chunk).slice(-16_000);
       if (!timedOut && !entered && output.includes("PROJECTION_ENTERED")) {
         entered = true;
+        enteredAt = performance.now();
         clearTimeout(timer);
         timer = setTimeout(expire, 5_000);
       }
@@ -89,12 +92,12 @@ test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
       expect({ entered, timedOut, output }).toMatchObject({ entered: true, timedOut: mode === "stalled" });
       if (mode === "delivery") expect(result).toEqual({ code: 0, signal: null });
       else expect(result.code).not.toBe(0);
-      expect(performance.now() - started).toBeLessThan(25_000);
+      expect(performance.now() - enteredAt).toBeLessThan(25_000);
     } finally {
       clearTimeout(timer);
       await (stopping ?? stopFixtureTree(child));
     }
-  });
+  }, 95_000);
 
 test.each(["liveness", "workerAsks", "recordRuleReports"] as const)(
   "a slow %s yields its share and the owed wake still lands", async source => {
