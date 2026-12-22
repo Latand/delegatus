@@ -90,14 +90,16 @@ if (process.argv[3] === "hold-settings-lock") {
   const attempt = findPipelineRecord(pipeline.id)?.runs.find(run => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1);
   process.stdout.write(JSON.stringify({ ...current, ...(process.argv[3] === "interrupted-connect" ? { error: attempt?.error ?? current?.error } : {}), pollRequests, submissions }));
 } else if (process.argv[3] === "held-read") {
-  // A new controller process reads a held task once: argv is now, pending|completed|unavailable.
+  // A new controller process reads a held task once: argv is now, pending|completed|unavailable|conflict.
   if (!cloud || !pipeline) throw new Error("cloud attempt missing after restart");
   const { defaultPipelinePorts, tickPipelines } = await import("../engine");
   const { registerPipelineTick } = await import("../controllerSignal");
   const { settlePipelineControllerJobs } = await import("../controllerJobs");
   const { HostedCloudError } = await import("../cloudHostedErrors");
+  const { StateSnapshotChangedError } = await import("@/lib/state/sqliteStateStore");
   registerPipelineTick(async () => {});
-  const answer = process.argv[5]!, model = "gpt-6.1-sol", accountId = cloud.accountId!;
+  const claude = pipeline.stages.find(stage => stage.id === pipeline.cursor?.stageId)?.runtime === "claude-cloud";
+  const answer = process.argv[5]!, model = claude ? "claude-opus-5-5" : "gpt-6.1-sol", accountId = cloud.accountId!;
   let reads = 0, submissions = 0;
   const ports = defaultPipelinePorts();
   ports.now = () => process.argv[4]!;
@@ -109,20 +111,23 @@ if (process.argv[3] === "hold-settings-lock") {
   ports.cpuAdmissionSuspend = () => {};
   ports.exec = (_command, args) => ({ code: 0, stderr: "", stdout: args.includes("ls-remote")
     ? `${cloud.headSha}\trefs/heads/${cloud.branch}\n` : args.includes("--show-current") ? `${pipeline.branch}\n` : args.includes("rev-parse") ? `${cloud.headSha}\n` : "" });
-  ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId,
+  ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: claude ? "claude" : "codex", accountId,
     kind: "managed", home: process.cwd(), transcriptRoot: process.cwd(), env: { NODE_ENV: "test" } } });
-  ports.cloudClient = {
+  const client: NonNullable<typeof ports.cloudClient> = {
     supportsModel: () => true,
+    ...(claude ? { sameModel: () => true } : {}),
     submit: async () => { submissions++; throw new Error("a restart must never submit again"); },
     hasEnvironment: async () => { throw new Error("an admitted receipt must reuse its account"); },
     poll: async () => {
       reads++;
-      if (answer === "unavailable") throw new HostedCloudError("Codex Cloud handshake failed", "unavailable");
+      if (answer === "unavailable") throw new HostedCloudError(claude ? "Claude Cloud read failed" : "Codex Cloud handshake failed", "unavailable");
+      if (answer === "conflict") throw new StateSnapshotChangedError();
       return { state: answer === "completed" ? "completed" : "pending", model };
     },
     readFinalMessage: async () => ({ message: 'All checked.\n\n```json\n{"status":"pass","findings":[]}\n```', model }),
     readDiff: async () => { throw new Error("a read-only stage never reads a diff"); },
   };
+  if (claude) ports.claudeCloudClient = client; else ports.cloudClient = client;
   await tickPipelines([], ports);
   await settlePipelineControllerJobs();
   process.stdout.write(JSON.stringify({ reads, submissions }));
