@@ -20,6 +20,12 @@ from . import core
 from .strings import STRINGS
 
 APP_ID = 'org.delegatus.Delegatus'
+MONITOR_SECONDS = 15
+# How long a verified server may give no answer before the window shows it as
+# stopped. Keep it equal to `Server.stoppedAfter` in macos/Sources/Server.swift,
+# which allows eight probes 15 seconds apart.
+STOPPED_AFTER_SECONDS = 120
+STOPPED_AFTER_PROBES = STOPPED_AFTER_SECONDS // MONITOR_SECONDS
 
 
 class Application(Gtk.Application):
@@ -36,7 +42,7 @@ class Application(Gtk.Application):
         self.accept, self.installation = accept, None
         self.busy, self.closing, self.installer = False, False, None
         self.cancel_install = threading.Event()
-        self.server, self.failures = None, 0
+        self.server, self.failures, self.silent = None, 0, 0
         self.log_dir = self.home / '.local/state/delegatus/logs'
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.log_file = self.log_dir / f'app-{time.time_ns()}-{os.getpid()}.log'
@@ -169,7 +175,7 @@ class Application(Gtk.Application):
             self.show_state('unsupported', self.copy['unsupported-detail'])
         else:
             self.start()
-        GLib.timeout_add_seconds(15, self.monitor)
+        GLib.timeout_add_seconds(MONITOR_SECONDS, self.monitor)
 
     def connect_view(self, view):
         view.connect('decide-policy', self.navigate)
@@ -271,6 +277,8 @@ class Application(Gtk.Application):
     def show_result(self, result, state=None):
         if result.state == 'reused':
             self.state = state or 'reused'
+            # The server just answered, so an earlier stop must not count.
+            self.failures = self.silent = 0
             self.log(f'STATE {self.state}')
             self.stack.set_visible_child_name('web')
             key = result.key
@@ -440,15 +448,16 @@ class Application(Gtk.Application):
             def work():
                 result = self.inspect()
                 if result.state == 'reused':
-                    self.failures = 0
+                    self.failures = self.silent = 0
                     if self.state == 'stopped':
                         self.later(self.show_result, result)
                 else:
                     self.failures += 1
-                    # A slow server is still running: the page stays however
-                    # long it takes. Slow probes count, so a server that then
-                    # exits shows as stopped on the next probe.
-                    if self.failures >= 2 and not result.slow:
+                    self.silent = self.silent + 1 if result.slow else 0
+                    # A slow server is still running and keeps the page until
+                    # the limit. Slow probes count as failures too, so a server
+                    # that then exits shows as stopped on the next probe.
+                    if self.silent >= STOPPED_AFTER_PROBES or self.failures >= 2 and not result.slow:
                         self.later(self.show_state, 'stopped')
             self.worker(work)
         return True

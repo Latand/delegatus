@@ -295,9 +295,11 @@ waits up to 60 s for a free port. **Start at Login** runs `service install
 start, as on the Mac. **Liveness**: a probe every 15 s while the web view
 shows. Two failures switch to `stopped`, and an answer returns the web view.
 A probe that gets no answer in time while a verified server still holds the port
-means a slow server: the page stays for as long as that lasts. Such probes still
-count as failures, so a server that then exits, or loses the port to another
-program, shows `stopped` on the next probe.
+means a slow server: the page stays until the silence has lasted two minutes
+(`STOPPED_AFTER_SECONDS` in `linux/delegatus_app/window.py`, eight probes), the
+same limit as `Server.stoppedAfter` in the macOS app. Any answer restarts that
+count. Such probes still count as failures, so a server that then exits, or
+loses the port to another program, shows `stopped` on the next probe.
 
 ## 6. First run and updates
 
@@ -423,9 +425,10 @@ decision against real global Bun servers while discovery selects a private
 install with a different Bun path: open and keyed servers are reused without
 a second launch; package-shaped Python descendants remain `port-busy` and
 receive no key, even when they answer with the diagnostics marker. It also
-runs the liveness monitor against such a server: slow answers over 12 probes
-keep the page and recover without a restart, while a freed port and a silent
-foreign program show `stopped` on the second probe.
+runs the liveness monitor against such a server: seven slow probes
+keep the page, an answer after them restarts the count, and the eighth probe in
+a row without an answer shows `stopped`. A freed port and a silent foreign
+program show `stopped` on the second probe.
 
 **Required checks.** After the workflow lands, the seat adds `Linux app build`
 and the smoke legs to main's branch protection. Until then, a green run on the

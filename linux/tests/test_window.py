@@ -30,7 +30,7 @@ gi.repository = repository
 sys.modules['gi'] = gi
 sys.modules['gi.repository'] = repository
 
-from delegatus_app.window import Application
+from delegatus_app.window import Application, MONITOR_SECONDS, STOPPED_AFTER_SECONDS
 from delegatus_app import core
 
 
@@ -241,7 +241,8 @@ child.on('exit', code => process.exit(code ?? 1));
         """The window after it verified the server on this port, with no display."""
         app = Application.__new__(Application)
         app.home, app.port, app.lang = self.home, port, 'en'
-        app.installation, app.busy, app.failures, app.state = install, False, 0, 'ready'
+        app.installation, app.busy, app.state = install, False, 'ready'
+        app.failures = app.silent = 0
         app.log = lambda _line: None
         app.later = lambda callback, *args: callback(*args)
         app.worker = lambda work: work()
@@ -273,26 +274,67 @@ child.on('exit', code => process.exit(code ?? 1));
             self.assertLess(time.monotonic(), deadline, 'the stopped listener kept its port')
             time.sleep(.02)
 
-    def check_slow_server_keeps_the_page(self, install, kind, keyed):
+    def check_slow_server_keeps_the_page_up_to_the_limit(self, install, kind, keyed):
         port = self.start_listener(keyed=keyed)
         before = core.observe(port, install, 'fixture-key').owner
         self.assertEqual(before.kind, kind)
         app = self.monitored(port, install)
         self.slow.touch()
-        for _ in range(12):
+        # Seven probes 15 seconds apart are still inside the two minutes.
+        for _ in range(7):
             self.assertTrue(app.monitor())
-        self.assertEqual((app.state, app.failures, self.shown), ('ready', 12, []))
+        self.assertEqual((app.state, app.silent, self.shown), ('ready', 7, []))
         self.slow.unlink()
         app.monitor()
         # The same process answers again and the page was never replaced.
-        self.assertEqual((app.state, app.failures, self.shown), ('ready', 0, []))
+        self.assertEqual((app.state, app.failures, app.silent, self.shown), ('ready', 0, 0, []))
         self.assertEqual(core.observe(port, install, 'fixture-key').owner.pid, before.pid)
+        # That answer just before the limit allows the whole time once more.
+        self.slow.touch()
+        for _ in range(7):
+            app.monitor()
+        self.assertEqual((app.state, self.shown), ('ready', []))
+        app.monitor()
+        self.assertEqual((app.state, self.shown), ('stopped', ['stopped']))
+        self.slow.unlink()
+        app.monitor()
+        self.assertEqual((app.state, app.silent, self.shown), ('reused', 0, ['stopped', 'reused']))
 
-    def test_slow_own_server_keeps_the_page_and_recovers(self):
-        self.check_slow_server_keeps_the_page(self.global_install, 'own-install', keyed=False)
+    def test_silence_limit_is_the_two_minutes_of_the_macos_app(self):
+        self.assertEqual((MONITOR_SECONDS, STOPPED_AFTER_SECONDS), (15, 120))
 
-    def test_slow_reused_server_keeps_the_page_and_recovers(self):
-        self.check_slow_server_keeps_the_page(self.private, 'other-delegatus', keyed=True)
+    def test_error_answer_restarts_the_silence(self):
+        port = self.start_listener(keyed=True)
+        app = self.monitored(port, self.global_install)
+        with patch.dict(os.environ, {'LLV_TOKEN': 'wrong', 'DELEGATUS_TOKEN': 'wrong'}):
+            app.monitor()
+        self.slow.touch()
+        for _ in range(7):
+            app.monitor()
+        self.assertEqual((app.state, app.silent, self.shown), ('ready', 7, []))
+        app.monitor()
+        self.assertEqual(self.shown, ['stopped'])
+
+    def test_server_started_again_after_a_stop_gets_the_whole_time(self):
+        port = self.start_listener(keyed=False)
+        app = self.monitored(port, self.global_install)
+        app.state, app.failures, app.silent = 'stopped', 8, 8
+        app.stack = SimpleNamespace(set_visible_child_name=lambda _name: None)
+        app.web = SimpleNamespace(load_uri=lambda _uri: None)
+        # What start_work reports once the server answers.
+        Application.show_result(app, core.observe(port, self.global_install, None), 'ready')
+        self.slow.touch()
+        for _ in range(7):
+            app.monitor()
+        self.assertEqual((app.state, self.shown), ('ready', []))
+        app.monitor()
+        self.assertEqual(self.shown, ['stopped'])
+
+    def test_slow_own_server_keeps_the_page_up_to_the_limit(self):
+        self.check_slow_server_keeps_the_page_up_to_the_limit(self.global_install, 'own-install', keyed=False)
+
+    def test_slow_reused_server_keeps_the_page_up_to_the_limit(self):
+        self.check_slow_server_keeps_the_page_up_to_the_limit(self.private, 'other-delegatus', keyed=True)
 
     def test_freed_port_shows_stopped_on_the_second_probe(self):
         port = self.start_listener(keyed=False)
