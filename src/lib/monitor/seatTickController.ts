@@ -11,7 +11,7 @@ import { structuredDeliveryMcpObservation } from "@/lib/runtime/structuredDelive
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindResumedSeatTick } from "./resumedSeatTick";
 import { seatTickCheckErrorAlarm, seatTickDeliveryAlarm } from "./seatTickWatchdog";
-import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, seatTickIntervalNote, noteSeatTickInterval, seatTickOwedSources, settleSeatTickOwedSources, clearSeatTickOwedSources, assertSeatTickWork, guardedSeatTickPort, seatTickYield as yieldToRuntime } from "./seatTickWork";
+import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, seatTickIntervalNote, noteSeatTickInterval, seatTickOwedSources, settleSeatTickOwedSources, clearSeatTickOwedSources, assertSeatTickWork, guardedSeatTickPort, seatTickBoundedSource, seatTickYield as yieldToRuntime } from "./seatTickWork";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
@@ -971,9 +971,17 @@ interface UnresolvedAttempt {
   fencing: boolean;
 }
 
+/** Retired attempts one check asks about, and the time they may take. Each
+    answer can be a full read of the destination transcript, and nothing in the
+    check waits on it. */
+const RETIRED_WAKES_PER_CHECK = 3;
+const RETIRED_WAKES_MS = 15_000;
+/** How long an attempt whose holder proves nothing is kept after it retired. */
+const RETIRED_WAKE_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
 /**
- * Ask, every check, what became of the attempts a superseded seat left behind
- * (#1594).
+ * Ask what became of the attempts a superseded seat left behind (#1594), a few
+ * per check in rotation and after the check has decided and sent its own wake.
  *
  * This is the whole of what retirement keeps: the holder is still asked, a
  * holder that still HAS the payload is still asked to give it back, and a wait
@@ -986,6 +994,8 @@ interface UnresolvedAttempt {
  */
 async function reconcileRetiredWakes(context: {
   project: string;
+  /** The attempts this check opened with. One it retired itself was just asked. */
+  keys: ReadonlySet<string>;
   state: SeatTickProjectState;
   sources: SeatTickSources;
   appendRecord: typeof appendSeatTickRecord;
@@ -998,10 +1008,24 @@ async function reconcileRetiredWakes(context: {
   wakeIntervalMs: number;
 }): Promise<SeatTickProjectState> {
   let state = context.state;
-  const entries = [...state.retiredWakes];
-  if (!entries.length) return state;
-  for (const entry of entries) {
+  const entries = state.retiredWakes.filter(entry => context.keys.has(entry.wake.clientMessageId));
+  const next = entries.findIndex(entry => entry.wake.clientMessageId === state.retiredWakeCursor) + 1;
+  const preparedAt = (entry: SeatTickRetiredWake) => Date.parse(entry.wake.preparedAt ?? entry.retiredAt);
+  const overdue = (entry: SeatTickRetiredWake) => context.now - preparedAt(entry) >= context.wakeIntervalMs;
+  for (const entry of [...entries.slice(next), ...entries.slice(0, next)].slice(0, RETIRED_WAKES_PER_CHECK)) {
     const wake = entry.wake;
+    // Moved before the read, so an answer that outlasts the check still gives way.
+    if (entries.length > 1) {
+      const moved = { ...state, retiredWakeCursor: wake.clientMessageId };
+      if (state.accounting) {
+        const accounting = tickAccounting(state.accounting.filename, context.project);
+        await seatTickMutation("writeState", () => accounting.writeState(moved));
+        state = accounting.readState();
+      } else {
+        await seatTickMutation("writeState", () => context.writeState(context.project, moved));
+        state = moved;
+      }
+    }
     const observation = await observeWake(context.sources, wake);
     const observed = observation.observed;
     let settlement: RetiredSettlement | null = null;
@@ -1048,6 +1072,11 @@ async function reconcileRetiredWakes(context: {
         detail: `the layer holding a wake ${retiredAs(entry)} affirms it holds nothing under its key and no transport call is outstanding: the attempt is released unsent, and it is never re-dispatched because `
           + (entry.supersededBy ? "the seat it was prepared for has been replaced" : "the check that retired it already re-derived every obligation it named") };
     }
+    if (!settlement && observed !== "retained" && !wake.commit.urgentLegatus && wake.dispatch?.state !== "active"
+      && context.now - Date.parse(entry.retiredAt) >= Math.max(RETIRED_WAKE_RETENTION_MS, seatTickFenceBoundMs(context.wakeIntervalMs))) {
+      settlement = { verdict: "retired", outcome: "retention-expired",
+        detail: `a wake ${retiredAs(entry)} is released on the seven-day retention rule, on its age and not on proof: the layer holding it last ${holderAnswer(observation)}, so whether it arrived stays unknown; it is never re-sent, nothing it named was credited, and every obligation it named was already re-derived` };
+    }
     /* An answer that settles nothing leaves the board and no journal line —
        which is where this path parts company with the outstanding one, and on
        purpose. There a keep-verdict (`too-late`, `unknown`, `uncertain`) writes
@@ -1060,9 +1089,9 @@ async function reconcileRetiredWakes(context: {
        card's to carry, and the retirement line already recorded what the holder
        last answered at the moment the attempt was retired. */
     if (!settlement) {
-      const preparedAt = Date.parse(wake.preparedAt ?? entry.retiredAt);
-      const overdue = Number.isFinite(preparedAt) && context.now - preparedAt >= context.wakeIntervalMs;
-      if (overdue || observed === "uncertain") {
+      // The card describes the newest overdue attempt, whichever was asked now.
+      if ((overdue(entry) || observed === "uncertain")
+        && !state.retiredWakes.some(other => overdue(other) && preparedAt(other) > preparedAt(entry))) {
         const detail = `A wake prepared ${(wake.preparedAt ?? entry.retiredAt).slice(0, 16).replace("T", " ")} UTC for seat epoch ${wake.seatEpoch},`
           + `${entry.supersededBy ? ` which epoch ${entry.supersededBy.seatEpoch} has since replaced,` : " retired unresolved on its age bound,"}`
           + ` is still unresolved under its original key; the layer holding it last ${holderAnswer(observation)}.`
@@ -1845,8 +1874,9 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   if (renderedVerdict.kind === "wake") {
     renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
-      renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true,
-        after: seatTickCatchUpItemCursor(payload.items.at(-1)!) };
+      const reached = seatTickCatchUpItemCursor(payload.items.at(-1)!);
+      const before = renderedVerdict.catchUp.after;
+      renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true, after: before && before > reached ? before : reached };
     }
     renderedVerdict.items = [...payload.items];
   }
@@ -2760,23 +2790,10 @@ async function check(
      is the one that has to close the card the run left open. */
   const openedRun = !!openingRow.refusals;
   const openedStanding = !!(opened.outstandingWake || opened.retiredWakes?.length || openedRun);
-  /* Retired attempts first (#1594), so an attempt this check is about to retire
-     is asked of its holder by the NEXT check rather than twice by this one. */
-  const drained = await reconcileRetiredWakes({
-    project: canonical,
-    state: opened,
-    sources,
-    appendRecord,
-    writeState,
-    unresolved,
-    at: new Date(opening).toISOString(),
-    now: opening,
-    wakeIntervalMs: openingInterval,
-  });
-  await yieldToRuntime();
+  const openedRetired = new Set(opened.retiredWakes.map(entry => entry.wake.clientMessageId));
   let settled = await reconcileOutstandingWake({
     project: canonical,
-    state: drained,
+    state: opened,
     seat: openingSeat,
     sources,
     appendRecord,
@@ -3244,6 +3261,13 @@ async function check(
   }
 
   await seatTickMutation("writeState", () => writeState(input.project, state));
+  if (openedRetired.size) {
+    state = readState(input.project);
+    const asked = state;
+    state = await seatTickBoundedSource("retired-wakes", () => reconcileRetiredWakes({ project: canonical, keys: openedRetired, state: asked,
+      sources, appendRecord, writeState, unresolved, at: new Date(opening).toISOString(), now: opening,
+      wakeIntervalMs: openingInterval }), null, RETIRED_WAKES_MS) ?? readState(input.project);
+  }
   const alarm = seatTickDeliveryAlarm(state, input.now);
   const blockerCard = standingWakeCard(state,
     seatTickActiveRefusalRun(state, input.seat ? refusalBasis(input.seat.seatEpoch, state, input.settings.updatedAt) : null),
