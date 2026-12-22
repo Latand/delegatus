@@ -107,14 +107,16 @@ async function composeCurrentStageInput(
   const directory = await prepareControllerArtifactDirectory(worktreeDir, exec);
 
   const artifacts: Array<{ label: string; file: string; text: string }> = [];
-  const retainArtifact = (label: string, source: string, text: string) => {
-    const digest = crypto.createHash("sha256").update(source).digest("hex");
+  // Named by the digest of what the file holds, so the worktree sweep can tell
+  // an untouched handoff from one that was edited.
+  const retainArtifact = (label: string, text: string) => {
+    const digest = crypto.createHash("sha256").update(text).digest("hex");
     const file = path.join(directory, `${label.replaceAll(" ", "-")}-${digest}.md`);
     const part = { label, file, text };
     artifacts.push(part);
     return part;
   };
-  const artifact = async (label: string, text: string) => retainArtifact(label, text, await filter(text));
+  const artifact = async (label: string, text: string) => retainArtifact(label, await filter(text));
   const previousFile = previousOutput ? await artifact("previous output", previousOutput) : null;
   const render = (headBytes: number, specFile: Awaited<ReturnType<typeof artifact>> | null) => renderStagePrompt(
     specFile ? { ...pipeline, spec: artifactReference(specFile, headBytes) } : pipeline, stage, role,
@@ -154,7 +156,7 @@ async function composeCurrentStageInput(
       assertPrivacy();
       return inline;
     }
-    const fullPrompt = retainArtifact("stage prompt", inline, inline);
+    const fullPrompt = retainArtifact("stage prompt", inline);
     prompt = await filter(`Read the complete stage prompt below and carry out all of its instructions.\n${artifactReference(fullPrompt, 512)}`);
     if (!fits(prompt)) throw new RoleMemoryRefusal("LESSON_PRIVACY_UNAVAILABLE", "Filtered stage input exceeds the message byte limit; nothing was sent",
       { cause: new PrivacyWorkError("worker-input-too-large") });

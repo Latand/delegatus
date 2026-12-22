@@ -188,11 +188,11 @@ test("an unknown model is refused with the valid choices and nothing is written,
 test("a model of the other engine, and a family the store would accept but the catalogue lacks, are refused", async () => {
   for (const config of [
     { engine: "claude", model: "gpt-6.1-sol", effort: "high" },
-    { engine: "claude", model: "claude-opus-5-5", effort: "high" },
+    { engine: "claude", model: "claude-opus-5-7", effort: "high" },
   ]) {
     const refused = await refusal(tools(SEAT).role_presets({ clientRequestId: `bad-${config.model}`, overrides: { builder: { config } } }));
     expect(refused.details.code).toBe("role_presets_invalid");
-    expect(refused.message).toContain("claude-sonnet-5-5");
+    expect(refused.message).toContain("claude-sonnet-5-6");
   }
 });
 
