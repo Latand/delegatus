@@ -100,7 +100,7 @@ for (const [name, launch, expected] of [
 
     current = "resumed";
     const resumed = beginLegacySpawnFixture(registry, { engine: "codex", cwd, transport: "structured", launchProfile, purpose: "resume-successor",
-      conversationId: begun.receipt.conversationId, expectedArtifactPath: transcript, resumeSourcePath: transcript });
+      conversationId: begun.receipt.conversationId, expectedArtifactPath: transcript });
     if (resumed.kind !== "created") throw new Error("resume receipt missing");
     await expect(host(resumed.receipt, transcript)).rejects.toThrow("captured launch");
 
