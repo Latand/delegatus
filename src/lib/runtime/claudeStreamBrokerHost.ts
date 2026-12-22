@@ -727,6 +727,19 @@ export function redactClaudeHostDiagnostic(value: unknown): string {
 
 const safeError = redactClaudeHostDiagnostic;
 
+/**
+ * Startup could not read the event ledger earlier generations left. Every
+ * later start reads the same file, so the refusal names the session and the
+ * file: the sender's receipt and the seat then say which conversation cannot
+ * come back and why, instead of a bare ledger error. The file is left as it
+ * is; nothing here rewrites history.
+ */
+function priorLedgerRefusal(sessionId: string, ledgerPath: string | undefined, error: unknown): Error {
+  const file = ledgerPath ? ` (${path.basename(path.dirname(ledgerPath))}/${path.basename(ledgerPath)})` : "";
+  return new Error(`Claude session ${sessionId} cannot start: its runtime event ledger${file} is unreadable and was left unchanged: ${safeError(error)}`,
+    { cause: error });
+}
+
 function subscriptionEnv(
   source: NodeJS.ProcessEnv,
   claudeConfigDir?: string,
@@ -2676,7 +2689,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // The window is a contiguous suffix of the ledger: what discovery appends extends it.
       this.eventWindow.restore(events);
     } catch (error) {
-      return this.refuseLedger(error);
+      return this.refuseLedger(priorLedgerRefusal(this.identity.sessionId, this.eventStore.ledgerPath?.(this.identity.sessionId), error));
     }
     if (!this.eventStore.loadPinned) this.eventStore.invalidate?.(this.identity.sessionId);
     this.startup = { prior, writes: 0, pending: [], pendingBytes: 0, endedTurns: new Set(), resolvedAttentions: new Set(), ownTerminal: false };
