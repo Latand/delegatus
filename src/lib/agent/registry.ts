@@ -139,7 +139,7 @@ import {
   type AntigravityAgentStatesView,
   SqliteAgentRegistryStore,
   registryCollectionPage, type RowCollection,
-  registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex,
+  registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex, registryKeysMentioning,
   registryConversationsForEntryKey, registryConversationKeysForEntryKey, registryHasEntryKeyIndex,
   sqliteRegistryStoreImported, registryLivenessRows, registryRowProjection, type StartupFallbackSweep, type SpawnMarkerBackup, SpawnMarkerBackupChangedError,
   type RegistryDeliveryCompactionChanges, type RegistryRowProjector,
@@ -2384,9 +2384,11 @@ function commitDeliveryDecision(
     ? migrationHeldDelivery(file, conversation, delivery, migration)
     : (delivery.state === "assigned" || delivery.state === "delivery-uncertain") && delivery.generationId === predecessor.id;
   if (!owned) return "leave";
-  const owners = Object.entries(file.deliveryOperationOwners).filter(([, owner]) => owner.deliveryId === delivery.id);
   const own = file.deliveryOperationOwners[delivery.command.operationId];
   if (!own || own.deliveryId !== delivery.id) return "leave";
+  /* A legacy delivery's own owner has no stored row for the index to find. */
+  const owners = [...new Set([delivery.command.operationId, ...registryKeysMatching(file, "deliveryOperationOwners", "deliveryId", delivery.id)])]
+    .map((operationId) => [operationId, file.deliveryOperationOwners[operationId]!] as const);
   if (owners.some(([, owner]) => owner.terminalState !== null || owner.terminalDisposition !== null)) return "leave";
   if (delivery.state === "delivery-uncertain"
     || delivery.attempts > 0
@@ -4811,6 +4813,16 @@ function conversationOwnsPath(conversation: RegistryConversation, artifactPath: 
     || conversation.continuityPaths.includes(artifactPath);
 }
 
+/** The first other conversation of the same engine that holds this path, read
+    through the path index: a write that claims one transcript has no use for
+    the rest of the history. */
+function otherConversationOwningPath(
+  file: RegistryFile, conversation: RegistryConversation, pathname: string,
+): RegistryConversation | undefined {
+  return registryConversationsForPath(file, pathname)
+    .find((candidate) => candidate.id !== conversation.id && candidate.engine === conversation.engine);
+}
+
 function addConversationContinuityPath(conversation: RegistryConversation, pathname: string): void {
   if (conversation.generations.some((generation) => generation.path === pathname)) return;
   if (!conversation.continuityPaths.includes(pathname)) conversation.continuityPaths.push(pathname);
@@ -4840,8 +4852,7 @@ function adoptContinuityPathProvenance(
   conversation: RegistryConversation,
   pathname: string,
 ): void {
-  const provisionalOwner = Object.values(file.conversations).find((candidate) =>
-    candidate.id !== conversation.id && candidate.engine === conversation.engine && conversationOwnsPath(candidate, pathname));
+  const provisionalOwner = otherConversationOwningPath(file, conversation, pathname);
   if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, pathname)) {
     throw new Error("migration continuity path has another durable owner");
   }
@@ -4866,10 +4877,16 @@ function conversationDurabilityScore(file: RegistryFile, conversation: RegistryC
   score += registryKeysMatching(file, "receipts", "conversationId", conversation.id).length * 20;
   score += registryKeysMatching(file, "receipts", "parentConversationId", conversation.id).length * 5;
   if (file.lineageEdges[conversation.id]) score += 10;
-  for (const edge of Object.values(file.lineageEdges)) if (edge.parentConversationId === conversation.id) score += 5;
+  score += registryKeysMatching(file, "lineageEdges", "parentConversationId", conversation.id).length * 5;
   if (file.memberships[conversation.id]?.length) score += 10;
-  for (const delivery of Object.values(file.heldDeliveries)) if (delivery.conversationId === conversation.id) score += 5;
-  for (const owner of Object.values(file.deliveryOperationOwners)) if (owner.conversationId === conversation.id) score += 5;
+  const deliveries = registryRowsMatching(file, "heldDeliveries", "conversationId", conversation.id);
+  score += deliveries.length * 5;
+  const owners = new Set(registryKeysMatching(file, "deliveryOperationOwners", "conversationId", conversation.id));
+  /* A legacy delivery's own owner has no stored row for the index to find. */
+  for (const { command: { operationId } } of deliveries) {
+    if (file.deliveryOperationOwners[operationId]?.conversationId === conversation.id) owners.add(operationId);
+  }
+  score += owners.size * 5;
   return score;
 }
 
@@ -5250,7 +5267,7 @@ function adoptProvisionalOwner(
   if (admissionSeq > 0) target.deliveryAdmissionSeq = admissionSeq;
   const health = indexed ? indexed.health : mergedIncomingHealth(file, target, owner);
   if (health) target.incomingDeliveryHealth = health;
-  if (!indexed) reassignProvisionalReferences(file, owner.id, target.id);
+  if (!indexed) reassignProvisionalReferences(file, owner.id, target.id, provisionalReferences(file, owner.id, target.id));
   file.conversationAliases[owner.id] = target.id;
   delete file.conversations[owner.id];
   file.conversationRevision[target.engine] += 1;
@@ -5260,6 +5277,27 @@ function adoptProvisionalOwner(
 
 type AdoptionCollection = "receipts" | "lineageEdges" | "memberships" | "heldDeliveries" | "deliveryOperationOwners"
   | "entries" | "conversations" | "conversationAliases";
+
+/** The rows an adoption can change: the ones that name the adopted owner, and
+    the two identities' own edge and memberships, which are merged. Undefined
+    for a file held whole, whose collections are walked instead. */
+function provisionalReferences(
+  file: RegistryFile, ownerId: ViewerConversationId, targetId: ViewerConversationId,
+): Partial<Record<AdoptionCollection, string[]>> | undefined {
+  const conversations = registryKeysMentioning(file, "conversations", ownerId);
+  if (!conversations) return undefined;
+  const mentioning = (collection: "lineageEdges" | "memberships" | "entries") => registryKeysMentioning(file, collection, ownerId)!;
+  return {
+    receipts: registryReceiptsReferencing(file, ownerId).map(receipt => receipt.launchId),
+    lineageEdges: [...new Set([ownerId, targetId, ...mentioning("lineageEdges")])],
+    memberships: [...new Set([ownerId, targetId, ...mentioning("memberships")])],
+    heldDeliveries: registryKeysMatching(file, "heldDeliveries", "conversationId", ownerId),
+    deliveryOperationOwners: registryKeysMatching(file, "deliveryOperationOwners", "conversationId", ownerId),
+    entries: mentioning("entries"),
+    conversations,
+    conversationAliases: registryKeysMatching(file, "conversationAliases", "alias", ownerId),
+  };
+}
 
 function reassignProvisionalReferences(file: RegistryFile, ownerId: ViewerConversationId, targetId: ViewerConversationId,
   indexed?: Partial<Record<AdoptionCollection, string[]>>): void {
@@ -10709,23 +10747,20 @@ export class AgentRegistry {
       return conflict("spawn_identity_conflict");
     }
     if (receipt.purpose === "migration-successor") {
-      const provisionalOwner = Object.values(file.conversations).find((candidate) => candidate.id !== conversation.id
-        && candidate.engine === conversation.engine && conversationOwnsPath(candidate, entry.artifactPath));
+      const provisionalOwner = otherConversationOwningPath(file, conversation, entry.artifactPath);
       if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, entry.artifactPath)) {
         return conflict("spawn_artifact_conflict");
       }
       addConversationContinuityPath(conversation, entry.artifactPath);
     }
     if (receipt.purpose === "launch") {
-      const provisionalOwner = Object.values(file.conversations).find((candidate) => candidate.id !== conversation.id
-        && candidate.engine === conversation.engine && conversationOwnsPath(candidate, entry.artifactPath));
+      const provisionalOwner = otherConversationOwningPath(file, conversation, entry.artifactPath);
       if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, entry.artifactPath)) {
         return conflict("spawn_artifact_conflict");
       }
     }
     if (receipt.purpose === "resume-successor" && !conversationOwnsPath(conversation, entry.artifactPath)) {
-      const provisionalOwner = Object.values(file.conversations).find((candidate) => candidate.id !== conversation.id
-        && candidate.engine === conversation.engine && conversationOwnsPath(candidate, entry.artifactPath));
+      const provisionalOwner = otherConversationOwningPath(file, conversation, entry.artifactPath);
       if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, entry.artifactPath)) {
         return conflict("spawn_artifact_conflict");
       }
@@ -11106,12 +11141,18 @@ export class AgentRegistry {
           const canonicalId = resolveConversationAlias(file, receipt.conversationId);
           const isFirstMessage = (row: { conversationId: ViewerConversationId; clientMessageId: string | null }) =>
             row.clientMessageId === messageId && resolveConversationAlias(file, row.conversationId) === canonicalId;
-          const deliveries = Object.values(file.heldDeliveries).filter(delivery =>
-            delivery.command.operationId === messageOperation || isFirstMessage(delivery));
+          const deliveries = [...new Map([
+            ...registryRowsMatching(file, "heldDeliveries", "command.operationId", messageOperation),
+            ...conversationRows(file, "heldDeliveries", canonicalId).filter(isFirstMessage),
+          ].map(delivery => [delivery.id, delivery])).values()];
           if (deliveries.some(delivery => initialSpawnReceiptOf(file, delivery)?.launchId !== launchId || delivery.attempts !== 0
             || (delivery.state !== "held" && delivery.state !== "assigned"))) return false;
-          for (const [operationId, owner] of Object.entries(file.deliveryOperationOwners)) {
-            if (operationId !== messageOperation && !isFirstMessage(owner)) continue;
+          // A legacy delivery's own owner has no stored row for the index to find.
+          const operationIds = new Set([messageOperation, ...deliveries.map(delivery => delivery.command.operationId),
+            ...conversationRegistryEntries(file, "deliveryOperationOwners", canonicalId).map(([operationId]) => operationId)]);
+          for (const operationId of operationIds) {
+            const owner = file.deliveryOperationOwners[operationId];
+            if (!owner || (operationId !== messageOperation && !isFirstMessage(owner))) continue;
             const delivery = deliveries.find(delivery => delivery.id === owner.deliveryId
               && delivery.command.operationId === operationId && delivery.requestDigest === owner.requestDigest);
             if (!delivery || operationId !== messageOperation || owner.command.operationId !== messageOperation
@@ -11128,9 +11169,7 @@ export class AgentRegistry {
           // A generation id can come from an older transcript filename while
           // the receipt holds the native key. Include every owner of its paths
           // instead of treating the filename-derived id as its only writer.
-          const keys = new Set(Object.entries(file.entries)
-            .filter(([, entry]) => paths.includes(entry.artifactPath))
-            .map(([key]) => key));
+          const keys = new Set(registryKeysMatching(file, "entries", "artifactPath", paths.filter(pathname => pathname !== null)));
           for (const generation of conversation?.generations ?? []) {
             const key = sessionKeyId({ engine: conversation!.engine, sessionId: generation.id });
             if (file.entries[key]) keys.add(key);
@@ -12300,7 +12339,7 @@ export class AgentRegistry {
       remain an interoperability detail and can change on every account move. */
   ensureConversation(engine: AgentEngine, artifactPath: string, accountId: string | null): RegistryConversation {
     return this.mutate((file) => {
-      const existing = Object.values(file.conversations).find((conversation) => conversation.engine === engine && conversationOwnsPath(conversation, artifactPath));
+      const existing = registryConversationsForPath(file, artifactPath).find((conversation) => conversation.engine === engine);
       if (existing) return clone(existing);
       const createdAt = now();
       const conversation: RegistryConversation = {

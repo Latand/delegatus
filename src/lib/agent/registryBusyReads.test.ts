@@ -17,6 +17,7 @@ fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true, mode: 0o700 });
 
 const { AgentRegistry, setAgentRegistryForTests } = await import("./registry");
 const { buildRegistryPerformanceDataset, REGISTRY_BUSY_SHAPE } = await import("./registryPerformanceDataset");
+const { beginLegacySpawnFixture } = await import("./registryTestFixtures");
 const { captureProcessIdentity } = await import("@/lib/processIdentity");
 const { stopPipelineStageAgent } = await import("@/lib/pipelines/engine");
 const { tickPipelinesController } = await import("@/lib/pipelines/controllerPass");
@@ -65,11 +66,53 @@ test("the dataset has the retained rows the readings found", () => {
   expect(Object.keys(file.conversations).length).toBeGreaterThanOrEqual(28_000);
 });
 
+/** A structured launch whose spawner let go of it before a host started. */
+function structuredLaunch() {
+  const begun = beginLegacySpawnFixture(registry, {
+    engine: "codex", cwd: "/repo", transport: "structured", launchProfile: { title: "Busy registry fixture" },
+  });
+  if (begun.kind !== "created") throw new Error("fixture launch was not created");
+  registry.releaseStructuredSpawnAdmissionOwner(begun.receipt.launchId, begun.receipt.admissionOwner!);
+  return begun.receipt;
+}
 const settledEntry = (sessionId: string, artifactPath: string) => ({
   key: { engine: "codex" as const, sessionId }, artifactPath, cwd: "/repo", accountId: null,
   status: "dead" as const, host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
 });
 const transcript = (sessionId: string) => `/sessions/rollout-2026-12-22T00-00-00-${sessionId}.jsonl`;
+
+test("a write that claims one transcript reads the conversations that hold it", () => {
+  const write = <T>(name: string, change: () => T): T => {
+    registry.readOnlySnapshot();
+    clearCounts();
+    const result = change();
+    console.info("registry write reads", name, JSON.stringify(Object.fromEntries(reads)));
+    for (const collection of ["conversations", "heldDeliveries", "deliveryOperationOwners", "entries", "receipts"]) {
+      expect(reads.get(collection) ?? 0).toBeLessThanOrEqual(12);
+      expect(parses.get(collection) ?? 0).toBeLessThanOrEqual(12);
+    }
+    return result;
+  };
+  // A launch settles on a transcript nobody holds.
+  const fresh = registry.beginSpawn("codex", "/repo", { title: "Busy registry fixture" });
+  const freshSession = crypto.randomUUID();
+  expect(write("launch settlement", () => registry.settleSpawn(fresh.launchId, settledEntry(freshSession, transcript(freshSession)))).kind).toBe("settled");
+  // The scanner allocated a conversation to the transcript first; the launch adopts it.
+  const adopted = registry.beginSpawn("codex", "/repo", { title: "Busy registry fixture" });
+  const adoptedSession = crypto.randomUUID();
+  const provisional = write("scanner allocation", () => registry.ensureConversation("codex", transcript(adoptedSession), null));
+  expect(provisional.id).not.toBe(adopted.conversationId);
+  expect(write("launch adoption", () => registry.settleSpawn(adopted.launchId, settledEntry(adoptedSession, transcript(adoptedSession)))).kind).toBe("settled");
+  expect(registry.conversationForPath(transcript(adoptedSession))?.id).toBe(adopted.conversationId);
+  expect(registry.canonicalConversationId(provisional.id)).toBe(adopted.conversationId);
+  // An archived conversation answers for its own transcript.
+  const archived = Object.values(registry.readOnlySnapshot().conversations)[100]!;
+  expect(write("archived transcript", () => registry.ensureConversation("codex", archived.generations[0]!.path, null)).id).toBe(archived.id);
+  // A stage launch that never started ends on its own rows' evidence.
+  const unstarted = structuredLaunch();
+  expect(write("unstarted launch", () =>
+    registry.failNeverStartedStageSpawnNow(unstarted.launchId, unstarted.conversationId, "the host never started"))).toBe(true);
+});
 
 /** A finished launch whose engine outlived its host's stream: the row is
     terminal, the recorded process runs. The pass ends it by that identity. */

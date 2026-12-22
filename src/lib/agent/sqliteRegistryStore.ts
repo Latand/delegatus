@@ -661,6 +661,7 @@ interface RegistryFileReaders {
   liveness: WeakMap<RegistryFile, () => { entries: AgentRegistryEntry[]; receipts: RegistryFile["receipts"][string][] }>;
   retiredHosts?: WeakMap<object, (limit: number, cutBoundary?: string) => RetiredHostSelection>;
   structuredProcess?: WeakMap<object, (pids: readonly number[]) => boolean>;
+  mention?: WeakMap<object, (collection: MentioningCollection, id: string) => string[]>;
   latestAgentStateJournal?: WeakMap<object, (subject: string) => AgentStateJournal | undefined>;
   jsonAgentStateJournalBySubject?: WeakMap<object, Map<string, AgentStateJournal>>;
 }
@@ -691,6 +692,17 @@ const startupSelectionReaders = fileReaders.startupSelection ??= new WeakMap();
 const projectionReaders = fileReaders.projection;
 const livenessReaders = fileReaders.liveness;
 const structuredProcessReaders = fileReaders.structuredProcess ??= new WeakMap();
+const mentionReaders = fileReaders.mention ??= new WeakMap();
+
+/** Collections whose rows name a conversation in a field no index covers. */
+type MentioningCollection = "lineageEdges" | "memberships" | "entries" | "conversations";
+/** The keys of the rows whose stored JSON holds this conversation id, plus
+    every row this transaction changed. SQLite searches the stored text, so a
+    row that does not mention the id is neither returned nor parsed; the caller
+    checks the field it means. Undefined for a file without this index. */
+export function registryKeysMentioning(file: RegistryFile, collection: MentioningCollection, id: string): string[] | undefined {
+  return mentionReaders.get(file)?.(collection,id);
+}
 const latestAgentStateJournalReaders = fileReaders.latestAgentStateJournal ??= new WeakMap();
 const jsonAgentStateJournalIndexes = fileReaders.jsonAgentStateJournalBySubject ??= new WeakMap();
 
@@ -7658,6 +7670,14 @@ export class SqliteAgentRegistryStore {
         } finally { statement.finalize(); }
       }
       return false;
+    });
+    mentionReaders.set(file, (collection, id) => {
+      if (reorderedCollections.has(collection)) return Object.keys(file[collection]);
+      // Current rows keep their place here once archived, so one table holds them all.
+      const stored = this.db.query<{ row_key: string }, [string, string]>(
+        "SELECT row_key FROM registry_rows WHERE collection=? AND instr(value_json,?)>0 ORDER BY row_order",
+      ).all(collection,JSON.stringify(id).slice(1,-1)).map(row => row.row_key);
+      return [...new Set([...stored,...(dirtyRows.get(collection) ?? [])])];
     });
     structuredProcessReaders.set(file, pids => {
       // A writer may already have installed another process in this view.
