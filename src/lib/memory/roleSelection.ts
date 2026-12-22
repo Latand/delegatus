@@ -73,7 +73,7 @@ export function selectionCandidate(attempt: Attempt, snapshot: Snapshot): RoleMe
 }
 /** Project the selected ids through the real byte-bounded renderer once. The
  * text, durable entries and ledger ids all describe exactly that projection. */
-export function selectedSnapshot(snapshot: Snapshot, selection: Pick<ShadowSelection, "selector" | "shadowIds" | "scores">, reader?: "operator", maxBytes = SHADOW_BLOCK_MAX_BYTES) {
+export function selectedSnapshot(snapshot: Snapshot, selection: Pick<ShadowSelection, "selector" | "shadowIds" | "scores"> & Partial<ShadowSelection>, reader?: "operator", maxBytes = SHADOW_BLOCK_MAX_BYTES) {
   const protectedIds = alwaysOn(snapshot.candidates.flatMap(scope => [...scope.rules]));
   const scopes = snapshot.candidates.map(scope => ({ ...scope, rules: scope.rules
     .filter(rule => selection.selector === "whole" || selection.shadowIds.includes(rule.id))
