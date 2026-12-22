@@ -145,6 +145,45 @@ test("the production worker persists writer output, fails busy reads promptly an
   } finally { await worker.close(); peer.close(); f.close(); }
 });
 
+test("a loop blocked past the deadline still reads the answer that arrived in time", async () => {
+  const f = fixture(Date.now() - 1000);
+  const worker = new AsyncControlEvidenceStore(f.filename, true, 300);
+  try {
+    await worker.ready();
+    await Bun.sleep(5);
+    const blocked = worker.observe(id(Date.now(), "b"));
+    Bun.sleepSync(900);
+    expect(await blocked).toMatchObject({ state: "seen", fresh: true });
+    expect(await worker.observe(id(Date.now(), "c"))).toMatchObject({ state: "seen", fresh: true });
+  } finally { await worker.close(); f.close(); }
+});
+
+test("a writer lost to its deadline or its own exit is replaced on the same file", async () => {
+  const f = fixture(Date.now() - 1000);
+  const worker = new AsyncControlEvidenceStore(f.filename, true, 300);
+  const writer = () => (worker as unknown as { worker: { postMessage: unknown; terminate(): Promise<unknown> } }).worker;
+  try {
+    await worker.ready();
+    await Bun.sleep(5);
+    const first = id(Date.now(), "d"), waiting = id(Date.now(), "e");
+    await worker.observe(first);
+    await worker.complete(first, 200, '{"operationId":"before-loss"}');
+    writer().postMessage = () => {};
+    const stalled = worker.observe(waiting);
+    Bun.sleepSync(900);
+    await expect(stalled).rejects.toThrow("deadline exceeded");
+    // Issued before the replacement opened, and never recorded: admitted once.
+    expect(await worker.observe(waiting)).toMatchObject({ state: "seen", fresh: true });
+    expect((await worker.observe(waiting)).fresh).toBeUndefined();
+    expect(await worker.observe(first)).toMatchObject({ state: "seen", outcome: '{"operationId":"before-loss"}' });
+    await writer().terminate();
+    await Bun.sleep(50);
+    expect(await worker.observe(id(Date.now(), "f"))).toMatchObject({ state: "seen", fresh: true });
+    await worker.close();
+    await expect(worker.observe(first)).rejects.toThrow("unavailable");
+  } finally { await worker.close(); f.close(); }
+});
+
 test("a bundled evidence writer runs without the source tree and retains its fence", async () => {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "control-bundle-"));
   try {

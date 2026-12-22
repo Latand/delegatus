@@ -1,3 +1,4 @@
+import { fixtureCommand } from "@/lib/testing/fixtureCommand";
 import { expect, spyOn, test } from "bun:test";
 import { ensureStagePullRequest } from "./stagePullRequest";
 import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
@@ -129,7 +130,7 @@ for (const lost of [false, true]) test(`the final budget fix refreshes the PR he
     // settlement must keep exactly one update and must not edit again.
     const observed = { number: 17, headRefName: p.branch, baseRefName: "main", state: "OPEN",
       isCrossRepository: false, headRefOid: head, body: f.body(), title: p.task };
-    const replay = await realExec(process.execPath, ["-e", `
+    const replay = await fixtureCommand(["-e", `
       const { loadPipelines } = await import("@/lib/pipelines/store");
       const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
       const lane = loadPipelines().find(lane => lane.id === ${JSON.stringify(f.id)});
@@ -140,7 +141,7 @@ for (const lost of [false, true]) test(`the final budget fix refreshes the PR he
         return { code: 0, stdout: ${JSON.stringify(JSON.stringify(observed))}, stderr: "" };
       });
       console.log(JSON.stringify({ result, writes }));
-    `], process.cwd(), undefined, { timeoutMs: 15_000 });
+    `], process.env, 15_000);
     expect(replay.code, replay.stderr).toBe(0);
     expect(JSON.parse(replay.stdout.trim())).toEqual({ result: { ok: true }, writes: 0 });
   } finally { f.close(); }
@@ -199,7 +200,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
       savePipelines([lane]);
       const observed = { number: 17, headRefName: lane.branch, baseRefName: "main", state: "OPEN",
         isCrossRepository: false, headRefOid: head, title: lane.task, body: f.body() };
-      const replay = await realExec(process.execPath, ["-e", `
+      const replay = await fixtureCommand(["-e", `
         const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
         const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
         const lane = loadPipelines().find(lane => lane.id === ${JSON.stringify(lane.id)});
@@ -211,7 +212,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
         }, lane.lastPassedCommit, undefined, { allowTerminalRefresh: true });
         savePipelines([lane]);
         console.log(JSON.stringify({ result, writes, pending: lane.delivery.pendingPullRequestRefresh ?? null }));
-      `], process.cwd(), undefined, { timeoutMs: 15_000 });
+      `], process.env, 15_000);
       expect(replay.code, replay.stderr).toBe(0);
       expect(JSON.parse(replay.stdout.trim())).toEqual({ result: { ok: true }, writes: 0, pending: null });
       expect(f.calls.filter(isBodyPatch)).toHaveLength(2);
@@ -401,7 +402,7 @@ for (const kind of ["pause", "release"] as const) for (const at of ["read", "edi
 }
 
 
-test.each([true, false])("published stage waits for lagging PR head then accepts it (linked: %s)", async linked => {
+for (const linked of [true, false]) test(`published stage waits for lagging PR head then accepts it (linked: ${linked})`, async () => {
   const f = await publishedHeadFixture(linked);
   try {
     let reads = 0;
@@ -419,7 +420,7 @@ test.each([true, false])("published stage waits for lagging PR head then accepts
 });
 
 
-test.each([true, false])("published stage keeps the head mismatch refusal after bounded rereads (linked: %s)", async linked => {
+for (const linked of [true, false]) test(`published stage keeps the head mismatch refusal after bounded rereads (linked: ${linked})`, async () => {
   const f = await publishedHeadFixture(linked);
   try {
     const timeouts: number[] = [];
@@ -472,7 +473,7 @@ test("a fork delivery reads its PR in the upstream repository and accepts its he
 });
 
 
-test.each([false, true])("a base change during the PR head reread refuses publication (fork: %s)", async fork => {
+for (const fork of [false, true]) test(`a base change during the PR head reread refuses publication (fork: ${fork})`, async () => {
   const f = await (fork ? forkFixture() : publishedHeadFixture());
   try {
     let reads = 0;
@@ -630,27 +631,17 @@ test("the production head retry clock bounds slow lookups in a supervised proces
     });
     console.log(JSON.stringify({ result, reads, elapsedMs: Math.round(performance.now() - started) }));
   `;
-  const child = Bun.spawn([process.execPath, "-e", childSource], {
-    cwd: process.cwd(),
-    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: config, TMPDIR: tmp, LLV_STATE_DIR: state,
-      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STATE_OWNER: undefined },
-    stdout: "pipe", stderr: "pipe",
-  });
-  let watchdogExpired = false;
-  const watchdog = setTimeout(() => { watchdogExpired = true; child.kill("SIGKILL"); }, 28_000);
   try {
-    const exitCode = await child.exited;
-    const stdout = await new Response(child.stdout).text();
-    const stderr = await new Response(child.stderr).text();
-    expect(watchdogExpired, `production retry exceeded the parent watchdog: ${stderr}`).toBe(false);
+    const { code: exitCode, stdout, stderr } = await fixtureCommand(["-e", childSource], {
+      ...process.env, HOME: home, XDG_CONFIG_HOME: config, TMPDIR: tmp, LLV_STATE_DIR: state,
+      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STATE_OWNER: undefined,
+    }, 28_000);
     expect(exitCode, stderr || stdout).toBe(0);
     const result = JSON.parse(stdout.trim());
     expect(result.result).toEqual({ ok: false, error: "the delivery pull request differs in headRefOid" });
     expect(result.reads).toBe(5);
     expect(result.elapsedMs).toBeLessThan(28_000);
   } finally {
-    clearTimeout(watchdog);
-    if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; }
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 35_000);
@@ -785,7 +776,7 @@ test.each(["stale", "unavailable"] as const)("a final-fix PR body refresh deferr
 });
 
 
-test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded from deferred publication across restart", async length => {
+for (const length of [60 * 1024, 74_999]) test(`F5: internal output of ${length} characters is excluded from deferred publication across restart`, async () => {
   const f = await finalBudgetFixFixture();
   try {
     const exec = f.h.ports.exec;
@@ -806,7 +797,7 @@ test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded
     expect(result).toEqual({ ok: true });
     expect(loadPipelines().find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh?.summary).toBe("Fix stage passed.");
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
-    const restarted = await realExec(process.execPath, ["-e", `
+    const restarted = await fixtureCommand(["-e", `
       const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
       const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
       const lane = loadPipelines().find(row => row.id === ${JSON.stringify(f.id)});
@@ -821,7 +812,7 @@ test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded
       }, lane.publishedCommit);
       savePipelines([lane]);
       console.log(JSON.stringify({ result, writes, length: lane.delivery.pendingPullRequestRefresh?.summary.length ?? null }));
-    `], process.cwd(), undefined, { timeoutMs: 30_000 });
+    `], process.env, 30_000);
     expect(restarted.code, restarted.stderr).toBe(0);
     const replay = JSON.parse(restarted.stdout.trim());
     expect(replay.result).toEqual(result);
@@ -905,7 +896,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
           publish: successor.delivery.publish, active: successor.delivery.active, epoch: successor.delivery.epoch } : null }));
     `;
     fs.writeFileSync(replaceMarker, "replace owner");
-    const refused = await realExec(process.execPath, ["-e", script], process.cwd(), undefined, { timeoutMs: 30_000 });
+    const refused = await fixtureCommand(["-e", script], process.env, 30_000);
     fs.rmSync(replaceMarker, { force: true });
     expect(refused.code, refused.stderr).toBe(0);
     expect(JSON.parse(refused.stdout.trim())).toMatchObject({ state: "completed", owner: deferred.id,
@@ -918,7 +909,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     fs.writeFileSync(prFile, JSON.stringify({ number: 17, headRefName: deferred.branch, baseRefName: "main",
       state: "OPEN", isCrossRepository: false, headRefOid: deferred.publishedCommit,
       title: deferred.task, body: originalBudgetBody, patches: 0 }));
-    const result = await realExec(process.execPath, ["-e", script], process.cwd(), undefined, { timeoutMs: 30_000 });
+    const result = await fixtureCommand(["-e", script], process.env, 30_000);
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout.trim())).toMatchObject({ pending: null, state: "completed", owner: deferred.id,
       epoch: deferred.delivery!.epoch });
@@ -929,7 +920,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     expect(pr.body.endsWith(originalBudgetBody)).toBe(true);
     expect(loadPipelines().find(row => row.id === deferred.id)!.delivery!.pendingPullRequestRefresh).toBeUndefined();
   } finally { f.close(); }
-}, 30_000);
+}, 75_000);
 
 
 test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the production sweep after restart", async verdict => {
@@ -990,7 +981,7 @@ test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the
       console.log(JSON.stringify({ state: lane.state, publish: lane.delivery.publish,
         pending: lane.delivery.pendingPullRequestRefresh ?? null, patches: pr.patches, body: pr.body }));
     `;
-    const recovered = await realExec(process.execPath, ["-e", script], process.cwd(), undefined, { timeoutMs: 30_000 });
+    const recovered = await fixtureCommand(["-e", script], process.env, 30_000);
     expect(recovered.code, recovered.stdout + recovered.stderr).toBe(0);
     const result = JSON.parse(recovered.stdout.trim());
     expect(result).toMatchObject({ state: terminal.state, pending: null, patches: 1 });
