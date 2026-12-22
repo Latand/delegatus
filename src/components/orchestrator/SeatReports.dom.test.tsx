@@ -132,6 +132,15 @@ function reactProps(element: Element): Record<string, (event: unknown) => void> 
   return (element as unknown as Record<string, Record<string, (event: unknown) => void>>)[key]!;
 }
 
+async function blurName(section: HTMLElement): Promise<void> {
+  await act(async () => reactProps(q(section, "[data-seat-reports-name]")!).onBlur!({}));
+  await settle();
+}
+async function enterIn(element: Element): Promise<void> {
+  await act(async () => reactProps(element).onKeyDown!({ key: "Enter" }));
+  await settle();
+}
+
 test("a project that never chose reports to the log only; switching on writes nothing until a group is picked and saved", async () => {
   const section = await mount("repo-alpha");
   expect(q<HTMLButtonElement>(section, "[data-seat-reports-switch]")!.getAttribute("aria-checked")).toBe("false");
@@ -142,12 +151,10 @@ test("a project that never chose reports to the log only; switching on writes no
   expect(q(section, "[data-seat-reports-line]")!.textContent).toContain("Until then they go to the log only");
   const radios = [...section.querySelectorAll<HTMLElement>("[data-seat-reports-chat]")].map((node) => [node.dataset.seatReportsChat, node.getAttribute("aria-checked")]);
   expect(radios).toEqual([["team-reports", "false"], ["design-lounge", "false"]]);
-  expect(q<HTMLButtonElement>(section, "[data-seat-reports-save]")!.disabled).toBe(true);
+  expect(q(section, "[data-seat-reports-save]")).toBeNull();
   expect(q(section, "[data-seat-reports-warning]")!.textContent).toContain("may be public");
 
   await click(q(section, '[data-seat-reports-chat="design-lounge"]'));
-  expect(q<HTMLInputElement>(section, "[data-seat-reports-name]")!.value).toBe("Alpha");
-  await click(q(section, "[data-seat-reports-save]"));
   expect(puts).toEqual([{ project: "repo-alpha", reportTelegram: { chat: "design-lounge", name: "Alpha" } }]);
   expect(q(section, "[data-seat-reports-line]")!.textContent).toBe("Reports go to the log and to Design Lounge.");
 
@@ -168,8 +175,6 @@ test("a chat added by id in the picker is picked in place and saved for this pro
   expect(botPosts).toEqual([{ action: "add", chat: "-1000000000404" }]);
   expect(q(section, "[data-telegram-add-chat-added]")!.textContent).toBe("Release Notes added: agents may post there as release-notes.");
   expect(q(section, '[data-seat-reports-chat="release-notes"]')!.getAttribute("aria-checked")).toBe("true");
-
-  await click(q(section, "[data-seat-reports-save]"));
   expect(puts).toEqual([{ project: "repo-beta", reportTelegram: { chat: "release-notes", name: "Beta" } }]);
   expect(stored["repo-alpha"]).toBeNull();
 });
@@ -178,7 +183,7 @@ test("the picker saves a pasted topic link and shows a stored topic on the chip"
   const section = await mount("repo-beta");
   const input = q<HTMLInputElement>(section, '[aria-label="Chat or topic link, @username or ID"]')!;
   await act(async () => reactProps(input).onChange!({ target: { value: "https://t.me/c/2470529049/51865" } }));
-  await click(q(section, "[data-seat-reports-save]"));
+  await enterIn(input);
   expect(puts).toEqual([{ project: "repo-beta", reportTelegram: { link: "https://t.me/c/2470529049/51865", name: "Beta" } }]);
   const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("en", key, params);
   expect(seatReportsReading({ reportTelegram: { chat: "team-reports", name: "Beta", topicId: 51865 }, reportChatTitle: "Team Reports", reportNameSuggestion: null }, t).face).toBe("Team Reports · topic 51865");
@@ -199,7 +204,7 @@ test("a successful topic downgrade shows its localized explanation in the picker
   const section = await mount("repo-beta");
   const input = q<HTMLInputElement>(section, '[aria-label="Chat or topic link, @username or ID"]')!;
   await act(async () => reactProps(input).onChange!({ target: { value: "https://t.me/c/1000000000101/12" } }));
-  await click(q(section, "[data-seat-reports-save]"));
+  await enterIn(input);
   expect(q(section, "[data-seat-reports-saved]")?.textContent).toBe("Reports go to the log and to Team Reports.");
   expect(section.textContent).toContain(translate("en", "seatReports.topicRemoved"));
   expect(section.textContent).not.toContain("This chat does not use topics; the report destination was saved for the whole chat without a topic.");
@@ -220,7 +225,7 @@ test("a pasted link to a chat the bot did not know is not shown as one agents ma
   const section = await mount("repo-beta");
   const input = q<HTMLInputElement>(section, '[aria-label="Chat or topic link, @username or ID"]')!;
   await act(async () => reactProps(input).onChange!({ target: { value: "https://t.me/c/1000000000505/7" } }));
-  await click(q(section, "[data-seat-reports-save]"));
+  await enterIn(input);
   expect(q(section, "[data-seat-reports-refused]")).toBeNull();
   expect(q(section, '[data-seat-reports-chat="ops-group"]')).not.toBeNull();
 });
@@ -236,7 +241,7 @@ test("a rejected topic link shows Telegram's reason in the picker", async () => 
   const section = await mount("repo-beta");
   const input = q<HTMLInputElement>(section, '[aria-label="Chat or topic link, @username or ID"]')!;
   await act(async () => reactProps(input).onChange!({ target: { value: "https://t.me/c/9876543210/51865" } }));
-  await click(q(section, "[data-seat-reports-save]"));
+  await enterIn(input);
   expect(q(section, '[role="alert"]')?.textContent).toContain("add it to the chat first");
 });
 
@@ -259,21 +264,39 @@ function holdPuts(): () => Promise<void> {
   return async () => { await act(async () => { refuse(); }); await settle(); };
 }
 
-test("a listed chat shows as the destination at once, a second press sends nothing, and a refusal brings back the pick and the typed name", async () => {
+test("a listed chat shows as the destination at once and a refusal shows beside the list and restores the previous choice", async () => {
   const section = await mount("repo-alpha");
   await click(q(section, "[data-seat-reports-switch]"));
-  await click(q(section, '[data-seat-reports-chat="design-lounge"]'));
-  await act(async () => reactProps(q(section, "[data-seat-reports-name]")!).onChange!({ target: { value: "Alpha team" } }));
   const refuse = holdPuts();
-  await click(q(section, "[data-seat-reports-save]"));
+  await click(q(section, '[data-seat-reports-chat="design-lounge"]'));
   expect(q(section, "[data-seat-reports-line]")!.textContent).toBe("Reports go to the log and to Design Lounge.");
-  expect(q<HTMLButtonElement>(section, "[data-seat-reports-save]")?.disabled ?? true).toBe(true);
-  await click(q(section, "[data-seat-reports-save]"));
-  expect(puts).toEqual([{ project: "repo-alpha", reportTelegram: { chat: "design-lounge", name: "Alpha team" } }]);
+  expect(puts).toEqual([{ project: "repo-alpha", reportTelegram: { chat: "design-lounge", name: "Alpha" } }]);
   await refuse();
   expect(q(section, "[data-seat-reports-line]")!.textContent).not.toBe("Reports go to the log and to Design Lounge.");
-  expect(q(section, '[data-seat-reports-chat="design-lounge"]')!.getAttribute("aria-checked")).toBe("true");
-  expect(q<HTMLInputElement>(section, "[data-seat-reports-name]")!.value).toBe("Alpha team");
+  expect(q(section, '[data-seat-reports-chat="design-lounge"]')!.getAttribute("aria-checked")).toBe("false");
+  const alert = section.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toBe(translate("en", "seatReports.failed"));
+  expect(alert.previousElementSibling!.getAttribute("role")).toBe("radiogroup");
+});
+
+test("the report name saves on blur and on Enter, and a refusal keeps the typed name beside the error", async () => {
+  const section = await mount("repo-beta");
+  const name = q<HTMLInputElement>(section, "[data-seat-reports-name]")!;
+  await blurName(section);
+  expect(puts).toEqual([]);
+  await act(async () => reactProps(name).onChange!({ target: { value: "Beta team" } }));
+  await blurName(section);
+  expect(puts).toEqual([{ project: "repo-beta", reportTelegram: { chat: "team-reports", name: "Beta team" } }]);
+  await act(async () => reactProps(q(section, "[data-seat-reports-name]")!).onChange!({ target: { value: "Beta crew" } }));
+  await enterIn(q(section, "[data-seat-reports-name]")!);
+  expect(puts.at(-1)).toEqual({ project: "repo-beta", reportTelegram: { chat: "team-reports", name: "Beta crew" } });
+  expect(puts).toHaveLength(2);
+
+  await act(async () => reactProps(q(section, "[data-seat-reports-name]")!).onChange!({ target: { value: "Beta lab" } }));
+  const refuse = holdPuts();
+  await blurName(section);
+  await refuse();
+  expect(q<HTMLInputElement>(section, "[data-seat-reports-name]")!.value).toBe("Beta lab");
   expect(section.querySelector('[role="alert"]')!.textContent).toBe(translate("en", "seatReports.failed"));
 });
 

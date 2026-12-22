@@ -6763,7 +6763,6 @@ export const en = {
   "seatReports.group": "Group",
   "seatReports.noChats": "The bot may post in no chat yet. Add the group by its id below.",
   "seatReports.noBot": "No bot is connected. Connect one to send this project's reports to a group.",
-  "seatReports.save": "Save",
   "seatReports.failed": "Could not save it: the bot may no longer post in that chat.",
   "seatReports.topicRemoved": "This chat does not use topics, so reports were saved to the whole chat.",
   "seatTick.sheetTitle": "Seat tick · {project}",
