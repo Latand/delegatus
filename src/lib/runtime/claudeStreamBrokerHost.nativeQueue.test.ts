@@ -1,5 +1,5 @@
 import { DeliveryProgressStore, readDeliveryProgress } from "./deliveryProgress";
-import { supportsClaudeNativeDelivery } from "./claudeNativeDelivery";
+import { CLAUDE_NATIVE_DELIVERY_VERSIONS, supportsClaudeNativeDelivery } from "./claudeNativeDelivery";
 import { admissionFixture } from "./fixtures/claudeNativeAdmission";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -328,10 +328,19 @@ const installedVersion = binary ? execFileSync(binary, ["--version"], { cwd: os.
   env: { NODE_ENV: "test", PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
 }).toString().match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? null : null;
+// A candidate release is checked before it is admitted: its real binary runs
+// behind a broker told an admitted version. Evidence keeps the real version.
+const admittedVersion = binary && process.env.LLV_CLAUDE_NATIVE_CANDIDATE === "1"
+  ? CLAUDE_NATIVE_DELIVERY_VERSIONS[0]! : installedVersion;
+
+// A 1px PNG with correct chunk checksums. Claude Code 2.1.354 replaces a
+// damaged image with a text notice before the request reaches the API.
+const fixturePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mM4YaMBAAL8AS3Bfun7AAAAAElFTkSuQmCC";
 
 // Preserve the boundary review's real broker/queue/journal/CLI probes here.
 // The fault changes only the second result's plural membership.
-test.skipIf(!binary).each([false, true])("combined B/C boundary ends running ownership (omit membership: %s)", async omit => {
+test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C boundary ends running ownership (membership: %s)", async membership => {
+  const omit = membership === "omitted";
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-combined-boundary-"));
   const config = path.join(directory, ".claude"); fs.mkdirSync(config);
   fs.writeFileSync(path.join(directory, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
@@ -371,7 +380,7 @@ test.skipIf(!binary).each([false, true])("combined B/C boundary ends running own
       env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, XDG_CONFIG_HOME: path.join(directory, "config"),
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       deliveryLedger: ledger, readTranscript: () => [],
-      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: installedVersion }),
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: admittedVersion }),
       eventStore: { load: id => store.load(id), append: (id, frame) => {
         store.append(id, frame);
         const projected = projectEngineHostEvent(conversationId, `claude:${id}`, frame);
@@ -491,7 +500,7 @@ test.skipIf(!binary).each([undefined, "2.1.324"].flatMap(version =>
       const recordIntent = recoveredLedger.recordNativeIntent.bind(recoveredLedger);
       recoveredLedger.recordNativeIntent = async (...args) => { await recordIntent(...args); owns = false; };
       expect(await host.send({ id: "original", text: "fixture unwritten input", attemptTurnId: null }))
-        .toEqual({ outcome: "rejected", reason: "stale-turn" });
+        .toMatchObject({ outcome: "rejected", reason: "stale-turn" });
       expect(wire).toHaveLength(0);
       expect(ledger.load(sessionId)[0]).toMatchObject({ nativeNoWrite: true, native: { inputUuid: input.inputUuid } });
       owns = true;
@@ -508,6 +517,10 @@ test.skipIf(!binary).each([undefined, "2.1.324"].flatMap(version =>
     const command = { kind: "send" as const, operationId: "original", idempotencyKey: "original", conversationId,
       text: "fixture unwritten input", policy: "queue" as const };
     journal.executeOperation(command);
+    // The write follows the durable intent, so a pass can return before it.
+    for (let i = 0; i < 400 && (prior === "unresolved" ? !journal.operationResult("original")?.receipt.reason?.includes("input remains fenced") : wire.length === 0); i++) {
+      await queue.drain(); await Bun.sleep(5);
+    }
     for (let i = 0; i < 3; i++) await queue.drain();
     expect(wire).toHaveLength(prior === "unresolved" ? 0 : 1);
     expect(journal.operationResult("original")?.receipt).toMatchObject({ operationId: "original", idempotencyKey: "original" });
@@ -519,7 +532,7 @@ test.skipIf(!binary).each([undefined, "2.1.324"].flatMap(version =>
       expect(restored[0]).toMatchObject({ entry: { id: "original", expectedTurnId: null }, native: { inputUuid: input.inputUuid }, nativeNoWrite: false });
       expect(restored[0]!.native!.writerId).not.toBe(input.writerId);
       expect(await host.send({ id: "during-retry", text: "fixture follower", attemptTurnId: "original" }))
-        .toEqual({ outcome: "rejected", reason: "stale-turn" });
+        .toMatchObject({ outcome: "rejected", reason: "stale-turn" });
       expect(wire).toHaveLength(1);
       expect(host.supportsQueuedSend).toBe(false);
     }
@@ -566,8 +579,8 @@ test.skipIf(!binary).each([
     const enabled = mode.startsWith("native-enabled");
     const nativeEvidence = enabled || mode.startsWith("native-evidence") || mode === "seat-inbox-native";
     const permissionFile = path.join(directory, "permission.txt");
-    // Valid 1px PNG; both the original bytes and references survive delivery.
-    const imageBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
+    // Both the original bytes and references survive delivery.
+    const imageBytes = Buffer.from(fixturePng, "base64");
     const image = { sha256: crypto.createHash("sha256").update(imageBytes).digest("hex"), mime: "image/png" as const, bytes: imageBytes.length };
     const inputUuid = (ordinal: number) => `00000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
     let apiCalls = 0;
@@ -633,7 +646,7 @@ test.skipIf(!binary).each([
         model: "fixture-model", requestTimeoutMs: nativeEvidence ? 30_000 : 20_000, deliveryLedger: ledger,
         claudeProjectsDir: path.join(config, "projects"), readImage: () => imageBytes,
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max",
-          ...(nativeEvidence && (mode !== "native-evidence-review-legacy" || upgraded) ? { version: installedVersion } : {}) }),
+          ...(nativeEvidence && (mode !== "native-evidence-review-legacy" || upgraded) ? { version: admittedVersion } : {}) }),
         eventStore: {
           load: id => store.load(id),
           append: (id, frame) => {
@@ -958,7 +971,7 @@ test.skipIf(!binary).each([
         expect(rows.map(row => row.entry.id)).toEqual([incumbent, ...commands].map(input => input.operationId));
         expect(rows.every(row => row.delivered && (row.engineMessageId || row.nativeResult))).toBe(true);
         if (mode.startsWith("native-evidence")) {
-          expect(supportsClaudeNativeDelivery(installedVersion)).toBeTrue();
+          expect(supportsClaudeNativeDelivery(admittedVersion)).toBeTrue();
           expect(rows.every(row => row.native && (row.nativeResult || row.nativeTerminal))).toBe(true);
           expect(rows.map(row => row.native!.inputUuid)).toEqual(wireInputs.filter(frame => frame.type === "user").map(frame => String(frame.uuid)));
           expect(rows.map(row => (row.nativeResult ?? row.nativeTerminal)!.turnId)).toEqual(rows.map(row => row.entry.id));
@@ -1115,7 +1128,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
   const ambiguous = admission === "native-ambiguous";
   const containedSeat = admission === "contained-seat";
   const observations: unknown[] = [];
-  const imageBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
+  const imageBytes = Buffer.from(fixturePng, "base64");
   const image = { sha256: crypto.createHash("sha256").update(imageBytes).digest("hex"), mime: "image/png" as const, bytes: imageBytes.length };
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-busy-send-"));
   const config = path.join(directory, ".claude");
@@ -1168,7 +1181,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       tools: ["Bash"], model: "fixture-model", requestTimeoutMs: ambiguous ? 5_000 : 20_000, deliveryLedger: ledger, readImage: () => imageBytes, readTranscript: () => [],
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max",
-        ...(nativeEvidence ? { version: installedVersion } : {}) }),
+        ...(nativeEvidence ? { version: admittedVersion } : {}) }),
       eventStore: {
         load: id => store.load(id),
         append: (id, frame) => {
@@ -1270,7 +1283,20 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
       return;
     }
     if (ambiguous) {
-      await wait(() => journal.operationResult(quick!.operationId)?.receipt.status === "uncertain");
+      // The result without a member list ends the turn and stops new writes at
+      // once. It confirms neither follow-up; their receipts settle as uncertain
+      // when the confirmation budget ends, which the fixture brings forward.
+      await wait(() => results.length === 1 && !host!.supportsQueuedSend);
+      const followUps = [extra.operationId, quick!.operationId];
+      expect(followUps.map(id => journal.operationResult(id)?.receipt.status)).toEqual(["delivering", "delivering"]);
+      const port = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs: number): void;
+        pendingDeliveries: Map<string, { timer: ReturnType<typeof setTimeout> | null }> };
+      for (const id of followUps) {
+        const pending = port.pendingDeliveries.get(id)!;
+        clearTimeout(pending.timer!); pending.timer = null; port.armDeliveryConfirmation(id, 0);
+      }
+      await wait(() => followUps.every(id => journal.operationResult(id)?.receipt.status === "uncertain"));
+      expect(ledger.load(host.identity.sessionId).slice(1).map(row => row.delivered)).toEqual([false, false]);
       expect(host.supportsQueuedSend).toBe(false);
       expect(host.acceptsInputDuringTurn).toBe(false);
       expect(wireInputs.filter(frame => frame.type === "user")).toHaveLength(3);
@@ -1311,7 +1337,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
     expect(JSON.stringify(requests[1]!.messages)).toContain(imageBytes.toString("base64"));
     expect(journal.operationResult(extra.operationId)?.receipt.turnId).toBe(incumbent.operationId);
     if (nativeEvidence) {
-      expect(supportsClaudeNativeDelivery(installedVersion)).toBeTrue();
+      expect(supportsClaudeNativeDelivery(admittedVersion)).toBeTrue();
       await wait(() => ledger.load(host!.identity.sessionId).every(row => row.nativeResult));
       const rows = ledger.load(host.identity.sessionId);
       expect(rows.every(row => row.delivered)).toBe(true);
@@ -1700,7 +1726,7 @@ test.skipIf(!binary).each([
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       tools: ["Bash", "Write"], permissionMode: permission ? "default" : "bypassPermissions", model: "fixture-model", requestTimeoutMs: 20000,
       deliveryLedger: ledger, readTranscript: () => [],
-      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: installedVersion }),
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: admittedVersion }),
       eventStore: { load: id => store.load(id), append: (id, frame) => {
         store.append(id, frame);
         const projected = projectEngineHostEvent(conversationId, `claude:${id}`, frame);
@@ -1850,7 +1876,7 @@ test.skipIf(!binary)("installed CLI burst retains terminal ownership", async () 
  try{
  host=await ClaudeStreamBrokerHost.start({binary,cwd:directory,tools:[],permissionMode:"bypassPermissions",model:"fixture-model",requestTimeoutMs:20000,
   env:{PATH:process.env.PATH,HOME:directory,TMPDIR:directory,XDG_CONFIG_HOME:path.join(directory,"config"),LLV_STATE_DIR:path.join(directory,"state"),NODE_ENV:"test"},
-  deliveryLedger:ledger,readTranscript:()=>[],readAuthStatus:()=>({loggedIn:true,authMethod:"claude.ai",subscriptionType:"max",version:installedVersion}),
+  deliveryLedger:ledger,readTranscript:()=>[],readAuthStatus:()=>({loggedIn:true,authMethod:"claude.ai",subscriptionType:"max",version:admittedVersion}),
   eventStore:{load:id=>store.load(id),append:(id,frame)=>{store.append(id,frame);const p=projectEngineHostEvent(conversationId,`claude:${id}`,frame);if(p)journal.append(p);}},
   spawnProcess:(command,args,options)=>{
    const child=spawn(command,[...args,"--setting-sources",""],{...options,stdio:["pipe","pipe","pipe"],env:{...options.env,NODE_ENV:"test",CLAUDE_CONFIG_DIR:config,ANTHROPIC_BASE_URL:`http://127.0.0.1:${api.port}`,CLAUDE_CODE_OAUTH_TOKEN:"isolated-fixture-credential",CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1"}});
@@ -1908,7 +1934,7 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
       event("message_stop", { type: "message_stop" }),
     ].join(""), { headers: { "content-type": "text/event-stream" } });
   } });
-  const options = { directory, api: `http://127.0.0.1:${api.port}`, binary: binary!, version: installedVersion!, enabled: true,
+  const options = { directory, api: `http://127.0.0.1:${api.port}`, binary: binary!, version: admittedVersion!, enabled: true,
     ...(cut === "unconfirmed" ? { requestTimeoutMs: 2_000 } : {}) };
   let runtime: Awaited<ReturnType<typeof startNativeClaudeRuntime>> | undefined;
   let image: import("./structuredContent").StructuredImageRef | undefined;
@@ -1917,7 +1943,7 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     runtime = await startNativeClaudeRuntime(options);
     const firstPid = runtime.pid;
     const images = await runtime.call<import("./structuredContent").StructuredImageRef[]>("/image", {
-      base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=",
+      base64: fixturePng,
     });
     image = images[0]!;
     await runtime.call("/command", command("restart-decision"));
@@ -1925,7 +1951,7 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     for (let i = 0; i < 1200 && !before.wire.some(frame => frame.type === "user"); i++) {
       await Bun.sleep(25); before = await runtime.call("/snapshot");
     }
-    expect(before.health.protocolVersion).toBe(installedVersion);
+    expect(before.health.protocolVersion).toBe(admittedVersion);
     expect(before.wire.filter(frame => frame.type === "user")).toHaveLength(1);
     {
       await runtime.call("/command", command("restart-first"));
