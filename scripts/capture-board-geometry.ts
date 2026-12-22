@@ -109,9 +109,8 @@
  * viewport, no "No history yet" text, 4.5:1 contrast on the readout and the
  * legend keys drawn as the chart draws its lines (estimated dashed, even pace
  * and remaining solid). Accounts H (Claude) and I (Codex) carry the 5-hour
- * windows of their week (docs/design/limits-chart-5h-windows.md §6): each
- * opens once per prototype variant (`llvProto.limitsGrid` 1, 2, 3), and the
- * case requires the window, no-data and hit marks the fixture names, the grid
+ * windows of their week (docs/design/limits-chart-5h-windows.md): the case
+ * requires the window, no-data and hit marks the fixture names, the grid
  * legend keys without overlap, 3:1 on the hit mark and the hatch, the popover
  * over the hit window naming the hit (and, for I, the refusal and the early end)
  * inside the dialog, uncovered, clear of the readout and at 4.5:1, then focus
@@ -278,7 +277,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { OPEN_LINKED_SETTINGS_EVENT } from "../src/components/links/openLinkedSettings";
 import { ENGINE_MODELS } from "../src/lib/agent/models";
 import { translate } from "../src/lib/i18n";
-import { isLimitsGridAccount, LIMITS_GRID_EXPECT, LIMITS_GRID_VARIANT_KEY, LIMITS_GRID_VARIANTS, limitsGridWeekly } from "../src/components/burndownGridFixture";
+import { isLimitsGridAccount, LIMITS_GRID_EXPECT, limitsGridWeekly } from "../src/components/burndownGridFixture";
 import { ANTIGRAVITY_INSTALL_COMMAND } from "../src/lib/onboarding/agentInstallCommands";
 import { clampSeatHeight, SEAT_HEIGHT_VERSION, SEAT_MIN_HEIGHT, SEAT_STORAGE_KEY, seatMaxHeight } from "../src/components/kanban/kanbanSeatStore";
 import { SEAT_TRANSCRIPT_FLOOR_PX } from "../src/lib/composerScroll";
@@ -6103,9 +6102,9 @@ const LIMITS_CHART_ACCOUNTS: LimitsChartAccount[] = [
   { engine: "codex", id: "codex-e", label: "Account E", state: "none", active: false, usedPercent: null, estimated: 1, known: 0, readAgo: null },
   { engine: "codex", id: "codex-f", label: "Account F", state: "reset", active: false, usedPercent: 88, estimated: 1, known: 0, readAgo: 2 * 86_400 },
   { engine: "codex", id: "codex-g", label: "Account G", state: "no-5h", active: false, usedPercent: 18, estimated: 0, known: 1, readAgo: 300 },
-  /* The 5-hour grid on the week (docs/design/limits-chart-5h-windows.md §6): a reading hit, idle
+  /* The 5-hour grid on the week (docs/design/limits-chart-5h-windows.md): a reading hit, idle
      stretches and a span with no readings; a provider refusal, both sources, an early reset, readings
-     with no reset moment and a weekly hit on the curve. Each is drawn in the three prototype variants. */
+     with no reset moment and a weekly hit on the curve. */
   { engine: "claude", id: "claude-h", label: "Account H", state: "grid", active: false, usedPercent: 60, estimated: 1, known: 2, readAgo: 120 },
   { engine: "codex", id: "codex-i", label: "Account I", state: "grid-event", active: false, usedPercent: 100, estimated: 0, known: 1, readAgo: 120 },
 ];
@@ -6253,7 +6252,6 @@ function readLimitsGrid() {
   const column = dialog?.querySelector<HTMLElement>("[data-burndown-column]")?.getBoundingClientRect();
   const plot = dialog?.querySelector<HTMLElement>("[data-burndown-plot]")?.getBoundingClientRect();
   return {
-    variant: chart?.getAttribute("data-proto-grid-variant") ?? null,
     windows: chart?.querySelectorAll("[data-burndown-window]").length ?? 0,
     noData: [...(chart?.querySelectorAll("[data-burndown-nodata]") ?? [])].map((node) => node.getAttribute("data-reason")),
     hits: [...(chart?.querySelectorAll("[data-burndown-hit]") ?? [])].map((node) => node.getAttribute("data-source")),
@@ -6333,16 +6331,15 @@ function readLimitsChart() {
   };
 }
 
-/** The 5-hour grid of one grid account in one variant: its marks and legend, the popover over the
+/** The 5-hour grid of one grid account: its marks and legend, the popover over the
     hit window (status first, inside the dialog, uncovered, clear of the readout, 4.5:1), the arrow
     keys and the Escape order. Frames `limits-chart-{tag}.png` (taken by the caller) and `…-hover.png`. */
-async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang: "en" | "uk", variant: number, grid: ReturnType<typeof readLimitsGrid>,
+async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang: "en" | "uk", grid: ReturnType<typeof readLimitsGrid>,
   must: (ok: boolean, message: string) => void): Promise<Record<string, unknown>> {
-  /* What the report keeps under the variant's tag: each measured hover beside its frame. */
+  /* What the report keeps under the account's tag: each measured hover beside its frame. */
   const evidence: Record<string, unknown> = {};
   if (!isLimitsGridAccount(accountId)) return evidence;
   const expected = LIMITS_GRID_EXPECT[accountId];
-  must(grid.variant === String(variant), `${tag}: the chart draws variant ${grid.variant}`);
   must(grid.windows === expected.windows, `${tag}: ${grid.windows} window marks, expected ${expected.windows}`);
   must(JSON.stringify(grid.noData) === JSON.stringify(expected.noData), `${tag}: no-data spans ${JSON.stringify(grid.noData)}, expected ${JSON.stringify(expected.noData)}`);
   must(JSON.stringify(grid.hits) === JSON.stringify(expected.hitSources), `${tag}: hit marks ${JSON.stringify(grid.hits)}, expected ${JSON.stringify(expected.hitSources)}`);
@@ -6443,11 +6440,10 @@ async function limitsChartMain(): Promise<void> {
       await page.goto(`${baseUrl}/`);
       await page.waitForSelector('[data-footer-chart="claude-a"]', { timeout: 30_000 }).catch(() => {});
       const targets = LIMITS_CHART_ACCOUNTS.map((account) => account.id);
-      for (const id of targets) for (const variant of isLimitsGridAccount(id) ? LIMITS_GRID_VARIANTS : [null]) {
+      for (const id of targets) {
         const account = LIMITS_CHART_ACCOUNTS.find((item) => item.id === id)!;
-        const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}${variant === null ? "" : `-v${variant}`}`;
-        /* The prototype reads its drawing when the chart mounts. */
-        if (variant !== null) await page.evaluate(([key, value]) => localStorage.setItem(key!, value!), [LIMITS_GRID_VARIANT_KEY, String(variant)]);
+        const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}`;
+        const windowed = isLimitsGridAccount(id);
         const trigger = page.locator(`[data-footer-chart="${id}"]`);
         if (!(await trigger.count())) { must(false, `${tag}: no chart button for ${account.label}`); continue; }
         await trigger.scrollIntoViewIfNeeded();
@@ -6462,7 +6458,7 @@ async function limitsChartMain(): Promise<void> {
         must(Boolean(open.readout), `${tag}: no readout`);
         /* The legend keys only the lines the chart draws: the remaining key needs a solid reading, the even-pace key a known window. */
         /* With windows on the chart the sentence below names the curve, and the hatch the dashes over it. */
-        if (variant !== null) must(open.keys.actual === null && open.keys.estimated === null, `${tag}: the legend keys the curve beside its windows: ${JSON.stringify(open.keys)}`);
+        if (windowed) must(open.keys.actual === null && open.keys.estimated === null, `${tag}: the legend keys the curve beside its windows: ${JSON.stringify(open.keys)}`);
         else must(account.known > 0 ? open.keys.actual !== null && open.keys.actual.dash === null : open.keys.actual === null, `${tag}: the remaining key reads ${JSON.stringify(open.keys.actual)} with ${account.known} solid runs`);
         must(account.state === "none" ? open.keys.ideal === null : open.keys.ideal !== null && open.keys.ideal.dash === null, `${tag}: the even-pace key reads ${JSON.stringify(open.keys.ideal)}, not the chart's solid hairline`);
         /* 100% is the plot's top edge and 0% its bottom edge: a dashed span may touch either, and is whole there. */
@@ -6490,7 +6486,7 @@ async function limitsChartMain(): Promise<void> {
           });
           must(glued, `${tag}: «100%» wraps onto a line of its own`);
         }
-        if (variant === null) must(account.estimated === 0 ? open.keys.estimated === null : open.keys.estimated?.dash === "2 3" && open.keys.estimated.width >= 12, `${tag}: the estimated key reads ${JSON.stringify(open.keys.estimated)} with ${account.estimated} dashed spans`);
+        if (!windowed) must(account.estimated === 0 ? open.keys.estimated === null : open.keys.estimated?.dash === "2 3" && open.keys.estimated.width >= 12, `${tag}: the estimated key reads ${JSON.stringify(open.keys.estimated)} with ${account.estimated} dashed spans`);
         must(!open.readoutCovered, `${tag}: another element covers the readout`);
         must(open.contrast !== null && open.contrast >= 4.5, `${tag}: readout contrast ${open.contrast}`);
         must(open.pageOverflowX <= 0, `${tag}: the page overflows sideways by ${open.pageOverflowX}px`);
@@ -6506,11 +6502,11 @@ async function limitsChartMain(): Promise<void> {
         /* The grid is read on the weekly tab, where its note lives, before any tab switch below. */
         const grid = await page.evaluate(readLimitsGrid);
         let gridEvidence: Record<string, unknown> = {};
-        if (variant === null) {
+        if (!windowed) {
           must(grid.plot === null && grid.windows === 0, `${tag}: a grid is drawn for an account without one`);
           if (account.state === "no-5h") must(grid.note === translate(shot.lang, "burndown.grid.unreported"), `${tag}: the no-window note reads «${grid.note}»`);
         } else {
-          gridEvidence = await checkLimitsGrid(page, tag, account.id, shot.lang, variant, grid, must);
+          gridEvidence = await checkLimitsGrid(page, tag, account.id, shot.lang, grid, must);
         }
         /* The tab a state names: the fresh 5h window draws, a plan with no 5h window says so. */
         if (account.state === "fresh-5h" || account.state === "no-5h") {

@@ -71,16 +71,6 @@ export function levelAt(line: readonly LimitSample[], t: number): number | null 
   return null;
 }
 
-/** The part of a line between two moments, cut exactly at both. */
-export function sliceLine(line: readonly LimitSample[], from: number, to: number): LimitSample[] {
-  if (line.length === 0 || to <= from) return [];
-  const a = Math.max(from, line[0]!.t);
-  const b = Math.min(to, line[line.length - 1]!.t);
-  if (b < a) return [];
-  const ends = (t: number) => ({ t, remaining: levelAt(line, t)! });
-  return b === a ? [ends(a)] : [ends(a), ...line.filter((sample) => sample.t > a && sample.t < b), ends(b)];
-}
-
 /** The y range a line covers between two x, or null where it does not run. */
 export function lineRange(line: readonly PlotPoint[], from: number, to: number): { min: number; max: number } | null {
   let min = Infinity, max = -Infinity;
@@ -122,11 +112,14 @@ export function lineGap(box: PlotBox, line: readonly PlotPoint[]): number {
 /** Room kept between the label and every stroke, mark and side of the plot. */
 const LABEL_CLEAR = 4;
 
+/** The furthest from its ring a label still reads as the ring's own. */
+const LABEL_NEAR = 8;
+
 /** Where what is left at the reset is written: the nearest place to its ring
-    that no line, mark or edge comes near, under the ring when that is as near
-    as any. With no such place it gives up the hatch first, then the marks and
-    the even-pace line, and the curve last. */
-export function labelSpot({ size, point, r, width, height, lines, faint = [], marks = [], hatched = [] }: {
+    that no line, mark, hatch or edge comes near, under the ring when that is as
+    near as any. Null when the lines leave none beside the ring, as they do where
+    little is left and the even-pace line ends in the same corner. */
+export function labelSpot({ size, point, r, width, height, lines, faint = [], marks = [] }: {
   size: { width: number; height: number };
   /** The middle of the ring, and its radius. */
   point: PlotPoint;
@@ -137,65 +130,29 @@ export function labelSpot({ size, point, r, width, height, lines, faint = [], ma
   lines: readonly (readonly PlotPoint[])[];
   /** The hairlines of the scale. */
   faint?: readonly (readonly PlotPoint[])[];
-  /** Dots and ticks. */
+  /** Dots, ticks and hatched spans. */
   marks?: readonly PlotBox[];
-  hatched?: readonly PlotBox[];
-}): { left: number; top: number } {
+}): { left: number; top: number } | null {
   // The frame's own hairline lies inside the plot.
   const edge = LABEL_CLEAR + 1;
   const ring = { left: point.x - r, top: point.y - r, width: 2 * r, height: 2 * r };
-  const under = ring.top + ring.height + LABEL_CLEAR;
-  const steps = (max: number, first: number) => {
-    const list = [clamp(first, edge, Math.max(edge, max))];
-    for (let at = max; at >= edge; at--) list.push(at);
+  const steps = (max: number, least: number, first: number) => {
+    const list = first >= edge && first <= max ? [first] : [];
+    for (let at = max; at >= Math.max(edge, least); at--) list.push(at);
     return list;
   };
-  let best = { left: edge, top: edge, score: Infinity };
-  for (const left of steps(width - size.width - edge, width)) {
-    for (const top of steps(height - size.height - edge, under)) {
+  let best: { left: number; top: number; score: number } | null = null;
+  for (const left of steps(width - size.width - edge, ring.left - LABEL_NEAR - size.width, width)) {
+    for (const top of steps(height - size.height - edge, ring.top - LABEL_NEAR - size.height, ring.top + ring.height + LABEL_CLEAR)) {
       const box = { left, top, width: size.width, height: size.height };
       const near = boxGap(box, ring);
-      let score = near + (near < LABEL_CLEAR - 0.01 ? 200 : 0) + (top < point.y ? 0.5 : 0);
-      if (score >= best.score) continue;
-      for (const line of lines) if (lineGap(box, line) < LABEL_CLEAR + 1.25) score += 1000;
-      for (const line of faint) if (lineGap(box, line) < LABEL_CLEAR + 0.5) score += 400;
-      for (const mark of marks) if (boxGap(box, mark) < LABEL_CLEAR - 0.01) score += 400;
-      for (const span of hatched) if (boxGap(box, span) < LABEL_CLEAR) score += 100;
-      if (score < best.score) best = { left, top, score };
+      const score = near + (top < point.y ? 0.5 : 0);
+      if (near < LABEL_CLEAR - 0.01 || near > LABEL_NEAR || (best && score >= best.score)) continue;
+      if (lines.some((line) => lineGap(box, line) < LABEL_CLEAR + 1.25) || faint.some((line) => lineGap(box, line) < LABEL_CLEAR + 0.5) || marks.some((mark) => boxGap(box, mark) < LABEL_CLEAR - 0.01)) continue;
+      best = { left, top, score };
     }
   }
-  return { left: best.left, top: best.top };
-}
-
-/** Room a tick keeps from a dot, and the shortest piece of a tick that still reads as one. */
-const TICK_CLEAR = 1.5;
-const TICK_MIN = 3;
-
-/** The two ends of an upright tick centred on the curve at `point`, `reach` px
-    past it either way and cut at the plot's edge. It stops short of a dot above
-    or under it; where a dot covers the point itself, it keeps the end that still
-    shows, and with neither it comes out from under the dot, below it unless only
-    the other side has room. */
-export function crossTick({ point, reach, height, dots }: {
-  point: PlotPoint;
-  reach: number;
-  height: number;
-  dots: readonly { at: PlotPoint; r: number }[];
-}): { top: number; bottom: number } {
-  let top = Math.max(0, point.y - reach), bottom = Math.min(height, point.y + reach);
-  for (const { at, r } of dots) {
-    const across = Math.max(0, Math.abs(at.x - point.x) - 0.5);
-    if (across >= r + TICK_CLEAR) continue;
-    const half = Math.sqrt((r + TICK_CLEAR) ** 2 - across ** 2);
-    const from = at.y - half, to = at.y + half;
-    if (from < point.y && to > point.y) {
-      if (from - top >= TICK_MIN) { bottom = from; continue; }
-      if (bottom - to >= TICK_MIN) { top = to; continue; }
-      return to + reach <= height ? { top: to, bottom: to + reach } : { top: Math.max(0, from - reach), bottom: from };
-    }
-    if (at.y > point.y) bottom = Math.min(bottom, from); else top = Math.max(top, to);
-  }
-  return { top, bottom };
+  return best && { left: best.left, top: best.top };
 }
 
 /** A label of `size` centred on `x`, moved only as far as keeps it inside `[min, max]`. */

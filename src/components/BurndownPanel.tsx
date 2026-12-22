@@ -7,7 +7,7 @@ import { getLocale, useLocale, type TFunction } from "@/lib/i18n";
 import { handleOverlayEscape } from "@/lib/overlay";
 import type { BurndownPayload, BurndownSeries, EngineLimits, FiveHourGrid, LimitHit, LimitSample } from "@/lib/types";
 
-import { axisMarks, centredInside, chartXRange, crossTick, idealSamples, labelSpot, levelAt, linePoints, lineRange, pathOf, PLOT_H, PLOT_W, plotScale, sliceLine, type PlotBox, type PlotPoint, type PlotScale } from "./burndownPlot";
+import { axisMarks, centredInside, chartXRange, idealSamples, labelSpot, levelAt, linePoints, lineRange, pathOf, PLOT_H, PLOT_W, plotScale, type PlotBox, type PlotPoint, type PlotScale } from "./burndownPlot";
 import { X } from "./icons";
 import { formatResetEta, windowLabel } from "./rateLimit";
 import { TooltipBubble, type BubblePosition } from "./TooltipBubble";
@@ -62,20 +62,6 @@ function fmtReadingMoment(unix: number, now: number): string {
 
 /* ------------------------------------------------- 5-hour windows on the week */
 
-/** Prototype switch for the three drawings (docs/design/limits-chart-5h-windows.md §5.2).
-    The publish stage keeps the chosen one and deletes this. */
-const PROTO_GRID_KEY = "llvProto.limitsGrid";
-type GridVariant = 1 | 2 | 3;
-
-function protoGridVariant(): GridVariant {
-  try {
-    const value = globalThis.localStorage?.getItem(PROTO_GRID_KEY);
-    return value === "2" ? 2 : value === "3" ? 3 : 1;
-  } catch {
-    return 1;
-  }
-}
-
 /** Width of the curve, in CSS px like every size below. */
 const LINE_W = 2;
 /** The dot on the last reading, and the card-coloured ring that parts a dot from the lines under it. */
@@ -85,14 +71,10 @@ const DOT_RING = 1.5;
 /** The ring a projection ends in: hollow, for nothing has happened there yet. */
 const END_R = 3.5;
 const END_W = 1.5;
-/** Variant 1's tick at a window's start, standing on the 0% edge. */
+/** The tick at a window's start, standing on the 0% edge. */
 const TICK_H = 7;
-/** How far variant 3's tick at a window's start reaches past the middle of the curve, up and down alike. */
-const CROSS_H = 5;
 /** The nearest a tick's middle comes to the plot's sides, so the frame never swallows it. */
 const TICK_SIDE = 3.5;
-/** The strength of variant 2's tints: neighbours alternate, so two windows that touch still read as two. */
-const TINTS = [0.05, 0.09] as const;
 /** How near a pointer must be, in CSS px, for a weekly hit's dot to take it: its radius and room for a finger's error. */
 const DOT_SLOP_PX = 6;
 /** The even-pace line: a quiet solid hairline, so only the projection is dashed. */
@@ -105,7 +87,6 @@ const HATCH_OPACITY = 0.75;
 export type PlotPart = GridSegment | { kind: "weekly-hit"; from: number; to: number; hit: LimitHit };
 
 interface GridDrawing {
-  variant: GridVariant;
   /** Null when the account reported no 5-hour window this week: only the weekly hits are drawn. */
   fiveHour: FiveHourGrid | null;
   hits: LimitHit[];
@@ -151,57 +132,31 @@ function HatchPattern({ id }: { id: string }) {
 type WindowPart = Extract<GridSegment, { kind: "window" }>;
 type PlotDot = { at: PlotPoint; r: number };
 
-const windowParts = (grid: GridDrawing) => grid.segments.filter((segment): segment is WindowPart => segment.kind === "window");
-
 /** Where a tick at a window's start stands across the plot: on a whole pixel, clear of the frame. */
 function tickX(scale: PlotScale, segment: WindowPart): number {
   return Math.max(TICK_SIDE, Math.min(scale.width - TICK_SIDE, Math.round(scale.x(segment.from)) + 0.5));
 }
 
-/** What lies under the curve: the hatch, the selected stretch, and variant 2's windows. */
-function GridUnder({ grid, scale, line }: { grid: GridDrawing; scale: PlotScale; line: LimitSample[] }) {
-  const { variant, fiveHour, selected, hatchId } = grid;
-  const { height } = scale;
-  const column = (from: number, to: number) => ({ x: scale.x(from), width: Math.max(0, scale.x(to) - scale.x(from)), y: 0, height });
-  /* Variant 3 keeps the plot empty, so its selection is the area under the selected piece of the curve. */
-  const under = () => {
-    const piece = selected ? linePoints(scale, sliceLine(line, selected.from, selected.to), LINE_W) : [];
-    return piece.length > 1 ? `${pathOf([{ x: piece[0]!.x, y: height }, ...piece, { x: piece[piece.length - 1]!.x, y: height }])} Z` : null;
-  };
-  const area = variant === 3 ? under() : null;
+/** What lies under the curve: the hatch and the selected stretch. */
+function GridUnder({ grid, scale }: { grid: GridDrawing; scale: PlotScale }) {
+  const { fiveHour, selected, hatchId } = grid;
+  const column = (from: number, to: number) => ({ x: scale.x(from), width: Math.max(0, scale.x(to) - scale.x(from)), y: 0, height: scale.height });
   return (
     <g data-burndown-grid="">
       {(fiveHour?.noData ?? []).map((span) => (
         <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...column(span.from, span.to)} fill={`url(#${hatchId})`} />
       ))}
-      {variant === 2 ? windowParts(grid).map((segment, i) => (
-        <rect key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={selected === segment ? "" : undefined}
-          {...column(segment.from, segment.to)} className="fill-primary" fillOpacity={TINTS[i % 2]} />
-      )) : null}
-      {selected && selected.to > selected.from ? (
-        area ? <path data-burndown-selected="" d={area} className="fill-accent" opacity={0.28} />
-          : <rect data-burndown-selected="" {...column(selected.from, selected.to)} className="fill-accent" opacity={0.2} />
-      ) : null}
+      {selected && selected.to > selected.from ? <rect data-burndown-selected="" {...column(selected.from, selected.to)} className="fill-accent" opacity={0.2} /> : null}
     </g>
   );
 }
 
-/** Variant 1's ticks. On a week already at 0% they stand on the curve lying along that edge. */
-function edgeTicks(grid: GridDrawing, scale: PlotScale, line: LimitSample[]): { segment: WindowPart; box: PlotBox }[] {
-  return windowParts(grid).map((segment) => {
+/** One tick per window, where it starts. On a week already at 0% they stand on the curve lying along that edge. */
+function windowTicks(grid: GridDrawing, scale: PlotScale, line: LimitSample[]): { segment: WindowPart; box: PlotBox }[] {
+  return grid.segments.filter((segment): segment is WindowPart => segment.kind === "window").map((segment) => {
     const level = levelAt(line, segment.from);
     const foot = scale.height - (level !== null && scale.height - scale.y(level) < LINE_W ? LINE_W : 0);
     return { segment, box: { left: tickX(scale, segment) - 0.5, top: foot - TICK_H, width: 1, height: TICK_H } };
-  });
-}
-
-/** Variant 3's ticks: one rule for all, each is centred on the curve where its window starts and crosses it. */
-function curveTicks(grid: GridDrawing, scale: PlotScale, line: LimitSample[], dots: readonly PlotDot[]): { segment: WindowPart; box: PlotBox }[] {
-  return windowParts(grid).map((segment) => {
-    const x = tickX(scale, segment);
-    const y = linePoints(scale, [{ t: segment.from, remaining: levelAt(line, segment.from) ?? line[0]?.remaining ?? 100 }], LINE_W)[0]!.y;
-    const { top, bottom } = crossTick({ point: { x, y }, reach: CROSS_H, height: scale.height, dots });
-    return { segment, box: { left: x - 0.5, top, width: 1, height: bottom - top } };
   });
 }
 
@@ -213,47 +168,49 @@ function WindowTick({ segment, box, on }: { segment: WindowPart; box: PlotBox; o
   );
 }
 
-/** The projection's stroke, by variant: a dashed hairline, a row of dots, dashes as wide as the curve.
-    None is solid at any point and none fades. The two thin ones lean towards the
-    text colour, which keeps their few pixels 3:1 on the card in both schemes. */
-const PROJECTED: Record<GridVariant, { ink: number; strokeWidth: number; strokeDasharray: string; strokeLinecap?: "round" }> = {
-  1: { ink: 20, strokeWidth: 1.5, strokeDasharray: "4 4" },
-  2: { ink: 20, strokeWidth: 2.5, strokeDasharray: "0 6", strokeLinecap: "round" },
-  3: { ink: 0, strokeWidth: LINE_W, strokeDasharray: "7 4" },
-};
+/** The middle of the ring a projection ends in. One that lasts is held off the edge as far as the
+    dot on now is, so a level that does not change is drawn level at 100% too. */
+function projectionEnd(scale: PlotScale, { kind, at, remaining }: PaceProjection): PlotPoint {
+  return { x: scale.hold(at, remaining, END_R).x, y: scale.hold(at, remaining, kind === "lasts" ? DOT_R + DOT_RING : END_R).y };
+}
 
-/** The curve's continuation at the observed pace, to where it runs out or the week resets. */
-function Projection({ forecast, variant, scale, color, now }: { forecast: Forecast; variant: GridVariant; scale: PlotScale; color: string; now: PlotPoint | null }) {
+/** The curve's continuation at the observed pace, to where it runs out or the week resets: a
+    dashed line thinner than the curve, in one colour from its first dash to its last. It leans
+    towards the text colour, which keeps its few pixels 3:1 on the card in both schemes. */
+function Projection({ forecast, scale, color, now }: { forecast: Forecast; scale: PlotScale; color: string; now: PlotPoint | null }) {
   const { projection } = forecast;
   if (projection.kind === "spent") return null;
   // It leaves the middle of the dot on now, wherever the plot's side holds that dot, and runs into the ring's.
   const from = now ?? linePoints(scale, [projection.from], LINE_W)[0]!;
-  const to = scale.hold(projection.at, projection.remaining, END_R);
-  const { ink, ...stroke } = PROJECTED[variant];
-  const drawn = ink > 0 ? `color-mix(in srgb, var(--color-primary) ${ink}%, ${color})` : color;
+  const to = projectionEnd(scale, projection);
+  const drawn = `color-mix(in srgb, var(--color-primary) 20%, ${color})`;
   return (
     <g data-burndown-projection={projection.kind}>
-      <path data-burndown-projected="" d={pathOf([from, to])} fill="none" stroke={drawn} {...stroke} />
+      <path data-burndown-projected="" d={pathOf([from, to])} fill="none" stroke={drawn} strokeWidth={1.5} strokeDasharray="4 4" />
       <circle data-burndown-projection-end="" cx={to.x} cy={to.y} r={END_R - END_W / 2} fill="var(--surface-card)" stroke={drawn} strokeWidth={END_W} />
     </g>
   );
 }
 
-/** Limit hits on the curve, at the level the week had at that moment: 5-hour windows first, then the week. */
-function hitDots(grid: GridDrawing, scale: PlotScale, line: LimitSample[]): (PlotDot & { hit: LimitHit; kind: "5h" | "weekly" })[] {
-  const at = (hit: LimitHit, level: number) => ({ hit, at: scale.hold(hit.at, level, HIT_R + DOT_RING), r: HIT_R });
+/** Limit hits of this week on the curve, at the level it had at that moment: 5-hour windows first, then the week. */
+function hitDots(grid: GridDrawing, scale: PlotScale, line: LimitSample[]): (PlotDot & { hit: LimitHit; kind: "5h" | "weekly"; level: number })[] {
+  const dot = (hit: LimitHit, kind: "5h" | "weekly", unread: number) => {
+    const level = levelAt(line, hit.at) ?? unread;
+    return { hit, kind, level, at: scale.hold(hit.at, level, HIT_R + DOT_RING), r: HIT_R };
+  };
   return [
-    ...(grid.fiveHour?.windows ?? []).flatMap((window) => window.hit ? [{ kind: "5h" as const, ...at(window.hit, levelAt(line, window.hit.at) ?? 100) }] : []),
-    ...grid.hits.map((hit) => ({ kind: "weekly" as const, ...at(hit, 0) })),
+    // A window that opened before the week may have been used up before it too.
+    ...(grid.fiveHour?.windows ?? []).flatMap((window) => window.hit && window.hit.at >= scale.x0 ? [dot(window.hit, "5h", 100)] : []),
+    ...grid.hits.map((hit) => dot(hit, "weekly", 0)),
   ];
 }
 
 function HitMarks({ dots, selected, scale }: { dots: ReturnType<typeof hitDots>; selected: PlotPart | null; scale: PlotScale }) {
   return (
     <g>
-      {dots.map(({ hit, kind, at, r }) => {
+      {dots.map(({ hit, kind, level, at, r }) => {
         const on = kind === "weekly" && selected?.kind === "weekly-hit" && selected.hit === hit;
-        const halo = on ? scale.hold(hit.at, 0, r + 2 * DOT_RING) : null;
+        const halo = on ? scale.hold(hit.at, level, r + 2 * DOT_RING) : null;
         return (
           <g key={`${kind}${hit.at}`}>
             {halo ? <circle cx={halo.x} cy={halo.y} r={r + 2 * DOT_RING} className="fill-accent" /> : null}
@@ -322,14 +279,13 @@ function PlotAxis({ scale, now }: { scale: PlotScale; now: number }) {
     and the week's 5-hour windows. What was observed is solid; what the chart has
     to assume (a gap in the history, the span since the last reading, a window
     nobody has read yet) is dotted. Drawn in CSS pixels of the measured panel. */
-function BurndownPlot({ series, segments, tint, now, grid, forecast, variant, plotRef, interaction, children }: {
+function BurndownPlot({ series, segments, tint, now, grid, forecast, plotRef, interaction, children }: {
   series: BurndownSeries;
   segments: BurndownSegments;
   tint: string;
   now: number;
   grid: GridDrawing | null;
   forecast: Forecast | null;
-  variant: GridVariant;
   plotRef: RefObject<HTMLDivElement | null>;
   /** The handlers of a plot whose stretches can be selected, or null. */
   interaction: HTMLAttributes<HTMLDivElement> | null;
@@ -351,22 +307,23 @@ function BurndownPlot({ series, segments, tint, now, grid, forecast, variant, pl
   // In a week's first hour the whole curve lies behind the dot on now, and only a speck of it would show beside the dot.
   const behindNow = (run: LimitSample[]) => nowDot !== null && run.length > 1 && run[0]!.t <= scale.x0 && linePoints(scale, run, LINE_W).every((point) => Math.hypot(point.x - nowDot.at.x, point.y - nowDot.at.y) < 2 * DOT_R);
   const hits = grid ? hitDots(grid, scale, line) : [];
-  const end = forecast ? scale.hold(forecast.projection.at, forecast.projection.remaining, END_R) : null;
+  const end = forecast ? projectionEnd(scale, forecast.projection) : null;
   const lines = [...segments.known, ...segments.estimated, ...projected].map((samples) => linePoints(scale, samples, LINE_W));
   const dots: PlotDot[] = [...hits, ...(nowDot ? [nowDot] : []), ...(end && projected.length > 0 ? [{ at: end, r: END_R }] : [])].map(({ at, r }) => ({ at, r }));
-  const ticks = !grid || variant === 2 ? [] : variant === 1 ? edgeTicks(grid, scale, line) : curveTicks(grid, scale, line, dots);
+  const ticks = grid ? windowTicks(grid, scale, line) : [];
 
-  // A moment stands under its point, in a row of its own below the days; what is left at the reset is a level, so it stands in the plot by its point.
-  const onAxis = forecast !== null && forecast.projection.kind !== "lasts";
+  // What is left at the reset is a level, so it stands in the plot by its point when there is room; a moment stands under its point, in a row of its own below the days.
   const middle = Math.floor(height / 2) + 0.5;
-  const spot = !forecast || !end ? null
-    : onAxis ? { left: centredInside(end.x, labelSize.width, 0, width), top: 19 }
-    : labelSpot({
-      size: labelSize, point: end, r: END_R, width, height, lines,
-      faint: [ideal, [{ x: 0, y: middle }, { x: width, y: middle }]],
-      marks: [...ticks.map(({ box }) => box), ...dots.map(({ at, r }) => ({ left: at.x - r, top: at.y - r, width: 2 * r, height: 2 * r }))],
-      hatched: (grid?.fiveHour?.noData ?? []).map((span) => ({ left: scale.x(span.from), top: 0, width: scale.x(span.to) - scale.x(span.from), height })),
-    });
+  const beside = forecast?.projection.kind === "lasts" && end ? labelSpot({
+    size: labelSize, point: end, r: END_R, width, height, lines,
+    faint: [ideal, [{ x: 0, y: middle }, { x: width, y: middle }]],
+    marks: [
+      ...ticks.map(({ box }) => box), ...dots.map(({ at, r }) => ({ left: at.x - r, top: at.y - r, width: 2 * r, height: 2 * r })),
+      ...(grid?.fiveHour?.noData ?? []).map((span) => ({ left: scale.x(span.from), top: 0, width: scale.x(span.to) - scale.x(span.from), height })),
+    ],
+  }) : null;
+  const onAxis = forecast !== null && beside === null;
+  const spot = beside ?? (end ? { left: centredInside(end.x, labelSize.width, 0, width), top: 19 } : null);
   // Its box is as tall as its digits, so the room kept round it is the room the eye sees.
   const label = forecast && spot ? (
     <div ref={labelRef} data-burndown-forecast="" className="pointer-events-none absolute w-max whitespace-nowrap text-[11px] font-semibold leading-[9px] text-primary" style={spot}>
@@ -391,13 +348,13 @@ function BurndownPlot({ series, segments, tint, now, grid, forecast, variant, pl
           {...interaction}
         >
           <div ref={frameRef} className="absolute inset-0">
-            <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-full w-full overflow-hidden" role="img" data-proto-grid-variant={grid ? grid.variant : undefined}>
+            <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-full w-full overflow-hidden" role="img">
               <defs>
                 <clipPath id={`${id}-clip`}><rect x={0} y={0} width={width} height={height} /></clipPath>
                 {grid ? <HatchPattern id={grid.hatchId} /> : null}
               </defs>
               <g clipPath={`url(#${id}-clip)`} data-burndown-clip="">
-                {grid ? <GridUnder grid={grid} scale={scale} line={line} /> : null}
+                {grid ? <GridUnder grid={grid} scale={scale} /> : null}
                 <line x1={0} y1={middle} x2={width} y2={middle} className="stroke-border" strokeWidth={1} />
                 {/* The frame lies on the plot's own edges: its top is 100% and its bottom is 0%. */}
                 <rect data-burndown-frame="" x={0.5} y={0.5} width={width - 1} height={height - 1} className="fill-none stroke-border" strokeWidth={1} />
@@ -405,7 +362,7 @@ function BurndownPlot({ series, segments, tint, now, grid, forecast, variant, pl
                 {segments.estimated.map((pair, i) => (
                   <path key={`e${i}`} data-burndown-estimated="" d={pathOf(linePoints(scale, pair, LINE_W))} fill="none" stroke={curveColor} strokeWidth={LINE_W} strokeDasharray="2 3" />
                 ))}
-                {forecast ? <Projection forecast={forecast} variant={variant} scale={scale} color={curveColor} now={nowDot?.at ?? null} /> : null}
+                {forecast ? <Projection forecast={forecast} scale={scale} color={curveColor} now={nowDot?.at ?? null} /> : null}
                 {segments.known.map((run, i) => behindNow(run) ? null :
                   run.length > 1 ? (
                     <path key={`k${i}`} data-burndown-known="" d={pathOf(linePoints(scale, run, LINE_W))} fill="none" stroke={curveColor} strokeWidth={LINE_W} strokeLinejoin="round" />
@@ -612,22 +569,15 @@ function GridPopover({ id, plotRef, columnRef, popover, field }: {
 }
 
 /** Legend keys for the grid, drawn as the chart draws each mark. */
-function GridKey({ kind, variant, tint, hatchId }: { kind: "window" | "nodata" | "hit"; variant: GridVariant; tint: string; hatchId: string }) {
+function GridKey({ kind, hatchId }: { kind: "window" | "nodata" | "hit"; hatchId: string }) {
   return (
     <svg data-burndown-key={kind} width={16} height={10} viewBox="0 0 16 10" aria-hidden className="shrink-0">
       {kind === "hit" ? <circle cx={8} cy={5} r={HIT_R} className="fill-danger" /> : null}
       {kind === "nodata" ? <rect width={16} height={10} fill={`url(#${hatchId})`} /> : null}
-      {kind === "window" && variant === 1 ? (
+      {kind === "window" ? (
         <>
           <line x1={0} y1={9.5} x2={16} y2={9.5} className="stroke-border" strokeWidth={1} />
           {[3.5, 11.5].map((x) => <line key={x} x1={x} y1={10 - TICK_H} x2={x} y2={10} className="stroke-muted" strokeWidth={1} />)}
-        </>
-      ) : null}
-      {kind === "window" && variant === 2 ? TINTS.map((opacity, i) => <rect key={opacity} x={i * 8} width={8} height={10} className="fill-primary" fillOpacity={opacity} />) : null}
-      {kind === "window" && variant === 3 ? (
-        <>
-          <line x1={0} y1={5} x2={16} y2={5} stroke={tint} strokeWidth={LINE_W} />
-          {[3.5, 11.5].map((x) => <line key={x} x1={x} y1={0} x2={x} y2={10} className="stroke-muted" strokeWidth={1} />)}
         </>
       ) : null}
     </svg>
@@ -701,7 +651,6 @@ export function BurndownPanel({
   const [failed, setFailed] = useState(false);
   const [picked, setPicked] = useState<WindowKey | null>(null);
   const [now] = useState(() => Math.round(Date.now() / 1000));
-  const [gridVariant] = useState(protoGridVariant);
   const [gridPick, setGridPick] = useState<number | null>(null);
   const plotRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
@@ -792,7 +741,7 @@ export function BurndownPanel({
   const picked5h = gridPick !== null && gridPick < gridParts.length ? gridPick : null;
   const selectedPart = picked5h !== null ? gridParts[picked5h]! : null;
   const gridDrawing: GridDrawing | null = panelRead && gridParts.length > 0
-    ? { variant: gridVariant, fiveHour, hits: gridHits, segments: gridParts, selected: selectedPart, hatchId }
+    ? { fiveHour, hits: gridHits, segments: gridParts, selected: selectedPart, hatchId }
     : null;
   /** The segment the week is in now: the running window, else the last one. */
   const currentPart = (() => {
@@ -817,14 +766,14 @@ export function BurndownPanel({
     const xOf = (at: number) => (Math.max(gridFrom, Math.min(gridTo, at)) - gridFrom) / span * 100;
     return { left: `${xOf(selectedPart.from)}%`, width: `${Math.max(0, xOf(selectedPart.to) - xOf(selectedPart.from))}%` };
   })() : null;
-  const gridKey = (kind: "window" | "nodata" | "hit") => <GridKey kind={kind} variant={gridVariant} tint={tint} hatchId={hatchId} />;
+  const gridKey = (kind: "window" | "nodata" | "hit") => <GridKey kind={kind} hatchId={hatchId} />;
   /* A dashed span the hatch already covers is explained by the hatch's key. */
   const estimatedAlone = segments !== null && segments.estimated.some(([a, b]) => !(fiveHour?.noData ?? []).some((span) => span.from <= a.t && span.to >= b.t));
   const popoverField: PopoverField = (width, height) => {
     if (!series || !segments) return { curve: [], pace: [], floor: 0 };
     const scale = plotScale(series, now, width, height);
     const lines = [...segments.known, ...segments.estimated, ...projectedLine(forecast)];
-    return { curve: lines.map((line) => linePoints(scale, line, LINE_W)), pace: linePoints(scale, idealSamples(series, scale), 1), floor: gridVariant === 1 ? TICK_H : 0 };
+    return { curve: lines.map((line) => linePoints(scale, line, LINE_W)), pace: linePoints(scale, idealSamples(series, scale), 1), floor: TICK_H };
   };
   const onPlotKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (gridParts.length === 0) return;
@@ -924,7 +873,7 @@ export function BurndownPanel({
         ) : series && segments ? (
           <>
             <BurndownPlot
-              series={series} segments={segments} tint={tint} now={now} grid={gridDrawing} forecast={forecast} variant={gridVariant} plotRef={plotRef}
+              series={series} segments={segments} tint={tint} now={now} grid={gridDrawing} forecast={forecast} plotRef={plotRef}
               interaction={gridDrawing ? {
                 role: "group",
                 tabIndex: 0,
@@ -959,7 +908,7 @@ export function BurndownPanel({
               {idealDrawn ? <LegendItem mark={<LegendKey kind="ideal" color={IDEAL_COLOR} />} text={t("burndown.ideal")} /> : null}
               {gridDrawing?.fiveHour && gridDrawing.fiveHour.windows.length > 0 ? <LegendItem mark={gridKey("window")} text={t("burndown.grid.keyWindow")} /> : null}
               {gridDrawing?.fiveHour && gridDrawing.fiveHour.noData.length > 0 ? <LegendItem mark={gridKey("nodata")} text={t("burndown.grid.keyNoData")} /> : null}
-              {gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour?.windows.some((item) => item.hit)) ? <LegendItem mark={gridKey("hit")} text={t("burndown.grid.keyHit")} /> : null}
+              {gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour?.windows.some((item) => item.hit && item.hit.at >= gridFrom)) ? <LegendItem mark={gridKey("hit")} text={t("burndown.grid.keyHit")} /> : null}
             </div>
             <div data-burndown-readout="" className="mt-2 text-[11.5px] font-semibold text-primary">
               {readout}

@@ -19,7 +19,7 @@ import type { AppServerRateLimits } from "@/lib/accounts/codexAppServer";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import { statePath } from "@/lib/configDir";
 import { readJsonCache, writeJsonDurably } from "@/lib/state/durableJson";
-import { WINDOW_SECONDS, buildSeries, clampPercent, fiveHourGrid, mergeSamples, type WindowKey } from "@/lib/burndown";
+import { WINDOW_SECONDS, buildSeries, fiveHourGrid, mergeSamples, storedSample, type WindowKey } from "@/lib/burndown";
 import { relabelCachedWindows, routeWindowsByHorizon, SESSION_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES } from "@/lib/limitWindows";
 import { historySamples, historySince, recordLimitSample, RETENTION_S } from "@/lib/limitsHistoryStore";
 import { startupDiagnostic } from "@/lib/startupDiagnostics";
@@ -1407,13 +1407,6 @@ export function collectCodexRateLimitSeries(sessionsDir: string, sinceUnix: numb
   };
 }
 
-/** A transcript reading as a stored sample, with the reset moment it named. */
-function storedSample(t: number, window: LimitWindow): StoredLimitSample {
-  const sample: StoredLimitSample = { t, remaining: clampPercent(100 - window.usedPercent) };
-  if (typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)) sample.resetsAt = Math.round(window.resetsAt);
-  return sample;
-}
-
 /** Transcript backfills are synchronous, so an account's panel rows share one
     scan for a minute. Keep the cache small because it lives in the Viewer. */
 const CODEX_SERIES_CACHE_MS = 60_000;
@@ -1506,11 +1499,7 @@ export function buildEngineBurndown(
     const window = evidence?.[key] ?? null;
     if (!window || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) return [];
     if (engine === "codex" && window.source === "transcript") return [];
-    return [{
-      t: Math.min(Math.round(window.observedAt ?? evidenceAt ?? now), now),
-      remaining: clampPercent(100 - window.usedPercent),
-      ...(typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt) ? { resetsAt: Math.round(window.resetsAt) } : {}),
-    }];
+    return [storedSample(Math.min(Math.round(window.observedAt ?? evidenceAt ?? now), now), window)];
   };
   const liveSessionSample = observedPoint("session");
   const grid = fiveHourGrid({

@@ -20,6 +20,15 @@ export function burndownForAccount(payload: BurndownPayload | null, engine: "cla
   return engine === "claude" ? payload.claude : payload.codex;
 }
 
+/** A reading as history stores it: the remaining share and what the provider
+    said of its window (see {@link StoredLimitSample}). */
+export function storedSample(t: number, window: Pick<LimitWindow, "usedPercent" | "resetsAt">): StoredLimitSample {
+  const sample: StoredLimitSample = { t, remaining: clampPercent(100 - window.usedPercent) };
+  if (typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)) sample.resetsAt = Math.round(window.resetsAt);
+  else if (window.usedPercent <= 0) sample.resetsAt = null;
+  return sample;
+}
+
 /** Clamp a percentage into the drawable 0–100 range. */
 export function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, value));
@@ -274,7 +283,7 @@ export interface FiveHourGridInput {
 
 /**
  * The 5-hour windows of one weekly window, rebuilt from the reset moments the
- * readings carried (docs/design/limits-chart-5h-windows.md §4). A window opens
+ * readings carried (docs/design/limits-chart-5h-windows.md). A window opens
  * at its first request, so it is never placed on a fixed grid: each one is
  * where its readings say it is. Stretches nobody read, and readings stored
  * before reset moments were kept, are no-data spans; no window is ever made
@@ -287,8 +296,8 @@ export function fiveHourGrid(input: FiveHourGridInput): { fiveHour: FiveHourGrid
   for (const sample of input.session) {
     if (!Number.isFinite(sample.t) || !Number.isFinite(sample.remaining)) continue;
     const held = byTime.get(sample.t);
-    // The same tick read twice (forward history and backfill): keep the one that names its window.
-    if (!held || (held.resetsAt === undefined && sample.resetsAt !== undefined)) byTime.set(sample.t, sample);
+    // The same tick read twice (forward history and backfill): keep the one that says more of its window.
+    if (!held || (typeof held.resetsAt !== "number" && sample.resetsAt !== undefined)) byTime.set(sample.t, sample);
   }
   const session = [...byTime.values()].filter((sample) => sample.t >= from - windowSeconds && sample.t <= horizon).sort((a, b) => a.t - b.t);
   const weekly = input.weekly.filter((sample) => Number.isFinite(sample.t) && sample.t >= from && sample.t <= horizon).slice().sort((a, b) => a.t - b.t);
@@ -304,7 +313,7 @@ export function fiveHourGrid(input: FiveHourGridInput): { fiveHour: FiveHourGrid
   const drafts: WindowDraft[] = [];
   for (const sample of session) {
     const resetsAt = sample.resetsAt;
-    if (resetsAt === undefined || resetsAt <= sample.t) continue;
+    if (typeof resetsAt !== "number" || resetsAt <= sample.t) continue;
     let best: WindowDraft | null = null;
     for (const draft of drafts) {
       const distance = Math.abs(draft.end - resetsAt);

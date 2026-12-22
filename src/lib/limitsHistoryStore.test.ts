@@ -149,7 +149,15 @@ test("records the window's reset moment with each sample, and none for a window 
   expect("resetsAt" in weekly[0]!).toBe(false);
 });
 
-test("rows written before reset moments were stored still read, and a stored reset moment that is not a finite number is dropped", () => {
+test("a reading with nothing used and no reset moment is stored as no open window, and stays one after a restart", () => {
+  const t0 = 1_700_000_000_000, t = t0 / 1000;
+  recordLimitSample("claude", "acct", { session: { usedPercent: 0, resetsAt: null }, weekly: { usedPercent: 9, resetsAt: t + 86_400 }, plan: "max", capturedAt: null }, "live", t0);
+  expect(historySamples("claude", "acct", "session", t)).toEqual([{ t, remaining: 100, resetsAt: null }]);
+  resetLimitsHistoryStoreForTests();
+  expect(historySamples("claude", "acct", "session", t)).toEqual([{ t, remaining: 100, resetsAt: null }]);
+});
+
+test("rows written before reset moments were stored still read, and a stored reset moment that is neither a number nor null is dropped", () => {
   const file = path.join(dir, "limits-history.json"), t = 1_700_000_000;
   fs.writeFileSync(file, JSON.stringify({ version: 1, codexAttributionVersion: 1, since: new Date(t * 1000).toISOString(), series: {
     "claude|a|session": [{ t, remaining: 50 }, { t: t + 300, remaining: 48, resetsAt: t + 9000 }, { t: t + 600, remaining: 47, resetsAt: "soon" }, { t: t + 900, remaining: 46, resetsAt: null }],
@@ -158,7 +166,7 @@ test("rows written before reset moments were stored still read, and a stored res
     { t, remaining: 50 },
     { t: t + 300, remaining: 48, resetsAt: t + 9000 },
     { t: t + 600, remaining: 47 },
-    { t: t + 900, remaining: 46 },
+    { t: t + 900, remaining: 46, resetsAt: null },
   ]);
   // The next write imports the file into the store; the same values read back from SQLite.
   recordLimitSample("claude", "b", limits(10, 10), "live", (t + 1200) * 1000);
@@ -166,6 +174,6 @@ test("rows written before reset moments were stored still read, and a stored res
     { t, remaining: 50 },
     { t: t + 300, remaining: 48, resetsAt: t + 9000 },
     { t: t + 600, remaining: 47 },
-    { t: t + 900, remaining: 46 },
+    { t: t + 900, remaining: 46, resetsAt: null },
   ]);
 });

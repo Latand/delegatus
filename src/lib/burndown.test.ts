@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { buildSeries, burndownForAccount, burndownSegments, computePace, drawnStart, fiveHourGrid, GAP_S, gridSegments, idealRemaining, mergeSamples, RESET_JITTER_S, WINDOW_SECONDS, type FiveHourGridInput } from "./burndown";
+import { buildSeries, burndownForAccount, burndownSegments, computePace, drawnStart, fiveHourGrid, GAP_S, gridSegments, idealRemaining, mergeSamples, RESET_JITTER_S, storedSample, WINDOW_SECONDS, type FiveHourGridInput } from "./burndown";
 import type { BurndownPayload, BurndownSeries, EngineBurndown, LimitSample, StoredLimitSample } from "./types";
 
 const start = 1_000_000;
@@ -411,6 +411,27 @@ test("fiveHourGrid reads a session sample whose reset already passed as idle", (
 test("fiveHourGrid reads a weekly reading with no session window as idle when the plan reports one", () => {
   const { fiveHour } = gridOf({ now: W0 + 3600, weekly: weeklyAt(every(W0, W0 + 3600)), sessionReported: true });
   expect(fiveHour).toEqual({ windowSeconds: H5, windows: [], noData: [] });
+});
+
+test("fiveHourGrid reads a reading that names no open window as idle, between two windows and after readings with no reset moment", () => {
+  const a = W0 + 3600, endA = a + H5, b = endA + 2 * 3600, endB = b + H5, now = b + 3600;
+  const session = [
+    ...sessionAt(every(W0, a - 300), undefined, () => 10),
+    ...sessionAt(every(a, endA - 300), endA, () => 40),
+    ...every(endA, b - 300).map((t) => ({ t, remaining: 100, resetsAt: null })),
+    ...sessionAt(every(b, now), endB, () => 5),
+  ];
+  const { fiveHour } = gridOf({ now, weekly: weeklyAt(every(W0, now)), session });
+  expect(gridSegments(fiveHour!, W0, now).map((part) => [part.kind, part.from, part.to])).toEqual([
+    ["no-data", W0, a], ["window", a, endA], ["idle", endA, b], ["window", b, endB],
+  ]);
+});
+
+test("a stored sample keeps the reset moment, says when no window is open, and leaves an unknown window unnamed", () => {
+  expect(storedSample(5, { usedPercent: 12, resetsAt: 900.4 })).toEqual({ t: 5, remaining: 88, resetsAt: 900 });
+  expect(storedSample(5, { usedPercent: 0, resetsAt: 900 })).toEqual({ t: 5, remaining: 100, resetsAt: 900 });
+  expect(storedSample(5, { usedPercent: 0, resetsAt: null })).toEqual({ t: 5, remaining: 100, resetsAt: null });
+  expect("resetsAt" in storedSample(5, { usedPercent: 12, resetsAt: null })).toBe(false);
 });
 
 test("fiveHourGrid marks session readings without a reset moment as their own no-data span", () => {

@@ -784,11 +784,13 @@ export interface LimitSample {
 
 /** A sample as `limits_history` stores it and the Codex backfill reads it.
     `resetsAt` is the provider's reset moment for the window this reading
-    belongs to, in Unix seconds; it is present only when the reading carried a
-    finite one, and rows written before it existed simply lack it. The chart's
+    belongs to, in Unix seconds. Null is a reading that says no window is open:
+    nothing used and no reset moment, which is how Claude answers between two
+    5-hour windows. Rows written before it existed lack it, and so does a
+    reading with usage but no reset moment: its window is unknown. The chart's
     curve payload stays {@link LimitSample}. */
 export interface StoredLimitSample extends LimitSample {
-  resetsAt?: number;
+  resetsAt?: number | null;
 }
 
 /** What says a limit was hit: a reading at 100% used, or the provider

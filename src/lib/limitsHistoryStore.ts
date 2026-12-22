@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
-import { clampPercent, type WindowKey } from "@/lib/burndown";
+import { storedSample, type WindowKey } from "@/lib/burndown";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { KeyedRows, type KeyedRowsView } from "@/lib/state/keyedRows";
 import type { DocumentRow } from "@/lib/state/legacyDocumentStore";
@@ -84,10 +84,10 @@ function isSample(value: unknown): value is LimitSample {
   return typeof s.t === "number" && Number.isFinite(s.t) && typeof s.remaining === "number" && Number.isFinite(s.remaining);
 }
 
-/** A stored sample keeps its reset moment only when it is a finite number. */
+/** A stored sample keeps its reset moment only when it is a finite number, or null for no open window. */
 function sampleOf(value: LimitSample): LimitSample {
   const { resetsAt } = value as { resetsAt?: unknown };
-  if (resetsAt === undefined) return value;
+  if (resetsAt === undefined || resetsAt === null) return value;
   return typeof resetsAt === "number" && Number.isFinite(resetsAt)
     ? value
     : { t: value.t, remaining: value.remaining };
@@ -371,11 +371,9 @@ export function recordLimitSamples(engine: EngineName, entries: readonly { accou
   for (const { accountId, limits, source } of entries) for (const window of WINDOWS) {
     const win = limits[window];
     if (!win || !Number.isFinite(win.usedPercent) || !recordable(engine, win, source)) continue;
-    const sample: LimitSample = { t: nowS, remaining: clampPercent(100 - win.usedPercent) };
     // The reset moment names the window this reading belongs to, so the chart
     // can rebuild past 5-hour windows without guessing from level jumps.
-    if (typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt)) sample.resetsAt = Math.round(win.resetsAt);
-    candidates.push({ key: seriesKey(engine, accountId, window), sample });
+    candidates.push({ key: seriesKey(engine, accountId, window), sample: storedSample(nowS, win) });
   }
   if (!candidates.length) return;
   const filePath = limitsHistoryPath();

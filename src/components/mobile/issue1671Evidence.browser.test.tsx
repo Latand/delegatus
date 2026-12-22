@@ -1,3 +1,5 @@
+import { computePace, type PaceProjection } from "@/lib/burndown";
+import type { BurndownSeries, LimitHit } from "@/lib/types";
 import { captureAppConnectForms, ownedBrowserSocketEnvironment, withAppConnectBrowserTemp, captureTaskDueFrames, captureTaskSummaryFrames, taskSummaryResponses } from "@/components/kanban/issue1695BrowserHarness";
 import { staleWorkingResponse } from "@/lib/agent/spawnProjection.fixture";
 import { MOBILE_NAV_STATE_KEY } from "@/components/mobile/mobileNav";
@@ -17147,19 +17149,20 @@ describe("account burndown chart on the phone", () => {
     expect(failures).toEqual([]);
   }, 900_000);
 
-  /* The weekly chart of a week with 5-hour windows (docs/design/limits-chart-5h-windows.md §6.3): the `backup` row's chart
-     answers with one week of the grid fixture per page, in each prototype variant, on the phone's accounts screen and in the
-     desktop footer, in both languages and schemes. Fails when a mark crosses the plot's frame, 100% or 0% is not the frame's
-     edge, the curve is not one opaque 2 px stroke, the projection ends anywhere but at 0% or at the reset, is drawn solid,
-     fades, is under 3:1 on the card or, dashed, is wider than the curve, its date is not under its ring in a row below the
-     days, what is left at the reset is over 8 px from its ring, either comes within 4 px of a line or names a moment the
-     sentence does not, a day of the week loses its name, a window's tick meets a dot, the projection or the frame, variant
-     3's ticks are not all centred on the curve, a spent week marks now like a limit hit, two texts meet, or a popover hides the curve, the projection, its
-     label or other text.
-     Frames, cropped to the panel: `<LLV_ACCOUNT_CHART_OUT>/weekly/v{1,2,3}-*.png`. */
-  for (const only of [1, 2, 3] as const) browserTest(`the weekly chart draws the 5-hour windows and the projection on desktop and phone: variant ${only}`, async () => {
+  /* The weekly chart of a week with 5-hour windows (docs/design/limits-chart-5h-windows.md): the `backup` row's chart
+     answers with one week of the grid fixture per page, on the phone's accounts screen and in the desktop footer, in both
+     languages and schemes. `LLV_ACCOUNT_CHART_WEEK=<file>` adds a week read from an installation's own history: a JSON
+     `{ now, weekly }` with the series `GET /api/limits/history` answered and the second it was read at.
+     Fails when a mark crosses the plot's frame, 100% or 0% is not the frame's edge, the curve is not one opaque 2 px
+     stroke, the projection ends anywhere but at 0% or at the reset, is drawn solid, fades, is under 3:1 on the card or is
+     as wide as the curve, its date is not under its ring in a row below the days, what is left at the reset is neither
+     there nor within 8 px of its ring, either comes within 4 px of a line or names a moment the sentence does not, a day of the week loses its
+     name, a window's tick meets a dot or the frame, a spent week marks now like a limit hit, two texts meet, or a popover
+     hides the curve, the projection, its label or other text.
+     Frames, cropped to the panel: `<LLV_ACCOUNT_CHART_OUT>/weekly/*.png`. */
+  browserTest("the weekly chart draws the 5-hour windows and the projection on desktop and phone", async () => {
     const { accountRowRoutes } = await import("@/components/accountRowFrames");
-    const { LIMITS_GRID_VARIANT_KEY, limitsGridWeekly } = await import("@/components/burndownGridFixture");
+    const { limitsGridWeekly } = await import("@/components/burndownGridFixture");
     const root = path.resolve(process.env.LLV_ACCOUNT_CHART_OUT ?? ".artifacts/account-chart");
     const out = path.join(root, "weekly"); fs.mkdirSync(out, { recursive: true });
     const rows = accountRowRoutes();
@@ -17168,13 +17171,26 @@ describe("account burndown chart on the phone", () => {
     const server = await serveEvidenceFixture(root, undefined, rows.routes);
     const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
     const failures: string[] = [];
-    type Week = Parameters<typeof limitsGridWeekly>[0];
-    interface Shot { variant: 1 | 2 | 3; week: Week; width: number; locale: "en" | "uk"; theme: "light" | "dark" }
-    const FORECAST: Record<Week, { kind: string; hits: string[]; noData: string[]; windows: number }> = {
+    const recorded = process.env.LLV_ACCOUNT_CHART_WEEK ? JSON.parse(fs.readFileSync(process.env.LLV_ACCOUNT_CHART_WEEK, "utf8")) as { now: number; weekly: BurndownSeries } : null;
+    type Week = Parameters<typeof limitsGridWeekly>[0] | "recorded";
+    interface Shot { week: Week; width: number; locale: "en" | "uk"; theme: "light" | "dark" }
+    const expectedOf = ({ fiveHour, hits, windowStart }: BurndownSeries, projection: PaceProjection | null) => {
+      const source = (hit: LimitHit) => hit.sources.length > 1 ? "both" : hit.sources[0]!;
+      return {
+        kind: projection?.kind ?? null, windows: fiveHour?.windows.length ?? 0, noData: (fiveHour?.noData ?? []).map((span) => span.reason as string),
+        hits: [...(fiveHour?.windows ?? []).flatMap((item) => item.hit && item.hit.at >= windowStart! ? [source(item.hit)] : []), ...(hits ?? []).map(source)] as string[],
+      };
+    };
+    const FORECAST: Record<Week, ReturnType<typeof expectedOf>> = {
       "claude-h": { kind: "runs-out", hits: ["reading"], noData: ["no-readings"], windows: 10 },
       "codex-i": { kind: "spent", hits: ["provider-event", "both", "reading"], noData: ["no-reset-moment"], windows: 8 },
       "lasts": { kind: "lasts", hits: [], noData: ["no-readings"], windows: 7 },
       "hour": { kind: "runs-out", hits: [], noData: [], windows: 1 },
+      "little": { kind: "lasts", hits: [], noData: ["no-readings"], windows: 10 },
+      "full": { kind: "lasts", hits: [], noData: [], windows: 0 },
+      "single": { kind: null, hits: [], noData: ["no-readings"], windows: 1 },
+      "legacy": { kind: "runs-out", hits: [], noData: ["no-reset-moment"], windows: 0 },
+      "recorded": recorded ? expectedOf(recorded.weekly, computePace(recorded.weekly, recorded.now)?.projection ?? null) : { kind: null, hits: [], noData: [], windows: 0 },
     };
     const readChart = () => {
       type Box = { left: number; right: number; top: number; bottom: number };
@@ -17233,12 +17249,7 @@ describe("account burndown chart on the phone", () => {
       const dots = [...chart.querySelectorAll<SVGCircleElement>("circle:not([data-burndown-ring])")].map((dot) => ({ x: dot.cx.baseVal.value, y: dot.cy.baseVal.value, r: dot.r.baseVal.value + (getComputedStyle(dot).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(dot).strokeWidth) / 2) }));
       const ticks = [...chart.querySelectorAll<SVGLineElement>("line[data-burndown-window]")].map((tick) => {
         const x = tick.x1.baseVal.value, top = tick.y1.baseVal.value, bottom = tick.y2.baseVal.value;
-        /* The curve's own height at the tick, and the room to the projection past the dot on now. */
-        const under = points.filter((p) => p.x - frame.left <= x + 1 && p.x - frame.left >= x - 1).map((p) => p.y - frame.top);
-        const ahead = chart.querySelector<SVGPathElement>("[data-burndown-projected]");
-        let forecast = Infinity;
-        for (let at = 0; ahead && at <= Math.min(40, ahead.getTotalLength()); at += 0.5) { const p = ahead.getPointAtLength(at); forecast = Math.min(forecast, Math.hypot(p.x - x, p.y - Math.max(top, Math.min(bottom, p.y)))); }
-        return { top, bottom, curve: under.length > 0 ? { min: Math.min(...under), max: Math.max(...under) } : null, forecast: forecast - 0.5 - (ahead ? Number.parseFloat(getComputedStyle(ahead).strokeWidth) / 2 : 0), side: Math.min(x, frame.right - frame.left - x) - 0.5, dot: Math.min(Infinity, ...dots.map((dot) => Math.hypot(dot.x - x, dot.y - Math.max(top, Math.min(bottom, dot.y))) - dot.r - 0.5)) };
+        return { length: bottom - top, foot: frame.bottom - frame.top - bottom, side: Math.min(x, frame.right - frame.left - x) - 0.5, dot: Math.min(Infinity, ...dots.map((dot) => Math.hypot(dot.x - x, dot.y - Math.max(top, Math.min(bottom, dot.y))) - dot.r - 0.5)) };
       });
       const end = chart.querySelector<SVGCircleElement>("[data-burndown-projection-end]")?.getBBox() ?? null;
       const projected = chart.querySelector<SVGPathElement>("[data-burndown-projected]");
@@ -17264,7 +17275,6 @@ describe("account burndown chart on the phone", () => {
       const pairs: string[] = [];
       texts.forEach((a, i) => texts.slice(i + 1).forEach((b) => { if (a.text !== b.text && meet(a.box, b.box, 1)) pairs.push(`«${a.text}» and «${b.text}»`); }));
       return {
-        variant: chart.getAttribute("data-proto-grid-variant"),
         windows: chart.querySelectorAll("[data-burndown-window]").length,
         noData: [...chart.querySelectorAll("[data-burndown-nodata]")].map((node) => node.getAttribute("data-reason")),
         hits: [...chart.querySelectorAll("[data-burndown-hit]")].map((node) => node.getAttribute("data-source")),
@@ -17297,21 +17307,20 @@ describe("account burndown chart on the phone", () => {
         } : null,
       };
     };
-    const shoot = async ({ variant, week, width, locale, theme }: Shot) => {
+    const shoot = async ({ week, width, locale, theme }: Shot) => {
       const phone = width < 768;
-      const key = `v${variant}-${week}-${width}-${locale}-${theme}`;
+      const key = `${week}-${width}-${locale}-${theme}`;
       const must = (ok: boolean, message: string) => { if (!ok) failures.push(`${key}: ${message}`); };
       const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=account-row&surface=${phone ? "phone" : "footer"}&engine=claude`, { width, height: phone ? 844 : 800 }, theme, locale, "no-preference", phone);
       try {
         await page.route("**/api/limits/history*", (route) => {
           const url = new URL(route.request().url());
           const account = url.searchParams.get("account") ?? "";
-          const weekly = limitsGridWeekly(week, Math.floor(Date.now() / 1000));
+          const weekly = week === "recorded" ? recorded!.weekly : limitsGridWeekly(week, Math.floor(Date.now() / 1000));
           const session = { windowStart: null, resetsAt: null, windowSeconds: 5 * 3_600, samples: [] };
           return route.fulfill({ json: { claude: { session, weekly }, codex: null, claudeAccountId: account, codexAccountId: null, historySince: null } });
         });
-        // The prototype reads its drawing when the chart mounts.
-        await page.evaluate(([name, value]) => localStorage.setItem(name!, value!), [LIMITS_GRID_VARIANT_KEY, String(variant)]);
+        if (week === "recorded") await page.clock.setFixedTime(recorded!.now * 1000);
         const press = page.locator(phone ? '[data-account-chart="backup"]' : '[data-footer-chart="backup"]');
         await press.waitFor({ timeout: 15_000 });
         await press.scrollIntoViewIfNeeded();
@@ -17323,34 +17332,30 @@ describe("account burndown chart on the phone", () => {
           const { left, right, top, bottom } = rest.panel;
           const margin = 6;
           const x = Math.max(0, left - margin), y = Math.max(0, top - margin);
-          await page.screenshot({ path: path.join(out, `v${variant}-${name}.png`), clip: { x, y, width: Math.min(width, right + margin) - x, height: Math.min(rest.inner.h, bottom + margin) - y } });
+          await page.screenshot({ path: path.join(out, `${name}.png`), clip: { x, y, width: Math.min(width, right + margin) - x, height: Math.min(rest.inner.h, bottom + margin) - y } });
         };
         const expected = FORECAST[week];
-        must(rest.variant === String(variant), `the chart draws variant ${rest.variant}`);
         must(rest.windows === expected.windows, `${rest.windows} window marks, expected ${expected.windows}`);
         must(JSON.stringify(rest.noData) === JSON.stringify(expected.noData), `no-data spans ${JSON.stringify(rest.noData)}`);
         must(JSON.stringify(rest.hits) === JSON.stringify(expected.hits), `hit marks ${JSON.stringify(rest.hits)}`);
         must(rest.outside.length === 0, `marks cross the frame: ${rest.outside.join("; ")}`);
         must(rest.pairs.length === 0, `texts meet: ${rest.pairs.join("; ")}`);
         must(rest.legendRows === 1, `the legend takes ${rest.legendRows} rows`);
-        if (week === "hour") must(rest.curveWidths.length === 0, "a speck of the first hour's curve shows beside the dot on now");
-        else must(rest.firstTop !== null && Math.abs(rest.firstTop) < 0.1, `the curve at 100% starts ${rest.firstTop} px under the frame's top`);
+        if (week === "single") must(rest.curveWidths.length === 0, "a single reading draws a line");
+        else if (week === "hour") must(rest.curveWidths.length === 0, "a speck of the first hour's curve shows beside the dot on now");
+        else if (week !== "recorded") must(rest.firstTop !== null && Math.abs(rest.firstTop) < 0.1, `the curve at 100% starts ${rest.firstTop} px under the frame's top`);
         // Six whole days fit any week; its two ends are named when they are long enough, and the hour-old week's today is such an end.
         const todays = rest.days.filter((day) => day.today).length;
         must(rest.days.length >= 6 && (week === "hour" ? todays <= 1 : todays === 1), `the days read ${JSON.stringify(rest.days)}`);
-        must(rest.labelGap !== null && rest.labelGap >= 4, `the label stands ${rest.labelGap?.toFixed(1)} px from a line`);
+        if (expected.kind !== null) must(rest.labelGap !== null && rest.labelGap >= 4, `the label stands ${rest.labelGap?.toFixed(1)} px from a line`);
         must(rest.curveWidths.every((stroke) => stroke === 2), `the curve is drawn ${JSON.stringify(rest.curveWidths)} px wide`);
-        if (rest.ink) must(rest.ink.contrast >= 3 && (variant === 2 || rest.ink.width <= 2), `the projection is ${rest.ink.contrast.toFixed(2)}:1 on the card and ${rest.ink.width} px wide`);
-        if (variant === 3) for (const [i, tick] of rest.ticks.entries()) {
-          // Every one crosses the curve; an hour into the week the dot on now covers that place and the tick goes on below it.
-          must(week === "hour" || (tick.curve !== null && tick.top <= tick.curve.min + 0.5 && tick.bottom >= tick.curve.min - 0.5), `window ${i + 1}'s tick ${JSON.stringify(tick)} is off the curve`);
-          must(tick.bottom - tick.top >= 4, `window ${i + 1}'s tick is ${(tick.bottom - tick.top).toFixed(1)} px long`);
-          must(tick.forecast >= 1, `window ${i + 1}'s tick is ${tick.forecast.toFixed(1)} px from the projection`);
-        }
-        for (const [i, tick] of rest.ticks.entries()) must(tick.side >= 2 && tick.dot >= (variant === 3 ? 0.9 : 0.3), `window ${i + 1}'s tick is ${tick.dot.toFixed(1)} px from a dot and ${tick.side.toFixed(1)} px from the frame`);
+        if (rest.ink) must(rest.ink.contrast >= 3 && rest.ink.width < 2, `the projection is ${rest.ink.contrast.toFixed(2)}:1 on the card and ${rest.ink.width} px wide`);
+        for (const [i, tick] of rest.ticks.entries()) must(tick.side >= 2 && tick.dot >= 0.3 && tick.length === 7 && (tick.foot === 0 || expected.kind === "spent"), `window ${i + 1}'s tick ${JSON.stringify(tick)} meets a dot or the frame, or is off the 0% edge`);
         if (expected.kind === "spent") {
           must(rest.projection === null, "a spent week draws a projection");
           must(rest.now === 0, "a spent week marks now with a dot beside the one that says when it ran out");
+        } else if (expected.kind === null) {
+          must(rest.now === 1 && rest.projection === null && rest.label === null, "a week with no pace draws a projection or its label");
         } else {
           must(rest.now === 1, "now has no dot");
           must(rest.dash !== null && rest.dash !== "none", "the projection is a solid line");
@@ -17360,13 +17365,14 @@ describe("account burndown chart on the phone", () => {
           if (expected.kind === "runs-out") must(end !== null && Math.abs(end.bottom + end.half - size.h) < 0.1 && end.right < size.w, `the projection's dot ${JSON.stringify(end)} does not rest on the 0% edge of ${JSON.stringify(size)}`);
           else must(end !== null && Math.abs(end.right + end.half - size.w) < 0.1 && end.bottom < size.h - 4, `the lasting projection's dot is at ${JSON.stringify(end)} of ${JSON.stringify(size)}`);
         }
-        if (!rest.label) must(false, "no label on the projection");
+        if (expected.kind === null) { /* Nothing is projected, so nothing is labelled. */ }
+        else if (!rest.label) must(false, "no label on the projection");
         else {
           must(rest.label.box.left >= rest.panel.left + 8 && rest.label.box.right <= rest.panel.right - 8, `the label leaves the panel ${JSON.stringify(rest.label.box)}`);
           must(rest.label.overCurve === 0, "the label lies on a line");
           const { ring, label: { box: at } } = rest;
           if (!ring) must(false, "the label has no dot to stand by");
-          else if (expected.kind === "lasts") {
+          else if (expected.kind === "lasts" && at.bottom <= rest.plotBox.bottom) {
             const away = Math.hypot(Math.max(at.left - ring.right, 0, ring.left - at.right), Math.max(at.top - ring.bottom, 0, ring.top - at.bottom));
             must(away <= 8 && away >= 3.9, `what is left stands ${away.toFixed(1)} px from its ring`);
           } else {
@@ -17380,11 +17386,17 @@ describe("account burndown chart on the phone", () => {
         if (locale === "uk" && theme === "dark" && !(phone && plain)) await frame(`${phone ? "phone-" : ""}${plain ? "desktop" : week === "codex-i" ? "spent" : week}`);
         if (!phone && plain && locale === "uk" && theme === "light") await frame("light");
         if (!phone && plain && locale === "en" && theme === "light") await frame("light-en");
+        if (phone && plain && width === 390 && locale === "uk" && theme === "light") await frame("phone-light");
+        if (week === "recorded" && theme === "light") await frame(`${phone ? "phone-" : ""}recorded-light`);
 
         /* Each kind of stretch, by mouse or finger. */
         const plot = (await page.locator("[data-burndown-plot]").boundingBox())!;
         const hours = (ago: number) => plot.x + (72 - ago) / 168 * plot.width;
-        const targets = !plain ? [] : [
+        const span = recorded ? recorded.weekly.resetsAt! - recorded.weekly.windowStart! : 1;
+        const targets: { name: string; x: number; state: string; says: string }[] = week === "recorded" ? (recorded!.weekly.fiveHour?.windows ?? []).slice(-1).map((item) => {
+          const middle = (Math.max(item.start, recorded!.weekly.windowStart!) + item.endedAt) / 2;
+          return { name: "recorded-window", x: plot.x + (middle - recorded!.weekly.windowStart!) / span * plot.width, state: item.hit ? "hit" : item.endedAt > recorded!.now ? "running" : "ended", says: "" };
+        }) : !plain ? [] : [
           { name: "window", x: hours(17.5), state: "ended", says: "88%" },
           { name: "running", x: hours(1), state: "running", says: "29%" },
           { name: "gap", x: hours(43), state: "no-readings", says: "" },
@@ -17407,6 +17419,8 @@ describe("account burndown chart on the phone", () => {
           if (locale === "uk" && theme === "dark" && width !== 430) {
             if (target.name === "window") await frame(phone ? "phone-tap" : "desktop-hover");
             if (target.name === "hit") await frame(phone ? "phone-tap-hit" : "desktop-hover-hit");
+            if (target.name === "gap") await frame(phone ? "phone-tap-gap" : "desktop-hover-gap");
+            if (target.name === "recorded-window") await frame(phone ? "phone-recorded-tap" : "recorded-hover");
           }
         }
         if (phone && plain && width === 390) {
@@ -17426,10 +17440,11 @@ describe("account burndown chart on the phone", () => {
       } finally { await context.close(); }
     };
     try {
-      const shots: Shot[] = ([only] as const).flatMap((variant) => [
-        ...[1280, 390, 430].flatMap((width) => (["uk", "en"] as const).flatMap((locale) => (["dark", "light"] as const).map((theme): Shot => ({ variant, week: "claude-h", width, locale, theme })))),
-        ...(["lasts", "codex-i", "hour"] as const).flatMap((week) => [1280, 390].flatMap((width) => ([["uk", "dark"], ["en", "light"]] as const).map(([locale, theme]): Shot => ({ variant, week, width, locale, theme })))),
-      ]);
+      const shots: Shot[] = [
+        ...[1280, 390, 430].flatMap((width) => (["uk", "en"] as const).flatMap((locale) => (["dark", "light"] as const).map((theme): Shot => ({ week: "claude-h", width, locale, theme })))),
+        ...(["lasts", "codex-i", "hour", "little", "full", "single", "legacy"] as const).flatMap((week) => [1280, 390].flatMap((width) => ([["uk", "dark"], ["en", "light"]] as const).map(([locale, theme]): Shot => ({ week, width, locale, theme })))),
+        ...(recorded ? [1280, 390].flatMap((width) => (["dark", "light"] as const).map((theme): Shot => ({ week: "recorded", width, locale: "uk", theme }))) : []),
+      ];
       // Four pages at a time: each has its own context, and the server only reads.
       await Promise.all(Array.from({ length: 4 }, async () => { for (let shot = shots.shift(); shot; shot = shots.shift()) await shoot(shot); }));
     } finally { await browser.close(); server.stop(); }

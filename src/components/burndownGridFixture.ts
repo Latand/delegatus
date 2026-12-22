@@ -7,7 +7,10 @@ import type { BurndownSeries, FiveHourGrid, LimitHit, LimitHitSource, LimitSampl
    before `now` (negative is after it). The week is spent the way an account
    spends it: only inside its 5-hour windows, unevenly, in whole percents, and
    not at all between them. `claude-h` runs out before the reset; `codex-i` has
-   run out; `lasts` reaches the reset with some left; `hour` opened an hour ago. */
+   run out; `lasts` reaches the reset with some left; `little` reaches it with a tenth;
+   `hour` opened an hour ago.
+   Three more are that first week read differently: `full` has spent nothing,
+   `single` was read once, `legacy` was read before reset moments were kept. */
 
 const H = 3600;
 const WEEK = 7 * 86_400;
@@ -62,9 +65,10 @@ function weekOfWindows(spec: GridSpec, now: number): LimitSample[] {
     .map(({ t }) => ({ t, remaining: Math.max(spec.spentAgo !== undefined && t < last ? 1 : 0, Math.round(100 - spentBy(t))) }));
 }
 
-export type LimitsGridAccountId = "claude-h" | "codex-i" | "lasts" | "hour";
+type SpentWeek = "claude-h" | "codex-i" | "lasts" | "little" | "hour";
+export type LimitsGridAccountId = SpentWeek | "full" | "single" | "legacy";
 
-const GRIDS: Record<LimitsGridAccountId, GridSpec> = {
+const GRIDS: Record<SpentWeek, GridSpec> = {
   "claude-h": {
     weeklyAgeOfStart: 72,
     spent: 60,
@@ -115,6 +119,24 @@ const GRIDS: Record<LimitsGridAccountId, GridSpec> = {
     noData: [{ fromAgo: 35, toAgo: 27, reason: "no-readings" }],
     weeklyHits: [],
   },
+  "little": {
+    weeklyAgeOfStart: 120,
+    spent: 64,
+    windows: [
+      { startAgo: 116, endAgo: 111, used: 42 },
+      { startAgo: 100, endAgo: 95, used: 35 },
+      { startAgo: 92, endAgo: 87, used: 71 },
+      { startAgo: 76, endAgo: 71, used: 28 },
+      { startAgo: 69, endAgo: 64, used: 55 },
+      { startAgo: 52, endAgo: 47, used: 63 },
+      { startAgo: 46, endAgo: 41, used: 19 },
+      { startAgo: 28, endAgo: 23, used: 47 },
+      { startAgo: 21, endAgo: 16, used: 80 },
+      { startAgo: 4, endAgo: -1, used: 33 }, // running
+    ],
+    noData: [{ fromAgo: 64, toAgo: 54, reason: "no-readings" }],
+    weeklyHits: [],
+  },
   "hour": {
     weeklyAgeOfStart: 1,
     spent: 3,
@@ -147,6 +169,15 @@ export function isLimitsGridAccount(id: string): id is keyof typeof LIMITS_GRID_
 
 /** The weekly series of a grid account as `GET /api/limits/history` answers it at `now`. */
 export function limitsGridWeekly(id: LimitsGridAccountId, now: number): BurndownSeries {
+  if (id === "full" || id === "single" || id === "legacy") {
+    const week = limitsGridWeekly("claude-h", now);
+    const from = week.windowStart!, last = week.samples.at(-1)!, running = week.fiveHour!.windows.at(-1)!;
+    const samples = id === "full" ? denseSamples(from, now, 100, 100) : id === "single" ? [last] : week.samples;
+    const grid: Pick<FiveHourGrid, "windows" | "noData"> = id === "full" ? { windows: [], noData: [] }
+      : id === "single" ? { windows: [{ ...running, firstReadingAt: last.t, lastReadingAt: last.t, readings: 1 }], noData: [{ from, to: last.t, reason: "no-readings" }] }
+      : { windows: [], noData: [{ from, to: now, reason: "no-reset-moment" }] };
+    return { ...week, samples, lastReading: samples.at(-1)!, fiveHour: { windowSeconds: 5 * H, ...grid }, hits: [] };
+  }
   const spec = GRIDS[id];
   const at = (ago: number) => Math.round(now - ago * H);
   const windowStart = now - spec.weeklyAgeOfStart * H;
@@ -174,7 +205,3 @@ export function limitsGridWeekly(id: LimitsGridAccountId, now: number): Burndown
     hits: spec.weeklyHits.map((hit) => ({ at: at(hit.atAgo), sources: hit.sources })),
   };
 }
-
-/** The localStorage key the prototype reads its drawing from, and the three drawings. */
-export const LIMITS_GRID_VARIANT_KEY = "llvProto.limitsGrid";
-export const LIMITS_GRID_VARIANTS = [1, 2, 3] as const;
