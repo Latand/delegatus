@@ -10417,7 +10417,7 @@ export class AgentRegistry {
       }
       retainSetupProcess(receipt.hostSetup, native, true);
     }));
-    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
+    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody", this.writerHolderDetail());
   }
 
   /** Retain a native waiter before granting the engine exec permit. Its death
@@ -10437,7 +10437,7 @@ export class AgentRegistry {
       } else if (receipt.state !== "starting") throw new Error("structured setup is no longer admitted");
       retainSetupProcess(receipt.hostSetup, waiter, false);
     }));
-    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
+    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody", this.writerHolderDetail());
   }
 
   /** Save evidence from the launch owner even if a process may still run. */
