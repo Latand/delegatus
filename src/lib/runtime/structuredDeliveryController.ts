@@ -1983,6 +1983,10 @@ export async function bindStructuredDeliveryQueue(
   requestDrain = () => {
     if (state.activeQueue === queue) scheduleDrain();
   };
+  const wakeRecipient = (conversationId: string) => {
+    if (stopped || superseded()) return;
+    void queue.wakeConversation(conversationId).catch(() => scheduleDrain());
+  };
   scheduleAutomaticRetry = () => {
     if (state.activeQueue === queue) scheduleDrain(DELIVERY_DRAIN_MAX_BACKOFF_MS);
   };
@@ -2383,6 +2387,9 @@ export async function bindStructuredDeliveryQueue(
         // The drain checks the current writer and host state before dispatch.
         deliveryState = nextDeliveryState;
         requestDrain();
+        /* The recipient's own messages do not wait for the general pass, which
+           lists every conversation and may be running already. */
+        if (publicationConversationId && state.status === "idle") wakeRecipient(publicationConversationId);
         if (publicationConversationId) wakeRecordedChecks(undefined, true, publicationConversationId);
       }
       const nextProjectedState = hostProjectionKey(state);

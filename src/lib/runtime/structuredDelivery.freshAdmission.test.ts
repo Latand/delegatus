@@ -114,9 +114,10 @@ async function fixture(native = false, passBudgetMs = STRUCTURED_DELIVERY_TIMING
   const nativeObserved = barrier();
   let sendBarrier: ReturnType<typeof barrier> | null = null;
   let onDispatch = () => {};
+  let onState: (next: HostState) => void = () => {};
   const host = Object.assign(fake, {
     health: async () => ({ ...state }),
-    onStateChange: () => () => {},
+    onStateChange: (listener: (next: HostState) => void) => { onState = listener; return () => {}; },
     send: async (entry: Parameters<FakeEngineHost["send"]>[0]) => {
       sends.push(entry.id); onDispatch(); sent.release();
       if (sendBarrier) await sendBarrier.promise;
@@ -170,6 +171,7 @@ async function fixture(native = false, passBudgetMs = STRUCTURED_DELIVERY_TIMING
       legacy() { legacyReader = true; },
       observeGeneral() { generalObserved = barrier(); return generalObserved.promise; },
       busy(value: boolean) { state = { ...state, status: value ? "active" : "idle", activeTurnRef: value ? "busy-turn" : null }; },
+      report(next: Partial<HostState>) { state = { ...state, ...next }; onState({ ...state }); },
       advance(ms: number) { now += ms; },
       holdSend() { sendBarrier = barrier(); return sendBarrier; },
       onDispatch(callback: () => void) { onDispatch = callback; },
@@ -223,6 +225,29 @@ test("fresh admission reaches an idle bound recipient while the general pass is 
     await f.cleanup();
   }
 }, 5000);
+
+test.each([["plain", false], ["with a compaction inside it", true]] as const)(
+  "a turn that ends while the general pass is held wakes its recipient (%s)", async (_name, compacted) => {
+    const f = await fixture();
+    let general: Awaited<ReturnType<typeof f.holdGeneral>> | undefined;
+    try {
+      f.report({ status: "active", activeTurnRef: "turn-running" });
+      await f.admit("waits-for-turn");
+      await bounded(kickStructuredDeliveryQueue(true, f.conversationId));
+      expect(f.sends).toEqual([]);
+      general = await f.holdGeneral();
+      // Every earlier pass has judged the turn still running.
+      await bounded(kickStructuredDeliveryQueue(true, f.conversationId));
+      expect(f.sends).toEqual([]);
+      if (compacted) {
+        f.report({ activeFlags: ["compacting"] });
+        f.report({ activeFlags: [] });
+      }
+      f.report({ status: "idle", activeTurnRef: null });
+      await bounded(f.sent.promise);
+      expect(f.sends).toEqual(["waits-for-turn"]);
+    } finally { general?.release(); await general?.run; await f.cleanup(); }
+  }, 5000);
 
 test("an idle fresh native send dispatches without starting a general native reconciliation", async () => {
   const f = await fixture(true);

@@ -11,6 +11,7 @@ import type { SeatRecipientVerdict } from "@/lib/orchestrator/seatChannel";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { NativeQueueProtocolRefusal } from "./nativeCodexQueue";
 import { RetryBackoff } from "./retryBackoff";
+import { hedgedRead } from "./hedgedRead";
 import { isRuntimeHostTransportFailure } from "./client";
 import { REGISTRY_WRITER_BUSY } from "@/lib/agent/registry";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
@@ -203,6 +204,9 @@ export interface StructuredDeliveryQueueTiming {
   /** How long one original-key evidence read may stay unanswered before its
       lane may be reconciled again. */
   reconcileReadMs: number;
+  /** A keyed journal read still unanswered after this long is asked again
+      beside the first request. */
+  readHedgeMs: number;
   now: () => number;
 }
 
@@ -216,6 +220,7 @@ export const STRUCTURED_DELIVERY_TIMING: StructuredDeliveryQueueTiming = {
   safetyPassMs: 5_000,
   retryMs: 1_000,
   reconcileReadMs: 10_000,
+  readHedgeMs: 1_000,
   now: Date.now,
 };
 
@@ -223,6 +228,16 @@ export const STRUCTURED_DELIVERY_TIMING: StructuredDeliveryQueueTiming = {
 const UNLISTED_CHECK_MS = 30_000;
 /** Lost-wake detection tolerates this much lateness before it calls a wake lost. */
 const WAKE_GRACE_MS = 2_000;
+/** The longest wait between attempts to list the journal after a failed one. */
+const LISTING_RETRY_MAX_MS = 2_000;
+/** How long the watchdog leaves a message that waits for a turn alone after a
+    pass looked at it: one whose host says it is idle, and one whose host
+    (Codex) answers only a health read. */
+const ENDED_TURN_RECHECK_MS = 2_000;
+const UNKNOWN_TURN_RECHECK_MS = 3_000;
+const KILL_BOUNDARY_KIND = "runtime.kill-boundary";
+const DELIVERY_EFFECT_KINDS = ["runtime.native-queue", "runtime.send", "runtime.steer", "runtime.inject", "runtime.answer",
+  "runtime.interrupt", "runtime.kill", KILL_BOUNDARY_KIND, "runtime.reconfigure", "runtime.compact"];
 
 /**
  * One conversation's drain, running on its own (incident 2026-10-06).
@@ -903,7 +918,7 @@ export class StructuredDeliveryQueue {
   private postAdmissionPredecessor: Promise<void> | null = null;
   private rerun = false;
   private readonly targetErrors = new Map<string, string>();
-  private readonly passRetry = new RetryBackoff();
+  private readonly passRetry = new RetryBackoff(LISTING_RETRY_MAX_MS);
   private readonly reconfigureRetries = new Map<string, RetryBackoff>();
   /** Failed switches whose hold is still owed, by operation: the reason to hold with. */
   private readonly owedSwitchHolds = new Map<string, string>();
@@ -974,6 +989,8 @@ export class StructuredDeliveryQueue {
       without holding kill, interrupt, or answer. */
   private readonly compactingConversations = new Set<string>();
   private readonly lanes = new Map<string, DeliveryLane>();
+  /** When a pass last looked at each conversation with an open record. */
+  private readonly lookedAt = new Map<string, number>();
   private readonly freshDrains = new Map<string, Promise<void>>();
   private readonly freshReruns = new Set<string>();
   private generalReadFailed = false;
@@ -1107,6 +1124,17 @@ export class StructuredDeliveryQueue {
     return run;
   }
 
+  /**
+   * The recipient's turn ended: its waiting messages are looked at now.
+   *
+   * It reads this conversation alone, so it waits neither for a general pass
+   * that is still listing nor for another conversation's read. A wake that
+   * arrives while this conversation is being drained runs one more pass after.
+   */
+  wakeConversation(conversationId: string): Promise<void> {
+    return this.drainFreshAdmission(conversationId);
+  }
+
   private async waitInjectionAck(operationId?: string): Promise<void> {
     if (!operationId) return;
     const ack = this.injectionAcks.get(operationId);
@@ -1208,19 +1236,13 @@ export class StructuredDeliveryQueue {
     const effects: DeliveryEffect[] = [];
     for (const rawEffect of rawEffects) {
       if (rawEffect.kind === "runtime.kill-boundary") {
-        const boundary = successfulKillBoundary(rawEffect);
-        if (!boundary) {
+        if (!this.recordKillBoundary(rawEffect)) {
           const conversationId = typeof rawEffect.payload.conversationId === "string"
             ? rawEffect.payload.conversationId
             : `effect-${rawEffect.eventSeq}`;
           prepareTarget(conversationId, async () => {
             throw new Error(`structured kill boundary ${rawEffect.eventSeq} is invalid`);
           });
-          continue;
-        }
-        const current = this.successfulKillBoundaries.get(boundary.conversationId);
-        if (!current || boundary.eventSeq > current.eventSeq) {
-          this.successfulKillBoundaries.set(boundary.conversationId, boundary);
         }
         continue;
       }
@@ -1280,6 +1302,13 @@ export class StructuredDeliveryQueue {
         continue;
       }
       targets.push([conversationId, this.startLane(conversationId, async (lane) => {
+        const waiting = grouped.get(conversationId) ?? [];
+        if (freshConversationId === undefined && waiting.length > 0 && !await this.readKillBoundaries(conversationId)) {
+          for (const effect of waiting) {
+            this.noteWait(effect, "evidence-unreadable", { wake: "retry", detail: "the conversation's kill boundary is unavailable" });
+          }
+          return this.fenceUnavailable();
+        }
         if (await this.port.deferTarget?.(conversationId)) {
           const deferred = grouped.get(conversationId) ?? [];
           // Termination uses the recorded session identity without adopting
@@ -1370,14 +1399,44 @@ export class StructuredDeliveryQueue {
     if (failures.length > 0) this.retrySoon();
   }
 
-  private async listEffects(conversationId?: string): Promise<StructuredDeliveryEffect[]> {
+  /** False when the row is no valid boundary. */
+  private recordKillBoundary(effect: StructuredDeliveryEffect): boolean {
+    const boundary = successfulKillBoundary(effect);
+    if (!boundary) return false;
+    const current = this.successfulKillBoundaries.get(boundary.conversationId);
+    if (!current || boundary.eventSeq > current.eventSeq) this.successfulKillBoundaries.set(boundary.conversationId, boundary);
+    return true;
+  }
+
+  /**
+   * One conversation's retained kill boundaries, read before its messages are
+   * judged. False when they could not be read.
+   *
+   * The journal keeps a boundary for every killed conversation forever. The
+   * general listing used to page through all of them on every pass: 85 requests
+   * in a row for 14 pending operations in the incident of 2026-12-22, which
+   * held every conversation's wake for up to four minutes.
+   */
+  private async readKillBoundaries(conversationId: string): Promise<boolean> {
+    if (!this.port.effectsForConversation) return true;
+    let effects: StructuredDeliveryEffect[];
+    try { effects = await this.listEffects(conversationId, [KILL_BOUNDARY_KIND]); }
+    catch { return false; }
+    for (const effect of effects) {
+      if (!this.recordKillBoundary(effect)) throw new Error(`structured kill boundary ${effect.eventSeq} is invalid`);
+    }
+    return true;
+  }
+
+  private async listEffects(conversationId?: string, kinds = conversationId === undefined && this.port.effectsForConversation
+    ? DELIVERY_EFFECT_KINDS.filter(kind => kind !== KILL_BOUNDARY_KIND) : DELIVERY_EFFECT_KINDS): Promise<StructuredDeliveryEffect[]> {
     if (conversationId === undefined) this.port.takeEffectsReadFailure?.();
     const rawEffects: StructuredDeliveryEffect[] = [];
     let afterEventSeq = 0;
     while (true) {
-      const kinds = ["runtime.native-queue", "runtime.send", "runtime.steer", "runtime.inject", "runtime.answer", "runtime.interrupt", "runtime.kill", "runtime.kill-boundary", "runtime.reconfigure", "runtime.compact"];
+      const cursor = afterEventSeq;
       const page = conversationId !== undefined && this.port.effectsForConversation
-        ? await this.port.effectsForConversation(conversationId, kinds, afterEventSeq)
+        ? await hedgedRead(async () => this.port.effectsForConversation!(conversationId, kinds, cursor), { afterMs: this.timing.readHedgeMs })
         : await this.port.effects(kinds, afterEventSeq);
       if (page.length === 0) break;
       // An older runtime may ignore the optional key. Page its complete reply
@@ -1433,6 +1492,7 @@ export class StructuredDeliveryQueue {
       reconciling: null,
     };
     this.lanes.set(conversationId, lane);
+    this.lookedAt.set(conversationId, lane.startedAt);
     return (async () => {
       try {
         const blocked = await drain(lane);
@@ -1669,8 +1729,19 @@ export class StructuredDeliveryQueue {
     let wake = now - this.lastPassStartedAt >= this.timing.safetyPassMs;
     const unlistedDue: DeliveryProgressRecord[] = [];
     const freshWakes = new Set<string>();
-    for (const record of progress?.open() ?? []) {
+    const open = progress?.open() ?? [];
+    if (this.lookedAt.size > 0) {
+      const waiting = new Set(open.map(record => record.conversationId));
+      for (const id of this.lookedAt.keys()) if (!waiting.has(id)) this.lookedAt.delete(id);
+    }
+    for (const record of open) {
       if (this.lanes.has(record.conversationId) || !record.nextWakeAt) continue;
+      /* The turn this message waits for may have ended with its wake lost. */
+      if ((record.waitReason === "awaiting-turn" || record.waitReason === "conversation-busy")
+        && this.turnEndRecheckDue(record.conversationId, now)) {
+        freshWakes.add(record.conversationId);
+        continue;
+      }
       const movedAt = Math.max(Date.parse(record.phaseSince), Date.parse(record.lastProgressAt));
       const unlisted = this.lastListed && !this.lastListed.has(record.operationId) && movedAt < this.lastListedStartedAt;
       if (!unlisted && record.kind === "send" && this.resolveHost(record.conversationId)
@@ -1690,13 +1761,25 @@ export class StructuredDeliveryQueue {
       try { this.port.unlistedWakeDue?.(unlistedDue); }
       catch (error) { this.diagnosticError("[structured delivery] unlisted wake failed", { error: failureReason(error) }); }
     }
-    await Promise.all([...freshWakes].map(conversationId => this.drainFreshAdmission(conversationId).catch(() => this.retrySoon())));
+    /* Started together: one conversation's unanswered read must not hold the
+       general pass the others wait for. */
+    const fresh = Promise.all([...freshWakes].map(conversationId => this.drainFreshAdmission(conversationId).catch(() => this.retrySoon())));
     if (wake) {
       // A wake discovered during an in-flight listing belongs to its next
       // pass. Keep it owed now, even if no later watchdog tick arrives.
       if (this.activeDrain) { this.rerun = true; this.retrySoon(); }
       else await this.drain({ safety: true }).catch(() => undefined);
     }
+    await fresh;
+  }
+
+  private turnEndRecheckDue(conversationId: string, now: number): boolean {
+    const quietMs = now - (this.lookedAt.get(conversationId) ?? 0);
+    if (quietMs < ENDED_TURN_RECHECK_MS) return false;
+    const host = this.resolveHost(conversationId);
+    if (!host) return false;
+    const state = host.agentControlState?.();
+    return state ? state.idle : quietMs >= UNKNOWN_TURN_RECHECK_MS;
   }
 
   /**
@@ -3315,7 +3398,7 @@ export class StructuredDeliveryQueue {
    */
   private readStatus(operationId: string): Promise<Evidence<StructuredOperationStatus | null>> {
     const read = this.port.status?.bind(this.port);
-    return readOptionalEvidence(read && (() => read(operationId)), null, "delivery journal status is unavailable");
+    return readOptionalEvidence(read && (() => hedgedRead(async () => read(operationId), { afterMs: this.timing.readHedgeMs })), null, "delivery journal status is unavailable");
   }
 
   private readSettled(operationId: string): Promise<Evidence<boolean>> {
