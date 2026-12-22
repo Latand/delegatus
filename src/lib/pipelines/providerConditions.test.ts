@@ -13,6 +13,8 @@ for (const [engine, code, text, kind] of [
   ["claude", "rate_limit", "too many requests", "transient"],
   ["claude", "authentication_failed", "expired", "auth_required"],
   ["codex", "usage_limit_exceeded", "limit", "usage_limit"],
+  ["antigravity", "usage_limit", "Individual quota reached.", "usage_limit"],
+  ["antigravity", "error", "Individual quota reached.", "other"],
   ["codex", "unauthorized", "expired", "auth_required"],
   ["codex", "stream_disconnected", "stream ended", "transient"],
   ["codex", "other", "Selected model is at capacity. Please try a different model.", "transient"],
