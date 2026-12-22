@@ -7,6 +7,13 @@ The merger never starts another lane. The seat owns integration and repair
 assignments. A project without a batch procedure uses plain squash for
 explicit reviewed pairs.
 
+A merge stage that would land its own lane's work needs a lane with a pull
+request. Creation, `add-stage` and `override-stage` refuse the stage in a
+comparison lane, and in a lane with `publication: internal` that commits work
+of its own, when the project has a remote. An internal lane that only runs the
+merger stays allowed, and so does a stage whose `prs` names existing pull
+requests.
+
 Run from the repository with a dedicated `TMPDIR` for this pass. Keep that
 directory for every command; the run record is `$TMPDIR/merge-batch.json`.
 An independently launched merger must have the machine noreply author and
