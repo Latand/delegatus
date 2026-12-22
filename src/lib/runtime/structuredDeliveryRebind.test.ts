@@ -553,7 +553,7 @@ for (const claimed of [true, false]) {
     let recoveries = 0;
     await bindStructuredDeliveryQueue([], { registry, client, recover: async (request) => {
       recoveries += 1;
-      return { target: null, path: request.path!, conversationId: request.conversationId!, spawned: false };
+      return { target: null, path: request.path!, conversationId: request.conversationId as `conversation_${string}`, spawned: false };
     } });
     const { conversationId, key } = seedConversation(registry, directory, `awaits-registration-session-${claimed}`);
     const self = captureProcessIdentity(process.pid);
