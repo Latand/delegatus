@@ -47,6 +47,8 @@ import {
   type TelegramBotStatusPayload,
 } from "./contracts";
 import type { SecretOrderVia } from "./store";
+import type { VideoDependencies } from "@/lib/videoInput";
+import { telegramVideoFields } from "./videoFields";
 import { assertSafeDocumentMetadataAt, checkPhotoBytes, defaultDocumentRoots, DocumentRefusal, loadDocument, normalizeDocumentRoots, readUnderRoots, type DocumentEnvironment } from "./documents";
 import { ensureGroupIntake, ownerGroupMembership, productionGroupIntakePorts, wakeGroupIntake } from "./groupIntake";
 import { TelegramBotStore, type BotRow, type ChatRow, type GroupIntakeState, type SendRow, type TgChat, type TgUpdate, type TgUser } from "./store";
@@ -156,6 +158,8 @@ export interface TelegramBotDependencies {
   /** The Viewer host's home (for the default document root) and the state
       directory no document may come from. */
   documentEnvironment(): DocumentEnvironment;
+  /** Test seam for the ffprobe and ffmpeg calls that describe an outgoing MP4. */
+  video?: VideoDependencies;
   /** The paired owner's Telegram private chat id, or null while no current
       pairing names one. The only destination of an operator-ordered secret. */
   ownerChatId?(): string | null;
@@ -2154,6 +2158,9 @@ export class TelegramBotService {
     }
 
     const video = document.file.type === "video/mp4";
+    /* Read before the sender is chosen, so every permission check below still
+       runs after this wait. The clone relay leaves these fields off its wire. */
+    const videoFields = video ? await telegramVideoFields(document.file, this.deps.video) : {};
     const method = video ? "sendVideo" : "sendDocument";
     const selection = this.selection(chat, callerKey, clientRequestId, video ? "canSendVideos" : "canSendDocuments",
       order ? { ...resumeAuthority(claim), owner: ownerChat } : resumeAuthority(claim));
@@ -2173,7 +2180,7 @@ export class TelegramBotService {
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const params: Record<string, unknown> = {
       chat_id: Number(chat.chatId),
-      ...(video ? { video: document.file, supports_streaming: true } : { document: document.file }),
+      ...(video ? { video: document.file, supports_streaming: true, ...videoFields } : { document: document.file }),
       ...caption,
       ...(replyTo !== null ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
       ...(topicId !== null ? { message_thread_id: topicId } : {}),
