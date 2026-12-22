@@ -11,7 +11,8 @@ import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFing
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
-import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
+import { HEAD_CARRY_IN_ENV, HEAD_CARRY_OUT_ENV, HEAD_CARRY_PREFIX, HEAD_KEPT_PREFIX, ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
+export { HEAD_CARRY_IN_ENV, HEAD_CARRY_OUT_ENV, HEAD_CARRY_PREFIX, HEAD_KEPT_PREFIX };
 import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
 export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
@@ -68,6 +69,16 @@ const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
 const BASELINE_FILE_WORKERS = 3;
 const NESTED_FILE_WORKERS = 2;
+
+/** A job on the test machine starts from an empty checkout and cache, so its
+ * comparator cannot keep head checkpoints between publication retries. With
+ * HEAD_CARRY_OUT_ENV set to "1" it prints each complete green head file whose
+ * owned runner confirmed cleanup as one HEAD_CARRY_PREFIX line, and the
+ * caller (scripts/dg-run-step.ts) keeps those records for the same trees.
+ * HEAD_CARRY_IN_ENV names a file of such records from an earlier job; a
+ * record whose key names this selection, base, head and runtime counts as
+ * that file's head sample. Neither variable reaches a test process. */
+export interface HeadCarryRecord { key: string; run: TestRun }
 
 /** Expand larger selections gradually. Head, baseline and confirmations
  * also share the comparison ceiling. */
@@ -1074,13 +1085,13 @@ export async function touchedTests(root: string, baseRef: string, selected: read
   env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets; requireComplete?: boolean;
 } = {}) {
   const started = performance.now();
-  const request = options.env ?? process.env;
+  const { [HEAD_CARRY_IN_ENV]: carryIn, [HEAD_CARRY_OUT_ENV]: carryOut, ...request } = options.env ?? process.env;
   const runnerCap = effectiveTestRunnerCap(request);
   if (!runnerCap) throw new Error("the owning test file has no reserved descendant test runner slots");
   const slots = new TestRunnerSlots(runnerCap);
   const sandbox = recordGateSandbox(mkdtempSync(path.join(gateTemporaryRoot(), "delegatus-test-comparison-")));
   const log = options.log ?? console.log;
-  const budget = cpuWaitBudget(options.env ?? process.env);
+  const budget = cpuWaitBudget(request);
   const inherited = budget.env;
   const now = () => performance.now() - budget.elapsed();
   const comparisonDeadline = now() + COMPARISON_BUDGET_MS;
@@ -1109,29 +1120,45 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     // A single file already gets whole-step reuse after passing; partial
     // checkpoints cannot help it, so avoid another input traversal there.
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
-    const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
-    const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
+    // Carried results also need matching before/after environments, even on
+    // workers without the service manager required for local checkpoints.
+    const checkpointEnvironment = cleanupIdentity || carryIn ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
+    const inputs = cleanupIdentity && checkpointEnvironment ? gateInputSnapshot(root, base,
       [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
     // A green file already ran to completion under its individual limit.
     // The aggregate execution allowance only controls how far this attempt gets.
     const headKey = (file: string) => fingerprint([6, initial?.key, checkpointEnvironment?.key, cleanupIdentity, files, budgets.fileMs, runnerCap, file]);
+    // A carried record names the rebuilt base and head commits, which the test
+    // machine derives from the two trees alone, and the runtime that ran it.
+    const carryKey = (file: string) => fingerprint(["head-carry", 1, base, headCommit, files, budgets.fileMs, runnerCap,
+      Bun.version, process.platform, process.arch, file]);
+    const carried = new Map<string, TestRun>();
+    if (carryIn) {
+      try {
+        const records: unknown = JSON.parse(readFileSync(carryIn, "utf8"));
+        for (const record of Array.isArray(records) ? records as Partial<HeadCarryRecord>[] : []) {
+          const file = record?.run?.completed?.[0];
+          if (typeof file === "string" && files.includes(file) && record.key === carryKey(file) && isGreenHeadFile(record.run)) carried.set(file, record.run);
+        }
+      } catch { /* A carry that cannot be read costs a fresh run, never a verdict. */ }
+    }
     const reused: TestRun[] = [], pending: string[] = [];
     for (const file of files) {
       const cached = headCache?.read(headKey(file));
       if (cached?.completed[0] === file) {
         reused.push(cached);
         log(`touched-tests: reused complete green head file ${singleTestLine(file)}; identical source, selection, toolchain and environment`);
+      } else if (carried.has(file)) {
+        reused.push(carried.get(file)!);
+        log(`touched-tests: reused complete green head file ${singleTestLine(file)} from an earlier test machine run of the same base, head, selection and runtime`);
       } else pending.push(file);
     }
     let inputsChanged = false;
     const sameHeadInputs = () => !inputsChanged && (serviceCleanupIdentity(root, env) === cleanupIdentity
       && headCheckpointEnvironment(root, sandbox, inherited)?.key === checkpointEnvironment?.key
       && inputs?.snapshot()?.key === initial?.key);
-    if (reused.length) verifyHeadReuse = () => {
-      if (!sameHeadInputs()) throw new Error("head checkpoint inputs changed during this run; fresh checks required");
-    };
     const sourceInputs = initial?.components["working inputs"] ?? workingInputsFingerprint(root);
     const sourceDependencies = initial?.components.dependencies ?? installedFingerprint(root);
     const verifySourceInputs = () => {
@@ -1140,6 +1167,11 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         throw new Error("head inputs changed during sampling; comparison refused");
       }
     };
+    if (reused.length) verifyHeadReuse = () => {
+      if (!sameHeadInputs()) throw new Error("head checkpoint inputs changed during this run; fresh checks required");
+      // Without a local gate snapshot, check the source and dependencies directly.
+      if (!initial) verifySourceInputs();
+    };
     const workers = comparisonFileWorkers(files, runnerCap, sharesPortableRunner());
     // A hook deadline can kill the comparator before its finally runs. Seal
     // a green file after its runner and sandbox have been cleaned, with the
@@ -1147,15 +1179,23 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     // A checkpointable head can yield between files. Starting one at the end
     // of the run with a clipped deadline can turn run exhaustion into a file
     // timeout and interrupt its nested runner during cleanup.
-    const reserveFileBudget = !!headCache && budgets.runMs > budgets.fileMs + SUPERVISOR_MARGIN_MS;
+    const reserveFileBudget = (!!headCache || carryOut === "1") && budgets.runMs > budgets.fileMs + SUPERVISOR_MARGIN_MS;
     let freshHead: TestRun;
     let headDeadline: BudgetExhausted | undefined;
     try {
       freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, workers, reserveFileBudget, allowIncomplete: true,
-        onFile: headCache ? (run, cleanup) => {
-          if (!cleanup.headCheckpoint || !isGreenHeadFile(run)) return;
-          if (sameHeadInputs()) headCache.write(headKey(run.completed[0]!), run);
-          else inputsChanged = true;
+        onFile: headCache || carryOut === "1" ? (run, cleanup) => {
+          if (!isGreenHeadFile(run)) return;
+          const file = run.completed[0]!;
+          if (carryOut === "1" && cleanup.receipt) {
+            const record: HeadCarryRecord = { key: carryKey(file), run };
+            log(`${HEAD_CARRY_PREFIX}${JSON.stringify(record)}`);
+          }
+          if (!headCache || !cleanup.headCheckpoint) return;
+          if (sameHeadInputs()) {
+            headCache.write(headKey(file), run);
+            log(`${HEAD_KEPT_PREFIX}${singleTestLine(file)} for a retry of this tree`);
+          } else inputsChanged = true;
         } : undefined });
     } catch (error) {
       if (!(error instanceof BudgetExhausted) || !error.partial

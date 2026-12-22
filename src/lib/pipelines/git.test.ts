@@ -2858,6 +2858,23 @@ test("prepared publication memory deferral retries without opening push transpor
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 }, 60_000);
 
+// A stopped hook that kept green test files for the next retry of the head
+// reports how many; the publisher treats that retry as progress.
+test.each([["kept two files", 2], ["kept none", 0]] as const)("a deadline refusal records the green head files its hook kept: %s", async (_name, kept) => {
+  const box = await publishSandbox();
+  try {
+    const head = await box.commit("change.txt", "accepted work\n");
+    const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);
+    const lines = ["touched-tests: kept green head file a.test.ts for a retry of this tree", "touched-tests: kept green head file b.test.ts for a retry of this tree"].slice(0, kept);
+    fs.writeFileSync(path.join(hooks, "pre-push"), `#!/bin/sh\ncat <<'EVIDENCE'\n${lines.join("\n")}\ngate-runner: no verdict: remote-runner-deadline: "touched tests": the publication deadline arrived after 1396s running\nEVIDENCE\nexit 75\n`, { mode: 0o700 });
+    await git(box.subject.worktreeDir, "config", "core.hooksPath", hooks);
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: head });
+    if (result.ok) throw new Error("expected publication refusal");
+    expect(result.failure?.retryableDeadline).toBe(true);
+    expect(result.failure?.keptHeadFiles).toBe(kept || undefined);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 60_000);
+
 test.each(["pure", "assertion", "cleanup"] as const)("publication timeout recovery preserves decisive hook evidence: %s", async kind => {
   const box = await publishSandbox();
   try {
@@ -2887,7 +2904,8 @@ for (const scenario of [
   { name: "two deadlines on the accepted head", adapter: true, file: "docs/change.md", refused: false, unreadable: null, ms: 2_700_000, previous: "deadline" },
   { name: "a deadline on another head", adapter: true, file: "docs/change.md", refused: false, unreadable: null, ms: 900_000, previous: "older head" },
   { name: "an assertion refusal on the accepted head", adapter: true, file: "docs/change.md", refused: false, unreadable: null, ms: 900_000, previous: "refusal" },
-  { name: "a deadline in a repository without the comparator", adapter: false, file: "docs/change.md", refused: false, unreadable: null, ms: 900_000, previous: "deadline" },
+  // Any repository's own hook gets the one larger budget after a deadline.
+  { name: "a deadline in a repository without the comparator", adapter: false, file: "docs/change.md", refused: false, unreadable: null, ms: 2_700_000, previous: "deadline" },
 ] as const) test("publication hands matching budgets to Git and the real hook: " + scenario.name, async () => {
   const box = await publishSandbox();
   try {

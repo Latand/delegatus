@@ -503,6 +503,9 @@ const NATIVE_RESERVE_MS = 4 * 60_000;
  * 4 GiB) unless it names more than three test files. */
 const REGULAR_STEPS = new Set(["types", "Viewer build", "Viewer runtime", "runtime host", "runtime negative controls", "native Codex shared contracts"]);
 
+/** Steps whose command is the touched-test comparator. */
+const CARRY_STEPS = new Set(["touched tests", "Linux tests"]);
+
 /** What a routed step needs on the test machine that its command cannot name. */
 export interface RemoteNeeds { bun?: string; codex?: string; build?: { mode: "save" | "use" | "last"; token: string } }
 
@@ -573,6 +576,9 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
     ...(route.base && final.some(arg => arg.includes(route.base!)) ? ["--base", route.base] : []),
     ...(needs.bun ? ["--bun", needs.bun] : []), ...(needs.codex ? ["--codex", needs.codex] : []),
     ...(needs.build ? ["--build", `${needs.build.mode}:${needs.build.token}`] : []),
+    // A job starts empty: the comparator's green head files come back here
+    // and go out with the next job of the same tree, so a retry resumes.
+    ...(CARRY_STEPS.has(step) ? ["--carry-green"] : []),
     // The step's own deadline bounds dg-run's queue and execution budgets.
     ...(route.deadline !== undefined && Number.isFinite(route.deadline) ? ["--deadline", String(Math.floor(route.deadline)), "--reserve", String(EXECUTION_RESERVE_MS[step] ?? (native ? NATIVE_RESERVE_MS : 0))] : []),
     "--report", route.report, "--", ...final], env: env as NodeJS.ProcessEnv, remote: { report: route.report } };

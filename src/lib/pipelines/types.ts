@@ -1096,7 +1096,10 @@ export type PipelinePublicationRecovery = {
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
     cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
-    detail: string; retryAt: string | null }>;
+    detail: string; retryAt: string | null;
+    /** Green test files this attempt kept for the next retry of the same
+        head before its deadline; such a retry does not count toward parking. */
+    progress?: number }>;
 };
 
 export type PipelinePublicationFailure = {
@@ -1117,6 +1120,9 @@ export type PipelinePublicationFailure = {
   hookStoppedCheck?: string;
   /** Full output proved a deadline with no decisive check or cleanup refusal. */
   retryableDeadline?: boolean;
+  /** At an execution deadline: the green test files the hook kept for the next
+      retry of the same head (`touched-tests: kept green head file` lines). */
+  keptHeadFiles?: number;
   /** The proven deadline expired during CPU admission before checks started. */
   admissionDeadline?: true;
   /** The local preparation could not reserve memory headroom for types. */
