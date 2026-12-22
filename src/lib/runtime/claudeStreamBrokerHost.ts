@@ -22,6 +22,7 @@ import { StringDecoder } from "node:string_decoder";
 import { statePath } from "@/lib/configDir";
 import { isClaudePrompt } from "@/lib/claudeProtocolUser";
 import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
+import { CLAUDE_READ_ONLY_ROLE_ENV, claudeReadOnlyRoleArgs } from "@/lib/agent/readOnlyRole";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import type { ProcessIdentity } from "@/lib/agent/registry";
 import { applyClaudeSpawnPolicy, NATIVE_MULTI_AGENT_TOOLS, viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
@@ -526,6 +527,8 @@ export interface ClaudeStreamBrokerHostOptions {
   tools?: string[];
   /** Durable guest owner grant. Viewer rechecks live authority on every send. */
   ownerRelayHandoffOnly?: boolean;
+  /** A read-only role held by Claude's permission rules, and where it may write. */
+  readOnlyRole?: { writable: string[] };
   env?: NodeJS.ProcessEnv;
   /** Only the resolved provider account may forward its Anthropic endpoint. */
   providerAccount?: boolean;
@@ -1481,6 +1484,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         options.forwardGitHubConfig === true,
         options.providerAccount === true,
       );
+      if (options.readOnlyRole) Object.assign(env, CLAUDE_READ_ONLY_ROLE_ENV);
       auth = options.providerAccount
         ? { loggedIn: true, authMethod: "provider", subscriptionType: null }
         : await (options.readAuthStatus?.() ?? claudeCliAuthStatus(binary, env, options.cwd));
@@ -1527,12 +1531,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--include-partial-messages", "--replay-user-messages",
       "--permission-prompt-tool", "stdio",
-      "--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options),
+      ...(options.readOnlyRole
+        ? claudeReadOnlyRoleArgs({ cwd: options.cwd, writable: options.readOnlyRole.writable, mcpServers: telegram.mcpServers ?? ["viewer"] })
+        : ["--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options)]),
       ...(options.restricted ? ["--restricted"] : []),
     ];
     const disallowedTools = [
       ...(!options.allowSubagents ? NATIVE_MULTI_AGENT_TOOLS : []),
-      ...(options.readOnly ? ["Edit", "Write", "NotebookEdit"] : []),
+      ...(options.readOnly && !options.readOnlyRole ? ["Edit", "Write", "NotebookEdit"] : []),
       ...(options.operatorDecisionForms ? ["AskUserQuestion", "ExitPlanMode"] : []),
     ];
     if (disallowedTools.length > 0) args.push("--disallowedTools", disallowedTools.join(","));
@@ -1552,6 +1558,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           mcpServers: telegram.mcpServers,
           mcpStatePath: options.mcpStatePath,
           viewerTransport: viewerMcpTransportForLaunch(env),
+          readOnlyRole: Boolean(options.readOnlyRole),
         });
       } catch (error) { relay?.close(); options.releaseCleanup?.(); throw error; }
       args.push(
@@ -1562,7 +1569,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...(engineMemoryOff(options) ? { autoMemoryEnabled: false } : {}),
       env: { ...agentPublicationIdentityEnv(options.env ?? process.env), ...(engineMemoryOff(options) ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     }), "--strict-mcp-config");
-    if (options.providerAccount) args.push("--setting-sources", "");
+    if (options.providerAccount && !options.readOnlyRole) args.push("--setting-sources", "");
     if (resume) args.push("--resume", sessionId);
     else args.push("--session-id", sessionId);
     if (options.model) args.push("--model", options.model);
@@ -1572,7 +1579,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (appended) args.push("--append-system-prompt", appended);
     if (options.ownerRelayHandoffOnly) {
       args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
-    } else if (options.tools) args.push("--tools", options.tools.join(","));
+    } else if (options.tools && !options.readOnlyRole) args.push("--tools", options.tools.join(","));
     let child: ChildProcessWithoutNullStreams;
     let initialDeliveries: ClaudeDeliveryState[];
     let stalledTurn: string | undefined;

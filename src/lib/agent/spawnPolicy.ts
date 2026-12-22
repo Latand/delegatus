@@ -459,6 +459,10 @@ export function applyClaudeSpawnPolicy(
     /** How this launch reaches the Viewer tools; see
         {@link viewerMcpTransportForLaunch}. Absent means stdio. */
     viewerTransport?: ViewerMcpTransport;
+    /** A read-only role reads no settings file. It keeps how the account signs
+        in, and nothing that could allow a tool call: no permission rules, no
+        inherited hook that answers for one. */
+    readOnlyRole?: boolean;
   } = {},
 ): ClaudeSpawnPolicyResult {
   const publicationIdentity = agentPublicationIdentityEnv(options.publicationEnv ?? process.env);
@@ -469,7 +473,9 @@ export function applyClaudeSpawnPolicy(
   const sourceSettings = sourceExists
     ? readSettings(sourceSettingsPath)
     : options.baseSettingsPath ? readSettings(options.baseSettingsPath) : {};
-  const settings = sourceExists ? {} : { ...sourceSettings };
+  const settings: JsonObject = options.readOnlyRole
+    ? Object.fromEntries(["env", "apiKeyHelper"].flatMap(key => sourceSettings[key] === undefined ? [] : [[key, sourceSettings[key]]]))
+    : sourceExists ? {} : { ...sourceSettings };
   if (options.providerAccount) {
     // --settings outranks process env. Keep the owner's hooks and UI settings,
     // while refusing endpoint, credential and model overrides from shared JSON.
@@ -487,7 +493,10 @@ export function applyClaudeSpawnPolicy(
   if (sourceSettings.allowManagedHooksOnly === true) {
     throw new Error("Claude settings allowManagedHooksOnly prevents the Viewer spawn policy from enforcing process cleanup");
   }
-  const hooks = sourceSettings.hooks === undefined ? {} : record(sourceSettings.hooks);
+  const sourceHooks = sourceSettings.hooks === undefined ? {} : record(sourceSettings.hooks);
+  const hooks = sourceHooks && options.readOnlyRole
+    ? Object.fromEntries(Object.entries(sourceHooks).filter(([event]) => event !== "PreToolUse" && event !== "PermissionRequest"))
+    : sourceHooks;
   if (!hooks) throw new Error("Claude settings hooks must contain a JSON object");
 
   const preToolUse = withoutManagedHandlers(hooks.PreToolUse);

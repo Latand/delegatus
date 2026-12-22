@@ -320,7 +320,9 @@ design takes.
    cuts `gh`'s network, which the maintainer needs. **Recommended:** the
    maintainer gets the same prompt-level fence as a reviewer spawned outside
    a pipeline, plus the MCP guard on the one write surface Delegatus controls
-   (§7). Enforcing file immutability is deferred (§14).
+   (§7). **Since then:** `src/lib/agent/readOnlyRole.ts` enforces it at launch
+   admission for the maintainer, the curator and the issue reporter, on Claude
+   and Codex, with `gh` and the Delegatus tools still available.
 5. **The role registry is `src/lib/roles/`**, and `pipelines/roles.ts` is the
    stage adapter (§1.4). The maintainer joins `ROLE_IDS` and stays out of
    `PIPELINE_ROLE_IDS`, which is what "no pipeline" needs.
@@ -1596,8 +1598,6 @@ under their environment gates. The critique stage runs no tests.
 - **Guarding the HTTP task routes.** An agent could write tasks through the
   Viewer's HTTP routes with its capability and skip MCP. The spec asks for
   the MCP boundary, which is the one the prompt and the tools lead to.
-- **Enforcing "no file edits" in code**, through a Codex read-only sandbox or
-  a worktree without write access: the sandbox cuts `gh`'s network (§2.4).
 - **A card lifecycle and log for a maintainer launched by hand.** The guard
   applies to it; only tick runs get a card and a log.
 - **A dedicated MCP tool for the maintainer's report.** Two line forms in the
