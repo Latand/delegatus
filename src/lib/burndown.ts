@@ -58,18 +58,30 @@ export interface PaceSummary {
   /** Unix seconds the current slope projects quota to hit 0%, or null when the
       window is not depleting (flat or refilled) or the start is unknown. */
   zeroCrossing: number | null;
+  /** Where the curve goes from its last reading: the one moment the chart
+      draws, labels and names in its sentence. Null when no pace is known. */
+  projection: PaceProjection | null;
 }
+
+/** What the observed pace leads to inside this window. */
+export type PaceProjection =
+  /** The limit reaches 0% at `at`, no later than the reset. */
+  | { kind: "runs-out"; from: LimitSample; at: number; remaining: 0 }
+  /** The pace lasts to the reset at `at`, with `remaining` percent left then. */
+  | { kind: "lasts"; from: LimitSample; at: number; remaining: number }
+  /** Nothing is left already; `at` is when the limit ran out. */
+  | { kind: "spent"; from: LimitSample; at: number; remaining: 0 };
 
 /** A consecutive rise beyond this (percentage points) counts as a refill rather
     than sampling jitter on an otherwise draining series. */
 const REFILL_EPSILON = 0.5;
 
-/** Projects when the quota hits 0% from the slope of the *observed* samples
-    (first → latest of the window), not an assumed full start. Returns null when
-    the series is flat, ends higher than it started, or contains any mid-series
-    rise (a refill / window reset), so neither a steady 50%→50% nor an
-    80→20→60 replenishment ever produces a bogus "empty by …" forecast. */
-function projectZeroCrossing(samples: LimitSample[], actual: number): number | null {
+/** Percentage points spent per second between the first and the latest
+    *observed* samples of the window, not from an assumed full start. Null when
+    no pace can be read: fewer than two moments, a mid-series rise (a refill or
+    a window reset) or an end above the start, so an 80→20→60 replenishment
+    never produces a bogus forecast. A flat series is a pace of zero. */
+function observedPace(samples: LimitSample[]): number | null {
   if (samples.length < 2) return null;
   for (let i = 1; i < samples.length; i++) {
     if (samples[i].remaining > samples[i - 1].remaining + REFILL_EPSILON) return null;
@@ -78,8 +90,18 @@ function projectZeroCrossing(samples: LimitSample[], actual: number): number | n
   const last = samples[samples.length - 1];
   const dt = last.t - first.t;
   const drop = first.remaining - last.remaining; // positive = quota being spent
-  if (dt <= 0 || drop <= 0) return null;
-  return last.t + actual / (drop / dt);
+  if (dt <= 0 || drop < -REFILL_EPSILON) return null;
+  return Math.max(0, drop) / dt;
+}
+
+/** When the week ran out: the weekly hit its readings gave, which a provider
+    refusal just before the first empty reading can date earlier, else that reading. */
+function spentAt(series: BurndownSeries): number {
+  const { samples } = series;
+  let first = samples.length - 1;
+  while (first > 0 && samples[first - 1].remaining <= 0) first--;
+  const hit = (series.hits ?? []).filter((item) => item.sources.includes("reading")).at(-1);
+  return hit && Math.abs(hit.at - samples[first].t) <= GAP_S ? hit.at : samples[first].t;
 }
 
 /** Pace read for the current window: compares the latest actual sample against
@@ -91,7 +113,15 @@ export function computePace(series: BurndownSeries, now: number): PaceSummary | 
   const actual = clampPercent(latest.remaining);
   const clampedNow = Math.min(Math.max(now, windowStart), resetsAt);
   const ideal = idealRemaining(windowStart, resetsAt, clampedNow);
-  return { ideal, actual, delta: actual - ideal, zeroCrossing: projectZeroCrossing(samples, actual) };
+  const perSecond = observedPace(samples);
+  const zeroCrossing = perSecond ? latest.t + actual / perSecond : null;
+  const projection = ((): PaceProjection | null => {
+    if (actual <= 0) return { kind: "spent", from: latest, at: spentAt(series), remaining: 0 };
+    if (perSecond === null || latest.t >= resetsAt) return null;
+    if (zeroCrossing !== null && zeroCrossing <= resetsAt) return { kind: "runs-out", from: latest, at: zeroCrossing, remaining: 0 };
+    return { kind: "lasts", from: latest, at: resetsAt, remaining: clampPercent(actual - perSecond * (resetsAt - latest.t)) };
+  })();
+  return { ideal, actual, delta: actual - ideal, zeroCrossing, projection };
 }
 
 /** Two observations further apart than this leave a gap the chart draws dashed.

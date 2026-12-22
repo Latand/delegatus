@@ -148,6 +148,42 @@ test("computePace projects from the observed slope, not an assumed full start", 
   expect(pace!.zeroCrossing! - (start + day)).toBeCloseTo(2 * day, 0);
 });
 
+test("computePace's projection runs out at the zero crossing, before the reset", () => {
+  const day = 86_400;
+  const last = { t: start + 3 * day, remaining: 40 };
+  const pace = computePace(series([{ t: start, remaining: 100 }, last]), last.t)!;
+  expect(pace.projection).toEqual({ kind: "runs-out", from: last, at: pace.zeroCrossing!, remaining: 0 });
+  expect(pace.zeroCrossing!).toBeCloseTo(start + 5 * day, 0);
+});
+
+test("computePace's projection lasts to the reset with what is left then", () => {
+  const day = 86_400;
+  const last = { t: start + 3 * day, remaining: 79 };
+  const pace = computePace(series([{ t: start, remaining: 100 }, last]), last.t)!;
+  // 7 points a day: 21 spent in three days, 49 in seven.
+  expect(pace.projection).toMatchObject({ kind: "lasts", from: last, at: reset });
+  expect(pace.projection!.remaining).toBeCloseTo(51, 6);
+  // Nothing spent yet between the readings: it lasts at the level it has.
+  expect(computePace(series([{ t: start, remaining: 100 }, { t: start + day, remaining: 100 }]), start + day)!.projection).toMatchObject({ kind: "lasts", remaining: 100 });
+});
+
+test("computePace's projection meeting 0% exactly at the reset runs out there", () => {
+  const half = { t: start + week / 2, remaining: 50 };
+  expect(computePace(series([{ t: start, remaining: 100 }, half]), half.t)!.projection).toMatchObject({ kind: "runs-out", at: reset });
+});
+
+test("computePace's projection of an empty week is spent since its first empty reading, or since the refusal joined to it", () => {
+  const empty = [{ t: start, remaining: 100 }, { t: start + 7_200, remaining: 0 }, { t: start + 7_800, remaining: 0 }];
+  expect(computePace(series(empty), start + 7_800)!.projection).toMatchObject({ kind: "spent", at: start + 7_200 });
+  const refused = { ...series(empty), hits: [{ at: start + 7_000, sources: ["reading" as const, "provider-event" as const] }] };
+  expect(computePace(refused, start + 7_800)!.projection).toMatchObject({ kind: "spent", at: start + 7_000 });
+});
+
+test("computePace gives no projection without a pace: one reading, or a refill", () => {
+  expect(computePace(series([{ t: start, remaining: 90 }]), start)!.projection).toBeNull();
+  expect(computePace(series([{ t: start, remaining: 40 }, { t: start + 600, remaining: 90 }]), start + 600)!.projection).toBeNull();
+});
+
 /* ---------------------------------------------------- burndownSegments */
 
 const NOW = start + 3 * 86_400;
