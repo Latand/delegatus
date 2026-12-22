@@ -18571,13 +18571,13 @@ async function applyPipelinePatch(
       replacesPassed = custodyAcceptance && ancestor.code === 1;
       if (ancestor.code !== 0 && !replacesPassed) return { error: ancestor.code === 1
         ? "the previously passed commit is not an ancestor of acceptedSha; use resolve-decision to continue from the current head in a fresh attempt"
-        : "could not verify the previously passed commit is an ancestor of acceptedSha", status: 409 };
+        : "could not verify the previously passed commit is an ancestor of acceptedSha; nothing was accepted, repeat publish or use resolve-decision to continue in a fresh attempt", status: 409 };
       if (custodyAcceptance) {
         // The stage committer never ran; nothing uncommitted may be left behind.
         const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
         if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
           ? "the lane worktree has uncommitted changes; commit or remove them before accepting its head, then repeat publish with acceptedSha set to the clean HEAD"
-          : "could not verify the lane worktree is clean", status: 409 };
+          : "could not verify the lane worktree is clean; nothing was accepted, repeat publish once git status succeeds there", status: 409 };
         const dropped = await publishedHistoryRefusal(pipeline, accepted, ports.exec);
         if (dropped) return { error: dropped, status: 409 };
       }
@@ -18651,7 +18651,7 @@ async function applyPipelinePatch(
       }
       // The remote read leaves time for the project's seat to change hands.
       if (custodyAcceptance && !mayAnswerPipelineDecision(current, actor, "decision")) {
-        return { error: "the authority to accept this head changed during its verification", status: 403 };
+        return { error: "the authority to accept this head changed during its verification; the lane's creator, the project's current seat or the operator can repeat publish", status: 403 };
       }
       if (moved && attempt?.publicationRepair && publicationRepairPreservesTree(current, attempt)
         && !mayAnswerPipelineDecision(current, actor, "decision")) {

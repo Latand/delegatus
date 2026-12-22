@@ -455,10 +455,12 @@ test.each(["diverged", "rewound", "dirty", "replaced", "unknown", "unreadable"] 
     } finally { f.close(); }
   }, 30_000);
 
-test.each(["publication", "park"] as const)("a rewritten head is not accepted when the %s changed during its verification", async changed => {
+test.each(["publication", "park", "creator"] as const)("a rewritten head is not accepted when the %s changed during its verification", async changed => {
   const f = await fixture();
   try {
-    const { head, publish } = await rewrittenCustodyPark(f, "amended");
+    const { parked, head } = await rewrittenCustodyPark(f, "amended");
+    const creator = { kind: "agent", role: "orchestrator", conversationId: "conversation_creator" } as const;
+    savePipelines([{ ...parked, srcConversationId: creator.conversationId }]);
     const exec = f.h.ports.exec;
     let raced = false;
     f.h.ports.exec = async (command, args, cwd, env, options) => {
@@ -467,13 +469,16 @@ test.each(["publication", "park"] as const)("a rewritten head is not accepted wh
         raced = true;
         const row = current();
         if (changed === "publication") row.publishedCommit = "a".repeat(40);
+        else if (changed === "creator") row.srcConversationId = "conversation_successor";
         else row.stateDetail = "settling the stage push: another refusal";
         savePipelines([row]);
       }
       return result;
     };
     const lastPassed = current().lastPassedCommit;
-    expect(await publish(head)).toMatchObject({ status: 409, error: expect.stringContaining("read it again") });
+    expect(await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, creator)).toMatchObject(changed === "creator"
+      ? { status: 403, error: expect.stringContaining("can repeat publish") }
+      : { status: 409, error: expect.stringContaining("read it again") });
     expect(raced).toBe(true);
     expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: lastPassed });
   } finally { f.close(); }
