@@ -459,6 +459,23 @@ is byte-identical, including the `persistent` effort that only
 startup failed are retried on later turns and that MCP resource tools are
 deferred for models that opt in; neither changes the wire contract.
 
+Both 0.178.0 and 0.179.0 keep `daemon_updates` on whatever flag or config
+sets it. It updates Codex's own background server and starts no agent.
+Delegatus's app-server hosts are private processes, and its terminal launches
+pass `--no-daemon`.
+
+**Updating a host.**
+
+1. Deploy a Delegatus release that contains this pin.
+2. Update the CLI: `bun add -g @openai/codex@0.179.0` (or the package manager
+   that installed it) while no Codex agent runs. The daily updater in
+   `codex-cli-updates.md` does the same after its own probe, once every Codex
+   process has ended. It may do so before step 1, because 0.179.0 passes the
+   additive check under the 0.178.0 pin.
+3. Check `codex --version`, then launch one Codex agent and read its first
+   reply before starting others. To go back, use the rollback command there or
+   install 0.178.0 the same way; it stays supported.
+
 ## Claude Code 2.1.337 compatibility review
 
 The exact Linux x64 2.1.337 npm archive matched its published SHA-512

@@ -170,9 +170,9 @@ test("native app-server threads deny hostile legacy aliases and never request a 
     LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };
   const inventory = readCodexFeatures(binary, env);
   // The real host's process overrides, followed by its real thread builder.
-  const args = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"',
-    ...Object.entries(codexSubagentConfig(inventory, false)).flatMap(([name, enabled]) => ["-c", `features.${name}=${enabled}`]),
-    "app-server", "--enable", "realtime_conversation"];
+  const featureArgs = codexAppServerFeatureArgs(codexSubagentConfig(inventory, false), inventory);
+  const args = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"', ...featureArgs.config,
+    "app-server", ...featureArgs.disable, "--enable", "realtime_conversation"];
   const child = spawn(binary, args, { env, cwd: root, stdio: ["pipe", "pipe", "pipe"] });
   child.stderr.resume();
   let reaped = false;
