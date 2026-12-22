@@ -21,6 +21,7 @@ export type OverCapPorts = Pick<AttemptTempSweepOptions, "scan" | "references" |
   /** The configured cap, from which each visit derives the effective one again. */
   configuredCapBytes: number;
   availableBytes?: (scratch: string) => number;
+  totalBytes?: (scratch: string) => number;
   runBudgetMs: number;
   /** Reclaim holds the tick's whole budget, so its first root may start in a
    * partial window. Otherwise every root waits for a complete one. */
@@ -141,7 +142,7 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
       const result = await sweepAttemptTemps(store, {
         now: ports.now, mode: ports.mode, scan: ports.scan, references: ports.references, checkoutReads: ports.checkoutReads, checkoutProgress: ports.checkoutProgress,
         beforeRootRetirement: ports.beforeRootRetirement, accountCpuSeconds: ports.accountCpuSeconds, onRetired: ports.onRetired,
-        availableBytes: ports.availableBytes, capBytes: ports.configuredCapBytes, runBudgetMs: remaining(),
+        availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, capBytes: ports.configuredCapBytes, runBudgetMs: remaining(),
         authority, state: async (owner, inventory) => (await authority(owner, inventory)).state,
         selection: {
           directories: [...selected.keys()],

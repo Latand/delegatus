@@ -114,6 +114,33 @@ test("a ledger over its cap with ample free space reclaims finished scratch olde
   expect(present(directories)).toEqual([true, true, false, false]);
 });
 
+test("free space at the warning line starts reclaim under any ledger cap, up to the end of the pressure, and removes nothing live or paused", async () => {
+  const f = fixture(), GB = 1e9, total = 920 * GB;
+  const directories = [4, 6, 8, 10].map(hours => f.make(`h${hours}`, f.lane(`lane-${hours}`, hours), 4 * MiB));
+  const paused = f.make("paused", f.lane("lane-paused", 12, "paused"), 4 * MiB);
+  const live = f.make("live", f.lane("lane-live", 11), 4 * MiB);
+  f.processes.push({ pid: 2_000_000_001, namespace: null, stamped: true, paths: [live] });
+  let free = 200 * GB;
+  const tick = async (sized = true) => (await runAttemptTempSweep({ ...f.ports, availableBytes: () => free, ...(sized ? { totalBytes: () => total } : {}) },
+    { NODE_ENV: "test", LLV_TEMP_SWEEP: "on", LLV_ATTEMPT_TEMP_CAP_BYTES: String(80 * GB) }))!;
+  // The ledger is far under its cap. A disk with room starts nothing.
+  expect((await tick()).removed).toBe(0);
+  // Nor does the same free space on a volume of unknown size.
+  free = 91 * GB;
+  expect((await tick(false)).removed).toBe(0);
+  // Six MiB short of the level that ends a pressure episode: two roots, oldest first.
+  free = 110.4 * GB - 6 * MiB;
+  const report = await tick();
+  expect(report.overCap).toMatchObject({ removed: 2, ended: "cleared" });
+  expect(present(directories)).toEqual([true, true, false, false]);
+  expect(present([paused, live])).toEqual([true, true]);
+  // At the warning line everything finished goes; what is held stays.
+  free = 91 * GB;
+  await tick();
+  expect(present(directories)).toEqual([false, false, false, false]);
+  expect(present([paused, live])).toEqual([true, true]);
+});
+
 test("under the cap, finished scratch keeps its terminal grace period", async () => {
   const f = fixture();
   const directory = f.make("young", f.lane("lane-young", 5));

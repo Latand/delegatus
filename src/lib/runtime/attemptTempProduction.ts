@@ -2,7 +2,7 @@ import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { reclaimOverCapScratch, type OverCapReport } from "./attemptTempOverCap";
 import { FileTransactionBusyError, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyRefusal } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
-import { attemptTempEffectiveCapBytes, AttemptTempStore, skippedExpiryPage, sweepAttemptTemps,
+import { attemptScratchSpace, attemptTempEffectiveCapBytes, AttemptTempStore, skippedExpiryPage, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
 import { laneRetentionFacts, pipelineChangeSource, pipelineRecordReader, type LaneRetentionFacts } from "@/lib/pipelines/store";
 import { laneFinish, FINISHED_LANE_RETENTION_MS } from "@/lib/pipelines/laneFinish";
@@ -286,7 +286,7 @@ function recordedReport(file: string, mode: TickCondition["mode"]): { condition:
 
 /** Every minute tick writes fresh cleanup counters; console output remains
  * limited to removals, holds, failures and changed forecasts. */
-export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "scan" | "references" | "availableBytes">, env: NodeJS.ProcessEnv = process.env) {
+export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "scan" | "references" | "availableBytes" | "totalBytes">, env: NodeJS.ProcessEnv = process.env) {
   const mode = tempSweepMode(env);
   if (!mode) return null;
   const started = sweepMonotonicNow(), file = statePath("attempt-temp-report.json");
@@ -367,7 +367,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     try {
       const budgetMs = attemptTempRemaining() - ROOT_BUDGET_MS;
       if (budgetMs > 0) unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references,
-        availableBytes: ports.availableBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
+        availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
       if (!unregistered) incomplete.add(budgetMs > 0 ? "unregistered_busy" : "unregistered_budget");
       else {
         progress.removed += unregistered.removed + unregistered.finishedInterrupted;
@@ -455,7 +455,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const reclaim = async (capBytes: number, leads: boolean): Promise<OverCapReport | null> => {
       try {
         return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store,
-          availableBytes: ports.availableBytes, capBytes, configuredCapBytes,
+          availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, capBytes, configuredCapBytes,
           runBudgetMs: Math.min(rootTimeLeft(), leads ? ROOT_BUDGET_MS - EXPIRY_RESERVE_MS : ROOT_BUDGET_MS), leads,
           scratchAuthority: attemptScratchAuthority,
           laneAuthority: (owner, inventory) => attemptTempAuthority(owner, inventory, Date.now, 0, "attempt"),
@@ -473,15 +473,10 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     // The previous report controls scheduling only. Deletion authority uses
     // the current disk-adjusted cap, as does the ordinary expiry page.
     const led = leading ? await reclaim((() => {
-      const scratch = statePath("scratch");
-      let freeBytes: number | null = null;
       try {
-        const available = ports.availableBytes ? ports.availableBytes(scratch)
-          : (() => { const stat = fs.statfsSync(fs.existsSync(scratch) ? scratch : path.dirname(store.filename)); return stat.bavail * stat.bsize; })();
-        if (!Number.isFinite(available) || available < 0) throw new Error("invalid scratch free-space observation");
-        freeBytes = available;
-      } catch { /* Match the regular sweep: unavailable space uses the configured cap. */ }
-      return attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes);
+        const { freeBytes, totalBytes } = attemptScratchSpace(store, ports.availableBytes, ports.totalBytes);
+        return attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes, totalBytes);
+      } catch { return configuredCapBytes; } // Unavailable space uses the configured cap, as the expiry page does.
     })(), true) : null;
     const count = (phase: typeof progress) => {
       progress.checked += phase.checked;

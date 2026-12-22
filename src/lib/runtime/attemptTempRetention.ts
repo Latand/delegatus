@@ -28,6 +28,7 @@ import { AttemptTrashRecovery } from "./attemptTrashRecovery";
 import { attemptMutationCurrent, attemptPathWatches } from "./attemptMutationFence";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { attemptTempConfigParent, sameAttemptInode } from "./attemptTempPaths";
+import { diskWarningBytes } from "@/lib/state/diskPressure";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
 import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { AttemptProtectionInventory, forgetAttemptProtection } from "./attemptProtectionInventory";
@@ -63,9 +64,27 @@ export type EvidenceCopy = { destination: string; pipelineId: string | null; lau
   createdAt: number; expiresAt: number | null; checkedAt: number; bytes: number };
 export const DEFAULT_ATTEMPT_TEMP_CAP_BYTES = 100 * 1024 ** 3;
 export const ATTEMPT_TEMP_LOW_SPACE_BYTES = 20 * 1024 ** 3;
-export function attemptTempEffectiveCapBytes(configuredCapBytes: number, allocatedBytes: number, freeBytes: number | null): number {
-  return freeBytes === null ? configuredCapBytes : Math.min(configuredCapBytes,
-    Math.max(0, Math.floor(Math.min((allocatedBytes + freeBytes) / 2, allocatedBytes + freeBytes - ATTEMPT_TEMP_LOW_SPACE_BYTES))));
+/** A disk-pressure episode ends this far above its warning line. */
+const DISK_RECOVERY_MARGIN = 1.2;
+/** The cap this ledger is held to now. It keeps at least as much free space as
+ * the scratch occupies, the working reserve, and, on a volume whose size is
+ * known, the space at which a disk-pressure episode ends. That last bound
+ * looks at the disk and never at the ledger: on 2026-12-22 a ledger 7 GB under
+ * its cap started no reclaim while the free space fell from 105 to 68 GB. */
+export function attemptTempEffectiveCapBytes(configuredCapBytes: number, allocatedBytes: number, freeBytes: number | null, totalBytes?: number): number {
+  if (freeBytes === null) return configuredCapBytes;
+  const available = allocatedBytes + freeBytes;
+  const recovered = totalBytes === undefined ? 0 : diskWarningBytes(totalBytes) * DISK_RECOVERY_MARGIN;
+  return Math.min(configuredCapBytes, Math.max(0, Math.floor(Math.min(available / 2, available - ATTEMPT_TEMP_LOW_SPACE_BYTES, available - recovered))));
+}
+/** Free space and size of the volume that holds the scratch. */
+export function attemptScratchSpace(store: Pick<AttemptTempStore, "filename">, available?: (scratch: string) => number, total?: (scratch: string) => number): { freeBytes: number; totalBytes?: number } {
+  const state = path.dirname(store.filename), scratch = path.join(state, "scratch");
+  const stat = available ? null : fs.statfsSync(fs.existsSync(scratch) ? scratch : state);
+  const freeBytes = stat ? stat.bavail * stat.bsize : available!(scratch);
+  if (!Number.isFinite(freeBytes) || freeBytes < 0) throw new Error("invalid scratch free-space observation");
+  const totalBytes = stat ? stat.blocks * stat.bsize : total?.(scratch);
+  return { freeBytes, ...(Number.isFinite(totalBytes) && totalBytes! > 0 ? { totalBytes } : {}) };
 }
 export const ATTEMPT_TEMP_ROOT_BUDGET_MS = 5_000;
 /** Large roots of repository copies can need longer to prove and remove.
@@ -999,6 +1018,8 @@ export type AttemptTempSweepOptions = {
   checkoutProgress?: CheckoutLinkProgress;
   rootInUse?: (directory: string) => boolean;
   availableBytes?: (scratch: string) => number;
+  /** The size of that volume; without it only the working reserve bounds the cap. */
+  totalBytes?: (scratch: string) => number;
   cleaner?: { idleMs: number; allowed: () => boolean; journal: CleanerJournal;
     onError?: (directory: string, reason: string) => void;
     /** The minute worker's over-cap reclaim. It finishes a removal it finds
@@ -1032,19 +1053,12 @@ export async function sweepAttemptTemps(store: AttemptTempStore, options: Attemp
 
 function initialRootReport(store: AttemptTempStore, options: AttemptTempSweepOptions, adoption = { adopted: 0, errors: 0 }) {
   const configuredCapBytes = options.capBytes ?? DEFAULT_ATTEMPT_TEMP_CAP_BYTES;
-  const scratch = path.join(path.dirname(store.filename), "scratch");
-  let freeBytes: number | null = null, spaceError: string | null = null;
-  try {
-    freeBytes = options.availableBytes ? options.availableBytes(scratch) : (() => {
-      const stat = fs.statfsSync(fs.existsSync(scratch) ? scratch : path.dirname(store.filename));
-      return stat.bavail * stat.bsize;
-    })();
-    if (!Number.isFinite(freeBytes) || freeBytes < 0) throw new Error("invalid scratch free-space observation");
-  } catch (error) { freeBytes = null; spaceError = attemptTempFailureDetail(error); }
+  let freeBytes: number | null = null, totalBytes: number | undefined, spaceError: string | null = null;
+  try { ({ freeBytes, totalBytes } = attemptScratchSpace(store, options.availableBytes, options.totalBytes)); }
+  catch (error) { spaceError = attemptTempFailureDetail(error); }
   const lowSpace = freeBytes !== null && freeBytes < ATTEMPT_TEMP_LOW_SPACE_BYTES;
-  // Keep at least as much free space as scratch occupies, plus the absolute
-  // working reserve on small filesystems. A fixed cap alone reacts too late.
-  const capBytes = attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes);
+  // A fixed cap alone reacts too late.
+  const capBytes = attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes, totalBytes);
   // An ordinary scheduled call retires only the expiry page. The minute worker
   // reclaims a ledger over its cap through a bounded selection of its own
   // (`attemptTempOverCap.ts`); low free space also starts the Cleaner lease.
