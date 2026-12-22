@@ -70,7 +70,7 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
     if (scratch.state !== "closed") return scratch;
     const lane = await ports.laneAuthority(owner, inventory);
     const checkouts = [...new Set([...(scratch.checkouts ?? []), ...(lane.checkouts ?? [])])];
-    return { ...lane, ...(checkouts.length ? { checkouts } : {}),
+    return { ...lane, missingCheckouts: scratch.missingCheckouts, ...(checkouts.length ? { checkouts } : {}),
       isCurrent: () => scratch.isCurrent() && lane.isCurrent() };
   };
   const inUse = scratchRootUseCheck();

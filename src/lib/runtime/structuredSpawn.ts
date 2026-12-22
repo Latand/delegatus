@@ -12,7 +12,7 @@ import { FileTransactionAdmissionError } from "@/lib/state/fileTransaction";
 import { nextBuildPhase, stateMutationActivationOpen } from "@/lib/state/stateMutationBarrier";
 import { BACKUP_DIRECTORY, listBackups } from "@/lib/state/durability";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
-import { findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
+import { findPipelineLaunchOwner, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { guardedDiskCleanerProfile, type CleanerSandboxObservation } from "@/lib/agent/cleanerLaunchPolicy";
@@ -338,7 +338,15 @@ export function tempOwnerForConversation(registry: AgentRegistry, conversationId
   const id = conversationId?.startsWith("conversation_") ? registry.canonicalConversationId(conversationId as ViewerConversationId) : null;
   const owners = (id ? registry.conversationMemberships(id) : []).filter(member => member.kind === "pipeline");
   const lanes = new Set(owners.map(owner => owner.containerId));
-  const pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  let pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  // A reserved launch can already be in the lane before membership is visible.
+  // Never infer ownership from a checkout or resolve conflicting memberships.
+  if (!lanes.size && id && launchId) {
+    const lane = findPipelineLaunchOwner(launchId);
+    const matches = lane?.runs.flatMap(run => run.attempts.filter(attempt => attempt.launchId === launchId));
+    const conversation = matches?.length === 1 && matches[0]!.conversationId;
+    if (lane && conversation && registry.canonicalConversationId(conversation as ViewerConversationId) === id) pipelineId = lane.id;
+  }
   if (stageReceipt && pipelineId && id) {
     // A restarted host has its own operation or session id. Only the
     // restored stage guard and the matching conversation may bind that

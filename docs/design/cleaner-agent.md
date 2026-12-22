@@ -30,7 +30,12 @@ three classes:
   retirement claim, identity checks and existing native remover. A lane's
   completion or a standalone host's proved termination establishes ownership.
   The owner's canonical project must match the pass at selection and at
-  dispatch. The minute worker continues its ordinary scratch expiry schedule,
+  dispatch. For a registered launch, the minute worker schedules scratch
+  retirement 15 minutes after the lane's last confirmed terminal event, even
+  if the host never released it. For settled producers, an absent checkout
+  elsewhere cannot block every root. Its absence is rechecked at dispatch.
+  Unreadable checkouts and existing links still hold scratch. The worker keeps
+  the separate attempt schedule for open lanes
   and applies this same rule to every project when the ledger is over its cap
   ([over-cap reclaim](attempt-temp-pressure.md#over-cap-reclaim)).
   The tree must have been idle for three hours. Open and parked lanes,

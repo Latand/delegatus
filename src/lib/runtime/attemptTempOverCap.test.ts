@@ -38,7 +38,10 @@ function fixture() {
   /** A lane whose one attempt, launched as `id`, ended `hoursAgo`. */
   const lane = (id: string, hoursAgo: number, state: "completed" | "paused" = "completed", repoDir = repo): Pipeline => {
     const completedAt = new Date(NOW - hoursAgo * HOUR).toISOString();
-    const base = finishedLane(repoDir, completedAt);
+    // Keep the over-cap cases inside the terminal grace period, preserving
+    // finish order independently of the older payloads and attempt clocks.
+    const closedAt = hoursAgo >= 3 && hoursAgo < 24 ? new Date(NOW - hoursAgo * 30_000).toISOString() : completedAt;
+    const base = finishedLane(repoDir, closedAt);
     const pipeline: Pipeline = { ...base, ...pipelineIdentity(id, base.task, repoDir), id, repoDir,
       runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", launchId: id, effectiveRole: base.stages[0]!.effectiveRole,
         conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: completedAt, completedAt,
@@ -111,7 +114,7 @@ test("a ledger over its cap with ample free space reclaims finished scratch olde
   expect(present(directories)).toEqual([true, true, false, false]);
 });
 
-test("under the cap, finished scratch keeps its 24 hours whatever else the tick does", async () => {
+test("under the cap, finished scratch keeps its terminal grace period", async () => {
   const f = fixture();
   const directory = f.make("young", f.lane("lane-young", 5));
   const report = await f.tick(100 * MiB);
