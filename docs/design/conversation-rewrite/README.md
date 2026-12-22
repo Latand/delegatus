@@ -81,6 +81,10 @@ scroll, the outbox, the sender of each message and the reader's place.
   rows the reader is in stays open until the reader leaves it.
 - **Opening while following** keeps the pressed row under the finger: what opens
   grows below it, and the feed stops following until the reader goes back down.
+- **"Show less" stands under the text it folds**, so that control and what
+  follows it stay where they were when it is pressed.
+- **Away from the end the page keeps its first row**, however much arrives
+  below, so the row being read is never dropped and "n new" counts them all.
 - **One call is one line**, open or folded. A block of several folds into
   "3 steps, 1 error", and its failed calls stay under it with their cause. On
   a narrow row the title gives way before the cause does.

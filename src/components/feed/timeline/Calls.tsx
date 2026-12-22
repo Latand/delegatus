@@ -82,9 +82,11 @@ function StepMenu({ call, open, flip }: { call: CallItem; open: boolean; flip: (
     const panel = menu.current, at = button.current?.getBoundingClientRect();
     if (!panel || !at) return;
     const width = panel.offsetWidth || 200, height = panel.offsetHeight || 80;
-    const below = at.bottom + 2 + height <= window.innerHeight - 8;
+    /* Clear of the whole row: a cause of several lines goes on beside the button. */
+    const row = button.current!.closest(".tl-row")!.getBoundingClientRect();
+    const below = row.bottom + 2 + height <= window.innerHeight - 8;
     panel.style.left = `${Math.max(8, Math.min(at.right - width, window.innerWidth - width - 8))}px`;
-    panel.style.top = `${below ? at.bottom + 2 : Math.max(8, at.top - 2 - height)}px`;
+    panel.style.top = `${below ? row.bottom + 2 : Math.max(8, row.top - 2 - height)}px`;
   };
   const hide = () => menu.current?.hidePopover?.();
   const copyInput = () => {

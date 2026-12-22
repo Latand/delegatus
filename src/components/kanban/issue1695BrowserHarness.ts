@@ -2412,8 +2412,8 @@ export async function captureSeatMandateHandover(browser: Browser, base: string,
           expect(Math.abs(state.top - initial.top)).toBeLessThanOrEqual(2);
         }
         expect(held.beforeReply).toBe(true); expect(resolved.beforeReply).toBe(true);
-        expect(held.recordKind).toBe("mandate");
-        expect(resolved.recordKind).toBe(engine === "claude" ? "sysmsg" : "user");
+        /* One card for both engines, whatever record the mandate arrived in. */
+        expect([held.recordKind, resolved.recordKind]).toEqual(["card", "card"]);
         expect(lapses).toEqual([]); expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     }

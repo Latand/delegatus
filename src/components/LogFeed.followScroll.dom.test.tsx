@@ -619,3 +619,31 @@ test("a wheel that cannot move the feed does not tag a later settling scroll as 
     Date.now = originalNow;
   }
 });
+
+test("whatever arrives below a released reader is counted, and the row being read stays drawn", async () => {
+  const feedFile = conversationFile("many-below");
+  const host = render(true, () => undefined, feedFile);
+  const root = [...roots].at(-1)!;
+  const scroller = host.querySelector("[data-log-feed-scroller]") as HTMLElement;
+  const geometry = setScrollerGeometry(scroller, 1_200, 200, 1_000);
+  flushSync(() => {
+    scroller.dispatchEvent(new dom.WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -200 }) as unknown as Event);
+    geometry.setTop(600);
+    scroller.dispatchEvent(new dom.Event("scroll", { bubbles: true }) as unknown as Event);
+  });
+  await settle(host, "[data-feed-jump-pill]");
+  const read = host.querySelector("[data-feed-key]")!;
+
+  /* More at once than a page of the feed holds. */
+  for (const count of [40, 640]) {
+    tailState.lines = transcriptWithUpdates("many-below", "Update", count);
+    flushSync(() => { root.render(feedElement(true, () => undefined, feedFile)); });
+    expect(host.querySelector("[data-feed-key]")).toBe(read);
+    expect(host.querySelector("[data-feed-jump-pill]")!.textContent).toContain(String(count));
+  }
+
+  /* Back at the end the feed draws its usual page again. */
+  flushSync(() => { (host.querySelector('button[aria-label="Back to the live tail"]') as HTMLButtonElement).click(); });
+  expect(read.isConnected).toBe(false);
+  expect(host.textContent).toContain("Update 640.");
+});

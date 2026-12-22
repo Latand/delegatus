@@ -6117,8 +6117,10 @@ describe("Codex history paging rendered parity", () => {
           expect(await page.locator(`[data-feed-key="${openKey}"][data-original-open-call]`).count()).toBe(1);
           await page.screenshot({ path: path.join(out, `start-${width}-${locale}.png`) });
           expect(await page.locator('[data-user-bubble]').filter({ hasText: "Inspect the fixture" }).count()).toBe(1);
-          const group = page.locator('[data-feed-kind="block"]').last();
-          await group.locator('[data-block-line], [data-call] > .tl-body > button').first().click();
+          // The turn the older pages were joined at; the last block is the call still open.
+          const group = page.locator('[data-feed-kind="block"]').nth(-2);
+          await group.locator("[data-block-line]").click();
+          await group.locator("[data-call] > .tl-body > button").last().click();
           await group.evaluate(node => node.scrollIntoView({ block: "start" }));
           expect(await group.innerText()).toContain("second");
           await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 0; } });
@@ -8293,6 +8295,8 @@ describe("the timeline feed", () => {
           await page.locator("[data-step-menu]").last().click();
           const menu = (await page.locator(".tl-menu:popover-open").boundingBox())!;
           if (menu.x < 0 || menu.y < 0 || menu.x + menu.width > width || menu.y + menu.height > height) faults.push(`${at}: the step's menu leaves the window`);
+          const words = (await page.locator("[data-failed] .tl-failed").last().boundingBox())!;
+          if (menu.y < words.y + words.height && words.y < menu.y + menu.height) faults.push(`${at}: the step's menu lies on its own step`);
           await frame("menu");
           await page.keyboard.press("Escape");
           /* A folded line passing under the top edge stays folded. */

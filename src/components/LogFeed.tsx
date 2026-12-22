@@ -886,7 +886,18 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   );
   const feed = useMemo(() => splitInboxBatchFeed(unsplitFeed, id => provenanceLookup.messageFor?.(id)), [unsplitFeed, provenanceLookup]);
   /* The page is counted in lines the reader sees: a run of calls is one. */
-  const hiddenLocal = useMemo(() => pageStart(feed.items, visibleCount), [feed.items, visibleCount]);
+  const pageHidden = useMemo(() => pageStart(feed.items, visibleCount), [feed.items, visibleCount]);
+  /* Away from the tail the page keeps the row it starts with: what arrives is
+     drawn below it and never takes the row being read out of the page. */
+  const [pageTop, setPageTop] = useState<string | null>(null);
+  const hiddenLocal = useMemo(() => {
+    const held = magnet || pageTop === null ? -1 : feed.items.findIndex((entry) => (entry.anchorKey ?? entry.key) === pageTop);
+    return held < 0 ? pageHidden : Math.min(held, pageHidden);
+  }, [feed.items, pageHidden, magnet, pageTop]);
+  const topEntry = magnet ? undefined : feed.items[hiddenLocal];
+  const pageStartsAt = topEntry ? topEntry.anchorKey ?? topEntry.key : null;
+  // eslint-disable-next-line react-hooks/set-state-in-effect
+  useLayoutEffect(() => { setPageTop(pageStartsAt); }, [pageStartsAt]);
   const visibleItems = useMemo(() => hiddenLocal ? feed.items.slice(hiddenLocal) : feed.items, [feed.items, hiddenLocal]);
   const visibleStartIndex = feed.items.length - visibleItems.length;
   const answerFor = useMemo(() => createSpeakableAnswerResolver(feed.items), [feed.items, memoryKey, tailPath]);
