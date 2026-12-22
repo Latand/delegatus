@@ -9,7 +9,8 @@ import { useRef, useState, type ReactNode, type RefObject } from "react";
 import { COLUMN_NAMES, COLUMN_ORDER, TASKS, type ColumnId, type Task } from "./data";
 import { columnMenu } from "./menus";
 import { FloatMenu, toWindow, useWholeLines, type Board, type MenuPlace } from "./parts";
-import { count, say, talksOf, text } from "./say";
+import { Scene } from "./scenes";
+import { count, say, shotsOf, talksOf, text } from "./say";
 
 export type Layout = "wide" | "narrow" | "phone";
 
@@ -34,15 +35,15 @@ export function ColumnMore({ id }: { id: ColumnId }) {
   </>;
 }
 
-/** The menu of a card in the wide column opens past its right edge, over the empty strip and the finished column, so the card stays in view. */
+/** The menu of a card in the wide column stands against its right edge, level with the ⋯ that opened it, over the empty strip and the finished column. */
 export function menuBeside(root: RefObject<HTMLElement | null>, anchor: HTMLElement): () => MenuPlace {
   return () => {
     const card = (anchor.closest("[data-br-card]") ?? anchor).getBoundingClientRect();
     const right = Math.min(innerWidth, root.current?.getBoundingClientRect().right ?? innerWidth) - 8;
-    const room = right - card.right - 8;
-    if (room >= 240) return { left: card.right + 8, top: card.top, width: Math.min(320, room) };
+    const room = right - card.right;
+    if (room >= 240) return { left: card.right + 2, top: card.top - 11, width: Math.min(320, room - 2) };
     const width = Math.min(320, Math.max(240, card.width));
-    const left = card.left - width - 8;
+    const left = card.left - width - 2;
     return left > 256 ? { left, top: card.top, width } : { left: card.right - width, top: card.top + 40, width };
   };
 }
@@ -70,6 +71,12 @@ export function Links({ task, ask: Ask }: { task: Task; ask: LucideIcon }) {
   );
 }
 
+/** A closed phone card's pictures: the first one whole, and how many there are. */
+export function Attached({ task }: { task: Task }) {
+  if (!task.images?.length) return null;
+  return <div className="br-attached"><Scene id={task.images[0]!} /><a {...toWindow}>{shotsOf(task.images.length)}</a></div>;
+}
+
 /** Branch, attempts and dates stay folded under everything a person reads first. */
 export function Fold({ task }: { task: Task }) {
   const [open, setOpen] = useState(false);
@@ -85,16 +92,16 @@ export function Fold({ task }: { task: Task }) {
 /* ── The phone ─────────────────────────────────────────────────────────── */
 
 /** Four columns and the timeline, all five in view, each one press away; the page under them is one column. */
-export function usePhoneColumns({ meta, card, board }: { meta: (id: ColumnId) => ReactNode; card: (task: Task) => ReactNode; board: Board }): ReactNode {
+export function usePhoneColumns({ meta, card, board }: { /** The tab's one signal, on a line of its own under the name and the total. */ meta: (id: ColumnId) => ReactNode; card: (task: Task) => ReactNode; board: Board }): ReactNode {
   const [tab, setTab] = useState<ColumnId>("work");
   const page = useRef<HTMLDivElement>(null);
-  useWholeLines(page, `${tab}:${board.opened}`);
+  useWholeLines(page, `${tab}:${board.opened}:${board.spend}`);
   return (
     <div className="br-phone">
       <div className="br-tabs" role="tablist" aria-label={text("Колонки", "Columns")}>
         {COLUMN_ORDER.map((id) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} data-br-tab={id} onClick={() => { setTab(id); if (page.current) page.current.scrollTop = 0; }}>
-            <span>{say(COLUMN_NAMES[id])}</span><span className="br-tab-meta">{meta(id)}</span>
+            <span>{say(COLUMN_NAMES[id])}{TASKS[id].length ? <b>{TASKS[id].length}</b> : null}</span><span className="br-tab-meta">{TASKS[id].length ? meta(id) : text("порожньо", "empty")}</span>
           </button>
         ))}
         <button type="button" role="tab" aria-selected={false}><span>{text("Графік", "Timeline")}</span></button>

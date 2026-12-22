@@ -1,7 +1,8 @@
 "use client";
 
 /* Variant 3, «Історія» / "Story": what happened? A card leads with the last
-   thing that mattered, in plain words and pictures. What moved since the last
+   thing that mattered, in plain words and pictures; a question to the operator
+   comes before it, larger. What moved since the last
    visit is written large; what the operator has seen already is one quiet line. */
 
 import { ChevronDown, MessageCircleQuestion, MoreHorizontal } from "lucide-react";
@@ -118,11 +119,11 @@ function Card({ task, board, layout }: { task: Task; board: Board; layout: Layou
   /* One picture stands beside the news; several make a strip under it. */
   const beside = layout === "wide" && shots.length === 1 && !opened;
   return (
-    <article className="v3-card" {...props} data-layout={layout} data-fresh={task.fresh ? "" : undefined} data-beside={beside ? "" : undefined}>
+    <article className="v3-card" {...props} data-layout={layout} data-fresh={task.fresh ? "" : undefined} data-asks={task.question ? "" : undefined} data-beside={beside ? "" : undefined}>
       {layout === "phone" && !opened ? null : <More task={task} board={board}><MoreHorizontal aria-hidden /></More>}
       <Title task={task} opened={opened} />
-      <p className="v3-state"><Dot task={task} /><Capsule task={task} /><span>{say(task.state)}</span>{task.question && layout !== "phone" ? <Answer /> : null}</p>
-      {task.question && layout === "phone" ? <Answer wide /> : null}
+      <p className="v3-state"><Dot task={task} /><Capsule task={task} /><span>{say(task.question ? task.lead : task.state)}</span></p>
+      {task.question ? <div className="v3-ask"><p>{say(task.question)}</p><Answer wide={layout === "phone"} /></div> : null}
       {opened ? <>{layout === "wide" ? null : <Beads task={task} tall bare />}<Stream task={task} layout={layout} /></> : <>
         {news ? <p className="v3-news">{news.at ? <time>{news.at}</time> : null}{say(news.text)}</p> : null}
         {shots.length ? (
@@ -179,7 +180,7 @@ export function Desktop3({ root }: { root: RefObject<HTMLDivElement | null> }) {
 export function Phone3() {
   const board = useBoard();
   const columns = usePhoneColumns({
-    meta: (id) => <><b>{TASKS[id].length || text("порожньо", "empty")}</b>{freshIn(id) ? <em>{changes(freshIn(id))}</em> : null}</>,
+    meta: (id) => freshIn(id) ? <em>{changes(freshIn(id))}</em> : null,
     card: (task) => <Card key={task.id} task={task} board={board} layout="phone" />,
     board,
   });

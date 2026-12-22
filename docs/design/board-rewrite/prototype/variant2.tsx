@@ -5,44 +5,50 @@
    of it, with its answer; everything else says its state and what comes next. */
 
 import { MessageCircleQuestion, MoreHorizontal } from "lucide-react";
-import { useRef, useState, type CSSProperties } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
-import { COLUMN_NAMES, TASKS, standsAt, type ColumnId, type Task } from "./data";
-import { ColumnMore, Fold, Links, Strip, Summary, usePhoneColumns, type Layout } from "./frame";
+import { COLUMN_NAMES, TASKS, links, standsAt, type ColumnId, type Task } from "./data";
+import { Attached, ColumnMore, Fold, Links, Strip, Summary, usePhoneColumns, type Layout } from "./frame";
 import { needMenu } from "./menus";
-import { ink, Answer, Capsule, Dot, FloatMenu, More, Node, Sheet, Title, Tokens, noPrice, placeName, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useCoverWhole, useModelName, useWholeLines, type Board, type MenuPlace } from "./parts";
+import { Answer, Capsule, Dot, FloatMenu, More, Node, Sheet, Title, Tokens, noPrice, placeName, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board, type MenuPlace } from "./parts";
 import { Scene } from "./scenes";
 import { say, shotsOf, text } from "./say";
 
-/** The lane as a thin joined line down the row's left edge: behind the dot what has passed, under it what is ahead. */
-function Spine({ task, part }: { task: Task; part: "past" | "ahead" }) {
-  const here = standsAt(task);
-  const total = task.stages?.length ?? 0;
-  const n = !task.stages ? 0 : part === "past" ? (task.doing === "done" ? total : here + (task.between ? 1 : 0)) : task.doing === "done" ? 0 : total - here - 1;
-  return <span className="v2-spine" data-part={part} data-empty={n ? undefined : ""} style={{ "--n": n } as CSSProperties} aria-hidden>
-    {Array.from({ length: n }, (_, index) => <i key={index} />)}
+/** One step between two marks of the chain, and the height of the task's dot beside its state line. */
+const STEP = 11;
+const DOT = 13;
+
+/** The lane as a thin joined line through the task's dot: what has passed over it, what is ahead under it, one step between any two, and no line beyond the last mark. */
+function Spine({ task }: { task: Task }) {
+  const row = links(task);
+  const here = row.findIndex((link) => link.at === "here");
+  if (here < 0) return null;
+  const ahead = row.length - here - 1;
+  return <span className="v2-spine" aria-hidden>
+    {here ? <b data-part="past" style={{ top: DOT - here * STEP, height: here * STEP }} /> : null}
+    {ahead ? <b style={{ top: DOT, height: ahead * STEP }} /> : null}
+    {row.map((link, index) => (index === here ? null : <i key={link.name[1]} data-part={link.at} style={{ top: DOT + (index - here) * STEP - 2.5 }} />))}
   </span>;
 }
 
-/** The same lane lying down, for a column with the room. */
-function FootChain({ task }: { task: Task }) {
-  const here = standsAt(task);
-  return <span className="v2-foot-chain" aria-hidden>{task.stages!.map((stage, index) => <Node key={stage.name} state={index < here || stage.state === "done" ? "done" : "todo"} />)}</span>;
+/** The row's foot: what follows, and the stage the lane stands at only when no line above has named it. */
+function place(task: Task, said: string): string[] {
+  const stages = task.stages ?? [];
+  if (!stages.length) return [text("без конвеєра", "no pipeline")];
+  const at = standsAt(task);
+  if (task.doing === "idle") return [text(`спершу ${stages[0]!.name}`, `${stages[0]!.name} first`)];
+  /* A failed check sends the lane back, not on. */
+  if (task.doing === "fail") return said.includes(stages[at]!.name) ? [] : [text(`далі знову ${stages[at]!.name}`, `then ${stages[at]!.name} again`)];
+  const next = stages[at + 1]?.name;
+  return [...(said.includes(stages[at]!.name) ? [] : [placeName(task)]), ...(next ? [text(`далі ${next}`, `then ${next}`)] : [])];
 }
 
-/** Where the lane stands, then what follows; without the room for both, what follows goes whole. */
-function place(task: Task): [string, string?] {
-  const total = task.stages?.length ?? 0;
-  if (!total) return [text("без конвеєра", "no pipeline")];
-  const next = task.stages!.slice(standsAt(task) + 1)[0]?.name;
-  return [text(`${placeName(task)}, ${standsAt(task) + 1} з ${total}`, `${placeName(task)}, ${standsAt(task) + 1} of ${total}`), next ? text(`далі ${next}`, `then ${next}`) : undefined];
-}
-
+/** The spend unfolds inside the row; the rows under it move down, so none loses its title. */
 function Spend({ task }: { task: Task }) {
   const ref = useRef<HTMLDivElement>(null);
   const name = useModelName();
   const sum = totals(task.spent ?? []);
-  useCoverWhole(ref, task.id);
+  useInView(ref);
   return (
     <div ref={ref} className="v2-spend" data-br-spend-pop="" role="dialog" aria-label={text("Витрати задачі", "Task spend")} onClick={(event) => event.stopPropagation()}>
       <dl>{sum.rows.map((row) => <div key={row.model}><dt>{name(row)}</dt><dd>{tokensOf(row.tokens)}</dd><dd data-missing={row.usd === null ? "" : undefined}>{row.usd === null ? noPrice() : usdOf(row.usd)}</dd></div>)}
@@ -52,15 +58,29 @@ function Spend({ task }: { task: Task }) {
   );
 }
 
-function Opened({ task }: { task: Task }) {
+/** The opened row's stages: one standing joined list, in place of the foot. */
+function Stages({ task }: { task: Task }) {
+  const word = (at: string, asks: boolean) => (at !== "here" ? "" : asks ? text("чекає на вас", "waits for you") : text("зараз", "now"));
+  return (
+    <ol className="v2-stages">
+      {links(task).map((link) => (
+        <li key={link.name[1]} data-at={link.at}>
+          {link.at === "here" && task.doing !== "done" ? <i aria-hidden /> : <Node state={link.at === "ahead" ? "todo" : "done"} />}
+          {link.stage ? <a {...toWindow}>{say(link.name)}</a> : <span>{say(link.name)}</span>}
+          <span>{link.stage?.took ? say(link.stage.took) : link.stage && task.doing !== "done" ? word(link.at, Boolean(task.question)) : ""}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function Opened({ task, tokens, spend }: { task: Task; tokens: ReactNode; spend: ReactNode }) {
   return (
     <div className="v2-open" onClick={(event) => event.stopPropagation()}>
       <Summary task={task} />
       {task.news?.length ? <section><h4>{text("Новини", "News")}</h4>{task.news.slice(0, 3).map((entry) => <p key={entry.at}>{say(entry.text)} <time>{entry.at}</time></p>)}</section> : null}
       {task.images?.length ? <section><h4>{shotsOf(task.images.length)}</h4><div className="br-shots">{task.images.map((id) => <Scene key={id} id={id} />)}</div></section> : null}
-      {task.stages ? <section><h4>{text("Етапи", "Stages")}</h4><p className="v2-stages">{task.stages.map((stage, index) => (
-        <a key={stage.name} data-state={stage.state} {...toWindow}>{index === standsAt(task) && !task.between && stage.state !== "done" ? <i aria-hidden /> : <Node state={stage.state === "done" ? "done" : "todo"} />}{stage.name}{index === standsAt(task) && !task.between && stage.state !== "done" ? <span>{text("зараз", "now")}</span> : null}</a>
-      ))}</p></section> : null}
+      {task.stages ? <section><div className="v2-stages-head"><h4>{text("Етапи", "Stages")}</h4>{tokens}</div>{spend}<Stages task={task} /></section> : null}
       <Links task={task} ask={MessageCircleQuestion} />
       <Fold task={task} />
     </div>
@@ -75,43 +95,47 @@ function Row({ task, board, layout }: { task: Task; board: Board; layout: Layout
   /* On the phone a quiet row is its title and its state; the rest is one press away. */
   const brief = phone && !asks && !opened;
   const finished = task.doing === "done";
+  const said = [say(task.lead), task.question || !brief ? say(task.next) : ""].join(" ");
+  /* An opened row keeps its tokens beside its stages. */
+  const inside = opened && !finished && Boolean(task.stages);
+  const spend = spending ? <Spend task={task} /> : null;
   const tokens = <Tokens task={task} open={spending} onToggle={board.setSpend} />;
   return (
     <article className="v2-row" {...props} data-asks={asks ? "" : undefined} data-layout={layout}>
       {phone && !opened ? null : <More task={task} board={board}><MoreHorizontal aria-hidden /></More>}
-      <Spine task={task} part="past" />
       <Title task={task} opened={opened} />
-      <span className="v2-now"><Dot task={task} /><Spine task={task} part="ahead" /></span>
+      <span className="v2-now">{opened ? null : <Spine task={task} />}<Dot task={task} /></span>
       <div className="v2-say">
         <p className="v2-lead"><Capsule task={task} /><span>{say(task.lead)}</span>{finished ? tokens : null}</p>
         {task.question ? <p className="v2-question">{say(task.question)}</p> : null}
         {task.question ? <div className="v2-reply"><Answer wide={phone} /><p>{say(task.next)}</p></div>
           : brief || !say(task.next) ? null : <p className="v2-next">{say(task.next)}</p>}
-        {opened ? <Opened task={task} /> : null}
-        {finished || !(task.stages || task.spent) ? null : (
-          <p className="v2-foot">
-            {layout === "wide" && task.stages ? <FootChain task={task} /> : null}
-            <span className="v2-place">{place(task).filter(Boolean).map((part) => <span key={part}>{part}</span>)}</span>{tokens}
-          </p>
+        {phone && !opened ? <Attached task={task} /> : null}
+        {opened ? <Opened task={task} tokens={inside ? tokens : null} spend={inside ? spend : null} /> : null}
+        {finished || inside || !(task.stages || task.spent) ? null : (
+          <p className="v2-foot"><span className="v2-place">{place(task, said).map((part) => <span key={part}>{part}</span>)}</span>{tokens}</p>
         )}
-        {spending ? <Spend task={task} /> : null}
+        {inside ? null : spend}
       </div>
     </article>
   );
 }
+
+/** The one signal of this board, the same words in the header and on the phone's tab. */
+const needs = (n: number) => text(`${n} ${n % 10 === 1 && n % 100 !== 11 ? "чекає" : "чекають"} на вас`, n === 1 ? "1 needs you" : `${n} need you`);
 
 function Column({ id, board, layout }: { id: ColumnId; board: Board; layout: Layout }) {
   const body = useRef<HTMLDivElement>(null);
   const [only, setOnly] = useState(false);
   const asking = TASKS[id].filter((task) => task.question).length;
   const shown = only ? TASKS[id].filter((task) => task.question) : TASKS[id];
-  useWholeLines(body, `${board.opened}:${only}`);
+  useWholeLines(body, `${board.opened}:${board.spend}:${only}`);
   return (
     <section className="v2-column" data-column={id} aria-label={say(COLUMN_NAMES[id])}>
       <header className="v2-header">
         <h2>{say(COLUMN_NAMES[id])}</h2><span>{TASKS[id].length}</span>
         {asking ? <button type="button" className="v2-asking" aria-pressed={only} title={text("Показати лише задачі, що чекають вашої відповіді", "Show only the tasks that wait for your answer")} onClick={() => setOnly(!only)}>
-          {text(`${asking} чекає вас`, asking === 1 ? "1 needs you" : `${asking} need you`)}
+          {needs(asking)}
         </button> : null}
         <ColumnMore id={id} />
       </header>
@@ -120,17 +144,14 @@ function Column({ id, board, layout }: { id: ColumnId; board: Board; layout: Lay
   );
 }
 
-/** Under the row it is about, or beside it over the neighbouring column when the window ends too soon: the row stays in view either way. */
-function menuBy(anchor: HTMLElement): () => MenuPlace {
-  return () => {
+/** Under the row it is about, or, when the window ends too soon, over it with its foot on the ⋯: it touches its row and leaves it in view either way. */
+function menuBy(anchor: HTMLElement): (height: number) => MenuPlace {
+  return (height) => {
     const row = (anchor.closest("[data-br-card]") ?? anchor).getBoundingClientRect();
-    const width = Math.min(320, row.width);
-    if (innerHeight - row.bottom > 450) return { left: row.right - width, top: row.bottom, width };
-    /* Its left edge falls before the neighbour's words, never through them. */
-    const edge = row.left - width - 8;
-    const cut = ink(document.querySelector("[data-br-board]") ?? document.body, null).filter((line) => line.top > innerHeight - 480 && line.left < edge && line.right > edge);
-    const left = Math.min(edge, ...cut.map((line) => line.left - 10));
-    return { left: left > 256 ? left : row.right + 8, top: row.top, width };
+    /* As wide as the row, so no covered row leaves its dot or its tokens beside the menu. */
+    const { width, left } = row;
+    if (innerHeight - row.bottom > height + 16 || row.top - 12 - height < 56) return { left, top: row.bottom + 2, width };
+    return { left, top: row.top - 12 - height, bottom: row.top - 12, width };
   };
 }
 
@@ -152,7 +173,7 @@ export function Phone2() {
   const columns = usePhoneColumns({
     meta: (id) => {
       const asking = TASKS[id].filter((task) => task.question).length;
-      return <><b>{TASKS[id].length || text("порожньо", "empty")}</b>{asking ? <em>{text(`${asking} до вас`, `${asking} for you`)}</em> : null}</>;
+      return asking ? <em>{needs(asking)}</em> : null;
     },
     card: (task) => <Row key={task.id} task={task} board={board} layout="phone" />,
     board,

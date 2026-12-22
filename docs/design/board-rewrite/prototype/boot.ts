@@ -6,6 +6,8 @@
  * setter below wraps whatever it assigns. Every answer stays inside the page.
  */
 
+import { text } from "./say";
+
 export const PROJECT = "atlas";
 
 const ORCHESTRATOR = "/repo/orchestrator.jsonl";
@@ -19,7 +21,9 @@ type Row = Record<string, unknown> & { path: string };
 const reduce = (body: { files: Row[] }) => ({
   ...body,
   files: body.files
-    .filter((file) => file.path === ORCHESTRATOR || WORKING.includes(file.path)),
+    .filter((file) => file.path === ORCHESTRATOR || WORKING.includes(file.path))
+    /* The Orchestrator row's own line, in the page's language and about these tasks. */
+    .map((file) => (file.path === ORCHESTRATOR ? { ...file, plan: { current: text("Стежить за оплатою рахунків", "Watching the invoice payments") } } : file)),
   tasks: [], pipelines: [], flows: [],
 });
 

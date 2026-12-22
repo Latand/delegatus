@@ -14,15 +14,15 @@ column of 14 cards and an empty Waiting column.
 ## The variants
 
 **1. Stage chain.** Where is the work?
-The chain is the largest thing after the title: the dot stands on it where the run has got to, and the state is written there.
-A 2 px bar in the header gives each column's running, waiting and paused shares; the spend folds out of the card's lower edge; the menu starts with the pipeline.
+The chain is the largest thing after the title: the dot stands on it where the run has got to, and the state is written there. A paused lane stands at "Paused", with its stage quiet ahead of it.
+A 2 px bar in the header divides the column: amber is only what waits for your answer, then what runs, what the machine sees to, what failed and what is paused. The spend folds out of the card's lower edge and moves the cards under it down; the menu starts with the pipeline.
 
 **2. What it needs.** What do I have to do?
 A column is one sheet of short rows, and only a real question to you rises out of it, with Answer under it and one "needs you" number in the header that filters the column.
-Every other row says its state and what comes next; the menu keeps one order for every card and lights the row that fits.
+Every other row says its state and what comes next, and names its stage once; the menu keeps one order for every card and lights the row that fits.
 
 **3. Story.** What happened?
-The newest event leads in larger type with its time and up to three pictures; cards that changed since the last look are lighter than those already seen.
+The newest event leads in larger type with its time and up to three pictures, except on a card with a question to you, where the question is larger; cards that changed since the last look are lighter than those already seen.
 Opened, a card reads as a summary and then events, newest first; the header counts changes and the menu is the shortest of the three.
 
 ## What left the card, and where it went
@@ -49,10 +49,11 @@ The same in all three unless a column says otherwise.
 ## Choices worth judging
 
 - **2: the column's ⋯ is hidden at rest.** It comes with the pointer or the focus, because the "needs you" number is the header's one button.
-- **2: the chain stands at the row's left edge** as a thin joined line. The stage it has reached and the next one are named in the row's foot; the other names are in the opened card.
+- **2: the chain stands at the row's left edge** as a thin joined line. It runs through the state dot in equal steps. The state names the stage, the foot the next one; the opened card lists them all.
 - **3 has no pipeline controls but Pause in its menu.** That keeps the menu short and puts retry, skip and close one window further away.
-- **Spend opens when the pointer rests on the tokens** and goes when it leaves the card; a press or a tap keeps it.
-- **1 and 2: a closed phone card shows no pictures.** One tap opens the card with them; 3 shows them on the closed card.
+- **Spend opens when the pointer rests on the tokens** and goes when it leaves the card; a press or a tap keeps it. It opens inside its own card in all three, so no other card loses its title.
+- **An open menu touches its card,** which is outlined, with its ⋯ pressed. In 2 the menu hangs over the row, as wide as the row, when there is no room under it.
+- **1 and 2: a closed phone card shows its first picture whole and their number;** 3 shows two. A card without pictures stays short.
 - **1024 px with the sidebar open:** the columns scroll sideways, as they do today.
 - Every link into the large window is drawn but leads nowhere here, and so are the menu's commands.
 
@@ -70,7 +71,8 @@ LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chrome> LLV_STATE_DIR=<private dir> \
 
 Six frames per variant (`v1`, `v2`, `v3`) are kept beside this file in `frames/`,
 which is not committed: `desktop-dark-uk`, `desktop-light-en` (one card opened),
-`menu-dark-uk`, `spend-dark-uk`, `phone-dark-uk` and `phone-menu-dark-uk`.
+`menu-dark-uk`, `spend-dark-uk`, `phone-dark-uk` and `phone-menu-dark-uk`. The
+driver also writes three extras: the dot's popover, 1024 px and an opened phone card.
 
 `prototype/board.fixture.tsx` is the entry and `?variant=1|2|3#p=atlas` picks the
 variant. `boot.ts` empties the evidence fixture's own board, `data.ts` holds the

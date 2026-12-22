@@ -38,6 +38,8 @@ export interface Task {
   percent?: number;
   /** One short sentence: what is going on. */
   state: Say;
+  /** Variant 1: what the line adds under a chain place that already names the state. */
+  chain?: Say;
   /** Variant 2: the state and its reason, then what happens next. */
   lead: Say;
   next: Say;
@@ -75,13 +77,13 @@ const WORK: Task[] = [
     lead: ["Потрібна ваша відповідь", "Needs your answer"],
     question: ["Відхиляти запити без підпису одразу чи перший місяць лише записувати їх у журнал?", "Reject unsigned requests right away, or only log them for the first month?"],
     next: ["Build чекає 8 хв і після відповіді допише перевірку.", "Build has waited 8 min and finishes the check after your answer."],
-    dot: [["Чекає вас 8 хв", "Waiting for you, 8 min"], ["Питання поставив Build", "Asked by Build"], ["Зроблено приблизно 45 %", "About 45% done"]],
+    dot: [["Чекає на вас 8 хв", "Waiting for you, 8 min"], ["Питання поставив Build", "Asked by Build"], ["Зроблено приблизно 45 %", "About 45% done"]],
     stages: [
       stage("Plan", OPUS, "done", ["Підпис перевіряється до розбору тіла запиту", "The signature is checked before the body is parsed"], ["6 хв", "6 min"]),
       stage("Build", OPUS, "ask"),
       stage("Review", ASTRA, "todo"),
     ],
-    news: [{ at: "15:57", text: ["Старий модуль складу шле запити без підпису: 40 на день. Їх або відхиляємо, або пропускаємо з записом у журнал.", "The old warehouse module sends 40 unsigned requests a day. We either reject them or let them in and log them."] }],
+    news: [{ at: "15:57", text: ["Старий модуль складу шле 40 запитів без підпису на день.", "The old warehouse module sends 40 unsigned requests a day."] }],
     talks: 3,
     spent: [spent(OPUS, 610_000, 2.12), spent(ASTRA, 90_000, 0.17)],
     summary: {
@@ -127,6 +129,7 @@ const WORK: Task[] = [
     id: "report", column: "work", doing: "publish", percent: 80, fresh: true,
     title: ["Експорт квартального звіту в PDF", "Quarterly report export to PDF"],
     state: ["Публікується 1 хв, гілка йде в PR #418", "Publishing for 1 min, the branch goes to PR #418"],
+    chain: ["1 хв, гілка йде в PR #418", "1 min, the branch goes to PR #418"],
     lead: ["Build завершено, публікується 1 хв", "Build is done, publishing for 1 min"],
     next: ["Гілка йде в PR #418.", "The branch goes to PR #418."],
     dot: [["Публікується 1 хв", "Publishing, 1 min"], ["Build завершено", "Build is done"], ["Далі Review", "Review is next"]],
@@ -146,6 +149,7 @@ const WORK: Task[] = [
     id: "parser", column: "work", doing: "queue", percent: 70,
     title: ["Оновити парсер накладних для двосторонніх сканів", "Update the receipt parser for two-sided scans"],
     state: ["Третя в черзі CPU, чекати до 12 хв", "Third in the CPU queue, up to 12 min to wait"],
+    chain: ["Третя, чекати до 12 хв", "Third in line, up to 12 min to wait"],
     lead: ["Чекає черги CPU: третя, до 12 хв", "Waiting for CPU: third in line, up to 12 min"],
     next: ["Build завершено, тести підуть у свою чергу.", "Build is done and tests start when its turn comes."],
     dot: [["Третя в черзі CPU", "Third in the CPU queue"], ["Чекати до 12 хв", "Up to 12 min to wait"], ["Build завершено", "Build is done"]],
@@ -163,6 +167,7 @@ const WORK: Task[] = [
     id: "overdue", column: "work", doing: "fail", percent: 55, fresh: true,
     title: ["Підсвітити прострочені рахунки в списку", "Highlight overdue invoices in the list"],
     state: ["Перевірка типів не пройшла: 2 помилки. Оркестратор повертає роботу на Build", "The type check failed with 2 errors. The orchestrator is sending it back to Build"],
+    chain: ["2 помилки, оркестратор повертає роботу на Build", "2 errors, the orchestrator is sending it back to Build"],
     lead: ["Перевірка типів не пройшла: 2 помилки", "The type check failed: 2 errors"],
     next: ["Оркестратор повертає роботу на Build. Від вас нічого не потрібно.", "The orchestrator is sending it back to Build. Nothing is needed from you."],
     dot: [["Не пройшла перевірка типів", "The type check failed"], ["2 помилки після Build", "2 errors after Build"], ["Далі діє оркестратор", "The orchestrator acts next"]],
@@ -180,6 +185,7 @@ const WORK: Task[] = [
     id: "clients", column: "work", doing: "pause", percent: 35,
     title: ["Перенести довідник клієнтів без зупинки кас", "Move the client directory without stopping the tills"],
     state: ["Оркестратор поставив на паузу, доки не вийде webhook", "Paused by the orchestrator until the webhook ships"],
+    chain: ["Зупинив оркестратор посеред Build, доки не вийде webhook", "Stopped by the orchestrator midway through Build until the webhook ships"],
     lead: ["Пауза від оркестратора, доки не вийде webhook", "Paused by the orchestrator until the webhook ships"],
     next: ["Зроблене збережено. Build продовжить із цього ж місця.", "The work so far is saved. Build goes on from the same place."],
     dot: [["На паузі 40 хв", "Paused for 40 min"], ["Поставив оркестратор", "By the orchestrator"], ["Зупинено на Build", "Stopped at Build"]],
@@ -234,6 +240,7 @@ const idle = (id: string, title: Say, extra: Partial<Task> = {}): Task => ({
 const INBOX: Task[] = [
   idle("reminder", ["Нагадування клієнту за три дні до оплати з посиланням на рахунок", "Remind the client three days before payment with a link to the invoice"], {
     state: ["Конвеєр готовий, почне оркестратор", "The pipeline is ready, the orchestrator starts it"],
+    chain: ["Конвеєр готовий, почне оркестратор", "The pipeline is ready, the orchestrator starts it"],
     lead: ["Конвеєр готовий", "The pipeline is ready"], next: ["Почне оркестратор.", "The orchestrator starts it."],
     dot: [["Ще не починали", "Not started yet"], ["Першим піде Plan", "Plan goes first"]],
     stages: [stage("Plan", OPUS, "todo"), stage("Build", SONNET, "todo"), stage("Review", ASTRA, "todo")],
@@ -294,4 +301,22 @@ export function standsAt(task: Task): number {
   if (now >= 0) return now;
   const last = stages.map((entry) => entry.state).lastIndexOf("done");
   return last < 0 ? 0 : last;
+}
+
+export interface Link { name: Say; stage?: Stage; at: "past" | "here" | "ahead" }
+
+/** What stands in the chain in place of a stage, because no stage works there now. */
+const HALTS: Partial<Record<Doing, Say>> = { pause: ["На паузі", "Paused"], idle: ["Ще не починали", "Not started"] };
+
+/** The lane's places in order. A lane that is paused, not begun or between two stages stands at a place of its own, so no stage there reads as working. */
+export function links(task: Task): Link[] {
+  const here = standsAt(task);
+  const halt = HALTS[task.doing];
+  const passed = task.between ? here + 1 : here;
+  const row: Link[] = (task.stages ?? []).map((stage, index) => ({
+    name: [stage.name, stage.name], stage, at: index < passed ? "past" : index === here && !halt && !task.between ? "here" : "ahead",
+  }));
+  const place = task.between?.name ?? halt;
+  if (place && row.length) row.splice(passed, 0, { name: place, at: "here" });
+  return row;
 }

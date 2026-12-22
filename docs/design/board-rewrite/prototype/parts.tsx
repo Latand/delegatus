@@ -57,10 +57,11 @@ export function Node({ state }: { state: "done" | "todo" }) {
     : <span className="br-node" data-state="todo" aria-hidden />;
 }
 
-/** The stage the lane stands at, in words: «Build», or «після Build» while it waits between two stages. */
+/** The stage the lane stands at, in words: «Build», «зупинено на Build» in a pause, or «після Build» while it waits between two stages. */
 export function placeName(task: Task): string {
   const stage = task.stages?.[standsAt(task)];
   if (!stage) return "";
+  if (task.doing === "pause") return text(`зупинено на${NBSP}${stage.name}`, `stopped at${NBSP}${stage.name}`);
   return task.between ? text(`після${NBSP}${stage.name}`, `after${NBSP}${stage.name}`) : stage.name;
 }
 
@@ -131,7 +132,7 @@ export function ink(root: Element, skip?: Element | null): Edge[] {
     range.selectNodeContents(node);
     for (const box of range.getClientRects()) if (box.width > 1 && box.height > 1) found.push(box);
   }
-  for (const element of root.querySelectorAll("svg, .br-dot, .br-node, .br-answer")) if (!skip?.contains(element)) found.push(element.getBoundingClientRect());
+  for (const element of root.querySelectorAll("svg, .br-dot, .br-node, .br-answer, .v2-spine > i")) if (!skip?.contains(element)) found.push(element.getBoundingClientRect());
   return found;
 }
 
@@ -172,6 +173,11 @@ export function useWholeLines(ref: RefObject<HTMLElement | null>, key: string) {
     element.addEventListener("scroll", free, { passive: true });
     return () => { if (rest) clearTimeout(rest); watch.disconnect(); element.removeEventListener("scroll", free); };
   }, [ref, key]);
+}
+
+/** A spend that opens low in its column is brought into view whole. */
+export function useInView(ref: RefObject<HTMLElement | null>) {
+  useEffect(() => { ref.current?.scrollIntoView({ block: "nearest" }); }, [ref]);
 }
 
 /** A panel over the board covers the lines under its foot whole. */
@@ -217,26 +223,28 @@ function Rows({ groups, onDone }: { groups: Groups; onDone: () => void }) {
   ));
 }
 
-export interface MenuPlace { left: number; top: number; width: number }
+/** `bottom` hangs the menu over a line: it stands on that line and grows upwards. */
+export interface MenuPlace { left: number; top: number; width: number; bottom?: number }
 
 /** The desktop menu. `place` puts it where it hides neither the card it is about nor half a line of another. */
-export function FloatMenu({ label, groups, place, onClose }: { label: string; groups: Groups; place: () => MenuPlace; onClose: () => void }) {
+export function FloatMenu({ label, groups, place, onClose }: { label: string; groups: Groups; place: (height: number) => MenuPlace; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<MenuPlace | null>(null);
   useLayoutEffect(() => {
-    const spot = place();
     const height = ref.current!.offsetHeight;
+    const spot = place(height);
     const lines = ink(document.querySelector("[data-br-board]") ?? document.body, ref.current).filter((line) => line.right > spot.left && line.left < spot.left + spot.width);
+    if (spot.bottom !== undefined) { setAt({ ...spot, top: above(spot.bottom - height, lines) }); return; }
     setAt({ ...spot, top: Math.max(56, above(Math.min(spot.top, innerHeight - height - 12), lines)) });
     // The place is chosen once, when the menu opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useCoverWhole(ref, at ? `${at.top}` : null);
+  useCoverWhole(ref, at && at.bottom === undefined ? `${at.top}` : null);
   /* An unfolded section lifts the menu as far as it needs; folding it puts the menu back. */
   useEffect(() => {
     const panel = ref.current!;
     if (!at) return;
-    const watch = new ResizeObserver(() => { panel.style.top = `${Math.max(8, Math.min(at.top, innerHeight - panel.offsetHeight - 8))}px`; });
+    const watch = new ResizeObserver(() => { panel.style.top = `${Math.max(8, Math.min(at.top, (at.bottom ?? innerHeight - 8) - panel.offsetHeight))}px`; });
     watch.observe(panel);
     return () => watch.disconnect();
   }, [at]);
@@ -256,7 +264,7 @@ export function FloatMenu({ label, groups, place, onClose }: { label: string; gr
     return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", key, true); };
   }, [onClose]);
   return createPortal(
-    <div ref={ref} className="br br-menu" role="menu" aria-label={label} data-br-menu="" style={at ? { left: at.left, top: at.top, width: at.width } : { left: 0, top: 0, width: 300, visibility: "hidden" }}>
+    <div ref={ref} className="br br-menu" role="menu" aria-label={label} data-br-menu="" style={at ? { left: at.left, top: at.top, width: at.width, minHeight: at.bottom === undefined ? undefined : at.bottom - at.top } : { left: 0, top: 0, width: 300, visibility: "hidden" }}>
       <Rows groups={groups} onDone={onClose} />
     </div>, document.body);
 }
@@ -326,6 +334,7 @@ export function useCard(task: Task, board: Board) {
       "data-br-card": task.id,
       "data-doing": task.doing,
       "data-opened": opened ? "" : undefined,
+      "data-menu": board.menu?.task.id === task.id ? "" : undefined,
       onClick: () => { if (held.current) { held.current = false; return; } board.open(opened ? null : task.id); },
       onContextMenu: (event: React.MouseEvent<HTMLElement>) => { event.preventDefault(); held.current = false; board.setMenu({ task, anchor: event.currentTarget }); },
       onPointerDown: (event: React.PointerEvent<HTMLElement>) => {
@@ -346,7 +355,7 @@ export function Title({ task, opened }: { task: Task; opened: boolean }) {
 export function More({ task, board, children }: { task: Task; board: Board; children: ReactNode }) {
   return (
     <button type="button" className="br-more" aria-haspopup="menu" aria-label={text(`Дії з задачею «${say(task.title)}»`, `Actions for “${say(task.title)}”`)} title={text("Дії з задачею", "Task actions")}
-      data-br-more={task.id} onClick={(event) => { event.stopPropagation(); board.setMenu({ task, anchor: event.currentTarget }); }}>{children}</button>
+      data-br-more={task.id} aria-expanded={board.menu?.task.id === task.id} onClick={(event) => { event.stopPropagation(); board.setMenu({ task, anchor: event.currentTarget }); }}>{children}</button>
   );
 }
 
