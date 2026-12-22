@@ -18,6 +18,7 @@ import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
 import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
+import { passState, type PassState } from "./maintenance/passLedger";
 import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { protectedPathHold, skippedProtectedReason, type ProtectedPathHold } from "@/lib/maintenance/protectedPaths";
@@ -1827,15 +1828,45 @@ function readTempSweepReport(): TempSweepReport | null {
   catch { return null; }
 }
 
-/** The minute attempt worker writes its own counters and time, independently
- * of the stray sweep. Older reports may predate these counters. */
-export function attemptTempSweepStatus(): { at: string; removed: number; held: number; deferred: number } | null {
+/** A killed helper cannot write its own failure. A later supervisor stop
+ * or admission refusal supersedes every counter and forecast in that file. */
+export function attemptTempInterruption(at: unknown, state: PassState) {
+  const time = typeof at === "string" && Number.isFinite(Date.parse(at)) ? Date.parse(at) : -Infinity;
+  const { last, waiting } = state;
+  if (waiting && Date.parse(waiting.at) >= time && (!last || Date.parse(waiting.at) >= Date.parse(last.at)))
+    return { at: waiting.at, status: waiting.reason };
+  if (last && last.outcome !== "done" && Date.parse(last.at) >= time)
+    return { at: last.at, status: last.outcome };
+  return null;
+}
+
+export type AttemptTempSweepAlarm = "legacy_lock_unproven" | "sweep_claim_unverifiable";
+export function attemptTempSweepStatus(): { at: string; status?: string; alarm?: AttemptTempSweepAlarm; alarmReason?: string;
+  removed?: number; held?: number; deferred?: number } | null {
+  const state = passState("attempt-temp");
   try {
-    const { at, stageScratch } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
-    if (typeof at === "string" && Number.isFinite(Date.parse(at)) && stageScratch
-      && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
-      return { at, removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
-  } catch { /* A missing or unreadable report has no counts for the wake. */ }
+    const { at, stageScratch, status, legacyLock, sweepClaim } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    // A claim of the previous lock protocol stops every later tick the same
+    // way until it is proven ended; it is not ordinary contention. The
+    // helper records such a tick as waiting (busy) after writing the report,
+    // and a later killed tick writes no report, so the latest report's alarm
+    // stands beside either. A tick that stops before any sweep admission (a
+    // budget stop, a busy ledger database) carries the alarm into its own
+    // report; only a tick that reaches the journal replaces it. A claim of
+    // this protocol that cannot be opened or verified for a reason load does
+    // not explain (another user's file, a damaged or copied record) holds the
+    // queue the same way and is its own alarm, named by step and errno.
+    const alarm = legacyLock && typeof legacyLock === "object" ? { alarm: "legacy_lock_unproven" as const }
+      : sweepClaim && typeof sweepClaim === "object" && sweepClaim.transient === false && typeof sweepClaim.reason === "string"
+        ? { alarm: "sweep_claim_unverifiable" as const, alarmReason: sweepClaim.reason } : {};
+    const interrupted = attemptTempInterruption(at, state);
+    if (interrupted) return { ...interrupted, ...alarm };
+    if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return null;
+    if (!stageScratch && (status === "blocked" || status === "failed")) return { at, status, ...alarm };
+    if (stageScratch && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
+      return { at, ...(status === "partial" || status === "failed" ? { status } : {}), ...alarm,
+        removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
+  } catch { return attemptTempInterruption(null, state); }
   return null;
 }
 
