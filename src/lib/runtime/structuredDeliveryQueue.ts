@@ -1438,10 +1438,11 @@ export class StructuredDeliveryQueue {
   /** A message is being handed over: an operator one ahead of others opens a
       round, and any other closes it. */
   private noteAuthorRound(effect: SendEffect, effects: readonly DeliveryEffect[]): void {
-    if (!isOperatorSend(effect)) { this.operatorRounds.delete(effect.conversationId); return; }
-    if (this.operatorRounds.has(effect.conversationId)) return;
+    const { conversationId } = effect;
+    if (!isOperatorSend(effect)) { this.operatorRounds.delete(conversationId); return; }
+    if (this.operatorRounds.has(conversationId)) return;
     if (!effects.some(other => other.kind === "send" && !isOperatorSend(other))) return;
-    this.operatorRounds.set(effect.conversationId, Math.max(...effects.filter(isOperatorSend).map(other => other.eventSeq)));
+    this.operatorRounds.set(conversationId, Math.max(...effects.filter(isOperatorSend).map(other => other.eventSeq)));
   }
 
   /** False when the row is no valid boundary. */
