@@ -94,7 +94,7 @@ export function AnswerRow({ item, speakText, speechId, continues = false, whole,
         )}
         {item.omitted ? <div data-live-turn-omitted-chars="" className="tl-elapsed">{t("feed.liveOmittedChars", { chars: item.omitted })}</div> : null}
         <div className={`tl-prose${deputy ? " tl-ink-second" : ""}`} data-tts-body="">
-          <MdMessageSourceContext.Provider value={cwd}>{arrived ? <StreamingMd text={item.text} streaming={item.streaming} components={!item.plain} /> : mdBlocks(item.text, 0, FIGURES)}</MdMessageSourceContext.Provider>
+          <MdMessageSourceContext.Provider value={cwd}>{arrived ? <StreamingMd text={item.text} streaming={item.streaming} components={!item.plain} /> : mdBlocks(item.text, 0, item.plain ? undefined : FIGURES)}</MdMessageSourceContext.Provider>
         </div>
       </div>
     </Point>

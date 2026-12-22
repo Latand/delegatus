@@ -122,16 +122,15 @@ test("a table's first row waits for the separator that decides the header", () =
   expect(row.textContent).toContain("| ---");
 });
 
-test("a half-written table row stays readable text below the rows that closed", () => {
+test("a half-written table row stands in its table with the cells it has", () => {
   const { host, root } = mount();
   const partial = "Here it is:\n\n| col | val |\n| --- | --- |\n| a | 1";
   stream(root, partial, 9);
   const row = liveRow(host);
   const streamingTable = row.querySelector("table");
   expect(streamingTable!.querySelector("th")?.textContent).toBe("col");
-  expect(streamingTable!.querySelectorAll("tbody tr")).toHaveLength(0);
-  expect(row.textContent).toContain("| a | 1");
-  expect(row.textContent).not.toContain("| col | val |");
+  expect([...streamingTable!.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual(["a", "1"]);
+  expect(row.textContent).not.toContain("|");
 
   paint(root, <LiveTurnRows items={[item(`${partial} |\n\ndone`, "streaming")]} />);
   const table = liveRow(host).querySelector("table");

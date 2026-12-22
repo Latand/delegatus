@@ -2057,7 +2057,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           const ownTop = ownTopRef.current;
           ownTopRef.current = null;
           if (magnetRef.current) readerAnchor.current = null;
-          else if (cause?.kind !== "programmatic") readerAnchor.current = readerAnchorAt(el, `${memoryKey}\0${tailPath}`);
+          /* Rows can grow between the feed's own write and this event: a place
+             read again here would take that growth for the reader's choice. */
+          else if (cause?.kind !== "programmatic" && el.scrollTop !== ownTop) readerAnchor.current = readerAnchorAt(el, `${memoryKey}\0${tailPath}`);
           else if (ownTop !== null && readerAnchor.current) {
             /* The feed's own write is already in the anchor; whatever else
                moved the offset is the reader's momentum, so the anchor moves

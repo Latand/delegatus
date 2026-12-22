@@ -446,7 +446,7 @@ function useTableEdges(watch: unknown, enabled: boolean): { ref: RefObject<HTMLD
   const [edges, setEdges] = useState<TableEdges>(WHOLE_TABLE);
   useEffect(() => {
     const element = ref.current;
-    if (!element || !enabled) return;
+    if (!element || !enabled || typeof ResizeObserver === "undefined") return;
     const read = () => {
       const overflows = element.scrollWidth > element.clientWidth + 1;
       const right = element.scrollLeft + element.clientWidth + 1;

@@ -1503,7 +1503,7 @@ export async function measureDefaultBrowser(browser: Browser, server: VisualEvid
 
 /* ---------- a real turn, live to reload (acceptance case 6, first build) ---------- */
 
-type Llv = { llvVisual: { delta: (fragment: string) => void; settleStream: (text: string) => void } };
+type Llv = { llvVisual: { delta: (fragment: string, partKey?: string | null, at?: number) => void; settleStream: (text: string) => void } };
 
 /** What the feed draws now: each component by its kind, open blocks, blocks shown as their source. */
 const census = (page: Page) => page.evaluate(() => ({
@@ -1661,9 +1661,11 @@ async function readAt(page: Page, start: string, share: number): Promise<void> {
 export async function measureReadersPlace(browser: Browser, server: VisualEvidenceServer): Promise<{ failures: string[]; result: Record<string, unknown>[] }> {
   const failures: string[] = [];
   const result: Record<string, unknown>[] = [];
-  const cases = ["drawn above, same answer", "drawn above, earlier answer", "streams below", "tail"] as const;
+  const cases = ["drawn above, same answer", "drawn above, earlier answer", "streams below", "tail", "grows above"] as const;
   await pool(WIDTHS.flatMap((width) => cases.map((name, at) => ({ width, name, lang: LANGS[at % 2]! }))), async ({ width, name, lang }) => {
     const tag = `${name} at ${width}`;
+    /* An answer written under the text being read, and one whose row stands above it. */
+    const streams = name === "streams below" || name === "grows above";
     const { context, page, pageErrors } = await open(browser, server, "view=bench&engine=claude", width, "light", lang);
     try {
       const L = (en: string, uk: string) => (lang === "uk" ? uk : en);
@@ -1672,7 +1674,7 @@ export async function measureReadersPlace(browser: Browser, server: VisualEviden
       const earlier = Array.from({ length: 4 }, (_, i) => ({ ask, answer: paragraphs(i * 10 + 100, 8, lang) }));
       const own = `${paragraphs(1, 3, lang)}\n\n${diagram}\n\n${paragraphs(4, 9, lang)}`;
       const turns = name === "drawn above, earlier answer" ? [...earlier, { ask, answer: `${words(1, lang)}\n\n${diagram}` }, { ask, answer: paragraphs(4, 12, lang) }]
-        : name === "streams below" ? [...earlier, { ask, answer: paragraphs(4, 12, lang) }, { ask, answer: null }]
+        : streams ? [...earlier, { ask, answer: paragraphs(4, 12, lang) }, { ask, answer: null }]
         : name === "tail" ? [...earlier, { ask, answer: `${words(1, lang)}\n\n${diagram}\n\n${words(4, lang)}` }]
         : [...earlier, { ask, answer: own }];
       await findWords(page);
@@ -1681,20 +1683,20 @@ export async function measureReadersPlace(browser: Browser, server: VisualEviden
       await holdDiagrams(page, true);
       await show(page, turns);
       await page.waitForFunction((count) => document.querySelectorAll("[data-feed-kind=answer]").length === count, turns.filter((turn) => turn.answer !== null).length);
-      if (name !== "streams below") await page.locator("[data-feed-component=diagram]").waitFor();
+      if (!streams) await page.locator("[data-feed-component=diagram]").waitFor();
       const read = words(4, lang).slice(0, 7);
-      if (name !== "tail") await readAt(page, read, name === "streams below" ? 0.3 : 0.12);
+      if (name !== "tail") await readAt(page, read, streams ? 0.3 : 0.12);
       else await toTail(page);
       /* The feed settles a gesture first. */
       await page.waitForTimeout(500);
       const queued = await page.locator('[data-diagram-state="queued"]').count();
       const done = await watchWords(page, read);
       let grew: number | null = null;
-      if (name === "streams below") {
+      if (streams) {
         await holdDiagrams(page, false);
         const text = REAL_TEXT.claude[lang];
         for (let at = 0; at < text.length; at += 160) {
-          await page.evaluate((piece) => (window as unknown as Llv).llvVisual.delta(piece), text.slice(at, at + 160));
+          await page.evaluate(([piece, above]) => (window as unknown as Llv).llvVisual.delta(piece, undefined, above ? 1 : undefined), [text.slice(at, at + 160), name === "grows above"] as [string, boolean]);
           await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
         }
       } else {

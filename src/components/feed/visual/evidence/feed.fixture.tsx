@@ -120,6 +120,8 @@ let lines: string[] = VIEW === "twelve" ? transcript(twelveDiagrams(LANG))
   : STREAM ? transcript([{ ask: STREAM_ASK, answer: null }])
   : example ? transcript([{ ask: example.ask, answer: live ? null : example.answer }])
     : [];
+/** When the live row began, on the turns' own clock. */
+let liveAt = 1;
 let liveTurn: RuntimeLiveTurn | null = !live || !example ? null
   : PHASE_LIVE ? liveAnswer(example.answer) : appendRuntimeLiveTurnDelta(null, TURN, example.answer, stamp(1), PART);
 
@@ -224,9 +226,9 @@ function installSeams(): void {
 Object.assign(window, {
   llvVisual: {
     /** Replace the conversation with these turns (an answer of null leaves the turn open). */
-    show(turns: Turn[]) { lines = transcript(turns); announce(); },
-    /** One live text delta, through the production live-turn reducer. */
-    delta(fragment: string, partKey: string | null = PART) { liveTurn = appendRuntimeLiveTurnDelta(liveTurn, TURN, fragment, stamp(1), partKey); announce(); },
+    show(turns: Turn[]) { lines = transcript(turns); liveAt = turns.length * 2 - 1; announce(); },
+    /** One live text delta, through the production live-turn reducer; `at` puts its row among the turns shown. */
+    delta(fragment: string, partKey: string | null = PART, at = liveAt) { liveTurn = appendRuntimeLiveTurnDelta(liveTurn, TURN, fragment, stamp(at), partKey); announce(); },
     /** The turn's assistant item completed with this text. */
     complete(text: string) {
       liveTurn = completeRuntimeLiveTurnItem(liveTurn, TURN, { type: "agentMessage", id: "item-1", text }, stamp(2));

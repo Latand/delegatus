@@ -519,7 +519,7 @@ A block over any limit renders as the raw block.
 | Chart numbers | Finite, at most 1e15 in absolute value; every coordinate finite before it is written | Differences and stacked totals stay finite (section 3, numbers and extents) |
 | Diagram source | 4 KiB and 50 lines, checked by the host | Bounds what is sent to the frame |
 | Diagram type | Flowchart, sequence, state, read before a parser loads | No code is fetched for a refused type |
-| Diagram structure | Flowchart 50 nodes and 40 edges; sequence 60 entries and 12 participants; state 20 nodes and 25 edges; counted after parse | Layout time on a phone (admission before layout). The state limit was 30 and 40 until the stage 2 prototype measured it over the deadline (`docs/design/intelligent-ui/README.md`) |
+| Diagram structure | Flowchart 50 nodes and 40 edges; sequence 60 entries and 12 participants; state 20 nodes and 25 edges; counted after parse | Layout time on a phone (admission before layout). The state limit was 30 and 40 until the stage 2 prototype measured it over the deadline (`docs/design/intelligent-ui/record-2026-12.md`) |
 | Diagram render | 2 s deadline, then the raw block | Releases the queue; see the budget rules |
 | Diagram output | 1 MiB of SVG | Bounds the XML pass and the image |
 | Sortable table | 500 rows; above that the table renders unsorted as today | Sort cost per click |
@@ -589,8 +589,8 @@ The chart component and the diagram host load as their own chunks on first use, 
 (`src/components/feed/highlight.ts:59-95`). The Mermaid code loads inside the render frame only. A component
 reserves a stable height while its block is open or queued, so drawing it moves nothing. The stage 2 prototype
 holds this for a chart and cannot hold it for a diagram, whose height is known only after layout: the queued
-row reserves an estimate read from the diagram's text, and the measured difference is in
-`docs/design/intelligent-ui/README.md` ("Height while queued").
+row reserves an estimate read from the diagram's text, and the feed keeps the words being read in place
+(`docs/design/intelligent-ui/README.md`).
 
 ## 4. Text fallback for Telegram and bridge reports
 
@@ -933,7 +933,7 @@ example 8 go ahead, and whether the measured diagram stall on the phone is accep
 - **Whether any browser gives the render frame its own thread.** In the probe's headless Chromium it shared the
   page's. The design assumes that everywhere. The stage 2 prototype since found that Chrome for Testing 149
   gives a sandboxed frame a process of its own unless that isolation is turned off; its numbers for both
-  cases are in `docs/design/intelligent-ui/README.md`. A WebKit engine and a phone remain unmeasured.
+  cases are in `docs/design/intelligent-ui/record-2026-12.md`. A WebKit engine and a phone remain unmeasured.
 - **Mermaid on Safari.** The vendor's floor is 17.4. The installed browser drivers are Chromium only, so the
   first build needs one check on a WebKit engine or a phone, and one below the floor for the fallback.
 - **Real chunk sizes here.** Section 5 measures upstream files only and rests no verdict on a product chunk
@@ -985,8 +985,9 @@ tarball (sha256 `025eb705…17f515`), private state and a loopback server on an 
 
 ## Deferred — not currently justified
 
-- **An MCP render tool.** It would give the model schema feedback. It costs a round trip per figure, three
-  transcript shapes and a live path that cannot show arguments. Revisit if invalid blocks prove common in use.
+- **An MCP render tool.** No longer deferred: the operator asked for it on 2026-12-22 beside the fenced blocks.
+  `show_visual` checks the same schemas and names the wrong field; its call is drawn as the figure
+  (`docs/design/intelligent-ui/README.md`).
 - **An MCP Apps (`ui://`) host.** Revisit when a component must also run in another vendor's host.
 - **Timeline, metrics and comparison components.** No longer deferred: the operator's 2026-12-01 answer to example 8 moved them into the first build (`docs/design/intelligent-ui/README.md`).
 - **Filters and richer controls** beyond sorting and series toggles.
