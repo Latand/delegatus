@@ -179,7 +179,8 @@ import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE
 import { equivalentConfig } from "@/lib/roles/equivalents";
 import { clampEffortToScale } from "@/lib/agent/efforts";
 import { isStagePromptContext, renderCutRetryInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
-import { composeStageInput } from "./stageInput";
+import { composeStageInput, composeStageMessage } from "./stageInput";
+import { publicationRefusalHandoff, publicationRefusalText, publicationRepairInput } from "./publicationRefusal";
 import { composeCloudStageInput } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
@@ -6577,6 +6578,8 @@ async function sendStageCommitRepair(
   }
   const producerIdentity = publication ? repairProducerIdentity(worker.attempt) : null;
   const publicationOperationId = attempt.publicationRepair?.operationId;
+  const text = publication ? await stagePublicationRepairText(pipeline, worker.stage, worker.attempt, attempt.publicationRepair!, ports.exec)
+    : stageCommitRepairText(stage, attempt, repair.detail, repair.paths);
   const deliveryEpoch = pipeline.delivery?.epoch;
   /* A false answer leaves the request owed: the next tick asks again under the
      same id inside the same wait. Only an outright refusal proves the surface
@@ -6600,8 +6603,7 @@ async function sendStageCommitRepair(
         && current.delivery.epoch === deliveryEpoch
         && unixMs(ports.now()) < unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
     } } : {}),
-    text: publication ? stagePublicationRepairText(worker.stage, worker.attempt, attempt.publicationRepair!)
-      : stageCommitRepairText(stage, attempt, repair.detail, repair.paths),
+    text,
     project: pipeline.project,
     cwd: pipeline.repoDir,
     ...(worker.attempt.startedAt ? { cohortAt: worker.attempt.startedAt } : {}),
@@ -6880,16 +6882,17 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   if (metadataRewrite && (!metadataPublishedSha || !/^[0-9a-f]{40}$/i.test(metadataPublishedSha)))
     return "metadata repair requires a verified published ancestor";
   recordSettledPublicationFailure(pipeline, attempt, ports);
+  const refusal = await publicationRefusalHandoff(pipeline, attempt, detail);
   if (pipeline.delivery) delete pipeline.delivery.operation;
   if (!metadataRewrite) pipeline.publishedCommit = null;
   // A repair of reviewed content re-enters the producer's normal pass edge,
   // carrying its activation so the existing review budgets remain authoritative.
   setCursorState(pipeline, worker.stage.id, "pending");
   pipeline.cursor!.activatedBy = worker.attempt.activatedBy ? { ...worker.attempt.activatedBy } : null;
-  pipeline.cursor!.input = [worker.attempt.input,
+  pipeline.cursor!.input = publicationRepairInput(worker.attempt.input, [
     `Publication repair round ${round} of ${PUBLICATION_PRODUCER_REPAIR_LIMIT}. The previous attempt passed; its committed work is preserved at the accepted head.`,
     "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:",
-    hookOutputForRepair(detail)].filter(Boolean).join("\n\n");
+    publicationRefusalText(refusal)]);
   recordHandLaunch(pipeline, actor, ports.now());
   const replacement = await newAttempt(pipeline, worker.stage, ports.now(), "unknown");
   if (!replacement) return "the publication repair producer run is missing";
@@ -6929,14 +6932,15 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
   return before !== JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
 }
 
-function stagePublicationRepairText(stage: PipelineStage, attempt: PipelineStageAttempt, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>): string {
+async function stagePublicationRepairText(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>, exec: ExecPort): Promise<string> {
   const readOnly = attempt.effectiveRole.access !== "read-write";
   const changeInstructions = readOnly
     ? `Change only your declared outputs (${(attemptStage(stage, attempt).outputs ?? []).join(", ")}); leave them uncommitted for the controller. Do not stage, commit or push.`
     : `Fix the files named by the refusal. Preserve all work through ${shortId(repair.baseSha)} and leave the repair uncommitted for the controller. If a privacy refusal requires changing unpublished commit metadata, report that it needs a fresh attempt so the refused metadata can be replaced before publication.`;
-  return [
+  const refusal = await publicationRefusalHandoff(pipeline, { publicationRepair: repair }, repair.detail);
+  return composeStageMessage((printed) => [
     `Your work was accepted at ${shortId(repair.sha)}, and its publication was refused. Repair that refusal on this pipeline's current branch.`,
-    `What the publication attempt printed:\n${hookOutputForRepair(repair.detail)}`,
+    `What the publication attempt printed:\n${printed}`,
     repair.preserveTree
       ? "Keep the accepted tree intact. Once the environment is ready, finish the turn to retry publication. If recovery needs a source change, report it for fresh independent review."
       : changeInstructions,
@@ -6944,7 +6948,7 @@ function stagePublicationRepairText(stage: PipelineStage, attempt: PipelineStage
     "Never bypass the hook: no --no-verify, skip variable, hook path change or disabled check. This is the only publication repair turn; a second refusal parks with its cause.",
     "If you cannot repair it within your scope, end with the reason in this fenced block. stage_report is closed for the accepted stage:",
     '```json\n{"status":"fail","blocked":true,"blockedReason":"<why this refusal cannot be repaired>"}\n```',
-  ].join("\n\n");
+  ].join("\n\n"), "publication refusal", refusal, pipeline.worktreeDir, exec);
 }
 
 async function requestStagePublicationRepair(
@@ -19635,13 +19639,14 @@ async function applyPipelinePatch(
             return { error: "the publication is still settling", status: 409 };
           }
           recordSettledPublicationFailure(pipeline, attempt, ports);
+          const refusal = await publicationRefusalHandoff(pipeline, attempt, repair.detail);
           if (pipeline.delivery) delete pipeline.delivery.operation;
           pipeline.publishedCommit = null;
           setCursorState(pipeline, stage.id, "pending");
-          pipeline.cursor!.input = [attempt.input,
+          pipeline.cursor!.input = publicationRepairInput(attempt.input, [
             "The previous attempt passed and its committed work is preserved at the accepted head. Its producer could not complete publication repair.",
             "Repair the following publication refusal using this stage's current instructions, then report the result:",
-            repair.detail].filter(Boolean).join("\n\n");
+            publicationRefusalText(refusal)]);
           recordHandLaunch(pipeline, actor, ports.now());
           await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
           pipeline.state = "running";
