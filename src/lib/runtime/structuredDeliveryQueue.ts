@@ -11,6 +11,7 @@ import type { SeatRecipientVerdict } from "@/lib/orchestrator/seatChannel";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { NativeQueueProtocolRefusal } from "./nativeCodexQueue";
 import { RetryBackoff } from "./retryBackoff";
+import { isRuntimeHostTransportFailure } from "./client";
 import { REGISTRY_WRITER_BUSY } from "@/lib/agent/registry";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
 import { parseRuntimeCommand, parseRuntimeIdleKillFence, parseRuntimeKillTargets, parseRuntimeProviderRecoveryRef, parseRuntimeSendSettings } from "./commands";
@@ -929,6 +930,14 @@ export class StructuredDeliveryQueue {
    * over. Keep that first-dispatch evidence only in this executor and claim;
    * eviction or restart returns to the conservative recovery path. */
   private readonly firstDispatches = new Map<string, FirstDispatchEvidence>();
+  /** Operations whose `delivering` write this executor sent and got no answer
+      to (incident 2026-12-22). Nothing was handed to the engine, because the
+      hand-over follows that answer. A row that carries this executor's stamp
+      and is named here is continued from the fence it already holds. It is
+      never put back to `queued`: an unanswered write back could land after the
+      hand-over and send the message twice. Memory only, so a restart keeps the
+      ordinary rule for a fence nobody can answer for. */
+  private readonly unansweredFences = new Set<string>();
   private readonly successfulKillBoundaries = new Map<string, SuccessfulKillBoundary>();
   /** Reconfigures listed with a deferred kill retain that decision until their
    * own receipt settles; a later drain must not recover the stopped host. */
@@ -1179,6 +1188,8 @@ export class StructuredDeliveryQueue {
       for (const id of this.killedReconfigures) if (!pendingIds.has(id)) this.killedReconfigures.delete(id);
       for (const id of this.refusedSteerTurns.keys()) if (!pendingIds.has(id)) this.refusedSteerTurns.delete(id);
       for (const id of this.interruptIssuedAt.keys()) if (!pendingIds.has(id)) this.interruptIssuedAt.delete(id);
+      /* A lane still running may have fenced its message after this listing. */
+      for (const id of this.unansweredFences) if (!pendingIds.has(id) && this.lanes.size === 0) this.unansweredFences.delete(id);
       this.releaseSettledLanes(pendingIds, precedingLanes);
       this.lastListed = pendingIds;
       this.lastListedStartedAt = listingStartedAt;
@@ -2383,7 +2394,7 @@ export class StructuredDeliveryQueue {
           continue;
         }
       }
-      if (durable?.status === "delivering") {
+      if (durable?.status === "delivering" && !this.holdsUnansweredFence(effect.operationId, durable)) {
         if (await this.checking(lane, effect, "reading who holds the delivering fence",
           () => this.deliveringOwnerDisposition(effect.conversationId, durable.reason)) !== "abandoned") {
           /* Another executor, or an earlier step of this one, is handing it over. */
@@ -2491,7 +2502,7 @@ export class StructuredDeliveryQueue {
          write in — active, attention, idle — is a state injection can be
          executed in, because it does not contend for the turn. */
       if (effect.kind === "inject") {
-        if (!await this.executeInjection(effect, host, health, lane)) return true;
+        if (!await this.executeInjection(effect, host, health, lane, false, undefined, this.holdsUnansweredFence(effect.operationId, durable))) return true;
         continue;
       }
       if (effect.kind === "send" && effect.policy === "context-or-queue" && heldForUpdate()) {
@@ -2517,7 +2528,7 @@ export class StructuredDeliveryQueue {
           if (heldForUpdate() || this.port.handoffHeld?.()) throw new StructuredDispatchDeferredError("automatic-update-handoff");
           if (effect.roleMemoryRevision && roleMemoryRevisionToken() !== effect.roleMemoryRevision)
             throw new StructuredSendRefusedError(ROLE_MEMORY_CHANGED_MESSAGE);
-        })) return true;
+        }, this.holdsUnansweredFence(effect.operationId, durable))) return true;
         continue;
       }
       const steerOrQueue = effect.policy === "steer-or-queue";
@@ -2705,9 +2716,10 @@ export class StructuredDeliveryQueue {
           return true;
         }
       }
-      if (!await this.checking(lane, effect, "writing the delivering fence to the journal", () => this.transitionUnlessSettled(
+      if (!this.holdsUnansweredFence(effect.operationId, durable)
+        && !await this.checking(lane, effect, "writing the delivering fence to the journal", () => this.writeDeliveringFence(
         effect.operationId,
-        "delivering",
+        firstDispatch,
         {
           ...(attemptTurnFenceOnly ? {} : { turnId: deliveryFence }),
           reason: deliveringOwnershipReason(this.executorId, claim),
@@ -2721,9 +2733,15 @@ export class StructuredDeliveryQueue {
            taken as a replay and send the message again. */
         { fromStatuses: ["pending", "queued"] },
       ))) {
+        if (this.unansweredFences.has(effect.operationId)) {
+          this.noteWait(effect, "evidence-unreadable", { wake: "retry", detail: "the journal did not answer the delivering write" });
+          this.retrySoon();
+          return true;
+        }
         coalescingBacklog.delete(effect.operationId);
         continue;
       }
+      this.unansweredFences.delete(effect.operationId);
       this.noteWait(effect, shouldInterrupt ? "interrupting" : "dispatching", { lane, attempted: true, wake: "event" });
       if (effect.onlyIfIdle) {
         const claimed = await this.readStatus(effect.operationId);
@@ -3540,7 +3558,8 @@ export class StructuredDeliveryQueue {
    *   this operation's dedup marker before writing, and `uncertain` is a
    *   terminal the journal refuses to transition out of.
    */
-  private async executeInjection(effect: InjectEffect, host: EngineHost, health: HostControlFacts, lane?: DeliveryLane, wakeIfIdle = false, beforeWrite?: () => void): Promise<boolean> {
+  private async executeInjection(effect: InjectEffect, host: EngineHost, health: HostControlFacts, lane?: DeliveryLane, wakeIfIdle = false, beforeWrite?: () => void,
+    holdsFence = false): Promise<boolean> {
     /* Its acknowledgement already came back and its evidence is still being
        read. Re-issuing here would be a second insertion, which the engine does
        not deduplicate. */
@@ -3607,7 +3626,7 @@ export class StructuredDeliveryQueue {
     if (lane?.released || this.retirementExecutor.retired) { releaseAttempt(); return false; }
     let deliveryClaimed: boolean;
     try {
-      deliveryClaimed = await transitionAttempt("delivering", {
+      deliveryClaimed = holdsFence || await this.writeDeliveringFence(effect.operationId, undefined, {
         turnId: health.turnId,
         reason: deliveringOwnershipReason(wakeIfIdle ? `context:${this.executorId}` : this.executorId, { readable: true, value: binding.writerClaim }),
       },
@@ -3619,12 +3638,15 @@ export class StructuredDeliveryQueue {
       /* Journal refusal can arrive after the acknowledgement budget. Drop this
          operation's in-memory attempt on every exit so a later pass can retry
          its queued row and the request waiter cannot remain parked forever. */
+      releaseAttempt();
       throw error;
     }
     if (!deliveryClaimed) {
       releaseAttempt();
+      if (this.unansweredFences.has(effect.operationId)) this.retrySoon();
       return true;
     }
+    this.unansweredFences.delete(effect.operationId);
     if (lane?.released) { releaseAttempt(); return false; }
     if (this.retirementExecutor.retired) {
       /* Replaced while the fence was being written. Nothing was handed over,
@@ -3757,6 +3779,30 @@ export class StructuredDeliveryQueue {
         ? INJECTION_INTO_RUNNING_TURN
         : INJECTION_INTO_HISTORY,
     }, wakeIfIdle ? { confirmedDelivery: true } : undefined);
+  }
+
+  /** Whether this row is a fence of this executor whose write went unanswered. */
+  private holdsUnansweredFence(operationId: string, durable: StructuredOperationStatus | null | undefined): boolean {
+    return durable?.status === "delivering" && this.unansweredFences.has(operationId)
+      && deliveringOwnership(durable.reason)?.executorId === this.executorId;
+  }
+
+  /** Writes the fence that precedes a hand-over. False when the operation has
+      settled, and when the journal did not answer: whether the fence committed
+      is then unknown, so nothing is handed over in this pass, and
+      {@link unansweredFences} lets the next one continue. A refusal the journal
+      did answer still throws. */
+  private async writeDeliveringFence(operationId: string, firstDispatch: FirstDispatchEvidence | undefined,
+    details: RuntimeTransitionDetails, options: RuntimeTransitionOptions): Promise<boolean> {
+    try {
+      return await this.transitionUnlessSettled(operationId, "delivering", details, options);
+    } catch (error) {
+      if (!isRuntimeHostTransportFailure(error)) throw error;
+      this.unansweredFences.add(operationId);
+      // The message is still to be sent for the first time.
+      if (firstDispatch) this.firstDispatches.set(operationId, firstDispatch);
+      return false;
+    }
   }
 
   /**
