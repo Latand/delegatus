@@ -295,7 +295,7 @@ async function reading(page: Page, phone: boolean) {
     return {
       faint, small, cutWords, placed,
       figureWidths: widths(laidOut.filter((figure) => !figure.closest("li, blockquote"))),
-      textWidths: widths([...document.querySelectorAll(".tl-prose > p")].filter((text) => text.checkVisibility({ contentVisibilityAuto: true }))),
+      textWidths: widths([...document.querySelectorAll("[data-tts-body]")].filter((text) => text.checkVisibility({ contentVisibilityAuto: true }))),
       squeezed: squeezedHeads(),
       caption: document.querySelector("[data-proto-caption]")?.textContent?.trim() ?? "",
       pageScrollsSideways: document.documentElement.scrollWidth > innerWidth,
