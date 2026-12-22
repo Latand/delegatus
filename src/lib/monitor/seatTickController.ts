@@ -2791,6 +2791,15 @@ async function check(
   const openedRun = !!openingRow.refusals;
   const openedStanding = !!(opened.outstandingWake || opened.retiredWakes?.length || openedRun);
   const openedRetired = new Set(opened.retiredWakes.map(entry => entry.wake.clientMessageId));
+  /* Asked last on every path that ends the check, a hold included: the seat may
+     stay busy or limited for days, and no wake is waiting behind the reads. */
+  const askRetired = async () => {
+    if (!openedRetired.size) return null;
+    const asked = readState(canonical);
+    return await seatTickBoundedSource("retired-wakes", () => reconcileRetiredWakes({ project: canonical, keys: openedRetired, state: asked,
+      sources, appendRecord, writeState, unresolved, at: new Date(opening).toISOString(), now: opening,
+      wakeIntervalMs: openingInterval }), null, RETIRED_WAKES_MS) ?? readState(canonical);
+  };
   let settled = await reconcileOutstandingWake({
     project: canonical,
     state: opened,
@@ -2891,6 +2900,7 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at, project: canonical,
       seatEpoch: active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
+    await askRetired();
     appendRecord(record); return record;
   }
   if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
@@ -2928,6 +2938,7 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: 0, delivery: null, detail: failedDeliveryRecovery };
+    await askRetired();
     appendRecord(record); return record;
   }
 
@@ -2964,6 +2975,7 @@ async function check(
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: fresh.eventsThrough ?? 0, delivery: null,
       detail: [responseDetail ?? "Delivered wake remains unanswered. Ordinary agenda sends remain fenced.", authDetail, autoRotateDetail].filter(Boolean).join("; ") };
+    await askRetired();
     appendRecord(record); return record;
   }
   let proposalIssues: readonly ProposalIssue[] = [];
@@ -3261,13 +3273,7 @@ async function check(
   }
 
   await seatTickMutation("writeState", () => writeState(input.project, state));
-  if (openedRetired.size) {
-    state = readState(input.project);
-    const asked = state;
-    state = await seatTickBoundedSource("retired-wakes", () => reconcileRetiredWakes({ project: canonical, keys: openedRetired, state: asked,
-      sources, appendRecord, writeState, unresolved, at: new Date(opening).toISOString(), now: opening,
-      wakeIntervalMs: openingInterval }), null, RETIRED_WAKES_MS) ?? readState(input.project);
-  }
+  state = await askRetired() ?? state;
   const alarm = seatTickDeliveryAlarm(state, input.now);
   const blockerCard = standingWakeCard(state,
     seatTickActiveRefusalRun(state, input.seat ? refusalBasis(input.seat.seatEpoch, state, input.settings.updatedAt) : null),
