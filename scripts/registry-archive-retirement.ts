@@ -20,6 +20,9 @@ export function registryArchiveRetirement(args: string[]) {
   if (identity === null) throw new Error("registry SQLite file is unavailable");
   const db = new Database(filename,approve || revoke ? { readwrite: true,create: false } : { readonly: true });
   try {
+    // The serving writers share this file. Approval stages its list in many
+    // short transactions, and each must wait for its turn at the writer lock.
+    db.run("PRAGMA busy_timeout = 5000");
     if (databaseFileIdentity(filename) !== identity) throw new Error("registry changed files; request a fresh dry run");
     const report = approve || revoke
       ? publishRetirement(db,approve,Date.now(),undefined,identity)

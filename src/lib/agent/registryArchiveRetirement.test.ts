@@ -75,6 +75,105 @@ test("dry run is read-only, counts logical cold rows once, and requires a valid 
   }
 });
 
+/** Rewrites an immutable version in place, as only a damaged or restored file could. */
+function rewriteArchive(db: Database, sql: string) {
+  db.transaction(() => {
+    const guard = db.query<{ sql: string },[]>("SELECT sql FROM sqlite_master WHERE name='registry_archive_immutable_update'").get()!.sql;
+    db.run("DROP TRIGGER registry_archive_immutable_update");
+    db.run(sql);
+    db.run(guard);
+  })();
+}
+
+test("reports that differ only in live measurements share an approval digest", () => {
+  const { filename,db,store } = fixture(8);
+  approveFixture(filename);
+  const report = (now = RETIREMENT_NOW) => archiveRetirementReport(db,databaseFileIdentity(filename),now);
+  const before = report();
+  db.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.error',?) WHERE collection='receipts' AND row_key='retention-launch-0'",["live edit ".repeat(4096)]);
+  db.run(`INSERT INTO registry_rows(collection,row_key,value_json,row_order)
+    VALUES ('heldDeliveries','live-delivery','{"state":"delivered","deliveredAt":"2026-10-01T00:00:00Z"}',0),
+      ('deliveryOperationOwners','live-owner','{"terminalState":"delivered","settledAt":"2026-10-01T00:00:00Z","evidenceText":"live"}',0)`);
+  store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW);
+  db.run("INSERT INTO registry_archive_retirement_totals VALUES ('receipts',1,2)");
+  const after = report(RETIREMENT_NOW+1000);
+  for (const live of ["collections","observed","retired","B1","B2","pages"] as const) {
+    expect(after[live],live).not.toEqual(before[live]);
+  }
+  expect(after.digest).toBe(before.digest);
+});
+
+test("every term an approval authorises changes its digest", () => {
+  const { filename,db } = fixture(8);
+  db.run(`INSERT INTO registry_archive VALUES (801,'receipts','former','"one"',1)`);
+  const identity = databaseFileIdentity(filename);
+  const report = (file = identity, batchSize = 250) => archiveRetirementReport(db,file,RETIREMENT_NOW,batchSize);
+  const refuses = (reviewed: string) => {
+    expect(() => publishRetirement(db,reviewed,RETIREMENT_NOW)).toThrow("report digest changed");
+  };
+  const first = report();
+  expect(report("another-file").digest).not.toBe(first.digest);
+  expect(report(identity,249).digest).not.toBe(first.digest);
+  expect(() => publishRetirement(db,first.digest,RETIREMENT_NOW,249)).toThrow("report digest changed");
+
+  // Same ID, size and every count: only the record's content differs.
+  rewriteArchive(db,`UPDATE registry_archive SET value_json='"two"' WHERE id=801`);
+  const edited = report();
+  expect(edited.ranges).toEqual(first.ranges);
+  expect(edited.collections).toEqual(first.collections);
+  expect(edited.digest).not.toBe(first.digest);
+  refuses(first.digest);
+
+  db.run(`INSERT INTO registry_archive VALUES (802,'receipts','former','"one"',1)`);
+  const wider = report();
+  expect(wider.ranges).not.toEqual(edited.ranges);
+  expect(wider.digest).not.toBe(edited.digest);
+  refuses(edited.digest);
+  expect(retirementApproval(db)).toBeNull();
+
+  publishRetirement(db,null,RETIREMENT_NOW);
+  const succeeded = report();
+  expect(succeeded.catchUpDigest).toBe(wider.catchUpDigest);
+  expect(succeeded.predecessor).not.toBe(wider.predecessor);
+  expect(succeeded.digest).not.toBe(wider.digest);
+  refuses(wider.digest);
+  expect(retirementApproval(db)).toBeNull();
+  publishRetirement(db,succeeded.digest,RETIREMENT_NOW);
+  expect(retirementApproval(db)?.digest).toBe(succeeded.digest);
+});
+
+for (const cause of ["mapping","high-water mark"] as const) {
+  test(`a record made ineligible by a ${cause} between report and approval is not retired`, async () => {
+    const { filename,db } = fixture(8);
+    const maximum = (order: number) => db.run("UPDATE registry_rows SET row_order=? WHERE collection='receipts' AND row_key='retention-launch-0'",[order]);
+    maximum(901);
+    db.run("INSERT INTO registry_archive VALUES (801,'receipts','listed','{}',1),(802,'receipts','protected','{}',900)");
+    const protect = () => cause === "mapping" ? db.run("INSERT INTO registry_cold VALUES ('receipts','protected',802)") : maximum(10);
+    const release = () => cause === "mapping" ? db.run("DELETE FROM registry_cold WHERE archive_id=802") : maximum(901);
+    const report = () => archiveRetirementReport(db,databaseFileIdentity(filename),RETIREMENT_NOW);
+    const survivors = () => db.query("SELECT id FROM registry_archive WHERE id>=801 ORDER BY id").all();
+
+    // Before the command regenerates its report: refused, nothing recorded.
+    const reviewed = report().digest;
+    protect();
+    expect(() => publishRetirement(db,reviewed,RETIREMENT_NOW)).toThrow("report digest changed");
+    expect(retirementApproval(db)).toBeNull();
+    expect(fs.existsSync(retirementApprovalFile(filename))).toBe(false);
+    expect(db.query("SELECT COUNT(*) AS n FROM registry_archive_members").get()).toEqual({ n:0 });
+
+    // After its check and before the decision commits: listed, never retired.
+    release();
+    const commit = prepareRetirementDecision(db,report().digest,RETIREMENT_NOW);
+    protect();
+    commit();
+    expect(db.query("SELECT id FROM registry_archive_members WHERE id>=801 ORDER BY id").all()).toEqual([{id:801},{id:802}]);
+    expect(await child(filename,"observe")).toEqual([0,"",""]);
+    release(); // Eligible again: this approval must not reach it any more.
+    expect(await child(filename,"resume")).toEqual([0,"",""]);
+    expect(survivors()).toEqual([{id:802}]);
+  },30_000);
+}
+
 test("grace, immutable mapped versions, high-water marks and atomic rollback are enforced", () => {
   const { filename,db,store } = fixture(); approveFixture(filename);
   const before = preservation(db), expected = eligible(db);

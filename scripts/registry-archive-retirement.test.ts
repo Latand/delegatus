@@ -162,6 +162,43 @@ test("approval binds the target file and exact catch-up set and excludes later v
   expect((await run(root,["--approve",changed.digest])).code).toBe(1);
 });
 
+test("approval succeeds while another process keeps writing to the registry", async () => {
+  const { root,filename } = fixture();
+  const dry = await run(root,["--dry-run"]);
+  expect(dry.code,dry.error).toBe(0);
+  const reviewed = JSON.parse(dry.out);
+  const writer = new Database(filename);
+  try {
+    writer.run("PRAGMA busy_timeout = 5000");
+    let writes = 0;
+    const write = () => {
+      writer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.error',?) WHERE collection='receipts' AND row_key='retention-launch-0'",["live".repeat(++writes)]);
+    };
+    write();
+    // Held across the command's report and its first staging transaction.
+    writer.run("BEGIN IMMEDIATE");
+    write();
+    const command = run(root,["--approve",reviewed.digest]);
+    let settled = false;
+    const finished = command.finally(() => { settled = true; });
+    for (let wait=0;wait<100 && !settled;wait++) await Bun.sleep(20);
+    expect(settled).toBe(false);
+    writer.run("COMMIT");
+    while (!settled) {
+      writer.transaction(write).immediate();
+      await Bun.sleep(5);
+    }
+    const accepted = await finished;
+    expect(accepted.code,accepted.error).toBe(0);
+    const approved = JSON.parse(accepted.out);
+    expect(approved.collections).not.toEqual(reviewed.collections);
+    expect(approved).toMatchObject({ approved: true,digest: reviewed.digest,catchUpDigest: reviewed.catchUpDigest });
+    expect(active(filename)?.digest).toBe(reviewed.digest);
+    expect(writer.query("SELECT COUNT(*) AS n FROM registry_archive_members").get())
+      .toEqual({ n: reviewed.collections.reduce((sum: number,row: { eligibleRows: number }) => sum+row.eligibleRows,0) });
+  } finally { writer.close(); }
+},30_000);
+
 test("invalid arguments and missing databases fail without creating an approval", async () => {
   const { root,filename } = fixture();
   for (const args of [[],["--apply"],["--dry-run","--approve","x"],["--approve"]]) {

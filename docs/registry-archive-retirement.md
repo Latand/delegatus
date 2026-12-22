@@ -27,8 +27,16 @@ This command opens the registry read-only and prints JSON containing:
   rule) and `B2` (evidence text on delivered owners settled over seven days ago);
 - database `pages` (`pageSize`, `allocated`, `free`), a backup-method explanation,
   `scope: "listed-versions"`, inclusive ID `ranges`, the SHA-256 `catchUpDigest`
-  of eligible fingerprints in ID order, the decision `predecessor`, the report
-  `digest` bound to the target database file, and `approved: false`.
+  of eligible fingerprints in ID order, the decision `predecessor`, the approval
+  `digest`, and `approved: false`.
+
+The `digest` binds exactly what an approval authorises: the target database
+file, `category`, `scope`, `ranges`, `catchUpDigest`, `predecessor`, `batchSize`
+and `graceMs`. Everything else in the report is a live measurement or an
+explanation. A serving registry changes `collections`, `observed`, `retired`,
+`B1`, `B2` and `pages` between two readings, and those changes keep the digest.
+A new, changed or no longer eligible version changes it, as does any later
+decision.
 
 Sum `eligibleRows` and `eligibleBytes` across the collections for category A's
 reclaimable versions and payload bytes. `supersededRows` and `supersededBytes`
@@ -54,7 +62,10 @@ decision approving the reported category A catch-up set, the seat runs:
 bun scripts/registry-archive-retirement.ts --approve <report-sha256>
 ```
 
-The CLI regenerates the report and checks its digest. Each fingerprint covers
+The CLI regenerates the report and checks its digest. It works while the Viewer
+writes to the registry: each transaction waits up to five seconds for the
+writer lock. A longer wait fails the command without an approval. A version that
+becomes ineligible after the check drops out at observation or deletion. Each fingerprint covers
 ID, collection, key, order and payload bytes. Staging writes up to 250 members
 at a time under a new generation. The final transaction checks the reviewed
 predecessor and file identity, replaces the SQLite decision and durably writes

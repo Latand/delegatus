@@ -62,8 +62,22 @@ function member(row: Version): Member {
   return { id, fingerprint: hash.digest("hex"), bytes: row.payload.length };
 }
 
-function reportDigest(identity: string | null, report: object) {
-  return crypto.createHash("sha256").update(JSON.stringify([identity,report])).digest("hex");
+function sha256Json(value: unknown) {
+  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/** Exactly what an approval authorises. Live measurements stay in the printed
+ * report: a serving registry changes them between any two readings, so binding
+ * one would refuse every approval. */
+type ApprovalTerms = {
+  databaseIdentity: string | null; category: string; scope: string; ranges: IdRange[];
+  /** Digest of every eligible record's fingerprint, in ID order. */
+  catchUpDigest: string;
+  predecessor: string | null; batchSize: number; graceMs: number;
+};
+
+function approvalDigest({ databaseIdentity,category,scope,ranges,catchUpDigest,predecessor,batchSize,graceMs }: ApprovalTerms) {
+  return sha256Json({ databaseIdentity,category,scope,ranges,catchUpDigest,predecessor,batchSize,graceMs });
 }
 
 export const retirementApprovalFile = (filename: string) => path.join(path.dirname(filename), "registry-archive-retirement.json");
@@ -87,7 +101,7 @@ function decision(db: Database) {
 }
 
 function predecessor(db: Database) {
-  return reportDigest(null,[decision(db),markerText(db.filename)]);
+  return sha256Json([decision(db),markerText(db.filename)]);
 }
 
 /** Only a matching pair is usable. A crash between rename and commit or a
@@ -311,7 +325,7 @@ export function archiveRetirementReport(db: Database, databaseIdentity: string |
       collections, observed, retired: totals, B1, B2, catchUpDigest: catchUp.digest("hex"),
       pages: { pageSize: pragma("page_size"), allocated: pragma("page_count"), free: pragma("freelist_count") },
       backup: "Hourly backup is a full VACUUM INTO; no incremental backup is implemented. Payload bytes are not backup write bytes." };
-    return { ...report, digest: reportDigest(databaseIdentity,report) };
+    return { ...report, digest: approvalDigest({ databaseIdentity,...report }) };
   })();
 }
 
