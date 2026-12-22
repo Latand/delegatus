@@ -30,6 +30,8 @@ import { planAgentCpu, workloadForMemberships } from "./cpuPlacement";
 import { requestAttemptTempSweep } from "@/lib/tempSweep";
 import { attemptTempConfigParent } from "./attemptTempPaths";
 import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
+import { resolveSignalTooling } from "./agentSignalSandbox";
+import { releaseStageCheckouts } from "@/lib/checkouts/stageCheckouts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -260,14 +262,17 @@ export function materializeStructuredHostAccess(
         store.register({ ...owner, directory: scratchDirectory, createdAt }, { ...owner, directory: configDirectory, createdAt });
       } finally { store.close(); }
     }
+    const releaseCheckouts = () => releaseStageCheckouts(scratchDirectory,
+      () => path.join(path.dirname(resolveSignalTooling().gate), "stage-checkout.ts"));
     const cleanup = owner ? () => {
+      releaseCheckouts();
       try {
         const store = new AttemptTempStore();
         try { for (const directory of [scratchDirectory, configDirectory!]) store.release(directory); }
         finally { store.close(); }
         if (owner.pipelineId) requestAttemptTempSweep();
       } catch { console.error("[attempt temp] release checkpoint deferred to settlement tick"); }
-    } : () => fs.rmSync(scratchDirectory, { recursive: true, force: true });
+    } : () => { releaseCheckouts(); fs.rmSync(scratchDirectory, { recursive: true, force: true }); };
     if (configDirectory) baseEnv.LLV_AGENT_SANDBOX_ROOT = configDirectory;
     if (!restricted) {
       return {

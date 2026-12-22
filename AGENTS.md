@@ -32,6 +32,8 @@ work identically for live and deleted checkouts:
    repo is the path prefix before the first `worktrees`/`.worktrees` segment;
    specialized `.claude`/`.codex` containers are left to #2/#4. The
    first container wins, so a worktree-of-a-worktree groups under the outermost repo.
+   `worktreeFromSharedCheckout` follows it: the checkouts `scripts/stage-checkout.ts`
+   lends, at `<repo>/.git/delegatus-checkouts/<name>`.
 4. `worktreeFromCodexPath` — Codex worktrees at `~/.codex/worktrees/<hash>/<Repo>`
 
 Only then the **disk-dependent** resolvers, as fallbacks:
@@ -263,9 +265,14 @@ If a check modifies installed files, use
 `UV_LINK_MODE=copy` for that environment only. A restricted stage that needs
 to install can select a writable cache under the check directory.
 
-Reuse one scratch copy of large state across probes. Use a Git worktree for
-repository probes, or hardlink files that each probe only reads. Delete each
-probe directory as soon as its run and subprocesses finish.
+Never copy the repository into scratch. `bun scripts/stage-checkout.ts <commit>`
+prints a clean checkout shared by every stage on the machine, for reading and
+running only; `--edit <commit>` prints a private one, removed when the stage ends.
+Start a dg-run job with `bun scripts/stage-checkout.ts --job [<commit>] -- dg-run
+[options] -- <command>`: it freezes the working tree (or the commit) as hard links
+to the shared checkout and removes that source when the job ends. No `-C`.
+Reuse one scratch copy of large state across probes, or hardlink files that each
+probe only reads. Delete each probe directory as soon as its run finishes.
 
 ## This repository is public — publication surfaces carry no identities
 
