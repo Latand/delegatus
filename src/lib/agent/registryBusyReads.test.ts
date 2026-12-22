@@ -17,7 +17,10 @@ fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true, mode: 0o700 });
 
 const { AgentRegistry, setAgentRegistryForTests } = await import("./registry");
 const { buildRegistryPerformanceDataset, REGISTRY_BUSY_SHAPE } = await import("./registryPerformanceDataset");
+const { SqliteAgentRegistryStore } = await import("./sqliteRegistryStore");
+const { normalizeRegistry } = await import("./registry");
 const { beginLegacySpawnFixture } = await import("./registryTestFixtures");
+const { readAttribution } = await import("@/lib/readAttribution");
 const { captureProcessIdentity } = await import("@/lib/processIdentity");
 const { stopPipelineStageAgent } = await import("@/lib/pipelines/engine");
 const { tickPipelinesController } = await import("@/lib/pipelines/controllerPass");
@@ -64,6 +67,64 @@ test("the dataset has the retained rows the readings found", () => {
   const file = registry.readOnlySnapshot();
   expect(Object.keys(file.deliveryOperationOwners).length).toBeGreaterThanOrEqual(78_000);
   expect(Object.keys(file.conversations).length).toBeGreaterThanOrEqual(28_000);
+});
+
+/** Rows of the delivery owners any statement returned since the last clear,
+    keys alone included: a walk of the keys holds the loop like one of the rows. */
+const ownerRowsRead = () => readAttribution.snapshot(Number.MAX_SAFE_INTEGER).top
+  .filter(read => read.reader.startsWith("registry.deliveryOperationOwners.")).reduce((sum, read) => sum + read.calls, 0);
+
+test("a delivery write is followed by a view refresh that reads the owners it changed", () => {
+  const peer = new SqliteAgentRegistryStore(path.join(directory, "registry", "agent-registry.sqlite"), {
+    initialSnapshot: () => { throw new Error("dataset is already imported"); }, normalize: normalizeRegistry,
+  });
+  try {
+    const before = registry.readOnlySnapshot();
+    const template = Object.values(before.heldDeliveries).find(delivery => delivery.state === "held")!;
+    const operationId = template.command.operationId;
+    const total = Object.keys(before.deliveryOperationOwners).length;
+    // `change` answers how many registry rows it changed.
+    const refresh = (change: () => number) => {
+      const changed = change();
+      clearCounts();
+      readAttribution.clear();
+      const view = registry.readOnlySnapshot();
+      const rows = ownerRowsRead();
+      console.info("view refresh owner reads", JSON.stringify({ changed, rows, payloads: reads.get("deliveryOperationOwners") ?? 0 }));
+      expect(rows).toBeLessThanOrEqual(4 * changed);
+      expect(reads.get("deliveryOperationOwners") ?? 0).toBeLessThanOrEqual(changed);
+      return view;
+    };
+    // One owner settles, as every delivery does.
+    const settled = refresh(() => {
+      peer.mutate(file => { file.deliveryOperationOwners[operationId]!.terminalReason = "settled by the fixture"; }, false);
+      return 1;
+    });
+    expect(settled.deliveryOperationOwners[operationId]!.terminalReason).toBe("settled by the fixture");
+    expect(Object.keys(settled.deliveryOperationOwners)).toHaveLength(total);
+    // One send is accepted: a new delivery and its new owner.
+    const accepted = refresh(() => {
+      peer.mutate(file => {
+        const command = { ...template.command, operationId: "busy-operation" };
+        file.heldDeliveries["busy-delivery"] = { ...template, id: "busy-delivery", command };
+        file.deliveryOperationOwners["busy-operation"] = {
+          ...before.deliveryOperationOwners[operationId]!, deliveryId: "busy-delivery", command,
+        };
+      }, false);
+      return 2;
+    });
+    const keys = Object.keys(accepted.deliveryOperationOwners);
+    expect(keys).toHaveLength(total + 1);
+    expect(keys.at(-1)).toBe("busy-operation");
+    expect(accepted.deliveryOperationOwners["busy-operation"]!.deliveryId).toBe("busy-delivery");
+    // The hygiene pass archives a page of rows.
+    const archived = refresh(() => {
+      const moved = peer.archiveInactive(8);
+      expect(moved).toBeGreaterThan(0);
+      return moved;
+    });
+    expect(Object.keys(archived.deliveryOperationOwners)).toHaveLength(total + 1);
+  } finally { peer.close(); }
 });
 
 /** A structured launch whose spawner let go of it before a host started. */
