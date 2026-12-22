@@ -253,7 +253,7 @@ for (const surface of ["phone", "desktop"] as const) {
     /* Inside the box that overlays the scroller, pinned to its bottom right:
        nothing after the scroller in flow, so its viewport is as tall as before. */
     expect(scroller.parentElement!.contains(strip)).toBe(true);
-    expect(strip!.className.split(/\s+/)).toEqual(expect.arrayContaining(["absolute", "bottom-1", "right-2"]));
+    expect(strip!.className.split(/\s+/)).toEqual(expect.arrayContaining(["absolute", "bottom-0", "right-2"]));
     expect(scroller.nextElementSibling?.matches("[data-feed-jump-strip]") ?? false).toBe(false);
     /* The edge under it fades out, as tall as its 44 px target. */
     expect(scroller.hasAttribute("data-feed-faded")).toBe(true);

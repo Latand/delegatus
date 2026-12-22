@@ -1,6 +1,8 @@
 "use client";
 
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
+
+import { useIsMobile } from "@/hooks/useIsMobile";
 
 import type { FeedEngine } from "../tools";
 
@@ -21,3 +23,9 @@ export interface TimelineSurface {
 const none = () => undefined;
 export const TimelineContext = createContext<TimelineSurface>({ phone: false, engine: "claude", cwd: null, toggle: none });
 export const useTimeline = (): TimelineSurface => useContext(TimelineContext);
+
+/** The timeline's own box: its rows take their edges and their targets from it. */
+export function TimelineBox({ className = "", children }: { className?: string; children: ReactNode }) {
+  const phone = useIsMobile();
+  return <div className={`tl ${className}`.trimEnd()} data-phone={phone ? "" : undefined} data-timeline="">{children}</div>;
+}

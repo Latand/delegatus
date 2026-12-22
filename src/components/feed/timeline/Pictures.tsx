@@ -43,7 +43,8 @@ function remember(src: string, proportion: number): void {
 const recall = (src: string) => measured.get(src.length > 512 ? `${src.length}:${src.slice(-128)}` : src);
 /** Until a picture says its own. */
 const USUAL = 4 / 3;
-const TALLEST = { phone: 300, desktop: 320 };
+/* As tall as a phone's screenshot must be to be read in the feed. */
+const TALLEST = { phone: "min(50dvh, 420px)", desktop: "360px" };
 
 function rowsOf(count: number, phone: boolean): number {
   if (count <= 2) return Math.max(1, count);
@@ -124,8 +125,9 @@ export function PictureRows({ pictures, quietOutsideRoots = false }: { pictures:
       {Array.from({ length: Math.ceil(shown.length / per) }, (_, row) => {
         const tiles = shown.slice(row * per, row * per + per);
         const width = tiles.reduce((sum, tile) => sum + (failed[tile.src] ? 0 : tile.proportion), 0);
+        /* Shares under one leave a row part empty, so they are counted in hundredths. */
         return (
-          <div key={row} className="tl-picture-row" style={{ maxWidth: `min(100%, ${Math.round(width * tallest) + (tiles.length - 1) * 4}px)`, ...(tiles.some((tile) => failed[tile.src]) ? { maxWidth: "100%", flexWrap: "wrap" } : {}) }}>
+          <div key={row} className="tl-picture-row" style={{ maxWidth: `min(100%, ${tallest} * ${Number(width.toFixed(4))} + ${(tiles.length - 1) * 4}px)`, ...(tiles.some((tile) => failed[tile.src]) ? { maxWidth: "100%", flexWrap: "wrap" } : {}) }}>
             {tiles.map(({ picture, src, alt, name, proportion }, column) => {
               const at = row * per + column;
               const failure = failed[src];
@@ -141,7 +143,7 @@ export function PictureRows({ pictures, quietOutsideRoots = false }: { pictures:
                 );
               }
               return (
-                <button key={at} type="button" className="tl-tile" data-tile={at + 1} data-tool-row={undefined} style={{ flex: `${proportion} 1 0` }}
+                <button key={at} type="button" className="tl-tile" data-tile={at + 1} data-tool-row={undefined} style={{ flex: `${proportion * 100} 1 0` }}
                   aria-label={name ? t("conversation.picture.openNamed", { n: at + 1, name }) : t("conversation.picture.open", { n: at + 1 })} onClick={() => setOpened(at)}>
                   {/* Neither a data address nor a fenced local file can go through next/image. */}
                   {/* eslint-disable-next-line @next/next/no-img-element */}

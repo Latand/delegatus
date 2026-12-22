@@ -331,7 +331,7 @@ describe("#1846 recurrence: the first turn that died unauthorized", () => {
     rowText: string | null;
     /** A completion note beside a failure would be the old lie returning. */
     completionNotes: number;
-    /** The row is painted in the danger hue rather than muted grey. */
+    /** Its point on the line has the danger hue rather than muted grey. */
     danger: boolean;
     /** Nothing credential-shaped survived redaction onto the screen. */
     leaks: number;
@@ -365,7 +365,10 @@ describe("#1846 recurrence: the first turn that died unauthorized", () => {
               const reading = await page.evaluate(() => {
                 const row = document.querySelector("[data-turn-error]");
                 const rect = row?.getBoundingClientRect();
-                const painted = row ? getComputedStyle(row) : null;
+                const dot = row?.querySelector(".tl-dot");
+                const probe = document.body.appendChild(Object.assign(document.createElement("i"), { className: "text-danger" }));
+                const danger = getComputedStyle(probe).color;
+                probe.remove();
                 const body = document.body.textContent ?? "";
                 return {
                   turnError: row?.getAttribute("data-turn-error") ?? null,
@@ -373,7 +376,7 @@ describe("#1846 recurrence: the first turn that died unauthorized", () => {
                   completionNotes: [...document.querySelectorAll("div")]
                     .filter((node) => node.children.length === 0 && /Task completed|Задачу завершено/.test(node.textContent ?? ""))
                     .length,
-                  danger: painted ? painted.borderTopColor !== painted.backgroundColor : false,
+                  danger: dot ? getComputedStyle(dot).backgroundColor === danger : false,
                   leaks: (body.match(/[A-Za-z0-9]{24,}/g) ?? []).length,
                   box: rect ? { width: Math.round(rect.width), height: Math.round(rect.height) } : null,
                   overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
@@ -396,7 +399,7 @@ describe("#1846 recurrence: the first turn that died unauthorized", () => {
                 expect(reading.box!.width).toBeGreaterThan(200);
                 expect(reading.box!.height).toBeGreaterThan(40);
                 expect(reading.completionNotes).toBe(0);
-                expect(reading.rowText).toContain(lang === "uk" ? "Помилка авторизації" : "Authorization failed");
+                expect(reading.rowText).toContain(lang === "uk" ? "в акаунт треба ввійти знову" : "the account needs a new sign-in");
                 /* The Viewer's own explanation, and never the provider's
                    sentence, which the fixture's record carries verbatim. */
                 expect(reading.rowText).toContain(lang === "uk" ? "вхід цього акаунта більше не дійсний" : "sign-in is no longer valid");
@@ -404,9 +407,10 @@ describe("#1846 recurrence: the first turn that died unauthorized", () => {
                 expect(reading.rowText).not.toContain("refresh token has expired");
                 expect(reading.rowText).not.toContain(SENTINEL);
               } else {
-                /* A turn that really completed keeps the quiet note it had. */
+                /* A turn that really completed says nothing of its own: its
+                   answer's head carries how long it took. */
                 expect(reading.turnError).toBeNull();
-                expect(reading.completionNotes).toBe(1);
+                expect(reading.completionNotes).toBe(0);
               }
             } finally {
               await context.close();
@@ -7408,11 +7412,9 @@ describe("attached pictures on the phone", () => {
     hoverRemoveHit?: boolean;
   }
   interface SentReading {
-    images: { width: number; height: number; right: number }[];
+    images: { width: number; height: number; right: number; fills: number; whole: boolean; inside: boolean; number: string }[];
     /** The bound the operator's picture is drawn to: half the phone's screen up to 420 px, 360 px on the desktop. */
     bound: number;
-    /** The right edge of the operator's bubble, which their pictures line up with. */
-    bubbleRight: number | null;
     lightbox: boolean;
     overflowX: number;
   }
@@ -7579,14 +7581,23 @@ describe("attached pictures on the phone", () => {
           await page.evaluate(() => { const feed = document.querySelector("[data-log-feed-scroller]"); if (feed) feed.scrollTop = feed.scrollHeight; });
           await page.waitForTimeout(200);
           const sent = await page.evaluate(([selector, phone]) => {
-            const bubbles = [...document.querySelectorAll("[data-user-bubble]")];
             return {
-              images: [...document.querySelectorAll(selector)].map((img) => {
+              images: [...document.querySelectorAll<HTMLImageElement>(selector)].map((img) => {
                 const rect = img.getBoundingClientRect();
-                return { width: rect.width, height: rect.height, right: rect.right };
+                const row = img.closest(".tl-picture-row")!;
+                const block = img.closest("[data-user-bubble]")?.getBoundingClientRect();
+                const tiles = [...row.querySelectorAll("img")].map((tile) => tile.getBoundingClientRect());
+                const room = row.parentElement!.clientWidth - parseFloat(getComputedStyle(row.parentElement!).paddingRight);
+                return {
+                  width: rect.width, height: rect.height, right: rect.right,
+                  /* The tallest it can stand beside its neighbours. */
+                  fills: (room - 4 * (tiles.length - 1)) * rect.height / tiles.reduce((sum, tile) => sum + tile.width, 0),
+                  whole: Math.abs(rect.width / rect.height - img.naturalWidth / img.naturalHeight) < 0.01,
+                  inside: Boolean(block && rect.left >= block.left && rect.right <= block.right && rect.top >= block.top && rect.bottom <= block.bottom),
+                  number: img.parentElement!.innerText.trim(),
+                };
               }),
               bound: phone ? Math.min(innerHeight * 0.5, 420) : 360,
-              bubbleRight: bubbles.length ? bubbles.at(-1)!.getBoundingClientRect().right : null,
               overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
             };
           }, [pictures, mobile] as const);
@@ -7655,10 +7666,13 @@ describe("attached pictures on the phone", () => {
       } else {
         if (reading.images.length !== 3) failures.push(`${key}: ${reading.images.length} sent pictures`);
         for (const [index, image] of reading.images.entries()) {
-          /* Each screenshot is taller than the bound, so a readable picture reaches it. */
-          if (image.height < reading.bound - 1) failures.push(`${key}: picture ${index + 1} drawn ${Math.round(image.width)}x${Math.round(image.height)} under its ${Math.round(reading.bound)} px bound`);
-          /* On the operator's side: its right edge is their bubble's. */
-          if (reading.bubbleRight !== null && Math.abs(image.right - reading.bubbleRight) > 1) failures.push(`${key}: picture ${index + 1} ends at ${Math.round(image.right)}, the bubble at ${Math.round(reading.bubbleRight)}`);
+          /* Each screenshot is taller than the bound, so a readable picture
+             reaches it, or its row fills the message's width. */
+          if (image.height < Math.min(reading.bound, image.fills) - 1) failures.push(`${key}: picture ${index + 1} drawn ${Math.round(image.width)}x${Math.round(image.height)}, its row allows ${Math.round(Math.min(reading.bound, image.fills))} px`);
+          if (!image.whole) failures.push(`${key}: picture ${index + 1} is cropped or stretched`);
+          /* In the message it was sent with, counted under it. */
+          if (!image.inside) failures.push(`${key}: picture ${index + 1} leaves its message`);
+          if (image.number !== String(index + 1)) failures.push(`${key}: picture ${index + 1} is numbered «${image.number}»`);
         }
         if (!reading.lightbox) failures.push(`${key}: tapping a picture opens nothing`);
         if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
@@ -8253,10 +8267,12 @@ describe("the timeline feed", () => {
             row.scrollIntoView({ block: "center" });
           }, FEED);
           await page.waitForTimeout(400);
-          const before = (await target.boundingBox())!.y;
+          /* Where the row stands under the finger, after the driver has reached it. */
+          const row = (await target.elementHandle())!;
+          await row.evaluate((node) => node.addEventListener("pointerdown", () => { node.setAttribute("data-pressed-at", String(node.getBoundingClientRect().top)); }, { capture: true, once: true }));
           await target.click();
           await rest(page);
-          const moved = Math.round((await target.boundingBox())!.y - before);
+          const moved = Math.round(await row.evaluate((node) => node.getBoundingClientRect().top - Number(node.getAttribute("data-pressed-at"))));
           if (Math.abs(moved) > 1) faults.push(`${at} ${state}: the pressed row moved ${moved} px`);
           await frame(state);
         };
@@ -8275,6 +8291,19 @@ describe("the timeline feed", () => {
           if (menu.x < 0 || menu.y < 0 || menu.x + menu.width > width || menu.y + menu.height > height) faults.push(`${at}: the step's menu leaves the window`);
           await frame("menu");
           await page.keyboard.press("Escape");
+          /* A folded line passing under the top edge stays folded. */
+          const folded = page.locator("[data-block=folded]");
+          const count = await folded.count();
+          if (!count) faults.push(`${at}: no folded block to scroll past`);
+          else {
+            await folded.first().evaluate((node, selector) => {
+              const scroller = node.closest(selector)!;
+              scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+              scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 8;
+            }, FEED);
+            await page.waitForTimeout(150);
+            if (await folded.count() !== count) faults.push(`${at}: a folded block opened by itself at the top edge`);
+          }
           /* A reader further up is told how much came, and is left in place. */
           await page.evaluate((selector) => {
             const scroller = document.querySelector(selector)!;

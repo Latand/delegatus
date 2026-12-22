@@ -52,6 +52,7 @@ import { DraftAgentPane, setDraftCwd } from "@/components/DraftAgentPane";
 import { setTeamViewForTests } from "@/components/team/teamClient";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { TimelineItem } from "@/components/feed/timeline/Timeline";
+import { TimelineBox } from "@/components/feed/timeline/surface";
 import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
 import { ArtifactPreviewHost } from "@/components/preview/ArtifactPreviewHost";
 import { ImagePane } from "@/components/preview/ImagePane";
@@ -226,11 +227,7 @@ function TerminalFixture({ id }: { id: "auth-terminal" | "clean-terminal" }) {
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
       {/* The mandate the operator sent: the only other row in the window. */}
-      <div data-evidence-transcript className="my-3 flex justify-end">
-        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5">
-          You are the Orchestrator. Drive work through the Viewer MCP tools.
-        </div>
-      </div>
+      <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: "You are the Orchestrator. Drive work through the Viewer MCP tools." }} /></div>
       <TimelineItem item={terminalRow(id === "auth-terminal")} />
     </div>
   );
@@ -373,9 +370,7 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
   };
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
-      <div data-evidence-transcript className="my-3 flex justify-end">
-        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5">{DEAD_SENT}</div>
-      </div>
+      <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: DEAD_SENT }} /></div>
       <ComposerBar
         composer={composer}
         placeholder={t("composer.placeholderSend")}
@@ -447,9 +442,7 @@ function TelegramComposerNoticeFixture() {
   });
   return (
     <div data-evidence-case="telegram-refused-composer" className="min-h-dvh bg-canvas px-4 py-6 text-primary">
-      <div data-evidence-transcript className="my-3 flex justify-end">
-        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5">{DEAD_SENT}</div>
-      </div>
+      <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: DEAD_SENT }} /></div>
       <RuntimeComposerReceipts
         receipts={[
           attempt(2, refusal),
@@ -469,9 +462,7 @@ function DeadQueueFixture({ id }: { id: ConversationWindowCase }) {
   const { t } = useLocale();
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
-      <div data-evidence-transcript className="my-3 flex justify-end">
-        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5">{DEAD_SENT}</div>
-      </div>
+      <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: DEAD_SENT }} /></div>
       <OutboxBubblesView
         entries={[deadEntry(id)]}
         t={t}
@@ -1770,7 +1761,7 @@ function UnconfirmedDeliveryFixture() {
   return (
     <div data-evidence-case="unconfirmed-delivery" data-owed={owed} className="flex h-dvh min-h-0 flex-col bg-canvas text-primary">
       <div ref={scroller} data-log-feed-scroller="" className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div ref={content} className={`mx-auto w-full ${isMobile ? "px-3 py-2" : "max-w-[60rem] px-6 py-4"}`}>
+        <div ref={content} className="tl" data-phone={isMobile ? "" : undefined}>
           {history.map((row, index) => (
             <div key={index} data-feed-key={`history-${index}`} data-feed-kind={row.kind} data-own-message={row.kind === "user" ? "" : undefined}>
               <TimelineItem item={row.kind === "prose"
@@ -1981,9 +1972,7 @@ function Fixture({ id }: { id: ConversationWindowCase }) {
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
       {/* The transcript's own first user record of this launch — the record the
           bubble must never double, and the one it retires against. */}
-      <div data-evidence-transcript className="my-3 flex justify-end">
-        <div className="max-w-[75%] whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5">{ECHO}</div>
-      </div>
+      <div data-evidence-transcript><TimelineItem item={{ kind: "user", ts: null, text: ECHO }} /></div>
       <OutboxBubblesView
         entries={entries}
         t={t}
@@ -2707,7 +2696,7 @@ else if (root && requested === "operator-delivery") {
   const texts = params.get("lang") === "uk"
     ? ["Перевір чергу", "Покажи звіт", "Перевір, будь ласка, чому зникла кнопка зупинки. Додаю скриншот із телефона.", "Перевір збірку"]
     : ["Check the queue", "Show the report", "Please check why the stop button disappeared. I attached a screenshot from my phone.", "Check the build"];
-  createRoot(root).render(<main className="flex min-h-dvh flex-col gap-4 bg-canvas p-4 text-primary">
+  createRoot(root).render(<main className="min-h-dvh bg-canvas text-primary"><TimelineBox>
     {texts.map((text, index) => {
       const id = "item-" + index;
       return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
@@ -2721,7 +2710,7 @@ else if (root && requested === "operator-delivery") {
           },
         }} />;
     })}
-  </main>);
+  </TimelineBox></main>);
 }
 else if (root && requested === "unconfirmed-delivery") {
   installWaitingRead();

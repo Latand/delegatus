@@ -79,6 +79,8 @@ scroll, the outbox, the sender of each message and the reader's place.
 - **Folding while following** leaves the text where it is: the freed height
   stays as a blank under the last row and the next rows fill it. A block whose
   rows the reader is in stays open until the reader leaves it.
+- **Opening while following** keeps the pressed row under the finger: what opens
+  grows below it, and the feed stops following until the reader goes back down.
 - **One call is one line**, open or folded. A block of several folds into
   "3 steps, 1 error", and its failed calls stay under it with their cause. On
   a narrow row the title gives way before the cause does.

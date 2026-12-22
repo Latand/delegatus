@@ -135,10 +135,11 @@ export interface FollowedPlace {
 
 export function followedPlace(scroller: HTMLElement, content: HTMLElement, held: boolean): FollowedPlace | null {
   if (!hasBox(scroller)) return null;
-  const top = scroller.getBoundingClientRect().top;
-  const el = firstRowPastTop(Array.from(content.children) as HTMLElement[], top);
+  const top = scroller.getBoundingClientRect().top, scale = layoutScale(scroller);
+  /* A row with a hair left under the edge has left the screen. */
+  const el = firstRowPastTop(Array.from(content.children) as HTMLElement[], top + scale);
   if (!el || !hasBox(el)) return null;
-  const offset = (el.getBoundingClientRect().top - top) / layoutScale(scroller);
+  const offset = (el.getBoundingClientRect().top - top) / scale;
   return { el, offset, below: contentEnd(scroller, content) - scroller.scrollTop - offset, height: scroller.clientHeight, held };
 }
 

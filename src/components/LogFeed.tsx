@@ -1892,7 +1892,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
     <div className="relative flex min-h-0 flex-1 flex-col bg-canvas">
       {awayFromTail ? (
-        <div data-feed-jump-strip className="pointer-events-none absolute bottom-1 right-2 z-20 flex">
+        <div data-feed-jump-strip className="pointer-events-none absolute bottom-0 right-2 z-20 flex">
           {wayBack}
         </div>
       ) : null}
@@ -1915,6 +1915,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           const opener = (event.target as Element).closest?.("[aria-expanded], summary");
           if (!magnetRef.current || !opener || opener.closest("[data-live-point], [data-step-menu], [data-operator-delivery]")) return;
           pressed.current = true;
+          /* The place as it is now: the field below may have grown since the last row. */
+          if (content.current) followed.current = followedPlace(event.currentTarget, content.current, followed.current?.held ?? false);
           setTimeout(() => { pressed.current = false; }, PRESS_SETTLE_MS);
         }}
         onWheelCapture={(event) => {
@@ -2012,7 +2014,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           }
           if (!magnetRef.current) {
             const row = readerAnchor.current?.row;
-            setReaderIn(row?.dataset.feedKind === "block" && row.getBoundingClientRect().top < el.getBoundingClientRect().top - 1 ? row.dataset.rowKey ?? null : null);
+            const last = rowsRef.current.findLast((candidate) => candidate.kind === "block");
+            const inside = row?.dataset.feedKind === "block" && row.getBoundingClientRect().top < el.getBoundingClientRect().top - 1 ? row.dataset.rowKey ?? null : null;
+            /* Only the block still drawn in full has something to hold open. */
+            setReaderIn((held) => inside !== null && (inside === held || (last?.kind === "block" && last.open && last.key === inside)) ? inside : null);
             /* The blank a fold left goes once the reader scrolled past it. */
             const spacer = tailSpacer.current;
             if (spacer && Number.parseFloat(spacer.style.height) > 0 && content.current

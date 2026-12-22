@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 
 import { Loader2 } from "@/components/icons";
 import type { Picture } from "@/components/feed/items/pictures";
+import { TimelineBox } from "@/components/feed/timeline/surface";
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { useMeAsSender } from "@/components/team/teamClient";
@@ -516,7 +517,7 @@ export function OutboxBubblesView({
          through the transport is not one of them. */
       role="log"
       aria-live="polite"
-    >
+    ><TimelineBox>
       {entries.map((entry) => (
         <ConversationMessageRow
           key={entry.id}
@@ -528,7 +529,7 @@ export function OutboxBubblesView({
           actions={{ onCancel, onRetry, onClear, onEdit, onCheck, onRetryOperation, onDiscard }}
         />
       ))}
-    </div>
+    </TimelineBox></div>
   );
 }
 

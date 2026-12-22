@@ -311,7 +311,7 @@ test("a picture with no words opens as the image count alone, with no stand-in t
   const host = mount("picture-only-draft");
   await settle();
   const row = host.querySelector("[data-draft-opening] [data-message-row]")!;
-  expect(row.querySelector("[data-user-bubble]")!.textContent).toBe("1 image");
+  expect(row.querySelector("[data-user-bubble]")!.textContent).toMatch(/^1 image\d\d:\d\d$/);
 });
 
 test("a handoff carries its source and its parent into the launch, and no field comes back for them", async () => {

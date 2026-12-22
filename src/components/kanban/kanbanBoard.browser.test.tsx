@@ -6875,6 +6875,8 @@ describe("batched turn settlement", () => {
               ? !document.querySelector("[data-mobile2-chat-state]")?.textContent?.includes(working)
               : !document.querySelector('[data-kanban-reader="conversation_search-ver-2"] [data-turn-status="running"]'),
             { width, working: translate(locale, "mobile2.chat.stateWorking") });
+            /* The reader may settle a moment before the header's count does. */
+            if (width === 1440) await page.waitForFunction((before) => document.querySelector<HTMLElement>("[data-bar-working]")?.innerText !== before, initialCount, { timeout: 5_000 }).catch(() => undefined);
             const settledCount = width === 1440 ? await page.locator("[data-bar-working]").innerText() : null;
             if (width === 1440) {
               /* The header counts agents whose turn is running (isWorkingAgent), so settling this

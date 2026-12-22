@@ -13,7 +13,7 @@ import type { FeedEngine } from "../tools";
 import { answerParts } from "./answers";
 import { blockKey, detailKey } from "./Calls";
 import { useOpenedSteps } from "./opened";
-import { TimelineContext } from "./surface";
+import { TimelineBox, TimelineContext } from "./surface";
 import { TimelineRow } from "./TimelineRow";
 
 const NOTHING_OPEN: ReadonlySet<string> = new Set();
@@ -61,12 +61,12 @@ export function Timeline({ entries, live = [], running = false, engine = "claude
   const surface = useMemo(() => ({ phone, engine, cwd, toggle }), [phone, engine, cwd, toggle]);
   return (
     <TimelineContext.Provider value={surface}>
-      <div className="tl" data-phone={phone ? "" : undefined} data-timeline="">
+      <TimelineBox>
         {rows.map((row) => (
           <TimelineRow key={row.key} prefix={prefix} row={row} opened={openedIn(row, opened)} {...parts.get(row.key)} />
         ))}
         {children}
-      </div>
+      </TimelineBox>
     </TimelineContext.Provider>
   );
 }
