@@ -2,6 +2,7 @@ import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
 import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
+import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
@@ -52,20 +53,46 @@ const durable: EvidencePorts = {
   recognitionComplete: key => structuredStartupAxis() === "ready" && !restartCutEvidenceUnresolved(key),
 };
 
+function staleStageHost(host: CutIdentity, lane: Pipeline | null): boolean {
+  if (!lane || !host.stage) return false;
+  if (lane.state === "completed" || lane.state === "closed") return true;
+  const { stageId, attempt } = host.stage;
+  if (!stageId) return false;
+  const latest = latestOperationalStageAttempt(lane, stageId);
+  if (latest && attempt !== null && attempt < latest.n) return true;
+  // A membership can lack a round. Keep ambiguous hosts protected.
+  const bound = lane.runs.find(run => run.stageId === stageId)?.attempts.findLast(candidate =>
+    attempt !== null ? candidate.n === attempt : !!host.conversationId && candidate.conversationId === host.conversationId);
+  return !!bound && (bound !== latest || bound.verdict != null);
+}
+
 function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
   let identities: CutIdentity[] = [];
-  const errors: string[] = [];
+  const errors = new Set<string>();
   try { identities = ports.hosts(); }
-  catch { errors.push("Host cut inventory is unreadable"); }
+  catch { errors.add("Host cut inventory is unreadable"); }
   try {
+    const pipelines = ports.pipelines();
+    const lanes = new Map(pipelines.map(lane => [lane.id, lane]));
+    // Archived lanes are absent from the active list. Resolve only referenced ones.
+    identities = identities.filter(host => {
+      if (!host.stage) return true;
+      const id = host.stage.pipelineId;
+      try {
+        return !staleStageHost(host, lanes.get(id) ?? ports.pipeline(id));
+      } catch {
+        errors.add("Stage cut inventory is unreadable");
+        return true;
+      }
+    });
     const hosts = new Map(identities.filter(item => item.conversationId).map(item => [item.conversationId, item]));
-    for (const lane of ports.pipelines()) {
+    for (const lane of pipelines) {
       if (lane.state !== "running" || !lane.cursor) continue;
-      const run = lane.runs.find(run => run.stageId === lane.cursor!.stageId);
-      const attempt = run?.attempts.findLast(candidate => !candidate.historical);
-      if (!run || !attempt || attempt.paneId || attempt.executionRuntime === "cloud"
-        || !["running", "reviewing"].includes(attempt.state) || attempt.report) continue;
-      const stage = { pipelineId: lane.id, stageId: run.stageId, attempt: attempt.n };
+      const stageId = lane.cursor.stageId;
+      const attempt = latestOperationalStageAttempt(lane, stageId);
+      if (!attempt || attempt.paneId || attempt.executionRuntime === "cloud"
+        || !["running", "reviewing"].includes(attempt.state) || attempt.report || attempt.verdict != null) continue;
+      const stage = { pipelineId: lane.id, stageId, attempt: attempt.n };
       const host = attempt.conversationId ? hosts.get(attempt.conversationId) : undefined;
       if (host && (!host.stage || host.stage.pipelineId === stage.pipelineId && host.stage.stageId === stage.stageId
         && (host.stage.attempt === null || host.stage.attempt === stage.attempt))) {
@@ -77,9 +104,9 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
           turnRef: null, watching: false, owner: "pipeline controller" });
       }
     }
-  } catch { errors.push("Stage cut inventory is unreadable"); }
+  } catch { errors.add("Stage cut inventory is unreadable"); }
   identities.sort((a, b) => JSON.stringify([a.conversationId, a.hostKey, a.stage]).localeCompare(JSON.stringify([b.conversationId, b.hostKey, b.stage])));
-  return { identities, ...(errors.length ? { inventoryError: errors.join(". ") } : {}) };
+  return { identities, ...(errors.size ? { inventoryError: [...errors].join(". ") } : {}) };
 }
 
 const recovered = (reason: string) => ({ state: "recovered" as const, reason, watching: false });
